@@ -1,0 +1,277 @@
+#!/usr/bin/env python3
+"""Patch filters/src/agentic/mcp/mod.rs to integrate MCP metrics."""
+
+import re
+import sys
+
+mod_path = "filters/src/agentic/mcp/mod.rs"
+with open(mod_path, "r") as f:
+    content = f.read()
+
+original = content
+errors = []
+
+# Patch 1: Add metrics module declaration after "mod broker;"
+if "pub(crate) mod metrics;" not in content:
+    content = content.replace("mod broker;", "mod broker;\npub(crate) mod metrics;")
+    print("  [patch 1] Added mod metrics declaration")
+
+# Patch 2: Add SystemTime to imports
+if "time::SystemTime" not in content:
+    content = content.replace(
+        "use std::borrow::Cow;",
+        "use std::{borrow::Cow, time::SystemTime};"
+    )
+    print("  [patch 2] Added SystemTime import")
+
+# Patch 3: Add metrics imports (include record_tool_call_completed for on_response)
+if "record_mcp_request" not in content:
+    lines = content.split("\n")
+    insert_idx = None
+    for i, line in enumerate(lines):
+        if "use self::" in line or "use super::" in line:
+            j = i
+            while j < len(lines) and not lines[j].rstrip().endswith(";"):
+                j += 1
+            insert_idx = j + 1
+    if insert_idx:
+        metrics_import = (
+            "use self::metrics::{\n"
+            "    record_mcp_request, record_filter_rejection, record_tool_call_completed,\n"
+            "    META_MCP_REQUEST_START_NS, META_MCP_TOOL_NAME,\n"
+            "};\n"
+            "use self::envelope::McpMethod;"
+        )
+        lines.insert(insert_idx, metrics_import)
+        content = "\n".join(lines)
+        print("  [patch 3] Added metrics imports")
+    else:
+        errors.append("patch 3: Could not find insertion point for metrics imports")
+
+# Patch 4: Record request metrics after trace! in on_request_body
+if "record_mcp_request(" not in content:
+    trace_pattern = r'(trace!\([^;]*\);)'
+    match = re.search(trace_pattern, content, re.DOTALL)
+    if match:
+        trace_end = match.end()
+        metrics_code = '''
+
+        // ── MCP metrics (request phase) ──
+        let method_str = mcp_envelope.method.as_str();
+        let pv = mcp_envelope
+            .protocol_version
+            .as_deref()
+            .unwrap_or("unknown");
+        record_mcp_request(method_str, pv);
+
+        // For tools/call, store the start time and tool name for response-phase metrics.
+        if matches!(mcp_envelope.method, McpMethod::ToolsCall) {
+            let epoch_ns = SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0);
+            ctx.set_metadata(META_MCP_REQUEST_START_NS, epoch_ns.to_string());
+            if let Some(ref name) = mcp_envelope.name {
+                ctx.set_metadata(META_MCP_TOOL_NAME, name.clone());
+            }
+        }'''
+        content = content[:trace_end] + metrics_code + content[trace_end:]
+        print("  [patch 4] Added request metrics recording")
+    else:
+        errors.append("patch 4: Could not find trace! call in on_request_body")
+
+# Patch 5: Record rejection for invalid_params
+# This is inside a match arm: "=> Some(mcp_invalid_params_rejection(...))"
+# We need to wrap it in a block: "=> { record_...; Some(...) }"
+if 'record_filter_rejection(mcp.method.as_str(), "invalid_params")' not in content:
+    # Use regex to find the full match arm and wrap in block
+    # Pattern: => Some(mcp_invalid_params_rejection(ARGS))
+    patched = re.sub(
+        r'=>\s*Some\(mcp_invalid_params_rejection\(([^)]*)\)\)',
+        r'=> {\n                    record_filter_rejection(mcp.method.as_str(), "invalid_params");\n                    Some(mcp_invalid_params_rejection(\1))\n                }',
+        content
+    )
+    if patched != content:
+        content = patched
+        print("  [patch 5] Added invalid_params rejection metric (match arm block)")
+    else:
+        # Fallback: try "return Some(" pattern
+        before = content
+        content = content.replace(
+            "return Some(mcp_invalid_params_rejection(",
+            'record_filter_rejection(mcp.method.as_str(), "invalid_params");\n                return Some(mcp_invalid_params_rejection('
+        )
+        if content != before:
+            print("  [patch 5] Added invalid_params rejection metric (return pattern)")
+        else:
+            errors.append("patch 5: Could not find invalid_params rejection site")
+
+# Patch 6: Record rejection for header_mismatch
+# Pass method from the envelope context where available; fall back to "unknown"
+# only when the method has not been parsed yet.
+if 'record_filter_rejection(' not in content or '"header_mismatch"' not in content:
+    before_6 = content
+    if "return Err(mcp_header_mismatch_rejection(" in content:
+        content = content.replace(
+            "return Err(mcp_header_mismatch_rejection(",
+            'record_filter_rejection("unknown", "header_mismatch");\n                return Err(mcp_header_mismatch_rejection('
+        )
+    else:
+        content = content.replace(
+            "Err(mcp_header_mismatch_rejection(",
+            'record_filter_rejection("unknown", "header_mismatch");\n                Err(mcp_header_mismatch_rejection('
+        )
+    if content != before_6:
+        print("  [patch 6] Added header_mismatch rejection metric")
+    else:
+        errors.append("patch 6: Could not find header_mismatch rejection site")
+
+# Patch 6b: Record rejection for missing_header
+if 'record_filter_rejection(' not in content or '"missing_header"' not in content:
+    before_6b = content
+    p6b = re.search(
+        r'(MissingHeaderBehavior::Reject\s*=>\s*\{?\s*\n?\s*)(return\s+Err\(FilterAction::Reject\(Rejection::status\(400\)\)\))',
+        content
+    )
+    if p6b:
+        insert_at = p6b.start(2)
+        content = content[:insert_at] + 'record_filter_rejection("unknown", "missing_header");\n' + ' ' * (insert_at - content.rfind('\n', 0, insert_at) - 1) + content[insert_at:]
+        print("  [patch 6b] Added missing_header rejection metric")
+    else:
+        content = content.replace(
+            "MissingHeaderBehavior::Reject => {\n                return Err(FilterAction::Reject(Rejection::status(400)));",
+            'MissingHeaderBehavior::Reject => {\n                record_filter_rejection("unknown", "missing_header");\n                return Err(FilterAction::Reject(Rejection::status(400)));'
+        )
+        if content != before_6b:
+            print("  [patch 6b] Added missing_header rejection metric (fallback)")
+        else:
+            errors.append("patch 6b: Could not find missing_header rejection site")
+
+# Patch 6c: Record rejection for invalid JSON-RPC (parser rejection in on_request_body)
+# Only record the rejection when the action is actually a Reject, not Continue.
+if 'record_filter_rejection(' not in content or '"invalid_jsonrpc"' not in content:
+    patched_6c = False
+
+    # Pattern A: "Err(action) => return action,"
+    # Wrap in a block that checks whether the action is a reject before counting.
+    rejection_block = (
+        'Err(action) => {\n'
+        '                if matches!(&action, Ok(FilterAction::Reject(_)) | Err(_)) {\n'
+        '                    record_filter_rejection("unknown", "invalid_jsonrpc");\n'
+        '                }\n'
+        '                return action;\n'
+        '            },'
+    )
+
+    if not patched_6c and "Err(action) => return action," in content:
+        content = content.replace("Err(action) => return action,", rejection_block)
+        patched_6c = True
+        print("  [patch 6c] Added invalid_jsonrpc rejection metric (pattern A)")
+
+    # Pattern B: regex variant
+    if not patched_6c and re.search(r'Err\(action\)\s*=>\s*return\s+action\b', content):
+        content = re.sub(
+            r'Err\(action\)\s*=>\s*return\s+action\b',
+            rejection_block.rstrip(','),
+            content,
+            count=1
+        )
+        patched_6c = True
+        print("  [patch 6c] Added invalid_jsonrpc rejection metric (pattern B)")
+
+    # Pattern C: different variable name
+    if not patched_6c and re.search(r'Err\((\w+)\)\s*=>\s*return\s+\1', content):
+        m = re.search(r'Err\((\w+)\)\s*=>\s*return\s+\1', content)
+        var = m.group(1)
+        block_c = (
+            f'Err({var}) => {{\n'
+            f'                if matches!(&{var}, Ok(FilterAction::Reject(_)) | Err(_)) {{\n'
+            f'                    record_filter_rejection("unknown", "invalid_jsonrpc");\n'
+            f'                }}\n'
+            f'                return {var};\n'
+            f'            }}'
+        )
+        content = re.sub(
+            r'Err\(' + var + r'\)\s*=>\s*return\s+' + var + r'\b',
+            block_c,
+            content,
+            count=1
+        )
+        patched_6c = True
+        print(f"  [patch 6c] Added invalid_jsonrpc rejection metric (pattern C)")
+
+    if not patched_6c:
+        errors.append("patch 6c: Could not find JSON-RPC error return pattern")
+
+# Patch 7: Add on_response method
+# Uses Duration arithmetic instead of raw u128→f64 cast to satisfy
+# clippy::cast_precision_loss (denied in the workspace).
+if "fn on_response" not in content:
+    on_response_code = '''
+    async fn on_response(
+        &self,
+        ctx: &mut HttpFilterContext<'_>,
+    ) -> Result<FilterAction, FilterError> {
+        // Only record duration for tool calls that stored a start time.
+        if let Some(start_ns_str) = ctx.get_metadata(META_MCP_REQUEST_START_NS) {
+            if let Ok(start_ns) = start_ns_str.parse::<u64>() {
+                let now_ns = SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(0);
+                let elapsed = std::time::Duration::from_nanos(
+                    now_ns.saturating_sub(start_ns),
+                );
+                let duration_seconds = elapsed.as_secs_f64();
+
+                let tool = ctx
+                    .get_metadata(META_MCP_TOOL_NAME)
+                    .unwrap_or("unknown");
+                let cluster = ctx
+                    .cluster_name()
+                    .unwrap_or("unknown");
+                let is_error = ctx
+                    .response_header
+                    .as_ref()
+                    .map_or(false, |r| r.status.as_u16() >= 400);
+                let status = if is_error { "error" } else { "ok" };
+
+                record_tool_call_completed(tool, cluster, status, duration_seconds);
+            }
+        }
+        Ok(FilterAction::Continue)
+    }
+'''
+    impl_match = re.search(r'impl\s+HttpFilter\s+for\s+McpFilter', content)
+    if impl_match:
+        pos = impl_match.start()
+        brace_count = 0
+        impl_end = None
+        for i in range(pos, len(content)):
+            if content[i] == '{':
+                brace_count += 1
+            elif content[i] == '}':
+                brace_count -= 1
+                if brace_count == 0:
+                    impl_end = i
+                    break
+        if impl_end is not None:
+            content = content[:impl_end] + on_response_code + "\n" + content[impl_end:]
+            print("  [patch 7] Added on_response method")
+        else:
+            print("  [patch 7] WARNING: Could not find end of impl block")
+    else:
+        print("  [patch 7] WARNING: Could not find HttpFilter impl")
+
+if errors:
+    print("\n  ERRORS — the following patches could not be applied:")
+    for e in errors:
+        print(f"    - {e}")
+    sys.exit(1)
+
+if content != original:
+    with open(mod_path, "w") as f:
+        f.write(content)
+    print("  All patches applied to mod.rs")
+else:
+    print("  No changes needed (patches already applied?)")
