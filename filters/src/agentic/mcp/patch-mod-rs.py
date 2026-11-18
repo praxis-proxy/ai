@@ -74,6 +74,7 @@ if "ctx.set_metadata(META_MCP_REQUEST_START_NS" in content:
         '        if matches!(mcp_envelope.method, McpMethod::ToolsCall) {\n'
         '            let tool_name = mcp_envelope\n'
         '                .name\n'
+        '                .clone()\n'
         '                .unwrap_or_else(|| "unknown".to_owned());\n'
         '            ctx.insert_filter_state(McpMetricsState {\n'
         '                start: Instant::now(),\n'
@@ -120,7 +121,7 @@ if "ctx.get_metadata(META_MCP_REQUEST_START_NS)" in content:
 # Inserted BEFORE selector/header validation so rejected requests are
 # still counted in praxis_mcp_requests_total.
 if "record_mcp_request(" not in content:
-    env_idx = content.find('extract_mcp_envelope')
+    env_idx = content.find('= extract_mcp_envelope(')
     if env_idx >= 0:
         # Find the closing brace of the extraction match block.
         match_start = content.find('{', env_idx)
@@ -171,6 +172,7 @@ if "insert_filter_state(McpMetricsState" not in content:
         if matches!(mcp_envelope.method, McpMethod::ToolsCall) {
             let tool_name = mcp_envelope
                 .name
+                .clone()
                 .unwrap_or_else(|| "unknown".to_owned());
             ctx.insert_filter_state(McpMetricsState {
                 start: Instant::now(),
