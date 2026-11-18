@@ -251,6 +251,53 @@ if 'record_filter_rejection(' not in content or '"missing_header"' not in conten
         else:
             errors.append("patch 6b: Could not find missing_header rejection site")
 
+# Patch 6d: Pass parsed method into validate_single_header and use it in rejection metrics.
+# After patches 6/6b have been applied, they inserted record_filter_rejection("unknown", ...)
+# in the header validation functions.  This patch:
+#   1. Adds `let method = mcp.method.as_str();` in validate_mcp_headers
+#   2. Passes `method` through to validate_single_header call sites
+#   3. Adds `method: &str` parameter to validate_single_header signature
+#   4. Replaces "unknown" with `method` in all header-validation rejection calls
+if 'record_filter_rejection("unknown", "header_mismatch")' in content or \
+   'record_filter_rejection("unknown", "missing_header")' in content:
+    patched_6d = False
+
+    # Step 1: In validate_mcp_headers, extract method before first call
+    old_call = 'validate_single_header(ctx, "mcp-method", mcp.method.as_str(), envelope, config)?;'
+    new_call = (
+        'let method = mcp.method.as_str();\n'
+        '    validate_single_header(ctx, "mcp-method", method, method, envelope, config)?;'
+    )
+    if old_call in content:
+        content = content.replace(old_call, new_call)
+        patched_6d = True
+
+    # Step 2: Update the mcp-name call site to pass method
+    old_name_call = 'validate_single_header(ctx, "mcp-name", name, envelope, config)?;'
+    new_name_call = 'validate_single_header(ctx, "mcp-name", name, method, envelope, config)?;'
+    if old_name_call in content:
+        content = content.replace(old_name_call, new_name_call)
+
+    # Step 3: Add method parameter to validate_single_header signature
+    old_sig = 'body_value: &str,\n    envelope:'
+    new_sig = 'body_value: &str,\n    method: &str,\n    envelope:'
+    if old_sig in content and 'method: &str,' not in content.split('fn validate_single_header')[1].split('{')[0]:
+        content = content.replace(old_sig, new_sig, 1)
+
+    # Step 4: Replace "unknown" with method in header-validation rejection calls
+    # Only within validate_single_header and validate_mcp_headers
+    content = content.replace(
+        'record_filter_rejection("unknown", "header_mismatch")',
+        'record_filter_rejection(method, "header_mismatch")'
+    )
+    content = content.replace(
+        'record_filter_rejection("unknown", "missing_header")',
+        'record_filter_rejection(method, "missing_header")'
+    )
+
+    if patched_6d:
+        print("  [patch 6d] Passed parsed method into header-validation rejection metrics")
+
 # Patch 6c: Record rejection for invalid JSON-RPC (parser rejection in on_request_body)
 # Only record the rejection when the action is actually a Reject, not Continue.
 if 'record_filter_rejection(' not in content or '"invalid_jsonrpc"' not in content:

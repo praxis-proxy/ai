@@ -325,15 +325,16 @@ fn validate_mcp_headers(
     envelope: &praxis_filter::builtins::http::payload_processing::json_rpc::envelope::JsonRpcEnvelope,
     config: &McpConfig,
 ) -> Result<(), FilterAction> {
-    validate_single_header(ctx, "mcp-method", mcp.method.as_str(), envelope, config)?;
+    let method = mcp.method.as_str();
+    validate_single_header(ctx, "mcp-method", method, method, envelope, config)?;
 
     if let Some(name) = &mcp.name {
-        validate_single_header(ctx, "mcp-name", name, envelope, config)?;
+        validate_single_header(ctx, "mcp-name", name, method, envelope, config)?;
     } else if ctx.request.headers.get("mcp-name").is_some() {
         match config.header_validation.mismatch {
             MismatchBehavior::Reject => {
                 warn!("client sent Mcp-Name header but body method has no name");
-                record_filter_rejection("unknown", "header_mismatch");
+                record_filter_rejection(method, "header_mismatch");
                 return Err(mcp_header_mismatch_rejection(envelope));
             },
             MismatchBehavior::Ignore => {},
@@ -349,6 +350,7 @@ fn validate_single_header(
     ctx: &mut HttpFilterContext<'_>,
     header_name: &str,
     body_value: &str,
+    method: &str,
     envelope: &praxis_filter::builtins::http::payload_processing::json_rpc::envelope::JsonRpcEnvelope,
     config: &McpConfig,
 ) -> Result<(), FilterAction> {
@@ -358,7 +360,7 @@ fn validate_single_header(
                 match config.header_validation.mismatch {
                     MismatchBehavior::Reject => {
                         warn!(header_name = header_name, "MCP header contains invalid UTF-8");
-                        record_filter_rejection("unknown", "header_mismatch");
+                        record_filter_rejection(method, "header_mismatch");
                 return Err(mcp_header_mismatch_rejection(envelope));
                     },
                     MismatchBehavior::Ignore => return Ok(()),
@@ -373,7 +375,7 @@ fn validate_single_header(
                             body_value = body_value,
                             "MCP header/body mismatch"
                         );
-                        record_filter_rejection("unknown", "header_mismatch");
+                        record_filter_rejection(method, "header_mismatch");
                 return Err(mcp_header_mismatch_rejection(envelope));
                     },
                     MismatchBehavior::Ignore => {},
@@ -382,7 +384,7 @@ fn validate_single_header(
         },
         None => match config.header_validation.missing {
             MissingHeaderBehavior::Reject => {
-                record_filter_rejection("unknown", "missing_header");
+                record_filter_rejection(method, "missing_header");
                 return Err(FilterAction::Reject(Rejection::status(400)));
             },
             MissingHeaderBehavior::Synthesize => {
