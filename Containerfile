@@ -76,8 +76,8 @@ RUN mkdir -p store/src store-lifecycle/src store-backends/src \
     && echo '//! stub' > integrations/llmd/ext-proc/src/lib.rs \
     && printf '//! stub\nfn main() {}\n' > server/src/main.rs
 
-RUN \
-    \
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/src/target \
     cargo build --release -p praxis-ai-proxy --no-default-features --features "${PRAXIS_AI_FEATURES}"
 
 # ------------------------------------------------------------------------------
@@ -100,44 +100,12 @@ RUN find store/src store-lifecycle/src store-backends/src \
         apis/src filters/src server/src integrations/llmd/ext-proc/src \
     -name '*.rs' -exec touch {} +
 
-# Force recompilation of patched crates (fingerprints are stale from stub build)
-RUN rm -rf target/release/.fingerprint/praxis-ai-filters-* \
-           target/release/.fingerprint/praxis-ai-apis-* \
-           target/release/deps/libpraxis_ai_filters* \
-           target/release/deps/libpraxis_ai_apis* \
-           target/release/deps/praxis_ai_filters* \
-           target/release/deps/praxis_ai_apis*
-
-# Force recompilation of patched crates (fingerprints are stale from stub build)
-RUN rm -rf target/release/.fingerprint/praxis-ai-filters-* \
-           target/release/.fingerprint/praxis-ai-apis-* \
-           target/release/deps/libpraxis_ai_filters* \
-           target/release/deps/libpraxis_ai_apis* \
-           target/release/deps/praxis_ai_filters* \
-           target/release/deps/praxis_ai_apis*
-
-# Force recompilation of patched crates (fingerprints are stale from stub build)
-RUN rm -rf target/release/.fingerprint/praxis-ai-filters-* \
-           target/release/.fingerprint/praxis-ai-apis-* \
-           target/release/deps/libpraxis_ai_filters* \
-           target/release/deps/libpraxis_ai_apis* \
-           target/release/deps/praxis_ai_filters* \
-           target/release/deps/praxis_ai_apis*
-
-# Force recompilation of patched crates (fingerprints are stale from stub build)
-RUN rm -rf target/release/.fingerprint/praxis-ai-filters-* \
-           target/release/.fingerprint/praxis-ai-apis-* \
-           target/release/deps/libpraxis_ai_filters* \
-           target/release/deps/libpraxis_ai_apis* \
-           target/release/deps/praxis_ai_filters* \
-           target/release/deps/praxis_ai_apis*
-
 # ------------------------------------------------------------------------------
 # Build
 # ------------------------------------------------------------------------------
 
-RUN \
-    \
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/src/target \
     cargo build --release -p praxis-ai-proxy --no-default-features --features "${PRAXIS_AI_FEATURES}" \
     && cp target/release/praxis-ai /usr/local/bin/praxis-ai
 
