@@ -468,6 +468,37 @@ mod tests {
     }
 
     #[test]
+    fn tool_label_overflow_returns_other() {
+        // Fill the global admission set to MAX_TOOL_LABELS with unique names.
+        // Any name admitted after the cap must return "other".
+        let cell = ADMITTED_TOOLS.get_or_init(|| ArcSwap::from_pointee(HashSet::new()));
+        let already_admitted = cell.load().len();
+        let remaining = MAX_TOOL_LABELS.saturating_sub(already_admitted);
+
+        // Admit enough names to fill the set.
+        for i in 0..remaining {
+            let name = format!("overflow_fill_{i}");
+            let label = tool_label(&name);
+            assert!(
+                label == name || label == OTHER_TOOL_LABEL,
+                "unexpected label during fill: {label}"
+            );
+        }
+
+        // Now the set should be at capacity. New names must overflow.
+        let overflow_name = "this_should_overflow_to_other";
+        let label = tool_label(overflow_name);
+        assert_eq!(
+            label, OTHER_TOOL_LABEL,
+            "expected overflow label after filling {MAX_TOOL_LABELS} slots, got: {label}"
+        );
+
+        // A second overflow name also returns "other".
+        let label2 = tool_label("also_overflow");
+        assert_eq!(label2, OTHER_TOOL_LABEL);
+    }
+
+    #[test]
     fn tool_label_admits_concurrent_values() {
         use std::sync::Barrier;
 
