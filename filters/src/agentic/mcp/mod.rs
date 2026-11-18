@@ -4,6 +4,8 @@
 //! MCP protocol filter for body-aware routing and static catalog behavior.
 
 mod broker;
+pub(crate) mod audit;
+pub(crate) mod metrics;
 pub(crate) mod config;
 pub(crate) mod envelope;
 pub(crate) mod protocol;
@@ -22,7 +24,7 @@ pub(crate) mod protocol;
 )]
 mod tests;
 
-use std::borrow::Cow;
+use std::{borrow::Cow, time::SystemTime};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -38,6 +40,16 @@ pub use self::broker::McpBrokerBackendSelectorFilter;
 use self::{
     config::{McpConfig, MismatchBehavior, MissingHeaderBehavior, build_config},
     envelope::{McpEnvelope, extract_mcp_envelope},
+};
+use self::metrics::{
+    record_mcp_request, record_filter_rejection, record_tool_call_completed,
+    McpMetricsState,
+};
+use self::envelope::McpMethod;
+use self::audit::{
+    META_AUDIT_METHOD, META_AUDIT_PROTOCOL_VERSION, META_AUDIT_SESSION_ID,
+    META_AUDIT_START_NS, META_AUDIT_TENANT, META_AUDIT_TOOL,
+    emit_completed, emit_non_tool, emit_rejected, log_audit_enabled, request_start_ns,
 };
 
 // -----------------------------------------------------------------------------
@@ -164,6 +176,16 @@ impl HttpFilter for McpFilter {
         body: &mut Option<Bytes>,
         end_of_stream: bool,
     ) -> Result<FilterAction, FilterError> {
+
+        // One-time audit startup log
+        {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            static LOGGED: AtomicBool = AtomicBool::new(false);
+            if !LOGGED.swap(true, Ordering::Relaxed) {
+                log_audit_enabled();
+            }
+        }
+
         let parsed = match praxis_filter::builtins::http::payload_processing::body_parsing::parse_json_rpc_body(
             body.as_ref(),
             end_of_stream,
@@ -172,16 +194,39 @@ impl HttpFilter for McpFilter {
         ) {
             Ok(Some(p)) => p,
             Ok(None) => return Ok(FilterAction::Continue),
-            Err(action) => return action,
+            Err(action) => {
+                record_filter_rejection("unknown", "invalid_jsonrpc");
+                return action;
+            },
         };
 
         let mcp_envelope = extract_mcp_envelope(&parsed.value, &parsed.method, &ctx.request.headers);
 
+        let tenant_header = ctx.request.headers
+            .get("x-tenant-id")
+            .and_then(|v| v.to_str().ok());
+
         if let Some(action) = reject_missing_required_selector(&mcp_envelope, &parsed.envelope, &self.config) {
+            emit_rejected(
+                mcp_envelope.method.as_str(),
+                mcp_envelope.name.as_deref(),
+                mcp_envelope.session_id.as_deref(),
+                mcp_envelope.protocol_version.as_deref(),
+                tenant_header,
+                "invalid_params",
+            );
             return Ok(action);
         }
 
         if let Err(action) = validate_mcp_headers(ctx, &mcp_envelope, &parsed.envelope, &self.config) {
+            emit_rejected(
+                mcp_envelope.method.as_str(),
+                mcp_envelope.name.as_deref(),
+                mcp_envelope.session_id.as_deref(),
+                mcp_envelope.protocol_version.as_deref(),
+                tenant_header,
+                "header_mismatch",
+            );
             return Ok(action);
         }
 
@@ -201,8 +246,117 @@ impl HttpFilter for McpFilter {
             "extracted MCP envelope metadata"
         );
 
+        // ── MCP metrics (request phase) ──
+        let method_str = mcp_envelope.method.as_str();
+        let pv = mcp_envelope
+            .protocol_version
+            .as_deref()
+            .unwrap_or("unknown");
+        record_mcp_request(method_str, pv);
+
+        // For tools/call, store the start time and tool name for response-phase metrics.
+        if matches!(mcp_envelope.method, McpMethod::ToolsCall) {
+            let epoch_ns = SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let tool_name = mcp_envelope.name.clone().unwrap_or_default();
+            ctx.insert_filter_state(McpMetricsState {
+                start_ns: epoch_ns as u64,
+                tool_name,
+            });
+        }
+
+
+        // ── MCP audit (request phase) ──────────────────────────────────────
+        if matches!(mcp_envelope.method, McpMethod::ToolsCall) {
+            ctx.set_metadata(META_AUDIT_METHOD, mcp_envelope.method.as_str());
+            if let Some(ref name) = mcp_envelope.name {
+                ctx.set_metadata(META_AUDIT_TOOL, name.clone());
+            }
+            if let Some(ref sid) = mcp_envelope.session_id {
+                ctx.set_metadata(META_AUDIT_SESSION_ID, sid.clone());
+            }
+            if let Some(ref pv) = mcp_envelope.protocol_version {
+                ctx.set_metadata(META_AUDIT_PROTOCOL_VERSION, pv.clone());
+            }
+            if let Some(tenant) = tenant_header {
+                ctx.set_metadata(META_AUDIT_TENANT, tenant);
+            }
+            ctx.set_metadata(META_AUDIT_START_NS, request_start_ns().to_string());
+        } else {
+            emit_non_tool(
+                mcp_envelope.method.as_str(),
+                mcp_envelope.session_id.as_deref(),
+                mcp_envelope.protocol_version.as_deref(),
+                tenant_header,
+            );
+        }
+
         Ok(FilterAction::Release)
     }
+
+    async fn on_response(
+        &self,
+        ctx: &mut HttpFilterContext<'_>,
+    ) -> Result<FilterAction, FilterError> {
+        // Only record duration for tool calls that stored state in the request phase.
+        if let Some(state) = ctx.get_filter_state::<McpMetricsState>() {
+            let now_ns = SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0);
+            let duration_seconds =
+                (now_ns.saturating_sub(state.start_ns)) as f64 / 1_000_000_000.0;
+
+            let tool = &state.tool_name;
+            let cluster = ctx.cluster_name().unwrap_or("unknown");
+            let is_error = ctx
+                .response_header
+                .as_ref()
+                .map_or(false, |r| r.status.as_u16() >= 400);
+            let transport_status = if is_error { "error" } else { "ok" };
+
+            record_tool_call_completed(tool, cluster, transport_status, duration_seconds);
+        }
+        
+        // ── MCP audit (response phase) ─────────────────────────────────────
+        // Fires only for tools/call requests that stored metadata in the
+        // request phase above.
+        if let Some(method) = ctx.get_metadata(META_AUDIT_METHOD) {
+            if let Some(start_ns_str) = ctx.get_metadata(META_AUDIT_START_NS) {
+                let start_ns: u128 = start_ns_str.parse().unwrap_or(0);
+                let tool = ctx.get_metadata(META_AUDIT_TOOL).unwrap_or("unknown");
+                let cluster = ctx.cluster_name().unwrap_or("unknown");
+                let session_id = ctx
+                    .get_metadata(META_AUDIT_SESSION_ID)
+                    .filter(|s| !s.is_empty());
+                let protocol_version = ctx
+                    .get_metadata(META_AUDIT_PROTOCOL_VERSION)
+                    .filter(|s| !s.is_empty());
+                let tenant = ctx
+                    .get_metadata(META_AUDIT_TENANT)
+                    .filter(|s| !s.is_empty());
+                let upstream_status = ctx
+                    .response_header
+                    .as_ref()
+                    .map_or(200u16, |r| r.status.as_u16());
+
+                emit_completed(
+                    tool,
+                    cluster,
+                    &method,
+                    session_id.as_deref(),
+                    protocol_version.as_deref(),
+                    tenant.as_deref(),
+                    upstream_status,
+                    start_ns,
+                );
+            }
+        }
+        Ok(FilterAction::Continue)
+    }
+
 }
 
 // -----------------------------------------------------------------------------
@@ -241,7 +395,10 @@ fn reject_missing_required_selector(
     let requires = mcp.method.requires_name() || mcp.method.requires_uri();
     if requires && mcp.name.is_none() {
         match config.on_invalid {
-            OnInvalidBehavior::Reject | OnInvalidBehavior::Error => Some(mcp_invalid_params_rejection(envelope)),
+            OnInvalidBehavior::Reject | OnInvalidBehavior::Error => {
+                    record_filter_rejection(mcp.method.as_str(), "invalid_params");
+                    Some(mcp_invalid_params_rejection(envelope))
+                },
             OnInvalidBehavior::Continue => Some(FilterAction::Continue),
         }
     } else {
@@ -267,6 +424,7 @@ fn validate_mcp_headers(
         match config.header_validation.mismatch {
             MismatchBehavior::Reject => {
                 warn!("client sent Mcp-Name header but body method has no name");
+                record_filter_rejection("unknown", "header_mismatch");
                 return Err(mcp_header_mismatch_rejection(envelope));
             },
             MismatchBehavior::Ignore => {},
@@ -291,7 +449,8 @@ fn validate_single_header(
                 match config.header_validation.mismatch {
                     MismatchBehavior::Reject => {
                         warn!(header_name = header_name, "MCP header contains invalid UTF-8");
-                        return Err(mcp_header_mismatch_rejection(envelope));
+                        record_filter_rejection("unknown", "header_mismatch");
+                return Err(mcp_header_mismatch_rejection(envelope));
                     },
                     MismatchBehavior::Ignore => return Ok(()),
                 }
@@ -305,7 +464,8 @@ fn validate_single_header(
                             body_value = body_value,
                             "MCP header/body mismatch"
                         );
-                        return Err(mcp_header_mismatch_rejection(envelope));
+                        record_filter_rejection("unknown", "header_mismatch");
+                return Err(mcp_header_mismatch_rejection(envelope));
                     },
                     MismatchBehavior::Ignore => {},
                 }
@@ -313,6 +473,7 @@ fn validate_single_header(
         },
         None => match config.header_validation.missing {
             MissingHeaderBehavior::Reject => {
+                record_filter_rejection("unknown", "missing_header");
                 return Err(FilterAction::Reject(Rejection::status(400)));
             },
             MissingHeaderBehavior::Synthesize => {
