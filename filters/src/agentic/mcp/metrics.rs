@@ -10,8 +10,9 @@
 //! # Label cardinality
 //!
 //! Every label value is drawn from either:
-//! - A closed vocabulary (`method` from [`McpMethod`], `status` from HTTP
-//!   status classification, `error_code` from JSON-RPC error codes), or
+//! - A closed vocabulary (`method` from [`McpMethod`], `transport_status`
+//!   from HTTP status classification, `error_code` from JSON-RPC error
+//!   codes), or
 //! - Bounded configuration (`tool` from the upstream catalog, `cluster`
 //!   from proxy config).
 //!
@@ -24,8 +25,10 @@
 //!
 //! - `praxis_mcp_requests_total{method, protocol_version}`: request
 //!   volumes by MCP method — capacity planning, method mix visibility.
-//! - `praxis_mcp_tool_calls_total{tool, cluster, status}`: per-tool call
-//!   counts with success/failure — error rate alerting, usage ranking.
+//! - `praxis_mcp_tool_calls_total{tool, cluster, transport_status}`:
+//!   per-tool call counts with HTTP transport outcome — error rate
+//!   alerting, usage ranking. Note: reflects HTTP status, not JSON-RPC
+//!   application-level success.
 //! - `praxis_mcp_tool_call_duration_seconds{tool, cluster}`: upstream
 //!   round-trip time per tool — latency SLOs, slow-tool detection.
 //! - `praxis_mcp_filter_rejections_total{method, reason}`: requests
@@ -46,7 +49,15 @@ use metrics::{Unit, counter, describe_histogram, histogram};
 /// MCP requests by method and protocol version, cumulative.
 pub const METRIC_MCP_REQUESTS_TOTAL: &str = "praxis_mcp_requests_total";
 
-/// Tool call invocations by tool name, upstream cluster, and outcome.
+/// Tool call invocations by tool name, upstream cluster, and HTTP transport outcome.
+///
+/// The `transport_status` label reflects the HTTP status code returned by
+/// the upstream MCP server (`"ok"` for 2xx/3xx, `"error"` for 4xx/5xx).
+/// It does **not** indicate JSON-RPC application-level success: a tool
+/// that returns a JSON-RPC `{"error": ...}` inside an HTTP 200 is recorded
+/// as `transport_status="ok"`. Detecting application-level errors requires
+/// response body parsing, which is out of scope for this transport-level
+/// metric.
 pub const METRIC_MCP_TOOL_CALLS_TOTAL: &str = "praxis_mcp_tool_calls_total";
 
 /// Upstream round-trip time for tool calls (seconds), histogram.
@@ -56,16 +67,21 @@ pub const METRIC_MCP_TOOL_CALL_DURATION: &str = "praxis_mcp_tool_call_duration_s
 pub const METRIC_MCP_FILTER_REJECTIONS_TOTAL: &str = "praxis_mcp_filter_rejections_total";
 
 // ---------------------------------------------------------------------------
-// Metadata keys for cross-phase state
+// Per-instance filter state for cross-phase metrics
 // ---------------------------------------------------------------------------
 
-/// Metadata key storing the request start time (nanos since epoch) so the
-/// response phase can compute duration without per-request heap allocation.
-pub(crate) const META_MCP_REQUEST_START_NS: &str = "mcp.request_start_ns";
-
-/// Metadata key storing the tool name extracted during the request phase,
-/// available in the response phase for metric labels.
-pub(crate) const META_MCP_TOOL_NAME: &str = "mcp.name";
+/// Per-request metrics state stored in `filter_state` during the request
+/// phase and retrieved in the response phase.
+///
+/// Using `filter_state` (keyed by `current_filter_id`) instead of shared
+/// `filter_metadata` ensures that two MCP filter instances in the same
+/// pipeline do not overwrite each other's timing or tool name.
+pub(crate) struct McpMetricsState {
+    /// Wall-clock start time in nanoseconds since epoch.
+    pub start_ns: u64,
+    /// Tool name extracted from the JSON-RPC `params.name` field.
+    pub tool_name: String,
+}
 
 // ---------------------------------------------------------------------------
 // Tool-name label bounding
@@ -223,15 +239,18 @@ pub fn record_mcp_request(method: &str, protocol_version: &str) {
     .increment(1);
 }
 
-/// Record a completed tool call with its outcome and upstream duration.
+/// Record a completed tool call with its transport outcome and upstream duration.
 ///
-/// Called from the response phase. `status` is `"ok"` or `"error"` derived
-/// from the HTTP status code (>= 400 → error). `duration_seconds` is
-/// wall-clock time from routing decision to response headers.
+/// Called from the response phase. `transport_status` is `"ok"` or
+/// `"error"` derived from the HTTP status code (>= 400 → error).
+/// This reflects **transport-level** success only; a JSON-RPC
+/// application error inside an HTTP 200 is recorded as `"ok"`.
+/// `duration_seconds` is wall-clock time from routing decision to
+/// response headers.
 pub fn record_tool_call_completed(
     tool: &str,
     cluster: &str,
-    status: &str,
+    transport_status: &str,
     duration_seconds: f64,
 ) {
     ensure_described();
@@ -242,7 +261,7 @@ pub fn record_tool_call_completed(
         METRIC_MCP_TOOL_CALLS_TOTAL,
         "tool" => tool.clone(),
         "cluster" => cluster.clone(),
-        "status" => status.to_owned()
+        "transport_status" => transport_status.to_owned()
     )
     .increment(1);
 
@@ -355,7 +374,7 @@ mod tests {
                             .any(|l| l.key() == "tool" && l.value() == "weather_lookup")
                         && k.key()
                             .labels()
-                            .any(|l| l.key() == "status" && l.value() == status)
+                            .any(|l| l.key() == "transport_status" && l.value() == status)
                 })
                 .filter_map(|(_, _, _, v)| match v {
                     metrics_util::debugging::DebugValue::Counter(c) => Some(*c),

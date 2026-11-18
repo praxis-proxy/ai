@@ -25,7 +25,20 @@ if "time::SystemTime" not in content:
     print("  [patch 2] Added SystemTime import")
 
 # Patch 3: Add metrics imports (include record_tool_call_completed for on_response)
-if "record_mcp_request" not in content:
+# Also handle the case where old-style imports (META_MCP_*) exist and need replacing.
+if "META_MCP_REQUEST_START_NS" in content or "META_MCP_TOOL_NAME" in content:
+    import re
+    content = re.sub(
+        r'use self::metrics::\{[^}]*META_MCP_[^}]*\};',
+        'use self::metrics::{\n'
+        '    record_mcp_request, record_filter_rejection, record_tool_call_completed,\n'
+        '    McpMetricsState,\n'
+        '};',
+        content,
+        flags=re.DOTALL,
+    )
+    print("  [patch 3] Replaced old META_MCP_* imports with McpMetricsState")
+elif "record_mcp_request" not in content:
     lines = content.split("\n")
     insert_idx = None
     for i, line in enumerate(lines):
@@ -38,7 +51,7 @@ if "record_mcp_request" not in content:
         metrics_import = (
             "use self::metrics::{\n"
             "    record_mcp_request, record_filter_rejection, record_tool_call_completed,\n"
-            "    META_MCP_REQUEST_START_NS, META_MCP_TOOL_NAME,\n"
+            "    McpMetricsState,\n"
             "};\n"
             "use self::envelope::McpMethod;"
         )
@@ -47,6 +60,74 @@ if "record_mcp_request" not in content:
         print("  [patch 3] Added metrics imports")
     else:
         errors.append("patch 3: Could not find insertion point for metrics imports")
+
+# Patch 3b: Replace old ctx.set_metadata(META_MCP_*) with insert_filter_state
+if "ctx.set_metadata(META_MCP_REQUEST_START_NS" in content:
+    old_block_re = re.compile(
+        r'// For tools/call.*?ctx\.set_metadata\(META_MCP_TOOL_NAME.*?\n\s*\}\n\s*\}',
+        re.DOTALL,
+    )
+    new_block = (
+        '// For tools/call, store per-instance metrics state for the response phase.\n'
+        '        // Uses filter_state (keyed by current_filter_id) so two MCP filter\n'
+        '        // instances in the same pipeline do not overwrite each other.\n'
+        '        if matches!(mcp_envelope.method, McpMethod::ToolsCall) {\n'
+        '            let epoch_ns = SystemTime::now()\n'
+        '                .duration_since(std::time::UNIX_EPOCH)\n'
+        '                .map(|d| d.as_nanos() as u64)\n'
+        '                .unwrap_or(0);\n'
+        '            let tool_name = mcp_envelope\n'
+        '                .name\n'
+        '                .as_deref()\n'
+        '                .unwrap_or("unknown")\n'
+        '                .to_owned();\n'
+        '            ctx.insert_filter_state(McpMetricsState {\n'
+        '                start_ns: epoch_ns,\n'
+        '                tool_name,\n'
+        '            });\n'
+        '        }'
+    )
+    content = old_block_re.sub(new_block, content)
+    print("  [patch 3b] Replaced old set_metadata with insert_filter_state")
+
+# Patch 3c: Replace old ctx.get_metadata(META_MCP_*) response block
+if "ctx.get_metadata(META_MCP_REQUEST_START_NS)" in content:
+    old_resp_re = re.compile(
+        r'// Only record duration.*?record_tool_call_completed\([^)]*\);\n\s*\}\n\s*\}',
+        re.DOTALL,
+    )
+    new_resp = (
+        '// Only record duration for tool calls that stored metrics state.\n'
+        '        // Uses filter_state (per-instance) so two MCP filters in the same\n'
+        '        // pipeline each track their own tool call independently.\n'
+        '        if let Some(state) = ctx.get_filter_state::<McpMetricsState>() {\n'
+        '            let now_ns = SystemTime::now()\n'
+        '                .duration_since(std::time::UNIX_EPOCH)\n'
+        '                .map(|d| d.as_nanos() as u64)\n'
+        '                .unwrap_or(0);\n'
+        '            let elapsed = std::time::Duration::from_nanos(\n'
+        '                now_ns.saturating_sub(state.start_ns),\n'
+        '            );\n'
+        '            let duration_seconds = elapsed.as_secs_f64();\n'
+        '\n'
+        '            let tool = &state.tool_name;\n'
+        '            let cluster = ctx\n'
+        '                .cluster_name()\n'
+        '                .unwrap_or("unknown");\n'
+        '\n'
+        '            // transport_status reflects HTTP status only. JSON-RPC\n'
+        '            // application errors inside HTTP 200 are recorded as "ok".\n'
+        '            let is_error = ctx\n'
+        '                .response_header\n'
+        '                .as_ref()\n'
+        '                .map_or(false, |r| r.status.as_u16() >= 400);\n'
+        '            let transport_status = if is_error { "error" } else { "ok" };\n'
+        '\n'
+        '            record_tool_call_completed(tool, cluster, transport_status, duration_seconds);\n'
+        '        }'
+    )
+    content = old_resp_re.sub(new_resp, content)
+    print("  [patch 3c] Replaced old get_metadata response block with get_filter_state")
 
 # Patch 4: Record request metrics after trace! in on_request_body
 if "record_mcp_request(" not in content:
@@ -64,16 +145,23 @@ if "record_mcp_request(" not in content:
             .unwrap_or("unknown");
         record_mcp_request(method_str, pv);
 
-        // For tools/call, store the start time and tool name for response-phase metrics.
+        // For tools/call, store per-instance metrics state for the response phase.
+        // Uses filter_state (keyed by current_filter_id) so two MCP filter
+        // instances in the same pipeline do not overwrite each other.
         if matches!(mcp_envelope.method, McpMethod::ToolsCall) {
             let epoch_ns = SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_nanos() as u64)
                 .unwrap_or(0);
-            ctx.set_metadata(META_MCP_REQUEST_START_NS, epoch_ns.to_string());
-            if let Some(ref name) = mcp_envelope.name {
-                ctx.set_metadata(META_MCP_TOOL_NAME, name.clone());
-            }
+            let tool_name = mcp_envelope
+                .name
+                .as_deref()
+                .unwrap_or("unknown")
+                .to_owned();
+            ctx.insert_filter_state(McpMetricsState {
+                start_ns: epoch_ns,
+                tool_name,
+            });
         }'''
         content = content[:trace_end] + metrics_code + content[trace_end:]
         print("  [patch 4] Added request metrics recording")
@@ -212,32 +300,33 @@ if "fn on_response" not in content:
         &self,
         ctx: &mut HttpFilterContext<'_>,
     ) -> Result<FilterAction, FilterError> {
-        // Only record duration for tool calls that stored a start time.
-        if let Some(start_ns_str) = ctx.get_metadata(META_MCP_REQUEST_START_NS) {
-            if let Ok(start_ns) = start_ns_str.parse::<u64>() {
-                let now_ns = SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos() as u64)
-                    .unwrap_or(0);
-                let elapsed = std::time::Duration::from_nanos(
-                    now_ns.saturating_sub(start_ns),
-                );
-                let duration_seconds = elapsed.as_secs_f64();
+        // Only record duration for tool calls that stored metrics state.
+        // Uses filter_state (per-instance) so two MCP filters in the same
+        // pipeline each track their own tool call independently.
+        if let Some(state) = ctx.get_filter_state::<McpMetricsState>() {
+            let now_ns = SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0);
+            let elapsed = std::time::Duration::from_nanos(
+                now_ns.saturating_sub(state.start_ns),
+            );
+            let duration_seconds = elapsed.as_secs_f64();
 
-                let tool = ctx
-                    .get_metadata(META_MCP_TOOL_NAME)
-                    .unwrap_or("unknown");
-                let cluster = ctx
-                    .cluster_name()
-                    .unwrap_or("unknown");
-                let is_error = ctx
-                    .response_header
-                    .as_ref()
-                    .map_or(false, |r| r.status.as_u16() >= 400);
-                let status = if is_error { "error" } else { "ok" };
+            let tool = &state.tool_name;
+            let cluster = ctx
+                .cluster_name()
+                .unwrap_or("unknown");
 
-                record_tool_call_completed(tool, cluster, status, duration_seconds);
-            }
+            // transport_status reflects HTTP status only. JSON-RPC
+            // application errors inside HTTP 200 are recorded as "ok".
+            let is_error = ctx
+                .response_header
+                .as_ref()
+                .map_or(false, |r| r.status.as_u16() >= 400);
+            let transport_status = if is_error { "error" } else { "ok" };
+
+            record_tool_call_completed(tool, cluster, transport_status, duration_seconds);
         }
         Ok(FilterAction::Continue)
     }
