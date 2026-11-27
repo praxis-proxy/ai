@@ -249,17 +249,17 @@ pub(crate) fn parse_tools(body: &[u8]) -> ParsedTools {
         return ParsedTools::empty();
     }
 
-    let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
+    let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(body) else {
         return ParsedTools::empty();
     };
 
-    let Some(obj) = value.as_object() else {
+    let Some(obj) = value.as_object_mut() else {
         return ParsedTools::empty();
     };
 
     let tool_choice = parse_tool_choice(obj);
 
-    let Some(tools_array) = obj.get("tools").and_then(serde_json::Value::as_array) else {
+    let Some(tools_array) = obj.get_mut("tools").and_then(serde_json::Value::as_array_mut) else {
         return ParsedTools {
             tool_choice,
             ..ParsedTools::empty()
@@ -270,36 +270,42 @@ pub(crate) fn parse_tools(body: &[u8]) -> ParsedTools {
 }
 
 /// Walk the tools array and classify each entry by type.
-fn classify_tools_array(tools_array: &[serde_json::Value], tool_choice: Option<ToolChoice>) -> ParsedTools {
+///
+/// Web-search entries are only borrowed while scanning; the config is moved
+/// out of the last one, the only entry whose settings are used.
+fn classify_tools_array(tools_array: &mut [serde_json::Value], tool_choice: Option<ToolChoice>) -> ParsedTools {
     let mut acc = ParsedTools::empty();
     acc.tool_choice = tool_choice;
+    let mut last_web_search = None;
 
     for entry in tools_array {
-        let Some(entry_obj) = entry.as_object() else {
+        let Some(entry_obj) = entry.as_object_mut() else {
             continue;
         };
-        accumulate_tool(&mut acc, entry_obj);
+        match classify_tool_type(entry_obj) {
+            ToolType::WebSearch => last_web_search = Some(entry_obj),
+            tool_type => accumulate_tool(&mut acc, tool_type, entry_obj),
+        }
+    }
+
+    if let Some(entry_obj) = last_web_search {
+        acc.web_search = Some(take_web_search_config(entry_obj));
+        acc.builtin_count += 1;
     }
 
     acc
 }
 
-/// Classify and accumulate a single tool entry.
+/// Accumulate a single classified non-web-search tool entry.
 ///
 /// Extracts only the routing-relevant configs that a consumer reads,
 /// without cloning opaque payloads. Filters needing full tool entries
 /// (`openai_mcp_tool_resolve`, `file_search_dispatch`) parse the body
 /// themselves and read only the promoted presence flags from here.
-fn accumulate_tool(acc: &mut ParsedTools, entry_obj: &serde_json::Map<String, serde_json::Value>) {
-    match classify_tool_type(entry_obj) {
+fn accumulate_tool(acc: &mut ParsedTools, tool_type: ToolType, entry_obj: &serde_json::Map<String, serde_json::Value>) {
+    match tool_type {
         ToolType::Function => {
             acc.function_count += 1;
-        },
-        ToolType::WebSearch => {
-            if acc.web_search.is_none() {
-                acc.builtin_count += 1;
-            }
-            acc.web_search = Some(extract_web_search_config(entry_obj));
         },
         ToolType::FileSearch if acc.file_search.is_none() => {
             acc.file_search = Some(extract_file_search_config(entry_obj));
@@ -317,7 +323,7 @@ fn accumulate_tool(acc: &mut ParsedTools, entry_obj: &serde_json::Map<String, se
         ToolType::Unknown => {
             acc.unknown_count += 1;
         },
-        ToolType::Unclassified | ToolType::FileSearch => {},
+        ToolType::Unclassified | ToolType::WebSearch | ToolType::FileSearch => {},
     }
 }
 
@@ -363,12 +369,12 @@ fn classify_tool_type(obj: &serde_json::Map<String, serde_json::Value>) -> ToolT
     }
 }
 
-/// Extract configuration from a `web_search` tool entry.
-fn extract_web_search_config(obj: &serde_json::Map<String, serde_json::Value>) -> WebSearchConfig {
-    let search_context_size = obj
-        .get("search_context_size")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned);
+/// Move configuration out of a `web_search` tool entry.
+fn take_web_search_config(obj: &mut serde_json::Map<String, serde_json::Value>) -> WebSearchConfig {
+    let search_context_size = match obj.get_mut("search_context_size") {
+        Some(serde_json::Value::String(size)) => Some(std::mem::take(size)),
+        _ => None,
+    };
 
     WebSearchConfig { search_context_size }
 }
