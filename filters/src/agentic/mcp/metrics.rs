@@ -457,6 +457,10 @@ mod tests {
         assert_eq!(sanitize_method("initialize"), "initialize");
         assert_eq!(sanitize_method("notifications/initialized"), "notifications/initialized");
         assert_eq!(sanitize_method("logging/setLevel"), "logging/setLevel");
+        assert_eq!(sanitize_method("server/discover"), "server/discover");
+        assert_eq!(sanitize_method("notifications/prompts/list_changed"), "notifications/prompts/list_changed");
+        assert_eq!(sanitize_method("notifications/resources/list_changed"), "notifications/resources/list_changed");
+        assert_eq!(sanitize_method("notifications/tools/list_changed"), "notifications/tools/list_changed");
         assert_eq!(sanitize_method("evil_method"), "other");
         assert_eq!(sanitize_method(""), "other");
         // "initialized" (without namespace) is NOT in the known set
