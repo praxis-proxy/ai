@@ -228,7 +228,7 @@ impl HttpFilter for McpFilter {
         if matches!(mcp_envelope.method, McpMethod::ToolsCall) {
             let tool_name = mcp_envelope
                 .name
-                .clone()
+                .take()
                 .unwrap_or_else(|| "unknown".to_owned());
             ctx.insert_filter_state(McpMetricsState {
                 start: Instant::now(),
