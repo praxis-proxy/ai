@@ -505,6 +505,11 @@ fn validate_config_objects(name: &str, first: &Value, second: &Value) -> Result<
 }
 
 /// Form a combined table set only when non-table identities also match.
+///
+/// Schema-object collisions are not checked here. Speculative pairings still
+/// participate in candidate enumeration so ambiguous topologies stay
+/// unpromoted; [`coalesce_compatible_filter_refs`] rejects collisions only when
+/// a uniquely selected pairing is about to be written back.
 #[cfg(feature = "openai-conversations")]
 fn combined_config(
     response: &StoreRef,
@@ -530,9 +535,6 @@ fn combined_config(
         return Ok(None);
     };
     object.insert("items_table".to_owned(), items_table);
-    if complete_sql_inventory(&combined) {
-        validate_config_objects(&response.name, &combined, &combined)?;
-    }
     Ok(Some(combined))
 }
 
@@ -645,7 +647,8 @@ fn mutually_selected_candidate<'a>(
 ///
 /// # Errors
 ///
-/// Returns an error when a backend rejects a proposed combined configuration.
+/// Returns an error when a uniquely selected combined configuration has
+/// colliding SQL object names, or when a backend rejects the configuration.
 #[cfg(feature = "openai-conversations")]
 pub fn coalesce_compatible_filter_refs<P: AsRef<[StoreRef]> + AsMut<[StoreRef]>>(
     plans: &mut [P],
@@ -657,6 +660,9 @@ pub fn coalesce_compatible_filter_refs<P: AsRef<[StoreRef]> + AsMut<[StoreRef]>>
         for (ref_index, store_ref) in plan.as_mut().iter_mut().enumerate() {
             if let Some(candidate) = mutually_selected_candidate(&candidates, (plan_index, ref_index), &store_ref.name)
             {
+                if complete_sql_inventory(&candidate.config) {
+                    validate_config_objects(&store_ref.name, &candidate.config, &candidate.config)?;
+                }
                 store_ref.config.clone_from(&candidate.config);
                 promoted.insert((plan_index, ref_index));
             }
@@ -699,8 +705,9 @@ pub fn validate_sql_namespace_collisions<P: AsRef<[StoreRef]>>(
 /// Check cross-store SQL namespace collisions using the server's existing scope.
 ///
 /// Unknown factories and incomplete SQL inventories are left to backend/pipeline
-/// validation. Single-store collision checks remain part of combined promotion,
-/// not an additional validation pass over every raw reference.
+/// validation. Single-store collision checks run when a combined pairing is
+/// uniquely selected for promotion, not during speculative candidate
+/// enumeration and not as an additional pass over every raw reference.
 ///
 /// # Errors
 ///
@@ -1059,6 +1066,51 @@ mod tests {
             coalesce_compatible_filter_refs(&mut plans, &factories())
                 .expect("valid refs")
                 .is_empty()
+        );
+    }
+
+    #[cfg(feature = "openai-conversations")]
+    #[test]
+    fn unselected_pair_schema_collision_does_not_reject_ambiguous_plans() {
+        // Two Responses tables share one Conversations declaration. Naming
+        // items_table like responses_a collides only in that speculative pair;
+        // ambiguity must keep every reference unpromoted instead of failing.
+        let mut responses_a = reference(DEFAULT_STORE_NAME, "sqlite::memory:");
+        responses_a.config["responses_table"] = json!("responses_a");
+        responses_a.config["conversations_table"] = json!("conversations");
+        let mut responses_b = reference(DEFAULT_STORE_NAME, "sqlite::memory:");
+        responses_b.config["responses_table"] = json!("responses_b");
+        responses_b.config["conversations_table"] = json!("conversations");
+        let mut conversation = reference(CONVERSATIONS_STORE_NAME, "sqlite::memory:");
+        conversation.config["conversations_table"] = json!("conversations");
+        conversation.config["items_table"] = json!("responses_a");
+        let mut plans = vec![vec![responses_a, conversation.clone()], vec![responses_b, conversation]];
+
+        let promoted = coalesce_compatible_filter_refs(&mut plans, &factories()).expect("ambiguous plans");
+        assert!(
+            promoted.is_empty(),
+            "colliding speculative pair must not uniquely select"
+        );
+        assert_ne!(plans[0][0].config.get("items_table"), Some(&json!("responses_a")));
+        assert_ne!(plans[1][0].config.get("items_table"), Some(&json!("responses_a")));
+    }
+
+    #[cfg(feature = "openai-conversations")]
+    #[test]
+    fn selected_pair_schema_collision_still_rejects() {
+        let mut response = reference(DEFAULT_STORE_NAME, "sqlite::memory:");
+        response.config["responses_table"] = json!("responses_a");
+        response.config["conversations_table"] = json!("conversations");
+        let mut conversation = reference(CONVERSATIONS_STORE_NAME, "sqlite::memory:");
+        conversation.config["conversations_table"] = json!("conversations");
+        conversation.config["items_table"] = json!("responses_a");
+        let mut plans = vec![vec![response, conversation]];
+
+        let error = coalesce_compatible_filter_refs(&mut plans, &factories())
+            .expect_err("uniquely selected colliding pair must fail");
+        assert!(
+            error.to_string().contains("responses_table collides with items_table"),
+            "collision owners: {error}"
         );
     }
 

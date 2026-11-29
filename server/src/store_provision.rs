@@ -1938,6 +1938,55 @@ filter_chains:
     }
 
     #[cfg(feature = "openai-conversations")]
+    #[test]
+    fn ambiguous_private_memory_tolerates_unselected_pair_collision() {
+        // items_table named like responses_a collides only inside the
+        // responses_a×conversations speculative union. Ambiguous private-memory
+        // listeners must still validate with separate store identities.
+        #[cfg(feature = "store-sqlite")]
+        let backend_id = "sqlite";
+        #[cfg(all(not(feature = "store-sqlite"), feature = "store-postgres"))]
+        let backend_id = "postgres";
+        let factory: Arc<dyn StoreBackendFactory> = Arc::new(TableAwareFactory {
+            backend_id,
+            builds: Arc::new(AtomicUsize::new(0)),
+            retires: Arc::new(AtomicUsize::new(0)),
+        });
+        let mut config = ambiguous_combined_config();
+        let conversations = config
+            .filter_chains
+            .iter_mut()
+            .find(|chain| chain.name == "conversations")
+            .and_then(|chain| chain.filters.first_mut())
+            .expect("Conversations filter");
+        let items_table = conversations
+            .config
+            .as_mapping_mut()
+            .and_then(|mapping| mapping.get_mut(serde_yaml::Value::String("items_table".to_owned())))
+            .expect("items table config");
+        *items_table = serde_yaml::Value::String("responses_a".to_owned());
+
+        let mut plans = build_listener_store_plans(&config).expect("listener store plans");
+        validate_and_deduplicate_refs(&mut plans, &[factory], None, None)
+            .expect("unselected pair collision must not reject ambiguous stores");
+
+        let first = plans.first().expect("first listener");
+        let second = plans.get(1).expect("second listener");
+        assert_eq!(
+            first.refs.get(1).map(|r| &r.config),
+            second.refs.get(1).map(|r| &r.config)
+        );
+        assert_ne!(
+            first.refs.first().map(|r| &r.config),
+            first.refs.get(1).map(|r| &r.config)
+        );
+        assert_ne!(
+            second.refs.first().map(|r| &r.config),
+            second.refs.get(1).map(|r| &r.config)
+        );
+    }
+
+    #[cfg(feature = "openai-conversations")]
     fn assert_sql_namespace_collisions_are_rejected(mut config: Config) {
         let conversations = config
             .filter_chains
