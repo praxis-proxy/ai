@@ -13,8 +13,8 @@
 //! - A closed vocabulary (`method` from [`McpMethod`], `transport_status`
 //!   from HTTP status classification, `error_code` from JSON-RPC error
 //!   codes), or
-//! - Bounded configuration (`tool` from the upstream catalog, `cluster`
-//!   from proxy config).
+//! - Bounded configuration (`tool` from request payloads with first-come
+//!   admission capped at [`MAX_TOOL_LABELS`], `cluster` from proxy config).
 //!
 //! Tool names are additionally capped at [`MAX_TOOL_LABELS`] distinct
 //! values per process lifetime — values arriving after the cap are labeled
