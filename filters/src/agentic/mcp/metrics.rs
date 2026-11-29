@@ -94,10 +94,10 @@ pub(crate) struct McpMetricsState {
 
 /// Upper bound on distinct `tool` label values admitted per process.
 ///
-/// Tool names originate from the configured upstream catalog and are
-/// inherently bounded by configuration, but a misconfigured or malicious
-/// client could send arbitrary tool names before the router rejects
-/// them. This cap keeps the Prometheus registry bounded regardless.
+/// Tool names are user-supplied strings extracted from JSON-RPC
+/// `params.name`. A misconfigured or malicious client could send
+/// arbitrary tool names, so this cap keeps the Prometheus registry
+/// bounded regardless of what appears in the request payload.
 /// The MCP Gateway design targets ~100 tools per tenant; 512 leaves
 /// generous headroom.
 pub(crate) const MAX_TOOL_LABELS: usize = 512;
@@ -189,19 +189,23 @@ fn tool_label(tool: &str) -> String {
 
 /// Recognized MCP methods. Anything else is mapped to `"other"`.
 const KNOWN_METHODS: &[&str] = &[
-    "tools/call",
-    "tools/list",
+    "completion/complete",
     "initialize",
-    "notifications/initialized",
-    "ping",
     "logging/setLevel",
+    "notifications/cancelled",
+    "notifications/initialized",
+    "notifications/progress",
+    "notifications/prompts/list_changed",
+    "notifications/resources/list_changed",
+    "notifications/tools/list_changed",
+    "ping",
+    "prompts/get",
+    "prompts/list",
     "resources/list",
     "resources/read",
-    "prompts/list",
-    "prompts/get",
-    "completion/complete",
-    "notifications/cancelled",
-    "notifications/progress",
+    "server/discover",
+    "tools/call",
+    "tools/list",
 ];
 
 /// Map an MCP method to a bounded label value.
@@ -213,17 +217,18 @@ fn sanitize_method(method: &str) -> &str {
     }
 }
 
+/// Recognized MCP specification versions. When a new spec is published,
+/// add one entry here — no regex or pattern matching needed.
+const KNOWN_PROTOCOL_VERSIONS: &[&str] = &[
+    "2024-11-05",
+    "2025-03-26",
+    "2025-06-18",
+];
+
 /// Map a protocol version to a bounded label value.
 /// Accepts recognized version strings; everything else becomes `"unknown"`.
 fn sanitize_protocol_version(pv: &str) -> &str {
-    // Accept ISO-date-shaped versions (e.g. "2024-11-05", "2025-11-25")
-    // and the literal "unknown".
-    if pv == "unknown"
-        || (pv.len() == 10
-            && pv.as_bytes().get(4) == Some(&b'-')
-            && pv.as_bytes().get(7) == Some(&b'-')
-            && pv.bytes().filter(|b| b.is_ascii_digit()).count() == 8)
-    {
+    if KNOWN_PROTOCOL_VERSIONS.contains(&pv) {
         pv
     } else {
         "unknown"
@@ -333,9 +338,9 @@ mod tests {
         let snapshotter = recorder.snapshotter();
 
         metrics::with_local_recorder(&recorder, || {
-            record_mcp_request("tools/call", "2025-11-25");
-            record_mcp_request("tools/call", "2025-11-25");
-            record_mcp_request("tools/list", "2026-07-28");
+            record_mcp_request("tools/call", "2024-11-05");
+            record_mcp_request("tools/call", "2024-11-05");
+            record_mcp_request("tools/list", "2025-03-26");
         });
 
         let snap = snapshotter.snapshot().into_vec();
@@ -355,8 +360,8 @@ mod tests {
                 .sum()
         };
 
-        assert_eq!(total("tools/call", "2025-11-25"), 2);
-        assert_eq!(total("tools/list", "2026-07-28"), 1);
+        assert_eq!(total("tools/call", "2024-11-05"), 2);
+        assert_eq!(total("tools/list", "2025-03-26"), 1);
     }
 
     #[test]
@@ -459,12 +464,15 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_protocol_version_rejects_garbage() {
-        assert_eq!(sanitize_protocol_version("2025-11-25"), "2025-11-25");
+    fn sanitize_protocol_version_allowlist() {
+        assert_eq!(sanitize_protocol_version("2024-11-05"), "2024-11-05");
+        assert_eq!(sanitize_protocol_version("2025-03-26"), "2025-03-26");
+        assert_eq!(sanitize_protocol_version("2025-06-18"), "2025-06-18");
         assert_eq!(sanitize_protocol_version("unknown"), "unknown");
         assert_eq!(sanitize_protocol_version("evil"), "unknown");
         assert_eq!(sanitize_protocol_version(""), "unknown");
         assert_eq!(sanitize_protocol_version("99999-99-99"), "unknown");
+        assert_eq!(sanitize_protocol_version("2025-11-25"), "unknown");
     }
 
     #[test]
