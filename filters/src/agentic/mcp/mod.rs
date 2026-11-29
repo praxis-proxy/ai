@@ -259,7 +259,7 @@ impl HttpFilter for McpFilter {
             let is_error = ctx
                 .response_header
                 .as_ref()
-                .map_or(false, |r| r.status.as_u16() >= 400);
+                .map_or(true, |r| r.status.as_u16() >= 400);
             let transport_status = if is_error { "error" } else { "ok" };
 
             record_tool_call_completed(tool, cluster, transport_status, duration_seconds);
