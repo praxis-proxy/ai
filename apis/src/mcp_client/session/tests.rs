@@ -1321,12 +1321,19 @@ async fn buffering_chain_times_out_on_a_server_waiting_for_its_pong() {
     let script = PingScript::waiting(vec![ping(&serde_json::json!(1))]);
     let (result, received) = initialize_pinged(buffering_client(1 << 20), script, Duration::from_millis(500)).await;
 
-    // The buffered response head never arrives, so the executor ends the
-    // exchange at its deadline with a synthesized 504, as before this change.
-    assert_eq!(
-        result,
-        Err(McpInitializeError::from(McpSessionError::Rejected { status: 504 })),
-        "the stream never ends"
+    // The buffered response head never arrives. The outer `within` deadline
+    // yields Timeout; a synthesized 504 response head from the executor can
+    // also win the race via `accept_initialize_head` (that `?` does not run
+    // `past_deadline`), so either shape means the stream never completed.
+    assert!(
+        matches!(
+            &result,
+            Err(McpInitializeError {
+                error: McpSessionError::Timeout | McpSessionError::Rejected { status: 504 },
+                issued_session: None,
+            })
+        ),
+        "the stream never ends: {result:?}"
     );
     assert!(
         answers(&received).is_empty(),

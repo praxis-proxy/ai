@@ -105,16 +105,16 @@ impl AiOperationFilter {
     /// Overwrite the configured routing headers with proxy-owned values.
     ///
     /// Uses set rather than append semantics so a client-supplied value of the
-    /// same name cannot survive alongside the classifier's own.
+    /// same name cannot survive alongside the classifier's own. Registry
+    /// protocol and operation IDs are `'static` literals, so the header values
+    /// keep that backing storage instead of copying on every match.
     fn set_routing_headers(&self, ctx: &mut HttpFilterContext<'_>, matched: AiOperationMatch) {
-        if let Some(name) = &self.config.application_protocol_header
-            && let Ok(value) = http::HeaderValue::from_str(matched.application_protocol.as_str())
-        {
+        if let Some(name) = &self.config.application_protocol_header {
+            let value = static_routing_header_value(matched.application_protocol.as_str());
             ctx.request_headers_to_set.push((name.clone(), value));
         }
-        if let Some(name) = &self.config.operation_header
-            && let Ok(value) = http::HeaderValue::from_str(matched.operation_id)
-        {
+        if let Some(name) = &self.config.operation_header {
+            let value = static_routing_header_value(matched.operation_id);
             ctx.request_headers_to_set.push((name.clone(), value));
         }
     }
@@ -262,6 +262,14 @@ fn install_error_formatter(ctx: &mut HttpFilterContext<'_>, protocol: Applicatio
         );
         ctx.extensions.insert(ErrorResponseFormatterHandle::new(formatter));
     }
+}
+
+/// Build a routing header value that reuses a registry `&'static str`.
+///
+/// Protocol and operation IDs are compile-time literals. `from_static` keeps
+/// that backing storage; `from_str` would copy the same bytes on every match.
+fn static_routing_header_value(value: &'static str) -> http::HeaderValue {
+    http::HeaderValue::from_static(value)
 }
 
 /// Publish a match as request extensions, metadata, and filter results.
