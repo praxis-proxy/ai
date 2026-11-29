@@ -64,7 +64,7 @@ surface section. These facts change what a cell means in a given deployment.
 | Content-filter / safety signal reaches the client | `lossy` | `translated` | `translated` | [`gap`](#known-gaps) | `translated` |
 | Token usage accounting | [`gap`](#known-gaps) | `lossy` | `translated` | `passthrough` | `lossy` |
 | Prompt-cache token accounting | `lossy` | `translated` | `translated` | `passthrough` | [`gap`](#known-gaps) |
-| Reasoning / thinking content | `lossy` | `rejected` | `rejected` | `passthrough` | [`gap`](#known-gaps) |
+| Reasoning / thinking content | `lossy` | `rejected` | `rejected` | `passthrough` | `lossy` |
 | Request-side thinking / prompt-cache controls | `rejected` | `translated` | `rejected` | `passthrough` | `rejected` |
 | Stop sequences | `lossy` | `n/a` | `translated` | `passthrough` | `translated` |
 | Sampling parameters | `lossy` | `translated` | `lossy` | `passthrough` | `translated` |
@@ -111,7 +111,6 @@ defects, not support levels.
 | CC -> Azure | Oversized request body | See the shared oversized-body gap below. | https://github.com/praxis-proxy/praxis/issues/1564 |
 | CC -> Bedrock | Multi-turn history | Roles and tool results translate correctly and client tool_call ids round-trip. But with no per-message allowlist, messages[].name, refusal, annotations and the deprecated function_call are never read and silently discarded, and a non-"function" tool_call type is accepted and emitted as a toolUse. An assistant turn with no content gets a synthetic empty-string block. | https://github.com/praxis-proxy/ai/issues/2053 |
 | CC -> Bedrock | Prompt-cache token accounting | cacheReadInputTokens and cacheWriteInputTokens are discarded. | https://github.com/praxis-proxy/ai/issues/2054 |
-| CC -> Bedrock | Reasoning / thinking content | Finite single-member object reasoningContent and streaming object reasoningContent are omitted while adjacent answer text is preserved; finite empty or multi-member reasoning unions are rejected. Streaming citation, toolResult and image deltas take the same path and vanish silently. | https://github.com/praxis-proxy/ai/issues/2055 |
 | CC -> Bedrock | Oversized request body | See the shared oversized-body gap below. | https://github.com/praxis-proxy/praxis/issues/1564 |
 
 ## Surfaces
@@ -276,13 +275,13 @@ defects, not support levels.
 | Parallel tool calls | `rejected` |  | `apis/src/bedrock/converse/request.rs:142-145; apis/src/bedrock/converse/request.rs:218` |
 | Provider-hosted tools (web search, file search, MCP, code interpreter) | `rejected` |  | `apis/src/bedrock/converse/request.rs:674-685` |
 | Structured output / JSON schema | `rejected` | response_format json_object and json_schema are rejected 400 — a translator limitation. Converse supports structured output through outputConfig.textFormat. | `apis/src/bedrock/converse/request.rs:141-146; apis/src/bedrock/converse/request.rs:217` |
-| Streaming | `translated` |  | `apis/src/bedrock/converse/response.rs:315-340; apis/src/bedrock/converse/response.rs:346-510` |
+| Streaming | `translated` |  | `apis/src/bedrock/converse/response.rs:369-401; apis/src/bedrock/converse/response.rs:404-618` |
 | Streaming terminates correctly | `translated` | [DONE] is appended only on a clean end of stream; truncation and decode failures become in-band SSE error frames instead. | `apis/src/bedrock/converse/mod.rs:414-434` |
-| Mid-stream upstream failure is surfaced | `translated` | Exception and truncated frames become an in-band SSE error frame with a typed code and no [DONE]. | `apis/src/bedrock/converse/mod.rs:414-430; apis/src/bedrock/converse/mod.rs:453-509; apis/src/bedrock/converse/response.rs:543-601` |
-| Content-filter / safety signal reaches the client | `translated` | content_filtered and guardrail_intervened both map to content_filter. An unknown stopReason fails the response instead of defaulting to stop. | `apis/src/bedrock/converse/response.rs:70-95; apis/src/bedrock/converse/response.rs:122-127` |
-| Token usage accounting | `lossy` | Missing token fields default to 0 rather than erroring. | `apis/src/bedrock/converse/response.rs:250-269` |
-| Prompt-cache token accounting | `gap` | cacheReadInputTokens and cacheWriteInputTokens are discarded. | `apis/src/bedrock/converse/response.rs:250-269` |
-| Reasoning / thinking content | `gap` | Finite single-member object reasoningContent and streaming object reasoningContent are omitted while adjacent answer text is preserved; finite empty or multi-member reasoning unions are rejected. Streaming citation, toolResult and image deltas take the same path and vanish silently. | `apis/src/bedrock/converse/response.rs:162-222; apis/src/bedrock/converse/response.rs:470-477` |
+| Mid-stream upstream failure is surfaced | `translated` | Exception and truncated frames become an in-band SSE error frame with a typed code and no [DONE]. | `apis/src/bedrock/converse/mod.rs:414-430; apis/src/bedrock/converse/mod.rs:453-509; apis/src/bedrock/converse/response.rs:620-674` |
+| Content-filter / safety signal reaches the client | `translated` | content_filtered and guardrail_intervened both map to content_filter. An unknown stopReason fails the response instead of defaulting to stop. | `apis/src/bedrock/converse/response.rs:67-104; apis/src/bedrock/converse/response.rs:134-140` |
+| Token usage accounting | `lossy` | Missing token fields default to 0 rather than erroring. | `apis/src/bedrock/converse/response.rs:310-330` |
+| Prompt-cache token accounting | `gap` | cacheReadInputTokens and cacheWriteInputTokens are discarded. | `apis/src/bedrock/converse/response.rs:310-330` |
+| Reasoning / thinking content | `lossy` | Reasoning text is surfaced in the vLLM `reasoning` field on both the finite message and streaming deltas. Lossy because reasoning signatures and redactedContent have no Chat Completions field and are omitted, so extended-thinking tool loops cannot be replayed to Bedrock. Malformed or unknown reasoningContent variants are rejected. Citation, toolResult and image content is rejected on both paths: the finite response returns 500 and the stream ends with an in-band error frame. | `apis/src/bedrock/converse/response.rs:150-158; apis/src/bedrock/converse/response.rs:177-283; apis/src/bedrock/converse/response.rs:473-559` |
 | Request-side thinking / prompt-cache controls | `rejected` | reasoning_effort (even at OpenAI's default "medium") and prompt_cache_key are outside the allowlist and rejected 400. | `apis/src/bedrock/converse/request.rs:141-167` |
 | Stop sequences | `translated` |  | `apis/src/bedrock/converse/request.rs:611-625` |
 | Sampling parameters | `translated` | temperature, top_p and max_tokens translate with type validation. seed, user and top_logprobs are rejected 400. | `apis/src/bedrock/converse/request.rs:141-167; apis/src/bedrock/converse/request.rs:211-224; apis/src/bedrock/converse/request.rs:585-609` |

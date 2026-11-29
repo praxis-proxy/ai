@@ -90,15 +90,30 @@ def _eventstream_string_header(name: str, value: str) -> bytes:
 def _stream_body() -> bytes:
     events = [
         ("messageStart", {"role": "assistant"}),
-        ("contentBlockStart", {"contentBlockIndex": 0, "start": {}}),
         (
             "contentBlockDelta",
             {
                 "contentBlockIndex": 0,
-                "delta": {"text": "Paris is the capital of France."},
+                "delta": {"reasoningContent": {"text": "Thinking"}},
+            },
+        ),
+        (
+            "contentBlockDelta",
+            {
+                "contentBlockIndex": 0,
+                "delta": {"reasoningContent": {"signature": "opaque"}},
             },
         ),
         ("contentBlockStop", {"contentBlockIndex": 0}),
+        ("contentBlockStart", {"contentBlockIndex": 1, "start": {}}),
+        (
+            "contentBlockDelta",
+            {
+                "contentBlockIndex": 1,
+                "delta": {"text": "Paris is the capital of France."},
+            },
+        ),
+        ("contentBlockStop", {"contentBlockIndex": 1}),
         ("messageStop", {"stopReason": "end_turn"}),
         (
             "metadata",
@@ -145,7 +160,10 @@ class BedrockSimulatorHandler(BaseHTTPRequestHandler):
                         "content": [
                             {
                                 "reasoningContent": {
-                                    "reasoningText": {"text": "Thinking"}
+                                    "reasoningText": {
+                                        "text": "Thinking",
+                                        "signature": "opaque",
+                                    }
                                 }
                             },
                             {"text": "Paris is the capital of France."},
@@ -263,6 +281,7 @@ def test_finite_chat_completion(openai_client: OpenAI) -> None:
     assert response.object == "chat.completion"
     assert response.model == MODEL
     assert response.choices[0].message.content == "Paris is the capital of France."
+    assert getattr(response.choices[0].message, "reasoning", None) == "Thinking"
     assert response.choices[0].finish_reason == "stop"
     assert response.usage is not None
     assert response.usage.total_tokens == 19
@@ -279,8 +298,14 @@ def test_streaming_chat_completion(openai_client: OpenAI) -> None:
 
     text = "".join(chunk.choices[0].delta.content or "" for chunk in chunks if chunk.choices)
     finish_reasons = [chunk.choices[0].finish_reason for chunk in chunks if chunk.choices]
+    reasoning = "".join(
+        getattr(chunk.choices[0].delta, "reasoning", None) or ""
+        for chunk in chunks
+        if chunk.choices
+    )
     usage = [chunk.usage for chunk in chunks if chunk.usage is not None]
     assert text == "Paris is the capital of France."
+    assert reasoning == "Thinking"
     assert "stop" in finish_reasons
     assert usage[-1].total_tokens == 19
 

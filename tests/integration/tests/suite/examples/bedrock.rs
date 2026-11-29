@@ -13,7 +13,7 @@ use praxis_test_utils::{
 // Tests
 // -----------------------------------------------------------------------------
 
-fn assert_bedrock_converse_response(content: &[serde_json::Value]) {
+fn assert_bedrock_converse_response(content: &[serde_json::Value]) -> serde_json::Value {
     let bedrock_response = serde_json::json!({
         "output": {
             "message": {
@@ -74,17 +74,26 @@ fn assert_bedrock_converse_response(content: &[serde_json::Value]) {
         upstream.get("model").is_none(),
         "Bedrock Converse carries the model in the request path, not the body"
     );
+    response
 }
 
 #[test]
 fn bedrock_converse_translates_plain_text_end_to_end() {
-    assert_bedrock_converse_response(&[serde_json::json!({"text": "Paris is the capital of France."})]);
+    let response = assert_bedrock_converse_response(&[serde_json::json!({"text": "Paris is the capital of France."})]);
+    assert!(
+        response["choices"][0]["message"].get("reasoning").is_none(),
+        "a response without reasoning must not gain a reasoning field"
+    );
 }
 
 #[test]
-fn bedrock_converse_preserves_answer_beside_reasoning_end_to_end() {
-    assert_bedrock_converse_response(&[
-        serde_json::json!({"reasoningContent": {"reasoningText": {"text": "Thinking"}}}),
+fn bedrock_converse_surfaces_reasoning_beside_answer_end_to_end() {
+    let response = assert_bedrock_converse_response(&[
+        serde_json::json!({"reasoningContent": {"reasoningText": {"text": "Thinking", "signature": "opaque"}}}),
         serde_json::json!({"text": "Paris is the capital of France."}),
     ]);
+    assert_eq!(
+        response["choices"][0]["message"]["reasoning"], "Thinking",
+        "Bedrock reasoning text should reach the caller in the vLLM reasoning field"
+    );
 }

@@ -14,7 +14,7 @@
 //! ──────────────────────────────     ────────────────────────────────────────
 //! output.message.content[].text  →  choices[0].message.content
 //! output.message.content[].toolUse → choices[0].message.tool_calls[]
-//! output.message.content[].reasoningContent → omitted (see #2055)
+//! output.message.content[].reasoningContent → choices[0].message.reasoning
 //! stopReason                     →  choices[0].finish_reason
 //! usage.inputTokens              →  usage.prompt_tokens
 //! usage.outputTokens             →  usage.completion_tokens
@@ -33,11 +33,19 @@
 //! ```text
 //! messageStart       → delta with role:"assistant"
 //! contentBlockStart  → ignored (signals start of a block, no text yet)
-//! contentBlockDelta  → delta with content text  OR  partial tool arguments
+//! contentBlockDelta  → delta with content text, reasoning text, OR partial
+//!                      tool arguments
 //! contentBlockStop   → ignored (block is complete)
 //! messageStop        → delta with finish_reason
 //! metadata           → usage chunk
 //! ```
+//!
+//! ## Reasoning and unrepresentable content
+//!
+//! Both paths surface reasoning text in the vLLM `reasoning` field. Reasoning
+//! signatures and redacted reasoning are continuation metadata with no Chat
+//! Completions field, so both paths omit them. Citations, tool results, and
+//! images fail the response on both paths.
 
 use serde::Serialize;
 use serde_json::Value;
@@ -117,7 +125,11 @@ pub(crate) fn transform_response(body: &[u8], model: &str, id: &str) -> Result<V
         .and_then(|o| o.get("message"))
         .ok_or("missing required field `output.message`")?;
 
-    let (content, tool_calls) = extract_message_content(message)?;
+    let MessageContent {
+        content,
+        reasoning,
+        tool_calls,
+    } = extract_message_content(message)?;
 
     // --- Finish reason ---
     let stop_reason = obj
@@ -136,10 +148,13 @@ pub(crate) fn transform_response(body: &[u8], model: &str, id: &str) -> Result<V
         "content": content,
         "refusal": null
     });
-    if !tool_calls.is_empty()
-        && let Some(obj) = message_obj.as_object_mut()
-    {
-        obj.insert("tool_calls".to_owned(), Value::Array(tool_calls));
+    if let Some(obj) = message_obj.as_object_mut() {
+        if let Some(reasoning) = reasoning {
+            obj.insert("reasoning".to_owned(), Value::String(reasoning));
+        }
+        if !tool_calls.is_empty() {
+            obj.insert("tool_calls".to_owned(), Value::Array(tool_calls));
+        }
     }
 
     let response = serde_json::json!({
@@ -159,42 +174,61 @@ pub(crate) fn transform_response(body: &[u8], model: &str, id: &str) -> Result<V
     serde_json::to_vec(&response).map_err(|e| format!("serialization failed: {e}"))
 }
 
-/// Extract the text `content` string and `tool_calls` array from a Bedrock
+/// Chat Completions message fields projected from a Bedrock `output.message`.
+struct MessageContent {
+    /// Concatenated text blocks, or `null` when the message has none.
+    content: Value,
+    /// Concatenated reasoning text, when the message carries any.
+    reasoning: Option<String>,
+    /// One `tool_call` entry per toolUse block.
+    tool_calls: Vec<Value>,
+}
+
+/// Collected borrowed parts while walking Bedrock content blocks.
+#[derive(Default)]
+struct ContentParts<'a> {
+    /// Text block strings in response order.
+    text: Vec<&'a str>,
+    /// Reasoning text strings in response order.
+    reasoning: Vec<&'a str>,
+    /// Translated tool calls in response order.
+    tool_calls: Vec<Value>,
+}
+
+/// Extract the text `content`, `reasoning`, and `tool_calls` from a Bedrock
 /// `output.message` object.
 ///
 /// A single Bedrock message may contain multiple content blocks of mixed
-/// types; text blocks are concatenated, toolUse blocks become individual
-/// `tool_call` objects, and reasoningContent blocks are omitted because Chat
-/// Completions has no corresponding response field. Issue #2055 owns a shared
-/// finite and streaming representation policy for omitted Bedrock variants.
-fn extract_message_content(message: &Value) -> Result<(Value, Vec<Value>), String> {
+/// types; text blocks are concatenated, reasoning text is concatenated into
+/// the vLLM `reasoning` field, and toolUse blocks become individual
+/// `tool_call` objects.
+fn extract_message_content(message: &Value) -> Result<MessageContent, String> {
     let content_arr = message
         .get("content")
         .and_then(Value::as_array)
         .ok_or("missing required field `output.message.content`")?;
 
-    let mut text_parts: Vec<&str> = Vec::new();
-    let mut tool_calls: Vec<Value> = Vec::new();
-
+    let mut parts = ContentParts::default();
     for block in content_arr {
-        extract_content_block(block, &mut text_parts, &mut tool_calls)?;
+        extract_content_block(block, &mut parts)?;
     }
 
-    let content = if text_parts.is_empty() {
+    let content = if parts.text.is_empty() {
         Value::Null
     } else {
-        Value::String(text_parts.join(""))
+        Value::String(parts.text.join(""))
     };
+    let reasoning = (!parts.reasoning.is_empty()).then(|| parts.reasoning.join(""));
 
-    Ok((content, tool_calls))
+    Ok(MessageContent {
+        content,
+        reasoning,
+        tool_calls: parts.tool_calls,
+    })
 }
 
 /// Validate and project one Bedrock content-block union variant.
-fn extract_content_block<'a>(
-    block: &'a Value,
-    text_parts: &mut Vec<&'a str>,
-    tool_calls: &mut Vec<Value>,
-) -> Result<(), String> {
+fn extract_content_block<'a>(block: &'a Value, parts: &mut ContentParts<'a>) -> Result<(), String> {
     let block = block
         .as_object()
         .ok_or("Bedrock response content block must be an object")?;
@@ -203,25 +237,49 @@ fn extract_content_block<'a>(
     }
 
     match block.iter().next() {
-        Some((variant, Value::String(text))) if variant == "text" => text_parts.push(text),
+        Some((variant, Value::String(text))) if variant == "text" => parts.text.push(text),
         Some((variant, tool_use)) if variant == "toolUse" => {
-            tool_calls.push(translate_tool_use_block(tool_use)?);
+            parts.tool_calls.push(translate_tool_use_block(tool_use)?);
         },
-        Some((variant, Value::Object(reasoning))) if variant == "reasoningContent" => {
-            if reasoning.len() != 1 {
-                return Err("Bedrock reasoningContent block must contain exactly one union variant".to_owned());
+        Some((variant, reasoning)) if variant == "reasoningContent" => {
+            if let Some(text) = extract_reasoning_block(reasoning)? {
+                parts.reasoning.push(text);
             }
-            debug!(
-                reasoning_field_count = reasoning.len(),
-                "omitting Bedrock reasoning content from finite Chat Completions response"
-            );
-        },
-        Some((variant, _)) if variant == "reasoningContent" => {
-            return Err("Bedrock reasoningContent block must be an object".to_owned());
         },
         Some(_) | None => return Err("unsupported Bedrock response content block".to_owned()),
     }
     Ok(())
+}
+
+/// Validate one finite `reasoningContent` union and return its reasoning text.
+///
+/// `reasoningText.signature` and `redactedContent` are continuation metadata
+/// with no Chat Completions field, so they are omitted.
+fn extract_reasoning_block(reasoning: &Value) -> Result<Option<&str>, String> {
+    let reasoning = reasoning
+        .as_object()
+        .ok_or("Bedrock reasoningContent block must be an object")?;
+    if reasoning.len() != 1 {
+        return Err("Bedrock reasoningContent block must contain exactly one union variant".to_owned());
+    }
+
+    match reasoning.iter().next() {
+        Some((variant, Value::Object(block))) if variant == "reasoningText" => {
+            let text = block
+                .get("text")
+                .and_then(Value::as_str)
+                .ok_or("Bedrock reasoningText block is missing string `text`")?;
+            if block.contains_key("signature") {
+                debug!("omitting Bedrock reasoning signature from finite Chat Completions response");
+            }
+            Ok(Some(text))
+        },
+        Some((variant, Value::String(_))) if variant == "redactedContent" => {
+            debug!("omitting Bedrock redacted reasoning from finite Chat Completions response");
+            Ok(None)
+        },
+        Some(_) | None => Err("unsupported Bedrock reasoningContent variant".to_owned()),
+    }
 }
 
 /// Convert a Bedrock `toolUse` content block to an OpenAI `tool_calls` entry.
@@ -412,10 +470,10 @@ fn translate_content_block_start(
     )
 }
 
-/// `contentBlockDelta` → emit text delta or accumulated tool-call arguments.
+/// `contentBlockDelta` → emit text, reasoning, or tool-call argument deltas.
 #[expect(
     clippy::too_many_lines,
-    reason = "validates the Bedrock delta union, translates supported variants, and preserves valid unexposed variants"
+    reason = "validates the Bedrock delta union and translates or rejects each variant"
 )]
 fn translate_content_block_delta(
     msg: &EventStreamMessage,
@@ -429,58 +487,75 @@ fn translate_content_block_delta(
         .get("delta")
         .and_then(Value::as_object)
         .ok_or("contentBlockDelta payload is missing object `delta`")?;
+    if delta.len() != 1 {
+        return Err("contentBlockDelta delta must contain exactly one union variant".to_owned());
+    }
+    let context = ChunkContext {
+        created: state.created,
+        id,
+        model,
+    };
 
-    if let Some(text) = delta.get("text").and_then(Value::as_str) {
-        // Text delta.
-        return chunk_bytes(
-            ChunkContext {
-                created: state.created,
-                id,
-                model,
-            },
-            serde_json::json!({"content": text}),
-            None::<&str>,
-            None,
-        );
+    match delta.iter().next() {
+        Some((variant, Value::String(text))) if variant == "text" => {
+            chunk_bytes(context, serde_json::json!({"content": text}), None::<&str>, None)
+        },
+        Some((variant, tool_input)) if variant == "toolUse" => {
+            let partial_args = tool_input
+                .get("input")
+                .and_then(Value::as_str)
+                .ok_or("contentBlockDelta toolUse is missing string `input`")?;
+
+            // The index of the in-progress tool call is one before the counter
+            // (it was incremented in contentBlockStart).
+            let index = state.tool_call_index.saturating_sub(1);
+
+            chunk_bytes(
+                context,
+                serde_json::json!({}),
+                None::<&str>,
+                Some(vec![serde_json::json!({
+                    "index": index,
+                    "function": {"arguments": partial_args}
+                })]),
+            )
+        },
+        Some((variant, reasoning)) if variant == "reasoningContent" => {
+            let Some(text) = extract_reasoning_delta(reasoning)? else {
+                return Ok(None);
+            };
+            chunk_bytes(context, serde_json::json!({"reasoning": text}), None::<&str>, None)
+        },
+        Some((variant, _)) if ["citation", "toolResult", "image"].contains(&variant.as_str()) => Err(format!(
+            "contentBlockDelta variant `{variant}` has no Chat Completions representation"
+        )),
+        Some(_) | None => Err("contentBlockDelta payload contains no supported delta".to_owned()),
+    }
+}
+
+/// Validate one streaming `reasoningContent` delta union and return its text.
+///
+/// `signature` and `redactedContent` deltas are continuation metadata with no
+/// Chat Completions field, so they produce no client output.
+fn extract_reasoning_delta(reasoning: &Value) -> Result<Option<&str>, String> {
+    let reasoning = reasoning
+        .as_object()
+        .ok_or("contentBlockDelta reasoningContent must be an object")?;
+    if reasoning.len() != 1 {
+        return Err("contentBlockDelta reasoningContent must contain exactly one union variant".to_owned());
     }
 
-    if let Some(tool_input) = delta.get("toolUse") {
-        // Partial tool-call arguments string.
-        let partial_args = tool_input
-            .get("input")
-            .and_then(Value::as_str)
-            .ok_or("contentBlockDelta toolUse is missing string `input`")?;
-
-        // The index of the in-progress tool call is one before the counter
-        // (it was incremented in contentBlockStart).
-        let index = state.tool_call_index.saturating_sub(1);
-
-        return chunk_bytes(
-            ChunkContext {
-                created: state.created,
-                id,
-                model,
-            },
-            serde_json::json!({}),
-            None::<&str>,
-            Some(vec![serde_json::json!({
-                "index": index,
-                "function": {"arguments": partial_args}
-            })]),
-        );
+    match reasoning.iter().next() {
+        Some((variant, Value::String(text))) if variant == "text" => Ok(Some(text)),
+        Some((variant, Value::String(_))) if variant == "signature" || variant == "redactedContent" => {
+            debug!(
+                variant = variant.as_str(),
+                "omitting Bedrock reasoning metadata from streaming Chat Completions response"
+            );
+            Ok(None)
+        },
+        Some(_) | None => Err("unsupported Bedrock reasoningContent delta variant".to_owned()),
     }
-
-    // These are valid Bedrock union variants that Chat Completions cannot
-    // represent. Preserve the surrounding text stream instead of treating a
-    // recognized provider capability as malformed.
-    if ["reasoningContent", "citation", "toolResult", "image"]
-        .into_iter()
-        .any(|variant| delta.get(variant).is_some_and(Value::is_object))
-    {
-        return Ok(None);
-    }
-
-    Err("contentBlockDelta payload contains no supported delta".to_owned())
 }
 
 /// `messageStop` → emit `finish_reason` chunk.
@@ -702,7 +777,7 @@ mod tests {
     }
 
     #[test]
-    fn transform_response_preserves_text_beside_reasoning_content() {
+    fn transform_response_surfaces_reasoning_beside_text() {
         let bedrock = serde_json::json!({
             "output": {
                 "message": {
@@ -721,21 +796,26 @@ mod tests {
         let result: Value = serde_json::from_slice(&transform_response(&body, MODEL, ID).unwrap()).unwrap();
 
         assert_eq!(result["choices"][0]["message"]["content"], "2");
+        assert_eq!(
+            result["choices"][0]["message"]["reasoning"], "Thinking",
+            "reasoning text must surface in the vLLM reasoning field"
+        );
         assert_eq!(result["choices"][0]["finish_reason"], "stop");
         assert_eq!(result["usage"]["total_tokens"], 15);
     }
 
     #[test]
-    fn transform_response_preserves_text_and_tools_while_omitting_signed_reasoning() {
+    fn transform_response_surfaces_signed_reasoning_without_signature() {
         let bedrock = serde_json::json!({
             "output": {
                 "message": {
                     "content": [
                         {"text": "Before "},
                         {"reasoningContent": {
-                            "reasoningText": {"text": "Thinking", "signature": "opaque"}
+                            "reasoningText": {"text": "First. ", "signature": "opaque-signature"}
                         }},
                         {"text": "after."},
+                        {"reasoningContent": {"reasoningText": {"text": "Second."}}},
                         {"toolUse": {"toolUseId": "tc1", "name": "lookup", "input": {}}}
                     ]
                 }
@@ -743,19 +823,23 @@ mod tests {
             "stopReason": "tool_use"
         });
 
-        let result: Value =
-            serde_json::from_slice(&transform_response(bedrock.to_string().as_bytes(), MODEL, ID).unwrap()).unwrap();
+        let body = transform_response(bedrock.to_string().as_bytes(), MODEL, ID).unwrap();
+        let result: Value = serde_json::from_slice(&body).unwrap();
 
         assert_eq!(result["choices"][0]["message"]["content"], "Before after.");
+        assert_eq!(
+            result["choices"][0]["message"]["reasoning"], "First. Second.",
+            "reasoning blocks must concatenate in response order"
+        );
         assert_eq!(result["choices"][0]["message"]["tool_calls"][0]["id"], "tc1");
         assert!(
-            result["choices"][0]["message"].get("reasoning_content").is_none(),
-            "the signature cannot round-trip, so extended-thinking tool loops remain unsupported until #2055"
+            !String::from_utf8(body).unwrap().contains("opaque-signature"),
+            "Chat Completions has no field for the reasoning signature"
         );
     }
 
     #[test]
-    fn transform_response_preserves_text_beside_redacted_reasoning() {
+    fn transform_response_omits_redacted_reasoning() {
         let bedrock = serde_json::json!({
             "output": {"message": {"content": [
                 {"reasoningContent": {"redactedContent": "b3BhcXVl"}},
@@ -767,6 +851,10 @@ mod tests {
         let result: Value =
             serde_json::from_slice(&transform_response(bedrock.to_string().as_bytes(), MODEL, ID).unwrap()).unwrap();
         assert_eq!(result["choices"][0]["message"]["content"], "visible answer");
+        assert!(
+            result["choices"][0]["message"].get("reasoning").is_none(),
+            "redacted reasoning carries no readable text"
+        );
     }
 
     #[test]
@@ -782,28 +870,76 @@ mod tests {
             serde_json::from_slice(&transform_response(bedrock.to_string().as_bytes(), MODEL, ID).unwrap()).unwrap();
 
         assert!(result["choices"][0]["message"]["content"].is_null());
+        assert_eq!(result["choices"][0]["message"]["reasoning"], "Thinking");
         assert!(result["choices"][0]["message"].get("tool_calls").is_none());
     }
 
     #[test]
-    fn transform_response_omits_single_variant_reasoning_payloads() {
-        for reasoning in [
-            serde_json::json!({"reasoningText": "future shape"}),
-            serde_json::json!({"futureVariant": {"opaque": true}}),
+    fn transform_response_rejects_unsupported_reasoning_variants() {
+        let unsupported = "unsupported Bedrock reasoningContent variant";
+        let missing_text = "Bedrock reasoningText block is missing string `text`";
+        for (reasoning, expected) in [
+            (serde_json::json!({"reasoningText": "future shape"}), unsupported),
+            (serde_json::json!({"futureVariant": {"opaque": true}}), unsupported),
+            (serde_json::json!({"redactedContent": 7}), unsupported),
+            (serde_json::json!({"reasoningText": {"text": 7}}), missing_text),
+            (
+                serde_json::json!({"reasoningText": {"signature": "opaque"}}),
+                missing_text,
+            ),
         ] {
             let bedrock = serde_json::json!({
                 "output": {"message": {"content": [
                     {"reasoningContent": reasoning},
-                    {"text": "visible answer"}
+                    {"text": "must not survive unrepresented reasoning"}
                 ]}},
                 "stopReason": "end_turn"
             });
 
-            let result: Value =
-                serde_json::from_slice(&transform_response(bedrock.to_string().as_bytes(), MODEL, ID).unwrap())
-                    .unwrap();
-            assert_eq!(result["choices"][0]["message"]["content"], "visible answer");
+            let error = transform_response(bedrock.to_string().as_bytes(), MODEL, ID).unwrap_err();
+            assert_eq!(error, expected, "unexpected error for {reasoning}");
         }
+    }
+
+    #[test]
+    fn transform_response_rejects_unrepresentable_content_blocks() {
+        for block in [
+            serde_json::json!({"citationsContent": {"content": [], "citations": []}}),
+            serde_json::json!({"toolResult": {"toolUseId": "tc1", "content": []}}),
+            serde_json::json!({"image": {"format": "png", "source": {"bytes": "AA=="}}}),
+        ] {
+            let bedrock = serde_json::json!({
+                "output": {"message": {"content": [block, {"text": "must not survive"}]}},
+                "stopReason": "end_turn"
+            });
+
+            let error = transform_response(bedrock.to_string().as_bytes(), MODEL, ID).unwrap_err();
+            assert_eq!(error, "unsupported Bedrock response content block");
+        }
+    }
+
+    #[cfg(any(feature = "openai-responses", feature = "mcp-client"))]
+    #[test]
+    fn transform_response_reasoning_omission_logs_no_content() {
+        let marker = "PRAXIS-REASONING-MARKER-4c1e";
+        let bedrock = serde_json::json!({
+            "output": {"message": {"content": [
+                {"reasoningContent": {"reasoningText": {"text": marker, "signature": marker}}},
+                {"reasoningContent": {"redactedContent": marker}},
+                {"text": "answer"}
+            ]}},
+            "stopReason": "end_turn"
+        });
+
+        let logs = crate::test_utils::capture_log_output(|| {
+            transform_response(bedrock.to_string().as_bytes(), MODEL, ID).unwrap();
+        });
+
+        assert!(
+            logs.contains("signature"),
+            "signature omission should be logged: {logs}"
+        );
+        assert!(!logs.contains(marker), "reasoning content must not reach logs: {logs}");
     }
 
     #[test]
@@ -1114,15 +1250,155 @@ mod tests {
         assert!(result.is_none());
     }
 
+    // ── Streaming: contentBlockDelta (reasoning and unrepresentable) ──────
+
     #[test]
-    fn stream_valid_unexposed_delta_preserves_the_stream() {
+    fn stream_reasoning_delta_emits_reasoning() {
         let msg = decoded_msg(
             "contentBlockDelta",
             br#"{"contentBlockIndex":0,"delta":{"reasoningContent":{"text":"Thinking"}}}"#,
         );
         let mut state = StreamState::default();
-        let result = transform_stream_event(&msg, MODEL, ID, &mut state).unwrap();
-        assert!(result.is_none());
+        let bytes = transform_stream_event(&msg, MODEL, ID, &mut state).unwrap().unwrap();
+        let chunk: Value = serde_json::from_slice(&bytes).unwrap();
+
+        assert_eq!(
+            chunk["choices"][0]["delta"]["reasoning"], "Thinking",
+            "reasoning text must surface in the vLLM reasoning delta field"
+        );
+        assert!(chunk["choices"][0]["delta"].get("content").is_none());
+        assert!(chunk["choices"][0]["finish_reason"].is_null());
+    }
+
+    #[test]
+    fn stream_reasoning_metadata_deltas_produce_no_output() {
+        for payload in [
+            br#"{"contentBlockIndex":0,"delta":{"reasoningContent":{"signature":"opaque"}}}"#.as_slice(),
+            br#"{"contentBlockIndex":0,"delta":{"reasoningContent":{"redactedContent":"b3BhcXVl"}}}"#,
+        ] {
+            let msg = decoded_msg("contentBlockDelta", payload);
+            let mut state = StreamState::default();
+            let result = transform_stream_event(&msg, MODEL, ID, &mut state).unwrap();
+            assert!(result.is_none(), "continuation metadata has no Chat Completions field");
+        }
+    }
+
+    #[test]
+    fn stream_unrepresentable_deltas_are_rejected() {
+        for (variant, payload) in [
+            (
+                "citation",
+                br#"{"contentBlockIndex":0,"delta":{"citation":{"title":"doc","location":{}}}}"#.as_slice(),
+            ),
+            (
+                "toolResult",
+                br#"{"contentBlockIndex":0,"delta":{"toolResult":[{"text":"result"}]}}"#,
+            ),
+            ("image", br#"{"contentBlockIndex":0,"delta":{"image":{}}}"#),
+        ] {
+            let msg = decoded_msg("contentBlockDelta", payload);
+            let mut state = StreamState::default();
+            let error = transform_stream_event(&msg, MODEL, ID, &mut state).unwrap_err();
+            assert_eq!(
+                error,
+                format!("contentBlockDelta variant `{variant}` has no Chat Completions representation")
+            );
+        }
+    }
+
+    #[test]
+    fn stream_malformed_reasoning_deltas_are_rejected() {
+        for (payload, expected) in [
+            (
+                br#"{"delta":{"reasoningContent":"Thinking"}}"#.as_slice(),
+                "contentBlockDelta reasoningContent must be an object",
+            ),
+            (
+                br#"{"delta":{"reasoningContent":{}}}"#,
+                "contentBlockDelta reasoningContent must contain exactly one union variant",
+            ),
+            (
+                br#"{"delta":{"reasoningContent":{"text":"a","signature":"b"}}}"#,
+                "contentBlockDelta reasoningContent must contain exactly one union variant",
+            ),
+            (
+                br#"{"delta":{"reasoningContent":{"text":7}}}"#,
+                "unsupported Bedrock reasoningContent delta variant",
+            ),
+            (
+                br#"{"delta":{"reasoningContent":{"futureVariant":"opaque"}}}"#,
+                "unsupported Bedrock reasoningContent delta variant",
+            ),
+        ] {
+            let msg = decoded_msg("contentBlockDelta", payload);
+            let mut state = StreamState::default();
+            let error = transform_stream_event(&msg, MODEL, ID, &mut state).unwrap_err();
+            assert_eq!(error, expected);
+        }
+    }
+
+    #[test]
+    fn stream_delta_must_contain_one_union_variant() {
+        for payload in [
+            br#"{"delta":{}}"#.as_slice(),
+            br#"{"delta":{"text":"Hello","reasoningContent":{"text":"Thinking"}}}"#,
+        ] {
+            let msg = decoded_msg("contentBlockDelta", payload);
+            let mut state = StreamState::default();
+            let error = transform_stream_event(&msg, MODEL, ID, &mut state).unwrap_err();
+            assert_eq!(error, "contentBlockDelta delta must contain exactly one union variant");
+        }
+    }
+
+    #[test]
+    fn finite_and_streaming_reasoning_agree() {
+        let finite = serde_json::json!({
+            "output": {"message": {"content": [
+                {"reasoningContent": {"reasoningText": {"text": "Thinking", "signature": "opaque"}}},
+                {"text": "Paris"}
+            ]}},
+            "stopReason": "end_turn"
+        });
+        let finite: Value =
+            serde_json::from_slice(&transform_response(finite.to_string().as_bytes(), MODEL, ID).unwrap()).unwrap();
+
+        let mut state = StreamState::default();
+        let mut streamed_reasoning = String::new();
+        for payload in [
+            br#"{"delta":{"reasoningContent":{"text":"Think"}}}"#.as_slice(),
+            br#"{"delta":{"reasoningContent":{"text":"ing"}}}"#,
+            br#"{"delta":{"reasoningContent":{"signature":"opaque"}}}"#,
+        ] {
+            let msg = decoded_msg("contentBlockDelta", payload);
+            if let Some(bytes) = transform_stream_event(&msg, MODEL, ID, &mut state).unwrap() {
+                let chunk: Value = serde_json::from_slice(&bytes).unwrap();
+                streamed_reasoning.push_str(chunk["choices"][0]["delta"]["reasoning"].as_str().unwrap());
+            }
+        }
+
+        assert_eq!(
+            finite["choices"][0]["message"]["reasoning"], streamed_reasoning,
+            "finite and streaming paths must surface the same reasoning"
+        );
+    }
+
+    #[cfg(any(feature = "openai-responses", feature = "mcp-client"))]
+    #[test]
+    fn stream_reasoning_metadata_logs_no_content() {
+        let marker = "PRAXIS-REASONING-MARKER-9b2d";
+        let payload = format!(r#"{{"delta":{{"reasoningContent":{{"signature":"{marker}"}}}}}}"#);
+        let msg = decoded_msg("contentBlockDelta", payload.as_bytes());
+        let mut state = StreamState::default();
+
+        let logs = crate::test_utils::capture_log_output(|| {
+            assert!(transform_stream_event(&msg, MODEL, ID, &mut state).unwrap().is_none());
+        });
+
+        assert!(
+            logs.contains("variant=\"signature\""),
+            "omitted variant should be logged: {logs}"
+        );
+        assert!(!logs.contains(marker), "reasoning content must not reach logs: {logs}");
     }
 
     #[test]
