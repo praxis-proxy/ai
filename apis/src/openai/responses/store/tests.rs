@@ -1791,6 +1791,43 @@ async fn on_response_body_skips_when_model_field_missing() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn on_response_body_persists_decimal_created_at() {
+    let filter = make_filter();
+    let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
+    let mut ctx = crate::test_utils::make_owned_filter_context(&req);
+    let store = install_store(&mut ctx).await;
+    ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
+    drop(filter.on_request(&mut ctx).await.unwrap());
+
+    let body_json = json!({
+        "id": "resp_decimal_created_at",
+        "created_at": 1_719_900_000.5,
+        "model": "gpt-4.1",
+        "status": "completed",
+        "output": []
+    });
+    let mut body = Some(Bytes::from(serde_json::to_vec(&body_json).unwrap()));
+
+    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    assert!(
+        matches!(action, FilterAction::Continue),
+        "decimal created_at must continue after persist"
+    );
+
+    let record = store
+        .get_response(&crate::test_utils::test_owner("default"), "resp_decimal_created_at")
+        .await
+        .expect("get_response should succeed")
+        .expect("decimal created_at must persist");
+    assert_eq!(record.created_at, 1_719_900_000, "store index is whole seconds");
+    assert_eq!(
+        record.response_object.get("created_at"),
+        Some(&json!(1_719_900_000.5)),
+        "public response_object must preserve provider created_at"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[expect(clippy::print_stdout, reason = "sentinel output for xtask conformance verification")]
 async fn conformance_responses_on_response_body_persists_valid_response() {
     let filter = make_filter();
