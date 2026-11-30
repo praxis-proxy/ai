@@ -3,11 +3,13 @@
 
 //! Integration tests for the `model-catalog` example configuration.
 //!
-//! The catalog answers `GET /v1/models` from the model lists the upstreams
-//! report, overlaid with configured aliases and filtered by the subject
-//! `basic_auth` verified. Catalog requests are never forwarded; the only
-//! upstream traffic they cause is the catalog's own model list fetch. Listed
-//! IDs must stay routable through the `model_to_provider` chain behind it.
+//! The catalog answers `GET /v1/models` from the model lists the upstream
+//! clusters report, overlaid with configured aliases and filtered by the
+//! subject `basic_auth` verified, in the OpenAI or Anthropic format
+//! `ai_operation` classified. Catalog requests are never forwarded; the only
+//! upstream traffic they cause is the catalog's own model list fetch, which
+//! runs through the `model_discovery` chain. Listed IDs must stay routable
+//! through the `model_to_provider` chain behind it.
 
 use std::collections::HashMap;
 
@@ -29,11 +31,20 @@ const OPENAI_MODELS: &str = r#"{"object":"list","data":[
 const VLLM_MODELS: &str = r#"{"object":"list","data":[
     {"id":"meta-llama/Llama-3.1-70B-Instruct","object":"model","created":1735000000,"owned_by":"vllm"}]}"#;
 
+/// Anthropic-shaped model list the `anthropic` upstream reports.
+const ANTHROPIC_MODELS: &str = r#"{"data":[
+    {"id":"claude-sonnet-4-5","type":"model","display_name":"Claude Sonnet 4.5","created_at":"2025-09-29T00:00:00Z"}],
+    "has_more":false,"first_id":"claude-sonnet-4-5","last_id":"claude-sonnet-4-5"}"#;
+
+/// Credential the example's `model_discovery` chain injects for `openai`.
+const OPENAI_DISCOVERY_AUTHORIZATION: &str = "Bearer example-openai-key";
+
 /// Running example proxy plus the backends behind both clusters.
 struct Harness {
     proxy: ProxyGuard,
     openai: StatefulCapturingGuard,
     vllm: StatefulCapturingGuard,
+    anthropic: StatefulCapturingGuard,
     password: String,
 }
 
@@ -49,20 +60,35 @@ impl Harness {
         let vllm =
             StatefulCapturingBackend::new(vec![(200, VLLM_MODELS.to_owned()), (200, BACKEND_RESPONSE.to_owned())])
                 .start_with_shutdown();
+        let anthropic = StatefulCapturingBackend::new(vec![(200, ANTHROPIC_MODELS.to_owned())]).start_with_shutdown();
         let config = load_example_config(
             "model-catalog.yaml",
             free_port(),
-            HashMap::from([("127.0.0.1:3000", openai.port()), ("127.0.0.1:3001", vllm.port())]),
+            HashMap::from([
+                ("127.0.0.1:3000", openai.port()),
+                ("127.0.0.1:3001", vllm.port()),
+                ("127.0.0.1:3002", anthropic.port()),
+            ]),
         );
         Self {
             proxy: start_proxy(&config),
             openai,
             vllm,
+            anthropic,
             password: password_from_example(),
         }
     }
 
     fn get(&self, path: &str, username: &str) -> String {
+        self.get_with(path, username, "")
+    }
+
+    /// Send a catalog request as an Anthropic client.
+    fn get_anthropic(&self, path: &str, username: &str) -> String {
+        self.get_with(path, username, "anthropic-version: 2023-06-01\r\n")
+    }
+
+    fn get_with(&self, path: &str, username: &str, extra_headers: &str) -> String {
         let authorization = basic_auth_header(username, &self.password);
         http_send(
             self.proxy.addr(),
@@ -70,6 +96,7 @@ impl Harness {
                 "GET {path} HTTP/1.1\r\n\
                  Host: localhost\r\n\
                  Authorization: {authorization}\r\n\
+                 {extra_headers}\
                  Connection: close\r\n\r\n"
             ),
         )
@@ -90,7 +117,11 @@ impl Harness {
     /// Assert each upstream saw at most the catalog's single model list
     /// fetch, so catalog requests were answered by the proxy.
     fn assert_only_model_list_fetches(&self) {
-        for (name, backend) in [("openai", &self.openai), ("vllm", &self.vllm)] {
+        for (name, backend) in [
+            ("openai", &self.openai),
+            ("vllm", &self.vllm),
+            ("anthropic", &self.anthropic),
+        ] {
             let requests = backend.requests();
             assert!(requests.len() <= 1, "{name} saw more than the model list fetch");
             for request in requests {
@@ -102,6 +133,14 @@ impl Harness {
             }
         }
     }
+}
+
+/// Find a header value in a captured request's raw header block.
+fn captured_header<'h>(headers: &'h str, name: &str) -> Option<&'h str> {
+    headers.lines().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        key.trim().eq_ignore_ascii_case(name).then(|| value.trim())
+    })
 }
 
 /// Read the shared example password so it is not duplicated as a literal.
@@ -121,10 +160,13 @@ fn password_from_example() -> String {
 fn example_config_model_catalog_lists_models_per_principal() {
     let harness = Harness::start();
 
-    assert_eq!(harness.listed_ids("viewer"), ["gpt-4o", "gpt4o", "gpt-4o-mini"]);
+    assert_eq!(
+        harness.listed_ids("viewer"),
+        ["gpt-4o", "gpt4o", "gpt-4o-mini", "claude-sonnet-4-5"]
+    );
     assert_eq!(
         harness.listed_ids("ml-engineer"),
-        ["gpt-4o", "gpt4o", "gpt-4o-mini", "llama-70b"]
+        ["gpt-4o", "gpt4o", "gpt-4o-mini", "llama-70b", "claude-sonnet-4-5"]
     );
 
     let raw = harness.get("/v1/models", "viewer");
@@ -152,14 +194,19 @@ fn example_config_model_catalog_overlays_discovered_models() {
     assert_eq!(gpt["owned_by"], "system", "owned_by comes from the upstream");
     assert_eq!(
         gpt["praxis"],
-        serde_json::json!({"provider": "openai", "aliases": ["gpt4o"]}),
+        serde_json::json!({"aliases": ["gpt4o"]}),
         "no metadata is taken from config"
     );
 
     let raw = harness.get("/v1/models/gpt-4o-mini", "viewer");
     assert_eq!(parse_status(&raw), 200, "unconfigured upstream models are listed");
     let mini: Value = serde_json::from_str(&parse_body(&raw)).expect("model is JSON");
-    assert_eq!(mini["praxis"], serde_json::json!({"provider": "openai"}));
+    assert!(mini.get("praxis").is_none(), "no provider label is invented");
+
+    let raw = harness.get("/v1/models/claude-sonnet-4-5", "viewer");
+    let claude: Value = serde_json::from_str(&parse_body(&raw)).expect("model is JSON");
+    assert_eq!(claude["created"], 1_759_104_000, "Anthropic created_at maps to created");
+    assert_eq!(claude["praxis"]["display_name"], "Claude Sonnet 4.5");
 
     let raw = harness.get("/v1/models/meta-llama%2FLlama-3.1-70B-Instruct", "ml-engineer");
     assert_eq!(
@@ -188,7 +235,6 @@ fn example_config_model_catalog_hides_restricted_model_lookup() {
     assert_eq!(visible["id"], "llama-70b");
     assert_eq!(visible["owned_by"], "vllm");
     assert_eq!(visible["created"], 1_735_000_000, "created comes from the upstream");
-    assert_eq!(visible["praxis"]["provider"], "vllm");
 
     harness.assert_only_model_list_fetches();
 }
@@ -202,7 +248,9 @@ fn example_config_model_catalog_requires_authentication() {
     );
     assert_eq!(parse_status(&raw), 401, "basic_auth runs before the catalog");
     assert!(
-        harness.openai.requests().is_empty() && harness.vllm.requests().is_empty(),
+        harness.openai.requests().is_empty()
+            && harness.vllm.requests().is_empty()
+            && harness.anthropic.requests().is_empty(),
         "an unauthenticated request must not trigger discovery"
     );
 }
@@ -239,4 +287,64 @@ fn example_config_model_catalog_alias_routes_like_listed_id() {
             .all(|request| request.uri == "/v1/models"),
         "the vllm cluster only sees the model list fetch"
     );
+}
+
+#[test]
+fn example_config_model_catalog_answers_anthropic_clients() {
+    let harness = Harness::start();
+
+    let raw = harness.get_anthropic("/v1/models?limit=2", "ml-engineer");
+    assert_eq!(parse_status(&raw), 200);
+    let page: Value = serde_json::from_str(&parse_body(&raw)).expect("page is JSON");
+    let ids: Vec<&str> = page["data"]
+        .as_array()
+        .expect("data array")
+        .iter()
+        .map(|model| model["id"].as_str().expect("id"))
+        .collect();
+    assert_eq!(ids, ["gpt-4o", "gpt4o"]);
+    assert_eq!(page["has_more"], true);
+    assert_eq!(page["last_id"], "gpt4o");
+    assert!(page.get("object").is_none(), "Anthropic lists have no object field");
+
+    let raw = harness.get_anthropic("/v1/models/claude-sonnet-4-5", "viewer");
+    let claude: Value = serde_json::from_str(&parse_body(&raw)).expect("model is JSON");
+    assert_eq!(claude["type"], "model");
+    assert_eq!(claude["display_name"], "Claude Sonnet 4.5");
+    assert_eq!(claude["created_at"], "2025-09-29T00:00:00Z");
+
+    let hidden = harness.get_anthropic("/v1/models/llama-70b", "viewer");
+    assert_eq!(parse_status(&hidden), 404);
+    let hidden: Value = serde_json::from_str(&parse_body(&hidden)).expect("404 is JSON");
+    assert_eq!(hidden["type"], "error");
+    assert_eq!(hidden["error"]["type"], "not_found_error");
+
+    harness.assert_only_model_list_fetches();
+}
+
+#[test]
+fn example_config_model_catalog_discovery_uses_the_outbound_chain_credential() {
+    let harness = Harness::start();
+    assert!(!harness.listed_ids("viewer").is_empty());
+
+    let fetch = harness
+        .openai
+        .requests()
+        .into_iter()
+        .find(|request| request.uri == "/v1/models")
+        .expect("the openai cluster receives the model list fetch");
+    assert_eq!(
+        captured_header(&fetch.headers, "authorization"),
+        Some(OPENAI_DISCOVERY_AUTHORIZATION),
+        "credential_injection in model_discovery supplies the openai key"
+    );
+    for (name, backend) in [("vllm", &harness.vllm), ("anthropic", &harness.anthropic)] {
+        assert!(
+            backend
+                .requests()
+                .iter()
+                .all(|request| captured_header(&request.headers, "authorization").is_none()),
+            "the openai key never reaches {name}, and the caller's Basic credential is not forwarded"
+        );
+    }
 }

@@ -265,27 +265,22 @@ fn register_inference_filters(registry: &mut FilterRegistry) {
     );
 }
 
-/// Register the model catalog filter, capturing the shared sub-request client
-/// for upstream model discovery when one is available.
+/// Register `model_catalog` as a chain-binding filter so upstream model list
+/// requests are staged at top-level clusters and run through its
+/// `outbound_chain`. The shared sub-request client is captured when available.
 #[cfg(feature = "model-catalog-filter")]
 #[expect(clippy::panic, reason = "duplicate filter registration is a fatal configuration bug")]
 fn register_model_catalog(registry: &mut FilterRegistry, subrequest_client: Option<&SubRequestClient>) {
-    if let Some(client) = subrequest_client {
-        let client = client.clone();
-        registry
-            .register(
-                "model_catalog",
-                praxis_filter::FilterFactory::Http(std::sync::Arc::new(move |config| {
-                    ModelCatalogFilter::from_config_with_client(config, client.clone())
-                })),
-            )
-            .unwrap_or_else(|_| panic!("duplicate filter name: 'model_catalog'"));
-    } else {
-        praxis_filter::register_filters!(
-            @register registry,
-            http "model_catalog" => ModelCatalogFilter::from_config
-        );
-    }
+    let shared = subrequest_client.cloned();
+    registry
+        .register_chain_binding(
+            "model_catalog",
+            std::sync::Arc::new(move |config: &serde_yaml::Value, ctx: &ChainBindingContext<'_>| {
+                let client = shared.clone().unwrap_or_else(|| crate::isolated_subrequest_client(4));
+                ModelCatalogFilter::from_config_with_binding(config, ctx, client)
+            }),
+        )
+        .unwrap_or_else(|_| panic!("duplicate filter name: 'model_catalog'"));
 }
 
 /// Register token counting/usage/rate-limiting filters.

@@ -5,11 +5,12 @@
 
 use std::collections::HashSet;
 
+use praxis_core::config::ChainRef;
 use praxis_filter::FilterError;
 use serde::Deserialize;
 
-/// Default path that serves the OpenAI-compatible model listing.
-pub(super) const DEFAULT_LIST_PATH: &str = "/v1/models";
+/// Default path requested from each upstream cluster.
+const DEFAULT_UPSTREAM_PATH: &str = "/v1/models";
 
 /// Default seconds between upstream model list refreshes.
 const DEFAULT_REFRESH_INTERVAL_SECS: u64 = 60;
@@ -18,19 +19,18 @@ const DEFAULT_REFRESH_INTERVAL_SECS: u64 = 60;
 ///
 /// ```yaml
 /// filter: model_catalog
-/// list_path: /v1/models          # default
 /// default_visibility: public     # public | authenticated
 /// refresh_interval_secs: 60      # default
 /// unconfigured_models: show      # show | hide
+/// outbound_chain: model_discovery
 /// upstreams:
-///   - name: openai
-///     url: https://api.openai.com/v1/models
-///     provider: openai
-///     bearer_token_env_var: OPENAI_API_KEY
-///   - name: vllm
-///     url: http://vllm.inference.svc:8000/v1/models
-///     provider: vllm
-///     allow_private: true
+///   - cluster: openai
+///   - cluster: anthropic
+///   - cluster: tenant-vllm
+///     path: /v1/models           # default
+///     user_credential:
+///       slot: tenant_vllm
+///       authority: vllm.tenant.svc:8000
 /// models:
 ///   - id: gpt-4o
 ///     aliases: [gpt4o]
@@ -44,20 +44,21 @@ const DEFAULT_REFRESH_INTERVAL_SECS: u64 = 60;
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ModelCatalogConfig {
-    /// Path serving the model list. `{list_path}/{id}` serves one model.
-    #[serde(default = "default_list_path")]
-    pub list_path: String,
-
     /// Who may see entries that have no `visible_to` rule.
     #[serde(default)]
     pub default_visibility: DefaultVisibility,
 
-    /// Upstream model list endpoints. When set, they decide which models
-    /// exist and `models` entries only overlay IDs, aliases, and visibility.
+    /// Top-level clusters whose model lists decide which models exist. When
+    /// set, `models` entries only overlay IDs, aliases, and visibility.
     #[serde(default)]
     pub upstreams: Vec<UpstreamConfig>,
 
-    /// Seconds an upstream model list is served before it is refreshed.
+    /// Filter chain every model list request runs through, for example
+    /// `credential_injection` keyed by cluster. Defaults to an empty chain.
+    #[serde(default = "default_outbound_chain")]
+    pub outbound_chain: ChainRef,
+
+    /// Seconds a shared upstream model list is served before it is refreshed.
     #[serde(default = "default_refresh_interval_secs")]
     pub refresh_interval_secs: u64,
 
@@ -71,51 +72,37 @@ pub(super) struct ModelCatalogConfig {
     pub models: Vec<ModelEntryConfig>,
 }
 
-/// One OpenAI-compatible `GET /v1/models` endpoint the catalog reads.
+/// One top-level cluster that serves an OpenAI- or Anthropic-shaped model list.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct UpstreamConfig {
-    /// Name used in logs.
-    pub name: String,
+    /// Top-level cluster the model list request is staged at.
+    pub cluster: String,
 
-    /// Full URL of the upstream model list endpoint.
-    pub url: String,
+    /// Path of the cluster's model list endpoint.
+    #[serde(default = "default_upstream_path")]
+    pub path: String,
 
-    /// Provider reported in catalog metadata for models this upstream lists.
+    /// Send the caller's credential from this `callout_credentials` slot.
+    /// The list is then fetched per request and never shared between callers.
     #[serde(default)]
-    pub provider: Option<String>,
-
-    /// Environment variable holding a token sent as `Authorization: Bearer`.
-    #[serde(default)]
-    pub bearer_token_env_var: Option<String>,
-
-    /// Extra request headers, such as `anthropic-version`.
-    #[serde(default)]
-    pub headers: Vec<UpstreamHeaderConfig>,
-
-    /// Allow connecting to private, loopback, and link-local addresses.
-    #[serde(default)]
-    pub allow_private: bool,
+    pub user_credential: Option<UserCredentialConfig>,
 }
 
-/// One header sent with an upstream model list request.
+/// Caller credential sent with a per-request model list fetch.
 #[derive(Debug, Deserialize)]
-#[serde(untagged, deny_unknown_fields)]
-pub(super) enum UpstreamHeaderConfig {
-    /// Header with a literal value.
-    Literal {
-        /// Header name.
-        name: String,
-        /// Literal header value.
-        value: String,
-    },
-    /// Header whose value is read from an environment variable.
-    Env {
-        /// Header name.
-        name: String,
-        /// Environment variable holding the header value.
-        value_env_var: String,
-    },
+#[serde(deny_unknown_fields)]
+pub(super) struct UserCredentialConfig {
+    /// `callout_credentials` slot holding the complete header value.
+    pub slot: String,
+
+    /// `host:port` the cluster resolves to. The credential is dropped when the
+    /// request is sent anywhere else.
+    pub authority: String,
+
+    /// Header that carries the credential.
+    #[serde(default = "default_credential_header")]
+    pub header: String,
 }
 
 /// Listing policy for upstream models that have no `models` entry.
@@ -195,12 +182,6 @@ pub(super) enum DefaultVisibility {
 
 /// Validate config at construction time.
 pub(super) fn validate_config(cfg: &ModelCatalogConfig) -> Result<(), FilterError> {
-    if !cfg.list_path.starts_with('/') {
-        return Err("model_catalog: list_path must start with '/'".into());
-    }
-    if cfg.list_path.len() > 1 && cfg.list_path.ends_with('/') {
-        return Err("model_catalog: list_path must not end with '/'".into());
-    }
     if cfg.upstreams.is_empty() {
         if cfg.models.is_empty() {
             return Err("model_catalog: models must not be empty when no upstreams are configured".into());
@@ -244,25 +225,41 @@ fn validate_upstreams(cfg: &ModelCatalogConfig) -> Result<(), FilterError> {
     }
     let mut names = HashSet::new();
     for upstream in &cfg.upstreams {
-        if !names.insert(upstream.name.as_str()) {
-            return Err(format!("model_catalog: duplicate upstream name '{}'", upstream.name).into());
+        if !names.insert(upstream.cluster.as_str()) {
+            return Err(format!("model_catalog: duplicate upstream cluster '{}'", upstream.cluster).into());
         }
         validate_upstream(upstream)?;
     }
     Ok(())
 }
 
-/// Validate one upstream endpoint's settings.
+/// Validate one upstream's settings.
 fn validate_upstream(upstream: &UpstreamConfig) -> Result<(), FilterError> {
-    if upstream.name.is_empty() {
-        return Err("model_catalog: upstream names must not be empty".into());
+    if upstream.cluster.is_empty() {
+        return Err("model_catalog: upstream cluster names must not be empty".into());
     }
-    if upstream.provider.as_deref().is_some_and(str::is_empty) {
+    if !upstream.path.starts_with('/') {
         return Err(format!(
-            "model_catalog: provider for upstream '{}' must not be empty",
-            upstream.name
+            "model_catalog: path for upstream '{}' must start with '/'",
+            upstream.cluster
         )
         .into());
+    }
+    if let Some(credential) = &upstream.user_credential {
+        if credential.slot.is_empty() {
+            return Err(format!(
+                "model_catalog: user_credential slot for upstream '{}' must not be empty",
+                upstream.cluster
+            )
+            .into());
+        }
+        http::HeaderName::try_from(credential.header.as_str()).map_err(|error| -> FilterError {
+            format!(
+                "model_catalog: user_credential header for upstream '{}' is invalid: {error}",
+                upstream.cluster
+            )
+            .into()
+        })?;
     }
     Ok(())
 }
@@ -285,7 +282,7 @@ fn validate_entry<'a>(entry: &'a ModelEntryConfig, seen: &mut HashSet<&'a str>) 
     Ok(())
 }
 
-/// Reject IDs that cannot round-trip through `{list_path}/{id}`.
+/// Reject IDs that cannot round-trip through `/v1/models/{id}`.
 pub(super) fn validate_id(id: &str) -> Result<(), FilterError> {
     if id.is_empty() {
         return Err("model_catalog: model ids must not be empty".into());
@@ -299,9 +296,22 @@ pub(super) fn validate_id(id: &str) -> Result<(), FilterError> {
     Ok(())
 }
 
-/// Serde default for `list_path`.
-fn default_list_path() -> String {
-    DEFAULT_LIST_PATH.to_owned()
+/// Serde default for `path`.
+fn default_upstream_path() -> String {
+    DEFAULT_UPSTREAM_PATH.to_owned()
+}
+
+/// Serde default for `user_credential.header`.
+fn default_credential_header() -> String {
+    http::header::AUTHORIZATION.as_str().to_owned()
+}
+
+/// Serde default for `outbound_chain`: an empty inline chain.
+fn default_outbound_chain() -> ChainRef {
+    ChainRef::Inline {
+        name: "model_catalog_outbound".to_owned(),
+        filters: Vec::new(),
+    }
 }
 
 /// Serde default for `refresh_interval_secs`.

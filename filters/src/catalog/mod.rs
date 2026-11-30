@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Praxis Contributors
 
-//! Principal-aware model catalog, discovered from upstreams or configured
-//! statically.
+//! Principal-aware model catalog for the OpenAI and Anthropic Models APIs,
+//! discovered from upstream clusters or configured statically.
 
 mod config;
 mod discovery;
@@ -16,44 +16,60 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use http::{HeaderMap, HeaderValue, Method, header};
+use http::{HeaderMap, HeaderValue, header};
 use percent_encoding::percent_decode_str;
-use praxis_ai_apis::subrequest::SubRequestClient;
+use praxis_ai_apis::{CalloutCredentials, operation_classifier::AiOperationMatch, subrequest::SubRequestClient};
 use praxis_filter::{
-    AuthenticatedIdentity, FilterAction, FilterError, HttpFilter, HttpFilterContext, TerminalResponse,
+    AuthenticatedIdentity, ChainBindingContext, FilterAction, FilterError, FilterPipeline, HttpFilter,
+    HttpFilterContext, SubrequestRuntime, TerminalResponse,
 };
 
 use self::{
     config::{ModelCatalogConfig, validate_config},
-    discovery::Discovery,
-    listing::{Catalog, Overlay},
+    discovery::{CallerContext, Discovery, Unavailable},
+    listing::{Catalog, Format, Overlay, Page},
     visibility::PrincipalView,
 };
+
+/// Default Anthropic list page size.
+const ANTHROPIC_DEFAULT_LIMIT: usize = 20;
+
+/// Largest Anthropic list page size.
+const ANTHROPIC_MAX_LIMIT: usize = 1000;
 
 // -----------------------------------------------------------------------------
 // ModelCatalogFilter
 // -----------------------------------------------------------------------------
 
-/// Serves an OpenAI-compatible `GET /v1/models` catalog filtered per principal.
+/// Serves `GET /v1/models` and `GET /v1/models/{id}` filtered per principal,
+/// in the OpenAI or Anthropic format the client speaks.
 ///
-/// The proxy answers list (`GET {list_path}`) and lookup
-/// (`GET {list_path}/{id}`) requests itself. With `upstreams` configured, the
-/// models those upstreams report decide what exists: their `GET /v1/models`
-/// lists are fetched on first use and refreshed every `refresh_interval_secs`
-/// in the background, and an upstream that fails keeps its last known list.
-/// Configured `models` entries then only overlay client-facing IDs, aliases,
-/// and visibility; an entry no upstream reports is not listed. Without
+/// Requires an earlier `ai_operation` filter: the catalog answers only
+/// requests it classified as `openai_models` or `anthropic_models`, and uses
+/// that protocol for the response body, Anthropic pagination
+/// (`after_id`, `before_id`, `limit`), and errors. Other requests pass through
+/// untouched.
+///
+/// With `upstreams` configured, the models those clusters report decide what
+/// exists. Each model list request is staged at the named top-level cluster
+/// and runs through `outbound_chain`, so credentials come from filters such as
+/// `credential_injection` rather than from catalog config. Both OpenAI- and
+/// Anthropic-shaped upstream lists are accepted. Shared lists are fetched on
+/// first use and refreshed every `refresh_interval_secs` in the background; a
+/// failing upstream keeps its last known list. An upstream with a
+/// `user_credential` is fetched on every request with the caller's
+/// `callout_credentials` secret and never cached; a caller without that
+/// secret gets `401` and no upstream is contacted.
+///
+/// Configured `models` entries only overlay client-facing IDs, aliases, and
+/// visibility; an entry no upstream reports is not listed. Without
 /// `upstreams`, the configured entries are the catalog. Each entry may
 /// restrict visibility to authenticated subjects, roles, or teams. Hidden and
-/// unknown models both return the same `404 model_not_found`, so callers
-/// cannot probe for models they cannot see. Model metadata is never declared
-/// in config: `created` and `owned_by` come from the upstream when it reports
-/// them, and the upstream's `provider` and an entry's aliases appear under a
-/// `praxis` key that OpenAI clients ignore. Anything the upstream does not
-/// report is omitted. Other paths pass through untouched.
+/// unknown models both return the same `404`, so callers cannot probe for
+/// models they cannot see. Model metadata is never declared in config: only
+/// `created`/`created_at`, `owned_by`, and `display_name` the upstream reports
+/// are shown, and aliases appear under a `praxis` key that clients ignore.
 pub struct ModelCatalogFilter {
-    /// Path serving the model list.
-    list_path: String,
     /// Configured entries and visibility rules.
     overlay: Arc<Overlay>,
     /// Where listed models come from.
@@ -63,97 +79,105 @@ pub struct ModelCatalogFilter {
 /// Where the catalog's models come from.
 enum CatalogSource {
     /// Configured entries, built once.
-    Static(Catalog),
-    /// Upstream model lists, refreshed periodically.
+    Static(Arc<Catalog>),
+    /// Upstream model lists.
     Discovered(Arc<Discovery>),
 }
 
 impl ModelCatalogFilter {
-    /// Build the filter from YAML config with an isolated sub-request client.
-    ///
-    /// ```
-    /// # use praxis_filter::HttpFilter as _;
-    /// let config = serde_yaml::from_str("models: [{id: gpt-4o}]").unwrap();
-    /// let filter = praxis_ai_filters::ModelCatalogFilter::from_config(&config).unwrap();
-    /// assert_eq!(
-    ///     filter.name(),
-    ///     "model_catalog",
-    ///     "the filter reports its config name"
-    /// );
-    /// ```
+    /// Build the filter from YAML config, resolving upstream clusters and the
+    /// outbound chain through `binding`.
     ///
     /// # Errors
     ///
-    /// Returns [`FilterError`] when the config is malformed or invalid.
-    pub fn from_config(config: &serde_yaml::Value) -> Result<Box<dyn HttpFilter>, FilterError> {
-        Self::from_config_with_client(config, crate::isolated_subrequest_client(4))
-    }
-
-    /// Build the filter from YAML config using a shared sub-request client.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`FilterError`] when the config is malformed or invalid.
-    pub fn from_config_with_client(
+    /// Returns [`FilterError`] when the config is malformed or invalid, an
+    /// upstream cluster is not declared, or the outbound chain cannot be bound.
+    pub fn from_config_with_binding(
         config: &serde_yaml::Value,
+        binding: &ChainBindingContext<'_>,
         client: SubRequestClient,
     ) -> Result<Box<dyn HttpFilter>, FilterError> {
-        let cfg: ModelCatalogConfig = praxis_filter::parse_filter_config("model_catalog", config)?;
-        validate_config(&cfg)?;
-        Ok(Box::new(Self::build(cfg, client)?))
+        Ok(Box::new(Self::build(config, binding, client)?))
     }
 
-    /// Compile validated config into an overlay and catalog source.
-    fn build(mut cfg: ModelCatalogConfig, client: SubRequestClient) -> Result<Self, FilterError> {
+    /// Parse, validate, and compile config into an overlay and catalog source.
+    fn build(
+        config: &serde_yaml::Value,
+        binding: &ChainBindingContext<'_>,
+        client: SubRequestClient,
+    ) -> Result<Self, FilterError> {
+        let mut cfg: ModelCatalogConfig = praxis_filter::parse_filter_config("model_catalog", config)?;
+        validate_config(&cfg)?;
         let overlay = Arc::new(Overlay::new(std::mem::take(&mut cfg.models), cfg.default_visibility));
         let source = if cfg.upstreams.is_empty() {
-            CatalogSource::Static(Catalog::from_entries(&overlay)?)
+            CatalogSource::Static(Arc::new(Catalog::from_entries(&overlay)?))
         } else {
-            CatalogSource::Discovered(Arc::new(Discovery::new(&mut cfg, Arc::clone(&overlay), client)?))
+            let outbound: Arc<FilterPipeline> = Arc::new(binding.bind_chain(&cfg.outbound_chain)?);
+            CatalogSource::Discovered(Arc::new(Discovery::new(
+                &mut cfg,
+                Arc::clone(&overlay),
+                client,
+                outbound,
+                binding,
+            )?))
         };
-        Ok(Self {
-            list_path: cfg.list_path,
-            overlay,
-            source,
-        })
-    }
-
-    /// Classify a request path against the catalog routes.
-    fn route<'p>(&self, path: &'p str) -> Option<CatalogRoute<'p>> {
-        let path = path.strip_suffix('/').filter(|p| !p.is_empty()).unwrap_or(path);
-        let rest = path.strip_prefix(self.list_path.as_str())?;
-        if rest.is_empty() {
-            return Some(CatalogRoute::List);
-        }
-        rest.strip_prefix('/').map(CatalogRoute::Retrieve)
+        Ok(Self { overlay, source })
     }
 
     /// Answer a catalog route from `catalog`.
     fn respond(
         &self,
         catalog: &Catalog,
-        route: CatalogRoute<'_>,
+        route: &CatalogRoute<'_>,
         principal: Option<PrincipalView<'_>>,
     ) -> TerminalResponse {
-        match route {
-            CatalogRoute::List => json_response(200, catalog.list_body(&self.overlay, principal)),
-            CatalogRoute::Retrieve(raw_id) => self.retrieve(catalog, raw_id, principal),
+        match route.kind {
+            RouteKind::List => match route.format {
+                Format::OpenAi => json_response(200, catalog.list_body(&self.overlay, principal)),
+                Format::Anthropic => match anthropic_page(route.query) {
+                    Ok(page) => json_response(200, catalog.anthropic_page(&self.overlay, principal, page)),
+                    Err(message) => error_response(route.format, ErrorKind::InvalidRequest, &message),
+                },
+            },
+            RouteKind::Retrieve(raw_id) => self.retrieve(catalog, route.format, raw_id, principal),
         }
     }
 
     /// Respond to a lookup, hiding unknown and invisible models alike.
-    fn retrieve(&self, catalog: &Catalog, raw_id: &str, principal: Option<PrincipalView<'_>>) -> TerminalResponse {
+    fn retrieve(
+        &self,
+        catalog: &Catalog,
+        format: Format,
+        raw_id: &str,
+        principal: Option<PrincipalView<'_>>,
+    ) -> TerminalResponse {
         let id = percent_decode_str(raw_id).decode_utf8_lossy();
         match catalog.get(id.as_ref()) {
-            Some(object) if self.overlay.visible(object, principal) => json_response(200, object.json.clone()),
-            _ => json_response(
-                404,
-                error_body(
-                    &format!("The model '{id}' does not exist"),
-                    "invalid_request_error",
-                    "model_not_found",
-                ),
-            ),
+            Some(object) if self.overlay.visible(object, principal) => json_response(200, object.json(format).clone()),
+            _ => error_response(format, ErrorKind::NotFound, &format!("The model '{id}' does not exist")),
+        }
+    }
+
+    /// Resolve the catalog for this request.
+    async fn catalog(&self, ctx: &HttpFilterContext<'_>) -> Result<Arc<Catalog>, Unavailable> {
+        match &self.source {
+            CatalogSource::Static(catalog) => Ok(Arc::clone(catalog)),
+            CatalogSource::Discovered(discovery) => {
+                let runtime = {
+                    let (addr, tls, peer, start) = (
+                        ctx.client_addr,
+                        ctx.downstream_tls,
+                        ctx.peer_identity.clone(),
+                        ctx.request_start,
+                    );
+                    move || SubrequestRuntime::new(addr, tls, peer.clone(), start)
+                };
+                let caller = CallerContext {
+                    credentials: ctx.extensions.get::<CalloutCredentials>(),
+                    runtime: &runtime,
+                };
+                discovery.catalog(&caller).await
+            },
         }
     }
 }
@@ -165,83 +189,140 @@ impl HttpFilter for ModelCatalogFilter {
     }
 
     async fn on_request(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
-        let Some(route) = self.route(ctx.request.uri.path()) else {
+        let Some(route) = CatalogRoute::classify(ctx) else {
             return Ok(FilterAction::Continue);
         };
-        if ctx.request.method != Method::GET && ctx.request.method != Method::HEAD {
-            return Ok(FilterAction::TerminalResponse(Box::new(method_not_allowed())));
-        }
-
-        let response = match &self.source {
-            CatalogSource::Static(catalog) => {
+        let response = match self.catalog(ctx).await {
+            Ok(catalog) => {
                 let principal = ctx.extensions.get::<AuthenticatedIdentity>().map(PrincipalView::from);
-                self.respond(catalog, route, principal)
+                self.respond(&catalog, &route, principal)
             },
-            CatalogSource::Discovered(discovery) => {
-                let snapshot = discovery.snapshot().await;
-                let principal = ctx.extensions.get::<AuthenticatedIdentity>().map(PrincipalView::from);
-                match snapshot.as_ref().and_then(|snapshot| snapshot.catalog.as_deref()) {
-                    Some(catalog) => self.respond(catalog, route, principal),
-                    None => catalog_unavailable(),
-                }
-            },
+            Err(Unavailable::NoList) => error_response(
+                route.format,
+                ErrorKind::Unavailable,
+                "The model catalog is unavailable: no upstream model list has been retrieved",
+            ),
+            Err(Unavailable::MissingCredential(slot)) => error_response(
+                route.format,
+                ErrorKind::Unauthenticated,
+                &format!("The model catalog requires the '{slot}' credential, which was not provided"),
+            ),
         };
         Ok(FilterAction::TerminalResponse(Box::new(response)))
     }
 }
 
 // -----------------------------------------------------------------------------
-// Responses
+// Routes
 // -----------------------------------------------------------------------------
 
 /// A request the catalog answers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CatalogRoute<'p> {
+    /// Client response format.
+    format: Format,
+    /// List or retrieve.
+    kind: RouteKind<'p>,
+    /// Raw query string, for Anthropic pagination.
+    query: Option<&'p str>,
+}
+
+/// Which Models operation was requested.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CatalogRoute<'p> {
-    /// `GET {list_path}`.
+enum RouteKind<'p> {
+    /// List models.
     List,
-    /// `GET {list_path}/{id}` with the raw (still percent-encoded) ID.
+    /// Retrieve one model by its raw (still percent-encoded) ID.
     Retrieve(&'p str),
 }
 
-/// `405` for any method other than `GET` or `HEAD` on a catalog path.
-fn method_not_allowed() -> TerminalResponse {
-    let mut response = json_response(
-        405,
-        error_body(
-            "Method not allowed for the models endpoint",
-            "invalid_request_error",
-            "method_not_allowed",
-        ),
-    );
-    response
-        .headers
-        .insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
-    response
+impl<'p> CatalogRoute<'p> {
+    /// Read the Models operation `ai_operation` classified, if any.
+    fn classify(ctx: &HttpFilterContext<'p>) -> Option<Self> {
+        let matched = ctx.extensions.get::<AiOperationMatch>()?;
+        let uri = &ctx.request.uri;
+        let path = uri
+            .path_and_query()
+            .map_or_else(|| uri.path(), http::uri::PathAndQuery::as_str);
+        let (format, param) = match matched.application_protocol.as_str() {
+            "openai_models" => (Format::OpenAi, "model"),
+            "anthropic_models" => (Format::Anthropic, "model_id"),
+            _ => return None,
+        };
+        let kind = match matched.path_parameters.get(path, param) {
+            Some(raw_id) => RouteKind::Retrieve(raw_id),
+            None => RouteKind::List,
+        };
+        Some(Self {
+            format,
+            kind,
+            query: uri.query(),
+        })
+    }
 }
 
-/// `503` while no upstream model list has ever been retrieved.
-fn catalog_unavailable() -> TerminalResponse {
-    json_response(
-        503,
-        error_body(
-            "The model catalog is unavailable: no upstream model list has been retrieved",
-            "server_error",
-            "model_catalog_unavailable",
-        ),
-    )
-}
-
-/// Build an OpenAI-style error body.
-fn error_body(message: &str, kind: &str, code: &str) -> Bytes {
-    let body = serde_json::json!({
-        "error": {
-            "message": message,
-            "type": kind,
-            "param": null,
-            "code": code,
+/// Parse Anthropic list pagination parameters.
+fn anthropic_page(query: Option<&str>) -> Result<Page<'_>, String> {
+    let mut page = Page {
+        limit: ANTHROPIC_DEFAULT_LIMIT,
+        ..Page::default()
+    };
+    for pair in query.unwrap_or_default().split('&').filter(|pair| !pair.is_empty()) {
+        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+        match name {
+            "after_id" => page.after_id = Some(value),
+            "before_id" => page.before_id = Some(value),
+            "limit" => {
+                page.limit = value
+                    .parse()
+                    .ok()
+                    .filter(|limit| (1..=ANTHROPIC_MAX_LIMIT).contains(limit))
+                    .ok_or_else(|| format!("limit: must be between 1 and {ANTHROPIC_MAX_LIMIT}"))?;
+            },
+            _ => {},
         }
-    });
-    Bytes::from(body.to_string())
+    }
+    if page.after_id.is_some() && page.before_id.is_some() {
+        return Err("after_id and before_id cannot both be set".to_owned());
+    }
+    Ok(page)
+}
+
+// -----------------------------------------------------------------------------
+// Responses
+// -----------------------------------------------------------------------------
+
+/// Proxy-generated catalog errors.
+#[derive(Debug, Clone, Copy)]
+enum ErrorKind {
+    /// Malformed list parameters.
+    InvalidRequest,
+    /// Caller lacks a required credential.
+    Unauthenticated,
+    /// Unknown or hidden model.
+    NotFound,
+    /// No upstream list retrieved.
+    Unavailable,
+}
+
+/// Build an error response in the client's format.
+fn error_response(format: Format, kind: ErrorKind, message: &str) -> TerminalResponse {
+    let (status, openai_type, openai_code, anthropic_type) = match kind {
+        ErrorKind::InvalidRequest => (400, "invalid_request_error", None, "invalid_request_error"),
+        ErrorKind::Unauthenticated => (401, "authentication_error", None, "authentication_error"),
+        ErrorKind::NotFound => (404, "invalid_request_error", Some("model_not_found"), "not_found_error"),
+        ErrorKind::Unavailable => (503, "server_error", Some("model_catalog_unavailable"), "api_error"),
+    };
+    let body = match format {
+        Format::OpenAi => serde_json::json!({
+            "error": {"message": message, "type": openai_type, "param": null, "code": openai_code}
+        }),
+        Format::Anthropic => serde_json::json!({
+            "type": "error",
+            "error": {"type": anthropic_type, "message": message}
+        }),
+    };
+    json_response(status, Bytes::from(body.to_string()))
 }
 
 /// Build a JSON terminal response that must not be cached across principals.

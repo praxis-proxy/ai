@@ -3,10 +3,22 @@
 
 //! Compiled catalog contents: configured overlay entries and the serialized
 //! model objects built from them and from upstream model lists.
+//!
+//! Upstream metadata is normalized once and rendered in both client formats:
+//!
+//! | Catalog field  | OpenAI upstream | Anthropic upstream | OpenAI response       | Anthropic response       |
+//! |----------------|-----------------|--------------------|-----------------------|--------------------------|
+//! | `created`      | `created`       | `created_at`       | `created` (0 unknown) | `created_at` (RFC 3339)  |
+//! | `owned_by`     | `owned_by`      | (none)             | `owned_by`            | (omitted)                |
+//! | `display_name` | (none)          | `display_name`     | `praxis.display_name` | `display_name` (ID if unknown) |
+//!
+//! Other upstream fields are dropped. Unknown values are omitted rather than
+//! filled from config, except where the client SDK requires the field.
 
 use std::collections::{HashMap, HashSet};
 
 use bytes::{BufMut as _, Bytes, BytesMut};
+use chrono::{DateTime, SecondsFormat};
 use praxis_filter::FilterError;
 use serde::{Deserialize, Serialize};
 
@@ -15,7 +27,7 @@ use super::{
     visibility::{PrincipalView, Visibility},
 };
 
-/// `owned_by` reported when the upstream names neither an owner nor a provider.
+/// `owned_by` reported in OpenAI format when the upstream names no owner.
 const DEFAULT_OWNED_BY: &str = "praxis";
 
 /// `created` reported when the upstream does not report one.
@@ -78,26 +90,36 @@ impl Overlay {
 // Catalog
 // -----------------------------------------------------------------------------
 
-/// One model reported by an upstream `GET /v1/models`. Other fields are
-/// ignored.
+/// One model reported by an upstream model list, in either the OpenAI or the
+/// Anthropic shape. Other fields are ignored.
 #[derive(Debug, Deserialize)]
 pub(super) struct UpstreamModel {
     /// Upstream model ID.
     pub id: String,
-    /// Unix creation timestamp, when reported.
+    /// Unix creation timestamp (OpenAI `created`).
     #[serde(default)]
-    pub created: Option<u64>,
-    /// Owning organization, when reported.
+    created: Option<u64>,
+    /// RFC 3339 creation time (Anthropic `created_at`).
     #[serde(default)]
-    pub owned_by: Option<String>,
+    created_at: Option<String>,
+    /// Owning organization (OpenAI `owned_by`).
+    #[serde(default)]
+    owned_by: Option<String>,
+    /// Human-readable name (Anthropic `display_name`).
+    #[serde(default)]
+    display_name: Option<String>,
 }
 
-/// One upstream's last known model list, for [`Catalog::from_upstreams`].
-pub(super) struct UpstreamListing<'a> {
-    /// Provider reported in catalog metadata for the listed models.
-    pub provider: Option<&'a str>,
-    /// Models the upstream reported.
-    pub models: &'a [UpstreamModel],
+impl UpstreamModel {
+    /// Unix creation time from whichever field the upstream reported.
+    fn created(&self) -> Option<u64> {
+        self.created.or_else(|| {
+            self.created_at
+                .as_deref()
+                .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+                .and_then(|time| u64::try_from(time.timestamp()).ok())
+        })
+    }
 }
 
 /// Listed model objects, serialized once per build.
@@ -108,12 +130,46 @@ pub(super) struct Catalog {
     by_id: HashMap<String, usize>,
 }
 
-/// One listed model object with its pre-serialized JSON.
+/// One listed model object, pre-serialized in each client format.
 pub(super) struct CatalogObject {
     /// Index of the object's rule in [`Overlay::visibilities`].
     visibility: usize,
+    /// Model ID, used as the Anthropic pagination cursor.
+    pub id: String,
     /// Serialized OpenAI model object.
-    pub json: Bytes,
+    pub openai: Bytes,
+    /// Serialized Anthropic model object.
+    pub anthropic: Bytes,
+}
+
+/// Client response format, chosen by `ai_operation`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Format {
+    /// OpenAI Models API.
+    OpenAi,
+    /// Anthropic Models API.
+    Anthropic,
+}
+
+impl CatalogObject {
+    /// The object serialized for `format`.
+    pub(super) fn json(&self, format: Format) -> &Bytes {
+        match format {
+            Format::OpenAi => &self.openai,
+            Format::Anthropic => &self.anthropic,
+        }
+    }
+}
+
+/// One page of an Anthropic model list.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct Page<'q> {
+    /// Return objects after this ID.
+    pub after_id: Option<&'q str>,
+    /// Return objects before this ID.
+    pub before_id: Option<&'q str>,
+    /// Page size.
+    pub limit: usize,
 }
 
 impl Catalog {
@@ -121,7 +177,7 @@ impl Catalog {
     pub(super) fn from_entries(overlay: &Overlay) -> Result<Self, FilterError> {
         let mut catalog = Self::empty();
         for index in 0..overlay.entries.len() {
-            catalog.push_entry(overlay, index, None, None)?;
+            catalog.push_entry(overlay, index, None)?;
         }
         Ok(catalog)
     }
@@ -134,22 +190,22 @@ impl Catalog {
     /// it.
     pub(super) fn from_upstreams(
         overlay: &Overlay,
-        listings: &[UpstreamListing<'_>],
+        listings: &[&[UpstreamModel]],
         show_unconfigured: bool,
     ) -> Result<Self, FilterError> {
         let mut catalog = Self::empty();
         let mut listed_entries = HashSet::new();
-        for listing in listings {
-            for model in listing.models {
+        for models in listings {
+            for model in *models {
                 if let Some(&index) = overlay.by_upstream_id.get(&model.id) {
                     if listed_entries.insert(index) {
-                        catalog.push_entry(overlay, index, Some(model), listing.provider)?;
+                        catalog.push_entry(overlay, index, Some(model))?;
                     }
                 } else if show_unconfigured
                     && !overlay.public_ids.contains(&model.id)
                     && !catalog.by_id.contains_key(&model.id)
                 {
-                    catalog.push_unconfigured(overlay, model, listing.provider)?;
+                    catalog.push_unconfigured(overlay, model)?;
                 }
             }
         }
@@ -170,51 +226,50 @@ impl Catalog {
         overlay: &Overlay,
         index: usize,
         upstream: Option<&UpstreamModel>,
-        provider: Option<&str>,
     ) -> Result<(), FilterError> {
         let Some(entry) = overlay.entries.get(index) else {
             return Ok(());
         };
-        let (owned_by, created) = upstream_identity(upstream, provider);
+        let identity = Identity::from_upstream(upstream);
         let meta = CatalogMeta {
-            provider,
             aliases: &entry.aliases,
-            alias_of: None,
+            ..CatalogMeta::EMPTY
         };
-        self.push(&entry.id, index, serialize_object(&entry.id, created, owned_by, &meta)?);
+        self.push(&entry.id, index, &identity, &meta)?;
 
         let alias_meta = CatalogMeta {
-            aliases: &[],
             alias_of: Some(&entry.id),
-            ..meta
+            ..CatalogMeta::EMPTY
         };
         for alias in &entry.aliases {
-            self.push(alias, index, serialize_object(alias, created, owned_by, &alias_meta)?);
+            self.push(alias, index, &identity, &alias_meta)?;
         }
         Ok(())
     }
 
     /// Add an upstream model that has no entry.
-    fn push_unconfigured(
-        &mut self,
-        overlay: &Overlay,
-        model: &UpstreamModel,
-        provider: Option<&str>,
-    ) -> Result<(), FilterError> {
-        let (owned_by, created) = upstream_identity(Some(model), provider);
-        let meta = CatalogMeta {
-            provider,
-            ..CatalogMeta::EMPTY
-        };
-        let json = serialize_object(&model.id, created, owned_by, &meta)?;
-        self.push(&model.id, overlay.default_visibility(), json);
-        Ok(())
+    fn push_unconfigured(&mut self, overlay: &Overlay, model: &UpstreamModel) -> Result<(), FilterError> {
+        let identity = Identity::from_upstream(Some(model));
+        self.push(&model.id, overlay.default_visibility(), &identity, &CatalogMeta::EMPTY)
     }
 
-    /// Record one serialized object.
-    fn push(&mut self, id: &str, visibility: usize, json: Bytes) {
+    /// Serialize and record one object.
+    fn push(
+        &mut self,
+        id: &str,
+        visibility: usize,
+        identity: &Identity<'_>,
+        meta: &CatalogMeta<'_>,
+    ) -> Result<(), FilterError> {
+        let object = CatalogObject {
+            visibility,
+            id: id.to_owned(),
+            openai: serialize_openai(id, identity, meta)?,
+            anthropic: serialize_anthropic(id, identity, meta)?,
+        };
         self.by_id.insert(id.to_owned(), self.objects.len());
-        self.objects.push(CatalogObject { visibility, json });
+        self.objects.push(object);
+        Ok(())
     }
 
     /// Look up a listed object by ID.
@@ -222,52 +277,112 @@ impl Catalog {
         self.by_id.get(id).and_then(|&index| self.objects.get(index))
     }
 
-    /// Assemble the list body from the objects visible to `principal`.
+    /// Assemble the OpenAI list body from the objects visible to `principal`.
     pub(super) fn list_body(&self, overlay: &Overlay, principal: Option<PrincipalView<'_>>) -> Bytes {
-        const PREFIX: &[u8] = br#"{"object":"list","data":["#;
-        const SUFFIX: &[u8] = b"]}";
-        let visible: Vec<&CatalogObject> = self
-            .objects
-            .iter()
-            .filter(|object| overlay.visible(object, principal))
-            .collect();
-        let len = PREFIX.len() + SUFFIX.len() + visible.iter().map(|o| o.json.len() + 1).sum::<usize>();
-        let mut body = BytesMut::with_capacity(len);
-        body.put_slice(PREFIX);
-        for (index, object) in visible.iter().enumerate() {
-            if index > 0 {
-                body.put_u8(b',');
-            }
-            body.put_slice(&object.json);
-        }
-        body.put_slice(SUFFIX);
-        body.freeze()
+        let visible: Vec<&CatalogObject> = self.visible(overlay, principal).collect();
+        join_objects(br#"{"object":"list","data":["#, &visible, Format::OpenAi, b"]}")
     }
+
+    /// Assemble one Anthropic list page from the objects visible to
+    /// `principal`. An unknown cursor yields an empty page.
+    pub(super) fn anthropic_page(
+        &self,
+        overlay: &Overlay,
+        principal: Option<PrincipalView<'_>>,
+        page: Page<'_>,
+    ) -> Bytes {
+        let visible: Vec<&CatalogObject> = self.visible(overlay, principal).collect();
+        let (start, end) = match (page.after_id, page.before_id) {
+            (Some(after), _) => {
+                let start = visible
+                    .iter()
+                    .position(|o| o.id == after)
+                    .map_or(visible.len(), |i| i + 1);
+                (start, start.saturating_add(page.limit).min(visible.len()))
+            },
+            (None, Some(before)) => {
+                let end = visible.iter().position(|o| o.id == before).unwrap_or(0);
+                (end.saturating_sub(page.limit), end)
+            },
+            (None, None) => (0, page.limit.min(visible.len())),
+        };
+        let has_more = if page.before_id.is_some() && page.after_id.is_none() {
+            start > 0
+        } else {
+            end < visible.len()
+        };
+        let objects = visible.get(start..end).unwrap_or_default();
+        let suffix = serde_json::json!({
+            "first_id": objects.first().map(|o| o.id.as_str()),
+            "last_id": objects.last().map(|o| o.id.as_str()),
+            "has_more": has_more,
+        })
+        .to_string();
+        // Splice the pre-serialized objects in front of the pagination fields.
+        let suffix = format!("],{}", suffix.strip_prefix('{').unwrap_or(&suffix));
+        join_objects(br#"{"data":["#, objects, Format::Anthropic, suffix.as_bytes())
+    }
+
+    /// Objects visible to `principal`, in listing order.
+    fn visible<'s>(
+        &'s self,
+        overlay: &'s Overlay,
+        principal: Option<PrincipalView<'s>>,
+    ) -> impl Iterator<Item = &'s CatalogObject> {
+        self.objects
+            .iter()
+            .filter(move |object| overlay.visible(object, principal))
+    }
+}
+
+/// Concatenate pre-serialized objects between `prefix` and `suffix`.
+fn join_objects(prefix: &[u8], objects: &[&CatalogObject], format: Format, suffix: &[u8]) -> Bytes {
+    let len = prefix.len() + suffix.len() + objects.iter().map(|o| o.json(format).len() + 1).sum::<usize>();
+    let mut body = BytesMut::with_capacity(len);
+    body.put_slice(prefix);
+    for (index, object) in objects.iter().enumerate() {
+        if index > 0 {
+            body.put_u8(b',');
+        }
+        body.put_slice(object.json(format));
+    }
+    body.put_slice(suffix);
+    body.freeze()
 }
 
 // -----------------------------------------------------------------------------
 // Serialization
 // -----------------------------------------------------------------------------
 
-/// Resolve `owned_by` and `created` from what the upstream reports, falling
-/// back to its provider and then to defaults. Nothing is taken from config.
-fn upstream_identity<'a>(upstream: Option<&'a UpstreamModel>, provider: Option<&'a str>) -> (&'a str, u64) {
-    let owned_by = upstream
-        .and_then(|model| model.owned_by.as_deref())
-        .or(provider)
-        .unwrap_or(DEFAULT_OWNED_BY);
-    let created = upstream.and_then(|model| model.created).unwrap_or(UNKNOWN_CREATED);
-    (owned_by, created)
+/// Metadata the upstream reported for one model. Nothing is taken from config.
+struct Identity<'a> {
+    /// Unix creation time.
+    created: Option<u64>,
+    /// Owning organization.
+    owned_by: Option<&'a str>,
+    /// Human-readable name.
+    display_name: Option<&'a str>,
+}
+
+impl<'a> Identity<'a> {
+    /// Read what `upstream` reported; everything is unknown in static mode.
+    fn from_upstream(upstream: Option<&'a UpstreamModel>) -> Self {
+        Self {
+            created: upstream.and_then(UpstreamModel::created),
+            owned_by: upstream.and_then(|model| model.owned_by.as_deref()),
+            display_name: upstream.and_then(|model| model.display_name.as_deref()),
+        }
+    }
 }
 
 /// OpenAI model object with optional catalog metadata.
 #[derive(Serialize)]
-struct ModelObject<'a> {
+struct OpenAiModel<'a> {
     /// Model ID.
     id: &'a str,
     /// Always `model`.
     object: &'static str,
-    /// Unix creation timestamp.
+    /// Unix creation timestamp, `0` when unknown.
     created: u64,
     /// Owning organization.
     owned_by: &'a str,
@@ -276,12 +391,29 @@ struct ModelObject<'a> {
     praxis: Option<&'a CatalogMeta<'a>>,
 }
 
+/// Anthropic model object with optional catalog metadata.
+#[derive(Serialize)]
+struct AnthropicModel<'a> {
+    /// Model ID.
+    id: &'a str,
+    /// Always `model`.
+    #[serde(rename = "type")]
+    kind: &'static str,
+    /// Human-readable name, the ID when unknown.
+    display_name: &'a str,
+    /// RFC 3339 creation time, the Unix epoch when unknown.
+    created_at: String,
+    /// Catalog metadata, omitted when empty.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    praxis: Option<&'a CatalogMeta<'a>>,
+}
+
 /// Catalog metadata under the `praxis` key.
 #[derive(Clone, Copy, Serialize)]
 struct CatalogMeta<'a> {
-    /// Provider of the upstream that lists the model.
+    /// Upstream display name, in formats without a native field for it.
     #[serde(skip_serializing_if = "Option::is_none")]
-    provider: Option<&'a str>,
+    display_name: Option<&'a str>,
     /// Alias IDs of a canonical entry.
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     aliases: &'a [String],
@@ -293,27 +425,51 @@ struct CatalogMeta<'a> {
 impl CatalogMeta<'_> {
     /// Metadata with no fields set.
     const EMPTY: CatalogMeta<'static> = CatalogMeta {
-        provider: None,
+        display_name: None,
         aliases: &[],
         alias_of: None,
     };
 
     /// Whether no metadata field would be serialized.
     fn is_empty(&self) -> bool {
-        self.provider.is_none() && self.aliases.is_empty() && self.alias_of.is_none()
+        self.display_name.is_none() && self.aliases.is_empty() && self.alias_of.is_none()
     }
 }
 
-/// Serialize one model object once, when the catalog is built.
-fn serialize_object(id: &str, created: u64, owned_by: &str, meta: &CatalogMeta<'_>) -> Result<Bytes, FilterError> {
-    let object = ModelObject {
+/// Serialize one OpenAI model object once, when the catalog is built.
+fn serialize_openai(id: &str, identity: &Identity<'_>, meta: &CatalogMeta<'_>) -> Result<Bytes, FilterError> {
+    let meta = CatalogMeta {
+        display_name: identity.display_name,
+        ..*meta
+    };
+    let object = OpenAiModel {
         id,
         object: "model",
-        created,
-        owned_by,
+        created: identity.created.unwrap_or(UNKNOWN_CREATED),
+        owned_by: identity.owned_by.unwrap_or(DEFAULT_OWNED_BY),
+        praxis: (!meta.is_empty()).then_some(&meta),
+    };
+    to_bytes(id, &object)
+}
+
+/// Serialize one Anthropic model object once, when the catalog is built.
+fn serialize_anthropic(id: &str, identity: &Identity<'_>, meta: &CatalogMeta<'_>) -> Result<Bytes, FilterError> {
+    let created = i64::try_from(identity.created.unwrap_or(UNKNOWN_CREATED)).unwrap_or_default();
+    let object = AnthropicModel {
+        id,
+        kind: "model",
+        display_name: identity.display_name.unwrap_or(id),
+        created_at: DateTime::from_timestamp(created, 0)
+            .unwrap_or_default()
+            .to_rfc3339_opts(SecondsFormat::Secs, true),
         praxis: (!meta.is_empty()).then_some(meta),
     };
-    serde_json::to_vec(&object)
+    to_bytes(id, &object)
+}
+
+/// Serialize a model object.
+fn to_bytes(id: &str, object: &impl Serialize) -> Result<Bytes, FilterError> {
+    serde_json::to_vec(object)
         .map(Bytes::from)
         .map_err(|error| format!("model_catalog: failed to serialize model '{id}': {error}").into())
 }

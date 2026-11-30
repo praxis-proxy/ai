@@ -451,13 +451,13 @@ jobs:
         uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
         with:
           enable-cache: true
-          cache-dependency-glob: tests/integration/sdk/openai/test_openai_models.py
+          cache-dependency-glob: tests/integration/sdk/test_model_catalog.py
 
       - name: Build Praxis
         run: cargo build -p praxis-ai-proxy --features basic-auth-filter,model-catalog-filter
 
-      - name: Run OpenAI models Python SDK tests
-        run: uv run tests/integration/sdk/openai/test_openai_models.py -s
+      - name: Run model catalog OpenAI and Anthropic Python SDK tests
+        run: uv run tests/integration/sdk/test_model_catalog.py -s
 
   # ----------------------------------------------------------------------------
   # Decisions pass-through and Models classification (local SDK backends)

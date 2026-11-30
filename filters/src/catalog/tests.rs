@@ -5,22 +5,33 @@
 
 #![expect(clippy::expect_used, clippy::panic, clippy::indexing_slicing, reason = "tests")]
 
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
+use async_trait::async_trait;
 use bytes::Bytes;
-use http::Method;
-use praxis_filter::{FilterAction, HttpFilter as _, TerminalResponse};
+use http::{HeaderValue, Method};
+use praxis_ai_apis::{CalloutCredentials, operation_classifier::AiOperationFilter};
+use praxis_core::config::{Cluster, InsecureOptions};
+use praxis_filter::{
+    ChainBindingContext, FilterAction, FilterEntry, FilterError, FilterPipeline, FilterRegistry, HttpFilter,
+    HttpFilterContext, TerminalResponse,
+};
+use secrecy::SecretString;
 use serde_json::{Value, json};
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
-    matchers::{header, method, path},
+    matchers::{header, method, path, query_param},
 };
 
 use super::{
-    CatalogRoute, CatalogSource, ModelCatalogFilter,
+    CatalogSource, ModelCatalogFilter,
     config::{DefaultVisibility, ModelCatalogConfig, validate_config},
     discovery::Discovery,
-    listing::Catalog,
+    listing::{Catalog, Format},
     visibility::{PrincipalView, Visibility},
 };
 use crate::test_utils::{make_filter_context, make_request};
@@ -37,14 +48,82 @@ models:
       teams: [research]
 ";
 
-fn parse(yaml: &str) -> ModelCatalogConfig {
-    serde_yaml::from_str(yaml).expect("valid catalog yaml")
+// -----------------------------------------------------------------------------
+// Harness
+// -----------------------------------------------------------------------------
+
+/// Delegates to a catalog the test keeps a handle to.
+struct Shared(Arc<ModelCatalogFilter>);
+
+#[async_trait]
+impl HttpFilter for Shared {
+    fn name(&self) -> &'static str {
+        self.0.name()
+    }
+
+    async fn on_request(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+        self.0.on_request(ctx).await
+    }
 }
 
-fn build(yaml: &str) -> ModelCatalogFilter {
-    let cfg = parse(yaml);
-    validate_config(&cfg).expect("valid catalog config");
-    ModelCatalogFilter::build(cfg, crate::isolated_subrequest_client(1)).expect("catalog builds")
+/// Slot the test registry's factory stores the built catalog in.
+type CatalogSlot = Arc<Mutex<Option<Arc<ModelCatalogFilter>>>>;
+
+/// A registry whose `model_catalog` factory hands the built catalog to `slot`.
+fn capturing_registry(slot: &CatalogSlot) -> FilterRegistry {
+    let mut registry = FilterRegistry::with_builtins();
+    let captured = Arc::clone(slot);
+    registry
+        .register_chain_binding(
+            "model_catalog",
+            Arc::new(move |config: &serde_yaml::Value, ctx: &ChainBindingContext<'_>| {
+                let filter = Arc::new(ModelCatalogFilter::build(
+                    config,
+                    ctx,
+                    crate::isolated_subrequest_client(2),
+                )?);
+                *captured.lock().expect("slot") = Some(Arc::clone(&filter));
+                let shared: Box<dyn HttpFilter> = Box::new(Shared(filter));
+                Ok(shared)
+            }),
+        )
+        .expect("register");
+    registry
+}
+
+/// Build a catalog the way a listener pipeline would, with `clusters`
+/// declared at top level and `chains` available to `outbound_chain`.
+fn try_build_with(yaml: &str, clusters: &str, chains: &str) -> Result<Arc<ModelCatalogFilter>, FilterError> {
+    let slot = CatalogSlot::default();
+    let registry = capturing_registry(&slot);
+    let mut config: serde_yaml::Value = serde_yaml::from_str(yaml).expect("catalog yaml");
+    if let serde_yaml::Value::Mapping(map) = &mut config {
+        map.insert("filter".into(), "model_catalog".into());
+    }
+    let mut entries: Vec<FilterEntry> = vec![serde_yaml::from_value(config).expect("filter entry")];
+    let clusters: Vec<Cluster> = serde_yaml::from_str(clusters).expect("clusters yaml");
+    let chain_map: HashMap<String, Vec<FilterEntry>> = serde_yaml::from_str(chains).expect("chains yaml");
+    let chains: HashMap<&str, &[FilterEntry]> = chain_map.iter().map(|(k, v)| (k.as_str(), v.as_slice())).collect();
+    let insecure = InsecureOptions {
+        allow_private_endpoints: true,
+        allow_private_upstreams: true,
+        ..InsecureOptions::default()
+    };
+    FilterPipeline::build_with_chains(&mut entries, &registry, &chains, &insecure, &clusters)?;
+    let filter = slot.lock().expect("slot").take().expect("catalog was built");
+    Ok(filter)
+}
+
+fn build_with(yaml: &str, clusters: &str, chains: &str) -> Arc<ModelCatalogFilter> {
+    try_build_with(yaml, clusters, chains).expect("catalog builds")
+}
+
+fn build(yaml: &str) -> Arc<ModelCatalogFilter> {
+    build_with(yaml, "[]", "{}")
+}
+
+fn parse(yaml: &str) -> ModelCatalogConfig {
+    serde_yaml::from_str(yaml).expect("valid catalog yaml")
 }
 
 impl ModelCatalogFilter {
@@ -65,16 +144,17 @@ impl ModelCatalogFilter {
             CatalogSource::Static(_) => panic!("expected a discovered catalog"),
         }
     }
+}
 
-    /// Refresh on every request instead of after the configured interval.
-    fn refresh_always(mut self) -> Self {
-        if let CatalogSource::Discovered(discovery) = &mut self.source {
-            Arc::get_mut(discovery)
-                .expect("discovery is not shared yet")
-                .set_refresh_interval(Duration::ZERO);
-        }
-        self
+/// Make every refresh due immediately.
+fn refresh_always(mut filter: Arc<ModelCatalogFilter>) -> Arc<ModelCatalogFilter> {
+    let inner = Arc::get_mut(&mut filter).expect("catalog is not shared");
+    if let CatalogSource::Discovered(discovery) = &mut inner.source {
+        Arc::get_mut(discovery)
+            .expect("discovery is not shared yet")
+            .set_refresh_interval(Duration::ZERO);
     }
+    filter
 }
 
 fn validation_error(yaml: &str) -> String {
@@ -83,14 +163,19 @@ fn validation_error(yaml: &str) -> String {
         .to_string()
 }
 
+fn build_error(yaml: &str, clusters: &str) -> String {
+    match try_build_with(yaml, clusters, "{}") {
+        Ok(_) => panic!("{yaml}: expected a build error"),
+        Err(error) => error.to_string(),
+    }
+}
+
 fn body_json(response: &TerminalResponse) -> Value {
     serde_json::from_slice(response.body.as_ref().expect("response body")).expect("json body")
 }
 
 fn listed_ids(response: &TerminalResponse) -> Vec<String> {
-    let body = body_json(response);
-    assert_eq!(body["object"], "list");
-    body["data"]
+    body_json(response)["data"]
         .as_array()
         .expect("data array")
         .iter()
@@ -106,10 +191,45 @@ fn set(values: &[&str]) -> BTreeSet<String> {
     values.iter().map(|&value| value.to_owned()).collect()
 }
 
-async fn respond(filter: &ModelCatalogFilter, method: Method, path: &str) -> FilterAction {
-    let request = make_request(method, path);
+/// Client request shape.
+#[derive(Clone, Copy)]
+enum Client {
+    /// No `anthropic-version` header.
+    OpenAi,
+    /// Sends `anthropic-version`.
+    Anthropic,
+}
+
+/// Classify with `ai_operation`, then run the catalog.
+async fn send(
+    filter: &ModelCatalogFilter,
+    client: Client,
+    method: Method,
+    uri: &str,
+    credentials: Option<CalloutCredentials>,
+) -> FilterAction {
+    let mut request = make_request(method, uri);
+    if matches!(client, Client::Anthropic) {
+        request
+            .headers
+            .insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
+    }
     let mut ctx = make_filter_context(&request);
+    if let Some(credentials) = credentials {
+        ctx.extensions.insert(credentials);
+    }
+    let classifier = AiOperationFilter::from_config(&serde_yaml::Value::Mapping(serde_yaml::Mapping::new()))
+        .expect("ai_operation builds");
+    let classified = classifier.on_request_head(&mut ctx).await.expect("classify");
+    assert!(
+        matches!(classified, FilterAction::Continue),
+        "ai_operation never terminates"
+    );
     filter.on_request(&mut ctx).await.expect("on_request")
+}
+
+async fn respond(filter: &ModelCatalogFilter, client: Client, uri: &str) -> TerminalResponse {
+    terminal(send(filter, client, Method::GET, uri, None).await)
 }
 
 fn terminal(action: FilterAction) -> TerminalResponse {
@@ -123,68 +243,50 @@ fn terminal(action: FilterAction) -> TerminalResponse {
 // Routing
 // -----------------------------------------------------------------------------
 
-#[test]
-fn route_matches_list_and_retrieve_paths() {
+#[tokio::test]
+async fn unclassified_requests_continue() {
     let filter = build(CATALOG);
-    assert_eq!(filter.route("/v1/models"), Some(CatalogRoute::List));
-    assert_eq!(filter.route("/v1/models/"), Some(CatalogRoute::List));
-    assert_eq!(
-        filter.route("/v1/models/gpt-4o"),
-        Some(CatalogRoute::Retrieve("gpt-4o"))
+    for (method, uri) in [
+        (Method::POST, "/v1/chat/completions"),
+        (Method::POST, "/v1/models"),
+        (Method::GET, "/v1/modelsx"),
+    ] {
+        assert!(
+            matches!(
+                send(&filter, Client::OpenAi, method, uri, None).await,
+                FilterAction::Continue
+            ),
+            "{uri}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn requests_without_ai_operation_continue() {
+    let filter = build(CATALOG);
+    let request = make_request(Method::GET, "/v1/models");
+    let mut ctx = make_filter_context(&request);
+    assert!(
+        matches!(
+            filter.on_request(&mut ctx).await.expect("on_request"),
+            FilterAction::Continue
+        ),
+        "the catalog relies on ai_operation to classify Models requests"
     );
-    assert_eq!(
-        filter.route("/v1/models/meta-llama/Llama-3.1-8B"),
-        Some(CatalogRoute::Retrieve("meta-llama/Llama-3.1-8B"))
-    );
-    assert_eq!(filter.route("/v1/modelsx"), None);
-    assert_eq!(filter.route("/v1/chat/completions"), None);
-}
-
-#[test]
-fn route_honours_custom_list_path() {
-    let filter = build("list_path: /catalog/models\nmodels: [{id: m}]");
-    assert_eq!(filter.route("/catalog/models"), Some(CatalogRoute::List));
-    assert_eq!(filter.route("/v1/models"), None);
-}
-
-#[tokio::test]
-async fn non_catalog_paths_continue() {
-    let filter = build(CATALOG);
-    assert!(matches!(
-        respond(&filter, Method::POST, "/v1/chat/completions").await,
-        FilterAction::Continue
-    ));
-}
-
-#[tokio::test]
-async fn non_get_methods_are_rejected_with_405() {
-    let filter = build(CATALOG);
-    let response = terminal(respond(&filter, Method::POST, "/v1/models").await);
-    assert_eq!(response.status, 405);
-    assert_eq!(response.headers["allow"], "GET, HEAD");
-    assert_eq!(body_json(&response)["error"]["code"], "method_not_allowed");
-}
-
-#[tokio::test]
-async fn head_is_answered_like_get() {
-    let filter = build(CATALOG);
-    let list = terminal(respond(&filter, Method::HEAD, "/v1/models").await);
-    assert_eq!(list.status, 200, "HEAD on the list path is allowed");
-    let hidden = terminal(respond(&filter, Method::HEAD, "/v1/models/claude-sonnet-4-5").await);
-    assert_eq!(hidden.status, 404, "HEAD applies the same visibility as GET");
 }
 
 // -----------------------------------------------------------------------------
-// Listing
+// OpenAI format
 // -----------------------------------------------------------------------------
 
 #[tokio::test]
 async fn anonymous_list_shows_only_public_models() {
     let filter = build(CATALOG);
-    let response = terminal(respond(&filter, Method::GET, "/v1/models").await);
+    let response = respond(&filter, Client::OpenAi, "/v1/models").await;
     assert_eq!(response.status, 200);
     assert_eq!(response.headers["content-type"], "application/json");
     assert_eq!(response.headers["cache-control"], "private, no-store");
+    assert_eq!(body_json(&response)["object"], "list");
     assert_eq!(listed_ids(&response), ["gpt-4o", "gpt4o", "meta-llama/Llama-3.1-8B"]);
 }
 
@@ -193,9 +295,8 @@ fn list_includes_restricted_models_for_matching_principal() {
     let filter = build(CATALOG);
     let empty = set(&[]);
     let body = filter.list_body(Some(principal("alice", &empty, &empty)));
-    let response = TerminalResponse::new(200).with_body(body);
     assert_eq!(
-        listed_ids(&response),
+        listed_ids(&TerminalResponse::new(200).with_body(body)),
         ["gpt-4o", "gpt4o", "meta-llama/Llama-3.1-8B", "claude-sonnet-4-5"]
     );
 }
@@ -203,42 +304,32 @@ fn list_includes_restricted_models_for_matching_principal() {
 #[test]
 fn list_serializes_openai_shape_and_catalog_metadata() {
     let filter = build(CATALOG);
-    let response = TerminalResponse::new(200).with_body(filter.list_body(None));
-    let body = body_json(&response);
+    let body = body_json(&TerminalResponse::new(200).with_body(filter.list_body(None)));
 
     let gpt = &body["data"][0];
     assert_eq!(gpt["object"], "model");
     assert_eq!(gpt["created"], 0, "static entries have no upstream to report created");
     assert_eq!(gpt["owned_by"], "praxis");
-    assert_eq!(
-        gpt["praxis"],
-        serde_json::json!({"aliases": ["gpt4o"]}),
-        "static entries report no provider metadata"
-    );
+    assert_eq!(gpt["praxis"], json!({"aliases": ["gpt4o"]}));
 
     let alias = &body["data"][1];
     assert_eq!(alias["praxis"]["alias_of"], "gpt-4o");
     assert!(alias["praxis"].get("aliases").is_none(), "aliases do not list aliases");
 
-    let llama = &body["data"][2];
     assert!(
-        llama.get("praxis").is_none(),
+        body["data"][2].get("praxis").is_none(),
         "entries without metadata omit the praxis key"
     );
 }
 
-// -----------------------------------------------------------------------------
-// Retrieval
-// -----------------------------------------------------------------------------
-
 #[tokio::test]
 async fn retrieve_returns_visible_model_and_decodes_path() {
     let filter = build(CATALOG);
-    let response = terminal(respond(&filter, Method::GET, "/v1/models/gpt4o").await);
+    let response = respond(&filter, Client::OpenAi, "/v1/models/gpt4o").await;
     assert_eq!(response.status, 200);
     assert_eq!(body_json(&response)["id"], "gpt4o");
 
-    let encoded = terminal(respond(&filter, Method::GET, "/v1/models/meta-llama%2FLlama-3.1-8B").await);
+    let encoded = respond(&filter, Client::OpenAi, "/v1/models/meta-llama%2FLlama-3.1-8B").await;
     assert_eq!(encoded.status, 200);
     assert_eq!(body_json(&encoded)["id"], "meta-llama/Llama-3.1-8B");
 }
@@ -246,8 +337,8 @@ async fn retrieve_returns_visible_model_and_decodes_path() {
 #[tokio::test]
 async fn hidden_and_unknown_models_return_identical_404() {
     let filter = build(CATALOG);
-    let hidden = terminal(respond(&filter, Method::GET, "/v1/models/claude-sonnet-4-5").await);
-    let unknown = terminal(respond(&filter, Method::GET, "/v1/models/no-such-model").await);
+    let hidden = respond(&filter, Client::OpenAi, "/v1/models/claude-sonnet-4-5").await;
+    let unknown = respond(&filter, Client::OpenAi, "/v1/models/no-such-model").await;
     assert_eq!(hidden.status, 404);
     assert_eq!(unknown.status, 404);
 
@@ -267,10 +358,95 @@ fn retrieve_restricted_model_for_matching_principal() {
     let empty = set(&[]);
     let response = filter.retrieve(
         filter.static_catalog(),
+        Format::OpenAi,
         "claude-sonnet-4-5",
         Some(principal("alice", &empty, &empty)),
     );
     assert_eq!(response.status, 200);
+}
+
+// -----------------------------------------------------------------------------
+// Anthropic format
+// -----------------------------------------------------------------------------
+
+#[tokio::test]
+async fn anthropic_clients_get_anthropic_model_objects() {
+    let filter = build(CATALOG);
+    let response = respond(&filter, Client::Anthropic, "/v1/models").await;
+    assert_eq!(response.status, 200);
+    let body = body_json(&response);
+    assert!(body.get("object").is_none(), "Anthropic lists have no object field");
+    assert_eq!(body["first_id"], "gpt-4o");
+    assert_eq!(body["last_id"], "meta-llama/Llama-3.1-8B");
+    assert_eq!(body["has_more"], false);
+    assert_eq!(
+        body["data"][0],
+        json!({
+            "id": "gpt-4o",
+            "type": "model",
+            "display_name": "gpt-4o",
+            "created_at": "1970-01-01T00:00:00Z",
+            "praxis": {"aliases": ["gpt4o"]},
+        }),
+        "unknown display_name and created_at fall back to the ID and the epoch"
+    );
+
+    let retrieved = respond(&filter, Client::Anthropic, "/v1/models/gpt4o").await;
+    assert_eq!(body_json(&retrieved)["type"], "model");
+}
+
+#[tokio::test]
+async fn anthropic_list_paginates() {
+    let filter = build(CATALOG);
+    let first = body_json(&respond(&filter, Client::Anthropic, "/v1/models?limit=2").await);
+    assert_eq!(first["data"].as_array().expect("data").len(), 2);
+    assert_eq!(first["first_id"], "gpt-4o");
+    assert_eq!(first["last_id"], "gpt4o");
+    assert_eq!(first["has_more"], true);
+
+    let second = body_json(&respond(&filter, Client::Anthropic, "/v1/models?limit=2&after_id=gpt4o").await);
+    assert_eq!(second["first_id"], "meta-llama/Llama-3.1-8B");
+    assert_eq!(second["has_more"], false);
+
+    let before = body_json(
+        &respond(
+            &filter,
+            Client::Anthropic,
+            "/v1/models?limit=1&before_id=meta-llama/Llama-3.1-8B",
+        )
+        .await,
+    );
+    assert_eq!(before["first_id"], "gpt4o");
+    assert_eq!(before["has_more"], true);
+}
+
+#[tokio::test]
+async fn anthropic_invalid_pagination_is_rejected() {
+    let filter = build(CATALOG);
+    for uri in [
+        "/v1/models?limit=0",
+        "/v1/models?limit=1001",
+        "/v1/models?limit=x",
+        "/v1/models?after_id=a&before_id=b",
+    ] {
+        let response = respond(&filter, Client::Anthropic, uri).await;
+        assert_eq!(response.status, 400, "{uri}");
+        assert_eq!(body_json(&response)["error"]["type"], "invalid_request_error", "{uri}");
+    }
+}
+
+#[tokio::test]
+async fn anthropic_errors_use_the_anthropic_envelope() {
+    let filter = build(CATALOG);
+    let hidden = respond(&filter, Client::Anthropic, "/v1/models/claude-sonnet-4-5").await;
+    assert_eq!(hidden.status, 404);
+    assert_eq!(
+        body_json(&hidden),
+        json!({
+            "type": "error",
+            "error": {"type": "not_found_error", "message": "The model 'claude-sonnet-4-5' does not exist"},
+        })
+    );
 }
 
 // -----------------------------------------------------------------------------
@@ -313,16 +489,19 @@ fn authenticated_default_visibility_requires_identity() {
 // -----------------------------------------------------------------------------
 
 #[test]
-fn from_config_registers_valid_catalog() {
-    let value: serde_yaml::Value = serde_yaml::from_str(CATALOG).expect("yaml");
-    let filter = ModelCatalogFilter::from_config(&value).expect("filter builds");
-    assert_eq!(filter.name(), "model_catalog");
-}
-
-#[test]
 fn unknown_fields_are_rejected() {
-    let value: serde_yaml::Value = serde_yaml::from_str("models: [{id: m, colour: blue}]").expect("yaml");
-    assert!(ModelCatalogFilter::from_config(&value).is_err());
+    for yaml in [
+        "models: [{id: m, colour: blue}]",
+        "list_path: /v1/models\nmodels: [{id: m}]",
+        "upstreams: [{cluster: a, url: 'http://h/v1/models'}]",
+        "upstreams: [{cluster: a, provider: openai}]",
+        "upstreams: [{cluster: a, bearer_token_env_var: KEY}]",
+    ] {
+        assert!(
+            serde_yaml::from_str::<ModelCatalogConfig>(yaml).is_err(),
+            "{yaml}: should be rejected"
+        );
+    }
 }
 
 #[test]
@@ -332,24 +511,13 @@ fn per_model_metadata_is_not_configurable() {
         "models: [{id: m, created: 1700000000}]",
         "models: [{id: m, owned_by: openai}]",
         "models: [{id: m, provider: openai}]",
-        "models: [{id: m, version: '2024-08-06'}]",
+        "models: [{id: m, display_name: M}]",
         "models: [{id: m, capabilities: [chat_completions]}]",
-        "models: [{id: m, cost_tier: standard}]",
     ] {
-        let value: serde_yaml::Value = serde_yaml::from_str(yaml).expect("yaml");
         assert!(
-            ModelCatalogFilter::from_config(&value).is_err(),
+            serde_yaml::from_str::<ModelCatalogConfig>(yaml).is_err(),
             "{yaml}: metadata must come from upstreams, not config"
         );
-    }
-}
-
-#[test]
-fn upstream_headers_need_exactly_one_value_source() {
-    for headers in ["[{name: x-key}]", "[{name: x-key, value: v, value_env_var: V}]"] {
-        let yaml = format!("upstreams: [{{name: a, url: 'http://h/v1/models', headers: {headers}}}]");
-        let value: serde_yaml::Value = serde_yaml::from_str(&yaml).expect("yaml");
-        assert!(ModelCatalogFilter::from_config(&value).is_err(), "{yaml}");
     }
 }
 
@@ -364,8 +532,6 @@ fn validation_rejects_invalid_catalogs() {
             "models: [{id: m, upstream_id: n}]",
             "upstream_id for 'm' requires upstreams",
         ),
-        ("list_path: v1/models\nmodels: [{id: m}]", "must start with '/'"),
-        ("list_path: /v1/models/\nmodels: [{id: m}]", "must not end with '/'"),
         ("models: [{id: ''}]", "must not be empty"),
         ("models: [{id: 'a b'}]", "cannot appear in a path"),
         ("models: [{id: m}, {id: m}]", "duplicate model id 'm'"),
@@ -381,23 +547,21 @@ fn validation_rejects_invalid_catalogs() {
 fn validation_rejects_invalid_upstreams() {
     for (yaml, expected) in [
         (
-            "upstreams: [{name: a, url: 'http://127.0.0.1/v1/models'}]\nrefresh_interval_secs: 0",
+            "upstreams: [{cluster: a}]\nrefresh_interval_secs: 0",
             "refresh_interval_secs must be at least 1",
         ),
         (
-            "upstreams: [{name: a, url: 'http://127.0.0.1/v1/models'}]\nunconfigured_models: hide",
+            "upstreams: [{cluster: a}]\nunconfigured_models: hide",
             "requires at least one models entry",
         ),
         (
-            "upstreams: [{name: a, url: 'http://h/v1/models'}, {name: a, url: 'http://h/v1/models'}]",
-            "duplicate upstream name 'a'",
+            "upstreams: [{cluster: a}, {cluster: a}]",
+            "duplicate upstream cluster 'a'",
         ),
+        ("upstreams: [{cluster: ''}]", "cluster names must not be empty"),
+        ("upstreams: [{cluster: a, path: v1/models}]", "must start with '/'"),
         (
-            "upstreams: [{name: '', url: 'http://h/v1/models'}]",
-            "names must not be empty",
-        ),
-        (
-            "upstreams: [{name: a, url: 'http://h/v1/models'}]\nmodels: [{id: m, upstream_id: x}, {id: n, upstream_id: x}]",
+            "upstreams: [{cluster: a}]\nmodels: [{id: m, upstream_id: x}, {id: n, upstream_id: x}]",
             "upstream id 'x' is claimed by more than one entry",
         ),
     ] {
@@ -406,59 +570,88 @@ fn validation_rejects_invalid_upstreams() {
     }
 }
 
+#[test]
+fn validation_rejects_invalid_user_credentials() {
+    for (yaml, expected) in [
+        (
+            "upstreams: [{cluster: a, user_credential: {slot: '', authority: 'h:1'}}]",
+            "slot for upstream 'a' must not be empty",
+        ),
+        (
+            "upstreams: [{cluster: a, user_credential: {slot: s, authority: 'h:1', header: 'bad header'}}]",
+            "header for upstream 'a' is invalid",
+        ),
+    ] {
+        let error = validation_error(yaml);
+        assert!(error.contains(expected), "{yaml}: expected '{expected}' in '{error}'");
+    }
+}
+
+#[test]
+fn upstreams_must_name_declared_clusters() {
+    let error = build_error("upstreams: [{cluster: missing}]", "[]");
+    assert!(error.contains("unknown cluster 'missing'"), "{error}");
+}
+
+#[test]
+fn user_credential_authority_must_be_host_and_port() {
+    let error = build_error(
+        "upstreams: [{cluster: a, user_credential: {slot: s, authority: 'no-port'}}]",
+        "[{name: a, endpoints: ['127.0.0.1:1']}]",
+    );
+    assert!(error.contains("user_credential for upstream 'a'"), "{error}");
+}
+
 // -----------------------------------------------------------------------------
 // Upstream discovery
 // -----------------------------------------------------------------------------
 
-/// Serve `models` from `GET /v1/models` on a fresh mock upstream.
-async fn upstream(models: Value) -> MockServer {
+/// Serve `body` from `GET /v1/models` on a fresh mock upstream.
+async fn upstream(body: Value) -> MockServer {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/v1/models"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"object": "list", "data": models})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(body))
         .mount(&server)
         .await;
     server
 }
 
-/// Upstream entry pointing at a mock server's model list.
-fn upstream_yaml(name: &str, server: &MockServer, extra: &str) -> String {
-    format!(
-        "  - name: {name}\n    url: {}/v1/models\n    allow_private: true\n{extra}",
-        server.uri()
-    )
+/// OpenAI-shaped list body.
+fn openai_list(models: &Value) -> Value {
+    json!({"object": "list", "data": models})
 }
 
-fn build_discovered(upstreams: &[String], rest: &str) -> ModelCatalogFilter {
-    build(&format!("upstreams:\n{}{rest}", upstreams.concat()))
+/// Top-level cluster declarations pointing at mock servers.
+fn clusters(servers: &[(&str, &MockServer)]) -> String {
+    let entries: Vec<Value> = servers
+        .iter()
+        .map(|(name, server)| json!({"name": name, "endpoints": [server.address().to_string()]}))
+        .collect();
+    serde_json::to_string(&entries).expect("clusters json")
 }
 
 async fn list_ids(filter: &ModelCatalogFilter) -> Vec<String> {
-    let response = terminal(respond(filter, Method::GET, "/v1/models").await);
-    assert_eq!(response.status, 200, "list should succeed");
+    let response = respond(filter, Client::OpenAi, "/v1/models").await;
+    assert_eq!(response.status, 200, "list should succeed: {:?}", response.body);
     listed_ids(&response)
 }
 
-/// OpenAI and vLLM upstreams overlaid by gpt-4o (with an alias), a restricted
-/// llama entry mapped by `upstream_id`, and an entry no upstream reports. The
-/// servers are returned so they outlive the filter's fetches.
-async fn overlay_fixture() -> (MockServer, MockServer, ModelCatalogFilter) {
-    let openai = upstream(json!([
+/// OpenAI- and Anthropic-shaped upstreams overlaid by gpt-4o (with an alias),
+/// a restricted llama entry mapped by `upstream_id`, and an entry no upstream
+/// reports. The servers are returned so they outlive the filter's fetches.
+async fn overlay_fixture() -> (MockServer, MockServer, Arc<ModelCatalogFilter>) {
+    let openai = upstream(openai_list(&json!([
         {"id": "gpt-4o", "object": "model", "created": 1_715_000_000, "owned_by": "system"},
-        {"id": "gpt-4o-mini", "object": "model", "created": 1_721_000_000, "owned_by": "system"},
-    ]))
-    .await;
-    let vllm = upstream(json!([
         {"id": "meta-llama/Llama-3.1-70B-Instruct", "object": "model", "owned_by": "vllm"},
-        {"id": "gpt-4o", "object": "model", "owned_by": "vllm"},
-    ]))
+    ])))
     .await;
-    let filter = build_discovered(
-        &[
-            upstream_yaml("openai", &openai, "    provider: openai\n"),
-            upstream_yaml("vllm", &vllm, "    provider: vllm\n"),
-        ],
+    let anthropic = upstream(anthropic_fixture_list()).await;
+    let filter = build_with(
         "
+upstreams:
+  - cluster: openai
+  - cluster: anthropic
 models:
   - id: gpt-4o
     aliases: [gpt4o]
@@ -467,118 +660,247 @@ models:
     visible_to: {subjects: [alice]}
   - id: retired-model
 ",
+        &clusters(&[("openai", &openai), ("anthropic", &anthropic)]),
+        "{}",
     );
-    (openai, vllm, filter)
+    (openai, anthropic, filter)
 }
 
-/// The discovered list body as `alice` sees it.
-async fn alice_list(filter: &ModelCatalogFilter) -> TerminalResponse {
+/// Anthropic-shaped list repeating `gpt-4o`, which the OpenAI upstream wins.
+fn anthropic_fixture_list() -> Value {
+    json!({
+        "data": [
+            {"id": "claude-sonnet-4-5", "type": "model", "display_name": "Claude Sonnet 4.5",
+             "created_at": "2025-09-29T00:00:00Z"},
+            {"id": "gpt-4o", "type": "model", "display_name": "Duplicate", "created_at": "2025-01-01T00:00:00Z"},
+        ],
+        "has_more": false,
+        "first_id": "claude-sonnet-4-5",
+        "last_id": "gpt-4o",
+    })
+}
+
+/// The discovered OpenAI list body as `alice` sees it.
+async fn alice_list(filter: &ModelCatalogFilter) -> Value {
     let snapshot = filter.discovery().snapshot().await.expect("snapshot");
     let catalog = snapshot.catalog.as_deref().expect("catalog");
     let empty = set(&[]);
-    TerminalResponse::new(200).with_body(catalog.list_body(&filter.overlay, Some(principal("alice", &empty, &empty))))
+    body_json(
+        &TerminalResponse::new(200)
+            .with_body(catalog.list_body(&filter.overlay, Some(principal("alice", &empty, &empty)))),
+    )
 }
 
 #[tokio::test]
-async fn discovered_catalog_lists_upstream_models_per_principal() {
-    let (_openai, _vllm, filter) = overlay_fixture().await;
+async fn discovered_catalog_merges_openai_and_anthropic_upstreams() {
+    let (_openai, _anthropic, filter) = overlay_fixture().await;
     assert_eq!(
         list_ids(&filter).await,
-        ["gpt-4o", "gpt4o", "gpt-4o-mini"],
+        ["gpt-4o", "gpt4o", "claude-sonnet-4-5"],
         "restricted entries are hidden, unreported entries are dropped, and the first upstream wins duplicates"
     );
-    assert_eq!(
-        listed_ids(&alice_list(&filter).await),
-        ["gpt-4o", "gpt4o", "gpt-4o-mini", "llama-70b"],
-        "an entry's upstream_id is listed under its client-facing id"
-    );
+    let alice = alice_list(&filter).await;
+    let ids: Vec<&str> = alice["data"]
+        .as_array()
+        .expect("data")
+        .iter()
+        .map(|model| model["id"].as_str().expect("id"))
+        .collect();
+    assert_eq!(ids, ["gpt-4o", "gpt4o", "llama-70b", "claude-sonnet-4-5"]);
 }
 
 #[tokio::test]
-async fn discovered_models_report_only_upstream_metadata() {
-    let (_openai, _vllm, filter) = overlay_fixture().await;
-    let body = body_json(&alice_list(&filter).await);
+async fn upstream_metadata_maps_into_both_formats() {
+    let (_openai, _anthropic, filter) = overlay_fixture().await;
+    let openai = alice_list(&filter).await;
 
-    let gpt = &body["data"][0];
+    let gpt = &openai["data"][0];
     assert_eq!(gpt["created"], 1_715_000_000, "created comes from the upstream");
     assert_eq!(gpt["owned_by"], "system", "owned_by comes from the upstream");
     assert_eq!(
         gpt["praxis"],
-        json!({"provider": "openai", "aliases": ["gpt4o"]}),
-        "configured entries take the upstream provider and nothing else"
+        json!({"aliases": ["gpt4o"]}),
+        "no provider label is invented"
     );
 
-    let mini = &body["data"][2];
+    let claude = &openai["data"][3];
+    assert_eq!(claude["created"], 1_759_104_000, "Anthropic created_at becomes created");
+    assert_eq!(claude["owned_by"], "praxis", "an owner the upstream omits falls back");
+    assert_eq!(claude["praxis"]["display_name"], "Claude Sonnet 4.5");
+
+    let anthropic = body_json(&respond(&filter, Client::Anthropic, "/v1/models").await);
+    let gpt = &anthropic["data"][0];
     assert_eq!(
-        mini["praxis"],
-        json!({"provider": "openai"}),
-        "unconfigured models take the upstream provider"
+        gpt["created_at"], "2024-05-06T12:53:20Z",
+        "OpenAI created becomes created_at"
     );
-
-    let llama = &body["data"][3];
-    assert_eq!(llama["owned_by"], "vllm");
-    assert_eq!(llama["created"], 0, "created the upstream omits is reported as unknown");
-    assert_eq!(llama["praxis"]["provider"], "vllm");
+    assert_eq!(gpt["display_name"], "gpt-4o");
+    assert!(gpt.get("owned_by").is_none());
+    let claude = &anthropic["data"][2];
+    assert_eq!(claude["display_name"], "Claude Sonnet 4.5");
+    assert_eq!(claude["created_at"], "2025-09-29T00:00:00Z");
+    assert!(
+        claude.get("praxis").is_none(),
+        "display_name is native in Anthropic format"
+    );
 }
 
 #[tokio::test]
 async fn claimed_upstream_ids_and_unreported_entries_are_not_listed() {
-    let (_openai, _vllm, filter) = overlay_fixture().await;
-    let raw = terminal(respond(&filter, Method::GET, "/v1/models/meta-llama%2FLlama-3.1-70B-Instruct").await);
+    let (_openai, _anthropic, filter) = overlay_fixture().await;
+    let raw = respond(
+        &filter,
+        Client::OpenAi,
+        "/v1/models/meta-llama%2FLlama-3.1-70B-Instruct",
+    )
+    .await;
     assert_eq!(raw.status, 404, "upstream ids claimed by an entry are not listed");
-    let retired = terminal(respond(&filter, Method::GET, "/v1/models/retired-model").await);
+    let retired = respond(&filter, Client::OpenAi, "/v1/models/retired-model").await;
     assert_eq!(retired.status, 404, "entries no upstream reports are not listed");
 }
 
 #[tokio::test]
 async fn hidden_unconfigured_models_are_not_listed() {
-    let server = upstream(json!([{"id": "a"}, {"id": "b"}])).await;
-    let filter = build_discovered(
-        &[upstream_yaml("u", &server, "")],
-        "unconfigured_models: hide\nmodels: [{id: b}]\n",
+    let server = upstream(openai_list(&json!([{"id": "a"}, {"id": "b"}]))).await;
+    let filter = build_with(
+        "upstreams: [{cluster: u}]\nunconfigured_models: hide\nmodels: [{id: b}]\n",
+        &clusters(&[("u", &server)]),
+        "{}",
     );
     assert_eq!(list_ids(&filter).await, ["b"]);
 }
 
 #[tokio::test]
-async fn upstream_credentials_are_sent() {
+async fn paginated_upstream_lists_are_followed() {
     let server = MockServer::start().await;
-    // cargo sets CARGO_PKG_NAME for test processes, so no unsafe set_var.
     Mock::given(method("GET"))
         .and(path("/v1/models"))
-        .and(header("authorization", "Bearer praxis-ai-filters"))
-        .and(header("anthropic-version", "2023-06-01"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": [{"id": "m"}]})))
+        .and(query_param("after_id", "a"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [{"id": "b", "type": "model"}], "has_more": false, "last_id": "b"
+        })))
         .mount(&server)
         .await;
-    let filter = build_discovered(
-        &[upstream_yaml(
-            "u",
-            &server,
-            "    bearer_token_env_var: CARGO_PKG_NAME\n    headers: [{name: anthropic-version, value: '2023-06-01'}]\n",
-        )],
-        "",
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [{"id": "a", "type": "model"}], "has_more": true, "last_id": "a"
+        })))
+        .mount(&server)
+        .await;
+    let filter = build_with("upstreams: [{cluster: u}]", &clusters(&[("u", &server)]), "{}");
+    assert_eq!(list_ids(&filter).await, ["a", "b"]);
+}
+
+#[tokio::test]
+async fn outbound_chain_credentials_reach_only_their_cluster() {
+    let keyed = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .and(header("x-api-key", "keyed-secret"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(openai_list(&json!([{"id": "keyed-model"}]))))
+        .mount(&keyed)
+        .await;
+    let open = upstream(openai_list(&json!([{"id": "open-model"}]))).await;
+    let filter = build_with(
+        "upstreams: [{cluster: keyed}, {cluster: open}]\noutbound_chain: discovery\n",
+        &clusters(&[("keyed", &keyed), ("open", &open)]),
+        "
+discovery:
+  - filter: credential_injection
+    clusters:
+      - name: keyed
+        header: x-api-key
+        value: keyed-secret
+",
     );
-    assert_eq!(list_ids(&filter).await, ["m"]);
+    assert_eq!(list_ids(&filter).await, ["keyed-model", "open-model"]);
+
+    let open_requests = open.received_requests().await.expect("recorded");
+    assert!(
+        open_requests
+            .iter()
+            .all(|request| !request.headers.contains_key("x-api-key")),
+        "a credential injected for one cluster never reaches another"
+    );
 }
 
-#[test]
-fn missing_upstream_credential_is_rejected_at_build() {
-    let yaml = "upstreams: [{name: u, url: 'http://127.0.0.1/v1/models', allow_private: true, \
-                bearer_token_env_var: DEFINITELY_NOT_SET_MODEL_CATALOG_XYZ123}]";
-    let value: serde_yaml::Value = serde_yaml::from_str(yaml).expect("yaml");
-    let error = ModelCatalogFilter::from_config(&value)
-        .err()
-        .expect("missing env var")
-        .to_string();
-    assert!(error.contains("is not set"), "{error}");
+#[tokio::test]
+async fn caller_scoped_upstreams_use_the_callers_credential() {
+    let tenant = MockServer::start().await;
+    for (token, model) in [("Bearer alice-token", "alice-model"), ("Bearer bob-token", "bob-model")] {
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .and(header("authorization", token))
+            .respond_with(ResponseTemplate::new(200).set_body_json(openai_list(&json!([{"id": model}]))))
+            .mount(&tenant)
+            .await;
+    }
+    let shared = upstream(openai_list(&json!([{"id": "shared-model"}]))).await;
+    let yaml = format!(
+        "upstreams:\n  - cluster: shared\n  - cluster: tenant\n    user_credential: {{slot: tenant, authority: '{}'}}\n",
+        tenant.address()
+    );
+    let filter = build_with(&yaml, &clusters(&[("shared", &shared), ("tenant", &tenant)]), "{}");
+
+    for (token, model) in [("Bearer alice-token", "alice-model"), ("Bearer bob-token", "bob-model")] {
+        let mut credentials = CalloutCredentials::new();
+        credentials.insert("tenant".to_owned(), SecretString::from(token));
+        let response = terminal(send(&filter, Client::OpenAi, Method::GET, "/v1/models", Some(credentials)).await);
+        assert_eq!(
+            listed_ids(&response),
+            ["shared-model", model],
+            "each caller sees its own list"
+        );
+    }
 }
 
-#[test]
-fn private_upstream_requires_opt_in() {
-    let value: serde_yaml::Value =
-        serde_yaml::from_str("upstreams: [{name: u, url: 'http://127.0.0.1/v1/models'}]").expect("yaml");
-    assert!(ModelCatalogFilter::from_config(&value).is_err());
+#[tokio::test]
+async fn caller_scoped_discovery_fails_closed_without_credentials() {
+    let tenant = upstream(openai_list(&json!([{"id": "tenant-model"}]))).await;
+    let yaml = format!(
+        "upstreams: [{{cluster: tenant, user_credential: {{slot: tenant, authority: '{}'}}}}]",
+        tenant.address()
+    );
+    let filter = build_with(&yaml, &clusters(&[("tenant", &tenant)]), "{}");
+
+    let openai = terminal(send(&filter, Client::OpenAi, Method::GET, "/v1/models", None).await);
+    assert_eq!(openai.status, 401);
+    assert_eq!(body_json(&openai)["error"]["type"], "authentication_error");
+    let anthropic = respond(&filter, Client::Anthropic, "/v1/models/tenant-model").await;
+    assert_eq!(anthropic.status, 401);
+    assert_eq!(body_json(&anthropic)["error"]["type"], "authentication_error");
+
+    assert!(
+        tenant.received_requests().await.expect("recorded").is_empty(),
+        "no upstream request is sent without the caller's credential"
+    );
+}
+
+#[tokio::test]
+async fn caller_credential_is_dropped_for_another_authority() {
+    let tenant = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(openai_list(&json!([{"id": "m"}]))))
+        .mount(&tenant)
+        .await;
+    let filter = build_with(
+        "upstreams: [{cluster: tenant, user_credential: {slot: tenant, authority: 'elsewhere.example:443'}}]",
+        &clusters(&[("tenant", &tenant)]),
+        "{}",
+    );
+    let mut credentials = CalloutCredentials::new();
+    credentials.insert("tenant".to_owned(), SecretString::from("Bearer secret"));
+    drop(send(&filter, Client::OpenAi, Method::GET, "/v1/models", Some(credentials)).await);
+    let requests = tenant.received_requests().await.expect("recorded");
+    assert!(!requests.is_empty(), "the model list is still requested");
+    assert!(
+        requests
+            .iter()
+            .all(|request| !request.headers.contains_key("authorization")),
+        "a credential bound to another authority is never sent"
+    );
 }
 
 #[tokio::test]
@@ -589,33 +911,33 @@ async fn catalog_is_unavailable_until_an_upstream_answers() {
         .respond_with(ResponseTemplate::new(500))
         .mount(&server)
         .await;
-    let filter = build_discovered(&[upstream_yaml("u", &server, "")], "");
+    let filter = build_with("upstreams: [{cluster: u}]", &clusters(&[("u", &server)]), "{}");
 
-    for path in ["/v1/models", "/v1/models/m"] {
-        let response = terminal(respond(&filter, Method::GET, path).await);
-        assert_eq!(response.status, 503, "{path}");
+    for uri in ["/v1/models", "/v1/models/m"] {
+        let response = respond(&filter, Client::OpenAi, uri).await;
+        assert_eq!(response.status, 503, "{uri}");
         let body = body_json(&response);
         assert_eq!(body["error"]["code"], "model_catalog_unavailable");
         assert_eq!(body["error"]["type"], "server_error");
     }
+    let anthropic = respond(&filter, Client::Anthropic, "/v1/models").await;
+    assert_eq!(anthropic.status, 503);
+    assert_eq!(body_json(&anthropic)["error"]["type"], "api_error");
 }
 
 #[tokio::test]
 async fn failed_refresh_keeps_last_known_list_and_removals_apply() {
-    let server = MockServer::start().await;
-    for response in [
-        ResponseTemplate::new(200).set_body_json(json!({"data": [{"id": "a"}, {"id": "b"}]})),
+    let server = upstream_sequence(vec![
+        ResponseTemplate::new(200).set_body_json(openai_list(&json!([{"id": "a"}, {"id": "b"}]))),
         ResponseTemplate::new(503),
-        ResponseTemplate::new(200).set_body_json(json!({"data": [{"id": "a"}]})),
-    ] {
-        Mock::given(method("GET"))
-            .and(path("/v1/models"))
-            .respond_with(response)
-            .up_to_n_times(1)
-            .mount(&server)
-            .await;
-    }
-    let filter = build_discovered(&[upstream_yaml("u", &server, "")], "").refresh_always();
+        ResponseTemplate::new(200).set_body_json(openai_list(&json!([{"id": "a"}]))),
+    ])
+    .await;
+    let filter = refresh_always(build_with(
+        "upstreams: [{cluster: u}]",
+        &clusters(&[("u", &server)]),
+        "{}",
+    ));
     let discovery = filter.discovery();
 
     discovery.refresh_if_due().await;
@@ -641,16 +963,20 @@ async fn stale_snapshot_is_served_while_refreshing_in_background() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/v1/models"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": [{"id": "old"}]})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(openai_list(&json!([{"id": "old"}]))))
         .up_to_n_times(1)
         .mount(&server)
         .await;
     Mock::given(method("GET"))
         .and(path("/v1/models"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": [{"id": "new"}]})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(openai_list(&json!([{"id": "new"}]))))
         .mount(&server)
         .await;
-    let filter = build_discovered(&[upstream_yaml("u", &server, "")], "").refresh_always();
+    let filter = refresh_always(build_with(
+        "upstreams: [{cluster: u}]",
+        &clusters(&[("u", &server)]),
+        "{}",
+    ));
 
     assert_eq!(list_ids(&filter).await, ["old"], "the first request fetches inline");
     assert_eq!(
@@ -666,6 +992,20 @@ async fn stale_snapshot_is_served_while_refreshing_in_background() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     panic!("the background refresh never replaced the snapshot");
+}
+
+/// Answer successive `GET /v1/models` requests with `responses`, in order.
+async fn upstream_sequence(responses: Vec<ResponseTemplate>) -> MockServer {
+    let server = MockServer::start().await;
+    for response in responses {
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(response)
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+    }
+    server
 }
 
 /// IDs in the current discovered snapshot, without triggering a refresh.
