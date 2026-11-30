@@ -414,22 +414,17 @@ mod tests {
         use super::*;
 
         #[test]
-        fn every_spec_declares_a_contract_and_only_local_operations_own_it() {
+        fn every_spec_declares_a_contract_and_passthrough_operations_do_not_own_it() {
             for spec in OPERATION_SPECS {
                 assert!(
                     spec.owned_contract().is_some(),
                     "{} lacks a contract",
                     spec.operation_id()
                 );
-                let local = matches!(
-                    spec.operation,
-                    FilesOperation::ListFiles | FilesOperation::RetrieveFile | FilesOperation::DeleteFile
-                );
-                assert_eq!(
-                    spec.owns_contract(),
-                    local,
-                    "{} ownership must follow its handler: only list, retrieve and delete are local; a newly \
-                     local operation needs handler-produced tests for every declared error status",
+                assert!(
+                    !spec.owns_contract(),
+                    "{} is passthrough until the filter is registered and provisioned; flip it to Local together \
+                     with handler-produced tests for every declared error status",
                     spec.operation_id()
                 );
             }

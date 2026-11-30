@@ -97,42 +97,34 @@ pub(super) fn invalid_query_response(invalid: &InvalidQuery) -> Result<TerminalR
 /// Render a service failure. `file_id` names the requested file for retrieve
 /// and delete.
 pub(super) fn error_response(error: &FileServiceError, file_id: Option<&str>) -> Result<TerminalResponse, FilterError> {
-    match error {
-        FileServiceError::NotFound => {
-            let message = file_id.map_or_else(
+    let (status, message, kind, param) = match error {
+        FileServiceError::NotFound => (
+            404,
+            file_id.map_or_else(
                 || "No such File object.".to_owned(),
                 |id| format!("No such File object: {id}"),
-            );
-            json_response(
-                404,
-                &ErrorResponse::new(&message, "invalid_request_error", None, Some("id")),
-            )
-        },
+            ),
+            "invalid_request_error",
+            Some("id"),
+        ),
         // The pinned listFiles contract answers an unknown `after` cursor with
         // 404, not 400. The cursor value is not echoed.
-        FileServiceError::CursorNotFound => json_response(
+        FileServiceError::CursorNotFound => (
             404,
-            &ErrorResponse::new(
-                "No such File object for the 'after' cursor.",
-                "invalid_request_error",
-                None,
-                Some("after"),
-            ),
+            "No such File object for the 'after' cursor.".to_owned(),
+            "invalid_request_error",
+            Some("after"),
         ),
-        FileServiceError::InvalidInput(message) => {
-            json_response(400, &ErrorResponse::new(message, "invalid_request_error", None, None))
-        },
+        FileServiceError::InvalidInput(message) => (400, message.clone(), "invalid_request_error", None),
         // Upload, quota and stream failures cannot occur for list, retrieve or
         // delete; fail closed rather than invent a client status for them.
         FileServiceError::Catalog(_)
         | FileServiceError::Store(_)
         | FileServiceError::UploadTooLarge
         | FileServiceError::QuotaExceeded
-        | FileServiceError::Stream(_) => json_response(
-            500,
-            &ErrorResponse::new("Internal server error.", "server_error", None, None),
-        ),
-    }
+        | FileServiceError::Stream(_) => (500, "Internal server error.".to_owned(), "server_error", None),
+    };
+    json_response(status, &ErrorResponse::new(&message, kind, None, param))
 }
 
 /// Render a missing or unprovisioned catalog as a 503.
