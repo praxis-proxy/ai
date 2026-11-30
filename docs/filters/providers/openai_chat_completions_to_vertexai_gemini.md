@@ -11,6 +11,7 @@ Transforms OpenAI Chat Completions requests into Vertex AI Gemini `generateConte
 |-------|------|---------|-------------|
 | `project` | string | yes | GCP project ID used to construct the Vertex AI endpoint path. |
 | `region` | string | no | GCP region for the Vertex AI endpoint path. |
+| `allow_lossy_features` | `strict_json_schema`[] | no | Explicit exceptions for features that cannot be translated faithfully. |
 | `max_body_bytes` | integer | no | Maximum body size in bytes for `StreamBuffer` mode. |
 
 ## Examples
