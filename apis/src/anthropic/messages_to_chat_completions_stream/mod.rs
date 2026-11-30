@@ -150,6 +150,14 @@ impl HttpFilter for AnthropicMessagesToChatCompletionsStreamFilter {
             return Ok(FilterAction::Continue);
         }
 
+        if is_empty_body_response(ctx) {
+            return Ok(FilterAction::Reject(crate::anthropic::wire::error_rejection(
+                502,
+                crate::anthropic::wire::ErrorType::Api,
+                "upstream stream ended before delivering any content",
+            )));
+        }
+
         ctx.insert_filter_state(StreamState::default());
 
         if let Some(resp) = &mut ctx.response_header {
@@ -365,6 +373,7 @@ enum StreamProgress {
 
 /// Private state owned by one pipeline filter instance.
 #[derive(Default)]
+#[expect(clippy::struct_excessive_bools, reason = "streaming progress flags")]
 struct StreamState {
     /// Incremental SSE framing state.
     buffer: EventBuffer,
@@ -582,6 +591,18 @@ fn should_arm(ctx: &HttpFilterContext<'_>) -> bool {
     }
 
     true
+}
+
+/// Whether the upstream response declares an empty body via `Content-Length: 0`.
+///
+/// Pingora treats this as a terminal header response and never calls
+/// `on_response_body`, so the filter must handle it in `on_response`.
+fn is_empty_body_response(ctx: &HttpFilterContext<'_>) -> bool {
+    ctx.response_header
+        .as_ref()
+        .and_then(|r| r.headers.get(http::header::CONTENT_LENGTH))
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v == "0")
 }
 
 /// Whether an upstream filter classified this as a streaming request.
@@ -1419,7 +1440,7 @@ fn normalize_line_endings(s: &str) -> Cow<'_, str> {
 // -----------------------------------------------------------------------------
 
 #[cfg(test)]
-#[expect(clippy::unwrap_used, reason = "tests")]
+#[expect(clippy::panic, clippy::unwrap_used, reason = "tests")]
 mod tests {
     use std::borrow::Cow;
 
@@ -2455,6 +2476,39 @@ mod tests {
         assert!(
             is_armed(&ctx),
             "filter should arm via anthropic_messages_request.stream metadata"
+        );
+    }
+
+    #[tokio::test]
+    async fn on_response_rejects_empty_body_response() {
+        let filter = make_filter();
+        let req = crate::test_utils::make_request(http::Method::POST, "/v1/messages");
+        let mut ctx = crate::test_utils::make_filter_context(&req);
+        ctx.current_filter_id = Some(0);
+        let mut resp = crate::test_utils::make_response();
+        resp.headers.insert(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("text/event-stream"),
+        );
+        resp.headers
+            .insert(http::header::CONTENT_LENGTH, http::HeaderValue::from_static("0"));
+        ctx.response_header = Some(&mut resp);
+        ctx.record_ai_metadata("anthropic_messages_request.stream", "true".to_owned());
+
+        let action = filter.on_response(&mut ctx).await.unwrap();
+
+        let FilterAction::Reject(rejection) = action else {
+            panic!("empty body response should be rejected, got: {action:?}");
+        };
+        assert_eq!(rejection.status, 502, "status should be 502");
+        let body = String::from_utf8(rejection.body.unwrap().to_vec()).unwrap();
+        assert!(
+            body.contains("upstream stream ended before delivering any content"),
+            "rejection body should describe the empty response: {body}"
+        );
+        assert!(
+            !is_armed(&ctx),
+            "filter should not be armed after rejecting an empty response"
         );
     }
 

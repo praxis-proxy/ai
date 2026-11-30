@@ -295,8 +295,8 @@
           "feature": "streaming-terminal-events",
           "label": "Streaming terminates correctly",
           "status": "translated",
-          "note": "A stream that ends with the [DONE] sentinel emits the normal content_block_stop / message_delta / message_stop terminal sequence. A stream that closes without [DONE] emits a terminal Anthropic error event. Anthropic's documented ping keep-alive is not emitted: the filter is a synchronous chunk-by-chunk transform with no independent timer, and the upstream Chat Completions protocol has no ping concept to forward.",
-          "evidence": "apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:452-454; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:482-484; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1245-1260",
+          "note": "A stream that ends with the [DONE] sentinel emits the normal content_block_stop / message_delta / message_stop terminal sequence. A stream that closes without [DONE] emits a terminal Anthropic error event. An upstream Content-Length: 0 response is rejected 502 in on_response before the body phase. Anthropic's documented ping keep-alive is not emitted: the filter is a synchronous chunk-by-chunk transform with no independent timer, and the upstream Chat Completions protocol has no ping concept to forward.",
+          "evidence": "apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:153-159; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:463-465; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:493-495; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1414-1425; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:600-606",
           "blocker": null
         },
         {
@@ -1341,11 +1341,11 @@
     }
   ],
   "status_totals": {
-    "rejected": 20,
-    "dropped": 16,
+    "dropped": 14,
     "n-a": 10,
     "passthrough": 21,
-    "translated": 40,
+    "rejected": 20,
+    "translated": 41,
     "translated-lossy": 24
   }
 }

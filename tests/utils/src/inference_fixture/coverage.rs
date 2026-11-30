@@ -1255,6 +1255,7 @@ mod tests {
                 vec!["messages_to_chat_completions"],
                 vec!["messages_to_chat_completions"],
                 vec!["messages_to_chat_completions"],
+                vec!["messages_to_chat_completions"],
                 vec!["messages_native_passthrough"],
                 vec!["messages_native_passthrough"],
                 vec!["messages_native_passthrough"],
@@ -1372,6 +1373,7 @@ mod tests {
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
                 CoverageStatus::LiveCovered,
                 CoverageStatus::LiveCovered,
                 CoverageStatus::LiveCovered,
@@ -1460,8 +1462,8 @@ mod tests {
             ]
         );
         assert_eq!(report.features_total, 108, "manifest feature inventory count");
-        assert_eq!(report.scenarios_total, 83, "manifest scenario inventory count");
-        assert_eq!(report.recordings_total, 88, "manifest recording inventory count");
+        assert_eq!(report.scenarios_total, 84, "manifest scenario inventory count");
+        assert_eq!(report.recordings_total, 89, "manifest recording inventory count");
         assert_eq!(
             scenarios.keys().collect::<Vec<_>>(),
             vec![
@@ -1472,7 +1474,9 @@ mod tests {
                 "messages/basic-nonstream",
                 "messages/basic-stream",
                 "messages/degrade-features",
+                "messages/empty-stream-response",
                 "messages/empty-string-tool-arguments",
+                "messages/eof-without-done-stream",
                 "messages/invalid-tool-id",
                 "messages/malformed-success",
                 "messages/malformed-tool-arguments",
@@ -1624,6 +1628,14 @@ mod tests {
                 (
                     &"messages.streaming.usage".to_owned(),
                     &vec!["messages/basic-stream".to_owned()]
+                ),
+                (
+                    &"messages.streaming.terminal_empty_response".to_owned(),
+                    &vec!["messages/empty-stream-response".to_owned()]
+                ),
+                (
+                    &"messages.streaming.terminal_eof_without_done".to_owned(),
+                    &vec!["messages/eof-without-done-stream".to_owned()]
                 ),
                 (
                     &"messages.error.upstream".to_owned(),
