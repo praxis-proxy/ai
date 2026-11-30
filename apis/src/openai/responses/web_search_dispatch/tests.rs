@@ -3744,7 +3744,9 @@ async fn preflight_rejects_unenforceable_filters() {
         (DomainField::Blocked, serde_json::json!(["*.example.org"])),
         (DomainField::Blocked, serde_json::json!(too_many.clone())),
     ] {
-        let rejection = domain_list(Some(&value), field).unwrap_err();
+        let rejection = domain_entries(Some(&value), field)
+            .and_then(|entries| domain_list(entries, field))
+            .unwrap_err();
         let body: Value = serde_json::from_slice(rejection.body.as_ref().unwrap()).unwrap();
         let message = body["error"]["message"].as_str().unwrap();
         assert!(
@@ -3802,21 +3804,44 @@ async fn only_the_selected_web_search_tool_filters_apply() {
         );
     }
 
-    // A dropped tool's unenforceable filters are not validated; the selected
-    // tool's still are.
-    let dropped_invalid = serde_json::json!({
-        "model": "gpt-4o",
-        "input": "search praxis",
-        "tools": [
-            {"type": "web_search", "filters": {"search_domain_filter": ["example.org"]}},
-            {"type": "web_search_preview"},
-        ],
-    });
-    let action = run_initial_request(filter.as_ref(), dropped_invalid).await;
-    assert!(
-        matches!(action, FilterAction::Continue),
-        "a dropped tool's filters must not be validated, got {action:?}"
-    );
+    // As on hosted OpenAI, a dropped tool's domain entries are not parsed, but
+    // its filters must still be well formed. The selected tool gets both checks.
+    let dropped = |filters: Value| {
+        serde_json::json!({
+            "model": "gpt-4o",
+            "input": "search praxis",
+            "tools": [
+                {"type": "web_search", "filters": filters},
+                {"type": "web_search_preview"},
+            ],
+        })
+    };
+    for filters in [
+        serde_json::json!({"allowed_domains": ["example.org/path"]}),
+        serde_json::json!({"allowed_domains": ["*.example.org"]}),
+        serde_json::json!({"blocked_domains": ["example.org.."]}),
+    ] {
+        let action = run_initial_request(filter.as_ref(), dropped(filters.clone())).await;
+        assert!(
+            matches!(action, FilterAction::Continue),
+            "a dropped tool's domain entries must not be parsed: {filters} -> {action:?}"
+        );
+    }
+    let too_many: Vec<String> = (0..=MAX_DOMAINS_PER_LIST).map(|i| format!("d{i}.example")).collect();
+    for (filters, code) in [
+        (serde_json::json!("example.org"), "invalid_value"),
+        (serde_json::json!({"allowed_domains": "example.org"}), "invalid_value"),
+        (serde_json::json!({"allowed_domains": [1]}), "invalid_value"),
+        (serde_json::json!({"blocked_domains": "example.org"}), "invalid_value"),
+        (serde_json::json!({"blocked_domains": too_many}), "invalid_value"),
+        (
+            serde_json::json!({"search_domain_filter": ["example.org"]}),
+            "unsupported_parameter",
+        ),
+    ] {
+        let action = run_initial_request(filter.as_ref(), dropped(filters)).await;
+        assert_filters_rejected(&action, code);
+    }
     let selected_invalid = serde_json::json!({
         "model": "gpt-4o",
         "input": "search praxis",

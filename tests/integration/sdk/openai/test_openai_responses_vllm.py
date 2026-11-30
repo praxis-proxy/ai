@@ -3698,6 +3698,38 @@ class TestOpenAIResponsesVLLM:
         assert forwarded == [], "preflight must precede any inference round"
 
     @pytest.mark.parametrize(
+        ("filters", "code"),
+        [
+            pytest.param({"allowed_domains": "example.com"}, "invalid_value", id="string-list"),
+            pytest.param({"blocked_domains": [1]}, "invalid_value", id="non-string-entry"),
+            pytest.param(
+                {"search_domain_filter": ["example.com"]}, "unsupported_parameter", id="unknown-key"
+            ),
+        ],
+    )
+    def test_hosted_web_search_rejects_malformed_filters_on_dropped_tool(
+        self, witness_tool_client, filters, code,
+    ):
+        """A dropped web-search tool's ``filters`` must be well formed, as on OpenAI (#2142)."""
+        client, forwarded = witness_tool_client
+        BraveSearchHandler.reset()
+        with pytest.raises(BadRequestError) as exc_info:
+            client.responses.create(
+                model="sdk-conversation-tool-stream",
+                input="DOMAIN-FILTER-DROPPED-2142",
+                tools=[
+                    {"type": "web_search", "filters": filters},
+                    WEB_SEARCH_PREVIEW_DE,
+                ],
+                store=False,
+                extra_headers={"x-user-brave-key": "controlled-test-only"},
+            )
+        assert exc_info.value.status_code == 400
+        assert exc_info.value.body["code"] == code, exc_info.value.body
+        assert BraveSearchHandler.request_count == 0, "preflight must precede any callout"
+        assert forwarded == [], "preflight must precede any inference round"
+
+    @pytest.mark.parametrize(
         ("tools", "tool_choice", "expected_country"),
         [
             pytest.param([{"type": "web_search"}], None, "US", id="omitted"),

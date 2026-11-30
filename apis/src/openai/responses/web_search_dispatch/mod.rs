@@ -113,6 +113,9 @@ impl DomainField {
     }
 }
 
+/// The unparsed entries of one shape-checked `filters` domain list.
+type DomainEntries<'a> = Option<&'a [Value]>;
+
 /// Server-side hard cap on search queries dispatched in one continuation.
 ///
 /// Bounds the number of (potentially paid) provider requests issued per
@@ -191,10 +194,13 @@ const PARTIAL_CLIPPED_OUTPUT: &str = "Web search was performed partially before 
 /// When a request declares more than one web-search tool, only the last one is
 /// used, whatever its type and regardless of `tool_choice`. Its `user_location`,
 /// `filters`, and `search_context_size` apply to every search in the request;
-/// the same settings on earlier web-search tools are ignored and not validated.
-/// An earlier tool's `allowed_domains` or `blocked_domains` therefore does not
-/// restrict results when a later web-search tool declares different or no
-/// `filters`. This matches observed hosted OpenAI behavior, which is
+/// the same settings on earlier web-search tools are ignored. An earlier tool's
+/// `allowed_domains` or `blocked_domains` therefore does not restrict results
+/// when a later web-search tool declares different or no `filters`. An earlier
+/// tool's `filters` must still be well formed (an object or null holding only
+/// `allowed_domains` and `blocked_domains`, each an array of at most 100
+/// strings or null), but its domain entries and `user_location` are not
+/// checked. This matches observed hosted OpenAI behavior, which is
 /// undocumented.
 ///
 /// Only `user_location.country` is forwarded to the provider. An omitted or
@@ -1300,7 +1306,12 @@ fn status_and_notice(successful: usize, n_queries: usize, query_cap: usize) -> (
 /// ignores the others, including their `user_location`, `filters`, and
 /// `search_context_size`. `tool_choice` does not change the selection.
 fn selected_web_search_tool(state: &ResponsesState) -> Option<&Value> {
-    state.tools.iter().rev().find(|tool| {
+    web_search_tools(state).next_back()
+}
+
+/// Every web-search tool declaration in `tools`, in order.
+fn web_search_tools(state: &ResponsesState) -> impl DoubleEndedIterator<Item = &Value> {
+    state.tools.iter().filter(|tool| {
         tool.get("type")
             .and_then(Value::as_str)
             .is_some_and(is_web_search_tool_type)
@@ -1332,8 +1343,18 @@ fn web_search_country_from_state(state: &ResponsesState) -> Option<&str> {
 
 /// Fail closed with a 400 when the initial request declares web-search `filters`
 /// dispatch cannot enforce (issue #1768).
+///
+/// As on hosted OpenAI, every web-search tool's `filters` must be well formed,
+/// but only the selected tool's domain entries are parsed.
 fn preflight_domain_filters(state: &ResponsesState) -> Result<(), Rejection> {
-    web_search_domain_filters_from_state(state).map(drop)
+    let mut tools = web_search_tools(state);
+    let Some(selected) = tools.next_back() else {
+        return Ok(());
+    };
+    for tool in tools {
+        filter_domain_lists(tool)?;
+    }
+    tool_domain_filters(selected).map(drop)
 }
 
 /// Resolve the selected web-search tool's domain filters.
@@ -1347,8 +1368,21 @@ fn web_search_domain_filters_from_state(state: &ResponsesState) -> Result<Domain
 ///
 /// Rejection messages never echo client-supplied keys or values.
 fn tool_domain_filters(tool: &Value) -> Result<DomainFilters, Rejection> {
+    let (allowed, blocked) = filter_domain_lists(tool)?;
+    Ok(DomainFilters::new(
+        domain_list(allowed, DomainField::Allowed)?,
+        domain_list(blocked, DomainField::Blocked)?,
+    ))
+}
+
+/// Check the shape of one web-search tool's `filters` and return its
+/// `allowed_domains` and `blocked_domains` entries, unparsed.
+///
+/// `filters` must be an object or null with only those two members. Hosted
+/// OpenAI enforces this shape on every web-search tool, including ignored ones.
+fn filter_domain_lists(tool: &Value) -> Result<(DomainEntries<'_>, DomainEntries<'_>), Rejection> {
     let filters = match tool.get("filters") {
-        None | Some(Value::Null) => return Ok(DomainFilters::Unrestricted),
+        None | Some(Value::Null) => return Ok((None, None)),
         Some(Value::Object(filters)) => filters,
         Some(_) => return Err(invalid_filters("web search filters must be an object or null.")),
     };
@@ -1363,16 +1397,15 @@ fn tool_domain_filters(tool: &Value) -> Result<DomainFilters, Rejection> {
             "web search filters support only allowed_domains and blocked_domains.",
         ));
     }
-    let allowed = domain_list(filters.get("allowed_domains"), DomainField::Allowed)?;
-    let blocked = domain_list(filters.get("blocked_domains"), DomainField::Blocked)?;
-    Ok(DomainFilters::new(allowed, blocked))
+    Ok((
+        domain_entries(filters.get("allowed_domains"), DomainField::Allowed)?,
+        domain_entries(filters.get("blocked_domains"), DomainField::Blocked)?,
+    ))
 }
 
-/// Parse one `filters` domain list from its JSON member.
-///
-/// This adapter owns the hosted entry cap and the client-facing message; the
-/// shared [`DomainList`] owns host parsing and matching.
-fn domain_list(value: Option<&Value>, field: DomainField) -> Result<Option<DomainList>, Rejection> {
+/// Check one `filters` domain list is null or an array of at most
+/// [`MAX_DOMAINS_PER_LIST`] strings, the hosted cap.
+fn domain_entries(value: Option<&Value>, field: DomainField) -> Result<DomainEntries<'_>, Rejection> {
     match value {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Array(entries)) if entries.iter().all(Value::is_string) => {
@@ -1382,18 +1415,29 @@ fn domain_list(value: Option<&Value>, field: DomainField) -> Result<Option<Domai
                     field.as_str()
                 )));
             }
-            DomainList::parse(entries.iter().filter_map(Value::as_str)).map_err(|_entry_error| {
-                invalid_filters(&format!(
-                    "filters.{} entries must be bare domain names such as `example.com`.",
-                    field.as_str()
-                ))
-            })
+            Ok(Some(entries))
         },
         Some(_) => Err(invalid_filters(&format!(
             "filters.{} must be an array of strings or null.",
             field.as_str()
         ))),
     }
+}
+
+/// Parse one shape-checked `filters` domain list.
+///
+/// This adapter owns the client-facing message; the shared [`DomainList`] owns
+/// host parsing and matching.
+fn domain_list(entries: DomainEntries<'_>, field: DomainField) -> Result<Option<DomainList>, Rejection> {
+    let Some(entries) = entries else {
+        return Ok(None);
+    };
+    DomainList::parse(entries.iter().filter_map(Value::as_str)).map_err(|_entry_error| {
+        invalid_filters(&format!(
+            "filters.{} entries must be bare domain names such as `example.com`.",
+            field.as_str()
+        ))
+    })
 }
 
 /// A 400 `invalid_value` rejection for an unenforceable web-search `filters` value.
