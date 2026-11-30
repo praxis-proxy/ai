@@ -110,11 +110,11 @@ impl AiOperationFilter {
     /// keep that backing storage instead of copying on every match.
     fn set_routing_headers(&self, ctx: &mut HttpFilterContext<'_>, matched: AiOperationMatch) {
         if let Some(name) = &self.config.application_protocol_header {
-            let value = static_routing_header_value(matched.application_protocol.as_str());
+            let value = http::HeaderValue::from_static(matched.application_protocol.as_str());
             ctx.request_headers_to_set.push((name.clone(), value));
         }
         if let Some(name) = &self.config.operation_header {
-            let value = static_routing_header_value(matched.operation_id);
+            let value = http::HeaderValue::from_static(matched.operation_id);
             ctx.request_headers_to_set.push((name.clone(), value));
         }
     }
@@ -262,14 +262,6 @@ fn install_error_formatter(ctx: &mut HttpFilterContext<'_>, protocol: Applicatio
         );
         ctx.extensions.insert(ErrorResponseFormatterHandle::new(formatter));
     }
-}
-
-/// Build a routing header value that reuses a registry `&'static str`.
-///
-/// Protocol and operation IDs are compile-time literals. `from_static` keeps
-/// that backing storage; `from_str` would copy the same bytes on every match.
-fn static_routing_header_value(value: &'static str) -> http::HeaderValue {
-    http::HeaderValue::from_static(value)
 }
 
 /// Publish a match as request extensions, metadata, and filter results.

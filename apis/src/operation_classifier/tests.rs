@@ -1094,7 +1094,7 @@ async fn an_anthropic_match_sets_the_configured_routing_headers() {
 
 /// Assert one registry literal is a valid static-backed header value.
 fn assert_static_routing_header(kind: &str, value: &'static str) {
-    let header = static_routing_header_value(value);
+    let header = http::HeaderValue::from_static(value);
     assert_eq!(header.as_bytes(), value.as_bytes(), "{kind}={value}");
     assert_eq!(
         header.as_bytes().as_ptr(),
