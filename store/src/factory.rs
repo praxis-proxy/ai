@@ -12,7 +12,7 @@ use std::{fmt, sync::Arc};
 
 use async_trait::async_trait;
 
-use crate::traits::PersistedStateBackend;
+use crate::{files::FilesBackend, traits::PersistedStateBackend};
 
 /// Canonical dedup key for an effective backend configuration.
 ///
@@ -28,6 +28,15 @@ impl EffectiveConfigKey {
     #[must_use]
     pub fn new(key: impl Into<Arc<str>>) -> Self {
         Self(key.into())
+    }
+
+    /// The canonical key text, for a combinator factory that embeds a
+    /// sub-factory's key in its own.
+    ///
+    /// Never log this value: the key may embed the database URL.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
     }
 }
 
@@ -99,10 +108,38 @@ pub trait RetireBackend: Send + Sync {
     async fn retire(&self) {}
 }
 
+/// A provisioned backend of one kind, as registered for request-path use.
+///
+/// Persisted-state backends and the Files backend are separate traits, so the
+/// registry, the lifecycle cache and [`ProvisionedBackend`] carry this enum.
+/// Use the explicit constructors: generic `From<Arc<T>>` impls for both
+/// variants would overlap under coherence.
+#[derive(Clone)]
+pub enum BackendHandle {
+    /// Combined response and conversation-item backend.
+    PersistedState(Arc<dyn PersistedStateBackend>),
+    /// Files backend (the catalog today).
+    Files(FilesBackend),
+}
+
+impl BackendHandle {
+    /// Wrap a persisted-state backend.
+    #[must_use]
+    pub fn persisted_state(backend: Arc<dyn PersistedStateBackend>) -> Self {
+        Self::PersistedState(backend)
+    }
+
+    /// Wrap a Files backend.
+    #[must_use]
+    pub fn files(backend: FilesBackend) -> Self {
+        Self::Files(backend)
+    }
+}
+
 /// A built, validated backend and the hook that retires its resources.
 pub struct ProvisionedBackend {
-    /// Combined backend handle registered for request-path use.
-    pub backend: Arc<dyn PersistedStateBackend>,
+    /// Backend handle registered for request-path use.
+    pub backend: BackendHandle,
     /// Retirement hook invoked on eviction.
     pub retire: Arc<dyn RetireBackend>,
 }

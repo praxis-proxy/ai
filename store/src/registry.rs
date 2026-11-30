@@ -17,6 +17,8 @@ use std::sync::{
 use dashmap::{DashMap, mapref::entry::Entry};
 
 use crate::{
+    factory::BackendHandle,
+    files::FilesBackend,
     owner::StateOwner,
     traits::{PersistedStateBackend, ResponseStore},
     types::{
@@ -32,8 +34,7 @@ use crate::{
 #[derive(Clone)]
 pub struct StoreRegistry {
     /// Named combined backends.
-    #[expect(clippy::type_complexity, reason = "DashMap of trait objects is inherently verbose")]
-    stores: Arc<DashMap<Arc<str>, Arc<dyn PersistedStateBackend>>>,
+    stores: Arc<DashMap<Arc<str>, BackendHandle>>,
     /// Set only after every backend required by this listener is registered.
     ready: Arc<AtomicBool>,
 }
@@ -587,9 +588,19 @@ impl StoreRegistry {
     /// Returns `StoreError::Unavailable` if a store with the same name is
     /// already registered.
     pub fn register(&self, name: &Arc<str>, store: Arc<dyn PersistedStateBackend>) -> Result<(), StoreError> {
+        self.register_handle(name, BackendHandle::persisted_state(store))
+    }
+
+    /// Register a named backend of any kind.
+    ///
+    /// # Errors
+    ///
+    /// Returns `StoreError::Unavailable` if a backend with the same name is
+    /// already registered.
+    pub fn register_handle(&self, name: &Arc<str>, handle: BackendHandle) -> Result<(), StoreError> {
         match self.stores.entry(Arc::clone(name)) {
             Entry::Vacant(entry) => {
-                entry.insert(store);
+                entry.insert(handle);
                 Ok(())
             },
             Entry::Occupied(_) => Err(StoreError::Unavailable(format!(
@@ -630,6 +641,15 @@ impl StoreRegistry {
         self.get_backend(name)
     }
 
+    /// Look up a Files backend by name.
+    ///
+    /// Returns `None` when the name is unregistered or holds a different kind
+    /// of backend. Clones the handle's `Arc`s only.
+    #[must_use]
+    pub fn files(&self, name: &str) -> Option<FilesBackend> {
+        self.get_files(name)
+    }
+
     /// Mark this listener's complete store set ready for request traffic.
     pub fn mark_ready(&self) {
         self.ready.store(true, Ordering::Release);
@@ -641,9 +661,25 @@ impl StoreRegistry {
         self.ready.load(Ordering::Acquire)
     }
 
+    /// Internal lookup of the registered handle of any kind.
+    fn get_handle(&self, name: &str) -> Option<BackendHandle> {
+        self.stores.get(name).map(|r| r.value().clone())
+    }
+
     /// Internal raw lookup used only to construct a constrained facade.
     fn get_backend(&self, name: &str) -> Option<Arc<dyn PersistedStateBackend>> {
-        self.stores.get(name).map(|r| Arc::clone(r.value()))
+        match self.get_handle(name)? {
+            BackendHandle::PersistedState(backend) => Some(backend),
+            BackendHandle::Files(_) => None,
+        }
+    }
+
+    /// Internal lookup of a Files backend by name.
+    fn get_files(&self, name: &str) -> Option<FilesBackend> {
+        match self.get_handle(name)? {
+            BackendHandle::Files(files) => Some(files),
+            BackendHandle::PersistedState(_) => None,
+        }
     }
 
     /// Return whether two registry handles share the same backing storage.
@@ -656,5 +692,128 @@ impl StoreRegistry {
 impl Default for StoreRegistry {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+#[cfg(feature = "test-support")]
+mod tests {
+    #![expect(clippy::expect_used, reason = "test fixtures")]
+
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+
+    use super::*;
+    use crate::{
+        files::{
+            CatalogError, CleanupClaim, FileCatalog, FileCompletion, FileListQuery, FileRecord, FileRecordPage,
+            NewFile, StoredFile,
+        },
+        memory::InMemoryStore,
+    };
+
+    /// Catalog whose every operation fails; the tests only compare handles.
+    struct StubCatalog;
+
+    fn stub_err<T>() -> Result<T, CatalogError> {
+        Err(CatalogError::Conflict)
+    }
+
+    #[async_trait]
+    impl FileCatalog for StubCatalog {
+        async fn create_pending(&self, _file: &NewFile) -> Result<u64, CatalogError> {
+            stub_err()
+        }
+
+        async fn complete_upload(
+            &self,
+            _owner: &StateOwner,
+            _id: &str,
+            _completion: FileCompletion,
+        ) -> Result<FileRecord, CatalogError> {
+            stub_err()
+        }
+
+        async fn fail_upload(&self, _owner: &StateOwner, _id: &str) -> Result<(), CatalogError> {
+            stub_err()
+        }
+
+        async fn get_ready(&self, _owner: &StateOwner, _id: &str) -> Result<Option<StoredFile>, CatalogError> {
+            stub_err()
+        }
+
+        async fn list_ready(
+            &self,
+            _owner: &StateOwner,
+            _query: &FileListQuery,
+        ) -> Result<FileRecordPage, CatalogError> {
+            stub_err()
+        }
+
+        async fn mark_for_deletion(&self, _owner: &StateOwner, _id: &str) -> Result<bool, CatalogError> {
+            stub_err()
+        }
+
+        async fn mark_expired_for_deletion(&self, _limit: u32) -> Result<u32, CatalogError> {
+            stub_err()
+        }
+
+        async fn fail_abandoned_uploads(&self, _abandon_after: Duration, _limit: u32) -> Result<u32, CatalogError> {
+            stub_err()
+        }
+
+        async fn claim_cleanup(&self, _lease: Duration, _limit: u32) -> Result<Vec<CleanupClaim>, CatalogError> {
+            stub_err()
+        }
+
+        async fn complete_cleanup(&self, _claim: &CleanupClaim) -> Result<bool, CatalogError> {
+            stub_err()
+        }
+    }
+
+    fn files_handle() -> BackendHandle {
+        BackendHandle::files(FilesBackend {
+            catalog: Arc::new(StubCatalog),
+        })
+    }
+
+    fn persisted_handle() -> BackendHandle {
+        BackendHandle::persisted_state(Arc::new(InMemoryStore::new()))
+    }
+
+    #[test]
+    fn kind_mismatch_lookups_return_none() {
+        let registry = StoreRegistry::new();
+        let files: Arc<str> = Arc::from("files");
+        let state: Arc<str> = Arc::from("state");
+        registry
+            .register_handle(&files, files_handle())
+            .expect("register files");
+        registry
+            .register_handle(&state, persisted_handle())
+            .expect("register state");
+
+        let owner = StateOwner::from_trusted_parts("tenant", "issuer", "subject").expect("owner");
+        assert!(
+            registry.backend("files").is_none(),
+            "files handle is not persisted state"
+        );
+        assert!(registry.get_scoped("files", &owner).is_none());
+        assert!(registry.files("state").is_none(), "persisted state is not files");
+        assert!(registry.files("missing").is_none());
+        assert!(registry.backend("state").is_some());
+        assert!(registry.files("files").is_some());
+        assert!(registry.contains("files"), "contains is kind-agnostic");
+    }
+
+    #[test]
+    fn register_handle_rejects_duplicates_across_kinds() {
+        let registry = StoreRegistry::new();
+        let name: Arc<str> = Arc::from("files");
+        registry.register_handle(&name, files_handle()).expect("first");
+        assert!(registry.register_handle(&name, files_handle()).is_err());
+        assert!(registry.register_handle(&name, persisted_handle()).is_err());
+        assert!(registry.register(&name, Arc::new(InMemoryStore::new())).is_err());
     }
 }
