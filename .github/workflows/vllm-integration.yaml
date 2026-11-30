@@ -3028,8 +3028,12 @@ jobs:
 
   gpu-start-runner:
     name: Start ephemeral EC2 GPU runner
+    # The runner registers with the org's PRAXIS_RUNNER_PAT inside the org's
+    # AWS account (vars.AWS_ROLE_ARN); no other repository owner can hold
+    # either, so skip instead of failing at configure-aws-credentials.
     if: |
-      github.event_name == 'schedule' ||
+      github.repository_owner == 'praxis-proxy' &&
+      (github.event_name == 'schedule' ||
       (
         github.event_name == 'workflow_dispatch' &&
         (inputs.run_live_vllm || inputs.run_claude_acceptance || inputs.run_codex_acceptance || inputs.run_opencode_acceptance || inputs.run_pi_acceptance || inputs.run_degradation_acceptance || inputs.run_compaction_only || inputs.codex_model != '')
@@ -3040,7 +3044,7 @@ jobs:
         github.event.label.name == 'vllm-full-suite' &&
         github.event.pull_request.head.repo.full_name == github.repository &&
         github.event.pull_request.user.login != 'dependabot[bot]'
-      )
+      ))
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
