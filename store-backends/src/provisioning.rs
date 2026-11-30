@@ -1330,7 +1330,7 @@ mod postgres_tests {
     fn catalog_config() -> serde_json::Value {
         json!({
             "database_url": "postgres://svc@93.184.216.34:5432/app",
-            "files_table": "praxis_files",
+            "files_table": "openai_files",
             "tenant_quota_bytes": 1024,
         })
     }

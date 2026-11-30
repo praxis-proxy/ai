@@ -22,6 +22,8 @@ use serde_json::Value;
 #[cfg(feature = "openai-conversations")]
 use super::{CONVERSATIONS_STORE_FILTER_NAME, CONVERSATIONS_STORE_NAME, conversations_store_ref_config};
 use super::{DEFAULT_STORE_NAME, RESPONSE_STORE_FILTER_NAME, discovery::find_store_configs};
+#[cfg(feature = "openai-files")]
+use super::{FILES_BACKEND_NAME, FILES_FILTER_NAME, FilesBackendFactory, files_store_ref_config};
 
 /// Location of a store reference within a transport's registry plans.
 pub type StoreRefLocation = (usize, usize);
@@ -39,10 +41,13 @@ pub fn discover_store_refs(
         .into_iter()
         .collect::<Result<Vec<_>, _>>()
         .map_err(|source| backend_error(DEFAULT_STORE_NAME, source))?;
-    let refs: Vec<StoreRef> = configs.iter().map(response_store_ref).collect::<Result<_, _>>()?;
+    #[cfg_attr(
+        not(any(feature = "openai-conversations", feature = "openai-files")),
+        expect(unused_mut, reason = "only the conversations and files discovery extend the refs")
+    )]
+    let mut refs: Vec<StoreRef> = configs.iter().map(response_store_ref).collect::<Result<_, _>>()?;
     #[cfg(feature = "openai-conversations")]
     {
-        let mut refs = refs;
         let configs = find_store_configs(roots, chains, CONVERSATIONS_STORE_FILTER_NAME)
             .into_iter()
             .collect::<Result<Vec<_>, _>>()
@@ -54,9 +59,17 @@ pub fn discover_store_refs(
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|error| backend_error(CONVERSATIONS_STORE_NAME, BackendError::Config(error.to_string())))?,
         );
-        Ok(refs)
     }
-    #[cfg(not(feature = "openai-conversations"))]
+    #[cfg(feature = "openai-files")]
+    {
+        for config in find_store_configs(roots, chains, FILES_FILTER_NAME) {
+            let config = config.map_err(|source| backend_error(FILES_BACKEND_NAME, source))?;
+            refs.push(
+                files_store_ref(&config)
+                    .map_err(|error| backend_error(FILES_BACKEND_NAME, BackendError::Config(error.to_string())))?,
+            );
+        }
+    }
     Ok(refs)
 }
 
@@ -67,24 +80,44 @@ pub fn discover_store_refs(
 /// and skipped, matching the server's pre-extraction planning behavior.
 #[must_use]
 pub fn discover_store_refs_permissive(roots: &[String], chains: &HashMap<&str, &[FilterEntry]>) -> Vec<StoreRef> {
-    let refs: Vec<StoreRef> = find_store_configs(roots, chains, RESPONSE_STORE_FILTER_NAME)
+    #[cfg_attr(
+        not(any(feature = "openai-conversations", feature = "openai-files")),
+        expect(unused_mut, reason = "only the conversations and files discovery extend the refs")
+    )]
+    let mut refs: Vec<StoreRef> = find_store_configs(roots, chains, RESPONSE_STORE_FILTER_NAME)
         .into_iter()
         .filter_map(Result::ok)
         .filter_map(|config| response_store_ref(&config).ok())
         .collect();
     #[cfg(feature = "openai-conversations")]
     {
-        let mut refs = refs;
         refs.extend(
             find_store_configs(roots, chains, CONVERSATIONS_STORE_FILTER_NAME)
                 .into_iter()
                 .filter_map(Result::ok)
                 .filter_map(|config| permissive_conversations_ref(&config)),
         );
-        refs
     }
-    #[cfg(not(feature = "openai-conversations"))]
+    #[cfg(feature = "openai-files")]
+    refs.extend(
+        find_store_configs(roots, chains, FILES_FILTER_NAME)
+            .into_iter()
+            .filter_map(Result::ok)
+            .filter_map(|config| permissive_files_ref(&config)),
+    );
     refs
+}
+
+/// Log and skip an invalid files config without rejecting discovery.
+#[cfg(feature = "openai-files")]
+fn permissive_files_ref(config: &serde_yaml::Value) -> Option<StoreRef> {
+    match files_store_ref(config) {
+        Ok(store_ref) => Some(store_ref),
+        Err(error) => {
+            tracing::error!(error = %error, "files store config could not be prepared for provisioning");
+            None
+        },
+    }
 }
 
 /// Preserve the server's Conversations diagnostics without rejecting discovery.
@@ -370,6 +403,17 @@ fn conversations_store_ref(filter_config: &serde_yaml::Value) -> Result<StoreRef
         name: Arc::from(CONVERSATIONS_STORE_NAME),
         backend_id: Arc::from(backend),
         config,
+    })
+}
+
+/// Build the files combinator ref: the catalog sub-factory is chosen by
+/// `catalog.backend` inside the config.
+#[cfg(feature = "openai-files")]
+fn files_store_ref(filter_config: &serde_yaml::Value) -> Result<StoreRef, FilterError> {
+    Ok(StoreRef {
+        name: Arc::from(FILES_BACKEND_NAME),
+        backend_id: Arc::from(FilesBackendFactory::BACKEND_ID),
+        config: files_store_ref_config(filter_config)?,
     })
 }
 
@@ -1160,5 +1204,54 @@ mod tests {
             backend_id: Arc::from("sqlite"),
             config: json!({"database_url": url}),
         }
+    }
+
+
+    #[cfg(feature = "openai-files")]
+    const FILES_FILTER: &str = "- filter: openai_files\n  catalog:\n    backend: postgres\n    database_url: postgres://u:p@127.0.0.1/db\n    tenant_quota_bytes: 1024\n";
+
+    #[cfg(feature = "openai-files")]
+    fn chain(yaml: &str) -> Vec<FilterEntry> {
+        serde_yaml::from_str(yaml).expect("filter chain")
+    }
+
+    #[cfg(feature = "openai-files")]
+    #[test]
+    fn discovers_files_ref_with_defaults() {
+        let filters = chain(FILES_FILTER);
+        let chains = HashMap::from([("main", filters.as_slice())]);
+        let roots = ["main".to_owned()];
+        for refs in [
+            discover_store_refs(&roots, &chains).expect("strict"),
+            discover_store_refs_permissive(&roots, &chains),
+        ] {
+            assert_eq!(refs.len(), 1);
+            assert_eq!(refs[0].name.as_ref(), "files");
+            assert_eq!(refs[0].backend_id.as_ref(), "files");
+            assert_eq!(refs[0].config["catalog"]["backend"], "postgres");
+            assert_eq!(refs[0].config["catalog"]["files_table"], "openai_files");
+        }
+    }
+
+    #[cfg(feature = "openai-files")]
+    #[test]
+    fn discovers_files_filter_in_nested_branch_chain() {
+        let main = chain(
+            "- filter: iterative_request_router\n  steps:\n    - filters:\n        - filter: openai_files\n          catalog:\n            backend: postgres\n            database_url: postgres://u:p@127.0.0.1/db\n            tenant_quota_bytes: 1\n",
+        );
+        let named = chain(FILES_FILTER);
+        let chains = HashMap::from([("main", main.as_slice()), ("named", named.as_slice())]);
+        let roots = ["main".to_owned(), "named".to_owned()];
+        assert_eq!(discover_store_refs(&roots, &chains).expect("strict").len(), 2);
+    }
+
+    #[cfg(feature = "openai-files")]
+    #[test]
+    fn invalid_files_config_is_strict_error_and_permissive_skip() {
+        let filters = chain("- filter: openai_files\n  catalog:\n    backend: postgres\n    bogus: 1\n");
+        let chains = HashMap::from([("main", filters.as_slice())]);
+        let roots = ["main".to_owned()];
+        assert!(discover_store_refs(&roots, &chains).is_err());
+        assert!(discover_store_refs_permissive(&roots, &chains).is_empty());
     }
 }
