@@ -301,6 +301,10 @@ which existing filters were considered and why extending them is unsuitable.
 - **Validate only proxy-needed fields**: let the
   backend handle parameter ranges, model
   availability, and role ordering.
+- **Actionable client errors**: Explain what the end user can change
+  in the request. When the remedy requires administrator access, tell
+  the user what behavior to ask their administrator to enable or change.
+  Keep configuration keys and exact flag settings in operator documentation.
 - **Log metadata, never content**: tracing fields
   carry sizes, counts, JSON types, IDs, and bounded
   classification fields (`type`, `code`). Request,
