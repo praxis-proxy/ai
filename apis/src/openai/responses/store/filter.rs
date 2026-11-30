@@ -79,7 +79,8 @@ use crate::{
     json_body::MAX_JSON_BODY_BYTES,
     openai::include::{IncludeFields, decode_query_component_strict, parse_include},
     service::responses::{
-        InputItemPage, ListParams, MAX_PAGE_LIMIT, Order, StoredOutputPlan, build_record, list_input_items,
+        InputItemPage, ListParams, MAX_PAGE_LIMIT, Order, StoredOutputPlan, apply_raw_created_at_token, build_record,
+        extract_top_level_created_at_token, list_input_items, render_stored_response_json, strip_created_at_token_key,
     },
     state_owner::{StateOwner, require_state_owner},
     store::{
@@ -481,6 +482,8 @@ fn build_streaming_record(
 ) -> Option<ResponseRecord> {
     let state = ctx.extensions.get::<ResponsesState>()?;
     let mut response_object = state.response_object.clone();
+    // Only the gateway writes private keys; never persist ones from upstream.
+    strip_created_at_token_key(&mut response_object);
     persist_citation_files(
         &mut response_object,
         &state.citation_files,
@@ -511,10 +514,14 @@ fn build_buffered_record(
     owner: StateOwner,
     request_input: Option<Value>,
 ) -> Option<ResponseRecord> {
+    // Capture the provider spelling before `serde_json` rounds non-integers to
+    // f64 (e.g. 1719900000.999999999 → 1719900001).
+    let created_at_token = extract_top_level_created_at_token(bytes).map(str::to_owned);
     let mut json = decode_response_body(bytes)?;
     let state = ctx.extensions.get::<ResponsesState>();
-    // Only the gateway writes the citation key; never store one from upstream.
+    // Only the gateway writes private keys; never store ones from upstream.
     strip_stored_citation_files(&mut json);
+    strip_created_at_token_key(&mut json);
     if let Some(state) = state {
         persist_citation_files(&mut json, &state.citation_files, &state.restored_citation_file_ids);
     }
@@ -528,7 +535,11 @@ fn build_buffered_record(
         collected_rounds: &state.collected_rounds,
         collected_provenance: &state.collected_output_provenance,
     });
-    build_record(json, owner, request_input, state_messages, plan)
+    let mut record = build_record(json, owner, request_input, state_messages, plan)?;
+    if let Some(token) = created_at_token.as_deref() {
+        apply_raw_created_at_token(&mut record, token);
+    }
+    Some(record)
 }
 
 /// Decode a buffered response body, logging and skipping on invalid JSON.
@@ -1321,7 +1332,7 @@ impl ResponseStoreFilter {
         match store.get_response(id).await {
             Ok(Some(mut record)) => {
                 strip_stored_citation_files(&mut record.response_object);
-                let body = serde_json::to_vec(&record.response_object).unwrap_or_default();
+                let body = render_stored_response_json(record.response_object);
                 FilterAction::Reject(
                     Rejection::status(200)
                         .with_header("content-type", "application/json")

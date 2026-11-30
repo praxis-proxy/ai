@@ -7,8 +7,13 @@
 
 use std::{borrow::Cow, ops::RangeInclusive};
 
+pub(crate) mod created_at;
 pub(crate) mod input_items;
 
+pub(crate) use created_at::{
+    apply_raw_created_at_token, created_at_unix_secs, extract_top_level_created_at_token, render_stored_response_json,
+    strip_created_at_token_key,
+};
 pub(crate) use input_items::{InputItemPage, ListParams, MAX_PAGE_LIMIT, Order, list_input_items};
 use serde_json::Value;
 use tracing::warn;
@@ -38,8 +43,8 @@ mod tests;
 /// missing a required field (`id`, `created_at`, `model`), i.e. it is not
 /// persistable. `created_at` follows the Response schema (`number` /
 /// `unixtime`): integer and floating JSON numbers are accepted for the store's
-/// whole-second index, while the public `response_object` keeps the provider
-/// value unchanged.
+/// whole-second index (truncated toward zero from the exact JSON token), while
+/// the public `response_object` keeps the provider spelling unchanged.
 /// `request_input` is the original create-request `input`; `state_messages` is
 /// the accumulated persistence history when rehydrate populated it. `plan`
 /// carries the agentic collection metadata used to reconcile stored history so
@@ -77,41 +82,6 @@ pub(crate) fn build_record(
         input: capture.input,
         messages: capture.messages,
     })
-}
-
-/// Largest absolute Unix-seconds magnitude accepted from a JSON float.
-///
-/// Stays inside the exact-integer range of `f64` (2^53 − 1) so the later
-/// truncation to `i64` does not depend on an `i64`→`f64` bound cast.
-const MAX_UNIX_SECS_FROM_FLOAT: f64 = 9_007_199_254_740_991.0;
-
-/// Whole-second Unix index from a Response `created_at` JSON number.
-///
-/// Prefer an exact integer parse, then accept a finite float (including
-/// integral-with-decimal forms such as `1719900000.0`) truncated toward zero.
-/// Out-of-range or non-numeric values return `None` so the response is not
-/// treated as persistable.
-fn created_at_unix_secs(value: &Value) -> Option<i64> {
-    let number = value.as_number()?;
-    if let Some(secs) = number.as_i64() {
-        return Some(secs);
-    }
-    if let Some(secs) = number.as_u64() {
-        return i64::try_from(secs).ok();
-    }
-    let float = number.as_f64()?;
-    if !float.is_finite() {
-        return None;
-    }
-    let truncated = float.trunc();
-    if !(-MAX_UNIX_SECS_FROM_FLOAT..=MAX_UNIX_SECS_FROM_FLOAT).contains(&truncated) {
-        return None;
-    }
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "truncated float is range-checked into exact i64 whole seconds"
-    )]
-    Some(truncated as i64)
 }
 
 /// Stored input and message history extracted from a Responses API exchange.
