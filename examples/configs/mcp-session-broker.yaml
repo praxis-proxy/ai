@@ -22,8 +22,9 @@
 # The weather server's tools come from its own tools/list
 # (discover: true), listed inside the caller's backend session
 # with the caller's forwarded credential and cached per caller.
-# Its static entry overrides the listed description of
-# get_weather. The calendar server keeps a static catalog.
+# Its tool_overrides entry replaces the listed description of
+# get_weather; an override never adds a tool the server does
+# not list. The calendar server keeps a static catalog.
 #
 # The handshake runs as a filtered subrequest through a
 # generated outbound chain whose load_balancer references
@@ -59,19 +60,17 @@ filter_chains:
           max_response_bytes: 1048576
           forward_headers: [authorization]
         discovery:
-          max_entries: 4096
+          max_entries: 1024
           max_age_ms: 300000
-          idle_timeout_ms: 600000
-          max_concurrency: 8
-          max_tools: 512
+          max_tools: 128
+          timeout_ms: 5000
         servers:
           - name: weather
             cluster: weather-mcp
             path: /mcp
             tool_prefix: "weather_"
             discover: true
-            tool_policy: allow_all
-            tools:
+            tool_overrides:
               - name: get_weather
                 description: Get current weather
           - name: calendar
