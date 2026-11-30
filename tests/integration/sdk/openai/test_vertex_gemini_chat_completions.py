@@ -539,7 +539,7 @@ class TestVertexGeminiChatCompletions:
 
     def test_strict_json_schema_is_rejected_before_vertex(self, openai_client: OpenAI) -> None:
         FakeVertexGeminiHandler.last_request_body = None
-        with pytest.raises(BadRequestError, match=r"ask your administrator to enable `strict_json_schema`"):
+        with pytest.raises(BadRequestError, match=r"Ask your administrator to enable lossy translation"):
             openai_client.chat.completions.create(
                 model="gemini-2.0-flash",
                 messages=[{"role": "user", "content": "Return JSON."}],

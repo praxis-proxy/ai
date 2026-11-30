@@ -163,7 +163,7 @@ fn validate_request_fields(
                 crate::lossy_translation::require_opt_in(
                     allow_lossy_features,
                     super::config::LossyFeature::StrictJsonSchema,
-                    "`response_format.json_schema.strict` cannot be preserved by Vertex Gemini translation. Remove `strict: true` or ask your administrator to enable `strict_json_schema` in `allow_lossy_features`.",
+                    "`response_format.json_schema.strict` cannot be preserved by Vertex Gemini translation. Ask your administrator to enable lossy translation for this feature.",
                 )?;
             },
             Some("json_schema")
