@@ -84,6 +84,28 @@ unset AZURE_OPENAI_KEY AZURE_CLIENT_SECRET
 
 Then finish the [shared cleanup](README.md#cleanup-and-qualification).
 
+## Qualified Chat Completions configuration
+
+Hosted qualification used the `gpt-4o` deployment, Azure API version
+`2024-10-21`, and OpenAI Python SDK `3.49.0`. The live checks cover a text
+completion, a forced function call, streamed continuation after a tool result,
+token usage, and HTTP 400 for an invalid output limit.
+[Hosted SDK evidence](https://github.com/praxis-proxy/ai/actions/runs/45986840188/job/140464560333)
+
+The deployment in the upstream URL selects the model. The adapter removes the
+body's `model` field and forwards other request parameters for Azure to
+validate. The live tool check accepts a finish reason of `stop` when Azure
+returns the expected tool call. The adapter normalizes the error envelope
+and strips Azure content-filter annotations. Use the
+[translation matrix](../../conformance/translation-matrix.md#openai-chat-completions-to-azure-ai-chat-completions)
+for parameter and response details, including the limits of safety metadata
+and error normalization.
+
+The SDK ran with retries disabled. The gateway fixture configured no
+backend retry policy, so the evidence covers the initial attempt.
+The [controlled integration job](https://github.com/praxis-proxy/ai/actions/runs/46385927965/job/141736115978)
+covers tenant admission, upstream routing, and credential injection.
+
 ## Filter reference
 
 - [`openai_chat_completions_to_azureai_chat_completions`](../../filters/providers/openai_chat_completions_to_azureai_chat_completions.md)
