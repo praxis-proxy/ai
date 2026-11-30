@@ -502,15 +502,17 @@ fn convert_multipart_content(content_parts: &mut [Value]) -> Result<Vec<Value>, 
                         "image_url detail cannot be translated to Vertex Gemini. Omit `image_url.detail`.".to_owned(),
                     );
                 }
-                parts.push(convert_image_url(part.take()).ok_or(
-                    "Set `image_url.url` to a URL string, or use `data:<mime>;base64,<data>` for an inline image.",
-                )?);
+                parts.push(convert_image_url(part.take()).ok_or(INVALID_IMAGE_URL)?);
             },
         }
     }
 
     Ok(parts)
 }
+
+/// Client guidance for a missing URL string or malformed inline image URL.
+const INVALID_IMAGE_URL: &str =
+    "Set `image_url.url` to a URL string, or use `data:<mime>;base64,<data>` for an inline image.";
 
 /// Convert an OpenAI `image_url` content part to a Gemini `inlineData`
 /// or `fileData` part.
