@@ -416,7 +416,6 @@ fn translate_message_start(model: &str, id: &str, state: &mut StreamState) -> Re
             "role": "assistant",
             "content": ""
         }),
-        None::<&str>,
         None,
     )
 }
@@ -459,14 +458,15 @@ fn translate_content_block_start(
             id,
             model,
         },
-        serde_json::json!({}),
-        None::<&str>,
-        Some(vec![serde_json::json!({
-            "index":    index,
-            "id":       tool_use_id,
-            "type":     "function",
-            "function": {"name": name, "arguments": ""}
-        })]),
+        serde_json::json!({
+            "tool_calls": [{
+                "index":    index,
+                "id":       tool_use_id,
+                "type":     "function",
+                "function": {"name": name, "arguments": ""}
+            }]
+        }),
+        None,
     )
 }
 
@@ -498,7 +498,7 @@ fn translate_content_block_delta(
 
     match delta.iter().next() {
         Some((variant, Value::String(text))) if variant == "text" => {
-            chunk_bytes(context, serde_json::json!({"content": text}), None::<&str>, None)
+            chunk_bytes(context, ContentDelta { content: text }, None)
         },
         Some((variant, tool_input)) if variant == "toolUse" => {
             let partial_args = tool_input
@@ -512,19 +512,22 @@ fn translate_content_block_delta(
 
             chunk_bytes(
                 context,
-                serde_json::json!({}),
-                None::<&str>,
-                Some(vec![serde_json::json!({
-                    "index": index,
-                    "function": {"arguments": partial_args}
-                })]),
+                ToolArgumentsDelta {
+                    tool_calls: [ToolArgumentsCall {
+                        index,
+                        function: ToolArguments {
+                            arguments: partial_args,
+                        },
+                    }],
+                },
+                None,
             )
         },
         Some((variant, reasoning)) if variant == "reasoningContent" => {
             let Some(text) = extract_reasoning_delta(reasoning)? else {
                 return Ok(None);
             };
-            chunk_bytes(context, serde_json::json!({"reasoning": text}), None::<&str>, None)
+            chunk_bytes(context, ReasoningDelta { reasoning: text }, None)
         },
         Some((variant, _)) if ["citation", "toolResult", "image"].contains(&variant.as_str()) => Err(format!(
             "contentBlockDelta variant `{variant}` has no Chat Completions representation"
@@ -584,7 +587,6 @@ fn translate_message_stop(
         },
         serde_json::json!({}),
         Some(finish_reason),
-        None,
     )
 }
 
@@ -673,38 +675,92 @@ struct ChunkContext<'a> {
     model: &'a str,
 }
 
-/// Build a `chat.completion.chunk` JSON object and serialize it.
+/// One `chat.completion.chunk` frame, serialized from borrowed fields so
+/// streamed text is copied only into the output buffer.
+#[derive(Serialize)]
+struct ChatCompletionChunk<'a, D> {
+    /// Synthetic OpenAI response identifier.
+    id: &'a str,
+    /// Always `chat.completion.chunk`.
+    object: &'static str,
+    /// Response creation timestamp.
+    created: u64,
+    /// Requested Bedrock model identifier.
+    model: &'a str,
+    /// The single choice this translator emits.
+    choices: [ChunkChoice<'a, D>; 1],
+}
+
+/// `choices[0]` of a streaming chunk.
+#[derive(Serialize)]
+struct ChunkChoice<'a, D> {
+    /// Always `0`.
+    index: u32,
+    /// The `choices[0].delta` object.
+    delta: D,
+    /// Always `null`; Bedrock returns no log probabilities.
+    logprobs: Option<()>,
+    /// Set on the final chunk only.
+    finish_reason: Option<&'a str>,
+}
+
+/// Text content delta.
+#[derive(Serialize)]
+struct ContentDelta<'a> {
+    /// Borrowed Bedrock text fragment.
+    content: &'a str,
+}
+
+/// Reasoning text delta, in the vLLM `reasoning` field.
+#[derive(Serialize)]
+struct ReasoningDelta<'a> {
+    /// Borrowed Bedrock reasoning fragment.
+    reasoning: &'a str,
+}
+
+/// Tool-call argument delta for the in-progress tool call.
+#[derive(Serialize)]
+struct ToolArgumentsDelta<'a> {
+    /// The single tool call this fragment extends.
+    tool_calls: [ToolArgumentsCall<'a>; 1],
+}
+
+/// One `tool_calls[]` entry carrying an argument fragment.
+#[derive(Serialize)]
+struct ToolArgumentsCall<'a> {
+    /// Index of the tool call within the response.
+    index: u32,
+    /// Function argument fragment.
+    function: ToolArguments<'a>,
+}
+
+/// `tool_calls[].function` carrying an argument fragment.
+#[derive(Serialize)]
+struct ToolArguments<'a> {
+    /// Borrowed partial JSON arguments.
+    arguments: &'a str,
+}
+
+/// Serialize a `chat.completion.chunk` with the given `choices[0].delta`.
 ///
-/// * `delta` — the `choices[0].delta` object
-/// * `finish_reason` — `Some(reason)` for the final chunk, `None` otherwise
-/// * `tool_calls` — optional list of tool-call delta objects
+/// `finish_reason` is `Some(reason)` for the final chunk, `None` otherwise.
 fn chunk_bytes(
     context: ChunkContext<'_>,
-    delta: Value,
-    finish_reason: Option<impl Serialize>,
-    tool_calls: Option<Vec<Value>>,
+    delta: impl Serialize,
+    finish_reason: Option<&str>,
 ) -> Result<Option<Vec<u8>>, String> {
-    let finish_reason_value = finish_reason.map_or(Value::Null, |r| serde_json::to_value(r).unwrap_or(Value::Null));
-
-    let mut delta_obj = delta;
-    if let Some(tcs) = tool_calls
-        && let Some(obj) = delta_obj.as_object_mut()
-    {
-        obj.insert("tool_calls".to_owned(), Value::Array(tcs));
-    }
-
-    let chunk = serde_json::json!({
-        "id":     context.id,
-        "object": "chat.completion.chunk",
-        "created": context.created,
-        "model":  context.model,
-        "choices": [{
-            "index":         0,
-            "delta":         delta_obj,
-            "logprobs":      null,
-            "finish_reason": finish_reason_value
-        }]
-    });
+    let chunk = ChatCompletionChunk {
+        id: context.id,
+        object: "chat.completion.chunk",
+        created: context.created,
+        model: context.model,
+        choices: [ChunkChoice {
+            index: 0,
+            delta,
+            logprobs: None,
+            finish_reason,
+        }],
+    };
 
     serde_json::to_vec(&chunk)
         .map(Some)
