@@ -27,6 +27,11 @@ pub(super) const FILES_SCHEMA_VERSION: i64 = 1;
 /// Suffix appended to the files table name for the schema version table.
 const VERSION_SUFFIX: &str = "_schema_version";
 
+/// Suffix appended to the files table name for the store binding table.
+///
+/// Shorter than [`VERSION_SUFFIX`], so [`MAX_FILES_TABLE_LEN`] is unchanged.
+const BINDING_SUFFIX: &str = "_store_binding";
+
 /// Suffix of the listing index, which also serves the tenant quota sum.
 const LIST_INDEX_SUFFIX: &str = "_list_idx";
 
@@ -69,9 +74,26 @@ const FILES_TABLE: ExpectedTable = ExpectedTable {
     unique_indexes: &[&["storage_key"]],
 };
 
+/// The store binding table contract: a singleton primary key.
+const BINDING_TABLE: ExpectedTable = ExpectedTable {
+    columns: &["singleton", "store_id", "bound_at"],
+    primary_key: &["singleton"],
+    unique_indexes: &[],
+};
+
 /// Derive the schema version table name from the files table name.
 pub(crate) fn version_table(files: &str) -> String {
     format!("{files}{VERSION_SUFFIX}")
+}
+
+/// Derive the store binding table name from the files table name.
+///
+/// The table holds at most one row recording the byte store this catalog's
+/// `storage_key`s live in (one bucket per catalog). It is created now so that
+/// enforcing the binding later needs no schema version bump; nothing reads or
+/// writes it yet (#504).
+pub(crate) fn binding_table(files: &str) -> String {
+    format!("{files}{BINDING_SUFFIX}")
 }
 
 /// Derive the listing index name from the files table name.
@@ -159,6 +181,20 @@ fn lease_index_ddl(files: &str) -> String {
     )
 }
 
+/// DDL for the store binding table: at most one row, enforced by the `singleton` key.
+///
+/// The key is `TEXT` because the shared schema validator accepts only text keys.
+fn binding_table_ddl(files: &str) -> String {
+    let binding = binding_table(files);
+    format!(
+        "CREATE TABLE IF NOT EXISTS {binding} (\n\
+         \x20 singleton TEXT        PRIMARY KEY DEFAULT 'binding' CHECK (singleton = 'binding'),\n\
+         \x20 store_id  TEXT        NOT NULL,\n\
+         \x20 bound_at  TIMESTAMPTZ NOT NULL DEFAULT now()\n\
+         )"
+    )
+}
+
 /// Generate the idempotent DDL statements for the files schema.
 pub(super) fn generate_files_ddl(files: &str) -> Result<Vec<String>, StoreError> {
     validate_files_table(files)?;
@@ -170,6 +206,7 @@ pub(super) fn generate_files_ddl(files: &str) -> Result<Vec<String>, StoreError>
         pending_index_ddl(files),
         lease_index_ddl(files),
         format!("CREATE TABLE IF NOT EXISTS {versions} (version BIGINT PRIMARY KEY)"),
+        binding_table_ddl(files),
     ])
 }
 
@@ -187,7 +224,11 @@ pub(crate) async fn initialize_files_schema(pool: &sqlx::PgPool, files: &str) ->
     let ddl = generate_files_ddl(files)?;
     let mut initialization = begin_initialization(pool).await?;
     run_ddl(&mut initialization, &ddl).await?;
-    validate_expected_tables(&mut initialization, &[(files.to_owned(), FILES_TABLE)]).await?;
+    validate_expected_tables(
+        &mut initialization,
+        &[(files.to_owned(), FILES_TABLE), (binding_table(files), BINDING_TABLE)],
+    )
+    .await?;
     check_schema_version(&mut initialization, &version_table(files), FILES_SCHEMA_VERSION).await?;
     initialization
         .commit()
