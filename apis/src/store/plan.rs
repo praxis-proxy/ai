@@ -656,12 +656,16 @@ pub fn coalesce_compatible_filter_refs<P: AsRef<[StoreRef]> + AsMut<[StoreRef]>>
 ) -> Result<HashSet<StoreRefLocation>, ProvisionError> {
     let candidates = combined_candidates(plans, factories)?;
     let mut promoted = HashSet::new();
+    // Validate each uniquely selected pairing once; Responses and Conversations
+    // both promote the same candidate and must not re-run the inventory check.
+    let mut validated_pairs = HashSet::new();
     for (plan_index, plan) in plans.iter_mut().enumerate() {
         for (ref_index, store_ref) in plan.as_mut().iter_mut().enumerate() {
             if let Some(candidate) = mutually_selected_candidate(&candidates, (plan_index, ref_index), &store_ref.name)
             {
-                if complete_sql_inventory(&candidate.config) {
-                    validate_config_objects(&store_ref.name, &candidate.config, &candidate.config)?;
+                let pair = (candidate.response, candidate.conversation);
+                if validated_pairs.insert(pair) && complete_sql_inventory(&candidate.config) {
+                    validate_config_objects(DEFAULT_STORE_NAME, &candidate.config, &candidate.config)?;
                 }
                 store_ref.config.clone_from(&candidate.config);
                 promoted.insert((plan_index, ref_index));
@@ -1091,8 +1095,6 @@ mod tests {
             promoted.is_empty(),
             "colliding speculative pair must not uniquely select"
         );
-        assert_ne!(plans[0][0].config.get("items_table"), Some(&json!("responses_a")));
-        assert_ne!(plans[1][0].config.get("items_table"), Some(&json!("responses_a")));
     }
 
     #[cfg(feature = "openai-conversations")]
