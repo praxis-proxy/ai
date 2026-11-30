@@ -146,6 +146,17 @@ fn validate_request_fields(obj: &Map<String, Value>) -> Result<(), String> {
             Some("json_schema")
                 if format
                     .get("json_schema")
+                    .and_then(|schema| schema.get("strict"))
+                    .and_then(Value::as_bool)
+                    == Some(true) =>
+            {
+                return Err(
+                    "`response_format.json_schema.strict` cannot be preserved by Vertex Gemini translation".to_owned(),
+                );
+            },
+            Some("json_schema")
+                if format
+                    .get("json_schema")
                     .and_then(|schema| schema.get("schema"))
                     .is_some() => {},
             _ => return Err("unsupported `response_format` for Vertex Gemini translation".to_owned()),
@@ -2100,6 +2111,12 @@ mod tests {
 
         assert_eq!(parsed["generationConfig"]["responseMimeType"], "application/json");
         assert_eq!(parsed["generationConfig"]["responseSchema"]["type"], "object");
+
+        let mut explicit_false: Value = serde_json::from_slice(body).unwrap();
+        explicit_false["response_format"]["json_schema"]["strict"] = Value::Bool(false);
+        let result = transform_request(explicit_false.to_string().as_bytes()).unwrap();
+        let with_false: Value = serde_json::from_slice(&result.body).unwrap();
+        assert_eq!(with_false, parsed, "strict false must match an omitted strict flag");
     }
 
     // -------------------------------------------------------------------------

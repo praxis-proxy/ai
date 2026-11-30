@@ -724,10 +724,10 @@
         {
           "feature": "structured-output",
           "label": "Structured output / JSON schema",
-          "status": "dropped",
-          "note": "json_schema translates, but only json_schema.schema is read: name, description and strict are read by nothing. strict:true is accepted and silently ignored, so structured-output strictness is lost with no error.",
-          "evidence": "apis/src/vertex/gemini/request.rs:146-151; apis/src/vertex/gemini/request.rs:942-969",
-          "blocker": "https://github.com/praxis-proxy/ai/issues/2050"
+          "status": "translated",
+          "note": "Maps json_schema.schema to responseSchema. Requests with json_schema.strict set to true are rejected with HTTP 400 because the translator cannot preserve strictness. Name and description are omitted.",
+          "evidence": "apis/src/vertex/gemini/request.rs:142-163",
+          "blocker": null
         },
         {
           "feature": "streaming",
@@ -1341,11 +1341,11 @@
     }
   ],
   "status_totals": {
-    "dropped": 15,
+    "dropped": 14,
     "n-a": 10,
     "passthrough": 21,
     "rejected": 20,
-    "translated": 40,
+    "translated": 41,
     "translated-lossy": 24
   }
 }
