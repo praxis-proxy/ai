@@ -51,6 +51,7 @@ pub mod mcp_session {
         McpToolPage, paginate_tools,
     };
 }
+pub mod model_field;
 pub mod openai;
 pub mod operation;
 pub mod operation_classifier;
