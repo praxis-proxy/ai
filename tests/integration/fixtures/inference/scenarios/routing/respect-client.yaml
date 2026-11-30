@@ -1,0 +1,33 @@
+version: 1
+id: routing/respect-client
+description: A reasoning prompt preserves the explicit small model despite spoofed routing headers under default respect-client policy.
+protocol: openai_chat_completions
+example_config: model-selection.yaml
+upstream_authority: 127.0.0.1:3000
+replay_upstream_aliases:
+  - 127.0.0.1:3001
+features:
+  - model_selection.respect_client
+turns:
+  - name: reasoning
+    request:
+      method: POST
+      path: /v1/chat/completions
+      headers:
+        content-type: [application/json]
+        x-gateway-model-name: [reasoning-large, spoof]
+      body:
+        kind: json
+        value:
+          model: small
+          messages:
+            - role: user
+              content: Prove a difficult theorem.
+          stream: false
+    expect:
+      client_status: 200
+      client_body_kind: json
+      upstream_path: /v1/chat/completions
+      upstream_body_kind: json
+      client_sse_events: []
+      upstream_sse_events: []

@@ -81,6 +81,7 @@ nix = { workspace = true }
 openssl = { workspace = true }
 praxis-core = { workspace = true }
 praxis-ai-proxy = { workspace = true }
+praxis-ai-filters = { workspace = true }
 praxis-filter = { workspace = true }
 praxis-test-utils = { workspace = true }
 # The FIPS behavior tests build listener configs directly to observe what the

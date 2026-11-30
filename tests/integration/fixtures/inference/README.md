@@ -23,6 +23,7 @@ The manifest declares **111 features** across **12 scopes**, linked to **85 scen
 
 | Scope | Feature | Status | Scenarios | Provider coverage |
 | --- | --- | --- | --- | --- |
+| `model_selection` | `model_selection.respect_client` | `synthetic_only` | `routing/respect-client` | `synthetic`: `synthetic_only` |
 | `chat_completions_to_bedrock_converse` | `bedrock.converse.request.text` | `synthetic_only` | `bedrock/basic-nonstream` | `synthetic`: `synthetic_only` |
 | `chat_completions_to_bedrock_converse` | `bedrock.converse.response.text` | `synthetic_only` | `bedrock/basic-nonstream` | `synthetic`: `synthetic_only` |
 | `chat_completions_to_bedrock_converse` | `bedrock.converse.response.reasoning` | `synthetic_only` | `bedrock/basic-nonstream` | `synthetic`: `synthetic_only` |

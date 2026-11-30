@@ -1,0 +1,38 @@
+# Client Model Intent: Respect Explicit Models Unless Administrators Opt In
+#
+# Run with small and reasoning-large OpenAI-compatible backends on 3000/3001.
+# A reasoning prompt with model: small still routes to small.
+# Unknown models have no catch-all route and return 404.
+# Selection applies only to POST /v1/chat/completions.
+#
+# mode: auto_route is an explicit administrative opt-in. It also requires the
+# classifier and policy selector integration; the stock factory returns
+# 503 until that dependency is wired. Omitting model does not enable auto-route.
+listeners:
+  - name: inference-gateway
+    address: "127.0.0.1:8080"
+    filter_chains: [inference]
+filter_chains:
+  - name: inference
+    filters:
+      - filter: model_selection
+        # Default is respect_client; shown explicitly for operators.
+        mode: respect_client
+      - filter: router
+        routes:
+          - path: "/v1/chat/completions"
+            headers:
+              x-gateway-model-name: small
+            cluster: small
+          - path: "/v1/chat/completions"
+            headers:
+              x-gateway-model-name: reasoning-large
+            cluster: reasoning-large
+      - filter: load_balancer
+        clusters:
+          - name: small
+            endpoints: ["127.0.0.1:3000"]
+          - name: reasoning-large
+            endpoints: ["127.0.0.1:3001"]
+insecure_options:
+  allow_private_endpoints: true
