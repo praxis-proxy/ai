@@ -66,9 +66,12 @@ const ANTHROPIC_MAX_LIMIT: usize = 1000;
 /// `upstreams`, the configured entries are the catalog. Each entry may
 /// restrict visibility to authenticated subjects, roles, or teams. Hidden and
 /// unknown models both return the same `404`, so callers cannot probe for
-/// models they cannot see. Model metadata is never declared in config: only
-/// `created`/`created_at`, `owned_by`, and `display_name` the upstream reports
-/// are shown, and aliases appear under a `praxis` key that clients ignore.
+/// models they cannot see. Model metadata is never declared in config:
+/// `created`/`created_at`, `owned_by`, and `display_name` come from the
+/// upstream. When the upstream omits one, `created` is `0` (the Unix epoch in
+/// `created_at`), `owned_by` is `praxis`, and `display_name` is the model ID.
+/// Aliases appear under a `praxis` key that clients ignore. OpenAI lists keep
+/// upstream order; Anthropic lists are newest first.
 pub struct ModelCatalogFilter {
     /// Configured entries and visibility rules.
     overlay: Arc<Overlay>,
@@ -131,14 +134,9 @@ impl ModelCatalogFilter {
         route: &CatalogRoute<'_>,
         principal: Option<PrincipalView<'_>>,
     ) -> TerminalResponse {
-        match route.kind {
-            RouteKind::List => match route.format {
-                Format::OpenAi => json_response(200, catalog.list_body(&self.overlay, principal)),
-                Format::Anthropic => match anthropic_page(route.query) {
-                    Ok(page) => json_response(200, catalog.anthropic_page(&self.overlay, principal, page)),
-                    Err(message) => error_response(route.format, ErrorKind::InvalidRequest, &message),
-                },
-            },
+        match &route.kind {
+            RouteKind::List(None) => json_response(200, catalog.list_body(&self.overlay, principal)),
+            RouteKind::List(Some(page)) => json_response(200, catalog.anthropic_page(&self.overlay, principal, page)),
             RouteKind::Retrieve(raw_id) => self.retrieve(catalog, route.format, raw_id, principal),
         }
     }
@@ -189,8 +187,14 @@ impl HttpFilter for ModelCatalogFilter {
     }
 
     async fn on_request(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
-        let Some(route) = CatalogRoute::classify(ctx) else {
-            return Ok(FilterAction::Continue);
+        let route = match CatalogRoute::classify(ctx) {
+            None => return Ok(FilterAction::Continue),
+            Some(Ok(route)) => route,
+            // Reject bad list parameters before any upstream is contacted.
+            Some(Err((format, message))) => {
+                let response = error_response(format, ErrorKind::InvalidRequest, &message);
+                return Ok(FilterAction::TerminalResponse(Box::new(response)));
+            },
         };
         let response = match self.catalog(ctx).await {
             Ok(catalog) => {
@@ -217,28 +221,28 @@ impl HttpFilter for ModelCatalogFilter {
 // -----------------------------------------------------------------------------
 
 /// A request the catalog answers.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 struct CatalogRoute<'p> {
     /// Client response format.
     format: Format,
     /// List or retrieve.
     kind: RouteKind<'p>,
-    /// Raw query string, for Anthropic pagination.
-    query: Option<&'p str>,
 }
 
 /// Which Models operation was requested.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 enum RouteKind<'p> {
-    /// List models.
-    List,
+    /// List models, with the requested page for Anthropic clients.
+    List(Option<Page<'p>>),
     /// Retrieve one model by its raw (still percent-encoded) ID.
     Retrieve(&'p str),
 }
 
 impl<'p> CatalogRoute<'p> {
-    /// Read the Models operation `ai_operation` classified, if any.
-    fn classify(ctx: &HttpFilterContext<'p>) -> Option<Self> {
+    /// Read the Models operation `ai_operation` classified, if any. An
+    /// Anthropic list with invalid pagination yields the client format and
+    /// the error message.
+    fn classify(ctx: &HttpFilterContext<'p>) -> Option<Result<Self, (Format, String)>> {
         let matched = ctx.extensions.get::<AiOperationMatch>()?;
         let uri = &ctx.request.uri;
         let path = uri
@@ -249,27 +253,26 @@ impl<'p> CatalogRoute<'p> {
             "anthropic_models" => (Format::Anthropic, "model_id"),
             _ => return None,
         };
-        let kind = match matched.path_parameters.get(path, param) {
-            Some(raw_id) => RouteKind::Retrieve(raw_id),
-            None => RouteKind::List,
+        let kind = match (matched.path_parameters.get(path, param), format) {
+            (Some(raw_id), _) => RouteKind::Retrieve(raw_id),
+            (None, Format::OpenAi) => RouteKind::List(None),
+            (None, Format::Anthropic) => match anthropic_page(uri.query()) {
+                Ok(page) => RouteKind::List(Some(page)),
+                Err(message) => return Some(Err((format, message))),
+            },
         };
-        Some(Self {
-            format,
-            kind,
-            query: uri.query(),
-        })
+        Some(Ok(Self { format, kind }))
     }
 }
 
-/// Parse Anthropic list pagination parameters.
+/// Parse and percent-decode Anthropic list pagination parameters.
 fn anthropic_page(query: Option<&str>) -> Result<Page<'_>, String> {
     let mut page = Page {
         limit: ANTHROPIC_DEFAULT_LIMIT,
         ..Page::default()
     };
-    for pair in query.unwrap_or_default().split('&').filter(|pair| !pair.is_empty()) {
-        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
-        match name {
+    for (name, value) in url::form_urlencoded::parse(query.unwrap_or_default().as_bytes()) {
+        match name.as_ref() {
             "after_id" => page.after_id = Some(value),
             "before_id" => page.before_id = Some(value),
             "limit" => {

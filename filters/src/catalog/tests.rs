@@ -418,6 +418,16 @@ async fn anthropic_list_paginates() {
     );
     assert_eq!(before["first_id"], "gpt4o");
     assert_eq!(before["has_more"], true);
+
+    let encoded = body_json(
+        &respond(
+            &filter,
+            Client::Anthropic,
+            "/v1/models?limit=1&before_id=meta-llama%2FLlama-3.1-8B",
+        )
+        .await,
+    );
+    assert_eq!(encoded["first_id"], "gpt4o", "cursors are percent-decoded");
 }
 
 #[tokio::test]
@@ -548,7 +558,7 @@ fn validation_rejects_invalid_upstreams() {
     for (yaml, expected) in [
         (
             "upstreams: [{cluster: a}]\nrefresh_interval_secs: 0",
-            "refresh_interval_secs must be at least 1",
+            "refresh_interval_secs must be between 1 and 86400",
         ),
         (
             "upstreams: [{cluster: a}]\nunconfigured_models: hide",
@@ -563,6 +573,23 @@ fn validation_rejects_invalid_upstreams() {
         (
             "upstreams: [{cluster: a}]\nmodels: [{id: m, upstream_id: x}, {id: n, upstream_id: x}]",
             "upstream id 'x' is claimed by more than one entry",
+        ),
+    ] {
+        let error = validation_error(yaml);
+        assert!(error.contains(expected), "{yaml}: expected '{expected}' in '{error}'");
+    }
+}
+
+#[test]
+fn validation_rejects_unschedulable_intervals_and_unparsable_paths() {
+    for (yaml, expected) in [
+        (
+            "upstreams: [{cluster: a}]\nrefresh_interval_secs: 18446744073709551615",
+            "refresh_interval_secs must be between 1 and 86400",
+        ),
+        (
+            "upstreams: [{cluster: a, path: '/v1/model list'}]",
+            "path for upstream 'a' is invalid",
         ),
     ] {
         let error = validation_error(yaml);
@@ -729,19 +756,53 @@ async fn upstream_metadata_maps_into_both_formats() {
     assert_eq!(claude["praxis"]["display_name"], "Claude Sonnet 4.5");
 
     let anthropic = body_json(&respond(&filter, Client::Anthropic, "/v1/models").await);
-    let gpt = &anthropic["data"][0];
+    let gpt = &anthropic["data"][1];
     assert_eq!(
         gpt["created_at"], "2024-05-06T12:53:20Z",
         "OpenAI created becomes created_at"
     );
     assert_eq!(gpt["display_name"], "gpt-4o");
     assert!(gpt.get("owned_by").is_none());
-    let claude = &anthropic["data"][2];
+    let claude = &anthropic["data"][0];
     assert_eq!(claude["display_name"], "Claude Sonnet 4.5");
     assert_eq!(claude["created_at"], "2025-09-29T00:00:00Z");
     assert!(
         claude.get("praxis").is_none(),
         "display_name is native in Anthropic format"
+    );
+}
+
+#[tokio::test]
+async fn anthropic_lists_are_newest_first() {
+    let old = upstream(openai_list(&json!([
+        {"id": "unknown"},
+        {"id": "old", "created": 1_600_000_000},
+        {"id": "tie-a", "created": 1_700_000_000},
+        {"id": "tie-b", "created": 1_700_000_000},
+    ])))
+    .await;
+    let new = upstream(json!({
+        "data": [{"id": "new", "type": "model", "created_at": "2025-01-01T00:00:00Z"}],
+        "has_more": false,
+    }))
+    .await;
+    let filter = build_with(
+        "upstreams: [{cluster: old}, {cluster: new}]",
+        &clusters(&[("old", &old), ("new", &new)]),
+        "{}",
+    );
+    assert_eq!(
+        list_ids(&filter).await,
+        ["unknown", "old", "tie-a", "tie-b", "new"],
+        "OpenAI lists keep upstream order"
+    );
+    let first = body_json(&respond(&filter, Client::Anthropic, "/v1/models?limit=1").await);
+    assert_eq!(first["first_id"], "new", "the newest model leads the first page");
+    let all = listed_ids(&respond(&filter, Client::Anthropic, "/v1/models").await);
+    assert_eq!(
+        all,
+        ["new", "tie-a", "tie-b", "old", "unknown"],
+        "ties keep listing order and unknown times sort last"
     );
 }
 
@@ -790,6 +851,53 @@ async fn paginated_upstream_lists_are_followed() {
         .await;
     let filter = build_with("upstreams: [{cluster: u}]", &clusters(&[("u", &server)]), "{}");
     assert_eq!(list_ids(&filter).await, ["a", "b"]);
+}
+
+#[tokio::test]
+async fn later_pages_keep_the_endpoint_query() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .and(query_param("view", "tenant"))
+        .and(query_param("after_id", "a"))
+        .and(query_param("limit", "1000"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [{"id": "b", "type": "model"}], "has_more": false, "last_id": "b"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [{"id": "a", "type": "model"}], "has_more": true, "last_id": "a"
+        })))
+        .mount(&server)
+        .await;
+    let yaml = "upstreams: [{cluster: u, path: '/v1/models?view=tenant&limit=5'}]";
+    let filter = build_with(yaml, &clusters(&[("u", &server)]), "{}");
+    assert_eq!(list_ids(&filter).await, ["a", "b"]);
+    let requests = server.received_requests().await.expect("recorded");
+    let queries: Vec<Option<&str>> = requests.iter().map(|request| request.url.query()).collect();
+    assert_eq!(
+        queries,
+        [Some("view=tenant&limit=5"), Some("view=tenant&limit=1000&after_id=a")],
+        "endpoint parameters are kept and pagination parameters replaced"
+    );
+}
+
+#[tokio::test]
+async fn lists_longer_than_the_page_cap_are_not_served_truncated() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [{"id": "a", "type": "model"}], "has_more": true, "last_id": "a"
+        })))
+        .mount(&server)
+        .await;
+    let filter = build_with("upstreams: [{cluster: u}]", &clusters(&[("u", &server)]), "{}");
+    let response = respond(&filter, Client::OpenAi, "/v1/models").await;
+    assert_eq!(response.status, 503, "an incomplete list is a failed fetch");
 }
 
 #[tokio::test]
@@ -923,6 +1031,15 @@ async fn catalog_is_unavailable_until_an_upstream_answers() {
     let anthropic = respond(&filter, Client::Anthropic, "/v1/models").await;
     assert_eq!(anthropic.status, 503);
     assert_eq!(body_json(&anthropic)["error"]["type"], "api_error");
+
+    let requests = server.received_requests().await.expect("recorded").len();
+    let invalid = respond(&filter, Client::Anthropic, "/v1/models?limit=0").await;
+    assert_eq!(invalid.status, 400, "list parameters are validated before discovery");
+    assert_eq!(
+        server.received_requests().await.expect("recorded").len(),
+        requests,
+        "an invalid list request contacts no upstream"
+    );
 }
 
 #[tokio::test]
@@ -955,6 +1072,43 @@ async fn failed_refresh_keeps_last_known_list_and_removals_apply() {
         snapshot_ids(&filter),
         ["a"],
         "models the upstream stops reporting are dropped"
+    );
+}
+
+#[tokio::test]
+async fn a_failing_upstream_is_retried_without_refreshing_healthy_ones() {
+    let healthy = upstream(openai_list(&json!([{"id": "a"}]))).await;
+    let failing = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&failing)
+        .await;
+    let filter = build_with(
+        "upstreams: [{cluster: healthy}, {cluster: failing}]",
+        &clusters(&[("healthy", &healthy), ("failing", &failing)]),
+        "{}",
+    );
+    let discovery = filter.discovery();
+    let requests = async |server: &MockServer| server.received_requests().await.expect("recorded").len();
+
+    discovery.refresh_if_due().await;
+    assert_eq!((requests(&healthy).await, requests(&failing).await), (1, 1));
+
+    discovery.age_snapshot(Duration::from_secs(6));
+    discovery.refresh_if_due().await;
+    assert_eq!(
+        (requests(&healthy).await, requests(&failing).await),
+        (1, 2),
+        "only the failed upstream is retried early"
+    );
+    assert_eq!(snapshot_ids(&filter), ["a"]);
+
+    discovery.age_snapshot(Duration::from_secs(60));
+    discovery.refresh_if_due().await;
+    assert_eq!(
+        (requests(&healthy).await, requests(&failing).await),
+        (2, 3),
+        "the healthy upstream refreshes at its interval"
     );
 }
 

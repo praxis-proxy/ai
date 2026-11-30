@@ -11,7 +11,7 @@ Requires an earlier `ai_operation` filter: the catalog answers only requests it 
 
 With `upstreams` configured, the models those clusters report decide what exists. Each model list request is staged at the named top-level cluster and runs through `outbound_chain`, so credentials come from filters such as `credential_injection` rather than from catalog config. Both OpenAI- and Anthropic-shaped upstream lists are accepted. Shared lists are fetched on first use and refreshed every `refresh_interval_secs` in the background; a failing upstream keeps its last known list. An upstream with a `user_credential` is fetched on every request with the caller's `callout_credentials` secret and never cached; a caller without that secret gets `401` and no upstream is contacted.
 
-Configured `models` entries only overlay client-facing IDs, aliases, and visibility; an entry no upstream reports is not listed. Without `upstreams`, the configured entries are the catalog. Each entry may restrict visibility to authenticated subjects, roles, or teams. Hidden and unknown models both return the same `404`, so callers cannot probe for models they cannot see. Model metadata is never declared in config: only `created`/`created_at`, `owned_by`, and `display_name` the upstream reports are shown, and aliases appear under a `praxis` key that clients ignore.
+Configured `models` entries only overlay client-facing IDs, aliases, and visibility; an entry no upstream reports is not listed. Without `upstreams`, the configured entries are the catalog. Each entry may restrict visibility to authenticated subjects, roles, or teams. Hidden and unknown models both return the same `404`, so callers cannot probe for models they cannot see. Model metadata is never declared in config: `created`/`created_at`, `owned_by`, and `display_name` come from the upstream. When the upstream omits one, `created` is `0` (the Unix epoch in `created_at`), `owned_by` is `praxis`, and `display_name` is the model ID. Aliases appear under a `praxis` key that clients ignore. OpenAI lists keep upstream order; Anthropic lists are newest first.
 
 ## Configuration
 
@@ -26,7 +26,7 @@ Configured `models` entries only overlay client-facing IDs, aliases, and visibil
 | `upstreams[].user_credential.authority` | string | yes | `host:port` the cluster resolves to. The credential is dropped when the request is sent anywhere else. |
 | `upstreams[].user_credential.header` | string | no | Header that carries the credential. |
 | `outbound_chain` | string \| object | no | Filter chain every model list request runs through, for example `credential_injection` keyed by cluster. Defaults to an empty chain. |
-| `refresh_interval_secs` | integer | no | Seconds a shared upstream model list is served before it is refreshed. |
+| `refresh_interval_secs` | integer | no | Seconds a shared upstream model list is served before it is refreshed, from 1 to 86400. |
 | `unconfigured_models` | `show` \| `hide` | no | Whether upstream models without a `models` entry are listed. |
 | `models` | object[] | no | Catalog entries. IDs should be the client-facing model IDs that inference routing accepts. Required when `upstreams` is empty. |
 | `models[].id` | string | yes | Client-facing model ID. |

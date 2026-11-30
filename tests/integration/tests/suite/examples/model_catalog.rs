@@ -302,9 +302,13 @@ fn example_config_model_catalog_answers_anthropic_clients() {
         .iter()
         .map(|model| model["id"].as_str().expect("id"))
         .collect();
-    assert_eq!(ids, ["gpt-4o", "gpt4o"]);
+    assert_eq!(
+        ids,
+        ["claude-sonnet-4-5", "llama-70b"],
+        "Anthropic lists are newest first"
+    );
     assert_eq!(page["has_more"], true);
-    assert_eq!(page["last_id"], "gpt4o");
+    assert_eq!(page["last_id"], "llama-70b");
     assert!(page.get("object").is_none(), "Anthropic lists have no object field");
 
     let raw = harness.get_anthropic("/v1/models/claude-sonnet-4-5", "viewer");

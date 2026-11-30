@@ -12,10 +12,18 @@
 //! | `owned_by`     | `owned_by`      | (none)             | `owned_by`            | (omitted)                |
 //! | `display_name` | (none)          | `display_name`     | `praxis.display_name` | `display_name` (ID if unknown) |
 //!
-//! Other upstream fields are dropped. Unknown values are omitted rather than
-//! filled from config, except where the client SDK requires the field.
+//! Other upstream fields are dropped. Nothing is filled from config; fields the
+//! client SDK requires fall back as shown, and `owned_by` falls back to
+//! `praxis`.
+//!
+//! OpenAI lists keep upstream (or config) order. Anthropic lists are newest
+//! first by `created`, with unknown times last and ties in listing order.
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    borrow::Cow,
+    cmp::Reverse,
+    collections::{HashMap, HashSet},
+};
 
 use bytes::{BufMut as _, Bytes, BytesMut};
 use chrono::{DateTime, SecondsFormat};
@@ -126,6 +134,8 @@ impl UpstreamModel {
 pub(super) struct Catalog {
     /// Listed objects (entries and aliases) in listing order.
     objects: Vec<CatalogObject>,
+    /// Object indexes newest first, for Anthropic lists.
+    newest_first: Vec<usize>,
     /// Object index by model ID.
     by_id: HashMap<String, usize>,
 }
@@ -136,6 +146,8 @@ pub(super) struct CatalogObject {
     visibility: usize,
     /// Model ID, used as the Anthropic pagination cursor.
     pub id: String,
+    /// Unix creation time, `0` when unknown.
+    created: u64,
     /// Serialized OpenAI model object.
     pub openai: Bytes,
     /// Serialized Anthropic model object.
@@ -162,14 +174,40 @@ impl CatalogObject {
 }
 
 /// One page of an Anthropic model list.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub(super) struct Page<'q> {
-    /// Return objects after this ID.
-    pub after_id: Option<&'q str>,
-    /// Return objects before this ID.
-    pub before_id: Option<&'q str>,
+    /// Return objects after this decoded ID.
+    pub after_id: Option<Cow<'q, str>>,
+    /// Return objects before this decoded ID.
+    pub before_id: Option<Cow<'q, str>>,
     /// Page size.
     pub limit: usize,
+}
+
+impl Page<'_> {
+    /// The `start..end` slice of `visible` this page covers, and whether more
+    /// objects lie beyond it in the paging direction.
+    fn range(&self, visible: &[&CatalogObject]) -> (usize, usize, bool) {
+        match (self.after_id.as_deref(), self.before_id.as_deref()) {
+            (Some(after), _) => {
+                let start = visible
+                    .iter()
+                    .position(|o| o.id == after)
+                    .map_or(visible.len(), |i| i + 1);
+                let end = start.saturating_add(self.limit).min(visible.len());
+                (start, end, end < visible.len())
+            },
+            (None, Some(before)) => {
+                let end = visible.iter().position(|o| o.id == before).unwrap_or(0);
+                let start = end.saturating_sub(self.limit);
+                (start, end, start > 0)
+            },
+            (None, None) => {
+                let end = self.limit.min(visible.len());
+                (0, end, end < visible.len())
+            },
+        }
+    }
 }
 
 impl Catalog {
@@ -179,7 +217,7 @@ impl Catalog {
         for index in 0..overlay.entries.len() {
             catalog.push_entry(overlay, index, None)?;
         }
-        Ok(catalog)
+        Ok(catalog.finish())
     }
 
     /// List the models upstreams report, in upstream order.
@@ -209,15 +247,25 @@ impl Catalog {
                 }
             }
         }
-        Ok(catalog)
+        Ok(catalog.finish())
     }
 
     /// An empty catalog.
     fn empty() -> Self {
         Self {
             objects: Vec::new(),
+            newest_first: Vec::new(),
             by_id: HashMap::new(),
         }
+    }
+
+    /// Record the Anthropic order once every object is pushed. The sort is
+    /// stable, so equal and unknown times keep listing order.
+    fn finish(mut self) -> Self {
+        let mut order: Vec<usize> = (0..self.objects.len()).collect();
+        order.sort_by_key(|&index| Reverse(self.objects.get(index).map_or(UNKNOWN_CREATED, |o| o.created)));
+        self.newest_first = order;
+        self
     }
 
     /// Add an entry's canonical object and one object per alias.
@@ -264,6 +312,7 @@ impl Catalog {
         let object = CatalogObject {
             visibility,
             id: id.to_owned(),
+            created: identity.created.unwrap_or(UNKNOWN_CREATED),
             openai: serialize_openai(id, identity, meta)?,
             anthropic: serialize_anthropic(id, identity, meta)?,
         };
@@ -279,38 +328,29 @@ impl Catalog {
 
     /// Assemble the OpenAI list body from the objects visible to `principal`.
     pub(super) fn list_body(&self, overlay: &Overlay, principal: Option<PrincipalView<'_>>) -> Bytes {
-        let visible: Vec<&CatalogObject> = self.visible(overlay, principal).collect();
+        let visible: Vec<&CatalogObject> = self
+            .objects
+            .iter()
+            .filter(|object| overlay.visible(object, principal))
+            .collect();
         join_objects(br#"{"object":"list","data":["#, &visible, Format::OpenAi, b"]}")
     }
 
     /// Assemble one Anthropic list page from the objects visible to
-    /// `principal`. An unknown cursor yields an empty page.
+    /// `principal`, newest first. An unknown cursor yields an empty page.
     pub(super) fn anthropic_page(
         &self,
         overlay: &Overlay,
         principal: Option<PrincipalView<'_>>,
-        page: Page<'_>,
+        page: &Page<'_>,
     ) -> Bytes {
-        let visible: Vec<&CatalogObject> = self.visible(overlay, principal).collect();
-        let (start, end) = match (page.after_id, page.before_id) {
-            (Some(after), _) => {
-                let start = visible
-                    .iter()
-                    .position(|o| o.id == after)
-                    .map_or(visible.len(), |i| i + 1);
-                (start, start.saturating_add(page.limit).min(visible.len()))
-            },
-            (None, Some(before)) => {
-                let end = visible.iter().position(|o| o.id == before).unwrap_or(0);
-                (end.saturating_sub(page.limit), end)
-            },
-            (None, None) => (0, page.limit.min(visible.len())),
-        };
-        let has_more = if page.before_id.is_some() && page.after_id.is_none() {
-            start > 0
-        } else {
-            end < visible.len()
-        };
+        let visible: Vec<&CatalogObject> = self
+            .newest_first
+            .iter()
+            .filter_map(|&index| self.objects.get(index))
+            .filter(|object| overlay.visible(object, principal))
+            .collect();
+        let (start, end, has_more) = page.range(&visible);
         let objects = visible.get(start..end).unwrap_or_default();
         let suffix = serde_json::json!({
             "first_id": objects.first().map(|o| o.id.as_str()),
@@ -321,17 +361,6 @@ impl Catalog {
         // Splice the pre-serialized objects in front of the pagination fields.
         let suffix = format!("],{}", suffix.strip_prefix('{').unwrap_or(&suffix));
         join_objects(br#"{"data":["#, objects, Format::Anthropic, suffix.as_bytes())
-    }
-
-    /// Objects visible to `principal`, in listing order.
-    fn visible<'s>(
-        &'s self,
-        overlay: &'s Overlay,
-        principal: Option<PrincipalView<'s>>,
-    ) -> impl Iterator<Item = &'s CatalogObject> {
-        self.objects
-            .iter()
-            .filter(move |object| overlay.visible(object, principal))
     }
 }
 

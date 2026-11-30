@@ -11,8 +11,9 @@
 //! first catalog request fetches them inline. After that, a request that finds
 //! the snapshot due for refresh is still answered from it and starts one
 //! background refresh, so catalog requests never wait on a shared upstream once
-//! warm. An upstream that fails keeps its last known list, and a failed refresh
-//! is retried sooner than a successful one.
+//! warm. Each shared upstream has its own refresh deadline: one that fails
+//! keeps its last known list and is retried sooner, without refreshing the
+//! healthy upstreams early.
 //!
 //! Upstreams with a `user_credential` are fetched per request with the
 //! caller's credential and never cached, so one caller's list is never served
@@ -28,7 +29,7 @@ use std::{
 
 use arc_swap::ArcSwapOption;
 use bytes::Bytes;
-use http::{HeaderMap, HeaderName, Method};
+use http::{HeaderMap, HeaderName, Method, uri::PathAndQuery};
 use praxis_ai_apis::{CalloutCredentials, subrequest::SubRequestClient};
 use praxis_filter::{
     CalloutOutcome, CalloutResponse, ChainBindingContext, ClusterRef, DeferredCredential, FilterError, FilterPipeline,
@@ -97,8 +98,8 @@ pub(super) struct Discovery {
 struct Upstream {
     /// Cluster handle the request is staged at.
     cluster: ClusterRef,
-    /// Model list path.
-    path: String,
+    /// Model list path and any endpoint query.
+    path: PathAndQuery,
     /// Caller credential, for upstreams fetched per request.
     user_credential: Option<UserCredential>,
 }
@@ -119,7 +120,9 @@ pub(super) struct Snapshot {
     pub catalog: Option<Arc<Catalog>>,
     /// Last known list per upstream; always `None` for caller-scoped ones.
     lists: Lists,
-    /// When the snapshot is due for refresh.
+    /// When each upstream is due for refresh; `None` for caller-scoped ones.
+    due: Vec<Option<Instant>>,
+    /// When the earliest upstream is due for refresh.
     refresh_at: Instant,
 }
 
@@ -178,6 +181,22 @@ impl Discovery {
             refresh_lock: Mutex::new(()),
             refreshing: AtomicBool::new(false),
         })
+    }
+
+    /// Move every refresh deadline `by` earlier, as if that much time had
+    /// passed (tests only).
+    #[cfg(test)]
+    pub(super) fn age_snapshot(&self, by: Duration) {
+        let Some(snapshot) = self.snapshot.load_full() else {
+            return;
+        };
+        let earlier = |instant: Instant| instant.checked_sub(by).unwrap_or(instant);
+        self.snapshot.store(Some(Arc::new(Snapshot {
+            catalog: snapshot.catalog.clone(),
+            lists: snapshot.lists.clone(),
+            due: snapshot.due.iter().map(|due| due.map(earlier)).collect(),
+            refresh_at: earlier(snapshot.refresh_at),
+        })));
     }
 
     /// Override the refresh interval (tests only).
@@ -303,44 +322,66 @@ impl Discovery {
         self.snapshot.store(Some(Arc::new(snapshot)));
     }
 
-    /// Fetch every shared upstream and rebuild the shared catalog.
+    /// Fetch every due shared upstream and rebuild the shared catalog.
     async fn refresh(&self, previous: Option<&Snapshot>) -> Snapshot {
-        let (lists, failed) = self.fetch_shared_lists(previous).await;
+        let (lists, due) = self.fetch_shared_lists(previous).await;
         let catalog = self
             .build_catalog(&lists)
             .or_else(|| previous.and_then(|p| p.catalog.clone()));
-        let delay = if failed {
-            FAILURE_RETRY.min(self.refresh_interval)
-        } else {
-            self.refresh_interval
-        };
+        let refresh_at = due
+            .iter()
+            .flatten()
+            .min()
+            .copied()
+            .unwrap_or_else(|| Instant::now() + self.refresh_interval);
         Snapshot {
             catalog,
             lists,
-            refresh_at: Instant::now() + delay,
+            due,
+            refresh_at,
         }
     }
 
-    /// Fetch every shared upstream, keeping the last known list of any that
-    /// fails. Returns the lists and whether any fetch failed.
-    async fn fetch_shared_lists(&self, previous: Option<&Snapshot>) -> (Lists, bool) {
+    /// Fetch every shared upstream that is due, keeping the last known list of
+    /// any that is not due or fails. Returns the lists and each upstream's next
+    /// deadline.
+    async fn fetch_shared_lists(&self, previous: Option<&Snapshot>) -> (Lists, Vec<Option<Instant>>) {
         let mut lists = Vec::with_capacity(self.upstreams.len());
-        let mut failed = false;
+        let mut due = Vec::with_capacity(self.upstreams.len());
         for (index, upstream) in self.upstreams.iter().enumerate() {
             if upstream.is_caller_scoped() {
                 lists.push(None);
+                due.push(None);
                 continue;
             }
-            match upstream.fetch(self, &detached_runtime, None).await {
-                Ok(models) => lists.push(Some(Arc::from(models))),
-                Err(error) => {
-                    self.log_failure(index, &error);
-                    failed = true;
-                    lists.push(previous.and_then(|snapshot| snapshot.lists.get(index).cloned().flatten()));
-                },
-            }
+            let last = previous.and_then(|snapshot| snapshot.lists.get(index).cloned().flatten());
+            let deadline = previous.and_then(|snapshot| snapshot.due.get(index).copied().flatten());
+            let (list, deadline) = match deadline.filter(|deadline| Instant::now() < *deadline) {
+                Some(deadline) => (last, deadline),
+                None => self.fetch_shared(index, upstream, last).await,
+            };
+            lists.push(list);
+            due.push(Some(deadline));
         }
-        (lists, failed)
+        (lists, due)
+    }
+
+    /// Fetch one shared upstream, falling back to `last` on failure. The next
+    /// deadline is the refresh interval after a success and the shorter retry
+    /// delay after a failure.
+    async fn fetch_shared(
+        &self,
+        index: usize,
+        upstream: &Upstream,
+        last: Option<Arc<[UpstreamModel]>>,
+    ) -> (Option<Arc<[UpstreamModel]>>, Instant) {
+        match upstream.fetch(self, &detached_runtime, None).await {
+            Ok(models) => (Some(Arc::from(models)), Instant::now() + self.refresh_interval),
+            Err(error) => {
+                self.log_failure(index, &error);
+                (last, Instant::now() + FAILURE_RETRY.min(self.refresh_interval))
+            },
+        }
     }
 
     /// Log a failed fetch without its credential.
@@ -398,9 +439,12 @@ impl Upstream {
                 })
             })
             .transpose()?;
+        let path = cfg.path.parse().map_err(|error| -> FilterError {
+            format!("model_catalog: path for upstream '{}' is invalid: {error}", cfg.cluster).into()
+        })?;
         Ok(Self {
             cluster,
-            path: cfg.path,
+            path,
             user_credential,
         })
     }
@@ -411,6 +455,9 @@ impl Upstream {
     }
 
     /// Fetch every page of the model list.
+    ///
+    /// A list that still advertises another page after [`MAX_PAGES`] pages is
+    /// an error, so an incomplete list never replaces the last complete one.
     async fn fetch(
         &self,
         discovery: &Discovery,
@@ -420,11 +467,8 @@ impl Upstream {
         let mut models = Vec::new();
         let mut after_id: Option<String> = None;
         for _ in 0..MAX_PAGES {
-            let path = after_id.as_deref().map_or_else(
-                || self.path.clone(),
-                |cursor| format!("{}?limit={PAGE_LIMIT}&after_id={}", self.path, encode_query(cursor)),
-            );
-            let body = self.fetch_page(discovery, runtime(), &path, secret).await?;
+            let uri = self.page_uri(after_id.as_deref())?;
+            let body = self.fetch_page(discovery, runtime(), uri, secret).await?;
             let page = self.parse(&body)?;
             models.extend(page.data);
             match (page.has_more, page.last_id) {
@@ -432,8 +476,30 @@ impl Upstream {
                 _ => return Ok(models),
             }
         }
-        debug!(cluster = %self.cluster.name(), "model_catalog: stopped following model list pages");
-        Ok(models)
+        Err(format!("model list has more than {MAX_PAGES} pages"))
+    }
+
+    /// URI of one model list page. Pages after the first replace any endpoint
+    /// `limit` and `after_id` parameters and keep every other one.
+    fn page_uri(&self, after_id: Option<&str>) -> Result<http::Uri, String> {
+        let Some(cursor) = after_id else {
+            return Ok(http::Uri::from(self.path.clone()));
+        };
+        let mut query = String::new();
+        for pair in self.path.query().unwrap_or_default().split('&') {
+            let name = pair.split_once('=').map_or(pair, |(name, _)| name);
+            if !pair.is_empty() && name != "limit" && name != "after_id" {
+                query.push_str(pair);
+                query.push('&');
+            }
+        }
+        format!(
+            "{}?{query}limit={PAGE_LIMIT}&after_id={}",
+            self.path.path(),
+            encode_query(cursor)
+        )
+        .parse()
+        .map_err(|error| format!("invalid model list path: {error}"))
     }
 
     /// Run one model list request through the outbound chain.
@@ -445,12 +511,9 @@ impl Upstream {
         &self,
         discovery: &Discovery,
         runtime: SubrequestRuntime,
-        path: &str,
+        uri: http::Uri,
         secret: Option<&SecretString>,
     ) -> Result<Bytes, String> {
-        let uri = path
-            .parse::<http::Uri>()
-            .map_err(|error| format!("invalid model list path: {error}"))?;
         let request = SubRequest {
             method: Method::GET,
             uri,

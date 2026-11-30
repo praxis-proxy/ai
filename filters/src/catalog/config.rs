@@ -15,6 +15,9 @@ const DEFAULT_UPSTREAM_PATH: &str = "/v1/models";
 /// Default seconds between upstream model list refreshes.
 const DEFAULT_REFRESH_INTERVAL_SECS: u64 = 60;
 
+/// Longest accepted refresh interval: one day.
+const MAX_REFRESH_INTERVAL_SECS: u64 = 86_400;
+
 /// YAML config for the `model_catalog` filter.
 ///
 /// ```yaml
@@ -58,7 +61,8 @@ pub(super) struct ModelCatalogConfig {
     #[serde(default = "default_outbound_chain")]
     pub outbound_chain: ChainRef,
 
-    /// Seconds a shared upstream model list is served before it is refreshed.
+    /// Seconds a shared upstream model list is served before it is refreshed,
+    /// from 1 to 86400.
     #[serde(default = "default_refresh_interval_secs")]
     pub refresh_interval_secs: u64,
 
@@ -217,8 +221,10 @@ fn validate_entries(entries: &[ModelEntryConfig]) -> Result<(), FilterError> {
 
 /// Validate discovery settings and each upstream endpoint.
 fn validate_upstreams(cfg: &ModelCatalogConfig) -> Result<(), FilterError> {
-    if cfg.refresh_interval_secs == 0 {
-        return Err("model_catalog: refresh_interval_secs must be at least 1".into());
+    if !(1..=MAX_REFRESH_INTERVAL_SECS).contains(&cfg.refresh_interval_secs) {
+        return Err(
+            format!("model_catalog: refresh_interval_secs must be between 1 and {MAX_REFRESH_INTERVAL_SECS}").into(),
+        );
     }
     if cfg.unconfigured_models == UnconfiguredModels::Hide && cfg.models.is_empty() {
         return Err("model_catalog: unconfigured_models: hide requires at least one models entry".into());
@@ -238,13 +244,7 @@ fn validate_upstream(upstream: &UpstreamConfig) -> Result<(), FilterError> {
     if upstream.cluster.is_empty() {
         return Err("model_catalog: upstream cluster names must not be empty".into());
     }
-    if !upstream.path.starts_with('/') {
-        return Err(format!(
-            "model_catalog: path for upstream '{}' must start with '/'",
-            upstream.cluster
-        )
-        .into());
-    }
+    validate_path(upstream)?;
     if let Some(credential) = &upstream.user_credential {
         if credential.slot.is_empty() {
             return Err(format!(
@@ -262,6 +262,28 @@ fn validate_upstream(upstream: &UpstreamConfig) -> Result<(), FilterError> {
         })?;
     }
     Ok(())
+}
+
+/// Require an origin-form path, with an optional query, that parses as a URI.
+fn validate_path(upstream: &UpstreamConfig) -> Result<(), FilterError> {
+    if !upstream.path.starts_with('/') {
+        return Err(format!(
+            "model_catalog: path for upstream '{}' must start with '/'",
+            upstream.cluster
+        )
+        .into());
+    }
+    upstream
+        .path
+        .parse::<http::uri::PathAndQuery>()
+        .map(drop)
+        .map_err(|error| {
+            format!(
+                "model_catalog: path for upstream '{}' is invalid: {error}",
+                upstream.cluster
+            )
+            .into()
+        })
 }
 
 /// Validate one entry, recording its IDs in `seen` to reject duplicates.

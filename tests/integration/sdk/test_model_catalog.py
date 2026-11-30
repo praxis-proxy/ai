@@ -204,17 +204,17 @@ class TestAnthropicClient:
     def test_list_paginates_per_principal(self, anthropic_client):
         with anthropic_client("ml-engineer") as client:
             page = client.models.list(limit=2)
-            assert [m.id for m in page.data] == ["gpt-4o", "gpt4o"]
-            assert page.has_more and page.last_id == "gpt4o"
+            assert [m.id for m in page.data] == ["claude-sonnet-4-5", "llama-70b"], "newest first"
+            assert page.has_more and page.last_id == "llama-70b"
             assert [m.id for m in client.models.list(limit=10)] == [
+                "claude-sonnet-4-5",
+                "llama-70b",
+                "gpt-4o-mini",
                 "gpt-4o",
                 "gpt4o",
-                "gpt-4o-mini",
-                "llama-70b",
-                "claude-sonnet-4-5",
             ]
             everything = [m.id for m in client.models.list(limit=1)]
-            assert everything[-1] == "claude-sonnet-4-5", "auto-pagination follows after_id"
+            assert everything[-1] == "gpt4o", "auto-pagination follows after_id"
         with anthropic_client("viewer") as client:
             assert "llama-70b" not in [m.id for m in client.models.list()]
 
