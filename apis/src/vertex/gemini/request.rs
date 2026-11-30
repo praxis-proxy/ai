@@ -162,7 +162,7 @@ fn validate_request_fields(
             {
                 crate::lossy_translation::require_opt_in(
                     allow_lossy_features,
-                    super::config::LossyFeature::StrictJsonSchema,
+                    &super::config::LossyFeature::StrictJsonSchema,
                     "`response_format.json_schema.strict` cannot be preserved by Vertex Gemini translation. Ask your administrator to enable lossy translation for this feature.",
                 )?;
             },

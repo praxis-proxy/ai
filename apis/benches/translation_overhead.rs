@@ -35,6 +35,33 @@ use serde_json::{Value, json};
 #[path = "../src/bedrock/converse/request.rs"]
 mod bedrock_request;
 
+// The Gemini translator uses the production feature enum and policy helper.
+#[expect(
+    dead_code,
+    reason = "the benchmark uses the feature enum without constructing filter configuration"
+)]
+#[cfg_attr(
+    test,
+    expect(
+        unused_imports,
+        clippy::missing_docs_in_private_items,
+        reason = "the benchmark imports the config module but does not run its unit tests"
+    ),
+    expect(
+        clippy::allow_attributes,
+        reason = "the config test lint is only fulfilled in the lib test"
+    ),
+    allow(
+        unfulfilled_lint_expectations,
+        reason = "config tests are not run by the benchmark harness"
+    )
+)]
+#[path = "../src/vertex/gemini/config.rs"]
+mod config;
+
+#[path = "../src/lossy_translation.rs"]
+mod lossy_translation;
+
 #[cfg_attr(
     test,
     expect(
@@ -76,7 +103,7 @@ fn translate_bedrock(body: &[u8]) {
 
 /// Run Gemini request translation on an opaque benchmark input.
 fn translate_gemini(body: &[u8]) {
-    let result = gemini_request::transform_request(std::hint::black_box(body)).unwrap();
+    let result = gemini_request::transform_request(std::hint::black_box(body), &[]).unwrap();
     std::hint::black_box((
         &result.body,
         &result.model,

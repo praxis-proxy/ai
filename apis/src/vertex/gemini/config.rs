@@ -59,6 +59,7 @@ pub(crate) struct VertexGeminiConfig {
     pub max_body_bytes: usize,
 }
 
+/// Gemini translation losses that an administrator can explicitly permit.
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum LossyFeature {
