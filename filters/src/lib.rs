@@ -53,7 +53,10 @@ pub use catalog::ModelCatalogFilter;
 pub use gcp::GcpAdcFilter;
 pub use guardrails::AiGuardrailsFilter;
 pub use identity_guard::IdentityHeaderGuardFilter;
-pub use inference::{LlmisvcModelProviderResolverFilter, ModelToHeaderFilter, ModelToProviderFilter};
+pub use inference::{
+    LlmisvcModelProviderResolverFilter, ModelSelectionFilter, ModelToHeaderFilter, ModelToProviderFilter,
+    SemanticModelSelector,
+};
 pub use inflight::InFlightRegistry;
 #[cfg(feature = "inflight-tracker-filter")]
 pub use inflight::InFlightTrackerFilter;

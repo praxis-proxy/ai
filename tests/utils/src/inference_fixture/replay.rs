@@ -511,6 +511,14 @@ fn is_replay_contained_filter(filter_type: &str) -> bool {
 /// Whether one filter entry is replay-contained, including literal credentials
 /// and the deferred-only `openai_mcp_connector` exception.
 fn filter_is_replay_contained(filter: &FilterEntry) -> bool {
+    if filter.filter_type == "model_selection" {
+        // Respect mode never calls a selector, including after production
+        // registration gains a classifier implementation.
+        return filter
+            .config
+            .get("mode")
+            .is_none_or(|mode| mode.as_str() == Some("respect_client"));
+    }
     if filter.filter_type == "credential_injection" {
         return filter.config.as_mapping().is_some_and(has_literal_replay_credentials);
     }
@@ -2176,6 +2184,20 @@ mod tests {
         validate_scenario_requests, validate_singular_endpoint, validate_sse_events, validate_upstream_inputs,
     };
     use crate::{example_config_path, free_port_guard, proxy::blocked_proxy_guard_for_test};
+
+    #[test]
+    fn model_selection_replay_only_admits_respect_mode() {
+        for (mode, expected) in [
+            ("", true),
+            ("mode: respect_client", true),
+            ("mode: auto_route", false),
+            ("mode: null", false),
+        ] {
+            let yaml = format!("filter: model_selection\n{mode}\n");
+            let entry: praxis_core::config::FilterEntry = serde_yaml::from_str(&yaml).unwrap();
+            assert_eq!(super::filter_is_replay_contained(&entry), expected, "{yaml}");
+        }
+    }
 
     #[test]
     fn mcp_tool_would_dial_tracks_connector_tool_policy() {
