@@ -44,7 +44,11 @@ class CodexGpuScheduleTest(unittest.TestCase):
         self.assertIn("uses: ./.github/workflows/vllm-integration.yaml", candidate)
         self.assertIn("scheduled_codex_candidate: true", candidate)
         start = " ".join(job_body("gpu-start-runner").split())
-        self.assertIn("if: | github.event_name == 'schedule' ||", start)
+        self.assertIn(
+            "if: | github.repository_owner == 'praxis-proxy' && "
+            "(github.event_name == 'schedule' ||",
+            start,
+        )
         self.assertIn("inputs.scheduled_codex_candidate && 'p5.4xlarge'", start)
         self.assertIn("&& vars.AWS_GPU_FALLBACK_SUBNET_IDS || ''", start)
         for job in ("vllm-responses", "vllm-live-cpu", "vllm-responses-postgres"):
