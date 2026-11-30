@@ -3491,13 +3491,14 @@ jobs:
       - name: Build report and Actions summary
         env:
           GPU_REQUESTED: >-
-            ${{ (github.event_name == 'schedule' &&
-                  !inputs.scheduled_codex_candidate) ||
-              (github.event_name == 'workflow_dispatch' &&
-                inputs.run_live_vllm) ||
-              (github.event_name == 'pull_request' &&
-                github.event.action == 'labeled' &&
-                github.event.label.name == 'vllm-full-suite') }}
+            ${{ github.repository_owner == 'praxis-proxy' &&
+                ((github.event_name == 'schedule' &&
+                   !inputs.scheduled_codex_candidate) ||
+                (github.event_name == 'workflow_dispatch' &&
+                  inputs.run_live_vllm) ||
+                (github.event_name == 'pull_request' &&
+                  github.event.action == 'labeled' &&
+                  github.event.label.name == 'vllm-full-suite')) }}
           GPU_START_RESULT: ${{ needs.gpu-start-runner.result }}
           GPU_SUITE_RESULT: ${{ needs.vllm-gpu-full-suite.result }}
           CLAUDE_RESULT: ${{ needs.vllm-gpu-claude-acceptance.result }}

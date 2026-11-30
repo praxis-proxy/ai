@@ -78,7 +78,11 @@ class CodexGpuScheduleTest(unittest.TestCase):
         summary = " ".join(job_body("gpu-qualification-summary").split())
         self.assertIn(CODEX_JOB, summary)
         self.assertIn("if: always()", summary)
-        self.assertIn("GPU_REQUESTED: >- ${{ (github.event_name == 'schedule' && !inputs.scheduled_codex_candidate)", summary)
+        self.assertIn(
+            "GPU_REQUESTED: >- ${{ github.repository_owner == 'praxis-proxy' && "
+            "((github.event_name == 'schedule' && !inputs.scheduled_codex_candidate)",
+            summary,
+        )
 
     def test_fallback_passes_ordered_same_region_configs_to_pinned_action(self):
         self.assertIn("availability-zones-config: ${{ steps.subnets.outputs.config }}", RUNNER_ACTION)
