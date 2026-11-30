@@ -16,6 +16,10 @@ responses-state = ["praxis-ai-apis/bench-responses-state"]
 [lints]
 workspace = true
 
+[package.metadata.cargo-machete]
+# The Gemini benchmark imports the shared Serde-derived feature enum by path.
+ignored = ["serde"]
+
 [dev-dependencies]
 criterion = { workspace = true }
 allocation-counter = { workspace = true }
