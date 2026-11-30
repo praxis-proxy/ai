@@ -105,16 +105,16 @@ impl AiOperationFilter {
     /// Overwrite the configured routing headers with proxy-owned values.
     ///
     /// Uses set rather than append semantics so a client-supplied value of the
-    /// same name cannot survive alongside the classifier's own.
+    /// same name cannot survive alongside the classifier's own. Registry
+    /// protocol and operation IDs are `'static` literals, so the header values
+    /// keep that backing storage instead of copying on every match.
     fn set_routing_headers(&self, ctx: &mut HttpFilterContext<'_>, matched: AiOperationMatch) {
-        if let Some(name) = &self.config.application_protocol_header
-            && let Ok(value) = http::HeaderValue::from_str(matched.application_protocol.as_str())
-        {
+        if let Some(name) = &self.config.application_protocol_header {
+            let value = http::HeaderValue::from_static(matched.application_protocol.as_str());
             ctx.request_headers_to_set.push((name.clone(), value));
         }
-        if let Some(name) = &self.config.operation_header
-            && let Ok(value) = http::HeaderValue::from_str(matched.operation_id)
-        {
+        if let Some(name) = &self.config.operation_header {
+            let value = http::HeaderValue::from_static(matched.operation_id);
             ctx.request_headers_to_set.push((name.clone(), value));
         }
     }
