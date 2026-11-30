@@ -120,7 +120,7 @@ pub(super) fn lease_index(files: &str) -> String {
 ///
 /// The name is interpolated unquoted into DDL, so it must be a plain
 /// lowercase identifier short enough for every derived name to fit.
-fn validate_files_table(files: &str) -> Result<(), StoreError> {
+pub(crate) fn validate_files_table(files: &str) -> Result<(), StoreError> {
     validate_table_identifier(files)?;
     validate_postgres_identifier_case("files table name", files)?;
     validate_postgres_identifier_len("files table name", files, MAX_FILES_TABLE_LEN)
@@ -181,6 +181,12 @@ fn lease_index_ddl(files: &str) -> String {
     )
 }
 
+/// DDL for the schema version table: one `version` row, checked at startup.
+fn version_table_ddl(files: &str) -> String {
+    let versions = version_table(files);
+    format!("CREATE TABLE IF NOT EXISTS {versions} (version BIGINT PRIMARY KEY)")
+}
+
 /// DDL for the store binding table: at most one row, enforced by the `singleton` key.
 ///
 /// The key is `TEXT` because the shared schema validator accepts only text keys.
@@ -198,14 +204,13 @@ fn binding_table_ddl(files: &str) -> String {
 /// Generate the idempotent DDL statements for the files schema.
 pub(super) fn generate_files_ddl(files: &str) -> Result<Vec<String>, StoreError> {
     validate_files_table(files)?;
-    let versions = version_table(files);
     Ok(vec![
         files_table_ddl(files),
         list_index_ddl(files),
         expiry_index_ddl(files),
         pending_index_ddl(files),
         lease_index_ddl(files),
-        format!("CREATE TABLE IF NOT EXISTS {versions} (version BIGINT PRIMARY KEY)"),
+        version_table_ddl(files),
         binding_table_ddl(files),
     ])
 }

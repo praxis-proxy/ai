@@ -75,6 +75,60 @@ fn compression_fingerprint(compression: Option<&praxis_ai_store::StoreCompressio
     }
 }
 
+/// Borrow a config's TLS fields as a [`crate::PgTlsConfig`].
+#[cfg(feature = "_postgres")]
+fn tls_config<'a>(
+    ssl_mode: Option<praxis_ai_store::SslMode>,
+    ssl_root_cert: Option<&'a secrecy::SecretString>,
+    ssl_client_cert: Option<&'a secrecy::SecretString>,
+    ssl_client_key: Option<&'a secrecy::SecretString>,
+    require_certificate_authentication: bool,
+) -> crate::PgTlsConfig<'a> {
+    crate::PgTlsConfig {
+        require_certificate_authentication,
+        ssl_client_cert: ssl_client_cert.map(secrecy::ExposeSecret::expose_secret),
+        ssl_client_key: ssl_client_key.map(secrecy::ExposeSecret::expose_secret),
+        ssl_mode,
+        ssl_root_cert: ssl_root_cert.map(secrecy::ExposeSecret::expose_secret),
+    }
+}
+
+/// Re-validate the database host (guards DNS rebinding) and run the fail-closed
+/// TLS/auth check, before any pool opens. Shared by every Postgres factory.
+#[cfg(feature = "_postgres")]
+fn validate_host_and_tls(
+    backend_id: &str,
+    url: &str,
+    allow_private: bool,
+    tls: &crate::PgTlsConfig<'_>,
+) -> Result<(), BackendError> {
+    crate::postgres_url::revalidate_postgres_host(backend_id, url, allow_private)
+        .map_err(|e| BackendError::Config(e.to_string()))?;
+    tls.validate(backend_id, url)
+        .map_err(|e| BackendError::Config(e.to_string()))
+}
+
+/// The physical Postgres namespace a URL addresses.
+///
+/// Byte-identical for every Postgres factory: cross-factory schema-object
+/// collision checks compare these keys.
+#[cfg(feature = "_postgres")]
+fn postgres_namespace_key(url: &str) -> Result<praxis_ai_store::BackendNamespaceKey, BackendError> {
+    use std::str::FromStr as _;
+
+    let options = sqlx::postgres::PgConnectOptions::from_str(url)
+        .map_err(|error| BackendError::Config(format!("invalid PostgreSQL database URL: {error}")))?;
+    let database = options.get_database().unwrap_or_else(|| options.get_username());
+    let endpoint = options
+        .get_socket()
+        .map_or_else(|| options.get_host().to_owned(), |socket| socket.display().to_string());
+    Ok(praxis_ai_store::BackendNamespaceKey::new(format!(
+        "postgres\u{1f}{endpoint}\u{1f}{}\u{1f}{database}\u{1f}{}",
+        options.get_port(),
+        options.get_options().unwrap_or_default()
+    )))
+}
+
 /// SQLite-backed store-backend factory.
 #[cfg(feature = "sqlite")]
 mod sqlite {
@@ -259,7 +313,7 @@ mod sqlite {
 /// Postgres-backed store-backend factory.
 #[cfg(feature = "_postgres")]
 mod postgres {
-    use std::{str::FromStr as _, sync::Arc};
+    use std::sync::Arc;
 
     use async_trait::async_trait;
     use praxis_ai_store::{
@@ -269,10 +323,9 @@ mod postgres {
     use secrecy::{ExposeSecret as _, SecretString};
     use serde::Deserialize;
     use serde_json::Value;
-    use sqlx::postgres::PgConnectOptions;
 
     use super::{BACKEND_INITIALIZATION_TIMEOUT, BackendError, permanent, transient};
-    use crate::{PgTlsConfig, PostgresResponseStore, postgres_url};
+    use crate::{PgTlsConfig, PostgresResponseStore};
 
     /// Backend id the Postgres factory answers to.
     pub(crate) const BACKEND_ID: &str = "postgres";
@@ -332,28 +385,16 @@ mod postgres {
     /// Provisions Postgres-backed persisted-state stores.
     pub(crate) struct PostgresBackendFactory;
 
-    /// Owned certificate-path material a borrowed [`PgTlsConfig`] outlives.
-    type TlsPaths = (Option<String>, Option<String>, Option<String>);
-
     impl PostgresConfig {
-        /// Own the cert-path material so a borrowed `PgTlsConfig` can reference it.
-        fn tls_paths(&self) -> TlsPaths {
-            (
-                self.ssl_root_cert.as_ref().map(|s| s.expose_secret().to_owned()),
-                self.ssl_client_cert.as_ref().map(|s| s.expose_secret().to_owned()),
-                self.ssl_client_key.as_ref().map(|s| s.expose_secret().to_owned()),
+        /// Borrow the TLS fields as a `PgTlsConfig`.
+        fn tls_config(&self) -> PgTlsConfig<'_> {
+            super::tls_config(
+                self.ssl_mode,
+                self.ssl_root_cert.as_ref(),
+                self.ssl_client_cert.as_ref(),
+                self.ssl_client_key.as_ref(),
+                self.require_certificate_authentication,
             )
-        }
-
-        /// Borrow the owned paths as a `PgTlsConfig`.
-        fn tls_config<'a>(&self, paths: &'a TlsPaths) -> PgTlsConfig<'a> {
-            PgTlsConfig {
-                require_certificate_authentication: self.require_certificate_authentication,
-                ssl_client_cert: paths.1.as_deref(),
-                ssl_client_key: paths.2.as_deref(),
-                ssl_mode: self.ssl_mode,
-                ssl_root_cert: paths.0.as_deref(),
-            }
         }
     }
 
@@ -367,14 +408,10 @@ mod postgres {
         /// cache retries within budget. A bad host is a permanent config error.
         async fn connect(cfg: &PostgresConfig) -> Result<PostgresResponseStore, BackendError> {
             let url = cfg.database_url.expose_secret();
-            // Re-validate the host on every attempt (guards DNS rebinding).
-            postgres_url::revalidate_postgres_host(BACKEND_ID, url, cfg.allow_private_database_url)
-                .map_err(|e| BackendError::Config(e.to_string()))?;
-            let paths = cfg.tls_paths();
-            let tls = cfg.tls_config(&paths);
-            // Same fail-closed TLS/auth check the filter runs, before the pool opens.
-            tls.validate(BACKEND_ID, url)
-                .map_err(|e| BackendError::Config(e.to_string()))?;
+            let tls = cfg.tls_config();
+            // Re-validate the host on every attempt (guards DNS rebinding) and run
+            // the same fail-closed TLS/auth check the filter runs.
+            super::validate_host_and_tls(BACKEND_ID, url, cfg.allow_private_database_url, &tls)?;
             tokio::time::timeout(
                 BACKEND_INITIALIZATION_TIMEOUT,
                 Box::pin(PostgresResponseStore::new(
@@ -437,33 +474,17 @@ mod postgres {
 
         fn namespace_key(&self, config: &Value) -> Result<Option<BackendNamespaceKey>, BackendError> {
             let cfg = Self::parse(config)?;
-            let options = PgConnectOptions::from_str(cfg.database_url.expose_secret())
-                .map_err(|error| BackendError::Config(format!("invalid PostgreSQL database URL: {error}")))?;
-            let database = options.get_database().unwrap_or_else(|| options.get_username());
-            let endpoint = options
-                .get_socket()
-                .map_or_else(|| options.get_host().to_owned(), |socket| socket.display().to_string());
-            Ok(Some(BackendNamespaceKey::new(format!(
-                "postgres\u{1f}{endpoint}\u{1f}{}\u{1f}{database}\u{1f}{}",
-                options.get_port(),
-                options.get_options().unwrap_or_default()
-            ))))
+            super::postgres_namespace_key(cfg.database_url.expose_secret()).map(Some)
         }
 
         fn validate_config(&self, config: &Value) -> Result<(), BackendError> {
             let cfg = Self::parse(config)?;
             let url = cfg.database_url.expose_secret();
-            // Run the SSRF-sensitive host check at construction so a private or
-            // loopback host fails fatally at startup rather than passing here and
-            // failing later in async provisioning, where the permanent error
-            // would otherwise loop with readiness stuck at failed.
-            postgres_url::revalidate_postgres_host(BACKEND_ID, url, cfg.allow_private_database_url)
-                .map_err(|e| BackendError::Config(e.to_string()))?;
-            let paths = cfg.tls_paths();
-            let tls = cfg.tls_config(&paths);
-            // Run the filter's fail-closed TLS/auth check at pipeline construction.
-            tls.validate(BACKEND_ID, url)
-                .map_err(|e| BackendError::Config(e.to_string()))
+            // Run the SSRF-sensitive host check and the filter's fail-closed TLS/auth
+            // check at construction so a private or loopback host fails fatally at
+            // startup rather than looping in async provisioning with readiness
+            // stuck at failed.
+            super::validate_host_and_tls(BACKEND_ID, url, cfg.allow_private_database_url, &cfg.tls_config())
         }
 
         async fn build(&self, config: &Value) -> Result<ProvisionedBackend, BackendError> {
@@ -474,6 +495,200 @@ mod postgres {
                     store: Arc::clone(&store),
                 }),
                 backend: BackendHandle::persisted_state(store),
+            })
+        }
+    }
+}
+
+/// Postgres-backed file-catalog factory.
+#[cfg(feature = "_postgres")]
+mod postgres_files_factory {
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+    use praxis_ai_store::{
+        BackendNamespaceKey, CatalogError, EffectiveConfigKey, FileCatalogFactory, PoolConfig, ProvisionedFileCatalog,
+        RetireBackend, SslMode,
+    };
+    use secrecy::{ExposeSecret as _, SecretString};
+    use serde::Deserialize;
+    use serde_json::Value;
+
+    use super::{BACKEND_INITIALIZATION_TIMEOUT, BackendError, permanent, transient};
+    use crate::{
+        PgTlsConfig, PostgresFileCatalog,
+        postgres_files::{
+            retry::{PgBackendError, PgFailure},
+            schema,
+        },
+    };
+
+    /// Backend id the Postgres catalog factory answers to.
+    pub(crate) const BACKEND_ID: &str = "postgres";
+
+    /// The `catalog` mapping without `backend`.
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct CatalogConfig {
+        /// Postgres connection string.
+        database_url: SecretString,
+        /// Files table name.
+        files_table: String,
+        /// Per-tenant byte quota.
+        tenant_quota_bytes: u64,
+        /// Optional connection-pool overrides.
+        #[serde(default)]
+        pool: Option<PoolConfig>,
+        /// TLS verification mode.
+        #[serde(default)]
+        ssl_mode: Option<SslMode>,
+        /// Path to a PEM CA the server certificate is verified against.
+        #[serde(default)]
+        ssl_root_cert: Option<SecretString>,
+        /// Path to a PEM client certificate for mutual TLS.
+        #[serde(default)]
+        ssl_client_cert: Option<SecretString>,
+        /// Path to the PEM client key paired with `ssl_client_cert`.
+        #[serde(default)]
+        ssl_client_key: Option<SecretString>,
+        /// Enforce the certificate-authentication compliance profile.
+        #[serde(default)]
+        require_certificate_authentication: bool,
+        /// Permit a private/loopback database host (opt-in).
+        #[serde(default)]
+        allow_private_database_url: bool,
+    }
+
+    impl CatalogConfig {
+        /// Borrow the TLS fields as a `PgTlsConfig`.
+        fn tls_config(&self) -> PgTlsConfig<'_> {
+            super::tls_config(
+                self.ssl_mode,
+                self.ssl_root_cert.as_ref(),
+                self.ssl_client_cert.as_ref(),
+                self.ssl_client_key.as_ref(),
+                self.require_certificate_authentication,
+            )
+        }
+
+        /// Everything that needs no I/O: host, TLS, table identifier, quota.
+        fn validate(&self) -> Result<(), BackendError> {
+            super::validate_host_and_tls(
+                BACKEND_ID,
+                self.database_url.expose_secret(),
+                self.allow_private_database_url,
+                &self.tls_config(),
+            )?;
+            schema::validate_files_table(&self.files_table).map_err(|e| BackendError::Config(e.to_string()))?;
+            if i64::try_from(self.tenant_quota_bytes).is_err() {
+                return Err(BackendError::Config(format!(
+                    "tenant_quota_bytes {} exceeds the supported maximum {}",
+                    self.tenant_quota_bytes,
+                    i64::MAX
+                )));
+            }
+            Ok(())
+        }
+    }
+
+    /// Retirement hook that closes the catalog's pool.
+    struct CatalogRetire {
+        /// The catalog whose pool is closed on retirement.
+        catalog: Arc<PostgresFileCatalog>,
+    }
+
+    #[async_trait]
+    impl RetireBackend for CatalogRetire {
+        async fn retire(&self) {
+            self.catalog.close().await;
+        }
+    }
+
+    /// Map a catalog initialization failure: connectivity is transient so the
+    /// cache retries within budget; schema and limit failures are terminal.
+    pub(super) fn classify_initialization_error(url: &str, error: &CatalogError) -> BackendError {
+        let message = std::error::Error::source(error).map_or_else(|| error.to_string(), ToString::to_string);
+        match error {
+            CatalogError::Backend(source)
+                if source
+                    .downcast_ref::<PgBackendError>()
+                    .is_some_and(|e| matches!(e.class, PgFailure::Unavailable | PgFailure::Retryable)) =>
+            {
+                transient(url, &message)
+            },
+            _ => permanent(url, &message),
+        }
+    }
+
+    /// Provisions Postgres-backed file catalogs.
+    pub(crate) struct PostgresFileCatalogFactory;
+
+    impl PostgresFileCatalogFactory {
+        /// Parse the `catalog` mapping, failing with a config error.
+        fn parse(config: &Value) -> Result<CatalogConfig, BackendError> {
+            serde_json::from_value(config.clone()).map_err(|e| BackendError::Config(e.to_string()))
+        }
+    }
+
+    #[async_trait]
+    impl FileCatalogFactory for PostgresFileCatalogFactory {
+        fn backend_id(&self) -> &str {
+            BACKEND_ID
+        }
+
+        fn effective_key(&self, config: &Value) -> Result<EffectiveConfigKey, BackendError> {
+            let cfg = Self::parse(config)?;
+            // The quota is held per catalog instance, so a different quota needs
+            // a different instance.
+            let key = format!(
+                "postgres_files\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{:?}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}",
+                cfg.database_url.expose_secret(),
+                cfg.files_table,
+                cfg.tenant_quota_bytes,
+                cfg.ssl_mode.unwrap_or_default(),
+                cfg.ssl_root_cert.as_ref().map_or("", |s| s.expose_secret()),
+                cfg.ssl_client_cert.as_ref().map_or("", |s| s.expose_secret()),
+                cfg.ssl_client_key.as_ref().map_or("", |s| s.expose_secret()),
+                cfg.require_certificate_authentication,
+                super::pool_fingerprint(cfg.pool.as_ref()),
+            );
+            Ok(EffectiveConfigKey::new(key))
+        }
+
+        fn namespace_key(&self, config: &Value) -> Result<Option<BackendNamespaceKey>, BackendError> {
+            let cfg = Self::parse(config)?;
+            super::postgres_namespace_key(cfg.database_url.expose_secret()).map(Some)
+        }
+
+        fn validate_config(&self, config: &Value) -> Result<(), BackendError> {
+            Self::parse(config)?.validate()
+        }
+
+        async fn build(&self, config: &Value) -> Result<ProvisionedFileCatalog, BackendError> {
+            let cfg = Self::parse(config)?;
+            // Re-validate on every attempt: the host check guards DNS rebinding.
+            cfg.validate()?;
+            let url = cfg.database_url.expose_secret();
+            let tls = cfg.tls_config();
+            let catalog = tokio::time::timeout(
+                BACKEND_INITIALIZATION_TIMEOUT,
+                Box::pin(PostgresFileCatalog::new(
+                    url,
+                    &cfg.files_table,
+                    &tls,
+                    cfg.pool.as_ref(),
+                    cfg.tenant_quota_bytes,
+                )),
+            )
+            .await
+            .map_err(|_elapsed| permanent(url, "backend initialization timed out after 30 seconds"))?
+            .map_err(|error| classify_initialization_error(url, &error))?;
+            let catalog = Arc::new(catalog);
+            Ok(ProvisionedFileCatalog {
+                retire: Arc::new(CatalogRetire {
+                    catalog: Arc::clone(&catalog),
+                }),
+                catalog,
             })
         }
     }
@@ -490,6 +705,25 @@ pub fn store_backend_factories() -> Vec<std::sync::Arc<dyn praxis_ai_store::Stor
     factories.push(std::sync::Arc::new(sqlite::SqliteBackendFactory));
     #[cfg(feature = "_postgres")]
     factories.push(std::sync::Arc::new(postgres::PostgresBackendFactory));
+    factories
+}
+
+/// The file-catalog sub-factories compiled into this build, for the
+/// [`praxis_ai_store::FilesBackendFactory`] combinator. Empty without Postgres.
+#[cfg(any(feature = "sqlite", feature = "_postgres"))]
+#[must_use]
+#[cfg_attr(
+    feature = "_postgres",
+    expect(clippy::vec_init_then_push, reason = "the push is feature-gated")
+)]
+#[cfg_attr(
+    not(feature = "_postgres"),
+    expect(unused_mut, reason = "no catalog factory without Postgres")
+)]
+pub fn file_catalog_factories() -> Vec<std::sync::Arc<dyn praxis_ai_store::FileCatalogFactory>> {
+    let mut factories: Vec<std::sync::Arc<dyn praxis_ai_store::FileCatalogFactory>> = Vec::new();
+    #[cfg(feature = "_postgres")]
+    factories.push(std::sync::Arc::new(postgres_files_factory::PostgresFileCatalogFactory));
     factories
 }
 
@@ -975,12 +1209,17 @@ mod tests {
 #[cfg(test)]
 #[cfg(feature = "_postgres")]
 #[expect(clippy::allow_attributes, reason = "blanket test suppressions")]
-#[allow(clippy::expect_used, reason = "tests")]
+#[allow(clippy::expect_used, clippy::indexing_slicing, clippy::panic, reason = "tests")]
 mod postgres_tests {
-    use praxis_ai_store::{BackendError, StoreBackendFactory as _, StoreError};
+    use praxis_ai_store::{
+        BackendError, BackendHandle, FileCatalogFactory as _, FilesBackendFactory, StoreBackendFactory as _, StoreError,
+    };
     use serde_json::json;
 
-    use super::postgres::{PostgresBackendFactory, classify_initialization_error};
+    use super::{
+        postgres::{PostgresBackendFactory, classify_initialization_error},
+        postgres_files_factory::PostgresFileCatalogFactory,
+    };
 
     #[test]
     fn schema_initialization_errors_are_terminal() {
@@ -1084,5 +1323,158 @@ mod postgres_tests {
         let k1 = PostgresBackendFactory.effective_key(&base).expect("base key");
         let k2 = PostgresBackendFactory.effective_key(&with_cert).expect("cert-auth key");
         assert_ne!(k1, k2, "certificate authentication must change the dedup key");
+    }
+
+    /// A files catalog config with a public literal IP, so the host check passes
+    /// without the private-host opt-in.
+    fn catalog_config() -> serde_json::Value {
+        json!({
+            "database_url": "postgres://svc@93.184.216.34:5432/app",
+            "files_table": "praxis_files",
+            "tenant_quota_bytes": 1024,
+        })
+    }
+
+    fn with(mut config: serde_json::Value, name: &str, value: serde_json::Value) -> serde_json::Value {
+        config.as_object_mut().expect("object").insert(name.to_owned(), value);
+        config
+    }
+
+    #[test]
+    fn files_effective_key_changes_with_table_quota_tls_and_pool() {
+        let base = PostgresFileCatalogFactory
+            .effective_key(&catalog_config())
+            .expect("base");
+        for (field, value) in [
+            ("files_table", json!("other_files")),
+            ("tenant_quota_bytes", json!(2048)),
+            ("ssl_mode", json!("require")),
+            ("ssl_root_cert", json!("/etc/pki/ca.pem")),
+            ("require_certificate_authentication", json!(true)),
+            ("pool", json!({"max_connections": 3})),
+        ] {
+            let other = PostgresFileCatalogFactory
+                .effective_key(&with(catalog_config(), field, value))
+                .expect("key");
+            assert_ne!(base, other, "{field} must change the dedup key");
+        }
+        assert_eq!(
+            base,
+            PostgresFileCatalogFactory
+                .effective_key(&catalog_config())
+                .expect("again")
+        );
+    }
+
+    /// Cross-factory collision checks compare these keys, so they must match.
+    #[test]
+    fn files_namespace_key_equals_the_response_stores() {
+        let responses = json!({
+            "database_url": "postgres://svc:pw@db.example.com:5432/app?options=-csearch_path%3Dx",
+            "responses_table": "responses",
+            "conversations_table": "conversations",
+        });
+        let files = with(catalog_config(), "database_url", responses["database_url"].clone());
+        assert_eq!(
+            PostgresBackendFactory.namespace_key(&responses).expect("responses"),
+            PostgresFileCatalogFactory.namespace_key(&files).expect("files"),
+        );
+    }
+
+    #[test]
+    fn files_validate_accepts_a_valid_config() {
+        PostgresFileCatalogFactory
+            .validate_config(&catalog_config())
+            .expect("valid config");
+    }
+
+    #[test]
+    fn files_validate_rejects_bad_config() {
+        let cases = [
+            (
+                with(catalog_config(), "database_url", json!("postgres://svc@127.0.0.1/app")),
+                "private",
+            ),
+            (
+                with(catalog_config(), "files_table", json!("f".repeat(60))),
+                "files table",
+            ),
+            (with(catalog_config(), "files_table", json!("Bad-Name")), "table name"),
+            (
+                with(catalog_config(), "tenant_quota_bytes", json!(u64::MAX)),
+                "tenant_quota_bytes",
+            ),
+            (with(catalog_config(), "surprise", json!(1)), "surprise"),
+        ];
+        for (config, needle) in cases {
+            match PostgresFileCatalogFactory.validate_config(&config) {
+                Err(BackendError::Config(message)) => {
+                    assert!(message.to_lowercase().contains(needle), "{needle}: {message}");
+                },
+                other => panic!("{needle}: expected a config error, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn combinator_validates_and_keys_a_postgres_catalog() {
+        let factory = FilesBackendFactory::new(super::file_catalog_factories());
+        let mut catalog = catalog_config();
+        catalog["backend"] = json!("postgres");
+        let config = json!({ "catalog": catalog });
+        factory.validate_config(&config).expect("valid");
+        assert!(factory.effective_key(&config).is_ok());
+        assert!(factory.namespace_key(&config).expect("namespace").is_some());
+    }
+
+    #[test]
+    fn catalog_initialization_errors_are_classified() {
+        use praxis_ai_store::CatalogError;
+
+        use super::postgres_files_factory::classify_initialization_error as classify;
+        use crate::postgres_files::retry::PgBackendError;
+
+        let url = "postgresql://user:secret@example.com/store";
+        let backend = |e: PgBackendError| CatalogError::Backend(Box::new(e));
+        assert!(matches!(
+            classify(url, &backend(PgBackendError::new(
+                crate::postgres_files::retry::PgFailure::Unavailable,
+                "connection refused".to_owned()
+            ))),
+            BackendError::Transient(m) if m.contains("connection refused")
+        ));
+        assert!(matches!(
+            classify(
+                url,
+                &backend(PgBackendError::non_retryable("schema incompatible secret"))
+            ),
+            BackendError::Unavailable(_)
+        ));
+        assert!(matches!(
+            classify(url, &CatalogError::Conflict),
+            BackendError::Unavailable(_)
+        ));
+    }
+
+    /// Builds through the combinator against a disposable database, then retires.
+    #[tokio::test]
+    #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+    async fn combinator_builds_a_postgres_catalog_and_retire_closes_it() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let config = json!({ "catalog": {
+            "backend": "postgres",
+            "database_url": std::env::var("DATABASE_URL").expect("DATABASE_URL"),
+            "files_table": format!("factory_{nanos}"),
+            "tenant_quota_bytes": 1024,
+            "ssl_mode": "disable",
+            "allow_private_database_url": true,
+        }});
+        let factory = FilesBackendFactory::new(super::file_catalog_factories());
+        let built = factory.build(&config).await.expect("build");
+        assert!(matches!(built.backend, BackendHandle::Files(_)));
+        built.retire.retire().await;
     }
 }

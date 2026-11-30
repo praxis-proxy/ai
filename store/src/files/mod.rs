@@ -14,7 +14,7 @@ mod types;
 
 pub use catalog::FileCatalog;
 pub use error::CatalogError;
-pub use provision::FilesBackend;
+pub use provision::{FileCatalogFactory, FilesBackend, FilesBackendFactory, ProvisionedFileCatalog};
 pub use types::{
     CleanupClaim, CleanupState, FileCompletion, FileListQuery, FileRecord, FileRecordPage, NewFile, SortDirection,
     StoredFile,
