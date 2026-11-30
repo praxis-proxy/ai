@@ -50,9 +50,20 @@ pub(crate) struct VertexGeminiConfig {
     #[serde(default = "default_region")]
     pub region: String,
 
+    /// Explicit exceptions for features that cannot be translated faithfully.
+    #[serde(default)]
+    pub allow_lossy_features: Vec<LossyFeature>,
+
     /// Maximum body size in bytes for `StreamBuffer` mode.
     #[serde(default = "default_max_body_bytes")]
     pub max_body_bytes: usize,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum LossyFeature {
+    /// Forward the schema without guaranteeing strict conformance.
+    StrictJsonSchema,
 }
 
 /// Serde default for [`VertexGeminiConfig::region`].

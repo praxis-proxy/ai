@@ -84,7 +84,10 @@ The [controlled SDK tests](../../../tests/integration/sdk/openai/test_vertex_gem
 verify that unsupported content parts, malformed tool arguments, and a
 non-boolean `stream_options.include_usage` are rejected before forwarding.
 The adapter maps the JSON schema and rejects `json_schema.strict: true`
-with HTTP 400 because it cannot preserve that guarantee.
+with HTTP 400 by default. Set `allow_lossy_features: [strict_json_schema]`
+on the filter to forward the schema with strictness disabled. Vertex may
+ignore constraints it cannot enforce, and Praxis does not validate the
+generated JSON against the original schema.
 
 The SDK ran with retries disabled. The gateway fixture configured no
 backend retry policy, so the evidence covers the initial attempt.

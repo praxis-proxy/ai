@@ -1,6 +1,6 @@
 version: 1
 id: vertex/invalid-content
-description: Reject untranslatable Chat content and strict JSON schemas, and emit schema-complete Gemini responses.
+description: Reject untranslatable Chat content and strict JSON schemas by default, and emit schema-complete Gemini responses.
 protocol: openai_chat_completions
 example_config: vertex/chat-completions-to-gemini.yaml
 upstream_authority: 127.0.0.1:3000

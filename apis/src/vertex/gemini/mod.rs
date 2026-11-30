@@ -236,7 +236,7 @@ impl HttpFilter for OpenaiChatCompletionsToVertexaiGeminiFilter {
             return Ok(FilterAction::Reject(build_request_rejection("request body is empty")));
         };
 
-        match request::transform_request(bytes) {
+        match request::transform_request(bytes, &self.config.allow_lossy_features) {
             Ok(result) => {
                 debug!(
                     original_len = bytes.len(),

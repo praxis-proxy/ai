@@ -725,7 +725,7 @@
           "feature": "structured-output",
           "label": "Structured output / JSON schema",
           "status": "translated",
-          "note": "Maps json_schema.schema to responseSchema. Requests with json_schema.strict set to true are rejected with HTTP 400 because the translator cannot preserve strictness. Name and description are omitted.",
+          "note": "Maps json_schema.schema to responseSchema. Requests with json_schema.strict set to true are rejected with HTTP 400 because the translator cannot preserve strictness. The administrator can opt in with allow_lossy_features: [strict_json_schema]. Name and description are omitted.",
           "evidence": "apis/src/vertex/gemini/request.rs:142-163",
           "blocker": null
         },

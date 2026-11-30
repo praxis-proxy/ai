@@ -412,7 +412,7 @@ class FakeVertexGeminiHandler(BaseHTTPRequestHandler):
 # ---------------------------------------------------------------------------
 
 
-def _write_vertex_config(proxy_port: int, backend_port: int) -> str:
+def _write_vertex_config(proxy_port: int, backend_port: int, lossy_features: list[str]) -> str:
     """Write Praxis config for Vertex Gemini filter backed by fake API."""
     config = {
         "listeners": [
@@ -449,6 +449,8 @@ def _write_vertex_config(proxy_port: int, backend_port: int) -> str:
         ],
         "insecure_options": {"allow_private_endpoints": True},
     }
+    if lossy_features:
+        config["filter_chains"][0]["filters"][0]["allow_lossy_features"] = lossy_features
     fd, path = tempfile.mkstemp(suffix=".yaml")
     with os.fdopen(fd, "w") as f:
         json.dump(config, f)
@@ -456,7 +458,7 @@ def _write_vertex_config(proxy_port: int, backend_port: int) -> str:
 
 
 @pytest.fixture(scope="module")
-def vertex_proxy():
+def vertex_proxy(request):
     """
     Start a Praxis proxy with the Vertex Gemini filter for the test module.
 
@@ -464,7 +466,7 @@ def vertex_proxy():
     """
     proxy_port = _free_port()
     backend_port = _free_port()
-    config_path = _write_vertex_config(proxy_port, backend_port)
+    config_path = _write_vertex_config(proxy_port, backend_port, getattr(request, "param", []))
 
     # Start fake backend
     backend = HTTPServer(("127.0.0.1", backend_port), FakeVertexGeminiHandler)
@@ -546,6 +548,22 @@ class TestVertexGeminiChatCompletions:
                 }},
             )
         assert FakeVertexGeminiHandler.last_request_body is None, "strict output must not reach Vertex"
+
+    @pytest.mark.parametrize("vertex_proxy", [["strict_json_schema"]], indirect=True)
+    def test_strict_json_schema_can_be_allowed_by_admin(self, openai_client: OpenAI) -> None:
+        FakeVertexGeminiHandler.last_request_body = None
+        schema = {"type": "object", "properties": {"answer": {"type": "string"}}}
+        response = openai_client.chat.completions.create(
+            model="gemini-2.0-flash",
+            messages=[{"role": "user", "content": "Return JSON."}],
+            response_format={"type": "json_schema", "json_schema": {
+                "name": "result", "strict": True, "schema": schema,
+            }},
+        )
+        assert response.choices, "lossy opt-in should forward the request"
+        config = json.loads(FakeVertexGeminiHandler.last_request_body)["generationConfig"]
+        assert config["responseSchema"] == schema
+        assert config["responseMimeType"] == "application/json"
 
     def test_non_string_text_part_is_rejected_before_vertex(self, openai_client: OpenAI) -> None:
         """A malformed text part is rejected, not silently dropped from the request."""
