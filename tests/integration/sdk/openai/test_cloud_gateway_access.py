@@ -22,15 +22,21 @@ from test_cloud_chat_completions_live import gateway_config, wait_for_gateway
 
 
 @contextmanager
-def capture_upstream():
+def capture_upstream(responses=None):
     requests = []
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             requests.append((self.path, self.headers, body))
-            response = b'{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"fixture"}}'
-            self.send_response(429)
+            if responses is None:
+                status, code = 429, "RESOURCE_EXHAUSTED"
+            else:
+                status, code = responses[len(requests) - 1]
+            response = json.dumps({"error": {"code": code, "message": "fixture"}}).encode()
+            self.send_response(status)
+            if status == 429:
+                self.send_header("Retry-After", "7")
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(response)))
             self.end_headers()
@@ -132,6 +138,49 @@ def test_cloud_route_tenant_admission(tmp_path, monkeypatch, provider, path, ups
                 assert upstream_body == body
 
         assert [len(captured) for _, captured in upstreams] == [1, 1]
+
+
+@pytest.mark.parametrize("azure", [False, True], ids=["standard", "azure"])
+def test_embeddings_preserves_provider_errors(tmp_path, monkeypatch, azure):
+    monkeypatch.setenv("AZURE_OPENAI_RESOURCE", "fixture-resource")
+    binary = Path(os.getenv("PRAXIS_TEST_BINARY", "target/debug/praxis-ai")).resolve()
+    cases = [
+        ({"model": "fixture-model", "input": []}, 400, "invalid_input"),
+        ({"model": "fixture-model", "input": ["a", "b", "c"]}, 400, "batch_limit"),
+        ({"model": "fixture-model", "input": ["a"], "dimensions": -1}, 400, "invalid_dimensions"),
+        ({"model": "fixture-model", "input": ["a"]}, 429, "rate_limit"),
+        ({"model": "fixture-model", "input": ["a"]}, 503, "upstream_unavailable"),
+    ]
+    with ExitStack() as stack:
+        upstream_port, captured = stack.enter_context(capture_upstream([
+            (status, code) for _, status, code in cases
+        ]))
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            port = listener.getsockname()[1]
+        config = tenant_config("azure-embeddings", "alpha", port, upstream_port)
+        config["insecure_options"] = {"allow_private_endpoints": True}
+        if not azure:
+            # OpenAI and vLLM both use the standard upstream path.
+            config["filter_chains"][0]["filters"].pop(1)
+        config_file = tmp_path / "gateway.json"
+        config_file.write_text(json.dumps(config))
+        gateway = stack.enter_context(subprocess.Popen([str(binary), "-c", str(config_file)]))
+        stack.callback(gateway.terminate)
+        wait_for_gateway(gateway, port)
+        client = stack.enter_context(httpx.Client(timeout=10, trust_env=False))
+        for body, status, code in cases:
+            response = client.post(f"http://127.0.0.1:{port}/v1/embeddings",
+                                   json=body, auth=("alpha", "fixture"))
+            assert response.status_code == status
+            assert response.json() == {"error": {"code": code, "message": "fixture"}}
+            if status == 429:
+                assert response.headers["Retry-After"] == "7"
+
+        expected_path = "/openai/v1/embeddings" if azure else "/v1/embeddings"
+        assert [(path, body) for path, _, body in captured] == [
+            (expected_path, body) for body, _, _ in cases
+        ]
 
 
 if __name__ == "__main__":
