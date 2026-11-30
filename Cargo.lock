@@ -3701,6 +3701,7 @@ dependencies = [
  "allocation-counter",
  "criterion",
  "praxis-ai-apis",
+ "serde",
  "serde_json",
  "sqlx",
  "tempfile",
