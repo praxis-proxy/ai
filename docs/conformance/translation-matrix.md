@@ -81,7 +81,7 @@ defects, not support levels.
 
 ### Spanning several surfaces
 
-- **reasoning-and-cache-tokens-vanish** — Both translations surface reasoning text, but neither carries a replayable reasoning signature, so extended-thinking tool loops cannot continue against the native provider API. Bedrock drops both cache-token counters, and Anthropic maps cache reads while omitting the cache-write counter.
+- **reasoning-and-cache-tokens-vanish** — Both translations surface reasoning text, but neither carries a replayable reasoning signature, so extended-thinking tool loops cannot continue against the native provider API. Anthropic also maps cache reads while omitting the cache-write counter.
   - Affects: anthropic-messages-to-chat-completions, chat-completions-to-bedrock-converse
   - Blocker: https://github.com/praxis-proxy/ai/issues/2058
 - **oversized-body-generic-413** — A core body-limit rejection returns HTTP 413 with Content-Type application/json and the generic body {"error":"request body too large"}. It bypasses the installed provider formatter, so the error member is a string rather than an OpenAI or Anthropic error object. This applies to declared-length admission, the global ceiling, SizeLimit and StreamBuffer limits, including pre-reads before request filters install a formatter. The body is no longer empty, but it still does not match the client dialect.
