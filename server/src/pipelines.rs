@@ -224,6 +224,8 @@ fn build_listener_pipelines(
         let request_body_limit = config.body_limits.max_request_bytes;
         #[cfg(feature = "token-rate-limit-filter")]
         validate_shared_token_quota_pipeline(&entries, &chains, &listener.name)?;
+        #[cfg(feature = "llmd-ext-proc")]
+        validate_endpoint_picker_runtime(&entries, &chains, &listener.name, config.runtime.work_stealing)?;
         let mut pipeline = FilterPipeline::build_with_chains(
             &mut entries,
             &registry,
@@ -253,6 +255,38 @@ fn build_listener_pipelines(
     }
 
     Ok(ListenerPipelines::new(pipelines))
+}
+
+/// Require the runtime needed by the Endpoint Picker Protocol response bridge.
+///
+/// The profile reports response-body chunks through an async gRPC exchange from
+/// a synchronous response hook. Its bounded bridge uses `block_in_place`,
+/// which Tokio permits only on a multi-thread runtime. `work_stealing: false`
+/// selects a current-thread runtime, so reject that configuration while the
+/// complete listener pipeline is still available to inspect.
+#[cfg(feature = "llmd-ext-proc")]
+fn validate_endpoint_picker_runtime(
+    entries: &[FilterEntry],
+    chains: &HashMap<&str, &[FilterEntry]>,
+    listener_name: &str,
+    work_stealing: bool,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    if work_stealing {
+        return Ok(());
+    }
+
+    let is_endpoint_picker =
+        |entry: &FilterEntry| entry.filter_type == "ext_proc" && config_bool(entry, "endpoint_picker_protocol");
+    let enabled = entries.iter().any(&is_endpoint_picker)
+        || branch_contains(entries, chains, &mut HashSet::new(), &is_endpoint_picker);
+    if enabled {
+        return Err(format!(
+            "listener '{listener_name}': ext_proc endpoint_picker_protocol requires runtime.work_stealing: true"
+        )
+        .into());
+    }
+
+    Ok(())
 }
 
 /// Validate the single-source response chain used by shared quota enforcement.
@@ -370,7 +404,7 @@ fn filter_indices(entries: &[FilterEntry], filter_type: &str) -> Vec<usize> {
 }
 
 /// Read one boolean from a filter's flattened configuration mapping.
-#[cfg(feature = "token-rate-limit-filter")]
+#[cfg(any(feature = "token-rate-limit-filter", feature = "llmd-ext-proc"))]
 fn config_bool(entry: &FilterEntry, field: &str) -> bool {
     entry
         .config
@@ -916,6 +950,52 @@ mod tests {
     use praxis_filter::FilterRegistry;
 
     use super::*;
+
+    #[cfg(feature = "llmd-ext-proc")]
+    #[test]
+    fn resolve_pipelines_rejects_endpoint_picker_without_work_stealing() {
+        let config = Config::from_yaml(
+            r#"
+runtime:
+  work_stealing: false
+listeners:
+  - name: inference
+    address: "127.0.0.1:8080"
+    filter_chains: [main]
+filter_chains:
+  - name: main
+    filters:
+      - filter: ext_proc
+        target: "http://127.0.0.1:50051"
+        endpoint_picker_protocol: true
+        processing_mode:
+          request_body_mode: full_duplex_streamed
+          response_header_mode: send
+          response_body_mode: full_duplex_streamed
+"#,
+        )
+        .expect("endpoint picker config should parse");
+        let client = test_client();
+        let registry = crate::build_full_registry(&client);
+
+        let error = resolve_pipelines(
+            &config,
+            &registry,
+            &empty_health_registry(),
+            &empty_kv_stores(),
+            &empty_inflight_registry(),
+            &client,
+        )
+        .err()
+        .expect("endpoint picker must reject a current-thread runtime");
+
+        assert!(
+            error
+                .to_string()
+                .contains("endpoint_picker_protocol requires runtime.work_stealing: true"),
+            "unexpected error: {error}"
+        );
+    }
 
     #[cfg(feature = "token-rate-limit-filter")]
     #[test]
