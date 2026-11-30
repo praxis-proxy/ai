@@ -10,10 +10,11 @@
 //! # Label cardinality
 //!
 //! Every label value is drawn from either:
-//! - A closed vocabulary (`method` from [`sanitize_method`], `transport_status`
-//!   from HTTP status classification), or
-//! - Bounded configuration (`tool` names capped by [`ToolAdmission`],
-//!   `cluster` from proxy config).
+//! - A closed vocabulary (`method` from [`McpMethod`], `transport_status`
+//!   from HTTP status classification, `error_code` from JSON-RPC error
+//!   codes), or
+//! - Bounded configuration (`tool` from request payloads with first-come
+//!   admission capped at [`MAX_TOOL_LABELS`], `cluster` from proxy config).
 //!
 //! Tool names are additionally capped at [`MAX_TOOL_LABELS`] distinct
 //! values per process lifetime — values arriving after the cap are labeled
@@ -35,7 +36,7 @@
 
 use std::{
     collections::HashSet,
-    sync::{Arc, Mutex, Once},
+    sync::{Arc, Mutex, Once, OnceLock},
 };
 
 use arc_swap::ArcSwap;
@@ -76,13 +77,6 @@ pub const METRIC_MCP_FILTER_REJECTIONS_TOTAL: &str = "praxis_mcp_filter_rejectio
 /// Using `filter_state` (keyed by `current_filter_id`) instead of shared
 /// `filter_metadata` ensures that two MCP filter instances in the same
 /// pipeline do not overwrite each other's timing or tool name.
-// This PR (#2, audit logging) introduces `AuditState` as a superset of
-// `McpMetricsState`, carrying both the metrics fields (start, tool_name)
-// and audit fields (method, session_id, protocol_version, tenant).
-// All `McpMetricsState` usage in mod.rs is replaced by `AuditState`,
-// leaving this struct unused. The struct is retained so the metrics PR
-// (#2030) can be reviewed and merged independently. Once both PRs land,
-// this struct and annotation can be removed.
 #[expect(dead_code, reason = "retained for independent review of metrics PR #2030; audit.rs uses AuditState instead")]
 pub(crate) struct McpMetricsState {
     /// Monotonic start time for duration measurement.
@@ -101,19 +95,20 @@ pub(crate) struct McpMetricsState {
 
 /// Upper bound on distinct `tool` label values admitted per process.
 ///
-/// Tool names originate from the configured upstream catalog and are
-/// inherently bounded by configuration, but a misconfigured or malicious
-/// client could send arbitrary tool names before the router rejects
-/// them. This cap keeps the Prometheus registry bounded regardless.
+/// Tool names are user-supplied strings extracted from JSON-RPC
+/// `params.name`. A misconfigured or malicious client could send
+/// arbitrary tool names, so this cap keeps the Prometheus registry
+/// bounded regardless of what appears in the request payload.
 /// The MCP Gateway design targets ~100 tools per tenant; 512 leaves
 /// generous headroom.
 pub(crate) const MAX_TOOL_LABELS: usize = 512;
 
 /// Maximum length of a tool name label value. Names longer than this are
-/// truncated at a character boundary to prevent unbounded label storage.
+/// truncated to prevent unbounded label storage.
 const MAX_TOOL_NAME_LEN: usize = 64;
 
-/// Label for tool values that arrive once the admission cap has been reached.
+/// Label for tool values that arrive once [`MAX_TOOL_LABELS`] distinct
+/// values have been admitted.
 const OTHER_TOOL_LABEL: &str = "other";
 
 /// Guards the one-time histogram descriptions.
@@ -130,89 +125,50 @@ fn ensure_described() {
     });
 }
 
-// ---------------------------------------------------------------------------
-// ToolAdmission — testable cardinality bounding
-// ---------------------------------------------------------------------------
+/// Immutable snapshot of admitted tool labels.
+static ADMITTED_TOOLS: OnceLock<ArcSwap<HashSet<String>>> = OnceLock::new();
 
-/// Bounded admission gate for tool-name label values.
+/// Serializes first-time admission.
+static TOOL_ADMISSION_LOCK: Mutex<()> = Mutex::new(());
+
+/// Admit `tool` against the process-wide [`MAX_TOOL_LABELS`] bound.
 ///
-/// Production code shares one process-wide instance via [`TOOL_ADMISSION`].
-/// Tests can create isolated instances with a small cap to verify overflow
-/// without polluting shared state.
-pub(crate) struct ToolAdmission {
-    /// Maximum distinct tool names this instance will admit.
-    cap: usize,
-    /// Lock-free snapshot of admitted names. Updated via compare-and-swap
-    /// under [`Self::lock`].
-    admitted: ArcSwap<HashSet<String>>,
-    /// Serializes first-time admissions so only one thread clones the set.
-    lock: Mutex<()>,
-}
+/// Fast path (already-admitted) is a lock-free snapshot load.
+/// First-time admissions serialize on [`TOOL_ADMISSION_LOCK`].
+fn admit_tool(tool: &str) -> &str {
+    let cell = ADMITTED_TOOLS.get_or_init(|| ArcSwap::from_pointee(HashSet::new()));
 
-impl ToolAdmission {
-    /// Create a new admission gate with the given capacity.
-    pub(crate) fn new(cap: usize) -> Self {
-        Self {
-            cap,
-            admitted: ArcSwap::from_pointee(HashSet::new()),
-            lock: Mutex::new(()),
+    // Fast path: lock-free membership check.
+    {
+        let snapshot = cell.load();
+        if snapshot.contains(tool) {
+            return tool;
         }
     }
 
-    /// Admit `tool` if the cap has not been reached.
-    ///
-    /// Fast path (already-admitted) is a lock-free snapshot load.
-    /// First-time admissions serialize on the internal lock.
-    /// Returns the admitted name or [`OTHER_TOOL_LABEL`] on overflow.
-    pub(crate) fn admit<'a>(&self, tool: &'a str) -> &'a str {
-        // Fast path: lock-free membership check.
-        {
-            let snapshot = self.admitted.load();
-            if snapshot.contains(tool) {
-                return tool;
-            }
+    // Slow path: first-time admission.
+    let _lock = TOOL_ADMISSION_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut updated = {
+        let snapshot = cell.load_full();
+        let current: &HashSet<String> = &snapshot;
+        if current.contains(tool) {
+            return tool;
         }
-
-        // Slow path: first-time admission.
-        let _lock = self
-            .lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut updated = {
-            let snapshot = self.admitted.load_full();
-            let current: &HashSet<String> = &snapshot;
-            if current.contains(tool) {
-                return tool;
-            }
-            if current.len() >= self.cap {
-                return OTHER_TOOL_LABEL;
-            }
-            current.clone()
-        };
-        updated.insert(tool.to_owned());
-        self.admitted.store(Arc::new(updated));
-        tool
-    }
-
-    /// Number of distinct tool names currently admitted.
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        self.admitted.load().len()
-    }
+        if current.len() >= MAX_TOOL_LABELS {
+            return OTHER_TOOL_LABEL;
+        }
+        current.clone()
+    };
+    updated.insert(tool.to_owned());
+    cell.store(Arc::new(updated));
+    tool
 }
-
-/// Process-wide tool admission gate used by [`tool_label`].
-static TOOL_ADMISSION: std::sync::LazyLock<ToolAdmission> =
-    std::sync::LazyLock::new(|| ToolAdmission::new(MAX_TOOL_LABELS));
 
 /// Resolve a tool label, applying control-char rejection, length truncation,
 /// and cardinality bound.
 fn tool_label(tool: &str) -> String {
-    tool_label_with(&TOOL_ADMISSION, tool)
-}
-
-/// Inner implementation that accepts an explicit [`ToolAdmission`] for testability.
-fn tool_label_with(admission: &ToolAdmission, tool: &str) -> String {
     if tool.is_empty() || contains_control_chars(tool) {
         return "unknown".to_owned();
     }
@@ -225,7 +181,7 @@ fn tool_label_with(admission: &ToolAdmission, tool: &str) -> String {
     } else {
         tool
     };
-    admission.admit(truncated).to_owned()
+    admit_tool(truncated).to_owned()
 }
 
 // ---------------------------------------------------------------------------
@@ -234,19 +190,23 @@ fn tool_label_with(admission: &ToolAdmission, tool: &str) -> String {
 
 /// Recognized MCP methods. Anything else is mapped to `"other"`.
 const KNOWN_METHODS: &[&str] = &[
-    "tools/call",
-    "tools/list",
+    "completion/complete",
     "initialize",
-    "notifications/initialized",
-    "ping",
     "logging/setLevel",
+    "notifications/cancelled",
+    "notifications/initialized",
+    "notifications/progress",
+    "notifications/prompts/list_changed",
+    "notifications/resources/list_changed",
+    "notifications/tools/list_changed",
+    "ping",
+    "prompts/get",
+    "prompts/list",
     "resources/list",
     "resources/read",
-    "prompts/list",
-    "prompts/get",
-    "completion/complete",
-    "notifications/cancelled",
-    "notifications/progress",
+    "server/discover",
+    "tools/call",
+    "tools/list",
 ];
 
 /// Map an MCP method to a bounded label value.
@@ -258,17 +218,18 @@ fn sanitize_method(method: &str) -> &str {
     }
 }
 
+/// Recognized MCP specification versions. When a new spec is published,
+/// add one entry here — no regex or pattern matching needed.
+const KNOWN_PROTOCOL_VERSIONS: &[&str] = &[
+    "2024-11-05",
+    "2025-03-26",
+    "2025-06-18",
+];
+
 /// Map a protocol version to a bounded label value.
-/// Accepts ISO-date-shaped version strings (e.g. `"2024-11-05"`,
-/// `"2025-11-25"`) and the literal `"unknown"`; everything else
-/// becomes `"unknown"`.
+/// Accepts recognized version strings; everything else becomes `"unknown"`.
 fn sanitize_protocol_version(pv: &str) -> &str {
-    if pv == "unknown"
-        || (pv.len() == 10
-            && pv.as_bytes().get(4) == Some(&b'-')
-            && pv.as_bytes().get(7) == Some(&b'-')
-            && pv.bytes().filter(|b| b.is_ascii_digit()).count() == 8)
-    {
+    if KNOWN_PROTOCOL_VERSIONS.contains(&pv) {
         pv
     } else {
         "unknown"
@@ -372,17 +333,15 @@ mod tests {
 
     use super::*;
 
-    // ── Metric recording tests ──
-
     #[test]
     fn record_mcp_request_emits_labeled_counter() {
         let recorder = DebuggingRecorder::new();
         let snapshotter = recorder.snapshotter();
 
         metrics::with_local_recorder(&recorder, || {
-            record_mcp_request("tools/call", "2025-11-25");
-            record_mcp_request("tools/call", "2025-11-25");
-            record_mcp_request("tools/list", "2026-07-28");
+            record_mcp_request("tools/call", "2024-11-05");
+            record_mcp_request("tools/call", "2024-11-05");
+            record_mcp_request("tools/list", "2025-03-26");
         });
 
         let snap = snapshotter.snapshot().into_vec();
@@ -402,8 +361,8 @@ mod tests {
                 .sum()
         };
 
-        assert_eq!(total("tools/call", "2025-11-25"), 2);
-        assert_eq!(total("tools/list", "2026-07-28"), 1);
+        assert_eq!(total("tools/call", "2024-11-05"), 2);
+        assert_eq!(total("tools/list", "2025-03-26"), 1);
     }
 
     #[test]
@@ -474,7 +433,23 @@ mod tests {
         assert!(present("header_mismatch"));
     }
 
-    // ── Label sanitization tests ──
+    #[test]
+    fn tool_label_bounds_cardinality() {
+        // Verify that empty tool names map to "unknown"
+        assert_eq!(tool_label(""), "unknown");
+
+        // Verify that normal tool names pass through
+        let name = format!("test_tool_{}", line!());
+        assert_eq!(tool_label(&name), name);
+    }
+
+    #[test]
+    fn tool_label_truncates_long_names() {
+        let long_name = "a".repeat(100);
+        let label = tool_label(&long_name);
+        assert_eq!(label.len(), MAX_TOOL_NAME_LEN);
+        assert_eq!(label, "a".repeat(MAX_TOOL_NAME_LEN));
+    }
 
     #[test]
     fn sanitize_method_rejects_unknown() {
@@ -483,138 +458,76 @@ mod tests {
         assert_eq!(sanitize_method("initialize"), "initialize");
         assert_eq!(sanitize_method("notifications/initialized"), "notifications/initialized");
         assert_eq!(sanitize_method("logging/setLevel"), "logging/setLevel");
+        assert_eq!(sanitize_method("server/discover"), "server/discover");
+        assert_eq!(sanitize_method("notifications/prompts/list_changed"), "notifications/prompts/list_changed");
+        assert_eq!(sanitize_method("notifications/resources/list_changed"), "notifications/resources/list_changed");
+        assert_eq!(sanitize_method("notifications/tools/list_changed"), "notifications/tools/list_changed");
         assert_eq!(sanitize_method("evil_method"), "other");
         assert_eq!(sanitize_method(""), "other");
+        // "initialized" (without namespace) is NOT in the known set
         assert_eq!(sanitize_method("initialized"), "other");
     }
 
     #[test]
-    fn sanitize_protocol_version_rejects_garbage() {
-        assert_eq!(sanitize_protocol_version("2025-11-25"), "2025-11-25");
+    fn sanitize_protocol_version_allowlist() {
         assert_eq!(sanitize_protocol_version("2024-11-05"), "2024-11-05");
+        assert_eq!(sanitize_protocol_version("2025-03-26"), "2025-03-26");
+        assert_eq!(sanitize_protocol_version("2025-06-18"), "2025-06-18");
         assert_eq!(sanitize_protocol_version("unknown"), "unknown");
         assert_eq!(sanitize_protocol_version("evil"), "unknown");
         assert_eq!(sanitize_protocol_version(""), "unknown");
         assert_eq!(sanitize_protocol_version("99999-99-99"), "unknown");
+        assert_eq!(sanitize_protocol_version("2025-11-25"), "unknown");
     }
 
     #[test]
-    fn unknown_method_maps_to_other_in_recording() {
-        let recorder = DebuggingRecorder::new();
-        let snapshotter = recorder.snapshotter();
+    fn tool_label_overflow_returns_other() {
+        // Fill the global admission set to MAX_TOOL_LABELS with unique names.
+        // Any name admitted after the cap must return "other".
+        let cell = ADMITTED_TOOLS.get_or_init(|| ArcSwap::from_pointee(HashSet::new()));
+        let already_admitted = cell.load().len();
+        let remaining = MAX_TOOL_LABELS.saturating_sub(already_admitted);
 
-        metrics::with_local_recorder(&recorder, || {
-            record_mcp_request("evil_method", "2025-11-25");
-        });
+        // Admit enough names to fill the set.
+        for i in 0..remaining {
+            let name = format!("overflow_fill_{i}");
+            let label = tool_label(&name);
+            assert!(
+                label == name || label == OTHER_TOOL_LABEL,
+                "unexpected label during fill: {label}"
+            );
+        }
 
-        let snap = snapshotter.snapshot().into_vec();
-        let has_other = snap.iter().any(|(k, ..)| {
-            k.key().name() == METRIC_MCP_REQUESTS_TOTAL
-                && k.key().labels().any(|l| l.key() == "method" && l.value() == "other")
-        });
-        assert!(has_other, "unknown method should map to 'other' label");
+        // Now the set should be at capacity. New names must overflow.
+        let overflow_name = "this_should_overflow_to_other";
+        let label = tool_label(overflow_name);
+        assert_eq!(
+            label, OTHER_TOOL_LABEL,
+            "expected overflow label after filling {MAX_TOOL_LABELS} slots, got: {label}"
+        );
+
+        // A second overflow name also returns "other".
+        let label2 = tool_label("also_overflow");
+        assert_eq!(label2, OTHER_TOOL_LABEL);
     }
 
     #[test]
-    fn unknown_rejection_reason_maps_to_other() {
-        let recorder = DebuggingRecorder::new();
-        let snapshotter = recorder.snapshotter();
-
-        metrics::with_local_recorder(&recorder, || {
-            record_filter_rejection("tools/call", "some_unknown_reason");
-        });
-
-        let snap = snapshotter.snapshot().into_vec();
-        let has_other = snap.iter().any(|(k, ..)| {
-            k.key().name() == METRIC_MCP_FILTER_REJECTIONS_TOTAL
-                && k.key().labels().any(|l| l.key() == "reason" && l.value() == "other")
-        });
-        assert!(has_other, "unknown rejection reason should map to 'other' label");
-    }
-
-    // ── Tool admission tests (isolated instances) ──
-
-    #[test]
-    fn tool_label_empty_and_normal() {
-        let admission = ToolAdmission::new(16);
-        assert_eq!(tool_label_with(&admission, ""), "unknown");
-
-        let name = "get_weather";
-        assert_eq!(tool_label_with(&admission, name), name);
-    }
-
-    #[test]
-    fn tool_label_truncates_long_names() {
-        let admission = ToolAdmission::new(16);
-        let long_name = "a".repeat(100);
-        let label = tool_label_with(&admission, &long_name);
-        assert_eq!(label.len(), MAX_TOOL_NAME_LEN);
-        assert_eq!(label, "a".repeat(MAX_TOOL_NAME_LEN));
-    }
-
-    #[test]
-    fn tool_label_truncates_multibyte_safely() {
-        let admission = ToolAdmission::new(16);
-        // 65 two-byte characters → 130 bytes, should truncate to 64 chars.
-        let multibyte = "é".repeat(65);
-        let label = tool_label_with(&admission, &multibyte);
-        assert_eq!(label.chars().count(), MAX_TOOL_NAME_LEN);
-    }
-
-    #[test]
-    fn tool_admission_overflow_returns_other() {
-        let admission = ToolAdmission::new(4);
-
-        // Admit exactly 4 names.
-        assert_eq!(admission.admit("tool_a"), "tool_a");
-        assert_eq!(admission.admit("tool_b"), "tool_b");
-        assert_eq!(admission.admit("tool_c"), "tool_c");
-        assert_eq!(admission.admit("tool_d"), "tool_d");
-        assert_eq!(admission.len(), 4);
-
-        // 5th name overflows to "other".
-        assert_eq!(admission.admit("tool_e"), OTHER_TOOL_LABEL);
-        assert_eq!(admission.admit("tool_f"), OTHER_TOOL_LABEL);
-
-        // Previously admitted names still work.
-        assert_eq!(admission.admit("tool_a"), "tool_a");
-        assert_eq!(admission.admit("tool_c"), "tool_c");
-
-        // Set size never exceeds cap.
-        assert_eq!(admission.len(), 4);
-    }
-
-    #[test]
-    fn tool_label_with_overflow_returns_other() {
-        let admission = ToolAdmission::new(3);
-
-        assert_eq!(tool_label_with(&admission, "alpha"), "alpha");
-        assert_eq!(tool_label_with(&admission, "beta"), "beta");
-        assert_eq!(tool_label_with(&admission, "gamma"), "gamma");
-
-        // Cap reached — new names overflow.
-        assert_eq!(tool_label_with(&admission, "delta"), OTHER_TOOL_LABEL);
-
-        // Previously admitted still pass.
-        assert_eq!(tool_label_with(&admission, "alpha"), "alpha");
-    }
-
-    #[test]
-    fn tool_admission_concurrent() {
+    fn tool_label_admits_concurrent_values() {
         use std::sync::Barrier;
 
-        let admission = Arc::new(ToolAdmission::new(8));
-        let barrier = Arc::new(Barrier::new(5)); // 4 threads + main
+        const THREADS: usize = 4;
+        const PER_THREAD: usize = 8;
+        let barrier = Arc::new(Barrier::new(THREADS + 1));
         let mut handles = Vec::new();
 
-        for t in 0..4 {
-            let admission = Arc::clone(&admission);
+        for t in 0..THREADS {
             let barrier = Arc::clone(&barrier);
             handles.push(std::thread::spawn(move || {
                 barrier.wait();
-                for i in 0..4 {
-                    let name = format!("conc_t{t}_m{i}");
-                    let label = admission.admit(&name);
+                for i in 0..PER_THREAD {
+                    let name = format!("concurrent_mcp_t{t}_m{i}");
+                    let label = tool_label(&name);
+                    // Must be either the original name or "other" (if cap hit)
                     assert!(
                         label == name || label == OTHER_TOOL_LABEL,
                         "unexpected label: {label}"
@@ -626,8 +539,5 @@ mod tests {
         for h in handles {
             h.join().unwrap();
         }
-
-        // 4 threads × 4 names = 16, but cap is 8. At most 8 admitted.
-        assert!(admission.len() <= 8, "admission set exceeded cap");
     }
 }

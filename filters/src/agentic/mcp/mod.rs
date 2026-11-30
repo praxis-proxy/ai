@@ -283,11 +283,16 @@ impl HttpFilter for McpFilter {
             let upstream_status = ctx
                 .response_header
                 .as_ref()
-                .map_or(200u16, |r| r.status.as_u16());
+                .map_or(0u16, |r| r.status.as_u16());
 
             // Prometheus metrics (from PR #2030)
             let duration_seconds = audit.start.elapsed().as_secs_f64();
-            let transport_status = if upstream_status >= 400 { "error" } else { "ok" };
+            // No response header (status 0) means connection failure → error.
+            let transport_status = if upstream_status == 0 || upstream_status >= 400 {
+                "error"
+            } else {
+                "ok"
+            };
             record_tool_call_completed(
                 &audit.tool_name, cluster, transport_status, duration_seconds,
             );
