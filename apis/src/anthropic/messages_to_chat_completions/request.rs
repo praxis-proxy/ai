@@ -56,9 +56,8 @@ const MCP_CONNECTOR_UNSUPPORTED: &str = "the MCP connector (`mcp_servers` and `m
 
 /// Anthropic Messages fields without a Chat Completions equivalent.
 ///
-/// The translated response cannot carry thinking blocks, `context_management`
-/// can edit them, and a top-level `cache_control` applies a cache marker Chat
-/// Completions has no concept of. Non-null values are rejected before
+/// Chat Completions has no equivalent for Anthropic thinking controls,
+/// context edits, or top-level cache markers. Non-null values are rejected before
 /// conversion; null values have no effect and are removed. Allowlisted lossy
 /// features ([`degrade_extended_thinking`], [`degrade_prompt_caching`]) strip
 /// their markers first, so a value only reaches this rejection when it was not
@@ -81,8 +80,8 @@ const OUTPUT_CONFIG_KEYS: [&str; 3] = ["effort", "format", "task_budget"];
     reason = "one flat flag per allowlisted LossyFeature, mirroring the config enum"
 )]
 pub(crate) struct DegradedFeatures {
-    /// A recognized `thinking` request or thinking-only `context_management`
-    /// edit was removed.
+    /// A recognized `thinking` request, thinking-only `context_management`
+    /// edit, or unsigned assistant thinking block was removed.
     pub extended_thinking: bool,
     /// A valid `cache_control` marker was removed.
     pub prompt_caching: bool,
@@ -230,7 +229,8 @@ fn normalize_nullable_tool_cache_control(body: &mut Map<String, Value>) {
 /// Validates the `thinking` request and any `context_management` before
 /// removing them. A malformed `thinking` shape, or a `context_management` that
 /// carries anything other than thinking-only edits, is rejected with a specific
-/// 400 so unrepresentable intent never reaches the backend silently.
+/// 400 so unrepresentable intent never reaches the backend silently. Drops
+/// replayed unsigned assistant thinking blocks produced by Chat translation.
 fn degrade_extended_thinking(body: &mut Map<String, Value>) -> Result<bool, String> {
     let mut degraded = false;
 
@@ -258,7 +258,36 @@ fn degrade_extended_thinking(body: &mut Map<String, Value>) -> Result<bool, Stri
         degraded |= count > 0;
     }
 
+    degraded |= strip_unsigned_assistant_thinking(body);
     Ok(degraded)
+}
+
+/// Remove only the thinking block shape emitted by the response translators.
+/// Signed, redacted, and malformed blocks remain for strict validation.
+fn strip_unsigned_assistant_thinking(body: &mut Map<String, Value>) -> bool {
+    let Some(Value::Array(messages)) = body.get_mut("messages") else {
+        return false;
+    };
+
+    let mut degraded = false;
+    for message in messages {
+        if message.get("role").and_then(Value::as_str) != Some("assistant") {
+            continue;
+        }
+        let Some(Value::Array(blocks)) = message.get_mut("content") else {
+            continue;
+        };
+        let original_len = blocks.len();
+        blocks.retain(|block| {
+            let unsigned_thinking = block.get("type").and_then(Value::as_str) == Some("thinking")
+                && block.get("signature").and_then(Value::as_str) == Some("")
+                && block.get("thinking").is_some_and(Value::is_string)
+                && has_only_keys(block, &["type", "thinking", "signature"]);
+            !unsigned_thinking
+        });
+        degraded |= blocks.len() != original_len;
+    }
+    degraded
 }
 
 /// Whether a `thinking` request is a shape the translator recognizes.
@@ -3588,9 +3617,31 @@ mod tests {
 
     #[test]
     fn thinking_block_is_rejected() {
-        let body = br#"{"model":"claude-opus-4-8","max_tokens":1024,"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"Let me think..."}]}]}"#;
+        let body = br#"{"model":"claude-opus-4-8","max_tokens":1024,"messages":[{"role":"assistant","content":[{"type":"thinking","signature":"","thinking":"Let me think..."}]}]}"#;
         let error = transform_bytes(body).unwrap_err();
         assert!(error.contains("thinking"), "{error}");
+    }
+
+    #[test]
+    fn thinking_degradation_rejects_blocks_outside_the_translated_shape() {
+        for (role, block) in [
+            ("assistant", json!({"type":"thinking","thinking":"a"})),
+            (
+                "assistant",
+                json!({"type":"thinking","thinking":"a","signature":"native"}),
+            ),
+            ("assistant", json!({"type":"thinking","thinking":42,"signature":""})),
+            (
+                "assistant",
+                json!({"type":"thinking","thinking":"a","signature":"","extra":true}),
+            ),
+            ("assistant", json!({"type":"redacted_thinking","data":"opaque"})),
+            ("user", json!({"type":"thinking","thinking":"a","signature":""})),
+        ] {
+            let body = json!({"messages": [{"role": role, "content": [block]}]});
+            let error = degrade(body, THINK).unwrap_err();
+            assert!(error.contains("thinking"), "{error}");
+        }
     }
 
     #[test]
