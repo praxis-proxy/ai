@@ -25,6 +25,7 @@ mod schema {
         let name = "a".repeat(48);
         generate_files_ddl(&name).unwrap();
         assert!(version_table(&name).len() <= POSTGRES_MAX_IDENTIFIER_LEN);
+        assert!(binding_table(&name).len() <= POSTGRES_MAX_IDENTIFIER_LEN);
         for index in [list_index, expiry_index, pending_index, lease_index] {
             assert!(index(&name).len() <= POSTGRES_MAX_IDENTIFIER_LEN);
         }
@@ -33,8 +34,8 @@ mod schema {
     #[test]
     fn ddl_has_table_indexes_sequence_and_version_table() {
         let ddl = generate_files_ddl("f1").unwrap();
-        assert_eq!(ddl.len(), 6);
-        let [table, list, expiry, pending, lease, versions] = &*ddl else {
+        assert_eq!(ddl.len(), 7);
+        let [table, list, expiry, pending, lease, versions, binding] = &*ddl else {
             panic!("unexpected statement count");
         };
         assert!(table.starts_with("CREATE TABLE IF NOT EXISTS f1 ("));
@@ -52,6 +53,10 @@ mod schema {
             versions,
             "CREATE TABLE IF NOT EXISTS f1_schema_version (version BIGINT PRIMARY KEY)"
         );
+        assert!(binding.starts_with("CREATE TABLE IF NOT EXISTS f1_store_binding ("));
+        assert!(binding.contains("singleton TEXT        PRIMARY KEY DEFAULT 'binding' CHECK (singleton = 'binding')"));
+        assert!(binding.contains("store_id  TEXT        NOT NULL"));
+        assert!(binding.contains("bound_at  TIMESTAMPTZ NOT NULL DEFAULT now()"));
     }
 
     // ---- PostgreSQL tests ----
@@ -106,6 +111,57 @@ mod schema {
         exec(&pool, &table.replace("TEXT   PRIMARY KEY", "TEXT")).await;
         let err = initialize_files_schema(&pool, &files).await.unwrap_err();
         assert!(err.to_string().contains("primary key"), "unexpected error: {err}");
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+    async fn binding_table_is_created_empty_and_initialization_is_idempotent() {
+        let pool = pool().await;
+        let files = unique_name("files_bind");
+        initialize_files_schema(&pool, &files).await.unwrap();
+        initialize_files_schema(&pool, &files).await.unwrap();
+        let rows: i64 = sqlx::query_scalar(AssertSqlSafe(format!("SELECT count(*) FROM {}", binding_table(&files))))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 0);
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+    async fn existing_v1_schema_gains_binding_table() {
+        let pool = pool().await;
+        let files = unique_name("files_upgrade");
+        initialize_files_schema(&pool, &files).await.unwrap();
+        exec(&pool, &format!("DROP TABLE {}", binding_table(&files))).await;
+        initialize_files_schema(&pool, &files).await.unwrap();
+        let rows: i64 = sqlx::query_scalar(AssertSqlSafe(format!("SELECT count(*) FROM {}", binding_table(&files))))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 0);
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+    async fn incompatible_binding_table_is_rejected() {
+        let pool = pool().await;
+        let files = unique_name("files_badbind");
+        initialize_files_schema(&pool, &files).await.unwrap();
+        exec(&pool, &format!("DROP TABLE {}", binding_table(&files))).await;
+        exec(
+            &pool,
+            &format!("CREATE TABLE {} (singleton TEXT, store_id TEXT)", binding_table(&files)),
+        )
+        .await;
+        let err = initialize_files_schema(&pool, &files).await.unwrap_err();
+        assert!(
+            err.to_string().contains(&binding_table(&files)),
+            "unexpected error: {err}"
+        );
         pool.close().await;
     }
 
