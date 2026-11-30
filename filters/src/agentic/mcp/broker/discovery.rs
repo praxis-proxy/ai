@@ -4,22 +4,23 @@
 //! Per-caller tool discovery for the `mcp` broker.
 //!
 //! A server with `discover: true` contributes the tools its own `tools/list`
-//! returns, fetched with the caller's forwarded credential and cached per
-//! `(caller, server)`. Servers can show different tools to different callers,
-//! so every caller has its own catalog.
+//! returns, cached per `(caller, server)`. Servers can show different tools
+//! to different callers, so every caller has its own catalog.
 //!
-//! Each listed tool is vetted before any client sees it: it needs a name and
-//! an object input schema, and it must pass operator admission
-//! ([`evaluate_operator_tool`]) under the server's `tool_policy`. A static
-//! `tools:` entry with the same name then overrides the description or hides
-//! the tool. Exposed names keep the server's `tool_prefix`; a later server
-//! exposing a name an earlier one already exposes is left out of that
-//! caller's catalog.
+//! Each listed tool is checked before any client sees it: it needs a name and
+//! an object input schema. Which tools a caller may see and call is a policy
+//! decision, made outside the broker (#2191 Phase 4). A `tool_overrides` entry
+//! with the same name then replaces the description or hides the tool; it
+//! never adds a tool the server did not list. Exposed names keep the server's
+//! `tool_prefix`; a later server exposing a name an earlier one already
+//! exposes is left out of that caller's catalog.
 //!
-//! A server whose discovery fails keeps serving the caller's last good tools
-//! for it, and the failure is logged and counted. Cached listings are
-//! replaced whole, so `tools/list` and `tools/call` routing always read one
-//! consistent listing per server.
+//! A listing older than `max_age` is rediscovered before it is used again,
+//! by `tools/list` and by a `tools/call` naming one of its tools. A transient
+//! failure keeps serving the caller's previous listing for at most
+//! [`STALE_GRACE`] more; a backend `401` or `403` drops it at once. Failures
+//! are logged and counted. Cached listings are replaced whole, so `tools/list`
+//! and `tools/call` routing always read one consistent listing per server.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -29,12 +30,10 @@ use std::{
 };
 
 use async_trait::async_trait;
-use futures::StreamExt as _;
 use http::HeaderMap;
 use metrics::counter;
-use praxis_ai_apis::{
-    mcp_admission::{McpToolVerdict, evaluate_operator_tool},
-    mcp_session::{MAX_LISTING_RESPONSE_BYTES, McpListingError, McpListingLimits, McpToolPage, paginate_tools},
+use praxis_ai_apis::mcp_session::{
+    MAX_LISTING_RESPONSE_BYTES, McpListingError, McpListingLimits, McpToolPage, paginate_tools,
 };
 use praxis_core::subrequest::SubRequestClient;
 use tracing::{debug, warn};
@@ -56,9 +55,13 @@ use super::{
 pub(crate) const METRIC_DISCOVERY_FAILURES_TOTAL: &str = "praxis_ai_mcp_broker_discovery_failures_total";
 
 /// Longest wait before a caller's failed discovery of a server is retried,
-/// so requests do not each wait out the budget on a server that is down.
+/// so requests do not each wait out the deadline on a server that is down.
 /// Capped by `discovery.max_age_ms`.
 const FAILURE_RETRY_INTERVAL: Duration = Duration::from_secs(30);
+
+/// How long past `max_age` a listing is still served while its rediscovery
+/// fails. Reads and retries do not extend it.
+pub(crate) const STALE_GRACE: Duration = Duration::from_secs(30);
 
 // -----------------------------------------------------------------------------
 // CatalogCaller
@@ -112,6 +115,9 @@ impl Deref for ToolRef {
 pub(crate) struct CallerCatalog {
     /// Each contributing server's listing.
     servers: Vec<ServerTools>,
+    /// Whether a listing is older than `max_age`, served while its
+    /// rediscovery fails.
+    stale: bool,
 }
 
 impl CallerCatalog {
@@ -141,7 +147,15 @@ impl CallerCatalog {
             kept.push(Arc::clone(listing));
         }
         drop(exposed);
-        Self { servers: kept }
+        Self {
+            servers: kept,
+            stale: false,
+        }
+    }
+
+    /// Whether a listing is older than `max_age`.
+    pub(crate) fn is_stale(&self) -> bool {
+        self.stale
     }
 
     /// Every tool, server by server.
@@ -177,11 +191,12 @@ impl CallerCatalog {
 struct CacheEntry {
     /// When the listing was discovered.
     discovered_at: Instant,
-    /// Last time a request read it.
+    /// Last time a request read it, for eviction when the cache is full.
     last_used: Instant,
     /// No rediscovery before this instant, set after a failure.
     retry_at: Option<Instant>,
-    /// The last good listing; `None` when no discovery has succeeded.
+    /// The last good listing; `None` when no discovery has succeeded or a
+    /// backend refused the caller.
     tools: Option<ServerTools>,
 }
 
@@ -190,33 +205,34 @@ struct CacheEntry {
 struct CacheInner {
     /// Listings by caller and server index.
     entries: HashMap<(CatalogCaller, usize), CacheEntry>,
-    /// Last idle sweep.
+    /// Last sweep of unusable entries.
     last_sweep: Instant,
 }
 
 /// A cached listing and whether it needs rediscovery.
 pub(crate) struct Cached {
-    /// The last good listing, if any.
+    /// The listing, while it may still be served.
     pub tools: Option<ServerTools>,
     /// Whether it was discovered less than `max_age` ago, or a recent
     /// failure defers the next attempt.
     pub fresh: bool,
+    /// Whether `tools` is older than `max_age`.
+    pub stale: bool,
 }
 
 /// Bounded per-caller listing cache.
 ///
 /// A listing older than `max_age` is rediscovered on the caller's next
-/// request and served until a rediscovery succeeds. After a failure the next
-/// attempt waits [`FAILURE_RETRY_INTERVAL`], at most `max_age`. A listing no request has
-/// read for `idle_timeout` is dropped. Inserting into a full cache drops the
-/// least recently read listing. The cache is per filter instance, so a
-/// reload starts empty.
+/// request. A failed rediscovery defers the next attempt by
+/// [`FAILURE_RETRY_INTERVAL`], at most `max_age`, and keeps serving the
+/// listing until [`STALE_GRACE`] past `max_age`. Entries that can no longer be
+/// served or retried are swept. Inserting into a full cache drops the least
+/// recently read listing. The cache is per filter instance, so a reload
+/// starts empty.
 #[derive(Debug)]
 pub(crate) struct DiscoveryCache {
     /// Entries and sweep bookkeeping.
     inner: Mutex<CacheInner>,
-    /// Lifetime of a listing no request reads.
-    idle_timeout: Duration,
     /// Rediscovery age.
     max_age: Duration,
     /// Maximum number of entries.
@@ -225,13 +241,12 @@ pub(crate) struct DiscoveryCache {
 
 impl DiscoveryCache {
     /// Create an empty cache.
-    pub(crate) fn new(max_entries: usize, max_age: Duration, idle_timeout: Duration) -> Self {
+    pub(crate) fn new(max_entries: usize, max_age: Duration) -> Self {
         Self {
             inner: Mutex::new(CacheInner {
                 entries: HashMap::new(),
                 last_sweep: Instant::now(),
             }),
-            idle_timeout,
             max_age,
             max_entries,
         }
@@ -242,15 +257,14 @@ impl DiscoveryCache {
         let mut inner = self.lock();
         self.sweep(&mut inner, now);
         let entry = inner.entries.get_mut(&(caller, server))?;
-        if self.idle(entry, now) {
-            inner.entries.remove(&(caller, server));
-            return None;
-        }
         entry.last_used = entry.last_used.max(now);
+        let age = now.saturating_duration_since(entry.discovered_at);
+        let usable = entry.tools.is_some() && age < self.max_age.saturating_add(STALE_GRACE);
         let cached = Cached {
-            tools: entry.tools.as_ref().map(Arc::clone),
+            tools: entry.tools.as_ref().filter(|_| usable).map(Arc::clone),
             fresh: entry.retry_at.is_some_and(|retry_at| now < retry_at)
-                || (entry.tools.is_some() && now.saturating_duration_since(entry.discovered_at) < self.max_age),
+                || (entry.tools.is_some() && age < self.max_age),
+            stale: usable && age >= self.max_age,
         };
         drop(inner);
         Some(cached)
@@ -271,9 +285,10 @@ impl DiscoveryCache {
         );
     }
 
-    /// Record a failed discovery: keep the last good listing, if any, and
-    /// defer the caller's next attempt for `server`.
-    pub(crate) fn defer(&self, caller: CatalogCaller, server: usize, now: Instant) {
+    /// Record a failed discovery and defer the caller's next attempt for
+    /// `server`. With `revoked`, the backend refused the caller, so its
+    /// listing is dropped; otherwise the last good listing is kept.
+    pub(crate) fn defer(&self, caller: CatalogCaller, server: usize, revoked: bool, now: Instant) {
         let retry_at = now.checked_add(FAILURE_RETRY_INTERVAL.min(self.max_age));
         let mut inner = self.lock();
         self.make_room(&mut inner, (caller, server), now);
@@ -284,10 +299,13 @@ impl DiscoveryCache {
             tools: None,
         });
         entry.retry_at = retry_at;
+        if revoked {
+            entry.tools = None;
+        }
         drop(inner);
     }
 
-    /// Sweep idle listings, then free one entry when `key` is new and the
+    /// Sweep unusable entries, then free one entry when `key` is new and the
     /// cache is full, dropping the least recently read listing.
     fn make_room(&self, inner: &mut CacheInner, key: (CatalogCaller, usize), now: Instant) {
         self.sweep(inner, now);
@@ -310,18 +328,18 @@ impl DiscoveryCache {
         self.lock().entries.len()
     }
 
-    /// Drop idle listings, at most once per `idle_timeout`.
+    /// Drop entries that can no longer be served and defer no retry, at
+    /// most once per `max_age`.
     fn sweep(&self, inner: &mut CacheInner, now: Instant) {
-        if now.saturating_duration_since(inner.last_sweep) < self.idle_timeout {
+        if now.saturating_duration_since(inner.last_sweep) < self.max_age {
             return;
         }
         inner.last_sweep = now;
-        inner.entries.retain(|_, entry| !self.idle(entry, now));
-    }
-
-    /// Whether no request has read `entry` for `idle_timeout`.
-    fn idle(&self, entry: &CacheEntry, now: Instant) -> bool {
-        now.saturating_duration_since(entry.last_used) >= self.idle_timeout
+        let served_for = self.max_age.saturating_add(STALE_GRACE);
+        inner.entries.retain(|_, entry| {
+            entry.retry_at.is_some_and(|retry_at| now < retry_at)
+                || (entry.tools.is_some() && now.saturating_duration_since(entry.discovered_at) < served_for)
+        });
     }
 
     /// Lock the entries, recovering from a poisoned lock: every mutation
@@ -352,6 +370,12 @@ pub(crate) enum DiscoveryError {
 }
 
 impl DiscoveryError {
+    /// Whether the backend refused the caller's credential, so the caller's
+    /// listing must not be served any longer.
+    pub(crate) fn revokes(&self) -> bool {
+        matches!(self, Self::Backend(McpBackendError::Rejected { status: 401 | 403 }))
+    }
+
     /// Stable, credential-free reason label for logs and metrics.
     pub(crate) fn reason(&self) -> &'static str {
         match self {
@@ -376,11 +400,19 @@ impl From<McpListingError<McpBackendError>> for DiscoveryError {
 
 /// Log and count one failed discovery.
 pub(crate) fn record_failure(server: &str, error: &DiscoveryError) {
-    warn!(
-        server = %server,
-        reason = error.reason(),
-        "mcp tool discovery failed; the caller keeps its last good tools for the server, if any"
-    );
+    if error.revokes() {
+        warn!(
+            server = %server,
+            reason = error.reason(),
+            "mcp tool discovery refused; the caller's tools for the server are dropped"
+        );
+    } else {
+        warn!(
+            server = %server,
+            reason = error.reason(),
+            "mcp tool discovery failed; the caller keeps its previous tools for the server briefly, if any"
+        );
+    }
     count_failure(server, error.reason());
 }
 
@@ -435,25 +467,19 @@ pub(crate) async fn list_server_tools(
         .map_err(DiscoveryError::from)
 }
 
-/// Run `discover` for each server index, at most `max_concurrency` at a time.
-pub(crate) async fn discover_concurrently<F, Fut, T>(
-    servers: Vec<usize>,
-    max_concurrency: usize,
-    discover: F,
-) -> Vec<(usize, T)>
+/// Run `discover` for every server index at once, so each one has the whole
+/// deadline. Fan-out is bounded by the configured server count.
+pub(crate) async fn discover_concurrently<F, Fut, T>(servers: Vec<usize>, discover: F) -> Vec<(usize, T)>
 where
     F: Fn(usize) -> Fut + Send + Sync,
     Fut: Future<Output = T> + Send,
     T: Send,
 {
-    futures::stream::iter(servers)
-        .map(|server| {
-            let run = discover(server);
-            async move { (server, run.await) }
-        })
-        .buffer_unordered(max_concurrency.max(1))
-        .collect()
-        .await
+    futures::future::join_all(servers.into_iter().map(|server| {
+        let run = discover(server);
+        async move { (server, run.await) }
+    }))
+    .await
 }
 
 // -----------------------------------------------------------------------------
@@ -477,27 +503,21 @@ pub(crate) struct ListedServer<'a> {
 
 /// Build the caller-visible tools of one server from its listing.
 ///
-/// Vets each listed tool, applies the static overrides, and appends static
-/// entries the server did not list. Invalid and denied tools are left out;
-/// an invalid tool fails the whole listing under
+/// Checks each listed tool and applies the overrides. Invalid and hidden
+/// tools are left out; an invalid tool fails the whole listing under
 /// `invalid_tool_policy: reject_server`, and a name listed twice always does.
 ///
 /// # Errors
 ///
 /// Returns [`DiscoveryError::DuplicateTool`] or
 /// [`DiscoveryError::InvalidTool`].
-#[expect(
-    clippy::too_many_lines,
-    reason = "one pass keeps duplicate detection over every listed name"
-)]
 pub(crate) fn build_server_tools(
     server: ListedServer<'_>,
     settings: &ServerDiscovery,
-    static_tools: &[CatalogTool],
     listing: Vec<serde_json::Value>,
 ) -> Result<ServerTools, DiscoveryError> {
     let mut seen = HashSet::with_capacity(listing.len());
-    let mut tools = Vec::with_capacity(listing.len().saturating_add(static_tools.len()));
+    let mut tools = Vec::with_capacity(listing.len());
     for definition in listing {
         let tool = match vet_tool(server, settings, definition) {
             Ok(tool) => tool,
@@ -508,7 +528,7 @@ pub(crate) fn build_server_tools(
                 {
                     return Err(DiscoveryError::InvalidTool);
                 }
-                if let ToolRejection::Denied(Some(name)) | ToolRejection::Hidden(name) = rejection {
+                if let ToolRejection::Hidden(name) = rejection {
                     // Still a listed name: a later duplicate must fail.
                     if !seen.insert(name) {
                         return Err(DiscoveryError::DuplicateTool);
@@ -522,12 +542,6 @@ pub(crate) fn build_server_tools(
         }
         tools.push(tool);
     }
-    tools.extend(
-        static_tools
-            .iter()
-            .filter(|tool| !seen.contains(&tool.original_name))
-            .cloned(),
-    );
     Ok(Arc::from(tools))
 }
 
@@ -535,9 +549,7 @@ pub(crate) fn build_server_tools(
 enum ToolRejection {
     /// The definition is not a valid MCP tool.
     Invalid(&'static str),
-    /// Operator admission denied it; carries the name when it had one.
-    Denied(Option<String>),
-    /// A static entry hides it.
+    /// An override hides it.
     Hidden(String),
 }
 
@@ -546,7 +558,6 @@ impl ToolRejection {
     fn reason(&self) -> &'static str {
         match self {
             Self::Invalid(reason) => reason,
-            Self::Denied(_) => "admission_denied",
             Self::Hidden(_) => "hidden",
         }
     }
@@ -559,13 +570,6 @@ fn vet_tool(
     settings: &ServerDiscovery,
     definition: serde_json::Value,
 ) -> Result<CatalogTool, ToolRejection> {
-    if let McpToolVerdict::Denied(_) = evaluate_operator_tool(settings.tool_policy, &definition) {
-        let name = definition
-            .get("name")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned);
-        return Err(ToolRejection::Denied(name));
-    }
     let serde_json::Value::Object(mut fields) = definition else {
         return Err(ToolRejection::Invalid("tool_not_object"));
     };
@@ -620,26 +624,21 @@ pub(crate) struct Discovery {
     cache: DiscoveryCache,
     /// Bounds on one server's listing.
     limits: McpListingLimits,
-    /// Servers discovered concurrently for one request.
-    max_concurrency: usize,
     /// Fetches `tools/list` pages.
     pages: Arc<dyn McpToolPages>,
     /// Per-server settings in configuration order; `None` without discovery.
     servers: Vec<Option<ServerDiscovery>>,
     /// Stateless-profile transport settings.
     stateless: Option<StatelessTransport>,
+    /// Deadline for one request's discovery of every server it needs.
+    timeout: Duration,
 }
 
 /// Stateless-profile discovery transport.
 struct StatelessTransport {
     /// Transport used when the request context exposes no shared client.
     fallback_client: Option<SubRequestClient>,
-    /// Client headers copied onto discovery exchanges.
-    forward_headers: Vec<http::HeaderName>,
-    /// Budget for discovering every server one request needs.
-    timeout: Duration,
 }
-
 
 /// How a request's discovery callout is built.
 #[derive(Clone, Copy)]
@@ -648,7 +647,7 @@ pub(crate) struct CalloutSettings<'a> {
     pub fallback_client: Option<&'a SubRequestClient>,
     /// Client headers copied onto discovery exchanges.
     pub forward_headers: &'a [http::HeaderName],
-    /// Budget shared by every discovery of the request.
+    /// Deadline shared by every discovery of the request.
     pub budget: Duration,
 }
 
@@ -663,7 +662,7 @@ pub(crate) struct BrokerView<'a> {
 
 /// Request-scoped facts discovery runs with.
 pub(crate) struct DiscoveryRun<'a> {
-    /// Callout carrying the caller's forwarded credential and the budget.
+    /// Callout carrying the caller's forwarded credential and the deadline.
     pub callout: BackendCallout,
     /// Profile-specific scope.
     pub scope: RunScope<'a>,
@@ -696,6 +695,8 @@ pub(crate) struct CallerListings {
     listings: Vec<Option<ServerTools>>,
     /// Discovering servers with no listing younger than `max_age`.
     pub needed: Vec<usize>,
+    /// Servers whose listing is older than `max_age`.
+    stale: Vec<usize>,
 }
 
 impl Discovery {
@@ -706,33 +707,35 @@ impl Discovery {
         fallback_client: Option<SubRequestClient>,
     ) -> Self {
         Self {
-            cache: DiscoveryCache::new(settings.max_entries, settings.max_age, settings.idle_timeout),
+            cache: DiscoveryCache::new(settings.max_entries, settings.max_age),
             limits: McpListingLimits {
                 max_tools: settings.max_tools,
                 max_bytes: MAX_LISTING_RESPONSE_BYTES,
             },
-            max_concurrency: settings.max_concurrency,
             pages,
             servers: settings.servers.clone(),
             stateless: settings
                 .stateless
                 .as_ref()
-                .map(|stateless: &StatelessDiscovery| StatelessTransport {
-                    fallback_client,
-                    forward_headers: stateless.forward_headers.clone(),
-                    timeout: stateless.timeout,
-                }),
+                .map(|_: &StatelessDiscovery| StatelessTransport { fallback_client }),
+            timeout: settings.timeout,
         }
     }
 
-    /// Client headers discovery exchanges forward and their shared budget,
-    /// with the transport used when the request exposes none. `None` for the
-    /// current profile, whose discovery runs with `backend_sessions`.
+    /// Deadline for one request's discovery of every server it needs.
+    pub(crate) fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    /// The stateless-profile callout settings: no forwarded client header,
+    /// the discovery deadline, and the transport used when the request
+    /// exposes none. `None` for the current profile, whose discovery runs
+    /// with `backend_sessions`.
     pub(crate) fn stateless_transport(&self) -> Option<CalloutSettings<'_>> {
         self.stateless.as_ref().map(|stateless| CalloutSettings {
             fallback_client: stateless.fallback_client.as_ref(),
-            forward_headers: &stateless.forward_headers,
-            budget: stateless.timeout,
+            forward_headers: &[],
+            budget: self.timeout,
         })
     }
 
@@ -742,10 +745,14 @@ impl Discovery {
         let now = Instant::now();
         let mut listings = Vec::with_capacity(self.servers.len());
         let mut needed = Vec::new();
+        let mut stale = Vec::new();
         for (index, settings) in self.servers.iter().enumerate() {
             let cached = settings.as_ref().and_then(|_| self.cache.get(caller, index, now));
             if settings.is_some() && !cached.as_ref().is_some_and(|cached| cached.fresh) {
                 needed.push(index);
+            }
+            if cached.as_ref().is_some_and(|cached| cached.stale) {
+                stale.push(index);
             }
             listings.push(cached.and_then(|cached| cached.tools));
         }
@@ -753,29 +760,32 @@ impl Discovery {
             caller,
             listings,
             needed,
+            stale,
         }
     }
 
-    /// Discover every needed server, at most `max_concurrency` at a time,
-    /// and cache each listing that passes vetting. A failure is logged and
-    /// counted; the server keeps its last good listing.
+    /// Discover every needed server at once and cache each listing that
+    /// passes vetting. A failure is logged and counted; the server keeps its
+    /// previous listing within [`STALE_GRACE`], unless the backend refused
+    /// the caller.
     pub(crate) async fn discover(&self, view: BrokerView<'_>, run: &DiscoveryRun<'_>, listings: &mut CallerListings) {
         let needed = std::mem::take(&mut listings.needed);
-        let results = discover_concurrently(needed, self.max_concurrency, |index| {
-            self.discover_server(view, run, index)
-        })
-        .await;
+        let results = discover_concurrently(needed, |index| self.discover_server(view, run, index)).await;
         let now = Instant::now();
         for (index, result) in results {
             match result.and_then(|listing| self.vet_listing(view, index, listing)) {
                 Ok(tools) => {
                     self.cache.store(listings.caller, index, Arc::clone(&tools), now);
+                    listings.stale.retain(|stale| *stale != index);
                     if let Some(slot) = listings.listings.get_mut(index) {
                         *slot = Some(tools);
                     }
                 },
                 Err(error) => {
-                    self.cache.defer(listings.caller, index, now);
+                    self.cache.defer(listings.caller, index, error.revokes(), now);
+                    if error.revokes() {
+                        listings.drop_listing(index);
+                    }
                     record_server_failure(view, index, &error);
                 },
             }
@@ -786,7 +796,7 @@ impl Discovery {
     pub(crate) fn fail_needed(&self, view: BrokerView<'_>, listings: &CallerListings, error: &DiscoveryError) {
         let now = Instant::now();
         for index in &listings.needed {
-            self.cache.defer(listings.caller, *index, now);
+            self.cache.defer(listings.caller, *index, error.revokes(), now);
             record_server_failure(view, *index, error);
         }
     }
@@ -840,11 +850,7 @@ impl Discovery {
         index: usize,
         listing: Vec<serde_json::Value>,
     ) -> Result<ServerTools, DiscoveryError> {
-        let (Some(server), Some(Some(settings)), Some(static_tools)) = (
-            view.servers.get(index),
-            self.servers.get(index),
-            view.static_tools.get(index),
-        ) else {
+        let (Some(server), Some(Some(settings))) = (view.servers.get(index), self.servers.get(index)) else {
             return Err(DiscoveryError::Backend(McpBackendError::Transport));
         };
         let listed = ListedServer {
@@ -854,13 +860,49 @@ impl Discovery {
             path: &server.path,
             tool_prefix: server.tool_prefix.as_deref(),
         };
-        build_server_tools(listed, settings, static_tools, listing)
+        build_server_tools(listed, settings, listing)
     }
 }
 
 impl CallerListings {
-    /// The catalog from these listings, using static entries for a server
-    /// without one.
+    /// The first server, in configuration order, whose listing or static
+    /// tools expose `name`. Unlike [`Self::catalog`], it does not resolve
+    /// collisions, so it neither logs nor counts them.
+    pub(crate) fn owner_of(&self, view: BrokerView<'_>, name: &str) -> Option<usize> {
+        view.static_tools
+            .iter()
+            .zip(&self.listings)
+            .position(|(static_tools, listing)| {
+                listing
+                    .as_ref()
+                    .unwrap_or(static_tools)
+                    .iter()
+                    .any(|tool| tool.exposed_name == name)
+            })
+    }
+
+    /// Limit discovery to `server`, when it needs one: a `tools/call` waits
+    /// only on the server that owns the tool it names.
+    pub(crate) fn only(&mut self, server: usize) {
+        self.needed.retain(|needed| *needed == server);
+    }
+
+    /// Whether any listing in the catalog is older than `max_age`.
+    pub(crate) fn has_stale(&self) -> bool {
+        !self.stale.is_empty()
+    }
+
+    /// Stop serving the listing of `server`.
+    fn drop_listing(&mut self, server: usize) {
+        if let Some(slot) = self.listings.get_mut(server) {
+            *slot = None;
+        }
+        self.stale.retain(|stale| *stale != server);
+    }
+
+    /// The catalog from these listings. A server without discovery
+    /// contributes its static tools; a discovering server without a usable
+    /// listing contributes none.
     pub(crate) fn catalog(&self, view: BrokerView<'_>) -> CallerCatalog {
         let listings: Vec<ServerTools> = view
             .static_tools
@@ -868,7 +910,10 @@ impl CallerListings {
             .zip(&self.listings)
             .map(|(static_tools, listing)| Arc::clone(listing.as_ref().unwrap_or(static_tools)))
             .collect();
-        CallerCatalog::assemble(&listings)
+        CallerCatalog {
+            stale: self.has_stale(),
+            ..CallerCatalog::assemble(&listings)
+        }
     }
 }
 
@@ -941,7 +986,6 @@ impl SessionListing<'_> {
     reason = "tests"
 )]
 mod tests {
-    use praxis_ai_apis::mcp_admission::ConnectorToolPolicy;
     use serde_json::json;
 
     use super::*;
@@ -955,11 +999,10 @@ mod tests {
         tool_prefix: Some("weather_"),
     };
 
-    fn settings(tool_policy: ConnectorToolPolicy) -> ServerDiscovery {
+    fn settings() -> ServerDiscovery {
         ServerDiscovery {
             invalid_tool_policy: InvalidToolPolicy::FilterOut,
             overrides: HashMap::new(),
-            tool_policy,
         }
     }
 
@@ -976,29 +1019,13 @@ mod tests {
         let mut listed = tool("get");
         listed["outputSchema"] = json!({"type": "object"});
         listed["title"] = json!("Get");
-        let tools = build_server_tools(WEATHER, &settings(ConnectorToolPolicy::AllowAll), &[], vec![listed]).unwrap();
+        let tools = build_server_tools(WEATHER, &settings(), vec![listed]).unwrap();
         assert_eq!(names(&tools), ["weather_get"]);
         assert_eq!(tools[0].original_name, "get");
         assert_eq!(tools[0].description.as_deref(), Some("listed"));
         assert_eq!(tools[0].extra["title"], "Get");
         assert!(tools[0].extra.contains_key("outputSchema"));
         assert!(!tools[0].extra.contains_key("name"), "the backend name is not served");
-    }
-
-    #[test]
-    fn read_only_policy_leaves_out_tools_without_an_affirmative_hint() {
-        let mut read_only = tool("read");
-        read_only["annotations"] = json!({"readOnlyHint": true});
-        let mut writable = tool("write");
-        writable["annotations"] = json!({"readOnlyHint": false});
-        let tools = build_server_tools(
-            WEATHER,
-            &settings(ConnectorToolPolicy::ReadOnly),
-            &[],
-            vec![read_only, writable, tool("unknown")],
-        )
-        .unwrap();
-        assert_eq!(names(&tools), ["weather_read"]);
     }
 
     #[test]
@@ -1012,34 +1039,28 @@ mod tests {
                 json!("not a tool"),
             ]
         };
-        let tools = build_server_tools(WEATHER, &settings(ConnectorToolPolicy::AllowAll), &[], listing()).unwrap();
+        let tools = build_server_tools(WEATHER, &settings(), listing()).unwrap();
         assert_eq!(names(&tools), ["weather_ok"]);
 
         let strict = ServerDiscovery {
             invalid_tool_policy: InvalidToolPolicy::RejectServer,
-            ..settings(ConnectorToolPolicy::AllowAll)
+            ..settings()
         };
         assert_eq!(
-            build_server_tools(WEATHER, &strict, &[], listing()).unwrap_err(),
+            build_server_tools(WEATHER, &strict, listing()).unwrap_err(),
             DiscoveryError::InvalidTool
         );
     }
 
     #[test]
     fn a_name_listed_twice_fails_the_listing() {
-        let error = build_server_tools(
-            WEATHER,
-            &settings(ConnectorToolPolicy::AllowAll),
-            &[],
-            vec![tool("get"), tool("get")],
-        )
-        .unwrap_err();
+        let error = build_server_tools(WEATHER, &settings(), vec![tool("get"), tool("get")]).unwrap_err();
         assert_eq!(error, DiscoveryError::DuplicateTool);
     }
 
     #[test]
-    fn static_entries_override_description_and_visibility() {
-        let mut overrides = settings(ConnectorToolPolicy::AllowAll);
+    fn overrides_change_description_and_visibility_of_listed_tools_only() {
+        let mut overrides = settings();
         overrides.overrides.insert(
             "get".to_owned(),
             ToolOverride {
@@ -1055,52 +1076,33 @@ mod tests {
             },
         );
         overrides.overrides.insert(
-            "plain".to_owned(),
+            "unlisted".to_owned(),
             ToolOverride {
-                description: None,
+                description: Some("never listed".to_owned()),
                 hidden: false,
             },
         );
-        let static_only = CatalogTool {
-            annotations: None,
-            backend_path: "/mcp".to_owned(),
-            cluster: "weather-mcp".to_owned(),
-            description: Some("static".to_owned()),
-            exposed_name: "weather_offline".to_owned(),
-            extra: serde_json::Map::new(),
-            input_schema: json!({"type": "object"}),
-            original_name: "offline".to_owned(),
-            server_index: 0,
-            server_name: "weather".to_owned(),
-        };
-        let tools = build_server_tools(
-            WEATHER,
-            &overrides,
-            &[static_only],
-            vec![tool("get"), tool("secret"), tool("plain")],
-        )
-        .unwrap();
-        assert_eq!(names(&tools), ["weather_get", "weather_plain", "weather_offline"]);
+        let tools = build_server_tools(WEATHER, &overrides, vec![tool("get"), tool("secret"), tool("plain")]).unwrap();
+        assert_eq!(
+            names(&tools),
+            ["weather_get", "weather_plain"],
+            "an override never adds a tool the server did not list"
+        );
         assert_eq!(
             tools[0].description.as_deref(),
             Some("operator"),
-            "static description wins"
+            "the override description wins"
         );
         assert_eq!(
             tools[1].description.as_deref(),
             Some("listed"),
             "no override keeps the listed one"
         );
-        assert_eq!(
-            tools[2].description.as_deref(),
-            Some("static"),
-            "unlisted static entries stay"
-        );
     }
 
     #[test]
     fn a_hidden_name_listed_twice_still_fails() {
-        let mut hidden = settings(ConnectorToolPolicy::AllowAll);
+        let mut hidden = settings();
         hidden.overrides.insert(
             "get".to_owned(),
             ToolOverride {
@@ -1109,7 +1111,7 @@ mod tests {
             },
         );
         assert_eq!(
-            build_server_tools(WEATHER, &hidden, &[], vec![tool("get"), tool("get")]).unwrap_err(),
+            build_server_tools(WEATHER, &hidden, vec![tool("get"), tool("get")]).unwrap_err(),
             DiscoveryError::DuplicateTool
         );
     }
@@ -1123,7 +1125,7 @@ mod tests {
             tool_prefix: None,
         };
         let tools = names.iter().map(|name| tool(name)).collect();
-        build_server_tools(listed, &settings(ConnectorToolPolicy::AllowAll), &[], tools).unwrap()
+        build_server_tools(listed, &settings(), tools).unwrap()
     }
 
     #[test]
@@ -1167,8 +1169,8 @@ mod tests {
     }
 
     #[test]
-    fn cache_is_per_caller_and_reports_freshness() {
-        let cache = DiscoveryCache::new(8, Duration::from_secs(60), Duration::from_secs(600));
+    fn cache_is_per_caller_and_serves_an_aged_listing_only_within_the_grace() {
+        let cache = DiscoveryCache::new(8, Duration::from_secs(60));
         let start = Instant::now();
         cache.store(caller("Bearer a"), 0, listing(0, "s", &["a"]), start);
         assert!(
@@ -1180,27 +1182,33 @@ mod tests {
             "another server sees nothing"
         );
         let cached = cache.get(caller("Bearer a"), 0, start).unwrap();
-        assert!(cached.fresh);
+        assert!(cached.fresh && !cached.stale);
         assert_eq!(names(cached.tools.as_ref().unwrap()), ["a"]);
 
-        // Read just before max_age: stale, kept as last good.
-        let later = start + Duration::from_secs(59);
-        assert!(cache.get(caller("Bearer a"), 0, later).unwrap().fresh);
-        let stale = cache
+        let before = cache
+            .get(caller("Bearer a"), 0, start + Duration::from_secs(59))
+            .unwrap();
+        assert!(before.fresh && !before.stale);
+        let aged = cache
             .get(caller("Bearer a"), 0, start + Duration::from_secs(61))
             .unwrap();
-        assert!(!stale.fresh, "a listing past max_age is rediscovered");
-        let unread = cache
-            .get(caller("Bearer a"), 0, start + Duration::from_secs(500))
+        assert!(!aged.fresh, "a listing past max_age is rediscovered");
+        assert!(aged.stale && aged.tools.is_some(), "and served within the grace");
+        let expired = cache
+            .get(caller("Bearer a"), 0, start + Duration::from_secs(60) + STALE_GRACE)
             .unwrap();
-        assert!(!unread.fresh, "a stale listing stays as last good until idle_timeout");
+        assert!(!expired.fresh);
+        assert!(
+            expired.tools.is_none() && !expired.stale,
+            "reads never extend a listing past the grace"
+        );
     }
 
     #[test]
-    fn a_failure_defers_the_next_attempt_and_keeps_the_last_good_listing() {
-        let cache = DiscoveryCache::new(8, Duration::from_secs(60), Duration::from_secs(600));
+    fn a_failure_defers_the_next_attempt_and_keeps_the_listing_within_the_grace() {
+        let cache = DiscoveryCache::new(8, Duration::from_secs(60));
         let start = Instant::now();
-        cache.defer(caller("Bearer a"), 0, start);
+        cache.defer(caller("Bearer a"), 0, false, start);
         let first = cache
             .get(caller("Bearer a"), 0, start + Duration::from_secs(1))
             .unwrap();
@@ -1213,29 +1221,54 @@ mod tests {
 
         cache.store(caller("Bearer b"), 0, listing(0, "s", &["b"]), start);
         let later = start + Duration::from_secs(61);
-        cache.defer(caller("Bearer b"), 0, later);
+        cache.defer(caller("Bearer b"), 0, false, later);
         let kept = cache.get(caller("Bearer b"), 0, later).unwrap();
-        assert!(kept.fresh);
+        assert!(kept.fresh && kept.stale);
         assert_eq!(
             names(kept.tools.as_ref().unwrap()),
             ["b"],
-            "the last good listing stays"
+            "the previous listing stays within the grace"
         );
+        let past = cache
+            .get(caller("Bearer b"), 0, start + Duration::from_secs(60) + STALE_GRACE)
+            .unwrap();
+        assert!(past.tools.is_none(), "a deferred retry does not extend the grace");
 
-        let short = DiscoveryCache::new(8, Duration::from_secs(5), Duration::from_secs(600));
-        short.defer(caller("Bearer a"), 0, start);
+        let short = DiscoveryCache::new(8, Duration::from_secs(5));
+        short.defer(caller("Bearer a"), 0, false, start);
         assert!(
-            !short
+            short
                 .get(caller("Bearer a"), 0, start + Duration::from_secs(6))
-                .unwrap()
-                .fresh,
+                .is_none_or(|cached| !cached.fresh),
             "the retry interval never exceeds max_age"
         );
     }
 
     #[test]
-    fn idle_listings_expire_and_the_least_recently_read_is_evicted() {
-        let cache = DiscoveryCache::new(2, Duration::from_secs(1), Duration::from_secs(60));
+    fn a_refusal_drops_the_listing_at_once() {
+        let cache = DiscoveryCache::new(8, Duration::from_secs(60));
+        let start = Instant::now();
+        cache.store(caller("Bearer a"), 0, listing(0, "s", &["a"]), start);
+        cache.defer(caller("Bearer a"), 0, true, start + Duration::from_secs(1));
+        let refused = cache
+            .get(caller("Bearer a"), 0, start + Duration::from_secs(2))
+            .unwrap();
+        assert!(refused.tools.is_none(), "a refused caller keeps no tools");
+        assert!(refused.fresh, "and the retry is still deferred");
+
+        for (status, revokes) in [(401, true), (403, true), (404, false), (500, false)] {
+            assert_eq!(
+                DiscoveryError::Backend(McpBackendError::Rejected { status }).revokes(),
+                revokes,
+                "status {status}"
+            );
+        }
+        assert!(!DiscoveryError::Backend(McpBackendError::Timeout).revokes());
+    }
+
+    #[test]
+    fn unusable_entries_are_swept_and_the_least_recently_read_is_evicted() {
+        let cache = DiscoveryCache::new(2, Duration::from_secs(10));
         let start = Instant::now();
         cache.store(caller("Bearer a"), 0, listing(0, "s", &["a"]), start);
         cache.store(
@@ -1261,10 +1294,12 @@ mod tests {
         );
         assert!(cache.get(caller("Bearer a"), 0, at).is_some());
 
+        let beyond = start + Duration::from_secs(10) + STALE_GRACE + Duration::from_secs(3);
         assert!(
-            cache.get(caller("Bearer c"), 0, at + Duration::from_secs(60)).is_none(),
-            "a listing nobody read for idle_timeout is dropped"
+            cache.get(caller("Bearer c"), 0, beyond).is_none(),
+            "an entry that can no longer be served is swept"
         );
+        assert_eq!(cache.len(), 0);
     }
 
     /// Pages served in order; records each requested cursor.
@@ -1355,10 +1390,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn discovery_runs_concurrently_within_the_bound() {
+    async fn every_server_is_discovered_at_once() {
         let running = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let peak = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let results = discover_concurrently((0..6).collect(), 2, |server| {
+        let results = discover_concurrently((0..6).collect(), |server| {
             let running = Arc::clone(&running);
             let peak = Arc::clone(&peak);
             async move {
@@ -1373,6 +1408,10 @@ mod tests {
         let mut results = results;
         results.sort_unstable();
         assert_eq!(results, [(0, 0), (1, 10), (2, 20), (3, 30), (4, 40), (5, 50)]);
-        assert_eq!(peak.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(
+            peak.load(std::sync::atomic::Ordering::SeqCst),
+            6,
+            "no server waits for another to finish"
+        );
     }
 }

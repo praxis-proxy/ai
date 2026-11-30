@@ -234,12 +234,13 @@ struct ForwardedCall {
 /// backend sessions expire.
 ///
 /// A server with `discover: true` contributes the tools its own `tools/list`
-/// returns, fetched with the caller's forwarded credential (inside the
-/// caller's backend session in the current profile, which needs
-/// `backend_sessions`), vetted under the server's `tool_policy`, and cached
-/// per caller. A static `tools:` entry with a discovered tool's name
-/// overrides its description or hides it (`hidden: true`). A server whose
-/// discovery fails keeps the caller's last good tools for it.
+/// returns instead of `tools:`, cached per caller. In the current profile
+/// the listing runs inside the caller's backend session (which needs
+/// `backend_sessions`); the stateless profile forwards no client header. A
+/// `tool_overrides` entry replaces a listed tool's description or hides it
+/// (`hidden: true`), and never adds a tool. A listing older than
+/// `discovery.max_age_ms` is rediscovered before it is used; a failure keeps
+/// it for at most 30 seconds more, and a backend `401` or `403` drops it.
 ///
 /// # YAML
 ///
@@ -378,7 +379,7 @@ impl McpBrokerFilter {
                         Arc::new(FilteredMcpBackendClient::new(
                             pipeline,
                             stateless.max_response_bytes,
-                            stateless.timeout,
+                            settings.timeout,
                         ))
                     },
                     (None, None) => return Err("mcp: discover requires backend_sessions".into()),
@@ -636,20 +637,19 @@ impl McpBrokerFilter {
     /// The catalog the caller sees.
     ///
     /// Servers whose listing for this caller is missing or older than
-    /// `max_age` are discovered first, concurrently and within one budget:
-    /// `backend_sessions.handshake_timeout_ms` in the current profile, where
-    /// each listing runs in the caller's backend session for that server,
-    /// and `discovery.timeout_ms` in the stateless profile. With `wanted`,
-    /// discovery runs only when the cached catalog does not already expose
-    /// that name, so a `tools/call` does not wait on servers it does not
-    /// need. A server that fails keeps the caller's last good listing, or its
-    /// static entries when there is none.
+    /// `max_age` are discovered first, all at once within
+    /// `discovery.timeout_ms`. In the current profile each listing runs in
+    /// the caller's backend session for that server. With `wanted`, only the
+    /// server owning that name is refreshed when the cached catalog exposes
+    /// it, so a `tools/call` neither waits on other servers nor routes on an
+    /// aged listing. A server that fails keeps the caller's previous listing
+    /// for a short grace, unless the backend refused the caller.
     ///
     /// # Errors
     ///
-    /// Returns the action answering the request when discovery is needed
-    /// but the request cannot run it: a current-profile request without a
-    /// gateway session (HTTP 400) or with an unsupported protocol version.
+    /// Returns the action rejecting a request discovery cannot run for,
+    /// before any cached listing is read: a current-profile request without
+    /// a gateway session (HTTP 400) or with an unsupported protocol version.
     #[expect(
         clippy::too_many_lines,
         reason = "cache read, discovery, and fallbacks share one owner"
@@ -672,33 +672,28 @@ impl McpBrokerFilter {
             (None, Some(backend)) => CalloutSettings {
                 fallback_client: backend.fallback_client.as_ref(),
                 forward_headers: &backend.forward_headers,
-                budget: backend.handshake_timeout,
+                budget: discovery.timeout(),
             },
             (None, None) => return Ok(self.static_catalog.clone()),
         };
+        let scope = self.discovery_scope(ctx, envelope)?;
         let callout = request_callout(ctx, settings.fallback_client, settings.forward_headers, settings.budget);
         let forwarded = callout.as_ref().map_or_else(
             || copy_forwarded_headers(settings.forward_headers, &ctx.request.headers),
             |callout| callout.forwarded_headers.clone(),
         );
         let mut listings = discovery.cached(&forwarded);
+        if let Some(owner) = wanted.and_then(|name| listings.owner_of(view, name)) {
+            listings.only(owner);
+        }
         if listings.needed.is_empty() {
             return Ok(listings.catalog(view));
-        }
-        if let Some(name) = wanted {
-            let cached = listings.catalog(view);
-            if cached.find(name).is_some() {
-                return Ok(cached);
-            }
         }
         let Some(callout) = callout else {
             discovery.fail_needed(view, &listings, &DiscoveryError::Backend(McpBackendError::Transport));
             return Ok(listings.catalog(view));
         };
-        let run = DiscoveryRun {
-            callout,
-            scope: self.discovery_scope(ctx, envelope)?,
-        };
+        let run = DiscoveryRun { callout, scope };
         Box::pin(discovery.discover(view, &run, &mut listings)).await;
         if let RunScope::Session { backend, .. } = run.scope {
             backend.retire(&self.servers, &run.callout);
@@ -1082,7 +1077,8 @@ impl McpBrokerFilter {
                 "cacheScope": self.cache_scope.as_str(),
                 "resultType": "complete",
                 "tools": tools,
-                "ttlMs": self.cache_ttl_ms,
+                // A catalog served from an aged listing must not be reused.
+                "ttlMs": if catalog.is_stale() { 0 } else { self.cache_ttl_ms },
             },
         });
 

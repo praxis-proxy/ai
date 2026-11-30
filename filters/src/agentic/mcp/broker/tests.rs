@@ -539,7 +539,7 @@ fn validate_server_paths_rejects_no_leading_slash() {
         path: "no-slash".to_owned(),
         discover: false,
         tool_prefix: None,
-        tool_policy: None,
+        tool_overrides: vec![],
         tools: vec![],
     }];
     let result = validate_server_paths(&servers);
@@ -559,7 +559,7 @@ fn validate_server_paths_rejects_second_server_bad_path() {
             path: "/valid".to_owned(),
             discover: false,
             tool_prefix: None,
-            tool_policy: None,
+            tool_overrides: vec![],
             tools: vec![],
         },
         McpServerConfig {
@@ -568,7 +568,7 @@ fn validate_server_paths_rejects_second_server_bad_path() {
             path: "missing-slash".to_owned(),
             discover: false,
             tool_prefix: None,
-            tool_policy: None,
+            tool_overrides: vec![],
             tools: vec![],
         },
     ];
@@ -591,7 +591,7 @@ fn valid_cluster_name_passes() {
         path: "/mcp".to_owned(),
         discover: false,
         tool_prefix: None,
-        tool_policy: None,
+        tool_overrides: vec![],
         tools: vec![],
     }];
     assert!(

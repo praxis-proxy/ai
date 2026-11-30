@@ -213,7 +213,7 @@ servers:
     cluster: weather-mcp
     tool_prefix: "weather_"
     discover: true
-    tools:
+    tool_overrides:
       - name: forecast
         description: operator description
       - name: admin
@@ -247,8 +247,7 @@ fn current_broker(backend: &Arc<ScriptedBackend>, yaml: &str) -> McpBrokerFilter
     McpBrokerFilter::build(&validated, catalog, &servers, Some(sessions), discovery)
 }
 
-fn stateless_broker(backend: &Arc<ScriptedBackend>) -> McpBrokerFilter {
-    let yaml = r#"
+const STATELESS_YAML: &str = r#"
 protocol_profile: stateless
 servers:
   - name: weather
@@ -256,6 +255,8 @@ servers:
     tool_prefix: "weather_"
     discover: true
 "#;
+
+fn stateless_broker(backend: &Arc<ScriptedBackend>, yaml: &str) -> McpBrokerFilter {
     let cfg: McpBrokerConfig = serde_yaml::from_str(yaml).unwrap();
     let servers = cfg.servers.clone();
     let (validated, catalog) = build_config(cfg).unwrap();
@@ -364,7 +365,7 @@ async fn tools_list_discovers_inside_the_callers_backend_session() {
     assert_eq!(names, ["weather_forecast", "weather_radar", "cal_create_event"]);
     assert_eq!(
         tools[0]["description"], "operator description",
-        "static description wins"
+        "the override description wins"
     );
     assert_eq!(tools[1]["description"], "radar from weather-mcp");
 
@@ -455,16 +456,7 @@ async fn pagination_follows_next_cursor() {
     let gateway = issue(&filter).await;
 
     let names = listed_names(&filter, &request(Some(&gateway), "Bearer alice")).await;
-    assert_eq!(
-        names,
-        [
-            "weather_a",
-            "weather_b",
-            "weather_c",
-            "weather_forecast",
-            "cal_create_event"
-        ]
-    );
+    assert_eq!(names, ["weather_a", "weather_b", "weather_c", "cal_create_event"]);
     let cursors: Vec<Option<String>> = backend
         .page_requests("weather-mcp")
         .into_iter()
@@ -522,8 +514,8 @@ async fn a_failing_server_keeps_the_last_good_tools_and_is_counted() {
     let other = listed_names(&filter, &request(Some(&gateway), "Bearer bob")).await;
     assert_eq!(
         other,
-        ["weather_forecast", "cal_create_event"],
-        "a caller without a good listing sees the static entries and the other servers"
+        ["cal_create_event"],
+        "a caller without a good listing sees only the other servers"
     );
     assert_eq!(backend.page_requests("weather-mcp").len(), 3);
 
@@ -549,7 +541,7 @@ async fn a_changed_listing_replaces_the_catalog_after_max_age() {
     backend.serve("weather-mcp", &["alerts"]);
     tokio::time::sleep(Duration::from_millis(30)).await;
     let names = listed_names(&filter, &req).await;
-    assert_eq!(names, ["weather_alerts", "weather_forecast", "cal_create_event"]);
+    assert_eq!(names, ["weather_alerts", "cal_create_event"]);
 
     let (action, ..) = send(&filter, &req, &call("weather_radar")).await;
     let (_, body) = json_of(&action);
@@ -557,6 +549,61 @@ async fn a_changed_listing_replaces_the_catalog_after_max_age() {
         body["error"]["message"], "unknown tool",
         "a tool that left the listing gets the unknown-tool error"
     );
+}
+
+#[tokio::test]
+async fn a_call_after_max_age_refreshes_only_the_owning_server() {
+    let backend = Arc::new(ScriptedBackend::default());
+    backend.serve("weather-mcp", &["radar"]);
+    let yaml = CURRENT_YAML.replace("backend_sessions:", "discovery:\n  max_age_ms: 20\nbackend_sessions:");
+    let filter = current_broker(&backend, &yaml);
+    let gateway = issue(&filter).await;
+    let req = request(Some(&gateway), "Bearer alice");
+    listed_names(&filter, &req).await;
+    backend.serve("weather-mcp", &["alerts"]);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let (action, ..) = send(&filter, &req, &call("cal_create_event")).await;
+    assert!(matches!(action, FilterAction::Release));
+    assert_eq!(
+        backend.page_requests("weather-mcp").len(),
+        1,
+        "a call to another server does not wait on this one"
+    );
+
+    // No tools/list in between: the call itself refreshes the aged listing.
+    let (action, ..) = send(&filter, &req, &call("weather_radar")).await;
+    let (_, body) = json_of(&action);
+    assert_eq!(
+        body["error"]["message"], "unknown tool",
+        "a call never routes on a listing past max_age"
+    );
+    assert_eq!(backend.page_requests("weather-mcp").len(), 2);
+    let (action, _, cluster, _) = send(&filter, &req, &call("weather_alerts")).await;
+    assert!(matches!(action, FilterAction::Release), "the refreshed listing routes");
+    assert_eq!(cluster.as_deref(), Some("weather-mcp"));
+}
+
+#[tokio::test]
+async fn a_refused_caller_loses_its_tools_at_once() {
+    let backend = Arc::new(ScriptedBackend::default());
+    backend.serve("weather-mcp", &["radar"]);
+    let yaml = CURRENT_YAML.replace("backend_sessions:", "discovery:\n  max_age_ms: 20\nbackend_sessions:");
+    let filter = current_broker(&backend, &yaml);
+    let gateway = issue(&filter).await;
+    let req = request(Some(&gateway), "Bearer alice");
+    assert!(listed_names(&filter, &req).await.contains(&"weather_radar".to_owned()));
+
+    backend.fail("weather-mcp", McpBackendError::Rejected { status: 403 });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(
+        listed_names(&filter, &req).await,
+        ["cal_create_event"],
+        "a refusal drops the listing instead of serving it stale"
+    );
+    let (action, ..) = send(&filter, &req, &call("weather_radar")).await;
+    let (_, body) = json_of(&action);
+    assert_eq!(body["error"]["message"], "unknown tool");
 }
 
 #[tokio::test]
@@ -599,6 +646,13 @@ async fn discovery_without_a_gateway_session_is_rejected() {
     let (status, body) = json_of(&action);
     assert_eq!(status, 400, "{body}");
     assert!(backend.page_requests("weather-mcp").is_empty());
+
+    // A cached listing for the same credential does not bypass the check.
+    let gateway = issue(&filter).await;
+    listed_names(&filter, &request(Some(&gateway), "Bearer alice")).await;
+    let (action, ..) = send(&filter, &request(None, "Bearer alice"), TOOLS_LIST).await;
+    let (status, body) = json_of(&action);
+    assert_eq!(status, 400, "a cache hit still needs a gateway session: {body}");
 }
 
 #[tokio::test]
@@ -658,7 +712,7 @@ fn stateless_body(method: &str, params: &str) -> String {
 async fn stateless_discovery_lists_without_a_session() {
     let backend = Arc::new(ScriptedBackend::default());
     backend.serve("weather-mcp", &["radar"]);
-    let filter = stateless_broker(&backend);
+    let filter = stateless_broker(&backend, STATELESS_YAML);
 
     let (action, ..) = send(
         &filter,
@@ -675,7 +729,7 @@ async fn stateless_discovery_lists_without_a_session() {
     );
     let pages = backend.page_requests("weather-mcp");
     assert_eq!(pages[0].scope, "stateless:2026-07-28");
-    assert_eq!(pages[0].authorization, "Bearer alice");
+    assert_eq!(pages[0].authorization, "", "no client credential reaches the server");
     assert_eq!(backend.initialize_count("weather-mcp"), 0, "no session is opened");
 
     let (action, body, cluster, _) = send(
@@ -688,6 +742,33 @@ async fn stateless_discovery_lists_without_a_session() {
     assert_eq!(cluster.as_deref(), Some("weather-mcp"));
     let forwarded: Value = serde_json::from_slice(body.as_ref().unwrap()).unwrap();
     assert_eq!(forwarded["params"]["name"], "radar");
+}
+
+#[tokio::test]
+async fn a_stale_stateless_catalog_is_not_cacheable() {
+    let backend = Arc::new(ScriptedBackend::default());
+    backend.serve("weather-mcp", &["radar"]);
+    let yaml = format!("{STATELESS_YAML}discovery:\n  max_age_ms: 20\n");
+    let filter = stateless_broker(&backend, &yaml);
+    let req = stateless_request("tools/list", None);
+    let body = stateless_body("tools/list", "");
+    let list = || send(&filter, &req, &body);
+    let (action, ..) = list().await;
+    let (_, body) = json_of(&action);
+    assert_eq!(
+        body["result"]["ttlMs"], 300_000,
+        "a fresh catalog keeps the configured TTL"
+    );
+
+    backend.fail("weather-mcp", McpBackendError::Timeout);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let (action, ..) = list().await;
+    let (_, body) = json_of(&action);
+    assert_eq!(
+        body["result"]["tools"][0]["name"], "weather_radar",
+        "served within the grace"
+    );
+    assert_eq!(body["result"]["ttlMs"], 0, "an aged catalog must not be reused");
 }
 
 // -----------------------------------------------------------------------------
@@ -707,33 +788,38 @@ fn discovery_config_is_validated() {
             "discover: true requires backend_sessions",
         ),
         (
-            "servers:\n  - {name: s, cluster: c, tool_policy: read_only}\n",
-            "tool_policy requires discover: true",
+            "servers:\n  - {name: s, cluster: c, tool_overrides: [{name: t, hidden: true}]}\n",
+            "tool_overrides requires discover: true",
         ),
         (
-            "servers:\n  - name: s\n    cluster: c\n    tools: [{name: t, hidden: true}]\n",
-            "hidden requires discover: true",
+            "backend_sessions: {}\nservers:\n  - {name: s, cluster: c, discover: true, tools: [{name: t}]}\n",
+            "tools are not allowed with discover: true",
+        ),
+        (
+            "backend_sessions: {}\nservers:\n  - name: s\n    cluster: c\n    discover: true\n    tool_overrides: \
+             [{name: t}, {name: t, hidden: true}]\n",
+            "two tool overrides for 't'",
         ),
         (
             "discovery: {}\nservers:\n  - {name: s, cluster: c}\n",
             "discovery requires at least one server",
         ),
         (
-            "backend_sessions: {}\ndiscovery: {timeout_ms: 10}\nservers:\n  - {name: s, cluster: c, discover: true}\n",
-            "discovery.timeout_ms requires protocol_profile 'stateless'",
+            "backend_sessions: {}\ndiscovery: {outbound_filters: []}\nservers:\n  - {name: s, cluster: c, discover: \
+             true}\n",
+            "discovery.outbound_filters requires protocol_profile 'stateless'",
         ),
         (
             "backend_sessions: {}\ndiscovery: {max_entries: 0}\nservers:\n  - {name: s, cluster: c, discover: true}\n",
             "discovery.max_entries must be between",
         ),
         (
-            "protocol_profile: stateless\ncache_scope: public\nservers:\n  - {name: s, cluster: c, discover: true}\n",
-            "cache_scope 'public' conflicts",
+            "backend_sessions: {}\ndiscovery: {timeout_ms: 0}\nservers:\n  - {name: s, cluster: c, discover: true}\n",
+            "discovery.timeout_ms must be greater than 0",
         ),
         (
-            "protocol_profile: stateless\ndiscovery: {forward_headers: [mcp-session-id]}\nservers:\n  - {name: s, \
-             cluster: c, discover: true}\n",
-            "discovery.forward_headers must not include",
+            "protocol_profile: stateless\ncache_scope: public\nservers:\n  - {name: s, cluster: c, discover: true}\n",
+            "cache_scope 'public' conflicts",
         ),
     ];
     for (yaml, expected) in cases {
@@ -743,20 +829,42 @@ fn discovery_config_is_validated() {
 }
 
 #[test]
+fn removed_discovery_fields_are_unknown() {
+    let cases = [
+        "servers:\n  - {name: s, cluster: c, discover: true, tool_policy: read_only}\n",
+        "servers:\n  - name: s\n    cluster: c\n    tools: [{name: t, hidden: true}]\n",
+        "discovery: {forward_headers: [authorization]}\nservers: []\n",
+        "discovery: {idle_timeout_ms: 1}\nservers: []\n",
+        "discovery: {max_concurrency: 1}\nservers: []\n",
+    ];
+    for yaml in cases {
+        let error = serde_yaml::from_str::<McpBrokerConfig>(yaml).unwrap_err().to_string();
+        assert!(error.contains("unknown field"), "{yaml}: {error}");
+    }
+}
+
+#[test]
 fn discovery_defaults_apply_without_a_discovery_block() {
+    let cfg: McpBrokerConfig =
+        serde_yaml::from_str("protocol_profile: stateless\nservers:\n  - {name: s, cluster: c, discover: true}\n")
+            .unwrap();
+    let (validated, _) = build_config(cfg).unwrap();
+    let discovery = validated.discovery.unwrap();
+    assert_eq!(discovery.max_entries, 1_024);
+    assert_eq!(discovery.max_age, Duration::from_secs(300));
+    assert_eq!(discovery.max_tools, 128);
+    assert_eq!(discovery.timeout, Duration::from_secs(5));
+    assert_eq!(discovery.stateless.unwrap().max_response_bytes, 1_048_576);
+    assert!(discovery.servers[0].is_some());
+
     let cfg: McpBrokerConfig = serde_yaml::from_str(
-        "protocol_profile: stateless\nservers:\n  - {name: s, cluster: c, discover: true, tool_policy: read_only}\n",
+        "backend_sessions: {}\ndiscovery: {timeout_ms: 2000}\nservers:\n  - {name: s, cluster: c, discover: true}\n",
     )
     .unwrap();
     let (validated, _) = build_config(cfg).unwrap();
-    let discovery = validated.discovery.unwrap();
-    assert_eq!(discovery.max_entries, 4_096);
-    assert_eq!(discovery.max_age, Duration::from_secs(300));
-    assert_eq!(discovery.idle_timeout, Duration::from_secs(600));
-    assert_eq!(discovery.max_concurrency, 8);
-    assert_eq!(discovery.max_tools, 512);
-    let stateless = discovery.stateless.unwrap();
-    assert_eq!(stateless.forward_headers, ["authorization"]);
-    assert_eq!(stateless.timeout, Duration::from_secs(5));
-    assert!(discovery.servers[0].is_some());
+    assert_eq!(
+        validated.discovery.unwrap().timeout,
+        Duration::from_secs(2),
+        "the current profile takes the discovery deadline too"
+    );
 }

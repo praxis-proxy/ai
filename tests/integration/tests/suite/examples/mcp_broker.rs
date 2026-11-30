@@ -115,7 +115,7 @@ fn mcp_session_broker_example_discovers_weather_tools() {
     );
     assert_eq!(
         tools[0]["description"], "Get current weather",
-        "the static entry overrides the listed description"
+        "the tool_overrides entry replaces the listed description"
     );
     assert_eq!(weather.method_count("tools/list"), 1);
 

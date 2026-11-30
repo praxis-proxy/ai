@@ -453,8 +453,8 @@ fn current_profile_discovery_follows_a_changed_tool_list() {
     let first = listed_tools(proxy.addr(), &gateway);
     assert_eq!(
         first,
-        ["weather_radar", "weather_get_weather", "cal_create_event"],
-        "the weather tools come from its tools/list, kept prefixed, with its unlisted static entry"
+        ["weather_radar", "cal_create_event"],
+        "the weather tools come from its tools/list, kept prefixed"
     );
     assert_eq!(
         weather.session_ids_for("tools/list"),
@@ -478,32 +478,32 @@ fn current_profile_discovery_follows_a_changed_tool_list() {
     assert_eq!(weather.sessions_minted(), 1);
 
     weather.set_tools(vec![McpToolFixture::new("alerts")]);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    let second = loop {
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        let tools = listed_tools(proxy.addr(), &gateway);
-        if tools != first || std::time::Instant::now() >= deadline {
-            break tools;
-        }
-    };
-    assert_eq!(
-        second,
-        ["weather_alerts", "weather_get_weather", "cal_create_event"],
-        "a rediscovery after max_age replaces the server's tools"
-    );
-    assert_eq!(
-        weather.method_count("tools/list"),
-        2,
-        "the listing was rediscovered once"
-    );
+    // Past max_age (200 ms), with no tools/list in between.
+    std::thread::sleep(std::time::Duration::from_millis(300));
 
     let raw = http_send(proxy.addr(), &tools_call(&gateway, 4, "weather_radar"));
     let body: serde_json::Value = serde_json::from_str(&parse_body(&raw)).unwrap();
     assert_eq!(
         body["error"]["message"], "unknown tool",
-        "a removed tool is unknown: {body}"
+        "a call past max_age rediscovers the server first, and the removed tool is unknown: {body}"
     );
     assert_eq!(weather.tool_call_count("radar"), 1, "the removed tool is not forwarded");
+    assert_eq!(
+        weather.method_count("tools/list"),
+        2,
+        "the call refreshed the aged listing"
+    );
+
+    assert_eq!(
+        listed_tools(proxy.addr(), &gateway),
+        ["weather_alerts", "cal_create_event"],
+        "the rediscovered listing replaces the server's tools"
+    );
+    assert_eq!(
+        weather.method_count("tools/list"),
+        2,
+        "the refreshed listing is reused while fresh"
+    );
 }
 
 #[test]
@@ -701,7 +701,7 @@ fn discovery_broker_yaml(weather: &McpMockServerGuard, calendar: &McpMockServerG
             "        discovery:\n          max_age_ms: 200\n        backend_sessions:",
         )
         .replace(
-            "            tool_prefix: \"weather_\"",
+            "            tool_prefix: \"weather_\"\n            tools:\n              - name: get_weather",
             "            tool_prefix: \"weather_\"\n            discover: true",
         )
 }
