@@ -1,14 +1,15 @@
 # Anthropic Messages to Chat Completions (text-only selected backend)
 #
 # Fixture-only variant of `messages-to-openai.yaml` whose selected cluster is
-# text-only. The cluster declares `application_provider: vllm`, which the
-# translator does not list in `image_input_providers`, so a request carrying an
-# Anthropic image block is rejected with a 400 `invalid_request_error` before
+# text-only. The cluster declares `input_modalities: [text]`, so a request
+# carrying an Anthropic image block, in message content or nested in
+# `tool_result` content, is rejected with a 400 `invalid_request_error` before
 # any backend call. See `messages-to-openai.yaml` for the image-capable
 # variant and `messages-to-openai-vllm.yaml` for the deployable text-only vLLM
 # path.
 #
-# This config exists to back the `messages/image-text-only` inference fixture
+# This config exists to back the `messages/image-text-only` and
+# `messages/tool-result-image-text-only` inference fixtures
 # (`tests/integration/fixtures/inference/`). It intentionally omits the gateway
 # authentication and credential-injection filters so the deterministic fixture
 # runner can replay it without secrets.
@@ -26,8 +27,6 @@ filter_chains:
 
       - filter: anthropic_messages_to_chat_completions
         max_body_bytes: 1048576
-        image_input_providers:
-          - openai
 
       - filter: anthropic_messages_to_chat_completions_stream
         max_partial_event_bytes: 10485760
@@ -54,8 +53,8 @@ filter_chains:
         clusters:
           - name: "chat-completions-backend"
             http:
-              # Not listed in `image_input_providers`, so images fail closed.
-              application_provider: vllm
+              # Text-only: images fail closed.
+              input_modalities: [text]
             endpoints:
               - "127.0.0.1:8000"
 

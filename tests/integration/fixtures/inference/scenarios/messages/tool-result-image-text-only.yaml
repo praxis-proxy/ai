@@ -1,11 +1,11 @@
 version: 1
-id: messages/tool-result-image
-description: Images nested in tool_result content are rejected before translation, even for an image-capable selected cluster.
+id: messages/tool-result-image-text-only
+description: A text-only selected cluster rejects images nested in tool_result content before any Chat Completions backend call.
 protocol: anthropic_messages
-example_config: anthropic/messages-to-openai.yaml
+example_config: anthropic/messages-to-openai-text-only-fixture.yaml
 upstream_authority: 127.0.0.1:8000
 features:
-  - messages.request.tool_result_image_rejection
+  - messages.request.tool_result_image_text_only_rejection
 turns:
   - name: initial
     request:

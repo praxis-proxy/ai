@@ -1494,8 +1494,8 @@ mod tests {
                 "messages/stop-sequence-stream",
                 "messages/tool-input-presence",
                 "messages/tool-result-error",
-                "messages/tool-result-image",
                 "messages/tool-result-image-promotion",
+                "messages/tool-result-image-text-only",
                 "messages/typed-server-tools",
                 "messages/unrepresentable-parameters",
                 "messages/upstream-error",
@@ -2050,8 +2050,8 @@ mod tests {
                     &vec!["messages/image-text-only".to_owned()]
                 ),
                 (
-                    &"messages.request.tool_result_image_rejection".to_owned(),
-                    &vec!["messages/tool-result-image".to_owned()]
+                    &"messages.request.tool_result_image_text_only_rejection".to_owned(),
+                    &vec!["messages/tool-result-image-text-only".to_owned()]
                 ),
             ]
         );

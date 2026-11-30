@@ -1033,12 +1033,12 @@ features:
     providers:
       synthetic:
         status: synthetic_only
-  - id: messages.request.tool_result_image_rejection
+  - id: messages.request.tool_result_image_text_only_rejection
     scopes:
       - messages_to_chat_completions
     status: synthetic_only
     scenarios:
-      - messages/tool-result-image
+      - messages/tool-result-image-text-only
     providers:
       synthetic:
         status: synthetic_only

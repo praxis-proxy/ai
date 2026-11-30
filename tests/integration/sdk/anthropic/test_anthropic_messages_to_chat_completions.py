@@ -445,11 +445,10 @@ def _write_config(
         assert replaced != config, f"example drift: translation filter block not found in {CONFIG_PATH}"
         config = replaced
     if text_only:
-        # Retag the same cluster with a provider absent from
-        # image_input_providers, so the routed pipeline is text-only.
-        marker = "              application_provider: openai\n"
-        replaced = config.replace(marker, "              application_provider: vllm\n")
-        assert replaced != config, f"example drift: cluster provider not found in {CONFIG_PATH}"
+        # Declare the same cluster text-only, so the routed pipeline rejects images.
+        marker = "              input_modalities: [text, image]\n"
+        replaced = config.replace(marker, "              input_modalities: [text]\n")
+        assert replaced != config, f"example drift: cluster input_modalities not found in {CONFIG_PATH}"
         config = replaced
     fd, path = tempfile.mkstemp(suffix=".yaml")
     with os.fdopen(fd, "w") as f:
@@ -462,8 +461,8 @@ def _start_client(*, allow_lossy: bool, text_only: bool = False, process_holder=
 
     `allow_lossy` selects the strict example config (the default) or the same
     config with operator-approved degradation enabled on the translation filter.
-    `text_only` retags the example's image-capable cluster with an unlisted
-    provider so image content fails closed.
+    `text_only` declares the example's image-capable cluster text-only so image
+    content fails closed.
     When `process_holder` is supplied, the live proxy subprocess is published
     under its ``"proxy"`` key so tests can assert the proxy stays up (e.g. a
     connection abort must come from a committed-body reset, not a crash).
@@ -2009,7 +2008,7 @@ def _tool_result_image(source: dict) -> list[dict]:
 
 
 class TestSelectedClusterImagePolicy:
-    """Image handling follows the routed cluster's declared application_provider."""
+    """Image handling follows the routed cluster's declared input_modalities."""
 
     @pytest.mark.parametrize("source", IMAGE_SOURCES)
     def test_image_capable_cluster_receives_translated_image(self, anthropic_client, source):
@@ -2024,17 +2023,22 @@ class TestSelectedClusterImagePolicy:
         assert part == {"type": "image_url", "image_url": {"url": EXPECTED_IMAGE_URLS[source]}}
 
     @pytest.mark.parametrize("source", IMAGE_SOURCES)
-    def test_image_capable_cluster_still_rejects_tool_result_images(self, anthropic_client, source):
+    def test_image_capable_cluster_receives_tool_result_image(self, anthropic_client, source):
         RecordingBackend.bodies.clear()
 
-        with pytest.raises(BadRequestError) as caught:
-            anthropic_client.messages.create(
-                model=MODEL, max_tokens=16, messages=_tool_result_image(IMAGE_SOURCES[source])
-            )
+        anthropic_client.messages.create(
+            model=MODEL, max_tokens=16, messages=_tool_result_image(IMAGE_SOURCES[source])
+        )
 
-        assert caught.value.body["error"]["type"] == "invalid_request_error"
-        assert "tool_result" in caught.value.body["error"]["message"]
-        assert RecordingBackend.bodies == [], "an unrepresentable tool_result image must not reach the backend"
+        assert len(RecordingBackend.bodies) == 1
+        parts = [
+            part
+            for message in RecordingBackend.bodies[0]["messages"]
+            if isinstance(message.get("content"), list)
+            for part in message["content"]
+            if part.get("type") == "image_url"
+        ]
+        assert parts == [{"type": "image_url", "image_url": {"url": EXPECTED_IMAGE_URLS[source]}}]
 
     @pytest.mark.parametrize("location", ["message", "tool_result"])
     @pytest.mark.parametrize("source", IMAGE_SOURCES)

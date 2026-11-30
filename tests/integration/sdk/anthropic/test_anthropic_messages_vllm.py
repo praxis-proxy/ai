@@ -12,7 +12,7 @@ The native and translated production examples are both exercised against the
 same keyed vLLM server. Qwen3-8B runs the text matrix; the image case requires
 a separately served vision model and is selected with ``-k image``. The
 translated example is text-only, so the image case drives a ``translated_vision``
-route that adds ``image_input_providers: [vllm]`` to a generated copy of it.
+route whose generated copy declares ``input_modalities: [text, image]``.
 
 The SDK is pinned to ``anthropic==1.9.0`` deliberately: this GPU acceptance
 baseline was qualified against that client release and its ``2023-06-01``
@@ -49,10 +49,10 @@ EXAMPLES = {
     "translated": ROOT / "examples/configs/anthropic/messages-to-openai-vllm.yaml",
 }
 ROUTES = tuple(EXAMPLES)
-# The translated example rejects images; vision coverage opts its vLLM cluster in.
+# The translated example rejects images; vision coverage declares its vLLM cluster image-capable.
 VISION_ROUTES = ("native", "translated_vision")
-TRANSLATOR_MAX_BODY = "        max_body_bytes: 1048576\n"
-VISION_OPT_IN = "        image_input_providers: [vllm]\n"
+TEXT_MODALITIES = "input_modalities: [text]\n"
+VISION_MODALITIES = "input_modalities: [text, image]\n"
 
 
 def _required_live() -> bool:
@@ -122,8 +122,8 @@ def live_clients():
                 port = _free_port()
                 config = example.read_text()
                 if route == "translated_vision":
-                    assert config.count(TRANSLATOR_MAX_BODY) == 1, example
-                    config = config.replace(TRANSLATOR_MAX_BODY, TRANSLATOR_MAX_BODY + VISION_OPT_IN)
+                    assert config.count(TEXT_MODALITIES) == 1, example
+                    config = config.replace(TEXT_MODALITIES, VISION_MODALITIES)
                 assert config.count('address: "127.0.0.1:8080"') == 1, example
                 assert config.count('"127.0.0.1:8000"') == 1, example
                 config = config.replace('address: "127.0.0.1:8080"', f'address: "127.0.0.1:{port}"')

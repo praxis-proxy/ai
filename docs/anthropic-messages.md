@@ -281,8 +281,8 @@ present, and named tool choice remains unqualified.
 Image coverage uses Qwen3-VL-4B-Instruct in the separate
 [`anthropic-vllm-vision.yaml`](../.github/workflows/anthropic-vllm-vision.yaml)
 GPU workflow, which sends generated red and blue PNGs through both routes and
-checks that the model names each color. The translated route opts its vLLM
-cluster into `image_input_providers` in the generated config, because the
+checks that the model names each color. The translated route declares its vLLM
+cluster `input_modalities: [text, image]` in the generated config, because the
 committed example is text-only; the text matrix asserts that the committed
 translated example rejects images. Both workflows set
 `PRAXIS_TEST_REQUIRE_LIVE=1`, so missing infrastructure fails instead of
@@ -600,51 +600,39 @@ client may see a connection error or an incomplete HTTP 200 response.
 
 ### Image input and cluster profiles
 
-Whether a translated request may carry images depends on the backend the
-router selects, not on the request. Each cluster declares its profile with
-`http.application_provider`, and the translator lists the trusted
-image-capable providers in `image_input_providers`:
+Whether a translated request may carry images depends on the cluster the
+router selects, not on the request. Each cluster declares what every endpoint
+and model behind it accepts with `http.input_modalities`. Two clusters can
+share a protocol and provider and still differ:
 
 ```yaml
-- filter: anthropic_messages_to_chat_completions
-  image_input_providers: [openai]   # default: [] (no backend receives images)
-...
 - filter: load_balancer
   clusters:
-    - name: hosted-openai           # image-capable, for example api.openai.com
-      http:
-        application_provider: openai
-      endpoints: ["api.openai.com:443"]
-    - name: vllm-text               # text-only
+    - name: vllm-vision
       http:
         application_provider: vllm
-      endpoints: ["127.0.0.1:8000"]
+        input_modalities: [text, image]
+      endpoints: ["10.0.0.10:8000"]
+    - name: vllm-text
+      http:
+        application_provider: vllm
+        input_modalities: [text]
+      endpoints: ["10.0.0.11:8000"]
 ```
 
-- A listed provider receives Anthropic image blocks as Chat Completions
-  `image_url` parts: `base64` sources become data URLs and `url` sources are
-  forwarded unchanged for the backend to fetch. Praxis never fetches or
-  inlines a remote image.
-- A cluster without `application_provider`, or with a provider that is not
-  listed, fails closed: a request carrying an image block, in message content
-  or nested in `tool_result` content, is rejected with a 400
-  `invalid_request_error` before any backend call.
-- Images nested in `tool_result` content are rejected for every provider,
-  because a Chat Completions tool message cannot carry them.
-- Trust comes only from the cluster declaration. Praxis never infers it from
-  an endpoint hostname.
+- A cluster that declares `image` receives Anthropic image blocks as Chat
+  Completions `image_url` parts, including images nested in `tool_result`
+  content. `base64` sources become data URLs and `url` sources are forwarded
+  unchanged for the backend to fetch. Praxis never fetches a remote image.
+- A cluster that omits `input_modalities` or leaves out `image` rejects any
+  request carrying an image block with a 400 `invalid_request_error` before
+  any backend call. Text requests work either way.
 
 The vLLM translation path in
 [`messages-to-openai-vllm.yaml`](../examples/configs/anthropic/messages-to-openai-vllm.yaml)
-is text-only: its cluster declares `application_provider: vllm` and the
-translator lists no image-capable providers, matching the Qwen3-8B model it
-serves. To serve a vision-capable vLLM model, add
-`image_input_providers: [vllm]`. The vision acceptance workflow does exactly
-that in its generated config.
-
-Configurations that relied on translated images before this policy must opt
-in: declare `application_provider` on the image-capable cluster and list it in
-`image_input_providers`.
+declares `input_modalities: [text]` for the Qwen3-8B model it serves. To serve
+a vision-capable vLLM model, declare `input_modalities: [text, image]` on its
+cluster.
 
 ## Running with Debug Logging
 

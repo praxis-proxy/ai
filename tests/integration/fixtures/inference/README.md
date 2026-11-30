@@ -132,7 +132,7 @@ The manifest declares **110 features** across **12 scopes**, linked to **85 scen
 | `responses_native_passthrough` | `responses.native.mcp_structured_result_projection` | `synthetic_only` | `responses/mcp-structured-result-projection` | `synthetic`: `synthetic_only` |
 | `messages_to_chat_completions` | `messages.request.image_input` | `synthetic_only` | `messages/image-input` | `synthetic`: `synthetic_only` |
 | `messages_to_chat_completions` | `messages.request.image_text_only_rejection` | `synthetic_only` | `messages/image-text-only` | `synthetic`: `synthetic_only` |
-| `messages_to_chat_completions` | `messages.request.tool_result_image_rejection` | `synthetic_only` | `messages/tool-result-image` | `synthetic`: `synthetic_only` |
+| `messages_to_chat_completions` | `messages.request.tool_result_image_text_only_rejection` | `synthetic_only` | `messages/tool-result-image-text-only` | `synthetic`: `synthetic_only` |
 <!-- END GENERATED INFERENCE COVERAGE -->
 
 ## Layout

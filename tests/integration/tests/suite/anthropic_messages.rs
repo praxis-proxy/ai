@@ -591,6 +591,110 @@ fn content_block_array() {
 }
 
 // -----------------------------------------------------------------------------
+// Selected-Cluster Image Policy
+// -----------------------------------------------------------------------------
+
+#[test]
+fn same_provider_clusters_apply_declared_input_modalities() {
+    let chat_response = r#"{"id":"chatcmpl-1","object":"chat.completion","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#;
+    let responses = || vec![(200, chat_response.to_owned()); 4];
+    let vision = StatefulCapturingBackend::new(responses()).start_with_shutdown();
+    let text = StatefulCapturingBackend::new(responses()).start_with_shutdown();
+    let proxy_port = free_port();
+    let config = Config::from_yaml(&image_policy_yaml(proxy_port, vision.port(), text.port())).unwrap();
+    let proxy = start_proxy(&config);
+
+    let image_request = |source: &str| {
+        format!(
+            r#"{{"model":"m","max_tokens":8,"messages":[{{"role":"user","content":[{{"type":"image","source":{source}}},{{"type":"text","text":"Describe it."}}]}}]}}"#
+        )
+    };
+    let tool_result_request = |source: &str| {
+        format!(
+            r#"{{"model":"m","max_tokens":8,"messages":[{{"role":"user","content":"Plot it."}},{{"role":"assistant","content":[{{"type":"tool_use","id":"call_1","name":"plot","input":{{}}}}]}},{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"call_1","content":[{{"type":"image","source":{source}}}]}}]}}]}}"#
+        )
+    };
+    let sources = [
+        (
+            r#"{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo="}"#,
+            "data:image/png;base64,iVBORw0KGgo=",
+        ),
+        (
+            r#"{"type":"url","url":"https://images.example.test/chart.png"}"#,
+            "https://images.example.test/chart.png",
+        ),
+    ];
+
+    for (source, expected_url) in sources {
+        for body in [image_request(source), tool_result_request(source)] {
+            // Same image request to each cluster: only the one declaring
+            // `image` receives it.
+            let raw = http_send(
+                proxy.addr(),
+                &anthropic_post_with_header("/v1/messages", &body, "x-backend: vision"),
+            );
+            assert_eq!(parse_status(&raw), 200, "vision cluster should accept {body}");
+            let forwarded: serde_json::Value = serde_json::from_str(
+                &vision
+                    .requests()
+                    .iter()
+                    .rev()
+                    .find(|request| request.method == "POST")
+                    .expect("vision backend should receive the image request")
+                    .body,
+            )
+            .unwrap();
+            let urls: Vec<&str> = forwarded["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|message| message["content"].as_array())
+                .flatten()
+                .filter(|part| part["type"] == "image_url")
+                .filter_map(|part| part["image_url"]["url"].as_str())
+                .collect();
+            assert_eq!(
+                urls,
+                [expected_url],
+                "vision cluster should receive the translated image"
+            );
+
+            let raw = http_send(
+                proxy.addr(),
+                &anthropic_post_with_header("/v1/messages", &body, "x-backend: text"),
+            );
+            assert_eq!(parse_status(&raw), 400, "text cluster must reject {body}");
+            let error: serde_json::Value = serde_json::from_str(&parse_body(&raw)).unwrap();
+            assert_eq!(error["error"]["type"], "invalid_request_error");
+        }
+    }
+
+    assert!(
+        text.requests().iter().all(|request| request.method != "POST"),
+        "no image request may reach the text cluster"
+    );
+
+    // Text requests reach the text cluster through the same pipeline.
+    let raw = http_send(
+        proxy.addr(),
+        &anthropic_post_with_header(
+            "/v1/messages",
+            r#"{"model":"m","max_tokens":8,"messages":[{"role":"user","content":"Hello"}]}"#,
+            "x-backend: text",
+        ),
+    );
+    assert_eq!(parse_status(&raw), 200, "text request should reach the text cluster");
+    assert_eq!(
+        text.requests()
+            .iter()
+            .filter(|request| request.method == "POST")
+            .count(),
+        1,
+        "only the text request should reach the text cluster"
+    );
+}
+
+// -----------------------------------------------------------------------------
 // Error Formatter Integration Tests
 // -----------------------------------------------------------------------------
 
@@ -704,100 +808,8 @@ fn proxy_failure_does_not_format_anthropic_error_for_unclassified_request() {
 // Test Utilities
 // -----------------------------------------------------------------------------
 
-#[test]
-fn one_pipeline_applies_selected_cluster_image_policy() {
-    let chat_response = r#"{"id":"chatcmpl-1","object":"chat.completion","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#;
-    let responses = || vec![(200, chat_response.to_owned()); 4];
-    let vision = StatefulCapturingBackend::new(responses()).start_with_shutdown();
-    let text = StatefulCapturingBackend::new(responses()).start_with_shutdown();
-    let proxy_port = free_port();
-    let config = Config::from_yaml(&image_policy_yaml(proxy_port, vision.port(), text.port())).unwrap();
-    let proxy = start_proxy(&config);
-
-    let image_request = |source: &str| {
-        format!(
-            r#"{{"model":"m","max_tokens":8,"messages":[{{"role":"user","content":[{{"type":"image","source":{source}}},{{"type":"text","text":"Describe it."}}]}}]}}"#
-        )
-    };
-    let tool_result_request = |source: &str| {
-        format!(
-            r#"{{"model":"m","max_tokens":8,"messages":[{{"role":"user","content":"Plot it."}},{{"role":"assistant","content":[{{"type":"tool_use","id":"call_1","name":"plot","input":{{}}}}]}},{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"call_1","content":[{{"type":"image","source":{source}}}]}}]}}]}}"#
-        )
-    };
-    let sources = [
-        (
-            r#"{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo="}"#,
-            "data:image/png;base64,iVBORw0KGgo=",
-        ),
-        (
-            r#"{"type":"url","url":"https://images.example.test/chart.png"}"#,
-            "https://images.example.test/chart.png",
-        ),
-    ];
-
-    for (source, expected_url) in sources {
-        // Image-capable cluster: message images are translated to image_url.
-        let raw = http_send(
-            proxy.addr(),
-            &anthropic_post_with_header("/v1/messages", &image_request(source), "x-backend: vision"),
-        );
-        assert_eq!(parse_status(&raw), 200, "vision cluster should accept {source}");
-
-        // Text-only cluster: every image location fails closed before transport.
-        for body in [image_request(source), tool_result_request(source)] {
-            let raw = http_send(
-                proxy.addr(),
-                &anthropic_post_with_header("/v1/messages", &body, "x-backend: text"),
-            );
-            assert_eq!(parse_status(&raw), 400, "text-only cluster must reject {body}");
-            let error: serde_json::Value = serde_json::from_str(&parse_body(&raw)).unwrap();
-            assert_eq!(error["error"]["type"], "invalid_request_error");
-        }
-
-        let forwarded = vision.requests();
-        let last: serde_json::Value = serde_json::from_str(
-            &forwarded
-                .iter()
-                .rev()
-                .find(|request| request.method == "POST")
-                .expect("vision backend should receive the image request")
-                .body,
-        )
-        .unwrap();
-        assert_eq!(last["messages"][0]["content"][0]["type"], "image_url");
-        assert_eq!(last["messages"][0]["content"][0]["image_url"]["url"], expected_url);
-    }
-
-    assert!(
-        text.requests().iter().all(|request| request.method != "POST"),
-        "no image request may reach the text-only cluster"
-    );
-
-    // Text requests still reach the text-only cluster through the same pipeline.
-    let raw = http_send(
-        proxy.addr(),
-        &anthropic_post_with_header(
-            "/v1/messages",
-            r#"{"model":"m","max_tokens":8,"messages":[{"role":"user","content":"Hello"}]}"#,
-            "x-backend: text",
-        ),
-    );
-    assert_eq!(
-        parse_status(&raw),
-        200,
-        "text request should reach the text-only cluster"
-    );
-    assert_eq!(
-        text.requests()
-            .iter()
-            .filter(|request| request.method == "POST")
-            .count(),
-        1,
-        "only the text request should reach the text-only cluster"
-    );
-}
-
-/// One pipeline routing by header to an image-capable and a text-only cluster.
+/// One pipeline routing by header to two `vllm` clusters that differ only in
+/// their declared input modalities.
 fn image_policy_yaml(proxy_port: u16, vision_port: u16, text_port: u16) -> String {
     format!(
         r#"
@@ -812,7 +824,6 @@ filter_chains:
       - filter: anthropic_messages_request
         on_invalid: continue
       - filter: anthropic_messages_to_chat_completions
-        image_input_providers: [openai]
       - filter: router
         routes:
           - path_prefix: "/"
@@ -825,12 +836,16 @@ filter_chains:
         clusters:
           - name: vision
             http:
-              application_provider: openai
+              application_protocol: openai_chat_completions
+              application_provider: vllm
+              input_modalities: [text, image]
             endpoints:
               - "127.0.0.1:{vision_port}"
           - name: text
             http:
+              application_protocol: openai_chat_completions
               application_provider: vllm
+              input_modalities: [text]
             endpoints:
               - "127.0.0.1:{text_port}"
 
