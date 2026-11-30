@@ -1271,10 +1271,10 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use praxis_ai_store::{
-        BackendError, BackendNamespaceKey, ConversationItemRecord, ConversationItemStore, ConversationRecord,
-        EffectiveConfigKey, EventLogStatus, PendingApprovalRecord, ProvisionedBackend, ResponseCasOutcome,
-        ResponseEventRecord, ResponseRecord, ResponseStore, RetireBackend, StateOwner, StoreBackendFactory, StoreError,
-        SweepStats, memory::InMemoryStore,
+        BackendError, BackendHandle, BackendNamespaceKey, ConversationItemRecord, ConversationItemStore,
+        ConversationRecord, EffectiveConfigKey, EventLogStatus, PendingApprovalRecord, ProvisionedBackend,
+        ResponseCasOutcome, ResponseEventRecord, ResponseRecord, ResponseStore, RetireBackend, StateOwner,
+        StoreBackendFactory, StoreError, SweepStats, memory::InMemoryStore,
     };
     use praxis_filter::FilterRegistry;
     use serde_json::json;
@@ -1314,7 +1314,7 @@ mod tests {
 
         async fn build(&self, _config: &serde_json::Value) -> Result<ProvisionedBackend, BackendError> {
             Ok(ProvisionedBackend {
-                backend: Arc::new(InMemoryStore::new()),
+                backend: BackendHandle::persisted_state(Arc::new(InMemoryStore::new())),
                 retire: Arc::new(CountingRetire(Arc::clone(&self.retires))),
             })
         }
@@ -1342,7 +1342,7 @@ mod tests {
         async fn build(&self, _config: &serde_json::Value) -> Result<ProvisionedBackend, BackendError> {
             self.builds.fetch_add(1, Ordering::SeqCst);
             Ok(ProvisionedBackend {
-                backend: Arc::new(InMemoryStore::new()),
+                backend: BackendHandle::persisted_state(Arc::new(InMemoryStore::new())),
                 retire: Arc::new(CountingRetire(Arc::clone(&self.retires))),
             })
         }
@@ -1418,7 +1418,7 @@ mod tests {
                 return Err(BackendError::Unavailable("replacement backend is down".to_owned()));
             }
             Ok(ProvisionedBackend {
-                backend: Arc::new(InMemoryStore::new()),
+                backend: BackendHandle::persisted_state(Arc::new(InMemoryStore::new())),
                 retire: Arc::new(CountingRetire(Arc::clone(&self.retires))),
             })
         }
@@ -1440,7 +1440,7 @@ mod tests {
                 return Err(BackendError::Transient("test backend has not recovered yet".to_owned()));
             }
             Ok(ProvisionedBackend {
-                backend: Arc::new(InMemoryStore::new()),
+                backend: BackendHandle::persisted_state(Arc::new(InMemoryStore::new())),
                 retire: Arc::new(CountingRetire(Arc::clone(&self.retires))),
             })
         }
@@ -3287,10 +3287,10 @@ filter_chains:
         async fn build(&self, _config: &serde_json::Value) -> Result<ProvisionedBackend, BackendError> {
             self.builds.fetch_add(1, Ordering::SeqCst);
             Ok(ProvisionedBackend {
-                backend: Arc::new(SpyBackend {
+                backend: BackendHandle::persisted_state(Arc::new(SpyBackend {
                     spy: Arc::clone(&self.spy),
                     gate: self.gate.as_ref().map(Arc::clone),
-                }),
+                })),
                 retire: Arc::new(CountingRetire(Arc::new(AtomicUsize::new(0)))),
             })
         }
@@ -3327,10 +3327,10 @@ filter_chains:
         async fn build(&self, _config: &serde_json::Value) -> Result<ProvisionedBackend, BackendError> {
             self.builds.fetch_add(1, Ordering::SeqCst);
             Ok(ProvisionedBackend {
-                backend: Arc::new(SpyBackend {
+                backend: BackendHandle::persisted_state(Arc::new(SpyBackend {
                     spy: Arc::clone(&self.spy),
                     gate: None,
-                }),
+                })),
                 retire: Arc::new(CountingRetire(Arc::new(AtomicUsize::new(0)))),
             })
         }
@@ -3376,7 +3376,7 @@ filter_chains:
                 Err(poisoned) => poisoned.into_inner().push(Arc::clone(&spy)),
             }
             Ok(ProvisionedBackend {
-                backend: Arc::new(SpyBackend { spy, gate: None }),
+                backend: BackendHandle::persisted_state(Arc::new(SpyBackend { spy, gate: None })),
                 retire: Arc::new(CountingRetire(Arc::new(AtomicUsize::new(0)))),
             })
         }
@@ -3417,7 +3417,7 @@ filter_chains:
         async fn build(&self, _config: &serde_json::Value) -> Result<ProvisionedBackend, BackendError> {
             self.builds.fetch_add(1, Ordering::SeqCst);
             Ok(ProvisionedBackend {
-                backend: Arc::new(InMemoryStore::new()),
+                backend: BackendHandle::persisted_state(Arc::new(InMemoryStore::new())),
                 retire: Arc::new(CountingRetire(Arc::new(AtomicUsize::new(0)))),
             })
         }

@@ -83,8 +83,8 @@ mod sqlite {
     use async_trait::async_trait;
     use percent_encoding::percent_decode_str;
     use praxis_ai_store::{
-        BackendNamespaceKey, EffectiveConfigKey, PoolConfig, ProvisionedBackend, RetireBackend, StoreBackendFactory,
-        StoreCompressionConfig,
+        BackendHandle, BackendNamespaceKey, EffectiveConfigKey, PoolConfig, ProvisionedBackend, RetireBackend,
+        StoreBackendFactory, StoreCompressionConfig,
     };
     use secrecy::{ExposeSecret as _, SecretString};
     use serde::Deserialize;
@@ -250,7 +250,7 @@ mod sqlite {
                 retire: Arc::new(SqliteRetire {
                     store: Arc::clone(&store),
                 }),
-                backend: store,
+                backend: BackendHandle::persisted_state(store),
             })
         }
     }
@@ -263,7 +263,7 @@ mod postgres {
 
     use async_trait::async_trait;
     use praxis_ai_store::{
-        BackendNamespaceKey, EffectiveConfigKey, PoolConfig, ProvisionedBackend, RetireBackend, SslMode,
+        BackendHandle, BackendNamespaceKey, EffectiveConfigKey, PoolConfig, ProvisionedBackend, RetireBackend, SslMode,
         StoreBackendFactory, StoreCompressionConfig, StoreError,
     };
     use secrecy::{ExposeSecret as _, SecretString};
@@ -473,7 +473,7 @@ mod postgres {
                 retire: Arc::new(PostgresRetire {
                     store: Arc::clone(&store),
                 }),
-                backend: store,
+                backend: BackendHandle::persisted_state(store),
             })
         }
     }

@@ -24,7 +24,7 @@ use std::{
 
 use dashmap::{DashMap, mapref::entry::Entry as MapEntry};
 use praxis_ai_store::{
-    BackendError, EffectiveConfigKey, PersistedStateBackend, ProvisionedBackend, RetireBackend, StoreBackendFactory,
+    BackendError, BackendHandle, EffectiveConfigKey, ProvisionedBackend, RetireBackend, StoreBackendFactory,
     StoreRegistry,
 };
 use serde_json::Value;
@@ -94,7 +94,7 @@ impl Default for RetryPolicy {
 /// A cached backend and the count of live generations referencing it.
 struct CachedBackend {
     /// Shared combined backend handle.
-    backend: Arc<dyn PersistedStateBackend>,
+    backend: BackendHandle,
     /// Hook invoked once the last generation releases this backend.
     retire: Arc<dyn RetireBackend>,
     /// Number of live pipeline generations holding this backend.
@@ -286,7 +286,7 @@ impl BackendCache {
                     return Err(e);
                 },
             };
-            if registry.register(&r.name, backend).is_err() {
+            if registry.register_handle(&r.name, backend).is_err() {
                 for name in &registered {
                     registry.deregister(name);
                 }
@@ -349,7 +349,7 @@ impl BackendCache {
         r: &StoreRef,
         this_gen: &mut HashSet<CacheKey>,
         held: &mut Vec<CacheKey>,
-    ) -> Result<Arc<dyn PersistedStateBackend>, ProvisionError> {
+    ) -> Result<BackendHandle, ProvisionError> {
         let factory = self
             .factories
             .get(&r.backend_id)
@@ -430,9 +430,9 @@ impl BackendCache {
         ckey: &CacheKey,
         this_gen: &mut HashSet<CacheKey>,
         held: &mut Vec<CacheKey>,
-    ) -> Option<Arc<dyn PersistedStateBackend>> {
+    ) -> Option<BackendHandle> {
         let mut entry = self.entries.get_mut(ckey)?;
-        let backend = Arc::clone(&entry.backend);
+        let backend = entry.backend.clone();
         if this_gen.insert(ckey.clone()) {
             entry.refcount += 1;
             held.push(ckey.clone());
@@ -448,10 +448,10 @@ impl BackendCache {
         built: ProvisionedBackend,
         this_gen: &mut HashSet<CacheKey>,
         held: &mut Vec<CacheKey>,
-    ) -> Arc<dyn PersistedStateBackend> {
+    ) -> BackendHandle {
         match self.entries.entry(ckey.clone()) {
             MapEntry::Occupied(mut occ) => {
-                let backend = Arc::clone(&occ.get().backend);
+                let backend = occ.get().backend.clone();
                 if this_gen.insert(ckey) {
                     occ.get_mut().refcount += 1;
                     held.push(occ.key().clone());
@@ -462,7 +462,7 @@ impl BackendCache {
                 backend
             },
             MapEntry::Vacant(vac) => {
-                let backend = Arc::clone(&built.backend);
+                let backend = built.backend.clone();
                 this_gen.insert(ckey.clone());
                 held.push(ckey);
                 vac.insert(CachedBackend {
@@ -606,7 +606,7 @@ mod tests {
 
         fn ok_backend(&self) -> ProvisionedBackend {
             ProvisionedBackend {
-                backend: Arc::new(InMemoryStore::new()),
+                backend: BackendHandle::persisted_state(Arc::new(InMemoryStore::new())),
                 retire: Arc::new(CountingRetire {
                     retires: Arc::clone(&self.retires),
                 }),
@@ -666,7 +666,7 @@ mod tests {
                 return Err(BackendError::Unavailable("singleflight winner failed".to_owned()));
             }
             Ok(ProvisionedBackend {
-                backend: Arc::new(InMemoryStore::new()),
+                backend: BackendHandle::persisted_state(Arc::new(InMemoryStore::new())),
                 retire: Arc::new(CountingRetire {
                     retires: Arc::new(AtomicUsize::new(0)),
                 }),

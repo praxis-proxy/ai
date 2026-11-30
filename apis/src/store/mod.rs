@@ -38,7 +38,7 @@ use praxis_ai_store::StoreRegistry;
 // paths so existing `crate::store::*` references keep compiling. OwnerScopedStore
 // keeps its former name here.
 pub use praxis_ai_store::{
-    BudgetedRecord, ConversationItemRecord, ConversationItemStore, ConversationRecord, EventLogStatus,
+    BudgetedRecord, ConversationItemRecord, ConversationItemStore, ConversationRecord, EventLogStatus, FilesBackend,
     OwnerScopedStore as OwnerScopedResponseStore, PendingApprovalRecord, PersistedStateBackend, ResponseCasOutcome,
     ResponseEventRecord, ResponseRecord, ResponseStore, StoreError, json_payload_charge, json_values_charge,
     json_values_fit,
@@ -90,6 +90,12 @@ impl ResponseStoreRegistry {
     /// already registered.
     pub fn register(&self, name: &Arc<str>, store: Arc<dyn PersistedStateBackend>) -> Result<(), StoreError> {
         self.inner.register(name, store)
+    }
+
+    /// Look up a Files backend by name.
+    #[must_use]
+    pub fn files(&self, name: &str) -> Option<FilesBackend> {
+        self.inner.files(name)
     }
 
     /// Look up a backend by name and bind all request-driven access to `owner`.
