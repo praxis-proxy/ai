@@ -12,6 +12,7 @@
 //! [`SseFrameParser`]: crate::openai::sse::SseFrameParser
 
 pub(crate) mod config;
+mod lossy_feature;
 pub(crate) mod request;
 pub(crate) mod response;
 

@@ -48,7 +48,7 @@ pub(crate) struct TransformResult {
 /// JSON or is missing required fields.
 pub(crate) fn transform_request(
     body: &[u8],
-    allow_lossy_features: &[super::config::LossyFeature],
+    allow_lossy_features: &[super::lossy_feature::LossyFeature],
 ) -> Result<TransformResult, String> {
     let mut value: Value = serde_json::from_slice(body).map_err(|e| format!("invalid JSON: {e}"))?;
 
@@ -99,7 +99,7 @@ pub(crate) fn transform_request(
 #[expect(clippy::too_many_lines, reason = "sequential validation of request fields")]
 fn validate_request_fields(
     obj: &Map<String, Value>,
-    allow_lossy_features: &[super::config::LossyFeature],
+    allow_lossy_features: &[super::lossy_feature::LossyFeature],
 ) -> Result<(), String> {
     for (field, value) in obj {
         if matches!(
@@ -162,7 +162,7 @@ fn validate_request_fields(
             {
                 crate::lossy_translation::require_opt_in(
                     allow_lossy_features,
-                    &super::config::LossyFeature::StrictJsonSchema,
+                    &super::lossy_feature::LossyFeature::StrictJsonSchema,
                     "`response_format.json_schema.strict` cannot be preserved by Vertex Gemini translation. Ask your administrator to enable lossy translation for this feature.",
                 )?;
             },

@@ -7,6 +7,8 @@
 use praxis_filter::{FilterError, builtins::http::payload_processing::config_validation::validate_max_body_bytes};
 use serde::Deserialize;
 
+use super::lossy_feature::LossyFeature;
+
 // -----------------------------------------------------------------------------
 // Constants
 // -----------------------------------------------------------------------------
@@ -57,14 +59,6 @@ pub(crate) struct VertexGeminiConfig {
     /// Maximum body size in bytes for `StreamBuffer` mode.
     #[serde(default = "default_max_body_bytes")]
     pub max_body_bytes: usize,
-}
-
-/// Gemini translation losses that an administrator can explicitly permit.
-#[derive(Debug, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum LossyFeature {
-    /// Forward the schema without guaranteeing strict conformance.
-    StrictJsonSchema,
 }
 
 /// Serde default for [`VertexGeminiConfig::region`].
