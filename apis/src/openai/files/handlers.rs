@@ -185,7 +185,10 @@ mod tests {
         assert!(parse_list_query(Some("limit=1")).is_ok());
         assert!(parse_list_query(Some("limit=abc&limit=5")).is_ok());
         assert_eq!(
-            parse_list_query(Some("limit=5&limit=abc")).unwrap_err().param.as_deref(),
+            parse_list_query(Some("limit=5&limit=abc"))
+                .unwrap_err()
+                .param
+                .as_deref(),
             Some("limit")
         );
         assert!(parse_list_query(Some("limit=10000")).is_ok());
