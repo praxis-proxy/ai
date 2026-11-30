@@ -19,7 +19,7 @@ use crate::{
     not(test),
     expect(dead_code, reason = "no caller until provisioning is wired in (#504)")
 )]
-pub(crate) const DEFAULT_FILES_TABLE: &str = "praxis_files";
+pub(crate) const DEFAULT_FILES_TABLE: &str = "openai_files";
 
 /// Current files schema version. Bump this when the DDL changes.
 pub(super) const FILES_SCHEMA_VERSION: i64 = 1;

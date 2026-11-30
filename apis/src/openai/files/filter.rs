@@ -16,7 +16,7 @@ use tracing::{debug, warn};
 
 use super::{
     FileList, FileService, FileServiceError,
-    config::FilesConfig,
+    config::{FILES_FILTER_NAME, FilesConfig, validate_config},
     contracts::{DeleteFileResponse, ListFilesResponse, OpenAiFile},
     handlers,
     routes::{FilesOperation, MatchedFilesRoute, match_route},
@@ -57,6 +57,13 @@ use crate::{
 ///   mode: single_tenant
 ///   tenant_id: development
 /// - filter: openai_files
+///   catalog:
+///     backend: postgres
+///     database_url: "${DATABASE_URL}"
+///     files_table: openai_files # optional, default openai_files
+///     tenant_quota_bytes: 10737418240
+///     # optional: pool, ssl_mode, ssl_root_cert, ssl_client_cert, ssl_client_key,
+///     #           require_certificate_authentication, allow_private_database_url
 /// ```
 #[derive(Default)]
 pub struct OpenaiFilesFilter {
@@ -72,7 +79,8 @@ impl OpenaiFilesFilter {
     ///
     /// Returns [`FilterError`] if the YAML config is invalid.
     pub fn from_config(config: &serde_yaml::Value) -> Result<Box<dyn HttpFilter>, FilterError> {
-        let _config: FilesConfig = parse_filter_config("openai_files", config)?;
+        let config: FilesConfig = parse_filter_config(FILES_FILTER_NAME, config)?;
+        validate_config(&config)?;
         Ok(Box::new(Self::default()))
     }
 
@@ -91,7 +99,7 @@ impl OpenaiFilesFilter {
 #[async_trait]
 impl HttpFilter for OpenaiFilesFilter {
     fn name(&self) -> &'static str {
-        "openai_files"
+        FILES_FILTER_NAME
     }
 
     async fn on_request(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {

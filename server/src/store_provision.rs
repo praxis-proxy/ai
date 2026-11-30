@@ -27,6 +27,8 @@ use pingora_core::{
     server::ShutdownWatch,
     services::{ServiceReadyNotifier, background::BackgroundService},
 };
+#[cfg(feature = "openai-files")]
+use praxis_ai_apis::store::files_backend_factory;
 #[cfg(feature = "openai-conversations")]
 use praxis_ai_apis::store::plan::{StoreRefLocation, coalesce_compatible_filter_refs, validate_cross_store_collisions};
 #[cfg(feature = "openai-conversations")]
@@ -746,6 +748,22 @@ pub type StoreWiring = (
     StoreReadinessHandle,
 );
 
+/// Every store backend factory compiled into this build, including the files
+/// combinator under `openai-files`.
+fn store_factories() -> Vec<Arc<dyn StoreBackendFactory>> {
+    store_backend_factories().into_iter().chain(files_factories()).collect()
+}
+
+/// The files combinator factory, present only under `openai-files`.
+fn files_factories() -> Vec<Arc<dyn StoreBackendFactory>> {
+    #[cfg(feature = "openai-files")]
+    {
+        vec![files_backend_factory()]
+    }
+    #[cfg(not(feature = "openai-files"))]
+    Vec::new()
+}
+
 /// Build the per-listener store registries to install into pipelines and, when
 /// any store is configured, the serving-runtime provisioner and its readiness
 /// handle.
@@ -761,7 +779,7 @@ pub type StoreWiring = (
 /// or its configuration is rejected.
 pub fn build_store_wiring(config: &Config) -> Result<StoreWiring, ProvisionError> {
     let mut plans = build_listener_store_plans(config)?;
-    let factories = store_backend_factories();
+    let factories = store_factories();
     validate_and_deduplicate_refs(&mut plans, &factories, None, None)?;
     let registries = registries_map(&plans);
     let cache = Arc::new(BackendCache::new(factories.clone()));

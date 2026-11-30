@@ -3,19 +3,274 @@
 
 //! Configuration for the `openai_files` filter.
 
+use praxis_ai_store::{PoolConfig, SslMode, validate_table_identifier};
+#[cfg(feature = "_store-postgres")]
+use praxis_ai_store_backends::{PgTlsConfig, postgres_url};
+use praxis_filter::{FilterError, parse_filter_config};
+use secrecy::{ExposeSecret as _, SecretString};
 use serde::Deserialize;
+use serde_json::Value;
+
+/// Filter type name: the `filter:` value in YAML, the name in error messages,
+/// and the type the serving runtime scans chains for.
+pub const FILES_FILTER_NAME: &str = "openai_files";
+
+/// Default Postgres table for the file catalog.
+const DEFAULT_FILES_TABLE: &str = "openai_files";
+
+// -----------------------------------------------------------------------------
+// CatalogBackend
+// -----------------------------------------------------------------------------
+
+/// Supported file catalog backends. The value is the sub-factory id the files
+/// combinator dispatches on, so it passes through to provisioning unchanged.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CatalogBackend {
+    /// `PostgreSQL` catalog. Requires `store-postgres`.
+    Postgres,
+}
+
+// -----------------------------------------------------------------------------
+// FilesConfig
+// -----------------------------------------------------------------------------
 
 /// YAML configuration for the [`OpenaiFilesFilter`].
 ///
-/// No settings yet: catalog and store provisioning land with the serving
-/// runtime wiring. Unknown fields are rejected so a misspelled setting fails
-/// at pipeline construction.
+/// Unknown fields are rejected so a misspelled setting fails at pipeline
+/// construction.
 ///
 /// [`OpenaiFilesFilter`]: super::OpenaiFilesFilter
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-#[expect(
-    clippy::empty_structs_with_brackets,
-    reason = "temporarily empty until catalog provisioning adds settings (#504); braces keep the YAML mapping form"
+pub(crate) struct FilesConfig {
+    /// Metadata catalog settings.
+    pub catalog: CatalogConfig,
+}
+
+/// The `catalog:` mapping of [`FilesConfig`].
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(
+    not(feature = "_store-postgres"),
+    expect(dead_code, reason = "the TLS fields are read only by Postgres validation")
 )]
-pub(crate) struct FilesConfig {}
+pub(crate) struct CatalogConfig {
+    /// Catalog backend.
+    pub backend: CatalogBackend,
+
+    /// Database connection URL. Wrapped in [`SecretString`] to prevent
+    /// accidental logging of credentials.
+    pub database_url: SecretString,
+
+    /// Table name for file records. Defaults to `openai_files`.
+    #[serde(default = "default_files_table")]
+    pub files_table: String,
+
+    /// Per-tenant byte quota across live and reserved files.
+    pub tenant_quota_bytes: u64,
+
+    /// Connection pool tuning options.
+    #[serde(default)]
+    pub pool: Option<PoolConfig>,
+
+    /// TLS mode for `PostgreSQL` connections.
+    #[serde(default)]
+    pub ssl_mode: Option<SslMode>,
+
+    /// Path to a PEM-encoded root CA certificate.
+    #[serde(default)]
+    pub ssl_root_cert: Option<SecretString>,
+
+    /// Path to a PEM-encoded client certificate for mutual TLS.
+    #[serde(default)]
+    pub ssl_client_cert: Option<SecretString>,
+
+    /// Path to the PEM-encoded PKCS#8 private key for `ssl_client_cert`.
+    #[serde(default)]
+    pub ssl_client_key: Option<SecretString>,
+
+    /// Enforce the certificate-authentication compliance profile.
+    #[serde(default)]
+    pub require_certificate_authentication: bool,
+
+    /// Allow `PostgreSQL` URLs that target local-sensitive addresses
+    /// (local development and tests only).
+    #[serde(default)]
+    pub allow_private_database_url: bool,
+}
+
+/// Serde default for [`CatalogConfig::files_table`].
+fn default_files_table() -> String {
+    DEFAULT_FILES_TABLE.to_owned()
+}
+
+impl CatalogConfig {
+    /// Borrow the `PostgreSQL` TLS settings as a [`PgTlsConfig`].
+    #[cfg(feature = "_store-postgres")]
+    fn tls_config(&self) -> PgTlsConfig<'_> {
+        PgTlsConfig {
+            ssl_mode: self.ssl_mode,
+            ssl_root_cert: self.ssl_root_cert.as_ref().map(secrecy::ExposeSecret::expose_secret),
+            ssl_client_cert: self.ssl_client_cert.as_ref().map(secrecy::ExposeSecret::expose_secret),
+            ssl_client_key: self.ssl_client_key.as_ref().map(secrecy::ExposeSecret::expose_secret),
+            require_certificate_authentication: self.require_certificate_authentication,
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Validation
+// -----------------------------------------------------------------------------
+
+/// Reject a catalog backend that was not compiled into this binary.
+#[cfg_attr(
+    feature = "_store-postgres",
+    expect(clippy::unnecessary_wraps, reason = "builds without Postgres reject the backend")
+)]
+fn validate_backend_available(backend: CatalogBackend) -> Result<(), FilterError> {
+    match backend {
+        #[cfg(not(feature = "_store-postgres"))]
+        CatalogBackend::Postgres => Err(format!(
+            "{FILES_FILTER_NAME}: catalog backend 'postgres' is unavailable; rebuild with the 'store-postgres' or \
+             'store-postgres-cert-auth' feature"
+        )
+        .into()),
+        #[cfg(feature = "_store-postgres")]
+        CatalogBackend::Postgres => Ok(()),
+    }
+}
+
+/// Validate the parsed configuration.
+pub(crate) fn validate_config(cfg: &FilesConfig) -> Result<(), FilterError> {
+    let catalog = &cfg.catalog;
+    validate_backend_available(catalog.backend)?;
+    let database_url = catalog.database_url.expose_secret();
+    if database_url.is_empty() {
+        return Err(format!("{FILES_FILTER_NAME}: catalog 'database_url' must not be empty").into());
+    }
+    validate_table_identifier(&catalog.files_table)
+        .map_err(|e| format!("{FILES_FILTER_NAME}: invalid catalog files_table: {e}"))?;
+    if i64::try_from(catalog.tenant_quota_bytes).is_err() {
+        return Err(format!(
+            "{FILES_FILTER_NAME}: catalog 'tenant_quota_bytes' must not exceed {}",
+            i64::MAX
+        )
+        .into());
+    }
+    if let Some(pool) = &catalog.pool {
+        pool.validate().map_err(|e| format!("{FILES_FILTER_NAME}: {e}"))?;
+    }
+    #[cfg(feature = "_store-postgres")]
+    {
+        postgres_url::validate_postgres_database_url(
+            FILES_FILTER_NAME,
+            database_url,
+            catalog.allow_private_database_url,
+        )?;
+        catalog.tls_config().validate(FILES_FILTER_NAME, database_url)?;
+    }
+    Ok(())
+}
+
+// -----------------------------------------------------------------------------
+// Store Ref
+// -----------------------------------------------------------------------------
+
+/// Build the files combinator config for a filter-chain entry:
+/// `{ "catalog": { "backend": .., .. } }`.
+///
+/// The serving-runtime provisioner reads this so it can register the files
+/// backend into the per-listener registry the filter resolves at request time.
+/// The parsed config applies the defaults (`files_table`); every other value,
+/// including secrets, passes through from the original YAML without a
+/// round-trip. `backend` stays in the mapping because the combinator selects
+/// the catalog sub-factory by it.
+///
+/// # Errors
+///
+/// Returns [`FilterError`] when the config does not parse or cannot be mapped to
+/// JSON.
+pub fn store_ref_config(filter_config: &serde_yaml::Value) -> Result<Value, FilterError> {
+    let cfg: FilesConfig = parse_filter_config(FILES_FILTER_NAME, filter_config)?;
+    let mut config = serde_json::to_value(filter_config)
+        .map_err(|e| FilterError::from(format!("{FILES_FILTER_NAME}: config is not representable as JSON: {e}")))?;
+    let catalog = config
+        .get_mut("catalog")
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| FilterError::from(format!("{FILES_FILTER_NAME}: 'catalog' must be a mapping")))?;
+    catalog.insert("files_table".to_owned(), Value::String(cfg.catalog.files_table));
+    Ok(config)
+}
+
+#[cfg(test)]
+#[expect(clippy::expect_used, clippy::indexing_slicing, reason = "tests")]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn yaml(text: &str) -> serde_yaml::Value {
+        serde_yaml::from_str(text).expect("test yaml")
+    }
+
+    const MINIMAL: &str =
+        "catalog:\n  backend: postgres\n  database_url: postgres://u:p@127.0.0.1/db\n  tenant_quota_bytes: 1024\n";
+
+    #[test]
+    fn store_ref_config_applies_defaults_and_keeps_backend() {
+        let config = store_ref_config(&yaml(MINIMAL)).expect("config");
+        assert_eq!(
+            config,
+            json!({"catalog": {
+                "backend": "postgres",
+                "database_url": "postgres://u:p@127.0.0.1/db",
+                "tenant_quota_bytes": 1024,
+                "files_table": "openai_files",
+            }})
+        );
+    }
+
+    #[test]
+    fn store_ref_config_keeps_configured_table_and_passthrough_fields() {
+        let text = format!("{MINIMAL}  files_table: my_files\n  ssl_mode: require\n  pool:\n    max_connections: 3\n");
+        let config = store_ref_config(&yaml(&text)).expect("config");
+        let catalog = &config["catalog"];
+        assert_eq!(catalog["files_table"], "my_files");
+        assert_eq!(catalog["ssl_mode"], "require");
+        assert_eq!(catalog["pool"]["max_connections"], 3);
+    }
+
+    #[test]
+    fn unknown_fields_are_rejected() {
+        let top = format!("{MINIMAL}other: 1\n");
+        assert!(store_ref_config(&yaml(&top)).is_err());
+        let nested = format!("{MINIMAL}  bogus: 1\n");
+        assert!(store_ref_config(&yaml(&nested)).is_err());
+    }
+
+    #[test]
+    fn catalog_is_required() {
+        assert!(store_ref_config(&yaml("{}")).is_err());
+        assert!(
+            store_ref_config(&yaml(
+                "catalog:\n  backend: sqlite\n  database_url: x\n  tenant_quota_bytes: 1\n"
+            ))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn validation_rejects_bad_catalog_settings() {
+        let parse =
+            |text: &str| -> Result<FilesConfig, FilterError> { parse_filter_config(FILES_FILTER_NAME, &yaml(text)) };
+        let mut cfg = parse(MINIMAL).expect("parse");
+        cfg.catalog.allow_private_database_url = true;
+        assert_eq!(validate_config(&cfg).is_ok(), cfg!(feature = "_store-postgres"));
+        cfg.catalog.tenant_quota_bytes = u64::MAX;
+        assert!(validate_config(&cfg).is_err());
+        cfg.catalog.tenant_quota_bytes = 1;
+        cfg.catalog.files_table = "bad name".to_owned();
+        assert!(validate_config(&cfg).is_err());
+    }
+}
