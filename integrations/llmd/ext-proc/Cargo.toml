@@ -30,7 +30,7 @@ serde_json = { workspace = true }
 serde_yaml = { workspace = true }
 sync_wrapper = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread"] }
 tokio-stream = { workspace = true }
 tonic = { workspace = true }
 tracing = { workspace = true }

@@ -165,7 +165,10 @@ pub(crate) enum ExchangeEvent {
         metadata: Option<prost_wkt_types::Struct>,
     },
     /// Response body response.
-    #[expect(dead_code, reason = "classified by receive; consumed in response-phase processing")]
+    #[expect(
+        dead_code,
+        reason = "EPP response lifecycle requires a reply but does not mutate the client response"
+    )]
     ResponseBody {
         /// Processor response payload.
         response: BodyResponse,
@@ -560,6 +563,15 @@ impl ExtProcExchange {
     /// 3. Commits the message via `permit.send()`.
     /// 4. Atomically updates phase and active processing state (no await between commit steps).
     pub(crate) async fn send(&mut self, request: processing_request::Request) -> Result<(), ExchangeError> {
+        self.send_with_metadata(request, None).await
+    }
+
+    /// Send a processing request with optional metadata context.
+    pub(crate) async fn send_with_metadata(
+        &mut self,
+        request: processing_request::Request,
+        metadata_context: Option<crate::proto::envoy::service::common::v3::Metadata>,
+    ) -> Result<(), ExchangeError> {
         if self.terminal {
             return Err(ExchangeError::Closed);
         }
@@ -567,13 +579,7 @@ impl ExtProcExchange {
         let transition = self.compute_send_transition(&request)?;
 
         let include_config = !self.first_sent;
-        let mut msg = ProcessingRequest {
-            request: Some(request),
-            ..Default::default()
-        };
-        if include_config {
-            msg.protocol_config = Some(self.protocol_config);
-        }
+        let msg = self.processing_request(request, metadata_context, include_config);
 
         let timeout = transition.active_state.map(|_| self.message_timeout);
         let tx = self.request_tx.clone().ok_or(ExchangeError::SendFailed)?;
@@ -595,6 +601,21 @@ impl ExtProcExchange {
         }
         self.apply_send_transition(&transition, checked_deadline);
         Ok(())
+    }
+
+    /// Build one processor request, including protocol configuration once.
+    fn processing_request(
+        &self,
+        request: processing_request::Request,
+        metadata_context: Option<crate::proto::envoy::service::common::v3::Metadata>,
+        include_config: bool,
+    ) -> ProcessingRequest {
+        ProcessingRequest {
+            metadata_context,
+            protocol_config: include_config.then_some(self.protocol_config),
+            request: Some(request),
+            ..Default::default()
+        }
     }
 
     /// Read the next response, validate output ordering, and

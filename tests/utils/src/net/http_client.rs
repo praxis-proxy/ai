@@ -4,7 +4,7 @@
 //! Lightweight HTTP client for integration tests.
 
 use std::{
-    io::{Read as _, Write as _},
+    io::{self, Read as _, Write as _},
     net::TcpStream,
     time::Duration,
 };
@@ -15,21 +15,56 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 // Raw Request / Response
 // -----------------------------------------------------------------------------
 
+/// Outcome of a raw HTTP response read in an integration test.
+pub enum HttpReadOutcome {
+    /// The peer closed the connection after the complete response.
+    Eof(String),
+    /// The read deadline elapsed before the peer closed the connection.
+    TimedOut(String),
+    /// The connection failed before a clean end of response.
+    ConnectionError {
+        /// Bytes received before the connection error.
+        response: String,
+        /// I/O error that ended the response read.
+        kind: io::ErrorKind,
+    },
+}
+
 /// Connect, send an already-formatted HTTP request, and return the raw response.
 ///
 /// # Panics
 ///
 /// Panics if the TCP connection or write fails.
 pub fn http_send(addr: &str, request: &str) -> String {
+    match http_send_with_outcome(addr, request) {
+        HttpReadOutcome::Eof(response)
+        | HttpReadOutcome::TimedOut(response)
+        | HttpReadOutcome::ConnectionError { response, .. } => response,
+    }
+}
+
+/// Connect, send an already-formatted request, and report how the response ended.
+///
+/// # Panics
+///
+/// Panics if the TCP connection or write fails.
+pub fn http_send_with_outcome(addr: &str, request: &str) -> HttpReadOutcome {
     let mut stream = tcp_connect(addr);
 
     stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     stream.write_all(request.as_bytes()).unwrap();
 
     let mut response = String::new();
-    let _bytes = stream.read_to_string(&mut response);
-
-    response
+    match stream.read_to_string(&mut response) {
+        Ok(_) => HttpReadOutcome::Eof(response),
+        Err(error) if matches!(error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => {
+            HttpReadOutcome::TimedOut(response)
+        },
+        Err(error) => HttpReadOutcome::ConnectionError {
+            response,
+            kind: error.kind(),
+        },
+    }
 }
 
 // -----------------------------------------------------------------------------
