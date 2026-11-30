@@ -34,9 +34,9 @@ use crate::state_owner::{StateOwner, require_state_owner};
 /// Every other request, including the not yet implemented upload and content
 /// operations, continues down the pipeline.
 ///
-/// A delete hides the file at once and marks it for physical deletion; the
-/// bytes are removed later by a background cleanup. Only the delete that hides
-/// the file succeeds.
+/// A delete hides the file at once and marks it for physical deletion. The
+/// background cleanup that removes the bytes is not implemented yet. Only the
+/// delete that hides the file succeeds.
 ///
 /// The three local operations require a trusted owner: place `state_owner`
 /// earlier in the chain. Such a request without one is rejected with 401.
@@ -212,7 +212,10 @@ async fn list(
 /// Log a failed operation with the service error's `Display` text, which is
 /// a fixed phrase per variant.
 fn log_failure(operation: &'static str, error: &FileServiceError) {
-    if matches!(error, FileServiceError::NotFound | FileServiceError::InvalidInput(_)) {
+    if matches!(
+        error,
+        FileServiceError::NotFound | FileServiceError::CursorNotFound | FileServiceError::InvalidInput(_)
+    ) {
         debug!(operation, error = %error, "files request failed");
     } else {
         warn!(operation, error = %error, "files request failed");
@@ -372,7 +375,7 @@ mod tests {
             (
                 Outcome::InvalidCursor,
                 "/v1/files?after=x",
-                400,
+                404,
                 "invalid_request_error",
             ),
             (Outcome::CatalogDown, "/v1/files/file_1", 500, "server_error"),

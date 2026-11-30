@@ -19,6 +19,9 @@ pub enum FileServiceError {
     /// No ready file exists in the authorized tenant scope.
     #[error("file not found")]
     NotFound,
+    /// The `after` list cursor names no file in the authorized tenant scope.
+    #[error("file list cursor not found")]
+    CursorNotFound,
     /// A request field is invalid.
     #[error("invalid file request: {0}")]
     InvalidInput(String),
@@ -45,7 +48,7 @@ impl From<CatalogError> for FileServiceError {
     fn from(error: CatalogError) -> Self {
         match error {
             CatalogError::QuotaExceeded => Self::QuotaExceeded,
-            CatalogError::InvalidCursor => Self::InvalidInput("invalid `after` cursor".to_owned()),
+            CatalogError::InvalidCursor => Self::CursorNotFound,
             other => Self::Catalog(other),
         }
     }

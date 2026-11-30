@@ -353,7 +353,7 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
-    async fn list_invalid_cursor_is_invalid_input() {
+    async fn list_missing_cursor_is_not_found() {
         let f = Fixture::new().await;
         let a = owner("a");
         f.ready(&a, "mine", 1, "assistants").await;
@@ -365,7 +365,7 @@ mod tests {
                 ..list(10, FileListOrder::Asc)
             };
             assert!(
-                matches!(f.service.list(&a, &query).await, Err(FileServiceError::InvalidInput(_))),
+                matches!(f.service.list(&a, &query).await, Err(FileServiceError::CursorNotFound)),
                 "{cursor}"
             );
         }

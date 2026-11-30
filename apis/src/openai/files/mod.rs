@@ -5,9 +5,10 @@
 //!
 //! With `openai-files`, this module also exposes the service, metadata
 //! catalog, and byte-store contracts for a local implementation. The default
-//! service implements `retrieve` and `list`; upload, content and delete are
-//! still placeholders. The `openai_files` filter serves list and retrieve
-//! locally and passes the other operations through.
+//! service implements `retrieve`, `list` and `delete`; upload and content are
+//! still placeholders. The `openai_files` filter serves list, retrieve and
+//! delete from the catalog and passes the other operations through. The filter
+//! is not registered yet, so no pipeline can select it (#504).
 
 #[cfg(feature = "openai-files")]
 mod config;

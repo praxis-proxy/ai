@@ -26,6 +26,13 @@ pub(super) struct InvalidQuery {
 /// the last occurrence of a repeated parameter wins. `limit` must be an
 /// integer in 1..=10000.
 pub(super) fn parse_list_query(query: Option<&str>) -> Result<ListFilesQuery, InvalidQuery> {
+    let fields = collect_fields(query)?;
+    ListFilesQuery::deserialize(Value::Object(fields)).map_err(|error| rejected(query, &error))
+}
+
+/// Decode the known parameters; the last occurrence of each wins. A
+/// non-integer `limit` is rejected here: serde would not name the field.
+fn collect_fields(query: Option<&str>) -> Result<Map<String, Value>, InvalidQuery> {
     let mut fields = Map::new();
     for pair in query.unwrap_or_default().split('&').filter(|pair| !pair.is_empty()) {
         let (raw_key, raw_value) = pair.split_once('=').unwrap_or((pair, ""));
@@ -44,14 +51,23 @@ pub(super) fn parse_list_query(query: Option<&str>) -> Result<ListFilesQuery, In
         })?;
         fields.insert("limit".to_owned(), Value::from(limit));
     }
-    ListFilesQuery::deserialize(Value::Object(fields.clone())).map_err(|error| InvalidQuery {
-        // Serde errors do not name the field; re-check each one alone.
-        param: fields
-            .iter()
-            .find(|(key, value)| single_field_fails(key, value))
-            .map(|(key, _value)| key.clone()),
+    Ok(fields)
+}
+
+/// Build the error for a query serde rejected. Only this path decodes the
+/// query a second time, to name the offending parameter: serde errors do not
+/// name the field, and the success path moves its fields instead of keeping a
+/// copy.
+fn rejected(query: Option<&str>, error: &serde_json::Error) -> InvalidQuery {
+    let param = collect_fields(query).ok().and_then(|fields| {
+        fields
+            .into_iter()
+            .find_map(|(key, value)| single_field_fails(&key, value).then_some(key))
+    });
+    InvalidQuery {
+        param,
         message: error.to_string(),
-    })
+    }
 }
 
 /// Build the error for an undecodable query string.
@@ -60,8 +76,8 @@ fn malformed(message: String) -> InvalidQuery {
 }
 
 /// Whether the query is rejected with only this field present.
-fn single_field_fails(key: &str, value: &Value) -> bool {
-    let single = Map::from_iter([(key.to_owned(), value.clone())]);
+fn single_field_fails(key: &str, value: Value) -> bool {
+    let single = Map::from_iter([(key.to_owned(), value)]);
     ListFilesQuery::deserialize(Value::Object(single)).is_err()
 }
 
@@ -92,6 +108,17 @@ pub(super) fn error_response(error: &FileServiceError, file_id: Option<&str>) ->
                 &ErrorResponse::new(&message, "invalid_request_error", None, Some("id")),
             )
         },
+        // The pinned listFiles contract answers an unknown `after` cursor with
+        // 404, not 400. The cursor value is not echoed.
+        FileServiceError::CursorNotFound => json_response(
+            404,
+            &ErrorResponse::new(
+                "No such File object for the 'after' cursor.",
+                "invalid_request_error",
+                None,
+                Some("after"),
+            ),
+        ),
         FileServiceError::InvalidInput(message) => {
             json_response(400, &ErrorResponse::new(message, "invalid_request_error", None, None))
         },
@@ -205,11 +232,12 @@ mod tests {
         );
         assert_eq!(not_found.headers.get(CONTENT_TYPE).unwrap(), "application/json");
 
-        let invalid = error_response(
-            &FileServiceError::InvalidInput("invalid `after` cursor".to_owned()),
-            None,
-        )
-        .unwrap();
+        let cursor = error_response(&FileServiceError::CursorNotFound, None).unwrap();
+        assert_eq!(cursor.status, 404);
+        assert_eq!(body(&cursor)["error"]["param"], "after");
+        assert_eq!(body(&cursor)["error"]["type"], "invalid_request_error");
+
+        let invalid = error_response(&FileServiceError::InvalidInput("bad".to_owned()), None).unwrap();
         assert_eq!(invalid.status, 400);
         assert_eq!(body(&invalid)["error"]["type"], "invalid_request_error");
 

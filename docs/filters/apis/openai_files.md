@@ -9,7 +9,7 @@ Handles the local Files metadata and deletion endpoints.
 
 `GET /v1/files`, `GET /v1/files/{file_id}` and `DELETE /v1/files/{file_id}` are answered from the owner-scoped file catalog and never reach upstream. Every other request, including the not yet implemented upload and content operations, continues down the pipeline.
 
-A delete hides the file at once and marks it for physical deletion; the bytes are removed later by a background cleanup. Only the delete that hides the file succeeds.
+A delete hides the file at once and marks it for physical deletion. The background cleanup that removes the bytes is not implemented yet. Only the delete that hides the file succeeds.
 
 The three local operations require a trusted owner: place `state_owner` earlier in the chain. Such a request without one is rejected with 401. Missing, expired, pending, failed, deleted and other tenants' files all return the same 404, for retrieve and delete alike. Query errors return 400 and catalog failures a generic 500; catalog error text never reaches the client or the logs.
 
