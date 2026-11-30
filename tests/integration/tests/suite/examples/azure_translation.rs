@@ -255,3 +255,40 @@ fn azure_translation_strips_content_filter_from_sse_events() {
     );
     assert!(response_body.contains("[DONE]"), "DONE sentinel should be preserved");
 }
+
+#[test]
+fn azure_translation_sse_failure_before_headers_uses_core_problem_response() {
+    let backend = Backend::fixed("data: incomplete Azure event")
+        .header("content-type", "text/event-stream")
+        .start_with_shutdown();
+    let proxy = azure_proxy(backend.port());
+
+    let body = r#"{"messages":[{"role":"user","content":"hi"}],"stream":true}"#;
+    let raw = http_send(proxy.addr(), &json_post("/v1/chat/completions", body));
+    let problem: serde_json::Value = serde_json::from_str(&parse_body(&raw)).unwrap();
+
+    assert_eq!(parse_status(&raw), 500, "{raw}");
+    assert_eq!(problem["status"], 500);
+    assert_eq!(problem["detail"], "Internal proxy error");
+}
+
+#[test]
+fn azure_translation_sse_failure_after_headers_aborts_the_stream() {
+    let backend = Backend::chunked(vec![
+        concat!(r#"data: {"choices":[{"delta":{"content":"partial"}}]}"#, "\n\n").to_owned(),
+        format!("data: {}\n\n", "x".repeat(1_048_576)),
+    ])
+    .header("content-type", "text/event-stream")
+    .chunk_delay(std::time::Duration::from_millis(100))
+    .start_with_shutdown();
+    let proxy = azure_proxy(backend.port());
+
+    let body = r#"{"messages":[{"role":"user","content":"hi"}],"stream":true}"#;
+    let raw = http_send(proxy.addr(), &json_post("/v1/chat/completions", body));
+
+    assert_eq!(parse_status(&raw), 200, "{raw}");
+    let response = parse_body(&raw);
+    assert!(response.contains(r#""content":"partial""#), "{raw}");
+    assert!(!response.contains("SSE parse error"), "{raw}");
+    assert!(!raw.ends_with("0\r\n\r\n"), "the chunked transfer must abort: {raw}");
+}

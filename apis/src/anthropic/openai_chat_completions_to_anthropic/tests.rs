@@ -896,7 +896,7 @@ async fn rejects_invalid_provider_json_with_a_downstream_502() {
         body["error"]["message"]
             .as_str()
             .unwrap()
-            .contains("invalid Anthropic response JSON")
+            .contains("check the upstream response format")
     );
     assert_eq!(
         invalid_json,

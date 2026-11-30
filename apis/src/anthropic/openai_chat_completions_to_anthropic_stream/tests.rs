@@ -242,7 +242,7 @@ async fn partial_record_limit_fails_closed_with_terminal_error() {
         FilterAction::Continue
     ));
     let output = std::str::from_utf8(body.as_ref().unwrap()).unwrap();
-    assert!(output.contains("configured streaming limit"));
+    assert!(output.contains("adjust the streaming event size limit if needed"));
     assert!(output.contains("data: [DONE]"));
 
     let mut trailing = Some(Bytes::from_static(EVENTS.as_bytes()));

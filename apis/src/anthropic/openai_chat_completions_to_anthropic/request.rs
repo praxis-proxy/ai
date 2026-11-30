@@ -156,7 +156,7 @@ fn reject_unknown_fields(object: &Map<String, Value>) -> Result<(), String> {
     ];
     if let Some(field) = object.keys().find(|key| !ALLOWED.contains(&key.as_str())) {
         return Err(format!(
-            "unsupported Chat Completions field {field:?} cannot be preserved by Anthropic Messages"
+            "unsupported Chat Completions field {field:?} cannot be preserved by Anthropic Messages. Omit that field from the request."
         ));
     }
     Ok(())
@@ -230,7 +230,7 @@ fn translate_messages(value: &Value) -> Result<(Vec<Value>, Option<String>), Str
         };
         if let Some(field) = object.keys().find(|key| !allowed.contains(&key.as_str())) {
             return Err(format!(
-                "unsupported Chat Completions message field {field:?} cannot be preserved by Anthropic Messages"
+                "unsupported Chat Completions message field {field:?} cannot be preserved by Anthropic Messages. Omit that field from the request."
             ));
         }
         match role {
@@ -248,7 +248,7 @@ fn translate_messages(value: &Value) -> Result<(Vec<Value>, Option<String>), Str
                         .iter()
                         .any(|block| block.get("type").and_then(Value::as_str) == Some("image"))
                     {
-                        return Err("image_url content is supported only in user messages".to_owned());
+                        return Err("image_url content is supported only in user messages. Move the image to a user message or replace it with text.".to_owned());
                     }
                     content.extend(blocks);
                 }
@@ -271,7 +271,11 @@ fn translate_messages(value: &Value) -> Result<(Vec<Value>, Option<String>), Str
                     json!({"role":"user","content":[{"type":"tool_result","tool_use_id":call_id,"content":result}]}),
                 );
             },
-            other => return Err(format!("unsupported Chat Completions message role {other:?}")),
+            other => {
+                return Err(format!(
+                    "unsupported Chat Completions message role {other:?}. Use `system`, `developer`, `user`, `assistant`, or `tool`."
+                ));
+            },
         }
     }
     if output.is_empty() {
@@ -305,7 +309,7 @@ fn translate_content(value: Option<&Value>) -> Result<Vec<Value>, String> {
                     Ok(json!({"type":"text","text":text}))
                 },
                 Some("image_url") => translate_image_url(object),
-                Some(kind) => Err(format!("unsupported Chat Completions content block {kind:?}")),
+                Some(kind) => Err(format!("unsupported Chat Completions content block {kind:?}. Use text or, in a user message, an `image_url` part.")),
                 None => Err("Chat Completions content block requires type".to_owned()),
             }
         })
@@ -412,7 +416,7 @@ fn translate_tool_call(value: &Value) -> Result<Value, String> {
     let call = value.as_object().ok_or("tool call must be an object")?;
     reject_nested_fields(call, &["id", "type", "function"], "tool call")?;
     if call.get("type").and_then(Value::as_str) != Some("function") {
-        return Err("only function tool calls can be translated to Anthropic Messages".to_owned());
+        return Err("only function tool calls can be translated to Anthropic Messages. Remove non-function calls from `messages[].tool_calls`.".to_owned());
     }
     let id = call
         .get("id")
@@ -451,7 +455,10 @@ fn translate_tool(value: &Value) -> Result<Value, String> {
     let tool = value.as_object().ok_or("tool must be an object")?;
     reject_nested_fields(tool, &["type", "function"], "tool")?;
     if tool.get("type").and_then(Value::as_str) != Some("function") {
-        return Err("only function tools can be translated to Anthropic Messages".to_owned());
+        return Err(
+            "only function tools can be translated to Anthropic Messages. Remove non-function entries from `tools`."
+                .to_owned(),
+        );
     }
     let function = tool
         .get("function")
@@ -484,7 +491,9 @@ fn translate_tool_choice(value: &Value) -> Result<Option<Value>, String> {
             "auto" => Ok(Some(json!({"type":"auto"}))),
             "required" => Ok(Some(json!({"type":"any"}))),
             "none" => Ok(Some(json!({"type":"none"}))),
-            other => Err(format!("unsupported tool_choice value {other:?}")),
+            other => Err(format!(
+                "unsupported tool_choice value {other:?}. Use `auto`, `none`, `required`, or a named function."
+            )),
         };
     }
     let object = value
@@ -502,7 +511,9 @@ fn translate_tool_choice(value: &Value) -> Result<Option<Value>, String> {
                 .ok_or("named tool_choice requires function.name")?;
             Ok(Some(json!({"type":"tool","name":name})))
         },
-        Some(kind) => Err(format!("unsupported tool_choice type {kind:?}")),
+        Some(kind) => Err(format!(
+            "unsupported tool_choice type {kind:?}. Use a function object with `function.name`."
+        )),
         None => Err("tool_choice function object requires type".to_owned()),
     }
 }
@@ -528,7 +539,7 @@ fn include_usage_from(object: &mut Map<String, Value>) -> Result<bool, String> {
     };
     let options = value.as_object().ok_or("stream_options must be an object")?;
     if options.keys().any(|key| key != "include_usage") {
-        return Err("unsupported stream_options field".to_owned());
+        return Err("unsupported stream_options field. Keep only `include_usage` in `stream_options`.".to_owned());
     }
     options.get("include_usage").map_or(Ok(false), |value| {
         value
@@ -549,7 +560,7 @@ fn take_string(object: &mut Map<String, Value>, key: &str) -> Result<String, Str
 fn reject_nested_fields(object: &Map<String, Value>, allowed: &[&str], context: &str) -> Result<(), String> {
     if let Some(field) = object.keys().find(|key| !allowed.contains(&key.as_str())) {
         return Err(format!(
-            "unsupported {context} field {field:?} cannot be preserved by Anthropic Messages"
+            "unsupported {context} field {field:?} cannot be preserved by Anthropic Messages. Omit that field from the request."
         ));
     }
     Ok(())

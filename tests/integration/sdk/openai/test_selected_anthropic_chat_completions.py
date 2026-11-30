@@ -398,7 +398,7 @@ def test_assistant_image_is_rejected_before_provider_contact(client: OpenAI) -> 
             max_tokens=16,
         )
     assert caught.value.status_code == 400, "unsupported or malformed images must return a client error"
-    assert "supported only in user messages" in str(caught.value), "assistant image rejection must explain the supported role"
+    assert "Move the image to a user message or replace it with text" in caught.value.response.json()["error"]["message"]
     assert not STATE.requests, "unsupported image roles must be rejected before provider contact"
 
 

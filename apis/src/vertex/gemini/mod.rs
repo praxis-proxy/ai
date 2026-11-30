@@ -234,7 +234,9 @@ impl HttpFilter for OpenaiChatCompletionsToVertexaiGeminiFilter {
         }
 
         let Some(bytes) = body.as_ref().filter(|b| !b.is_empty()) else {
-            return Ok(FilterAction::Reject(build_request_rejection("request body is empty")));
+            return Ok(FilterAction::Reject(build_request_rejection(
+                "Request body is empty. Send a Chat Completions JSON body with `model` and `messages`.",
+            )));
         };
 
         match request::transform_request(bytes, &self.config.allow_lossy_features) {
@@ -492,7 +494,7 @@ fn render_sse_frames(frames: &[crate::openai::sse::SseFrame], model: &str, state
 /// terminal response. Failed streams deliberately do not append `[DONE]`.
 fn append_stream_error_frame(output: &mut Vec<u8>) {
     let frame = wire::build_openai_error_body(
-        "upstream SSE stream ended with errors or was truncated",
+        "upstream SSE stream ended with errors or was truncated. Ask your platform administrator to check the Vertex Gemini streaming response and route requests to a compatible backend if needed.",
         "server_error",
         "server_error",
     );
@@ -539,7 +541,7 @@ fn translate_success_body(model: &str, body: &mut Option<Bytes>) -> Option<Rejec
         Err(msg) => {
             warn!(error = msg.as_str(), "failed to translate Gemini response");
             Some(build_server_error_rejection(
-                "upstream response could not be translated",
+                "upstream response could not be translated. Ask your platform administrator to check the Vertex Gemini response or route requests to a compatible backend.",
             ))
         },
     }
@@ -942,7 +944,10 @@ mod tests {
         let body_bytes = rejection.body.unwrap_or_default();
         let parsed: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
         assert_eq!(parsed["error"]["type"], "server_error");
-        assert_eq!(parsed["error"]["message"], "upstream response could not be translated");
+        assert_eq!(
+            parsed["error"]["message"],
+            "upstream response could not be translated. Ask your platform administrator to check the Vertex Gemini response or route requests to a compatible backend."
+        );
     }
 
     // --- on_response + on_response_body: SSE streaming ---
