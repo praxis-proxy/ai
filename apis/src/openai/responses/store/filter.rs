@@ -805,6 +805,19 @@ fn delete_not_found_rejection(id: &str) -> Rejection {
 // Cancel Response Helpers
 // -----------------------------------------------------------------------------
 
+/// Whether a stored response was created with background mode.
+///
+/// The OpenAI cancel contract permits cancellation only for background
+/// responses; a foreground record never legitimately carries `queued` or
+/// `in_progress`, so one in those states is rejected unchanged rather than
+/// transitioned.
+fn is_background_record(response_object: &Value) -> bool {
+    response_object
+        .get("background")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
 /// One cancel attempt: read the record, then act on its status.
 ///
 /// Returns `None` when the compare-and-set claim lost a race and the caller
@@ -821,17 +834,7 @@ async fn try_cancel_once(store: &OwnerScopedResponseStore, id: &str) -> Option<F
         .and_then(Value::as_str)
         .unwrap_or_default();
 
-    // The OpenAI contract permits cancellation only for responses created
-    // with background mode; a foreground record never legitimately carries
-    // `queued` or `in_progress`, so a non-background one in those states is
-    // rejected unchanged rather than transitioned.
-    let is_background = record
-        .response_object
-        .get("background")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-
-    match (status, is_background) {
+    match (status, is_background_record(&record.response_object)) {
         ("queued" | "in_progress", true) => try_claim_cancelled(store, id, record).await,
         ("cancelled", _) => {
             debug!(
