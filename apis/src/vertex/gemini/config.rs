@@ -131,6 +131,19 @@ mod tests {
     }
 
     #[test]
+    fn validates_lossy_feature_names() {
+        let config = serde_yaml::from_str::<VertexGeminiConfig>(
+            "project: my-project\nallow_lossy_features: [strict_json_schema]",
+        )
+        .unwrap();
+        assert_eq!(config.allow_lossy_features, [LossyFeature::StrictJsonSchema]);
+        assert!(
+            serde_yaml::from_str::<VertexGeminiConfig>("project: my-project\nallow_lossy_features: [unknown]",)
+                .is_err()
+        );
+    }
+
+    #[test]
     fn custom_region_and_body_bytes() {
         let yaml = serde_yaml::from_str::<VertexGeminiConfig>(
             r#"

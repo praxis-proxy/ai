@@ -7,6 +7,7 @@ upstream_authority: 127.0.0.1:3000
 features:
   - vertex.gemini.request.invalid_content
   - vertex.gemini.request.strict_json_schema
+  - vertex.gemini.request.malformed_strict_json_schema
   - vertex.gemini.response.text_metadata
   - vertex.gemini.response.schema_complete
 turns:
@@ -79,6 +80,34 @@ turns:
             json_schema:
               name: result
               strict: true
+              schema:
+                type: object
+    expect:
+      client_status: 400
+      client_body_kind: json
+      upstream_path: ""
+      upstream_body_kind: empty
+      client_sse_events: []
+      upstream_sse_events: []
+  - name: malformed-strict-json-schema
+    request:
+      method: POST
+      path: /v1/chat/completions
+      headers:
+        content-type:
+          - application/json
+      body:
+        kind: json
+        value:
+          model: ${MODEL}
+          messages:
+            - role: user
+              content: Return JSON.
+          response_format:
+            type: json_schema
+            json_schema:
+              name: result
+              strict: "true"
               schema:
                 type: object
     expect:
