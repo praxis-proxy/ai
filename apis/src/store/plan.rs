@@ -276,14 +276,26 @@ pub fn discover_store_declarations_permissive(
     roots: &[String],
     chains: &HashMap<&str, &[FilterEntry]>,
 ) -> Result<Vec<StoreDeclaration>, ProvisionError> {
+    #[cfg_attr(
+        not(any(feature = "openai-conversations", feature = "openai-files")),
+        expect(
+            unused_mut,
+            reason = "only the conversations and files discovery extend the declarations"
+        )
+    )]
+    let mut declarations = discover_response_declarations_permissive(roots, chains)?;
     #[cfg(feature = "openai-conversations")]
-    {
-        let mut declarations = discover_response_declarations_permissive(roots, chains)?;
-        declarations.extend(discover_conversations_declarations_permissive(roots, chains)?);
-        Ok(declarations)
-    }
-    #[cfg(not(feature = "openai-conversations"))]
-    discover_response_declarations_permissive(roots, chains)
+    declarations.extend(discover_conversations_declarations_permissive(roots, chains)?);
+    // A files catalog has no reaper policy yet.
+    #[cfg(feature = "openai-files")]
+    declarations.extend(
+        find_store_configs(roots, chains, FILES_FILTER_NAME)
+            .into_iter()
+            .filter_map(Result::ok)
+            .filter_map(|config| permissive_files_ref(&config))
+            .map(|store_ref| (store_ref, None)),
+    );
+    Ok(declarations)
 }
 
 /// Discover reaper policy bindings reachable from the selected root chains.
