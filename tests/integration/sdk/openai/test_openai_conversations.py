@@ -1407,7 +1407,11 @@ class TestOpenAIConversations:
 
     @staticmethod
     def _set_stored_status(db_path, table, response_id, status):
-        """Overwrite the stored response object's status directly in SQLite."""
+        """Overwrite the stored response object's status directly in SQLite.
+
+        Marks the record as a background response, which the OpenAI cancel
+        contract requires, alongside the requested status.
+        """
         database = sqlite3.connect(db_path)
         try:
             row = database.execute(
@@ -1416,6 +1420,7 @@ class TestOpenAIConversations:
             ).fetchone()
             assert row is not None, "the created response must be persisted"
             stored = json.loads(row[0])
+            stored["background"] = True
             stored["status"] = status
             database.execute(
                 f'UPDATE "{table}" SET response_object = ? WHERE id = ?',
