@@ -80,8 +80,8 @@ const OUTPUT_CONFIG_KEYS: [&str; 3] = ["effort", "format", "task_budget"];
     reason = "one flat flag per allowlisted LossyFeature, mirroring the config enum"
 )]
 pub(crate) struct DegradedFeatures {
-    /// A recognized `thinking` request, thinking-only `context_management`
-    /// edit, or unsigned assistant thinking block was removed.
+    /// A recognized `thinking` request or thinking-only `context_management`
+    /// edit was removed.
     pub extended_thinking: bool,
     /// A valid `cache_control` marker was removed.
     pub prompt_caching: bool,
@@ -229,8 +229,7 @@ fn normalize_nullable_tool_cache_control(body: &mut Map<String, Value>) {
 /// Validates the `thinking` request and any `context_management` before
 /// removing them. A malformed `thinking` shape, or a `context_management` that
 /// carries anything other than thinking-only edits, is rejected with a specific
-/// 400 so unrepresentable intent never reaches the backend silently. Drops
-/// replayed unsigned assistant thinking blocks produced by Chat translation.
+/// 400 so unrepresentable intent never reaches the backend silently.
 fn degrade_extended_thinking(body: &mut Map<String, Value>) -> Result<bool, String> {
     let mut degraded = false;
 
@@ -258,36 +257,7 @@ fn degrade_extended_thinking(body: &mut Map<String, Value>) -> Result<bool, Stri
         degraded |= count > 0;
     }
 
-    degraded |= strip_unsigned_assistant_thinking(body);
     Ok(degraded)
-}
-
-/// Remove only the thinking block shape emitted by the response translators.
-/// Signed, redacted, and malformed blocks remain for strict validation.
-fn strip_unsigned_assistant_thinking(body: &mut Map<String, Value>) -> bool {
-    let Some(Value::Array(messages)) = body.get_mut("messages") else {
-        return false;
-    };
-
-    let mut degraded = false;
-    for message in messages {
-        if message.get("role").and_then(Value::as_str) != Some("assistant") {
-            continue;
-        }
-        let Some(Value::Array(blocks)) = message.get_mut("content") else {
-            continue;
-        };
-        let original_len = blocks.len();
-        blocks.retain(|block| {
-            let unsigned_thinking = block.get("type").and_then(Value::as_str) == Some("thinking")
-                && block.get("signature").and_then(Value::as_str) == Some("")
-                && block.get("thinking").is_some_and(Value::is_string)
-                && has_only_keys(block, &["type", "thinking", "signature"]);
-            !unsigned_thinking
-        });
-        degraded |= blocks.len() != original_len;
-    }
-    degraded
 }
 
 /// Whether a `thinking` request is a shape the translator recognizes.
@@ -1018,6 +988,11 @@ fn validate_content_blocks(blocks: &[Value], role: &str) -> Result<(), String> {
                     return Err("image block has an unsupported `source`".to_owned());
                 }
             },
+            Some("thinking")
+                if role == "assistant"
+                    && block.get("signature").and_then(Value::as_str) == Some("")
+                    && block.get("thinking").is_some_and(Value::is_string)
+                    && has_only_keys(block, &["type", "thinking", "signature"]) => {},
             Some("tool_use") if role == "assistant" => {
                 // The converter serializes any present JSON input as arguments;
                 // an absent input retains its established empty-object default.
@@ -1532,6 +1507,7 @@ fn flush_deferred_parts(messages: &mut Vec<Value>, deferred_parts: &mut Vec<Valu
 fn convert_content_blocks(messages: &mut Vec<Value>, role: &str, blocks: Vec<Value>, deferred_parts: &mut Vec<Value>) {
     let mut content_parts = Vec::new();
     let mut tool_calls = Vec::new();
+    let mut reasoning: Option<String> = None;
     // Once a `tool_result` block has been seen, ordinary parts can no longer
     // be emitted in place: they would overtake the deferred images and could
     // split the tool-reply group, so they join `deferred_parts` instead.
@@ -1547,6 +1523,13 @@ fn convert_content_blocks(messages: &mut Vec<Value>, role: &str, blocks: Vec<Val
             after_tool_result = true;
             flush_content_parts(messages, &mut content_parts, role);
             convert_tool_result_block(block, messages, deferred_parts);
+        } else if block_type == "thinking" {
+            if let Some(text) = take_string(&mut block, "thinking") {
+                match &mut reasoning {
+                    Some(reasoning) => reasoning.push_str(&text),
+                    None => reasoning = Some(text),
+                }
+            }
         } else {
             let parts = if after_tool_result {
                 &mut *deferred_parts
@@ -1557,7 +1540,16 @@ fn convert_content_blocks(messages: &mut Vec<Value>, role: &str, blocks: Vec<Val
         }
     }
 
+    let message_index = messages.len();
     finalize_content_blocks(messages, role, &mut content_parts, tool_calls);
+    if let Some(reasoning) = reasoning {
+        if messages.len() == message_index {
+            messages.push(text_message(role.to_owned(), String::new()));
+        }
+        if let Some(message) = messages.get_mut(message_index) {
+            message["reasoning"] = Value::String(reasoning);
+        }
+    }
 }
 
 /// Process a single non-`tool_result` content block within a message.
@@ -1573,9 +1565,6 @@ fn convert_single_block(
         "search_result" => convert_search_result_block(block, content_parts),
         "document" => convert_document_block(block, content_parts),
         "tool_use" => convert_tool_use_block(block, tool_calls),
-        "thinking" | "redacted_thinking" => {
-            warn!(block_type, "dropping unsupported Anthropic content block");
-        },
         _ => {
             warn!(block_type, "dropping unknown Anthropic content block type");
         },
@@ -3616,14 +3605,36 @@ mod tests {
     }
 
     #[test]
-    fn thinking_block_is_rejected() {
-        let body = br#"{"model":"claude-opus-4-8","max_tokens":1024,"messages":[{"role":"assistant","content":[{"type":"thinking","signature":"","thinking":"Let me think..."}]}]}"#;
-        let error = transform_bytes(body).unwrap_err();
-        assert!(error.contains("thinking"), "{error}");
+    fn unsigned_thinking_replay_preserves_assistant_turns_and_tool_calls() {
+        let body = br#"{"model":"claude-opus-4-8","max_tokens":1024,"messages":[
+            {"role":"user","content":"Look up the answer."},
+            {"role":"assistant","content":[
+                {"type":"thinking","signature":"","thinking":"Use lookup."},
+                {"type":"text","text":"Checking."},
+                {"type":"tool_use","id":"call_1","name":"lookup","input":{}}
+            ]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":"4"}]},
+            {"role":"assistant","content":[{"type":"thinking","signature":"","thinking":"More reasoning."}]},
+            {"role":"user","content":"Continue."}
+        ]}"#;
+        let (translated, degraded) =
+            degrade(serde_json::from_slice(body).unwrap(), LossyFeatureAllowlist::default()).unwrap();
+        assert!(!degraded.extended_thinking);
+        assert_eq!(
+            translated["messages"],
+            json!([
+                {"role":"user","content":"Look up the answer."},
+                {"role":"assistant","reasoning":"Use lookup.","content":"Checking.",
+                 "tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},
+                {"role":"tool","tool_call_id":"call_1","content":"4"},
+                {"role":"assistant","reasoning":"More reasoning.","content":""},
+                {"role":"user","content":"Continue."}
+            ])
+        );
     }
 
     #[test]
-    fn thinking_degradation_rejects_blocks_outside_the_translated_shape() {
+    fn thinking_replay_rejects_blocks_outside_the_translated_shape() {
         for (role, block) in [
             ("assistant", json!({"type":"thinking","thinking":"a"})),
             (
@@ -3639,7 +3650,7 @@ mod tests {
             ("user", json!({"type":"thinking","thinking":"a","signature":""})),
         ] {
             let body = json!({"messages": [{"role": role, "content": [block]}]});
-            let error = degrade(body, THINK).unwrap_err();
+            let error = transform_bytes(&serde_json::to_vec(&body).unwrap()).unwrap_err();
             assert!(error.contains("thinking"), "{error}");
         }
     }

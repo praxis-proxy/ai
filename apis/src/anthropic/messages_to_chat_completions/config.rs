@@ -31,7 +31,7 @@ const DEFAULT_MAX_BODY_BYTES: usize = 1_048_576; // 1 MiB
 #[serde(rename_all = "snake_case")]
 pub(crate) enum LossyFeature {
     /// Removes the `thinking` request field, thinking-only `context_management`
-    /// edits, and replayed assistant `thinking` blocks with an empty signature.
+    /// edits.
     ExtendedThinking,
 
     /// Anthropic prompt caching: `cache_control` markers on system, message,
@@ -64,7 +64,7 @@ pub(crate) enum LossyFeature {
     reason = "one flat flag per LossyFeature, mirroring the config enum"
 )]
 pub(crate) struct LossyFeatureAllowlist {
-    /// Degrade Anthropic extended-thinking controls and unsigned thinking history.
+    /// Degrade Anthropic extended-thinking controls.
     pub extended_thinking: bool,
     /// Degrade Anthropic prompt caching (`cache_control`).
     pub prompt_caching: bool,

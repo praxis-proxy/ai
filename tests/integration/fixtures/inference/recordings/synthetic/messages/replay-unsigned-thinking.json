@@ -57,7 +57,7 @@
                   "content": [
                     {
                       "content": "4",
-                      "tool_use_id": "call_lookup",
+                      "tool_use_id": "call_recorded_0001",
                       "type": "tool_result"
                     }
                   ],
@@ -128,6 +128,7 @@
                   "role": "user"
                 },
                 {
+                  "reasoning": "I need the lookup tool.",
                   "role": "assistant",
                   "tool_calls": [
                     {

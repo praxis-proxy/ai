@@ -1,8 +1,8 @@
 version: 1
 id: messages/replay-unsigned-thinking
-description: Replayed unsigned assistant thinking is degraded while the tool call and result reach Chat Completions.
+description: Replayed unsigned assistant thinking and its tool exchange reach Chat Completions.
 protocol: anthropic_messages
-example_config: anthropic/messages-to-openai-degrade-fixture.yaml
+example_config: anthropic/messages-to-openai.yaml
 upstream_authority: 127.0.0.1:8000
 features:
   - messages.request.replay_unsigned_thinking

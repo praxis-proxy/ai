@@ -138,9 +138,11 @@ const DEGRADED_FEATURES_HEADER: &str = "x-degraded-features";
 /// removes `cache_control` markers (prompt and tool content are preserved, but
 /// explicit cache breakpoints are not honored, so cost and latency may differ).
 /// `extended_thinking` removes `thinking` request controls, thinking-only
-/// `context_management` edits, and replayed assistant `thinking` blocks with
-/// the empty signature used by this translator. Upstream reasoning can still
-/// appear in replies. Signed and redacted thinking blocks receive a 400.
+/// `context_management` edits. Translated upstream reasoning appears as an
+/// assistant `thinking` block with an empty signature. Clients can replay
+/// this shape on any translated route. It maps to assistant `reasoning` for
+/// Chat backends that support the field. Signed and redacted thinking blocks
+/// receive a 400.
 /// `mid_conversation_system` folds each eligible text-only `system` message
 /// with exactly `role` and `content` fields that appears after the first
 /// non-system turn into the single leading system message; other message or
