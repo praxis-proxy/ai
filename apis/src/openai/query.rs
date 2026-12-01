@@ -22,6 +22,7 @@ pub(crate) fn decode_query_component_strict(value: &str) -> Result<Cow<'_, str>,
 }
 
 /// Decode a URI path parameter the same way clients encode path segments.
+#[cfg(any(feature = "openai-conversations", feature = "openai-files"))]
 pub(crate) fn decode_path_segment<'a>(kind: &str, value: &'a str) -> Result<Cow<'a, str>, String> {
     percent_decode_str(value)
         .decode_utf8()
