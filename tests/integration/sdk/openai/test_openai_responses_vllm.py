@@ -3004,7 +3004,7 @@ class TestOpenAIResponsesVLLM:
             other_owner_openai_client.responses.input_items.list(response.id)
         with pytest.raises(NotFoundError):
             other_owner_openai_client.responses.delete(response.id)
-        with pytest.raises(BadRequestError):
+        with pytest.raises(NotFoundError):
             other_owner_openai_client.responses.create(
                 model=VLLM_MODEL,
                 input="This must not use another owner's state.",
@@ -3181,14 +3181,14 @@ class TestOpenAIResponsesVLLM:
         assert exc_info.value.status_code == 404, "deleting a missing response must return 404"
 
     def test_invalid_previous_response_id_is_rejected(self, openai_client):
-        with pytest.raises(BadRequestError) as exc_info:
+        with pytest.raises(NotFoundError) as exc_info:
             openai_client.responses.create(
                 model=VLLM_MODEL,
                 input="This request must not reach vLLM.",
                 previous_response_id="resp_missing_sdk_integration",
                 store=True,
             )
-        assert exc_info.value.status_code == 400, "unknown previous_response_id must return 400"
+        assert exc_info.value.status_code == 404, "unknown previous_response_id must return 404"
         assert "resp_missing_sdk_integration" in str(exc_info.value), "error must name the missing previous_response_id"
 
     def test_streaming_validation_failure_returns_json_not_sse(self, openai_client):
@@ -3198,7 +3198,7 @@ class TestOpenAIResponsesVLLM:
         stream -- even when the caller set ``stream: true``.
 
         OpenAI raises the typed error from the JSON body before opening the
-        stream, so the official client surfaces this as a ``BadRequestError``
+        stream, so the official client surfaces this as a ``NotFoundError``
         rather than a live event stream. Praxis matches that transport: locally
         generated pre-commitment rejections always use ``application/json``.
         This is the streaming sibling of
@@ -3208,7 +3208,7 @@ class TestOpenAIResponsesVLLM:
         """
         # The official SDK surfaces the pre-stream failure as a typed error, not
         # a stream object -- proving it parsed a JSON error body, not an SSE one.
-        with pytest.raises(BadRequestError) as exc_info:
+        with pytest.raises(NotFoundError) as exc_info:
             openai_client.responses.create(
                 model=VLLM_MODEL,
                 input="This request must not reach vLLM.",
@@ -3216,7 +3216,7 @@ class TestOpenAIResponsesVLLM:
                 stream=True,
                 store=True,
             )
-        assert exc_info.value.status_code == 400, "stream:true rejection must return 400"
+        assert exc_info.value.status_code == 404, "stream:true rejection must return 404"
         assert "resp_missing_sdk_integration" in str(exc_info.value), "error must name the missing previous_response_id"
 
         # Assert the wire shape precisely: a stream:true rejection must be an
@@ -3233,7 +3233,7 @@ class TestOpenAIResponsesVLLM:
             },
             timeout=10,
         )
-        assert raw.status_code == 400, "stream:true pre-stream rejection must return 400"
+        assert raw.status_code == 404, "stream:true pre-stream rejection must return 404"
         content_type = raw.headers.get("content-type", "")
         assert content_type.startswith("application/json"), (
             "a stream:true pre-stream rejection must use application/json, not "
@@ -3425,7 +3425,7 @@ class TestOpenAIResponsesVLLM:
                 max_retries=0,
             )
             try:
-                with pytest.raises(BadRequestError):
+                with pytest.raises(NotFoundError):
                     foreign_client.responses.create(
                         model="sdk-conversation-stream",
                         input="foreign turn",
@@ -4608,14 +4608,14 @@ class TestOpenAIResponsesVLLM:
             openai_client.conversations.delete(conversation.id)
 
     def test_nonexistent_conversation_is_rejected(self, openai_client):
-        with pytest.raises(BadRequestError) as exc_info:
+        with pytest.raises(NotFoundError) as exc_info:
             openai_client.responses.create(
                 model=VLLM_MODEL,
                 input="This request must not reach vLLM.",
                 conversation="conv_00000000000000000000000000000000",
                 store=True,
             )
-        assert exc_info.value.status_code == 400, "unknown conversation must return 400"
+        assert exc_info.value.status_code == 404, "unknown conversation must return 404"
         assert "conv_00000000000000000000000000000000" in str(exc_info.value), "error must name the missing conversation id"
 
     def test_streaming_rehydrated_response_echoes_previous_response_id(

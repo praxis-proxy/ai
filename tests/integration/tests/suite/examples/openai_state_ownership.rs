@@ -154,7 +154,7 @@ async fn responses_lifecycle_is_scoped_to_the_exact_owner() {
         proxy.addr(),
         &request("POST", "/v1/responses", Some(continuation), &[&bob]),
     );
-    assert_eq!(parse_status(&raw), 400, "foreign continuation must not rehydrate state");
+    assert_eq!(parse_status(&raw), 404, "foreign continuation must not rehydrate state");
     let raw = http_send(
         proxy.addr(),
         &request("POST", "/v1/responses", Some(continuation), &[&alice]),
@@ -237,7 +237,7 @@ async fn conversation_lifecycle_rehydration_and_append_are_owner_scoped() {
         proxy.addr(),
         &request("POST", "/v1/responses", Some(&response_request), &[&bob]),
     );
-    assert_eq!(parse_status(&raw), 400, "foreign conversation must not rehydrate");
+    assert_eq!(parse_status(&raw), 404, "foreign conversation must not rehydrate");
     let raw = http_send(
         proxy.addr(),
         &request("POST", "/v1/responses", Some(&response_request), &[&alice]),

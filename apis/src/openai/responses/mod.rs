@@ -695,13 +695,14 @@ fn promote_boolean_results(
 /// persisted history, but `OpenResponses` backends do not accept them in a
 /// subsequent request, so they are excluded.
 ///
-/// Client-owned typed tool items (`custom_tool_call`/`custom_tool_call_output`)
+/// Client-owned typed tool items (`custom_tool_call`/`custom_tool_call_output`,
+/// `shell_call`/`shell_call_output`, `tool_search_call`/`tool_search_output`)
 /// are preserved even though a function-only `OpenResponses` backend does not
 /// accept them raw: when a client-tool-compatibility adapter is configured it
 /// lowers them to `function_call`/`function_call_output` before they reach the
 /// backend, and dropping them during replay would silently lose prior client-tool
-/// execution context on stored continuations (#1764). Only items the configured
-/// adapter can lower are kept.
+/// execution context on stored continuations (#1764, #2048). Only items the
+/// configured adapter can lower are kept.
 ///
 /// This is the single source of truth for both replay paths: the rehydrate
 /// shared fast path ([`rehydrate::replay_messages_from_stored`]) and the owning
@@ -720,6 +721,10 @@ pub(crate) fn is_canonical_openresponses_replay_type(item: &serde_json::Value) -
                 | "function_call_output"
                 | "custom_tool_call"
                 | "custom_tool_call_output"
+                | "shell_call"
+                | "shell_call_output"
+                | "tool_search_call"
+                | "tool_search_output"
         )
     )
 }

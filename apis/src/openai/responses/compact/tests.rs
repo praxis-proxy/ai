@@ -2113,13 +2113,32 @@ fn compaction_item_round_trips_through_canonical_replay() {
 
 #[test]
 fn client_owned_custom_tool_items_round_trip_through_canonical_replay() {
-    // Client-owned custom call/output items are preserved for a downstream
-    // client-tool-compat adapter to lower, while hosted items stay excluded (#1764).
+    // Client-owned typed tool items are preserved for a downstream
+    // client-tool-compat adapter to lower, while hosted items stay excluded
+    // (#1764, #2048).
     use crate::openai::responses::canonical_openresponses_replay_item;
     let call = json!({"type": "custom_tool_call", "call_id": "call_history", "name": "do_work", "input": "Prior"});
     let output = json!({"type": "custom_tool_call_output", "call_id": "call_history", "output": "sentinel"});
     assert_eq!(canonical_openresponses_replay_item(&call).as_ref(), Some(&call));
     assert_eq!(canonical_openresponses_replay_item(&output).as_ref(), Some(&output));
+
+    let shell =
+        json!({"type": "shell_call", "call_id": "call_sh", "command": ["ls"], "environment": {"type": "local"}});
+    let shell_out = json!({"type": "shell_call_output", "call_id": "call_sh", "output": "file.txt"});
+    assert_eq!(canonical_openresponses_replay_item(&shell).as_ref(), Some(&shell));
+    assert_eq!(
+        canonical_openresponses_replay_item(&shell_out).as_ref(),
+        Some(&shell_out)
+    );
+
+    let search = json!({"type": "tool_search_call", "call_id": "call_ts", "query": "weather", "execution": "client"});
+    let search_out = json!({"type": "tool_search_output", "call_id": "call_ts", "tools": []});
+    assert_eq!(canonical_openresponses_replay_item(&search).as_ref(), Some(&search));
+    assert_eq!(
+        canonical_openresponses_replay_item(&search_out).as_ref(),
+        Some(&search_out)
+    );
+
     let hosted = json!({"type": "web_search_call", "id": "ws_1", "status": "completed"});
     assert!(
         canonical_openresponses_replay_item(&hosted).is_none(),

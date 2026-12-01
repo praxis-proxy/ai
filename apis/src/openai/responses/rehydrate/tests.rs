@@ -1057,7 +1057,7 @@ async fn conformance_responses_rejects_when_previous_response_not_found() {
 
     let action = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap();
     match action {
-        FilterAction::Reject(r) => assert_eq!(r.status, 400, "should reject with 400"),
+        FilterAction::Reject(r) => assert_eq!(r.status, 404, "should reject with 404"),
         other => panic!("expected Reject, got {other:?}"),
     }
     println!("PRAXIS_CONFORMANCE_OK responses rehydration_missing");
@@ -1085,7 +1085,7 @@ async fn conformance_responses_body_first_previous_response_lookup_is_exact_owne
         FilterAction::Reject(rejection) => rejection,
         other => panic!("expected wrong-owner rejection, got {other:?}"),
     };
-    assert_eq!(rejection.status, 400, "wrong-owner response must look absent");
+    assert_eq!(rejection.status, 404, "wrong-owner response must look absent");
     assert!(wrong_ctx.extensions.get::<ResponsesState>().is_none());
 
     let mut owner_ctx = crate::test_utils::make_filter_context(&req);
@@ -1907,6 +1907,39 @@ fn replay_preserves_client_owned_custom_tool_history_without_cloning() {
 }
 
 #[test]
+fn replay_preserves_client_owned_shell_and_tool_search_history() {
+    let persisted = MessageHistory::from(vec![
+        json!({"type": "message", "role": "user", "content": "Previous turn"}),
+        json!({"type": "shell_call", "call_id": "call_shell", "command": ["ls"], "environment": {"type": "local"}}),
+        json!({"type": "shell_call_output", "call_id": "call_shell", "output": "file.txt"}),
+        json!({"type": "tool_search_call", "call_id": "call_search", "query": "weather", "execution": "client"}),
+        json!({"type": "tool_search_output", "call_id": "call_search", "tools": []}),
+        json!({"type": "web_search_call", "id": "ws_1", "status": "completed"}),
+        json!({"type": "file_search_call", "id": "fs_1", "status": "completed"}),
+    ]);
+
+    let replay = replay_messages_from_stored(&persisted);
+
+    assert_eq!(replay.len(), 5, "hosted items excluded, client-owned kept: {replay:?}");
+    assert_eq!(replay[1]["type"], "shell_call");
+    assert_eq!(replay[2]["type"], "shell_call_output");
+    assert_eq!(replay[3]["type"], "tool_search_call");
+    assert_eq!(replay[4]["type"], "tool_search_output");
+    assert!(
+        replay
+            .iter()
+            .all(|item| !matches!(item["type"].as_str(), Some("web_search_call" | "file_search_call"))),
+        "hosted output items must not replay as request input: {replay:?}"
+    );
+    for index in 0..replay.len() {
+        assert!(
+            replay.shares_item_with(index, &persisted, index),
+            "client-owned item {index} must replay via the shared fast path, not a clone"
+        );
+    }
+}
+
+#[test]
 fn replay_canonicalizes_defaulted_item_types_and_excludes_unknown_items() {
     let stored = vec![
         json!({"id":"item-1"}),
@@ -2391,7 +2424,7 @@ async fn rejects_when_conversation_not_found() {
 
     let action = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap();
     match action {
-        FilterAction::Reject(r) => assert_eq!(r.status, 400, "missing conversation should reject with 400"),
+        FilterAction::Reject(r) => assert_eq!(r.status, 404, "missing conversation should reject with 404"),
         other => panic!("expected Reject, got {other:?}"),
     }
 }
@@ -2414,7 +2447,7 @@ async fn tenant_mismatch_rejects_conversation() {
     let action = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap();
     match action {
         FilterAction::Reject(r) => assert_eq!(
-            r.status, 400,
+            r.status, 404,
             "conversation stored under different tenant should not be found"
         ),
         other => panic!("expected Reject for tenant mismatch, got {other:?}"),
@@ -2446,7 +2479,7 @@ async fn same_tenant_different_owner_rejects_conversation() {
     let action = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap();
     match action {
         FilterAction::Reject(rejection) => assert_eq!(
-            rejection.status, 400,
+            rejection.status, 404,
             "conversation stored under another subject must not be found"
         ),
         other => panic!("expected Reject for owner mismatch, got {other:?}"),
