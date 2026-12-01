@@ -56,9 +56,8 @@ const MCP_CONNECTOR_UNSUPPORTED: &str = "the MCP connector (`mcp_servers` and `m
 
 /// Anthropic Messages fields without a Chat Completions equivalent.
 ///
-/// The translated response cannot carry thinking blocks, `context_management`
-/// can edit them, and a top-level `cache_control` applies a cache marker Chat
-/// Completions has no concept of. Non-null values are rejected before
+/// Chat Completions has no equivalent for Anthropic thinking controls,
+/// context edits, or top-level cache markers. Non-null values are rejected before
 /// conversion; null values have no effect and are removed. Allowlisted lossy
 /// features ([`degrade_extended_thinking`], [`degrade_prompt_caching`]) strip
 /// their markers first, so a value only reaches this rejection when it was not
@@ -989,6 +988,11 @@ fn validate_content_blocks(blocks: &[Value], role: &str) -> Result<(), String> {
                     return Err("image block has an unsupported `source`".to_owned());
                 }
             },
+            Some("thinking")
+                if role == "assistant"
+                    && block.get("signature").and_then(Value::as_str) == Some("")
+                    && block.get("thinking").is_some_and(Value::is_string)
+                    && has_only_keys(block, &["type", "thinking", "signature"]) => {},
             Some("tool_use") if role == "assistant" => {
                 // The converter serializes any present JSON input as arguments;
                 // an absent input retains its established empty-object default.
@@ -1503,6 +1507,7 @@ fn flush_deferred_parts(messages: &mut Vec<Value>, deferred_parts: &mut Vec<Valu
 fn convert_content_blocks(messages: &mut Vec<Value>, role: &str, blocks: Vec<Value>, deferred_parts: &mut Vec<Value>) {
     let mut content_parts = Vec::new();
     let mut tool_calls = Vec::new();
+    let mut reasoning: Option<String> = None;
     // Once a `tool_result` block has been seen, ordinary parts can no longer
     // be emitted in place: they would overtake the deferred images and could
     // split the tool-reply group, so they join `deferred_parts` instead.
@@ -1518,6 +1523,8 @@ fn convert_content_blocks(messages: &mut Vec<Value>, role: &str, blocks: Vec<Val
             after_tool_result = true;
             flush_content_parts(messages, &mut content_parts, role);
             convert_tool_result_block(block, messages, deferred_parts);
+        } else if block_type == "thinking" {
+            append_reasoning(&mut reasoning, block);
         } else {
             let parts = if after_tool_result {
                 &mut *deferred_parts
@@ -1528,7 +1535,17 @@ fn convert_content_blocks(messages: &mut Vec<Value>, role: &str, blocks: Vec<Val
         }
     }
 
-    finalize_content_blocks(messages, role, &mut content_parts, tool_calls);
+    finalize_content_blocks(messages, role, &mut content_parts, tool_calls, reasoning);
+}
+
+/// Accumulate unsigned assistant thinking in encounter order.
+fn append_reasoning(reasoning: &mut Option<String>, mut block: Map<String, Value>) {
+    if let Some(text) = take_string(&mut block, "thinking") {
+        match reasoning {
+            Some(reasoning) => reasoning.push_str(&text),
+            None => *reasoning = Some(text),
+        }
+    }
 }
 
 /// Process a single non-`tool_result` content block within a message.
@@ -1544,9 +1561,6 @@ fn convert_single_block(
         "search_result" => convert_search_result_block(block, content_parts),
         "document" => convert_document_block(block, content_parts),
         "tool_use" => convert_tool_use_block(block, tool_calls),
-        "thinking" | "redacted_thinking" => {
-            warn!(block_type, "dropping unsupported Anthropic content block");
-        },
         _ => {
             warn!(block_type, "dropping unknown Anthropic content block type");
         },
@@ -1662,7 +1676,9 @@ fn finalize_content_blocks(
     role: &str,
     content_parts: &mut Vec<Value>,
     tool_calls: Vec<Value>,
+    reasoning: Option<String>,
 ) {
+    let message_index = messages.len();
     if role == "assistant" && !tool_calls.is_empty() {
         let mut msg = Map::new();
         msg.insert("role".to_owned(), Value::String("assistant".to_owned()));
@@ -1673,6 +1689,15 @@ fn finalize_content_blocks(
         messages.push(Value::Object(msg));
     } else {
         flush_content_parts(messages, content_parts, role);
+    }
+
+    if let Some(reasoning) = reasoning {
+        if messages.len() == message_index {
+            messages.push(text_message(role.to_owned(), String::new()));
+        }
+        if let Some(message) = messages.get_mut(message_index) {
+            message["reasoning"] = Value::String(reasoning);
+        }
     }
 }
 
@@ -3587,10 +3612,54 @@ mod tests {
     }
 
     #[test]
-    fn thinking_block_is_rejected() {
-        let body = br#"{"model":"claude-opus-4-8","max_tokens":1024,"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"Let me think..."}]}]}"#;
-        let error = transform_bytes(body).unwrap_err();
-        assert!(error.contains("thinking"), "{error}");
+    fn unsigned_thinking_replay_preserves_assistant_turns_and_tool_calls() {
+        let body = br#"{"model":"claude-opus-4-8","max_tokens":1024,"messages":[
+            {"role":"user","content":"Look up the answer."},
+            {"role":"assistant","content":[
+                {"type":"thinking","signature":"","thinking":"Use lookup."},
+                {"type":"text","text":"Checking."},
+                {"type":"tool_use","id":"call_1","name":"lookup","input":{}}
+            ]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":"4"}]},
+            {"role":"assistant","content":[{"type":"thinking","signature":"","thinking":"More reasoning."}]},
+            {"role":"user","content":"Continue."}
+        ]}"#;
+        let (translated, degraded) =
+            degrade(serde_json::from_slice(body).unwrap(), LossyFeatureAllowlist::default()).unwrap();
+        assert!(!degraded.extended_thinking);
+        assert_eq!(
+            translated["messages"],
+            json!([
+                {"role":"user","content":"Look up the answer."},
+                {"role":"assistant","reasoning":"Use lookup.","content":"Checking.",
+                 "tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},
+                {"role":"tool","tool_call_id":"call_1","content":"4"},
+                {"role":"assistant","reasoning":"More reasoning.","content":""},
+                {"role":"user","content":"Continue."}
+            ])
+        );
+    }
+
+    #[test]
+    fn thinking_replay_rejects_blocks_outside_the_translated_shape() {
+        for (role, block) in [
+            ("assistant", json!({"type":"thinking","thinking":"a"})),
+            (
+                "assistant",
+                json!({"type":"thinking","thinking":"a","signature":"native"}),
+            ),
+            ("assistant", json!({"type":"thinking","thinking":42,"signature":""})),
+            (
+                "assistant",
+                json!({"type":"thinking","thinking":"a","signature":"","extra":true}),
+            ),
+            ("assistant", json!({"type":"redacted_thinking","data":"opaque"})),
+            ("user", json!({"type":"thinking","thinking":"a","signature":""})),
+        ] {
+            let body = json!({"messages": [{"role": role, "content": [block]}]});
+            let error = transform_bytes(&serde_json::to_vec(&body).unwrap()).unwrap_err();
+            assert!(error.contains("thinking"), "{error}");
+        }
     }
 
     #[test]
