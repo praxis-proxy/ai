@@ -950,6 +950,19 @@ fn config_validates_forward_headers() {
 }
 
 #[test]
+fn config_broker_path_connector_requires_outbound_chain() {
+    let without = serde_yaml::from_str::<McpConnectorConfig>("connectors: [{id: tools, broker_path: /mcp}]").unwrap();
+    let error = build_config(without).unwrap_err().to_string();
+    assert!(error.contains("requires an outbound_chain"), "{error}");
+
+    let with = serde_yaml::from_str::<McpConnectorConfig>(
+        "connectors: [{id: tools, broker_path: /mcp}]\noutbound_chain: {name: c, filters: []}",
+    )
+    .unwrap();
+    assert!(build_config(with).is_ok());
+}
+
+#[test]
 fn config_rejects_unknown_fields() {
     let result = serde_yaml::from_str::<McpConnectorConfig>("unknown_field: true");
     assert!(result.is_err(), "should reject unknown fields");

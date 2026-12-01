@@ -130,7 +130,9 @@ pub(crate) struct McpConnectorConfig {
     /// `filter_chains` entry. A named chain must start with an unconditional
     /// `openai_mcp_streaming_selector`. The connector supplies the selector for
     /// inline or omitted chains.
-    /// The transport stages and validates the destination before the exchange.
+    /// The transport stages and validates the destination before the exchange,
+    /// except for a `broker_path` connector: the chain's `mcp` broker and
+    /// `load_balancer` select its destination.
     /// Private upstreams are governed by the global insecure options.
     #[serde(default)]
     pub outbound_chain: Option<ChainRef>,
@@ -281,7 +283,10 @@ pub(crate) fn build_config(mut cfg: McpConnectorConfig) -> Result<McpConnectorCo
     if cfg.max_tools == 0 {
         return Err("openai_mcp_connector: max_tools must be greater than 0".into());
     }
-    validate_connectors("openai_mcp_connector", &cfg.connectors)?;
+    validate_connectors("openai_mcp_connector", &cfg.connectors, true)?;
+    if cfg.outbound_chain.is_none() && cfg.connectors.iter().any(|c| c.broker_path.is_some()) {
+        return Err("openai_mcp_connector: a broker_path connector requires an outbound_chain whose mcp broker serves that path".into());
+    }
     if cfg.call_timeout_ms == 0 {
         return Err("openai_mcp_connector: call_timeout_ms must be greater than 0".into());
     }

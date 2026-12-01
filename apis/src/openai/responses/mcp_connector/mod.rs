@@ -299,6 +299,10 @@ pub struct McpConnectorFilter {
     /// Connector ID to server URL mapping.
     pub(super) connectors: HashMap<String, url::Url>,
 
+    /// Connectors served by the `mcp` broker in the outbound chain. Their
+    /// exchanges are dialed by the chain, never by URL.
+    pub(super) broker_connectors: Arc<HashSet<String>>,
+
     /// Whether client-selected direct MCP `server_url` entries are rejected.
     pub(super) require_connector: bool,
 
@@ -404,7 +408,8 @@ impl McpConnectorFilter {
             .connectors
             .iter()
             .map(|c| {
-                let url = url::Url::parse(&c.server_url)
+                let url = c
+                    .target_url()
                     .map_err(|e| FilterError::from(format!("openai_mcp_connector: connector \"{}\": {e}", c.id)))?;
                 Ok((c.id.clone(), url))
             })
@@ -414,8 +419,15 @@ impl McpConnectorFilter {
             .iter()
             .map(|c| (c.id.clone(), c.tool_policy.snapshot()))
             .collect();
+        let broker_connectors = validated
+            .connectors
+            .iter()
+            .filter(|c| c.broker_path.is_some())
+            .map(|c| c.id.clone())
+            .collect::<HashSet<String>>();
         Ok(Box::new(Self {
             connectors,
+            broker_connectors: Arc::new(broker_connectors),
             connector_tool_policies,
             require_connector: validated.require_connector,
             admission_policy: validated.tool_admission.snapshot(),
@@ -1370,7 +1382,9 @@ impl HttpFilter for McpConnectorFilter {
         // discovery and `tools/call` execution dial through it. Fail closed if the
         // pipeline exposes no shared sub-request client: an MCP callout cannot dial
         // without it, so reject rather than silently skip MCP work.
-        let Some(callout) = mcp_client::McpCallout::from_context(ctx, Arc::clone(&self.outbound_pipeline)) else {
+        let Some(callout) = mcp_client::McpCallout::from_context(ctx, Arc::clone(&self.outbound_pipeline))
+            .map(|callout| callout.with_broker_connectors(Arc::clone(&self.broker_connectors)))
+        else {
             return Ok(Self::no_subrequest_client_action());
         };
 

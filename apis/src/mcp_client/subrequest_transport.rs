@@ -19,7 +19,8 @@
 //! adapter.
 
 use std::{
-    collections::HashMap,
+    borrow::Cow,
+    collections::{HashMap, HashSet},
     net::SocketAddr,
     sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
@@ -201,7 +202,47 @@ pub(crate) enum TransportSignal {
     TargetRejected,
 }
 
-/// Replaceable transport-error slot for a reusable rmcp session.
+/// Response limits one `tools/call` applies to its session's exchanges.
+///
+/// A reusable session installs the limits of each call it serves, so a session
+/// opened under one round's limits never applies them to a later call.
+#[derive(Clone, Copy)]
+pub(crate) struct McpCallLimits {
+    /// Wire byte ceiling for a `tools/call` response and each GET SSE event.
+    tool_result_bytes: usize,
+    /// Cumulative wire-byte ceiling for a server-initiated GET SSE stream.
+    stream_cumulative_cap: usize,
+    /// Wire and preparse ceilings reserved by the Responses budget, if any.
+    budgeted: Option<McpBudgetedCallLimits>,
+}
+
+impl McpCallLimits {
+    /// Limits for a call whose result may retain `max_result_bytes`, narrowed
+    /// to `budgeted` when the Responses owner reserved one.
+    ///
+    /// The `tools/call` ceiling is expanded for worst-case JSON string escaping.
+    pub(crate) fn for_tool(max_result_bytes: usize, budgeted: Option<McpBudgetedCallLimits>) -> Self {
+        let wire = tool_result_wire_cap(max_result_bytes);
+        Self::with_caps(wire, wire.saturating_add(MAX_CONTROL_RESPONSE_BYTES), budgeted)
+    }
+
+    /// Limits from explicit ceilings, each narrowed to `budgeted`.
+    fn with_caps(
+        tool_result_bytes: usize,
+        stream_cumulative_cap: usize,
+        budgeted: Option<McpBudgetedCallLimits>,
+    ) -> Self {
+        let narrow = |cap: usize| budgeted.map_or(cap, |limits| cap.min(limits.wire_limit));
+        Self {
+            tool_result_bytes: narrow(tool_result_bytes),
+            stream_cumulative_cap: narrow(stream_cumulative_cap),
+            budgeted,
+        }
+    }
+}
+
+/// Per-call transport state shared by every clone of a reusable session's
+/// transport: the active call's error slot and response limits.
 ///
 /// Each exclusive `tools/call` installs a fresh `OnceLock` before sending. The
 /// transport clones read the current generation when starting a POST, while the
@@ -210,14 +251,27 @@ pub(crate) enum TransportSignal {
 pub(crate) struct TransportSignalState {
     /// Signal generation assigned to the active initialization or tool call.
     active: Mutex<Option<Arc<OnceLock<TransportSignal>>>>,
+    /// Limits of the call the session serves, or last served while idle.
+    limits: Mutex<McpCallLimits>,
 }
 
 impl TransportSignalState {
     /// Create state with a pristine initialization-generation signal.
-    fn new() -> Self {
+    fn new(limits: McpCallLimits) -> Self {
         Self {
             active: Mutex::new(Some(Arc::new(OnceLock::new()))),
+            limits: Mutex::new(limits),
         }
+    }
+
+    /// The limits in force.
+    fn limits(&self) -> McpCallLimits {
+        *self.limits.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Apply `limits` to the session's next exchanges.
+    pub(crate) fn install_limits(&self, limits: McpCallLimits) {
+        *self.limits.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = limits;
     }
 
     /// Return the active signal, or a detached slot for idle traffic.
@@ -419,6 +473,11 @@ pub(crate) struct McpCallout {
     /// Whether private/loopback MCP destinations are permitted, taken from the
     /// bound pipeline's finalized posture (never a per-filter opt-in).
     allow_private: bool,
+    /// Whether the bound chain selects the destination of every exchange,
+    /// set for a connector served by the `mcp` broker in that chain.
+    chain_dialed: bool,
+    /// Configured connectors served by the `mcp` broker in the bound chain.
+    broker_connectors: Option<Arc<HashSet<String>>>,
 }
 
 impl McpCallout {
@@ -455,6 +514,8 @@ impl McpCallout {
             trace_context,
             parent_deadline,
             allow_private,
+            chain_dialed: false,
+            broker_connectors: None,
         })
     }
 
@@ -481,6 +542,40 @@ impl McpCallout {
             trace_context,
             parent_deadline: Some(deadline),
             allow_private,
+            chain_dialed: false,
+            broker_connectors: None,
+        }
+    }
+
+    /// Name the configured connectors whose exchanges the bound chain dials.
+    pub(crate) fn with_broker_connectors(mut self, connectors: Arc<HashSet<String>>) -> Self {
+        if !connectors.is_empty() {
+            self.broker_connectors = Some(connectors);
+        }
+        self
+    }
+
+    /// The callout for one MCP tool entry.
+    ///
+    /// An entry of a connector served by the `mcp` broker in the bound chain
+    /// is dialed by that chain instead of by URL: the broker answers or routes
+    /// each exchange, and the chain's `load_balancer` dials the cluster the
+    /// broker selects. The entry's `connector_id` is trusted because the
+    /// connector filter writes it only for a configured connector.
+    pub(crate) fn for_entry(&self, entry: &serde_json::Value) -> Cow<'_, Self> {
+        let served_by_broker = self.broker_connectors.as_ref().is_some_and(|connectors| {
+            entry
+                .get("connector_id")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|id| connectors.contains(id))
+        });
+        if served_by_broker {
+            Cow::Owned(Self {
+                chain_dialed: true,
+                ..self.clone()
+            })
+        } else {
+            Cow::Borrowed(self)
         }
     }
 
@@ -514,6 +609,8 @@ impl McpCallout {
             trace_context: None,
             parent_deadline: None,
             allow_private,
+            chain_dialed: false,
+            broker_connectors: None,
         })
     }
 
@@ -584,6 +681,20 @@ pub trait McpExchangeStage: Send + Sync {
     fn follow_up(&self) -> Arc<dyn McpExchangeStage>;
 }
 
+/// Stage for an exchange whose destination a chain filter selects from the
+/// request itself: the `mcp` broker answers the exchange or names the cluster
+/// for the chain's `load_balancer`, so nothing is staged.
+struct ChainSelected;
+
+impl McpExchangeStage for ChainSelected {
+    fn stage(&self, _extensions: &mut RequestExtensions) {}
+
+    /// The broker pins each exchange to its backend session's endpoint.
+    fn follow_up(&self) -> Arc<dyn McpExchangeStage> {
+        Arc::new(Self)
+    }
+}
+
 /// How an [`McpSubrequestClient`] reaches its MCP server.
 #[derive(Clone)]
 enum DialTarget {
@@ -607,21 +718,6 @@ enum DialTarget {
 pub(crate) struct McpSubrequestClient {
     /// Request-scoped transport, downstream attributes, and bound pipeline.
     callout: McpCallout,
-    /// Wire byte ceiling applied to a `tools/call` response on this client.
-    ///
-    /// Control-plane exchanges (`initialize`, `tools/list`, ...) are always
-    /// bounded to [`MAX_CONTROL_RESPONSE_BYTES`]; only `tools/call` responses use
-    /// this configured, JSON-expansion-adjusted ceiling (see [`Self::response_limit`]).
-    tool_result_bytes: usize,
-    /// Optional per-call wire and preparse ceilings from the Responses owner.
-    budgeted_limits: Option<McpBudgetedCallLimits>,
-    /// Cumulative wire-byte ceiling for a server-initiated GET SSE stream.
-    ///
-    /// An intentionally coarse raw-wire `DoS` backstop, not decoded parity: for a
-    /// control client it is `MAX_LISTING_RESPONSE_BYTES + MAX_CONTROL_RESPONSE_BYTES`
-    /// (5 MiB); `paginate_tools` remains the authoritative decoded gate. Read
-    /// only by the GET-stream path.
-    stream_cumulative_cap: usize,
     /// Per-exchange duration ceiling.
     step_timeout: Duration,
     /// Wire byte ceiling for control-plane replies and session `DELETE`.
@@ -630,8 +726,14 @@ pub(crate) struct McpSubrequestClient {
     target: DialTarget,
     /// Trusted owner projected only for configured connector exchanges.
     owner: Option<StateOwner>,
-    /// Replaceable out-of-band record of a typed classification observed on a
-    /// control or tool POST.
+    /// Response limits and the replaceable out-of-band record of a typed
+    /// classification observed on a control or tool POST.
+    ///
+    /// The limits bound `tools/call` responses (JSON-expansion adjusted; see
+    /// [`Self::response_limit`]), GET SSE events, and the GET stream's coarse
+    /// cumulative raw-wire `DoS` backstop; `paginate_tools` remains the
+    /// authoritative decoded listing gate. A pooled session installs each
+    /// call's limits before sending it.
     ///
     /// `rmcp` discards the typed [`McpTransportError`] on failure, so a
     /// [`CalloutOutcome::ResponseTooLarge`] classification or an SSRF address
@@ -656,13 +758,22 @@ impl McpSubrequestClient {
         resolution_policy: UrlResolutionPolicy,
         owner: Option<StateOwner>,
     ) -> Self {
-        Self::with_wire_cap(
+        Self::with_limits(
             callout,
             step_timeout,
-            MAX_CONTROL_RESPONSE_BYTES,
-            crate::mcp_client::MAX_LISTING_RESPONSE_BYTES.saturating_add(MAX_CONTROL_RESPONSE_BYTES),
+            Self::control_limits(None),
             resolution_policy,
             owner,
+        )
+    }
+
+    /// Control-session limits: `tools/call` never flows, so every reply uses
+    /// the control ceiling and the GET stream the listing backstop.
+    fn control_limits(budgeted: Option<McpBudgetedCallLimits>) -> McpCallLimits {
+        McpCallLimits::with_caps(
+            MAX_CONTROL_RESPONSE_BYTES,
+            crate::mcp_client::MAX_LISTING_RESPONSE_BYTES.saturating_add(MAX_CONTROL_RESPONSE_BYTES),
+            budgeted,
         )
     }
 
@@ -675,11 +786,13 @@ impl McpSubrequestClient {
         owner: Option<StateOwner>,
         limits: McpBudgetedCallLimits,
     ) -> Self {
-        let mut client = Self::control(callout, step_timeout, resolution_policy, owner);
-        client.tool_result_bytes = client.tool_result_bytes.min(limits.wire_limit);
-        client.stream_cumulative_cap = client.stream_cumulative_cap.min(limits.wire_limit);
-        client.budgeted_limits = Some(limits);
-        client
+        Self::with_limits(
+            callout,
+            step_timeout,
+            Self::control_limits(Some(limits)),
+            resolution_policy,
+            owner,
+        )
     }
 
     /// Build a client for
@@ -715,47 +828,36 @@ impl McpSubrequestClient {
         budgeted_limits: Option<McpBudgetedCallLimits>,
         owner: Option<StateOwner>,
     ) -> Self {
-        let wire = tool_result_wire_cap(max_result_bytes);
-        let mut client = Self::with_wire_cap(
+        Self::with_limits(
             callout,
             step_timeout,
-            wire,
-            wire.saturating_add(MAX_CONTROL_RESPONSE_BYTES),
+            McpCallLimits::for_tool(max_result_bytes, budgeted_limits),
             resolution_policy,
             owner,
-        );
-        if let Some(limits) = budgeted_limits {
-            client.tool_result_bytes = client.tool_result_bytes.min(limits.wire_limit);
-            client.stream_cumulative_cap = client.stream_cumulative_cap.min(limits.wire_limit);
-            client.budgeted_limits = Some(limits);
-        }
-        client
+        )
     }
 
-    /// Shared constructor: move in the callout and pin the `tools/call` wire
-    /// ceiling.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "constructor threads the callout, both byte ceilings, the target's resolution policy, and the optional state owner"
-    )]
-    fn with_wire_cap(
+    /// Shared constructor: move in the callout and install the first call's
+    /// limits.
+    fn with_limits(
         callout: McpCallout,
         step_timeout: Duration,
-        tool_result_bytes: usize,
-        stream_cumulative_cap: usize,
+        limits: McpCallLimits,
         resolution_policy: UrlResolutionPolicy,
         owner: Option<StateOwner>,
     ) -> Self {
+        let target = if callout.chain_dialed {
+            DialTarget::Chain(Arc::new(ChainSelected))
+        } else {
+            DialTarget::Url(resolution_policy)
+        };
         Self {
             callout,
-            tool_result_bytes,
-            budgeted_limits: None,
             step_timeout,
             control_bytes: MAX_CONTROL_RESPONSE_BYTES,
-            stream_cumulative_cap,
-            target: DialTarget::Url(resolution_policy),
+            target,
             owner,
-            signal_state: Arc::new(TransportSignalState::new()),
+            signal_state: Arc::new(TransportSignalState::new(limits)),
         }
     }
 
@@ -773,14 +875,15 @@ impl McpSubrequestClient {
     ) -> Self {
         Self {
             callout,
-            tool_result_bytes: max_response_bytes,
-            budgeted_limits: None,
             step_timeout,
             control_bytes: max_response_bytes,
-            stream_cumulative_cap: max_response_bytes,
             target: DialTarget::Chain(stage),
             owner: None,
-            signal_state: Arc::new(TransportSignalState::new()),
+            signal_state: Arc::new(TransportSignalState::new(McpCallLimits::with_caps(
+                max_response_bytes,
+                max_response_bytes,
+                None,
+            ))),
         }
     }
 
@@ -804,12 +907,17 @@ impl McpSubrequestClient {
 
     /// Per-event wire ceiling for a GET SSE stream (the tool-result wire cap).
     fn wire_cap(&self) -> usize {
-        self.tool_result_bytes
+        self.signal_state.limits().tool_result_bytes
     }
 
     /// Cumulative wire ceiling for a GET SSE stream.
     fn stream_cumulative_cap(&self) -> usize {
-        self.stream_cumulative_cap
+        self.signal_state.limits().stream_cumulative_cap
+    }
+
+    /// Wire and preparse ceilings reserved by the Responses budget, if any.
+    fn budgeted_limits(&self) -> Option<McpBudgetedCallLimits> {
+        self.signal_state.limits().budgeted
     }
 
     /// Select the wire byte ceiling for one outbound message.
@@ -821,7 +929,7 @@ impl McpSubrequestClient {
     fn response_limit(&self, message: &ClientJsonRpcMessage) -> usize {
         match message {
             ClientJsonRpcMessage::Request(request) if matches!(request.request, ClientRequest::CallToolRequest(_)) => {
-                self.tool_result_bytes
+                self.wire_cap()
             },
             _ => self.control_response_limit(),
         }
@@ -829,7 +937,7 @@ impl McpSubrequestClient {
 
     /// Shared control-plane bound for POST replies and session DELETE cleanup.
     pub(super) fn control_response_limit(&self) -> usize {
-        self.budgeted_limits
+        self.budgeted_limits()
             .map_or(self.control_bytes, |limits| self.control_bytes.min(limits.wire_limit))
     }
 
@@ -841,7 +949,7 @@ impl McpSubrequestClient {
     ) -> Result<(), StreamableHttpError<McpTransportError>> {
         admit_json_parse_charge(
             bytes,
-            self.budgeted_limits.map(|limits| limits.parse_charge_limit),
+            self.budgeted_limits().map(|limits| limits.parse_charge_limit),
             signal,
         )
     }
@@ -1095,7 +1203,7 @@ impl McpSubrequestClient {
             // can never clamp the authoritative per-event bound below `wire_cap()`.
             max_sse_event_size.max(self.wire_cap()),
             signal,
-            self.budgeted_limits.map(|limits| limits.parse_charge_limit),
+            self.budgeted_limits().map(|limits| limits.parse_charge_limit),
         ))
     }
 
@@ -1210,7 +1318,7 @@ impl McpSubrequestClient {
                 if let Some(bytes) = collect_capped(&mut body, MAX_CONTROL_RESPONSE_BYTES.min(per_event_cap)).await
                     && error_body_fits_parse_charge(
                         &bytes,
-                        self.budgeted_limits.map(|limits| limits.parse_charge_limit),
+                        self.budgeted_limits().map(|limits| limits.parse_charge_limit),
                     )
                     && let Some(message) = parse_json_rpc_error(&String::from_utf8_lossy(&bytes))
                 {
@@ -1234,7 +1342,7 @@ impl McpSubrequestClient {
                     // the per-message cap so it never clamps the per-event bound below it.
                     max_sse_event_size.max(per_event_cap),
                     Arc::clone(&signal).into(),
-                    self.budgeted_limits.map(|limits| limits.parse_charge_limit),
+                    self.budgeted_limits().map(|limits| limits.parse_charge_limit),
                 );
                 Ok(StreamableHttpPostResponse::Sse(sse, session_id_out))
             },
@@ -1314,7 +1422,7 @@ impl McpSubrequestClient {
                 response,
                 message,
                 session_was_attached,
-                self.budgeted_limits.map(|limits| limits.parse_charge_limit),
+                self.budgeted_limits().map(|limits| limits.parse_charge_limit),
                 &signal,
             ),
             Some(streaming_body) => {
@@ -1363,7 +1471,7 @@ impl StreamableHttpClient for McpSubrequestClient {
             response,
             &message,
             session_was_attached,
-            self.budgeted_limits.map(|limits| limits.parse_charge_limit),
+            self.budgeted_limits().map(|limits| limits.parse_charge_limit),
             &signal,
         )
     }
@@ -2040,6 +2148,32 @@ mod tests {
     }
 
     #[test]
+    fn only_broker_connector_entries_are_dialed_by_the_chain() {
+        let callout = McpCallout::fabricated(false)
+            .expect("fabricated callout")
+            .with_broker_connectors(Arc::new(HashSet::from(["tools".to_owned()])));
+        let dialed = |entry: serde_json::Value| {
+            let client = McpSubrequestClient::control(
+                callout.for_entry(&entry).into_owned(),
+                Duration::from_secs(1),
+                UrlResolutionPolicy::OperatorCached,
+                None,
+            );
+            matches!(client.target, DialTarget::Chain(_))
+        };
+
+        assert!(dialed(serde_json::json!({"connector_id": "tools"})));
+        assert!(
+            !dialed(serde_json::json!({"connector_id": "drive"})),
+            "a URL connector dials by URL"
+        );
+        assert!(
+            !dialed(serde_json::json!({"server_url": "http://mcp-broker.invalid/mcp"})),
+            "a direct entry never selects chain dialing"
+        );
+    }
+
+    #[test]
     fn mcp_resolution_policy_follows_target_provenance() {
         assert!(
             matches!(mcp_resolution_policy(true), UrlResolutionPolicy::OperatorCached),
@@ -2053,7 +2187,7 @@ mod tests {
 
     #[test]
     fn reusable_session_starts_each_exchange_with_a_pristine_signal() {
-        let state = TransportSignalState::new();
+        let state = TransportSignalState::new(McpCallLimits::for_tool(1024, None));
         let prior = state.current();
         assert!(prior.set(TransportSignal::ResponseTooLarge { limit: 7 }).is_ok());
 

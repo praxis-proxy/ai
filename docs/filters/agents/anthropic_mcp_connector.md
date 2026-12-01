@@ -19,7 +19,8 @@ A client server is matched to an operator connector by URL. Unmatched URLs are r
 |-------|------|---------|-------------|
 | `connectors` | object[] | no | Operator-configured MCP servers. A client `mcp_servers` entry whose `url` equals a connector's `server_url` is executed through that connector, with operator identity and tool policy. |
 | `connectors[].id` | string | yes | Connector identifier referenced in requests. |
-| `connectors[].server_url` | string | yes | MCP server URL for this connector. |
+| `connectors[].server_url` | string | no | MCP server URL for this connector. Required unless `broker_path` is set. |
+| `connectors[].broker_path` | string | no | Path of the `mcp` broker in the filter's `outbound_chain` that serves this connector, in place of `server_url`; the broker selects the MCP server. Only `openai_mcp_connector` supports it. |
 | `connectors[].tool_policy` | `deny` \| `allow_all` \| `read_only` | no | Operator policy for tools from this connector. Defaults to `deny` and is enforced in protected mode: `allow_all` admits every tool, while `read_only` admits only tools the service affirmatively classifies as read-only. This classification does not itself prevent side effects; enforce write restrictions at the service or with scoped credentials. |
 | `allow_client_servers` | bool | no | Whether client `mcp_servers` URLs that match no connector may be dialed directly. Off by default: unmatched servers are rejected with a 400. |
 | `tool_admission` | object | no | Operator metadata admission for MCP tools. |

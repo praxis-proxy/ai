@@ -212,7 +212,7 @@ pub(super) struct ValidatedConfig {
 /// connector, or for two connectors sharing one URL.
 #[expect(clippy::too_many_lines, reason = "linear validation and connector indexing")]
 pub(super) fn build_config(cfg: AnthropicMcpConnectorConfig) -> Result<ValidatedConfig, FilterError> {
-    validate_connectors(FILTER_NAME, &cfg.connectors)?;
+    validate_connectors(FILTER_NAME, &cfg.connectors, false)?;
     validate_slot("user_credential", cfg.user_credential.as_deref())?;
     validate_slot("authorization_assertion", cfg.authorization_assertion.as_deref())?;
     let forward_headers = parse_forward_headers(&cfg.forward_headers)?;

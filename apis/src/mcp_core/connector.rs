@@ -15,6 +15,10 @@ const MAX_CONNECTORS: usize = 64;
 pub(crate) const MAX_CONNECTOR_ID_LEN: usize = 128;
 /// Maximum length in bytes for a connector server URL.
 const MAX_CONNECTOR_URL_LEN: usize = 2048;
+/// Host of the internal URL that labels a connector served through the
+/// outbound chain. The reserved `.invalid` name never resolves, so a URL dial
+/// of this label fails closed.
+const BROKER_LABEL_HOST: &str = "mcp-broker.invalid";
 
 // -----------------------------------------------------------------------------
 // ConnectorConfig
@@ -26,8 +30,15 @@ const MAX_CONNECTOR_URL_LEN: usize = 2048;
 pub(crate) struct ConnectorConfig {
     /// Connector identifier referenced in requests.
     pub id: String,
-    /// MCP server URL for this connector.
+    /// MCP server URL for this connector. Required unless `broker_path` is
+    /// set.
+    #[serde(default)]
     pub server_url: String,
+    /// Path of the `mcp` broker in the filter's `outbound_chain` that serves
+    /// this connector, in place of `server_url`; the broker selects the MCP
+    /// server. Only `openai_mcp_connector` supports it.
+    #[serde(default)]
+    pub broker_path: Option<String>,
     /// Operator policy for tools from this connector. Defaults to `deny` and is
     /// enforced in protected mode: `allow_all` admits every tool, while
     /// `read_only` admits only tools the service affirmatively classifies as
@@ -94,8 +105,28 @@ impl ToolAdmissionConfig {
     }
 }
 
+impl ConnectorConfig {
+    /// The URL that identifies this connector's target: its `server_url`, or
+    /// for a broker connector an internal label whose path is `broker_path`.
+    ///
+    /// The label host never resolves, so only a chain dial can reach it.
+    pub(crate) fn target_url(&self) -> Result<Url, url::ParseError> {
+        match self.broker_path.as_deref() {
+            Some(path) => Url::parse(&format!("http://{BROKER_LABEL_HOST}{path}")),
+            None => Url::parse(&self.server_url),
+        }
+    }
+}
+
 /// Validate connector configuration entries.
-pub(crate) fn validate_connectors(filter: &str, connectors: &[ConnectorConfig]) -> Result<(), FilterError> {
+///
+/// `allow_broker` admits `broker_path` connectors; filters that cannot dial
+/// through a broker in their outbound chain pass `false`.
+pub(crate) fn validate_connectors(
+    filter: &str,
+    connectors: &[ConnectorConfig],
+    allow_broker: bool,
+) -> Result<(), FilterError> {
     if connectors.len() > MAX_CONNECTORS {
         return Err(format!(
             "{filter}: too many connectors: {} exceeds limit of {MAX_CONNECTORS}",
@@ -105,7 +136,7 @@ pub(crate) fn validate_connectors(filter: &str, connectors: &[ConnectorConfig]) 
     }
     let mut seen_ids = HashSet::new();
     for connector in connectors {
-        validate_single_connector(filter, connector)?;
+        validate_single_connector(filter, connector, allow_broker)?;
         if !seen_ids.insert(&connector.id) {
             return Err(format!("{filter}: duplicate connector id \"{}\"", connector.id).into());
         }
@@ -113,10 +144,34 @@ pub(crate) fn validate_connectors(filter: &str, connectors: &[ConnectorConfig]) 
     Ok(())
 }
 
-/// Validate a single connector's ID and URL.
-fn validate_single_connector(filter: &str, connector: &ConnectorConfig) -> Result<(), FilterError> {
+/// Validate a single connector's ID and its URL or broker path.
+fn validate_single_connector(filter: &str, connector: &ConnectorConfig, allow_broker: bool) -> Result<(), FilterError> {
     validate_connector_id(filter, &connector.id)?;
-    validate_connector_server_url(filter, &connector.server_url, &connector.id)
+    let id = &connector.id;
+    match connector.broker_path.as_deref() {
+        Some(_) if !allow_broker => Err(format!("{filter}: connector \"{id}\": broker_path is not supported").into()),
+        Some(_) if !connector.server_url.is_empty() => {
+            Err(format!("{filter}: connector \"{id}\" sets both server_url and broker_path; set one").into())
+        },
+        Some(path) => validate_broker_path(filter, path, id),
+        None => validate_connector_server_url(filter, &connector.server_url, id),
+    }
+}
+
+/// Validate a broker path: an absolute path with no query or fragment.
+fn validate_broker_path(filter: &str, path: &str, id: &str) -> Result<(), FilterError> {
+    let well_formed = path.starts_with('/')
+        && path.len() <= MAX_CONNECTOR_URL_LEN
+        && path
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && b != b'?' && b != b'#' && b != b'%');
+    if !well_formed {
+        return Err(format!(
+            "{filter}: connector \"{id}\" broker_path must be an absolute path without query, fragment, or escapes"
+        )
+        .into());
+    }
+    Ok(())
 }
 
 /// Validate connector ID is non-empty and within length limit.
@@ -161,4 +216,60 @@ fn validate_connector_url(filter: &str, url: &Url, connector_id: &str) -> Result
         return Err(format!("{filter}: connector \"{connector_id}\" server_url must not contain credentials").into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[expect(clippy::allow_attributes, reason = "blanket test suppressions")]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing, reason = "tests")]
+mod tests {
+    use super::*;
+
+    fn connectors(yaml: &str) -> Vec<ConnectorConfig> {
+        serde_yaml::from_str(yaml).unwrap()
+    }
+
+    #[test]
+    fn broker_path_connector_gets_an_unresolvable_label_url() {
+        let parsed = connectors("[{id: tools, broker_path: /mcp}]");
+        validate_connectors("f", &parsed, true).unwrap();
+        let url = parsed[0].target_url().unwrap();
+        assert_eq!(url.as_str(), "http://mcp-broker.invalid/mcp");
+    }
+
+    #[test]
+    fn broker_path_is_rejected_where_unsupported() {
+        let parsed = connectors("[{id: tools, broker_path: /mcp}]");
+        let error = validate_connectors("f", &parsed, false).unwrap_err().to_string();
+        assert!(error.contains("broker_path is not supported"), "{error}");
+    }
+
+    #[test]
+    fn broker_path_and_server_url_are_mutually_exclusive() {
+        let parsed = connectors("[{id: tools, broker_path: /mcp, server_url: 'https://mcp.example.com/mcp'}]");
+        let error = validate_connectors("f", &parsed, true).unwrap_err().to_string();
+        assert!(error.contains("sets both server_url and broker_path"), "{error}");
+    }
+
+    #[test]
+    fn broker_path_must_be_a_plain_absolute_path() {
+        for path in ["mcp", "/mcp?x=1", "/mcp#a", "/m%63p", "/a b", ""] {
+            let parsed = vec![ConnectorConfig {
+                id: "tools".to_owned(),
+                server_url: String::new(),
+                broker_path: Some(path.to_owned()),
+                tool_policy: ConnectorToolPolicyConfig::default(),
+            }];
+            assert!(
+                validate_connectors("f", &parsed, true).is_err(),
+                "broker_path {path:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn connector_without_server_url_or_broker_path_is_rejected() {
+        let parsed = connectors("[{id: tools}]");
+        let error = validate_connectors("f", &parsed, true).unwrap_err().to_string();
+        assert!(error.contains("empty server_url"), "{error}");
+    }
 }
