@@ -525,7 +525,7 @@
             "frames": [
               {
                 "event": null,
-                "data": "{\"error\":{\"code\":\"stream_translation_error\",\"message\":\"invalid Bedrock stream event: messageStop payload is missing string `stopReason`\",\"type\":\"server_error\"}}",
+                "data": "{\"error\":{\"code\":\"stream_translation_error\",\"message\":\"Invalid Bedrock stream event. Ask your platform administrator to check the upstream event format or route requests to a compatible backend.\",\"type\":\"server_error\"}}",
                 "id": null,
                 "retry": null
               }

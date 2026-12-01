@@ -247,7 +247,7 @@ impl AnthropicMessagesToChatCompletionsFilter {
         if buffer.overflowed {
             *body = Some(Bytes::from(wire::error_body(
                 wire::ErrorType::Api,
-                "Upstream response exceeds a size limit set by the platform administrator.",
+                "Upstream error response exceeds a size limit set by the platform administrator. Ask your platform administrator to check the backend error size and increase the translation response size limit if needed.",
                 request_id.as_deref(),
             )));
             return FilterAction::Continue;
@@ -415,7 +415,7 @@ impl HttpFilter for AnthropicMessagesToChatCompletionsFilter {
             return Ok(FilterAction::Reject(wire::error_rejection(
                 502,
                 wire::ErrorType::Api,
-                "Upstream response exceeds a size limit set by the platform administrator.",
+                "Upstream response exceeds a size limit set by the platform administrator. For successful responses, try lowering `max_tokens`. If the error persists, ask your platform administrator to increase the translation response size limit.",
             )));
         }
 

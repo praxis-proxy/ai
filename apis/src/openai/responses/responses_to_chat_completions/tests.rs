@@ -136,6 +136,13 @@ async fn budgeted_chat_request_overflow_rejects_before_dispatch() {
         panic!("translation must reject when its own request tree cannot be reserved");
     };
     assert_eq!(rejection.status, 413);
+    let error: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().unwrap()).unwrap();
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Shorten `input` or remove unused `tools`")
+    );
     assert_eq!(body.as_deref(), Some(original.as_ref()));
     assert!(context.get_filter_state::<Exchange>().is_none());
 }
@@ -158,6 +165,13 @@ fn budgeted_chat_response_overflow_rejects_before_json_parse() {
         panic!("response must reject before parsing a body that exceeds its budget");
     };
     assert_eq!(rejection.status, 502);
+    let error: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().unwrap()).unwrap();
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Try lowering `max_output_tokens`")
+    );
     assert!(body.is_none());
     assert_eq!(context.filter_metadata.get("responses.skip_persist"), Some("true"));
 }
@@ -808,7 +822,12 @@ async fn unresolved_previous_response_id_fails_closed() {
     assert_eq!(rejection.status, 500);
     let parsed: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().unwrap()).unwrap();
     assert_eq!(parsed["error"]["code"], "server_error");
-    assert_eq!(parsed["error"]["message"], "request pipeline state is unavailable");
+    assert!(
+        parsed["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Ask your platform administrator to check that the route")
+    );
     assert_eq!(body.as_deref(), Some(original.as_ref()));
     assert!(
         context.get_filter_state::<Exchange>().is_none(),
@@ -860,7 +879,12 @@ async fn unresolved_streaming_previous_response_id_fails_closed_with_json_error(
     );
     let parsed: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().unwrap()).unwrap();
     assert_eq!(parsed["error"]["code"], "server_error");
-    assert_eq!(parsed["error"]["message"], "request pipeline state is unavailable");
+    assert!(
+        parsed["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Ask your platform administrator to check that the route")
+    );
     assert_eq!(body.as_deref(), Some(original.as_ref()));
     assert!(
         context.get_filter_state::<Exchange>().is_none(),
@@ -903,7 +927,12 @@ async fn streaming_responses_create_without_state_uses_json_error() {
     );
     let parsed: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().unwrap()).unwrap();
     assert_eq!(parsed["error"]["code"], "server_error");
-    assert_eq!(parsed["error"]["message"], "request pipeline state is unavailable");
+    assert!(
+        parsed["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Ask your platform administrator to check that the route")
+    );
 }
 
 fn assert_server_error(action: SelectedUpstreamBodyOutcome) {
@@ -1065,7 +1094,7 @@ async fn malformed_responses_input_is_rejected_before_request_translation() {
         (
             "scalar input",
             json!({"model": "m", "input": 42}),
-            "unsupported Responses input type for Chat Completions translation: number",
+            "unsupported Responses input type for Chat Completions translation: number. Send `input` as a string or array of input items.",
         ),
         (
             "non-object input item",
@@ -1209,6 +1238,12 @@ async fn translated_request_over_configured_limit_is_rejected() {
     assert_eq!(rejection.status, 413);
     let parsed: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().unwrap()).unwrap();
     assert_eq!(parsed["error"]["code"], "invalid_request_error");
+    let message = parsed["error"]["message"].as_str().unwrap();
+    assert!(message.contains("exceeds maximum (1024 bytes)"), "{message}");
+    assert!(
+        message.contains("Shorten `input` or remove unused `tools`"),
+        "{message}"
+    );
     assert!(
         context.get_filter_state::<Exchange>().is_none(),
         "oversized request must not arm response processing"
@@ -1501,7 +1536,7 @@ fn assert_responses_json_translation_error(rejection: &praxis_filter::Rejection)
     assert_eq!(parsed["error"]["code"], "invalid_request_error");
     assert_eq!(
         parsed["error"]["message"],
-        "unsupported Responses tool type for Chat Completions translation: code_interpreter"
+        "unsupported Responses tool type for Chat Completions translation: code_interpreter. Remove the unsupported entry from `tools` or use an endpoint that supports it."
     );
     assert!(
         parsed["error"]["param"].is_null(),
