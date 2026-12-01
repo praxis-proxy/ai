@@ -61,6 +61,11 @@ env:
 
 jobs:
   bump:
+    # Org maintainer automation: the draft PR is opened through the praxis-bot
+    # App, which only the praxis-proxy organization holds, onto org-owned bot
+    # branches. No other owner can complete a bump, so skip there entirely,
+    # schedules and dispatches included.
+    if: github.repository_owner == 'praxis-proxy'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
