@@ -32,7 +32,7 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
-from openai import OpenAI
+from openai import BadRequestError, OpenAI
 
 MODEL = "anthropic.claude-3-haiku-20240307-v1:0"
 CONFIG_PATH = "examples/configs/bedrock/chat-completions-to-converse.yaml"
@@ -142,7 +142,14 @@ class BedrockSimulatorHandler(BaseHTTPRequestHandler):
                 "output": {
                     "message": {
                         "role": "assistant",
-                        "content": [{"text": "Paris is the capital of France."}],
+                        "content": [
+                            {
+                                "reasoningContent": {
+                                    "reasoningText": {"text": "Thinking"}
+                                }
+                            },
+                            {"text": "Paris is the capital of France."},
+                        ],
                     }
                 },
                 "stopReason": "end_turn",
@@ -245,6 +252,23 @@ def openai_client(bedrock_gateway):
         max_retries=0,
         timeout=10.0,
     )
+
+
+def test_image_rejection_explains_how_to_change_the_request(openai_client: OpenAI) -> None:
+    with pytest.raises(BadRequestError) as raised:
+        openai_client.chat.completions.create(
+            model=MODEL,
+            messages=[{
+                "role": "user",
+                "content": [{"type": "image_url", "image_url": {"url": "https://example.test/image.png"}}],
+            }],
+        )
+    assert raised.value.status_code == 400
+    error = raised.value.response.json()["error"]
+    assert error["type"] == "invalid_request_error"
+    assert error["code"] == "invalid_request"
+    assert "Remove the image or replace it with a text description" in error["message"]
+    assert "ask your platform administrator for an endpoint that supports it" in error["message"]
 
 
 def test_finite_chat_completion(openai_client: OpenAI) -> None:

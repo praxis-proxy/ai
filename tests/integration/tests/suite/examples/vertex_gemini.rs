@@ -140,6 +140,43 @@ fn vertex_gemini_non_streaming_without_usage_is_schema_valid() {
 }
 
 #[test]
+fn vertex_gemini_non_streaming_maps_cached_content_tokens() {
+    let parsed = translate_non_streaming(
+        r#"{"candidates":[{"content":{"parts":[{"text":"Hello"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":100,"cachedContentTokenCount":80,"candidatesTokenCount":2,"totalTokenCount":102}}"#,
+    );
+
+    assert_chat_completion_response_schema(&parsed);
+    assert_eq!(
+        parsed["usage"]["prompt_tokens"], 100,
+        "cached tokens stay inside prompt_tokens"
+    );
+    assert_eq!(parsed["usage"]["total_tokens"], 102);
+    assert_eq!(
+        parsed["usage"]["prompt_tokens_details"]["cached_tokens"], 80,
+        "cachedContentTokenCount should become prompt_tokens_details.cached_tokens"
+    );
+}
+
+#[test]
+fn vertex_gemini_non_streaming_counts_thought_tokens_in_completion() {
+    let parsed = translate_non_streaming(
+        r#"{"candidates":[{"content":{"parts":[{"text":"Hello"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":50,"candidatesTokenCount":80,"thoughtsTokenCount":200,"totalTokenCount":330}}"#,
+    );
+
+    assert_chat_completion_response_schema(&parsed);
+    assert_eq!(parsed["usage"]["prompt_tokens"], 50);
+    assert_eq!(
+        parsed["usage"]["completion_tokens"], 280,
+        "thoughtsTokenCount should count inside completion_tokens"
+    );
+    assert_eq!(parsed["usage"]["total_tokens"], 330);
+    assert_eq!(
+        parsed["usage"]["completion_tokens_details"]["reasoning_tokens"], 200,
+        "thoughtsTokenCount should become completion_tokens_details.reasoning_tokens"
+    );
+}
+
+#[test]
 fn vertex_gemini_non_streaming_logprobs_are_schema_valid() {
     let parsed = translate_non_streaming(
         r#"{
@@ -278,8 +315,8 @@ fn vertex_gemini_streaming_rejects_candidate_index_exceeding_requested_n() {
         "rejected stream must end with terminal error frame"
     );
     assert!(
-        body.contains("upstream SSE stream ended with errors or was truncated"),
-        "rejected stream error message must indicate terminal stream error"
+        body.contains("Ask your platform administrator to check the Vertex Gemini streaming response"),
+        "the terminal stream error must explain what the administrator should check"
     );
 
     drop(proxy);

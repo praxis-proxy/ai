@@ -35,6 +35,12 @@ use serde_json::{Value, json};
 #[path = "../src/bedrock/converse/request.rs"]
 mod bedrock_request;
 
+#[path = "../src/vertex/gemini/lossy_feature.rs"]
+mod lossy_feature;
+
+#[path = "../src/lossy_translation.rs"]
+mod lossy_translation;
+
 #[cfg_attr(
     test,
     expect(
@@ -76,7 +82,7 @@ fn translate_bedrock(body: &[u8]) {
 
 /// Run Gemini request translation on an opaque benchmark input.
 fn translate_gemini(body: &[u8]) {
-    let result = gemini_request::transform_request(std::hint::black_box(body)).unwrap();
+    let result = gemini_request::transform_request(std::hint::black_box(body), &[]).unwrap();
     std::hint::black_box((
         &result.body,
         &result.model,

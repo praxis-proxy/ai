@@ -20,9 +20,32 @@ use self::config::OpenaiChatCompletionsToAnthropicStreamConfig;
 use super::openai_chat_completions_to_anthropic::{
     BOUND_PREFIX, CLIENT_MODEL, INCLUDE_USAGE, REQUEST_STREAM, map_stop_reason, total_input_tokens,
 };
+use crate::RecordAiMetadata as _;
 
 /// Registered filter identifier.
 const FILTER_NAME: &str = "openai_chat_completions_to_anthropic_stream";
+/// Failure while translating a decoded provider event.
+#[derive(Debug, thiserror::Error)]
+enum StreamTranslationError {
+    /// The provider opened more tool blocks than the configured limit.
+    #[error("Anthropic tool block limit exceeded")]
+    ToolLimit,
+    /// An event could not be parsed or represented in Chat Completions.
+    #[error("{0}")]
+    InvalidEvent(String),
+}
+
+impl From<String> for StreamTranslationError {
+    fn from(message: String) -> Self {
+        Self::InvalidEvent(message)
+    }
+}
+
+impl From<&str> for StreamTranslationError {
+    fn from(message: &str) -> Self {
+        Self::InvalidEvent(message.to_owned())
+    }
+}
 /// Marker indicating that this request's Anthropic SSE response is armed.
 const ARMED: &str = "openai_chat_completions_to_anthropic_stream.armed";
 
@@ -125,7 +148,7 @@ impl OpenaiChatCompletionsToAnthropicStreamFilter {
         state: &mut StreamState,
         records: Vec<SseRecord>,
         output: &mut BytesMut,
-    ) -> Result<(), String> {
+    ) -> Result<(), StreamTranslationError> {
         for record in records {
             if state.finished {
                 continue;
@@ -164,15 +187,15 @@ impl OpenaiChatCompletionsToAnthropicStreamFilter {
                 "message_delta" => Self::message_delta(state, &value, output)?,
                 "message_stop" => {
                     if !state.started {
-                        return Err("Anthropic message_stop arrived before message_start".to_owned());
+                        return Err("Anthropic message_stop arrived before message_start".into());
                     }
                     if !state.saw_message_delta {
-                        return Err("Anthropic message_stop arrived before message_delta".to_owned());
+                        return Err("Anthropic message_stop arrived before message_delta".into());
                     }
                     append_done(output).map_err(|error| error.to_string())?;
                     state.finished = true;
                 },
-                other => return Err(format!("unsupported Anthropic SSE event {other:?}")),
+                other => return Err(format!("unsupported Anthropic SSE event {other:?}").into()),
             }
         }
         Ok(())
@@ -208,7 +231,12 @@ impl OpenaiChatCompletionsToAnthropicStreamFilter {
         reason = "The event validates and registers text or tool block starts"
     )]
     /// Register one Anthropic text or tool content block.
-    fn content_block_start(&self, state: &mut StreamState, value: &Value, output: &mut BytesMut) -> Result<(), String> {
+    fn content_block_start(
+        &self,
+        state: &mut StreamState,
+        value: &Value,
+        output: &mut BytesMut,
+    ) -> Result<(), StreamTranslationError> {
         let block_index = value
             .get("index")
             .and_then(Value::as_u64)
@@ -221,7 +249,7 @@ impl OpenaiChatCompletionsToAnthropicStreamFilter {
             Some("text") => Ok(()),
             Some("tool_use") => {
                 if state.tool_indices.len() >= self.config.max_tool_blocks {
-                    return Err("Anthropic tool block limit exceeded".to_owned());
+                    return Err(StreamTranslationError::ToolLimit);
                 }
                 let id = block
                     .get("id")
@@ -236,13 +264,13 @@ impl OpenaiChatCompletionsToAnthropicStreamFilter {
                 let tool_index = state.next_tool_index;
                 state.next_tool_index = state.next_tool_index.checked_add(1).ok_or("tool index overflow")?;
                 if state.tool_indices.insert(block_index, tool_index).is_some() {
-                    return Err("Anthropic stream reused a content block index".to_owned());
+                    return Err("Anthropic stream reused a content block index".into());
                 }
                 let delta = json!({"tool_calls":[{"index":tool_index,"id":id,"type":"function","function":{"name":name,"arguments":""}}]});
-                append_chunk(output, state, &delta, &Value::Null).map_err(|error| error.to_string())
+                append_chunk(output, state, &delta, &Value::Null).map_err(|error| error.to_string().into())
             },
-            Some(kind) => Err(format!("unsupported Anthropic content block {kind:?}")),
-            None => Err("Anthropic content_block_start requires content_block.type".to_owned()),
+            Some(kind) => Err(format!("unsupported Anthropic content block {kind:?}").into()),
+            None => Err("Anthropic content_block_start requires content_block.type".into()),
         }
     }
 
@@ -361,7 +389,7 @@ impl HttpFilter for OpenaiChatCompletionsToAnthropicStreamFilter {
 
     /// Allow incremental conversion of the selected Anthropic response stream.
     fn response_body_access(&self) -> BodyAccess {
-        BodyAccess::ReadWrite
+        BodyAccess::ReadWrite(praxis_filter::BodyRequirement::Optional)
     }
 
     /// Keep upstream SSE progressive; only the unfinished event is retained.
@@ -376,8 +404,8 @@ impl HttpFilter for OpenaiChatCompletionsToAnthropicStreamFilter {
 
     /// Arm conversion only when the bound provider is Anthropic and the client requested streaming.
     async fn on_response(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
-        if ctx.get_metadata(&format!("{BOUND_PREFIX}api_format")) != Some("messages")
-            || ctx.get_metadata(REQUEST_STREAM) != Some("true")
+        if ctx.filter_metadata.get(&format!("{BOUND_PREFIX}api_format")) != Some("messages")
+            || ctx.filter_metadata.get(REQUEST_STREAM) != Some("true")
         {
             return Ok(FilterAction::Continue);
         }
@@ -398,21 +426,22 @@ impl HttpFilter for OpenaiChatCompletionsToAnthropicStreamFilter {
                 Rejection::status(502)
                     .with_header("content-type", "application/json")
                     .with_body(
-                    br#"{"error":{"message":"compressed Anthropic SSE cannot be translated","type":"server_error"}}"#
+                    br#"{"error":{"message":"Compressed Anthropic SSE cannot be translated. Ask your platform administrator to configure the upstream connection to return unencoded streams.","type":"server_error"}}"#
                         .as_slice(),
                 ),
             ));
         }
         let model = ctx
-            .get_metadata(CLIENT_MODEL)
+            .filter_metadata
+            .get(CLIENT_MODEL)
             .filter(|value| !value.is_empty())
             .ok_or("OpenAI client model is missing from the selected request profile")?;
         ctx.insert_filter_state(StreamState::new(
             &self.config,
             model.to_owned(),
-            ctx.get_metadata(INCLUDE_USAGE) == Some("true"),
+            ctx.filter_metadata.get(INCLUDE_USAGE) == Some("true"),
         ));
-        ctx.set_metadata(ARMED, "true");
+        ctx.record_ai_metadata(ARMED, "true");
         if let Some(response) = &mut ctx.response_header {
             response.headers.remove(http::header::CONTENT_LENGTH);
             response.headers.insert(
@@ -435,7 +464,7 @@ impl HttpFilter for OpenaiChatCompletionsToAnthropicStreamFilter {
         body: &mut Option<Bytes>,
         end_of_stream: bool,
     ) -> Result<FilterAction, FilterError> {
-        if ctx.get_metadata(ARMED) != Some("true") {
+        if ctx.filter_metadata.get(ARMED) != Some("true") {
             return Ok(FilterAction::Continue);
         }
         let state = ctx
@@ -453,12 +482,20 @@ impl HttpFilter for OpenaiChatCompletionsToAnthropicStreamFilter {
             warn!(error = %error, "Anthropic SSE decoder limit or protocol error");
             OpenaiChatCompletionsToAnthropicStreamFilter::append_error(
                 &mut output,
-                "Anthropic provider event exceeded the configured streaming limit",
+                "Anthropic provider event could not be decoded within the streaming limits. Ask your platform administrator to check the upstream event format and adjust the streaming event size limit if needed.",
             )?;
             state.finished = true;
         } else if let Err(error) = self.process_records(state, batch.records, &mut output) {
-            warn!(error = error.as_str(), "Anthropic SSE event could not be translated");
-            OpenaiChatCompletionsToAnthropicStreamFilter::append_error(&mut output, &error)?;
+            warn!(%error, "Anthropic SSE event could not be translated");
+            let message = match error {
+                StreamTranslationError::ToolLimit => {
+                    "The upstream Anthropic response exceeded the streaming tool-block limit. Ask your platform administrator to increase the streaming tool-call limit."
+                },
+                StreamTranslationError::InvalidEvent(_) => {
+                    "The Anthropic provider event could not be translated. Ask your platform administrator to check the upstream event format or route requests to a compatible backend."
+                },
+            };
+            OpenaiChatCompletionsToAnthropicStreamFilter::append_error(&mut output, message)?;
             state.finished = true;
         }
         if end_of_stream && !state.finished {
@@ -466,12 +503,12 @@ impl HttpFilter for OpenaiChatCompletionsToAnthropicStreamFilter {
             if tail.error.is_some() || tail.trailing.is_some() || !state.started {
                 OpenaiChatCompletionsToAnthropicStreamFilter::append_error(
                     &mut output,
-                    "Anthropic provider stream ended before a complete message",
+                    "Anthropic provider stream ended before a complete message. Ask your platform administrator to check why the upstream stream was truncated.",
                 )?;
             } else {
                 OpenaiChatCompletionsToAnthropicStreamFilter::append_error(
                     &mut output,
-                    "Anthropic provider stream omitted message_stop",
+                    "Anthropic provider stream omitted message_stop. Ask your platform administrator to check why the upstream stream ended early.",
                 )?;
             }
             state.finished = true;

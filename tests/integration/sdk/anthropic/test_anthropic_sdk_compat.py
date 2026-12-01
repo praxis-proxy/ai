@@ -33,8 +33,10 @@ conftest), e.g.:
     uv run --with "anthropic==2.3.0" tests/integration/sdk/anthropic/test_anthropic_sdk_compat.py -s -v --anthropic-sdk-version=2.x
 """
 
+import base64
 import json
 import os
+import secrets
 import signal
 import subprocess
 import sys
@@ -52,6 +54,7 @@ from conftest import free_port as _free_port
 from conftest import wait_for_proxy as _wait_for_proxy
 
 NATIVE_CONFIG_PATH = "examples/configs/anthropic/messages-protocol.yaml"
+NATIVE_VLLM_CONFIG_PATH = "examples/configs/anthropic/messages-native-vllm.yaml"
 TRANSLATED_CONFIG_PATH = "examples/configs/anthropic/messages-to-openai.yaml"
 MODEL = "stub-model"
 
@@ -304,6 +307,33 @@ def translated_client():
         )
 
 
+@pytest.fixture(scope="module")
+def native_vllm_client():
+    """Anthropic SDK client against the native-vLLM example (`application_provider: vllm`)."""
+    with ExitStack() as stack:
+        server, thread = _start_backend(NATIVE_STATE, _NativeHandler)
+        stack.callback(_stop_backend, server, thread)
+        proxy_port = _free_port()
+        password = secrets.token_hex(16)
+        config_path = _retarget_example(NATIVE_VLLM_CONFIG_PATH, [
+            ("127.0.0.1:8080", f"127.0.0.1:{proxy_port}"),
+            ("127.0.0.1:8000", f"127.0.0.1:{server.server_address[1]}"),
+            ("env_var: GATEWAY_AUTH_PASSWORD", f"password: {password}"),
+            ("env_var: VLLM_API_KEY", "value: backend-token"),
+        ])
+        stack.callback(os.unlink, config_path)
+        proc = _start_proxy(config_path, proxy_port)
+        stack.callback(_stop_proxy, proc)
+        gateway = base64.b64encode(f"gateway:{password}".encode()).decode()
+        yield Anthropic(
+            base_url=f"http://127.0.0.1:{proxy_port}",
+            api_key="test-key",
+            default_headers={"Authorization": f"Basic {gateway}"},
+            max_retries=0,
+            timeout=10.0,
+        )
+
+
 @pytest.fixture()
 def native_guardrails_client():
     """Exercise the checked-in request guardrails example with recording providers."""
@@ -533,6 +563,39 @@ class TestNativePassthrough:
             for block in blocks
         ), "tool_result block must reach the native backend unchanged"
 
+    def test_repeated_top_level_model_is_rejected_before_backend(self, native_client):
+        """A raw body can repeat ``model`` where ``messages.create`` cannot, and
+        the request filter must refuse it instead of forwarding both copies."""
+        duplicate_body = json.dumps({
+            "model": MODEL,
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "Hi"}],
+        })[:-1].encode() + b',"model":"other-model"}'
+
+        with pytest.raises(BadRequestError) as exc_info:
+            native_client.post(
+                "/v1/messages",
+                cast_to=dict,
+                content=duplicate_body,
+                options={"headers": {"Content-Type": "application/json"}},
+            )
+
+        assert exc_info.value.status_code == 400
+        envelope = exc_info.value.response.json()
+        assert envelope["type"] == "error", "rejection must use the Anthropic error envelope"
+        assert envelope["error"]["type"] == "invalid_request_error", envelope
+        assert "more than one top-level 'model' field" in envelope["error"]["message"], envelope
+        assert NATIVE_STATE.requests == [], "a repeated model must not reach the backend"
+
+        # Control: the same client and route still serve one unambiguous model.
+        response = native_client.messages.create(
+            model=MODEL,
+            max_tokens=64,
+            messages=[{"role": "user", "content": "Hi"}],
+        )
+        assert response.content[0].text == "hello"
+        assert len(NATIVE_STATE.requests) == 1, "the control request must reach the backend once"
+
 
 class TestTranslatedToChatCompletions:
     """Route 2: Anthropic Messages -> Chat Completions (`messages-to-openai.yaml`)."""
@@ -694,7 +757,7 @@ class TestTranslatedToChatCompletions:
             )
 
         assert excinfo.value.status_code == 400
-        assert "`citations` cannot be translated" in str(excinfo.value)
+        assert "Remove `citations` from the text block" in excinfo.value.response.json()["error"]["message"]
         assert TRANSLATED_STATE.requests == [], "rejected request must not reach the backend"
 
     def test_document_block_is_rejected(self, translated_client):
@@ -733,6 +796,67 @@ class TestTranslatedToChatCompletions:
         assert excinfo.value.status_code == 400
         assert "unsupported Anthropic content block" in str(excinfo.value)
         assert TRANSLATED_STATE.requests == []
+
+
+
+MCP_BETA = "mcp-client-2025-11-20"
+MCP_CONNECTOR = {
+    "mcp_servers": [{"type": "url", "url": "https://mcp.example.com/sse", "name": "example"}],
+    "tools": [{"type": "mcp_toolset", "mcp_server_name": "example"}],
+}
+
+
+def _create_with_mcp_connector(client: Anthropic):
+    # Sent through `extra_body` so the request does not depend on whether this
+    # SDK lane types the beta connector fields.
+    return client.messages.create(
+        model=MODEL,
+        max_tokens=64,
+        messages=[{"role": "user", "content": "List my repositories"}],
+        extra_headers={"anthropic-beta": MCP_BETA},
+        extra_body=MCP_CONNECTOR,
+    )
+
+
+class TestMcpConnector:
+    """Anthropic's server-side MCP connector on each Messages route (#638)."""
+
+    def test_untagged_native_route_forwards_the_connector_unchanged(self, native_client):
+        _create_with_mcp_connector(native_client)
+
+        [(path, headers, body)] = NATIVE_STATE.requests
+        assert path == "/v1/messages"
+        assert headers.get("anthropic-beta") == MCP_BETA, "the MCP beta header must reach the backend"
+        assert body["mcp_servers"] == MCP_CONNECTOR["mcp_servers"], "mcp_servers must pass through unchanged"
+        assert body["tools"] == MCP_CONNECTOR["tools"], "mcp_toolset must pass through unchanged"
+
+    def test_native_vllm_route_rejects_the_connector(self, native_vllm_client):
+        with pytest.raises(BadRequestError) as excinfo:
+            _create_with_mcp_connector(native_vllm_client)
+
+        assert excinfo.value.status_code == 400
+        assert excinfo.value.body["error"]["type"] == "invalid_request_error"
+        assert "MCP connector" in excinfo.value.body["error"]["message"]
+        assert NATIVE_STATE.requests == [], "a vLLM backend must never receive the connector"
+
+    def test_native_vllm_route_still_serves_ordinary_requests(self, native_vllm_client):
+        response = native_vllm_client.messages.create(
+            model=MODEL,
+            max_tokens=64,
+            messages=[{"role": "user", "content": "Hi"}],
+        )
+
+        assert response.content[0].text == "hello"
+        assert len(NATIVE_STATE.requests) == 1, "only the MCP connector is refused"
+
+    def test_translated_route_rejects_the_connector(self, translated_client):
+        with pytest.raises(BadRequestError) as excinfo:
+            _create_with_mcp_connector(translated_client)
+
+        assert excinfo.value.status_code == 400
+        assert excinfo.value.body["error"]["type"] == "invalid_request_error"
+        assert "MCP connector" in excinfo.value.body["error"]["message"]
+        assert TRANSLATED_STATE.requests == [], "rejected request must not reach the backend"
 
 
 if __name__ == "__main__":

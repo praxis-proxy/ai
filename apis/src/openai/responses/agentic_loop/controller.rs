@@ -17,9 +17,8 @@ use tracing::{debug, trace};
 
 #[cfg(feature = "openai-mcp-tools")]
 use super::super::{
-    mcp_classify::{ApprovalFloor, McpDisposition, classify_mcp},
-    mcp_dispatch::{configured_max_calls_per_round as configured_mcp_max_calls, prepare_response_round},
-    mcp_tool_resolve::{McpToolIndex, has_pending_deferred_discovery},
+    mcp_connector::{configured_max_calls_per_round as configured_mcp_max_calls, prepare_response_round},
+    mcp_tool_resolve::has_pending_deferred_discovery,
 };
 use super::{
     super::{
@@ -40,7 +39,13 @@ use super::{
     AgenticBudgetPolicy,
     config::{AgenticLoopConfig, build_config},
 };
+#[cfg(feature = "openai-mcp-tools")]
+use crate::mcp_core::{
+    classify::{ApprovalFloor, McpDisposition, classify_mcp},
+    naming::McpToolIndex,
+};
 use crate::{
+    RecordAiMetadata as _,
     classifier::is_responses_create,
     http_hop::{connection_nominates_header, is_hop_by_hop},
     json_body::MAX_JSON_BODY_BYTES,
@@ -77,7 +82,7 @@ const META_STATUS: &str = "responses.status";
 /// `filter_results` for `iterative_request_router` transitions.
 ///
 /// Also extracts `tool_search_call` items into
-/// `ResponsesState.tool_search_calls` so `openai_mcp_dispatch` can
+/// `ResponsesState.tool_search_calls` so `openai_mcp_connector` can
 /// load deferred connectors on the next iteration without forwarding
 /// those items to the inference backend.
 ///
@@ -133,7 +138,7 @@ impl HttpFilter for AgenticLoopFilter {
     }
 
     fn request_body_access(&self) -> BodyAccess {
-        BodyAccess::ReadOnly
+        BodyAccess::ReadOnly(praxis_filter::BodyRequirement::Optional)
     }
 
     fn request_body_mode(&self) -> BodyMode {
@@ -145,7 +150,7 @@ impl HttpFilter for AgenticLoopFilter {
     }
 
     fn response_body_access(&self) -> BodyAccess {
-        BodyAccess::ReadWrite
+        BodyAccess::ReadWrite(praxis_filter::BodyRequirement::Optional)
     }
 
     fn response_body_mode(&self) -> BodyMode {
@@ -215,10 +220,14 @@ impl HttpFilter for AgenticLoopFilter {
             && let Some(iteration) = ctx.extensions.get::<IterationState>().map(IterationState::iteration)
         {
             let marker = iteration.to_string();
-            if ctx.get_metadata("responses.agentic_response_processed_iteration") == Some(marker.as_str()) {
+            if ctx
+                .filter_metadata
+                .get("responses.agentic_response_processed_iteration")
+                == Some(marker.as_str())
+            {
                 return Ok(FilterAction::Continue);
             }
-            ctx.set_metadata("responses.agentic_response_processed_iteration", marker);
+            ctx.record_ai_metadata("responses.agentic_response_processed_iteration", marker);
         }
 
         let Some(mut state) = ctx.extensions.remove::<ResponsesState>() else {
@@ -229,7 +238,7 @@ impl HttpFilter for AgenticLoopFilter {
             && let Some(budget) = state.simple_budget.as_mut()
             && !body.as_ref().is_some_and(|bytes| budget.admit_output(bytes))
         {
-            ctx.set_metadata("responses.skip_persist", "true");
+            ctx.record_ai_metadata("responses.skip_persist", "true");
             set_action(ctx, ACTION_DONE)?;
             return Ok(FilterAction::Reject(responses_error_rejection(
                 502,
@@ -416,7 +425,7 @@ fn prepare_dispatcher_round(ctx: &HttpFilterContext<'_>, state: &mut ResponsesSt
     // Direct owner tests and pipelines without that optional metadata still
     // need MCP ownership/approval preparation, so only the cap becomes
     // effectively unbounded when the metadata is absent. The operator approval
-    // floor rides on typed request state (set by `openai_mcp_dispatch`), not
+    // floor rides on typed request state (set by `openai_mcp_connector`), not
     // metadata, so a saturated metadata map can never silently drop it.
     #[cfg(feature = "openai-mcp-tools")]
     {
@@ -520,7 +529,7 @@ fn convert_dispatch_failure(
     // The loop terminates here; drop this round's dispatch bookkeeping.
     clear_round_dispatch_state(&mut state);
     let streaming = request_is_streaming(&state) && ctx.extensions.get::<ClientResponseHeadersCommitted>().is_some();
-    ctx.set_metadata("responses.skip_persist", "true");
+    ctx.record_ai_metadata("responses.skip_persist", "true");
     ctx.extensions.insert(state);
     set_action(ctx, ACTION_DONE)?;
 
@@ -552,7 +561,7 @@ fn finish_incomplete_round(
     mut state: ResponsesState,
     body: &mut Option<Bytes>,
 ) -> Result<FilterAction, FilterError> {
-    ctx.set_metadata(META_STATUS, "incomplete");
+    ctx.record_ai_metadata(META_STATUS, "incomplete");
     // A streamed `incomplete` terminal (status == "incomplete", e.g. truncated at
     // max_output_tokens) is finalized by `openai_stream_events` from
     // `accumulated_output`; the draining finalizer must not run on that path (see
@@ -627,9 +636,9 @@ fn end_stream_with_error(
     state.tool_search_calls.clear();
     state.web_search_calls.clear();
     state.file_search_assignments.clear();
-    ctx.set_metadata("responses.stream_error_code", code.to_owned());
-    ctx.set_metadata("responses.stream_error_message", message.to_owned());
-    ctx.set_metadata("responses.skip_persist", "true");
+    ctx.record_ai_metadata("responses.stream_error_code", code.to_owned());
+    ctx.record_ai_metadata("responses.stream_error_message", message.to_owned());
+    ctx.record_ai_metadata("responses.skip_persist", "true");
     set_action(ctx, ACTION_DONE)
 }
 
@@ -900,7 +909,7 @@ fn release_completed_round(
         )?;
         return Ok(Some(FilterAction::Continue));
     }
-    ctx.set_metadata("responses.skip_persist", "true");
+    ctx.record_ai_metadata("responses.skip_persist", "true");
     set_action(ctx, ACTION_DONE)?;
     Ok(Some(FilterAction::Reject(responses_error_rejection(
         502,
@@ -1024,6 +1033,9 @@ fn extract_tool_calls_from_body(body: &Bytes, state: &mut ResponsesState) {
     } else {
         Vec::new()
     };
+    if super::super::web_search_dispatch::has_hosted_web_search(state) {
+        super::super::web_search_dispatch::restore_web_search_calls(&mut response);
+    }
     // Stamp stable synthetic IDs on any id-less output items before accumulation,
     // so the public response never ships an item without an id (issue #955). Runs
     // after normalization so translated file-search calls are seen as such.
@@ -1280,6 +1292,9 @@ fn collect_streaming_output_items(state: &mut ResponsesState) {
     } else {
         Vec::new()
     };
+    if super::super::web_search_dispatch::has_hosted_web_search(state) {
+        super::super::web_search_dispatch::restore_web_search_calls(&mut state.response_object);
+    }
     // The stream accumulator owns the response tree until this round is
     // complete. Build dispatch selections only after normalization and move.
     state.tool_calls.clear();
@@ -1361,7 +1376,7 @@ fn collect_streaming_output_items(state: &mut ResponsesState) {
             Some("tool_search_call") if is_hosted_completed_tool_search(&item) => {
                 // Mirror the buffered collector: a completed hosted
                 // `tool_search_call` is not a valid OpenResponses input item, so
-                // it must not enter `messages`. `openai_mcp_dispatch` consumes
+                // it must not enter `messages`. `openai_mcp_connector` consumes
                 // `tool_search_calls` to list deferred connectors.
                 if let Some(assignment) = OutputAssignment::new(absolute_index, &item) {
                     state.tool_search_calls.push(assignment);

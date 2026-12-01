@@ -11,6 +11,7 @@ use super::{
     BOUND_PREFIX, CREDENTIAL_KEY, CREDENTIAL_NAME, CREDENTIAL_NAMESPACE, CREDENTIAL_STRATEGY,
     OpenaiChatCompletionsToAnthropicFilter, RESPONSE_ARMED, request::translate_request, response,
 };
+use crate::RecordAiMetadata as _;
 
 const INPUT: &str = r#"{
       "model":"client-model",
@@ -420,6 +421,7 @@ fn rejects_overflowed_cached_input_usage() {
     assert!(
         response::translate_response(body.as_bytes(), "client-model")
             .unwrap_err()
+            .to_string()
             .contains("overflow")
     );
 }
@@ -452,7 +454,9 @@ fn maps_refusal_stop_reason_to_content_filter() {
     assert_eq!(translated["choices"][0]["finish_reason"], "content_filter");
     let unsupported = br#"{"type":"message","id":"msg_future","role":"assistant","model":"claude","content":[],"stop_reason":"future_reason","usage":{"input_tokens":4,"output_tokens":0}}"#;
     assert_eq!(
-        response::translate_response(unsupported, "client-model").unwrap_err(),
+        response::translate_response(unsupported, "client-model")
+            .unwrap_err()
+            .to_string(),
         "unsupported Anthropic stop_reason \"future_reason\""
     );
 }
@@ -550,14 +554,14 @@ async fn request_profile_stays_pinned_through_response_after_route_metadata_chan
     assert_eq!(upstream["model"], "claude-test");
 
     // Simulate a later overlay selection. The bound profile is the response authority.
-    ctx.set_metadata("intelligent_route.api_format", "openai-chat");
-    ctx.set_metadata("intelligent_route.overlay_revision", "a".repeat(64));
+    ctx.record_ai_metadata("intelligent_route.api_format", "openai-chat");
+    ctx.record_ai_metadata("intelligent_route.overlay_revision", "a".repeat(64));
     ctx.response_header = Some(&mut response);
     assert!(matches!(
         filter.on_response(&mut ctx).await.unwrap(),
         FilterAction::Continue
     ));
-    assert_eq!(ctx.get_metadata(RESPONSE_ARMED), Some("true"));
+    assert_eq!(ctx.filter_metadata.get(RESPONSE_ARMED), Some("true"));
     let anthropic = Bytes::from_static(br#"{"type":"message","id":"msg_1","role":"assistant","model":"claude-test","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":2}}"#);
     let mut response_body = Some(anthropic);
     assert!(matches!(
@@ -567,7 +571,13 @@ async fn request_profile_stays_pinned_through_response_after_route_metadata_chan
     let downstream: Value = serde_json::from_slice(response_body.as_ref().unwrap()).unwrap();
     assert_eq!(downstream["model"], "client-model");
     assert_eq!(downstream["choices"][0]["message"]["content"], "ok");
-    assert_eq!(ctx.get_metadata(&format!("{BOUND_PREFIX}revision")).unwrap().len(), 64);
+    assert_eq!(
+        ctx.filter_metadata
+            .get(&format!("{BOUND_PREFIX}revision"))
+            .unwrap()
+            .len(),
+        64
+    );
 }
 
 #[tokio::test]
@@ -857,8 +867,22 @@ async fn split_response_limit_is_enforced_after_a_larger_request_limit_accepts()
 }
 
 #[tokio::test]
-#[expect(clippy::panic, reason = "tests assert that invalid provider JSON is rejected")]
-async fn rejects_invalid_provider_json_with_a_downstream_502() {
+async fn rejects_invalid_provider_responses_with_a_bounded_log_category() {
+    for (provider_body, category) in [
+        (br#"{"unexpected_provider_marker": invalid}"#.as_slice(), "invalid_json"),
+        (
+            br#"{"type":"message","role":"assistant","id":"msg","content":[{"type":"unexpected_provider_marker"}]}"#
+                .as_slice(),
+            "invalid_content",
+        ),
+    ] {
+        assert_invalid_provider_response(provider_body, category).await;
+    }
+}
+
+/// Check the client rejection and operator diagnostic for an invalid response.
+#[expect(clippy::panic, reason = "tests assert that invalid provider responses are rejected")]
+async fn assert_invalid_provider_response(provider_body: &'static [u8], category: &str) {
     let config: serde_yaml::Value = serde_yaml::from_str("{}").unwrap();
     let filter = OpenaiChatCompletionsToAnthropicFilter::from_config(&config).unwrap();
     let request = crate::test_utils::make_request(http::Method::POST, "/v1/chat/completions");
@@ -877,10 +901,18 @@ async fn rejects_invalid_provider_json_with_a_downstream_502() {
         FilterAction::Continue
     ));
 
-    let mut invalid_json = Some(Bytes::from_static(b"{not-json"));
-    let action = filter.on_response_body(&mut ctx, &mut invalid_json, true).unwrap();
-    let FilterAction::Reject(rejection) = action else {
-        panic!("invalid provider JSON must produce a downstream 502");
+    let mut invalid_response = Some(Bytes::from_static(provider_body));
+    let mut action = None;
+    let logs = crate::test_utils::capture_log_output(|| {
+        action = Some(filter.on_response_body(&mut ctx, &mut invalid_response, true).unwrap());
+    });
+    assert!(logs.contains(category), "{logs}");
+    assert!(
+        !logs.contains("unexpected_provider_marker"),
+        "provider content reached logs"
+    );
+    let FilterAction::Reject(rejection) = action.unwrap() else {
+        panic!("invalid provider response must produce a downstream 502");
     };
     assert_eq!(rejection.status, StatusCode::BAD_GATEWAY);
     let body: Value = serde_json::from_slice(rejection.body.as_deref().unwrap()).unwrap();
@@ -889,10 +921,10 @@ async fn rejects_invalid_provider_json_with_a_downstream_502() {
         body["error"]["message"]
             .as_str()
             .unwrap()
-            .contains("invalid Anthropic response JSON")
+            .contains("check the upstream response format")
     );
     assert_eq!(
-        invalid_json,
+        invalid_response,
         Some(Bytes::new()),
         "invalid provider bytes must not reach the client"
     );
@@ -916,7 +948,7 @@ async fn openai_candidate_json_response_remains_chunked_passthrough() {
         filter.on_response(&mut ctx).await.unwrap(),
         FilterAction::Continue
     ));
-    assert_eq!(ctx.get_metadata(RESPONSE_ARMED), None);
+    assert_eq!(ctx.filter_metadata.get(RESPONSE_ARMED), None);
 
     for (chunk, eos) in [(b"{\"choices\":".as_slice(), false), (b"[]}".as_slice(), true)] {
         let original = Bytes::copy_from_slice(chunk);
@@ -960,18 +992,18 @@ fn anthropic_json_response() -> &'static [u8] {
 
 fn selected_profile_metadata(ctx: &mut praxis_filter::HttpFilterContext<'_>) {
     selected_profile_metadata_with_format(ctx, "messages");
-    ctx.set_metadata(CREDENTIAL_STRATEGY, "apikey");
-    ctx.set_metadata(CREDENTIAL_NAME, "anthropic-key");
-    ctx.set_metadata(CREDENTIAL_NAMESPACE, "tenant-a");
-    ctx.set_metadata(CREDENTIAL_KEY, "api-key");
+    ctx.record_ai_metadata(CREDENTIAL_STRATEGY, "apikey");
+    ctx.record_ai_metadata(CREDENTIAL_NAME, "anthropic-key");
+    ctx.record_ai_metadata(CREDENTIAL_NAMESPACE, "tenant-a");
+    ctx.record_ai_metadata(CREDENTIAL_KEY, "api-key");
 }
 
 fn selected_profile_metadata_with_format(ctx: &mut praxis_filter::HttpFilterContext<'_>, format: &str) {
-    ctx.set_metadata("intelligent_route.outcome", "routed");
-    ctx.set_metadata("intelligent_route.stable_id", "model/provider");
-    ctx.set_metadata("intelligent_route.overlay_revision", "b".repeat(64));
-    ctx.set_metadata("intelligent_route.api_format", format);
-    ctx.set_metadata("intelligent_route.path", "/v1/messages");
-    ctx.set_metadata("intelligent_route.target_model", "claude-test");
-    ctx.set_metadata("intelligent_route.name", "client-model");
+    ctx.record_ai_metadata("intelligent_route.outcome", "routed");
+    ctx.record_ai_metadata("intelligent_route.stable_id", "model/provider");
+    ctx.record_ai_metadata("intelligent_route.overlay_revision", "b".repeat(64));
+    ctx.record_ai_metadata("intelligent_route.api_format", format);
+    ctx.record_ai_metadata("intelligent_route.path", "/v1/messages");
+    ctx.record_ai_metadata("intelligent_route.target_model", "claude-test");
+    ctx.record_ai_metadata("intelligent_route.name", "client-model");
 }

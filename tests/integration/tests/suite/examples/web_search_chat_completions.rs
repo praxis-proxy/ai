@@ -33,11 +33,17 @@ const EXAMPLE: &str = "openai/responses/web-search-chat-completions.yaml";
 /// Read the example config and point its model backend and search provider at
 /// the given local mock ports.
 fn patched_yaml(listener_port: u16, model_port: u16, search_port: u16) -> String {
+    patched_yaml_with_search_base(listener_port, model_port, &format!("http://127.0.0.1:{search_port}"))
+}
+
+/// Like [`patched_yaml`], but allows an explicit search `base_url` (including a
+/// trailing slash or path prefix) so join behavior can be exercised end-to-end.
+fn patched_yaml_with_search_base(listener_port: u16, model_port: u16, search_base_url: &str) -> String {
     let yaml = std::fs::read_to_string(example_config_path(EXAMPLE)).expect("example config should exist");
     let yaml = patch_yaml(&yaml, listener_port, &HashMap::from([("127.0.0.1:3001", model_port)]));
     let yaml = yaml.replace(
         "env_var: WEB_SEARCH_API_KEY",
-        &format!("value: test-key\n                base_url: http://127.0.0.1:{search_port}"),
+        &format!("value: test-key\n                base_url: {search_base_url}"),
     );
     // The provider callout targets a loopback mock, so the executor's SSRF check
     // requires the operator opt-in on the outbound pipeline.
@@ -50,6 +56,19 @@ fn patched_yaml(listener_port: u16, model_port: u16, search_port: u16) -> String
 fn load_test_config(listener_port: u16, model_port: u16, search_port: u16) -> praxis_core::config::Config {
     praxis_core::config::Config::from_yaml(&patched_yaml(listener_port, model_port, search_port))
         .expect("patched config should parse")
+}
+
+fn load_test_config_with_search_base(
+    listener_port: u16,
+    model_port: u16,
+    search_base_url: &str,
+) -> praxis_core::config::Config {
+    praxis_core::config::Config::from_yaml(&patched_yaml_with_search_base(
+        listener_port,
+        model_port,
+        search_base_url,
+    ))
+    .expect("patched config should parse")
 }
 
 /// Load the example with the logical-stream finalizer removed, modelling a
@@ -76,6 +95,55 @@ fn load_test_config_without_stream_events(
     praxis_core::config::Config::from_yaml(&yaml).expect("patched config should parse")
 }
 
+/// Shared Chat Completions fixtures for the model→search→model round trip.
+fn tool_call_then_answer_model_bodies() -> (Value, Value) {
+    (
+        json!({
+            "id": "chatcmpl_search",
+            "object": "chat.completion",
+            "model": "chat-only-model",
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call_search_1",
+                        "type": "function",
+                        "function": {
+                            "name": "web_search",
+                            "arguments": "{\"query\":\"Praxis Proxy latest release\"}"
+                        }
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }],
+            "usage": {"prompt_tokens": 12, "completion_tokens": 5, "total_tokens": 17}
+        }),
+        json!({
+            "id": "chatcmpl_answer",
+            "object": "chat.completion",
+            "model": "chat-only-model",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": "Praxis Proxy has a current release."},
+                "finish_reason": "stop"
+            }],
+            "usage": {"prompt_tokens": 24, "completion_tokens": 8, "total_tokens": 32}
+        }),
+    )
+}
+
+fn brave_search_results_body() -> Value {
+    json!({
+        "web": {"results": [{
+            "title": "Praxis Proxy releases",
+            "url": "https://github.com/praxis-proxy/praxis/releases",
+            "description": "Current Praxis Proxy releases."
+        }]}
+    })
+}
+
 #[test]
 fn web_search_chat_completions_example_builds() {
     let config = load_test_config(free_port(), 19_301, 19_302);
@@ -84,56 +152,14 @@ fn web_search_chat_completions_example_builds() {
 
 #[test]
 fn web_search_chat_completions_completes_model_search_model_round_trip() {
-    let first_response = json!({
-        "id": "chatcmpl_search",
-        "object": "chat.completion",
-        "model": "chat-only-model",
-        "choices": [{
-            "index": 0,
-            "message": {
-                "role": "assistant",
-                "content": null,
-                "tool_calls": [{
-                    "id": "call_search_1",
-                    "type": "function",
-                    "function": {
-                        "name": "web_search",
-                        "arguments": "{\"query\":\"Praxis Proxy latest release\"}"
-                    }
-                }]
-            },
-            "finish_reason": "tool_calls"
-        }],
-        "usage": {"prompt_tokens": 12, "completion_tokens": 5, "total_tokens": 17}
-    });
-    let second_response = json!({
-        "id": "chatcmpl_answer",
-        "object": "chat.completion",
-        "model": "chat-only-model",
-        "choices": [{
-            "index": 0,
-            "message": {"role": "assistant", "content": "Praxis Proxy has a current release."},
-            "finish_reason": "stop"
-        }],
-        "usage": {"prompt_tokens": 24, "completion_tokens": 8, "total_tokens": 32}
-    });
+    let (first_response, second_response) = tool_call_then_answer_model_bodies();
     let model = StatefulCapturingBackend::new(vec![
         (200, first_response.to_string()),
         (200, second_response.to_string()),
     ])
     .start_with_shutdown();
-    let search = StatefulCapturingBackend::new(vec![(
-        200,
-        json!({
-            "web": {"results": [{
-                "title": "Praxis Proxy releases",
-                "url": "https://github.com/praxis-proxy/praxis/releases",
-                "description": "Current Praxis Proxy releases."
-            }]}
-        })
-        .to_string(),
-    )])
-    .start_with_shutdown();
+    let search =
+        StatefulCapturingBackend::new(vec![(200, brave_search_results_body().to_string())]).start_with_shutdown();
     let proxy_port = free_port();
     let config = load_test_config(proxy_port, model.port(), search.port());
     let proxy = start_proxy(&config);
@@ -232,12 +258,56 @@ fn web_search_chat_completions_completes_model_search_model_round_trip() {
     );
 }
 
+/// A trailing slash on a path-prefix `base_url` (`/api/`) must not double the
+/// Brave provider path separator when the managed search callout is built.
+#[test]
+fn web_search_chat_completions_trailing_slash_base_url_keeps_single_path_separator() {
+    let (first_response, second_response) = tool_call_then_answer_model_bodies();
+    let model = StatefulCapturingBackend::new(vec![
+        (200, first_response.to_string()),
+        (200, second_response.to_string()),
+    ])
+    .start_with_shutdown();
+    let search =
+        StatefulCapturingBackend::new(vec![(200, brave_search_results_body().to_string())]).start_with_shutdown();
+    let proxy_port = free_port();
+    // Match the issue reproduction: path prefix with a trailing slash (`/api/`).
+    let search_base = format!("http://127.0.0.1:{}/api/", search.port());
+    let config = load_test_config_with_search_base(proxy_port, model.port(), &search_base);
+    let proxy = start_proxy(&config);
+    let request = json!({
+        "model": "chat-only-model",
+        "input": "Find the latest Praxis Proxy release.",
+        "tools": [{"type": "web_search"}],
+        "tool_choice": {"type": "web_search"},
+        "store": false
+    });
+
+    let raw = http_send(proxy.addr(), &json_post("/v1/responses", &request.to_string()));
+
+    assert_eq!(parse_status(&raw), 200, "round trip should succeed: {raw}");
+    let search_requests = search.requests();
+    assert_eq!(search_requests.len(), 1, "managed search should call the provider once");
+    assert!(
+        search_requests[0].uri.starts_with("/api/res/v1/web/search?"),
+        "trailing-slash path-prefix base_url must keep a single separator; got {}",
+        search_requests[0].uri
+    );
+    assert!(
+        !search_requests[0].uri.contains("//"),
+        "provider path must not contain a doubled separator; got {}",
+        search_requests[0].uri
+    );
+}
+
 #[test]
 fn web_search_chat_completions_streams_dispatch_once_as_one_logical_response() {
-    // Round 1: the Chat backend streams a private `web_search` tool call.
+    // Round 1: commentary text plus a private `web_search` tool call. The
+    // commentary becomes a terminal message item that must not collide with the
+    // resumed-round message under the shared logical response id.
     let first_response = vec![
         chat_chunk(
-            r#"{"id":"chatcmpl_ws","object":"chat.completion.chunk","model":"chat-only-model","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_ws_1","type":"function","function":{"name":"web_search","arguments":""}}]}}]}"#,
+            r#"{"id":"chatcmpl_ws","object":"chat.completion.chunk","model":"chat-only-model","choices":[{"index":0,"delta":{"role":"assistant","content":"Searching now.","tool_calls":[{"index":0,"id":"call_ws_1","type":"function","function":{"name":"web_search","arguments":""}}]}}]}"#,
         ),
         chat_chunk(
             r#"{"id":"chatcmpl_ws","object":"chat.completion.chunk","model":"chat-only-model","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"query\":\"Praxis Proxy latest release\"}"}}]}}]}"#,
@@ -346,11 +416,31 @@ fn web_search_chat_completions_streams_dispatch_once_as_one_logical_response() {
         "terminal output must contain exactly one web_search_call: {output:#?}"
     );
     assert_eq!(search_calls[0]["status"], "completed");
+    let messages: Vec<&Value> = output.iter().filter(|item| item["type"] == "message").collect();
+    assert_eq!(
+        messages.len(),
+        2,
+        "both the commentary and final assistant messages must survive: {output:#?}"
+    );
+    assert_eq!(messages[0]["content"][0]["text"], "Searching now.");
+    assert_eq!(messages[1]["content"][0]["text"], "Praxis Proxy shipped a new release.");
+    let message_ids: Vec<&str> = messages
+        .iter()
+        .map(|item| item["id"].as_str().expect("message item must carry an id"))
+        .collect();
+    assert_ne!(
+        message_ids[0], message_ids[1],
+        "different assistant messages under one logical response require distinct ids: {message_ids:?}"
+    );
     assert!(
-        output.iter().any(|item| {
-            item["type"] == "message" && item["content"][0]["text"] == "Praxis Proxy shipped a new release."
-        }),
-        "terminal output must contain the final assistant message: {output:#?}"
+        message_ids[0].ends_with("_chatcmpl_ws"),
+        "round-1 message id must include the Chat completion id: {}",
+        message_ids[0]
+    );
+    assert!(
+        message_ids[1].ends_with("_chatcmpl_ans"),
+        "round-2 message id must include the Chat completion id: {}",
+        message_ids[1]
     );
 
     // AC2: the search result is bridged into the resumed inference request.
