@@ -46,13 +46,16 @@ pub(crate) struct TransformResult {
 ///
 /// Returns a human-readable error string when the body is not valid
 /// JSON or is missing required fields.
-pub(crate) fn transform_request(body: &[u8]) -> Result<TransformResult, String> {
+pub(crate) fn transform_request(
+    body: &[u8],
+    allow_lossy_features: &[super::lossy_feature::LossyFeature],
+) -> Result<TransformResult, String> {
     let mut value: Value = serde_json::from_slice(body).map_err(|e| format!("invalid JSON: {e}"))?;
 
     let Some(obj) = value.as_object_mut() else {
         return Err("request body is not a JSON object".to_owned());
     };
-    validate_request_fields(obj)?;
+    validate_request_fields(obj, allow_lossy_features)?;
 
     let (model, stream, include_usage, candidate_count) = extract_request_options(obj)?;
 
@@ -94,7 +97,10 @@ pub(crate) fn transform_request(body: &[u8]) -> Result<TransformResult, String> 
 
 /// Reject fields this full-body adapter would otherwise silently discard.
 #[expect(clippy::too_many_lines, reason = "sequential validation of request fields")]
-fn validate_request_fields(obj: &Map<String, Value>) -> Result<(), String> {
+fn validate_request_fields(
+    obj: &Map<String, Value>,
+    allow_lossy_features: &[super::lossy_feature::LossyFeature],
+) -> Result<(), String> {
     for (field, value) in obj {
         if matches!(
             field.as_str(),
@@ -143,6 +149,23 @@ fn validate_request_fields(obj: &Map<String, Value>) -> Result<(), String> {
         let format = format.as_object().ok_or("`response_format` must be an object")?;
         match format.get("type").and_then(Value::as_str) {
             Some("text" | "json_object") => {},
+            Some("json_schema")
+                if format
+                    .get("json_schema")
+                    .and_then(|schema| schema.get("strict"))
+                    .and_then(Value::as_bool)
+                    == Some(true)
+                    && format
+                        .get("json_schema")
+                        .and_then(|schema| schema.get("schema"))
+                        .is_some() =>
+            {
+                crate::lossy_translation::require_opt_in(
+                    allow_lossy_features,
+                    &super::lossy_feature::LossyFeature::StrictJsonSchema,
+                    "`response_format.json_schema.strict` cannot be preserved by Vertex Gemini translation. Ask your administrator to enable lossy translation for this feature.",
+                )?;
+            },
             Some("json_schema")
                 if format
                     .get("json_schema")
@@ -1105,6 +1128,10 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    fn transform_request(body: &[u8]) -> Result<TransformResult, String> {
+        super::transform_request(body, &[])
+    }
 
     // -------------------------------------------------------------------------
     // Basic request transformation
@@ -2100,6 +2127,12 @@ mod tests {
 
         assert_eq!(parsed["generationConfig"]["responseMimeType"], "application/json");
         assert_eq!(parsed["generationConfig"]["responseSchema"]["type"], "object");
+
+        let mut explicit_false: Value = serde_json::from_slice(body).unwrap();
+        explicit_false["response_format"]["json_schema"]["strict"] = Value::Bool(false);
+        let result = transform_request(explicit_false.to_string().as_bytes()).unwrap();
+        let with_false: Value = serde_json::from_slice(&result.body).unwrap();
+        assert_eq!(with_false, parsed, "strict false must match an omitted strict flag");
     }
 
     // -------------------------------------------------------------------------

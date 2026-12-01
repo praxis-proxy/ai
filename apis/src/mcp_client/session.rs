@@ -281,21 +281,14 @@ impl McpSessionClient {
             Box::pin(transport.send_streaming_post(path, message, None, callout.forwarded_headers.clone(), &signal))
                 .await
                 .map_err(classify)?;
-        let (response, body, session_id) = accept_initialize_head(response, body).await?;
+        let (response, body, session_id) =
+            accept_initialize_head_past_deadline(response, body, callout.deadline).await?;
         if let Some(session_id) = session_id.as_ref() {
             // A cheap `Bytes` handle, kept so a failed handshake can end it.
             let _first = issued.set(session_id.clone());
         }
-        let mut responder = ServerRequestResponder {
-            client: self,
-            path,
-            stage,
-            callout,
-            session_id: session_id.as_ref(),
-            // None is negotiated until the result arrives.
-            protocol_version: None,
-            answered: 0,
-        };
+        // None: no version is negotiated until the result arrives.
+        let mut responder = ServerRequestResponder::new(self, path, stage, callout, session_id.as_ref(), None);
         let reply = read_reply(&response, body, self.max_response_bytes, &mut responder)
             .await
             .map_err(|error| past_deadline(error, callout.deadline))?;
@@ -378,10 +371,6 @@ impl McpSessionClient {
         clippy::too_many_arguments,
         reason = "transport, stage, path, callout, scope, and cursor describe one exchange"
     )]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "request, headers, and reply handling of one exchange"
-    )]
     async fn list_tools_exchange(
         &self,
         transport: &McpSubrequestClient,
@@ -413,15 +402,7 @@ impl McpSessionClient {
             .await
             .map_err(|error| self.classify(&error, &signal, callout.deadline))?;
         let (response, body) = reject_unsuccessful(response, body).await?;
-        let mut responder = ServerRequestResponder {
-            client: self,
-            path,
-            stage,
-            callout,
-            session_id,
-            protocol_version: Some(protocol_version),
-            answered: 0,
-        };
+        let mut responder = ServerRequestResponder::new(self, path, stage, callout, session_id, Some(protocol_version));
         let reply = read_reply(&response, body, self.max_response_bytes, &mut responder)
             .await
             .map_err(|error| past_deadline(error, callout.deadline))?;
@@ -583,7 +564,31 @@ struct ServerRequestResponder<'a> {
     answered: usize,
 }
 
-impl ServerRequestResponder<'_> {
+impl<'a> ServerRequestResponder<'a> {
+    /// Responder for one exchange, with no server request answered yet.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "client, path, stage, callout, session, and version describe one exchange"
+    )]
+    fn new(
+        client: &'a McpSessionClient,
+        path: &'a str,
+        stage: &'a Arc<dyn McpExchangeStage>,
+        callout: &'a McpSessionCallout,
+        session_id: Option<&'a HeaderValue>,
+        protocol_version: Option<&'a str>,
+    ) -> Self {
+        Self {
+            client,
+            path,
+            stage,
+            callout,
+            session_id,
+            protocol_version,
+            answered: 0,
+        }
+    }
+
     /// Handle the message in one SSE event: a response or error is the
     /// reply, a request is answered, and a notification or an event without
     /// data is skipped.
@@ -832,6 +837,17 @@ async fn accept_initialize_head(
             Err(error)
         },
     }
+}
+
+/// Accept the initialize head, mapping a deadline `504` to [`McpSessionError::Timeout`].
+async fn accept_initialize_head_past_deadline(
+    response: SubResponse,
+    body: Option<Box<dyn StreamingResponseBody>>,
+    deadline: Instant,
+) -> Result<(SubResponse, Option<Box<dyn StreamingResponseBody>>, Option<HeaderValue>), McpSessionError> {
+    accept_initialize_head(response, body)
+        .await
+        .map_err(|error| past_deadline(error, deadline))
 }
 
 /// Read the JSON-RPC reply to a request from a success response, within

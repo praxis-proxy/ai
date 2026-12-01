@@ -1092,6 +1092,78 @@ async fn an_anthropic_match_sets_the_configured_routing_headers() {
     assert!(set.contains(&("x-praxis-ai-operation", "messages_post")), "{set:?}");
 }
 
+/// Assert one registry literal is a valid static-backed header value.
+fn assert_static_routing_header(kind: &str, value: &'static str) {
+    let header = http::HeaderValue::from_static(value);
+    assert_eq!(header.as_bytes(), value.as_bytes(), "{kind}={value}");
+    assert_eq!(
+        header.as_bytes().as_ptr(),
+        value.as_ptr(),
+        "{kind}={value} must keep static backing storage"
+    );
+}
+
+/// Assert every entry in one registry publishes static-safe routing literals.
+fn assert_registry_routing_literals(entries: &[impl OperationEntry]) {
+    for entry in entries {
+        let spec = entry.spec();
+        assert_static_routing_header("application_protocol", spec.application_protocol.as_str());
+        assert_static_routing_header("operation_id", spec.operation_id);
+    }
+}
+
+/// Default routing headers reuse registry storage for the bodyless Chat Completions list.
+#[tokio::test]
+async fn default_routing_headers_share_registry_storage() {
+    let filter = default_filter();
+    let request = req("GET", "/v1/chat/completions");
+    let mut ctx = make_filter_context(&request);
+    drop(filter.on_request_head(&mut ctx).await.unwrap());
+
+    let matched = ctx.extensions.get::<AiOperationMatch>().copied().expect("match");
+    assert_eq!(matched.application_protocol.as_str(), "openai_chat_completions");
+    assert_eq!(matched.operation_id, "listChatCompletions");
+
+    let fields = [
+        (
+            "x-praxis-ai-application-protocol",
+            matched.application_protocol.as_str(),
+        ),
+        ("x-praxis-ai-operation", matched.operation_id),
+    ];
+    for (name, registry) in fields {
+        let header = ctx
+            .request_headers_to_set
+            .iter()
+            .find(|(key, _)| key.as_str() == name)
+            .map(|(_, value)| value)
+            .expect("missing routing header");
+        assert_eq!(header.as_bytes(), registry.as_bytes(), "{name} bytes");
+        assert_eq!(
+            header.as_bytes().as_ptr(),
+            registry.as_ptr(),
+            "{name} must share registry storage"
+        );
+    }
+}
+
+/// Every registered protocol and operation ID is a valid static header value.
+#[test]
+fn registered_protocol_and_operation_ids_are_valid_static_header_values() {
+    assert_registry_routing_literals(chat_completions_routes::operation_specs());
+    assert_registry_routing_literals(conversations_routes::operation_specs());
+    assert_registry_routing_literals(decisions_routes::operation_specs());
+    assert_registry_routing_literals(files_routes::operation_specs());
+    assert_registry_routing_literals(vector_stores_routes::operation_specs());
+    assert_registry_routing_literals(responses_routes::operation_specs());
+    assert_registry_routing_literals(anthropic_messages_routes::operation_specs());
+    assert_registry_routing_literals(gemini_routes::operation_specs());
+    assert_registry_routing_literals(bedrock_routes::operation_specs());
+    for registry in models::operation_specs() {
+        assert_registry_routing_literals(registry);
+    }
+}
+
 /// Both Models routes publish the client protocol and install its error formatter.
 #[tokio::test]
 async fn classifies_model_reads_using_the_client_protocol() {

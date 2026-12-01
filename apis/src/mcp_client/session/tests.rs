@@ -1322,10 +1322,11 @@ async fn buffering_chain_times_out_on_a_server_waiting_for_its_pong() {
     let (result, received) = initialize_pinged(buffering_client(1 << 20), script, Duration::from_millis(500)).await;
 
     // The buffered response head never arrives, so the executor ends the
-    // exchange at its deadline with a synthesized 504, as before this change.
+    // exchange at its deadline with a synthesized 504. That head maps through
+    // `past_deadline` to Timeout, matching the initialize reply path.
     assert_eq!(
         result,
-        Err(McpInitializeError::from(McpSessionError::Rejected { status: 504 })),
+        Err(McpInitializeError::from(McpSessionError::Timeout)),
         "the stream never ends"
     );
     assert!(
