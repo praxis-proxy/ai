@@ -112,8 +112,8 @@ mod tests {
         assert_eq!(r.status, 413, "oversized rewritten body should be 413");
         let body: serde_json::Value = serde_json::from_slice(r.body.as_deref().unwrap()).unwrap();
         assert_eq!(
-            body["error"]["message"],
-            "rewritten request body (100 bytes) exceeds maximum (50 bytes)"
+            body.pointer("/error/message").and_then(serde_json::Value::as_str),
+            Some("rewritten request body (100 bytes) exceeds maximum (50 bytes)")
         );
         let ct = r.headers.iter().find(|(k, _)| k == "content-type");
         assert_eq!(
