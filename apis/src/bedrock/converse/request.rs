@@ -142,7 +142,9 @@ fn validate_request_semantics(obj: &Map<String, Value>, stream: bool) -> Result<
         if is_supported_request_field(field) || value.is_null() || is_noop_request_field(field, value) {
             continue;
         }
-        return Err(format!("`{field}` is not supported by the Bedrock Converse translator"));
+        return Err(format!(
+            "`{field}` is not supported by the Bedrock Converse translator. Omit it from the request."
+        ));
     }
     drop(translate_tool_choice(obj)?);
     Ok(include_usage)
@@ -189,7 +191,7 @@ fn validate_stream_options(obj: &Map<String, Value>, stream: bool) -> Result<boo
             },
             other => {
                 return Err(format!(
-                    "`stream_options.{other}` is not supported by the Bedrock Converse translator"
+                    "`stream_options.{other}` is not supported by the Bedrock Converse translator. Remove it and keep only `include_usage` in `stream_options`."
                 ));
             },
         }
@@ -317,7 +319,11 @@ fn translate_messages(obj: &mut Map<String, Value>) -> Result<(Vec<Value>, Vec<V
                 let block = translate_tool_result(msg)?;
                 push_or_merge_message(&mut out, "user", vec![block]);
             },
-            other => return Err(format!("unsupported message role `{other}`")),
+            other => {
+                return Err(format!(
+                    "unsupported message role `{other}`. Use `system`, `developer`, `user`, `assistant`, or `tool`."
+                ));
+            },
         }
     }
 
@@ -360,14 +366,16 @@ fn append_system_content(parts: &mut Vec<Value>, content: Value, role: &str) -> 
         Value::Array(content_parts) => {
             for part in content_parts {
                 let Value::Object(mut part) = part else {
-                    return Err(format!("unsupported {role} content part type ``"));
+                    return Err(format!("unsupported {role} content part type. Set `type` to `text`."));
                 };
                 let part_type = match part.remove("type") {
                     Some(Value::String(part_type)) => part_type,
                     _ => String::new(),
                 };
                 if part_type != "text" {
-                    return Err(format!("unsupported {role} content part type `{part_type}`"));
+                    return Err(format!(
+                        "unsupported {role} content part type `{part_type}`. Use a `text` part."
+                    ));
                 }
                 let Some(Value::String(text)) = part.remove("text") else {
                     return Err(format!("{role} text content part is missing `text`"));
@@ -395,7 +403,7 @@ fn translate_user_content(content: Option<Value>) -> Result<Vec<Value>, String> 
             let mut blocks = Vec::new();
             for part in parts {
                 let Value::Object(mut part) = part else {
-                    return Err("unsupported user content part type ``".to_owned());
+                    return Err("unsupported user content part type. Set `type` to `text`.".to_owned());
                 };
                 let part_type = match part.remove("type") {
                     Some(Value::String(part_type)) => part_type,
@@ -409,10 +417,12 @@ fn translate_user_content(content: Option<Value>) -> Result<Vec<Value>, String> 
                         blocks.push(text_block(text));
                     },
                     "image_url" => {
-                        return Err("`image_url` content parts are not supported by this translator".to_owned());
+                        return Err("`image_url` content parts are not supported by this translator. Remove the image or replace it with a text description. If you need image input, ask your platform administrator for an endpoint that supports it.".to_owned());
                     },
                     other => {
-                        return Err(format!("unsupported user content part type `{other}`"));
+                        return Err(format!(
+                            "unsupported user content part type `{other}`. Use a `text` part."
+                        ));
                     },
                 }
             }
@@ -450,14 +460,16 @@ fn translate_assistant_content(msg: &mut Value) -> Result<Vec<Value>, String> {
         Some(Value::Array(parts)) => {
             for part in parts {
                 let Value::Object(mut part) = part else {
-                    return Err("unsupported assistant content part type ``".to_owned());
+                    return Err("unsupported assistant content part type. Set `type` to `text`.".to_owned());
                 };
                 let part_type = match part.remove("type") {
                     Some(Value::String(part_type)) => part_type,
                     _ => String::new(),
                 };
                 if part_type != "text" {
-                    return Err(format!("unsupported assistant content part type `{part_type}`"));
+                    return Err(format!(
+                        "unsupported assistant content part type `{part_type}`. Use a `text` part."
+                    ));
                 }
                 let Some(Value::String(text)) = part.remove("text") else {
                     return Err("assistant text content part is missing `text`".to_owned());
@@ -538,14 +550,16 @@ fn translate_tool_result(msg: &mut Value) -> Result<Value, String> {
             .into_iter()
             .map(|part| {
                 let Value::Object(mut part) = part else {
-                    return Err("unsupported tool content part type ``".to_owned());
+                    return Err("unsupported tool content part type. Set `type` to `text`.".to_owned());
                 };
                 let part_type = match part.remove("type") {
                     Some(Value::String(part_type)) => part_type,
                     _ => String::new(),
                 };
                 if part_type != "text" {
-                    return Err(format!("unsupported tool content part type `{part_type}`"));
+                    return Err(format!(
+                        "unsupported tool content part type `{part_type}`. Use a `text` part."
+                    ));
                 }
                 let Some(Value::String(text)) = part.remove("text") else {
                     return Err("tool text content part is missing `text`".to_owned());
@@ -745,7 +759,9 @@ fn translate_tool_choice(obj: &Map<String, Value>) -> Result<Option<Value>, Stri
         Some(Value::String(s)) if s == "auto" => Ok(Some(serde_json::json!({"auto": {}}))),
         Some(Value::String(s)) if s == "required" => Ok(Some(serde_json::json!({"any": {}}))),
         Some(Value::String(s)) if s == "none" => Ok(None),
-        Some(Value::String(s)) => Err(format!("unsupported `tool_choice` value `{s}`")),
+        Some(Value::String(s)) => Err(format!(
+            "unsupported `tool_choice` value `{s}`. Use `auto`, `required`, `none`, or a named function."
+        )),
         Some(Value::Object(tc)) => {
             if tc.get("type").and_then(Value::as_str) != Some("function") {
                 return Err("object `tool_choice` must have type `function`".to_owned());

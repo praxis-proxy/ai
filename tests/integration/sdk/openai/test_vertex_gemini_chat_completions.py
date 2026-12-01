@@ -535,6 +535,7 @@ class TestVertexGeminiChatCompletions:
                 ],
             )
         assert exc_info.value.status_code == 400
+        assert "Omit `image_url.detail`" in exc_info.value.response.json()["error"]["message"]
         assert FakeVertexGeminiHandler.last_request_body is None
 
     def test_strict_json_schema_is_rejected_before_vertex(self, openai_client: OpenAI) -> None:

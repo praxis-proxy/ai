@@ -61,11 +61,9 @@ const CHAT_REQUEST_SOURCE_MULTIPLIER: usize = 8;
 /// Map, message, and serializer capacity needed even for a short text input.
 const CHAT_REQUEST_FIXED_RESERVE: usize = 4_096;
 /// Request-phase admission error before any translated body is built.
-const CHAT_REQUEST_OVERFLOW: &str =
-    "Chat request translation exceeds a processing limit set by the platform administrator.";
+const CHAT_REQUEST_OVERFLOW: &str = "Chat request translation exceeds a processing limit set by the platform administrator. Shorten `input` or remove unused `tools`. If you need to send the full request, ask your platform administrator to increase the request translation budget.";
 /// Response-phase admission error before a buffered Chat body is parsed.
-const CHAT_RESPONSE_OVERFLOW: &str =
-    "Chat response translation exceeds a processing limit set by the platform administrator.";
+const CHAT_RESPONSE_OVERFLOW: &str = "Chat response translation exceeds a processing limit. Try lowering `max_output_tokens`, shortening `input` or `instructions`, or removing unused `tools`. If it persists, ask your platform administrator to increase the response translation budget.";
 /// Reserve client-owned request fields cloned into opening and terminal snapshots.
 const CHAT_STREAM_ECHO_MULTIPLIER: usize = 16;
 /// Part of that reserve covers encoded opening and terminal snapshots in flight.
@@ -253,10 +251,7 @@ impl ResponsesToChatCompletionsFilter {
             Ok(value) => value,
             Err(outcome) => return Ok(Err(outcome)),
         };
-        let stream = translated
-            .get("stream")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false);
+        let stream = translated.get("stream") == Some(&serde_json::Value::Bool(true));
         if !reserve_chat_request_wire(ctx, &translated) {
             return Ok(Err(chat_request_budget_rejection()));
         }
@@ -268,9 +263,14 @@ impl ResponsesToChatCompletionsFilter {
                 max_bytes = self.config.max_rewritten_body_bytes,
                 "translated request body exceeds maximum size"
             );
-            return Ok(Err(SelectedUpstreamBodyOutcome::Reject(
-                rewritten_body_too_large_rejection(serialized.len(), self.config.max_rewritten_body_bytes),
-            )));
+            let rejection = rewritten_body_too_large_rejection(
+                serialized.len(),
+                self.config.max_rewritten_body_bytes,
+                Some(
+                    "Shorten `input` or remove unused `tools`. If you need to send the full request, ask your platform administrator to increase the translated request size limit.",
+                ),
+            );
+            return Ok(Err(SelectedUpstreamBodyOutcome::Reject(rejection)));
         }
         Ok(Ok((serialized, stream)))
     }
@@ -363,7 +363,7 @@ impl ResponsesToChatCompletionsFilter {
             return Ok(FilterAction::Reject(responses_error_rejection(
                 502,
                 "server_error",
-                "upstream provider returned an unsupported response representation",
+                "upstream provider returned an unsupported response representation. Ask your platform administrator to check the backend response status, content type, and encoding.",
             )));
         }
         let Some((response_id, created_at)) = stream_identity(ctx) else {
@@ -1069,7 +1069,7 @@ fn finite_response_transform(ctx: &HttpFilterContext<'_>) -> Result<Option<Finit
             return Err(FilterAction::Reject(responses_error_rejection(
                 502,
                 "server_error",
-                "upstream provider returned an unsupported response representation",
+                "upstream provider returned an unsupported response representation. Ask your platform administrator to check the backend response status, content type, and encoding.",
             )));
         }
         return Ok(Some(FiniteResponse::Success));
@@ -1201,7 +1201,7 @@ fn sse_for_non_streaming_rejection() -> FilterAction {
     FilterAction::Reject(responses_error_rejection(
         502,
         "server_error",
-        "upstream provider returned a streaming response for a non-streaming request",
+        "upstream provider returned a streaming response for a non-streaming request. Ask your platform administrator to route requests to a backend that honors `stream`.",
     ))
 }
 
@@ -1210,7 +1210,7 @@ fn non_sse_success_for_streaming_rejection() -> FilterAction {
     FilterAction::Reject(responses_error_rejection(
         502,
         "server_error",
-        "upstream provider returned a non-streaming success response for a streaming request",
+        "upstream provider returned a non-streaming success response for a streaming request. Set `stream` to false if you can use a buffered response, or ask your platform administrator to route requests to a backend that supports streaming.",
     ))
 }
 
@@ -1219,11 +1219,15 @@ fn non_ok_sse_rejection() -> FilterAction {
     FilterAction::Reject(responses_error_rejection(
         502,
         "server_error",
-        "upstream provider returned an error event stream",
+        "upstream provider returned an error event stream. Ask your platform administrator to check why the backend returned an SSE response for an HTTP error.",
     ))
 }
 
 /// Build the fail-closed [`Rejection`] for missing classifier or validator state.
 fn missing_pipeline_state() -> Rejection {
-    responses_error_rejection(500, "server_error", "request pipeline state is unavailable")
+    responses_error_rejection(
+        500,
+        "server_error",
+        "Request pipeline state is unavailable. Ask your platform administrator to check that the route prepares the Responses request and resolves any referenced history before translation.",
+    )
 }

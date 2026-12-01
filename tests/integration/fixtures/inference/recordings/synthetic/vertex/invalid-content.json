@@ -56,7 +56,7 @@
             "kind": "json",
             "value": {
               "error": {
-                "message": "image_url detail cannot be translated to Vertex Gemini",
+                "message": "image_url detail cannot be translated to Vertex Gemini. Omit `image_url.detail`.",
                 "type": "invalid_request_error",
                 "param": null,
                 "code": "invalid_request_error"

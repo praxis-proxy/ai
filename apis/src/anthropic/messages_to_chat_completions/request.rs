@@ -52,7 +52,8 @@ const UNREPRESENTABLE_FIELDS: [&str; 13] = [
 /// Names both connector surfaces so a client that sent either one learns the
 /// feature, not just the field, is unavailable on this route.
 const MCP_CONNECTOR_UNSUPPORTED: &str = "the MCP connector (`mcp_servers` and `mcp_toolset` tools) is not supported \
-                                         when translating Anthropic Messages to Chat Completions";
+                                         when translating Anthropic Messages to Chat Completions. Remove `mcp_servers` and `mcp_toolset` \
+                                         tools, or ask your platform administrator for a Messages endpoint that supports the MCP connector.";
 
 /// Anthropic Messages fields without a Chat Completions equivalent.
 ///
@@ -239,7 +240,10 @@ fn degrade_extended_thinking(body: &mut Map<String, Value>) -> Result<bool, Stri
     };
     if let Some(recognized) = thinking_recognized {
         if !recognized {
-            return Err("unsupported `thinking` shape for Chat Completions translation".to_owned());
+            return Err(
+                "unsupported `thinking` shape for Chat Completions translation. Omit `thinking` from the request."
+                    .to_owned(),
+            );
         }
         thinking_budget_within_max_tokens(body)?;
         body.remove("thinking");
@@ -346,7 +350,10 @@ fn thinking_budget_within_max_tokens(body: &Map<String, Value>) -> Result<(), St
 /// example `clear_tool_uses_*`), unknown edit field, or malformed `keep` is a
 /// shape the translator cannot honor and is rejected rather than silently dropped.
 fn recognized_thinking_edits(value: &Value) -> Result<usize, String> {
-    let error = || "unsupported `context_management` for Chat Completions translation".to_owned();
+    let error = || {
+        "unsupported `context_management` for Chat Completions translation. Omit `context_management` from the request."
+            .to_owned()
+    };
     let obj = value.as_object().ok_or_else(error)?;
     if obj.keys().any(|key| key != "edits") {
         return Err(error());
@@ -512,7 +519,10 @@ fn strip_map_cache_control(obj: &mut Map<String, Value>, degraded: &mut bool) ->
             *degraded = true;
             Ok(())
         },
-        Some(_) => Err("unsupported `cache_control` marker for Chat Completions translation".to_owned()),
+        Some(_) => Err(
+            "unsupported `cache_control` marker for Chat Completions translation. Remove the caching marker."
+                .to_owned(),
+        ),
     }
 }
 
@@ -815,7 +825,9 @@ fn system_parts_from_content(content: Value) -> SystemParts {
 fn validate_faithful_request(body: &Map<String, Value>) -> Result<(), String> {
     for field in UNMAPPABLE_FIELDS {
         if body.get(field).is_some_and(|value| !value.is_null()) {
-            return Err(format!("`{field}` cannot be translated to Chat Completions"));
+            return Err(format!(
+                "`{field}` cannot be translated to Chat Completions. Omit it from the request."
+            ));
         }
     }
     if let Some(system) = body.get("system") {
@@ -850,14 +862,14 @@ fn validate_faithful_request(body: &Map<String, Value>) -> Result<(), String> {
                 .get("user_id")
                 .is_some_and(|value| !value.is_null() && !value.is_string())
         {
-            return Err("unsupported Anthropic `metadata` for Chat Completions translation".to_owned());
+            return Err("unsupported Anthropic `metadata` for Chat Completions translation. Omit `metadata` or send only a string `metadata.user_id`.".to_owned());
         }
     }
     if let Some(messages) = body.get("messages") {
         let messages = messages.as_array().ok_or("`messages` must be an array")?;
         for message in messages {
             if !has_only_keys(message, &["role", "content"]) {
-                return Err("unsupported Anthropic message field for Chat Completions translation".to_owned());
+                return Err("unsupported Anthropic message field for Chat Completions translation. Keep only `role` and `content` in each message.".to_owned());
             }
             let role = message
                 .get("role")
@@ -866,7 +878,9 @@ fn validate_faithful_request(body: &Map<String, Value>) -> Result<(), String> {
             // Claude Code can put a text-only system message in this array.
             // Chat Completions represents it directly; the backend owns ordering.
             if !matches!(role, "system" | "user" | "assistant") {
-                return Err(format!("unsupported Anthropic message role `{role}`"));
+                return Err(format!(
+                    "unsupported Anthropic message role `{role}`. Use `user`, `assistant`, or `system`."
+                ));
             }
             match message.get("content") {
                 Some(Value::String(_)) => {},
@@ -888,7 +902,7 @@ fn validate_faithful_request(body: &Map<String, Value>) -> Result<(), String> {
                 _ => false,
             };
             if !supported_type {
-                return Err("typed Anthropic tools cannot be translated to Chat Completions".to_owned());
+                return Err("typed Anthropic tools cannot be translated to Chat Completions. Remove the typed tool or replace it with a custom tool that declares `name` and `input_schema`.".to_owned());
             }
             if !tool.get("name").is_some_and(Value::is_string) {
                 return Err("tool requires a string `name`".to_owned());
@@ -908,7 +922,7 @@ fn validate_faithful_request(body: &Map<String, Value>) -> Result<(), String> {
                 )
             }) {
                 return Err(format!(
-                    "unsupported Anthropic tool field `{key}` for Chat Completions translation"
+                    "unsupported Anthropic tool field `{key}` for Chat Completions translation. Omit that field from the tool."
                 ));
             }
             if tool
@@ -960,7 +974,7 @@ fn validate_faithful_request(body: &Map<String, Value>) -> Result<(), String> {
             .and_then(Value::as_array)
             .is_some_and(|tools| !tools.is_empty());
         if !valid || !valid_parallel || (needs_tools && !has_tools) {
-            return Err("unsupported Anthropic `tool_choice` for Chat Completions translation".to_owned());
+            return Err("unsupported Anthropic `tool_choice` for Chat Completions translation. Omit it or select a declared tool by name.".to_owned());
         }
     }
     Ok(())
@@ -985,7 +999,9 @@ fn validate_content_blocks(blocks: &[Value], role: &str) -> Result<(), String> {
                     || !has_only_keys(block, &["type", "source", "cache_control"])
                     || !null_or_absent(block, "cache_control")
                 {
-                    return Err("image block has an unsupported `source`".to_owned());
+                    return Err(
+                        "image block has an unsupported `source`. Use a URL or base64 image source, and omit `cache_control` and any extra fields from the image block.".to_owned(),
+                    );
                 }
             },
             Some("thinking")
@@ -1025,7 +1041,9 @@ fn validate_content_blocks(blocks: &[Value], role: &str) -> Result<(), String> {
                                 format!("tool_result `content` text block cannot be translated: {reason}")
                             } else {
                                 let kind = part.get("type").and_then(Value::as_str).unwrap_or("missing");
-                                format!("tool_result `content` has an unsupported part `{kind}`")
+                                format!(
+                                    "tool_result `content` has an unsupported part `{kind}`. Replace it with a text part."
+                                )
                             };
                             return Err(reason);
                         }
@@ -1053,10 +1071,14 @@ fn validate_content_blocks(blocks: &[Value], role: &str) -> Result<(), String> {
                 ) || !null_or_absent(block, "toolset_name")
                     || !null_or_absent(block, "cache_control")
                 {
-                    return Err("unsupported Anthropic tool_result field for Chat Completions translation".to_owned());
+                    return Err("unsupported Anthropic tool_result field for Chat Completions translation. Keep only `type`, `tool_use_id`, `content`, and `is_error`.".to_owned());
                 }
             },
-            Some(kind) => return Err(format!("unsupported Anthropic content block `{kind}`")),
+            Some(kind) => {
+                return Err(format!(
+                    "unsupported Anthropic content block `{kind}`. Remove that block or replace it with text."
+                ));
+            },
             None => return Err("Anthropic content block requires a string `type`".to_owned()),
         }
     }
@@ -1086,7 +1108,9 @@ fn text_block_rejection(block: &Value) -> Option<String> {
         .get("citations")
         .is_some_and(|citations| !citations.is_null() && !citations.as_array().is_some_and(Vec::is_empty))
     {
-        return Some("`citations` cannot be translated to Chat Completions".to_owned());
+        return Some(
+            "`citations` cannot be translated to Chat Completions. Remove `citations` from the text block.".to_owned(),
+        );
     }
     if !null_or_absent(block, "cache_control") {
         return Some(
@@ -1308,7 +1332,7 @@ fn reject_unrepresentable_fields(body: &mut Map<String, Value>) -> Result<(), St
                 return Err(MCP_CONNECTOR_UNSUPPORTED.to_owned());
             }
             return Err(format!(
-                "`{field}` is not supported when translating Anthropic Messages to Chat Completions"
+                "`{field}` is not supported when translating Anthropic Messages to Chat Completions. Omit it from the request."
             ));
         }
     }
@@ -2029,7 +2053,7 @@ fn map_output_config(
     }
     match config.keys().next() {
         Some(key) => Err(format!(
-            "`output_config.{key}` is not supported when translating Anthropic Messages to Chat Completions"
+            "`output_config.{key}` is not supported when translating Anthropic Messages to Chat Completions. Omit that field from `output_config`."
         )),
         None => Ok(()),
     }

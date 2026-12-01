@@ -130,7 +130,9 @@ fn validate_request_fields(
         {
             continue;
         }
-        return Err(format!("`{field}` cannot be translated to Vertex Gemini"));
+        return Err(format!(
+            "`{field}` cannot be translated to Vertex Gemini. Omit `{field}` from the request."
+        ));
     }
     if let Some(stop) = obj.get("stop").filter(|value| !value.is_null())
         && !stop.is_string()
@@ -168,13 +170,15 @@ fn validate_request_fields(
                     )?;
                 }
             },
-            _ => return Err("unsupported `response_format` for Vertex Gemini translation".to_owned()),
+            _ => return Err("unsupported `response_format` for Vertex Gemini translation. Use `text`, `json_object`, or `json_schema` with `json_schema.schema`.".to_owned()),
         }
     }
     if let Some(options) = obj.get("stream_options").filter(|value| !value.is_null()) {
         let options = options.as_object().ok_or("`stream_options` must be an object")?;
-        if options.keys().any(|key| key != "include_usage") {
-            return Err("unsupported `stream_options` field for Vertex Gemini translation".to_owned());
+        if let Some(field) = options.keys().find(|key| *key != "include_usage") {
+            return Err(format!(
+                "Omit `stream_options.{field}`. Vertex Gemini translation only supports `stream_options.include_usage`."
+            ));
         }
     }
     Ok(())
@@ -345,7 +349,11 @@ fn convert_one_message(
             let is_continuation = is_tool_result_continuation(prior);
             convert_tool_result(contents, tool_call_names, msg, is_continuation)?;
         },
-        _ => return Err(format!("unsupported message role `{role}`")),
+        _ => {
+            return Err(format!(
+                "unsupported message role `{role}`. Use `system`, `developer`, `user`, `assistant`, `tool`, or `function`."
+            ));
+        },
     }
     Ok(())
 }
@@ -362,12 +370,12 @@ fn validate_message_fields(msg: &Value, role: &str) -> Result<(), String> {
         "function" => &["role", "content", "name"],
         _ => return Ok(()),
     };
-    if fields
+    if let Some((field, _)) = fields
         .iter()
-        .any(|(key, value)| !allowed.contains(&key.as_str()) && !value.is_null())
+        .find(|(key, value)| !allowed.contains(&key.as_str()) && !value.is_null())
     {
         return Err(format!(
-            "unsupported `{role}` message field for Vertex Gemini translation"
+            "unsupported `{role}` message field `{field}` for Vertex Gemini translation. Omit it from `messages`."
         ));
     }
     Ok(())
@@ -390,7 +398,7 @@ fn collect_system_parts(parts: &mut Vec<Value>, msg: &mut Value) -> Result<(), S
         Some(Value::Array(content_parts)) => {
             for part in content_parts.iter_mut() {
                 if part.get("type").and_then(Value::as_str) != Some("text") {
-                    return Err("unsupported system content part".to_owned());
+                    return Err("unsupported system content part. Use text parts in system messages.".to_owned());
                 }
                 let text = part.get_mut("text").ok_or("system text part is missing `text`")?;
                 // A non-string `text` is malformed, not empty: reject it rather
@@ -457,7 +465,7 @@ impl UserPartKind {
             Some("text") => Ok(Self::Text),
             Some("image_url") => Ok(Self::ImageUrl),
             other => Err(format!(
-                "unsupported user content part type `{}`",
+                "unsupported user content part type `{}`. Use `text` or `image_url` parts.",
                 other.unwrap_or("<missing>")
             )),
         }
@@ -490,15 +498,21 @@ fn convert_multipart_content(content_parts: &mut [Value]) -> Result<Vec<Value>, 
                     .and_then(|image| image.get("detail"))
                     .is_some_and(|detail| !detail.is_null() && detail != "auto")
                 {
-                    return Err("image_url detail cannot be translated to Vertex Gemini".to_owned());
+                    return Err(
+                        "image_url detail cannot be translated to Vertex Gemini. Omit `image_url.detail`.".to_owned(),
+                    );
                 }
-                parts.push(convert_image_url(part.take()).ok_or("image_url part requires a supported URL")?);
+                parts.push(convert_image_url(part.take()).ok_or(INVALID_IMAGE_URL)?);
             },
         }
     }
 
     Ok(parts)
 }
+
+/// Client guidance for a missing URL string or malformed inline image URL.
+const INVALID_IMAGE_URL: &str =
+    "Set `image_url.url` to a URL string, or use `data:<mime>;base64,<data>` for an inline image.";
 
 /// Convert an OpenAI `image_url` content part to a Gemini `inlineData`
 /// or `fileData` part.
@@ -602,9 +616,9 @@ fn convert_assistant_message(
 fn validate_assistant_part(part: &Value) -> Result<(), String> {
     match part.get("type").and_then(Value::as_str) {
         Some("text") => Ok(()),
-        Some("refusal") => Err("assistant refusal cannot be translated to Vertex Gemini".to_owned()),
+        Some("refusal") => Err("assistant refusal cannot be translated to Vertex Gemini. Remove the `refusal` part from the assistant message.".to_owned()),
         other => Err(format!(
-            "unsupported assistant content part type `{}`",
+            "unsupported assistant content part type `{}`. Use text parts in assistant messages.",
             other.unwrap_or("<missing>")
         )),
     }
@@ -653,7 +667,7 @@ fn collect_assistant_content(parts: &mut Vec<Value>, content: Option<&mut Value>
 )]
 fn convert_tool_call(tc: &mut Value) -> Result<Value, String> {
     if tc.get("type").and_then(Value::as_str) != Some("function") {
-        return Err("only function tool calls can be translated to Vertex Gemini".to_owned());
+        return Err("only function tool calls can be translated to Vertex Gemini. Remove non-function calls from `messages[].tool_calls`.".to_owned());
     }
 
     // Take the function object out so its owned fields can be moved into the
@@ -789,7 +803,9 @@ fn tool_result_content(msg: &mut Value) -> Result<Cow<'static, str>, String> {
             let mut text_parts = Vec::with_capacity(parts.len());
             for part in parts.iter() {
                 if part.get("type").and_then(Value::as_str) != Some("text") {
-                    return Err("unsupported tool result content part".to_owned());
+                    return Err(
+                        "unsupported tool result content part. Send the tool message content as text.".to_owned(),
+                    );
                 }
                 text_parts.push(
                     part.get("text")
@@ -1015,7 +1031,9 @@ fn convert_tools(obj: &mut Map<String, Value>) -> Result<Option<Value>, String> 
 
     for tool in tools {
         if tool.get("type").and_then(Value::as_str) != Some("function") {
-            return Err("unsupported tool type for Vertex Gemini translation".to_owned());
+            return Err(
+                "unsupported tool type for Vertex Gemini translation. Use only `function` tools in `tools`.".to_owned(),
+            );
         }
 
         let Some(Value::Object(mut function)) = tool.get_mut("function").map(Value::take) else {
@@ -1036,12 +1054,17 @@ fn convert_tools(obj: &mut Map<String, Value>) -> Result<Option<Value>, String> 
             decl.insert("parameters".to_owned(), params);
         }
 
-        if function.iter().any(|(key, value)| {
+        if let Some((field, value)) = function.iter().find(|(key, value)| {
             !(matches!(key.as_str(), "name" | "description" | "parameters")
                 || value.is_null()
-                || (key == "strict" && value.as_bool() == Some(false)))
+                || (key.as_str() == "strict" && value.as_bool() == Some(false)))
         }) {
-            return Err("unsupported function tool field for Vertex Gemini translation".to_owned());
+            if field == "strict" && value.as_bool() == Some(true) {
+                return Err("Vertex Gemini translation cannot preserve strict tool schemas. Omit `tools[].function.strict` if strict enforcement is optional. If you need strict enforcement, ask your platform administrator to route the request to a backend that supports it.".to_owned());
+            }
+            return Err(format!(
+                "Unsupported function tool field `{field}` for Vertex Gemini translation. Omit `tools[].function.{field}` from the request."
+            ));
         }
 
         if !decl.get("name").is_some_and(Value::is_string) {
@@ -1083,7 +1106,7 @@ fn convert_tool_choice(obj: &mut Map<String, Value>) -> Result<Option<Value>, St
             "required" => Some(function_calling_tool_config("ANY", None)),
             // "auto" is the Gemini default — no need to send toolConfig.
             "auto" => None,
-            _ => return Err(format!("unsupported tool_choice `{s}`")),
+            _ => return Err(format!("unsupported tool_choice `{s}`. Use `auto`, `none`, `required`, or a named function.")),
         },
         Value::Object(tc) if tc.get("type").and_then(Value::as_str) == Some("function") => {
             let name = match tc.get_mut("function") {
@@ -1095,7 +1118,7 @@ fn convert_tool_choice(obj: &mut Map<String, Value>) -> Result<Option<Value>, St
             };
             Some(function_calling_tool_config("ANY", Some(name)))
         },
-        _ => return Err("unsupported tool_choice for Vertex Gemini translation".to_owned()),
+        _ => return Err("unsupported tool_choice for Vertex Gemini translation. Use `auto`, `none`, `required`, or a function object with `function.name`.".to_owned()),
     };
     Ok(converted)
 }
@@ -1783,7 +1806,7 @@ mod tests {
     fn untranslatable_content_and_controls_are_rejected() {
         for (field, request) in [
             (
-                "image_url",
+                "Set `image_url.url`",
                 json!({"model": "gemini-1.5-pro", "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {}}]}]}),
             ),
             (
@@ -1799,12 +1822,12 @@ mod tests {
                 json!({"model": "gemini-1.5-pro", "messages": [{"role": "user", "content": "Hi"}], "tools": [{"type": "web_search"}]}),
             ),
             (
-                "temperature",
+                "`response_format`",
                 json!({"model": "gemini-1.5-pro", "messages": [{"role": "user", "content": "Hi"}], "response_format": {"type": "unknown"}, "temperature": 0.7}),
             ),
         ] {
             let error = transform_request(request.to_string().as_bytes()).unwrap_err();
-            assert!(!error.is_empty(), "{field}");
+            assert!(error.contains(field), "{error}");
         }
     }
 
@@ -2209,7 +2232,12 @@ mod tests {
 
         let mut strict = body;
         strict["tools"][0]["function"]["strict"] = Value::Bool(true);
-        assert!(transform_request(strict.to_string().as_bytes()).is_err());
+        let error = transform_request(strict.to_string().as_bytes()).unwrap_err();
+        assert!(error.contains("Omit `tools[].function.strict`"), "{error}");
+        assert!(
+            error.contains("route the request to a backend that supports it"),
+            "{error}"
+        );
     }
 
     // -------------------------------------------------------------------------

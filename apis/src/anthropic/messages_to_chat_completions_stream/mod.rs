@@ -489,7 +489,7 @@ fn store_event_buffer(
     buffer.scanned = buffer.text.len().saturating_sub(1);
     if buffer.text.len() + usize::from(buffer.pending_cr) > max_partial_event_bytes {
         return Err(format!(
-            "Anthropic Messages stream event exceeds a size limit set by the platform administrator (maximum {max_partial_event_bytes} bytes)."
+            "Anthropic Messages stream event exceeds a size limit set by the platform administrator (maximum {max_partial_event_bytes} bytes). Ask your platform administrator to increase the translation event size limit or check why the upstream sends oversized events."
         ).into());
     }
     if !end_of_stream && (!buffer.text.is_empty() || buffer.pending_cr || buffer.emitted_cr) {
@@ -945,7 +945,7 @@ fn emit_tool_block_start(
     let opened = get_tool_block_count(state);
     if opened >= max_tool_blocks {
         return Err(format!(
-            "Streaming tool call count exceeds the limit set by the platform administrator (maximum {max_tool_blocks})."
+            "Upstream streaming tool call count exceeds the limit set by the platform administrator (maximum {max_tool_blocks}). Ask your platform administrator to increase the streaming tool-call limit."
         )
         .into());
     }
@@ -1365,7 +1365,7 @@ fn emit_event(output: &mut Vec<u8>, event_type: &str, data: &Value) {
 fn emit_upstream_transform_error(output: &mut Vec<u8>) {
     let body = crate::anthropic::wire::error_body(
         crate::anthropic::wire::ErrorType::Api,
-        "upstream response could not be transformed",
+        "upstream response could not be transformed. Ask your platform administrator to check whether the Chat Completions backend returns valid streaming choices and tool calls.",
         None,
     );
     output.extend_from_slice(b"event: error\ndata: ");

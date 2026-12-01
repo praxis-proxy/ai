@@ -5693,8 +5693,9 @@ class TestResponsesReasoningVLLM:
                 assert item.summary == [], "a best-effort summary must stay empty"
 
     @pytest.mark.parametrize("summary", ["concise", "detailed"])
+    @pytest.mark.parametrize("field", ["summary", "generate_summary"])
     def test_explicit_reasoning_summary_is_rejected_against_a_capture(
-        self, reasoning_capture_client, summary,
+        self, reasoning_capture_client, summary, field,
     ):
         """An explicit summary value still fails closed before the backend."""
         client, forwarded = reasoning_capture_client
@@ -5703,11 +5704,12 @@ class TestResponsesReasoningVLLM:
             client.responses.create(
                 model=CHAT_TRANSLATION_MODEL,
                 input="What is 2+2?",
-                reasoning={"summary": summary},
+                reasoning={field: summary},
                 store=False,
                 max_output_tokens=64,
             )
         assert exc_info.value.status_code == 400
+        assert f"`reasoning.{field}`" in exc_info.value.response.json()["error"]["message"]
         assert forwarded[before:] == [], "a rejected summary must not reach the backend"
 
     def test_reasoning_only_stored_continuation(self, reasoning_capture_client):
@@ -6409,6 +6411,9 @@ class TestResponsesToChatCompletionsVLLM:
                 )
             assert exc_info.value.status_code == 400, "unsupported output must return 400"
             assert reason in str(exc_info.value), "error message must name the unsupported field"
+            if isinstance(output, list):
+                message = exc_info.value.response.json()["error"]["message"]
+                assert "Send `output` as a string or an array of `input_text` parts." in message
             assert not forwarded, "unsupported output must not reach the Chat backend"
 
     def test_malformed_tools_stop_before_chat_backend(self, reasoning_capture_client):
