@@ -764,10 +764,12 @@ impl HttpFilter for WebSearchDispatchFilter {
             return Ok(FilterAction::Continue);
         }
 
-        let selected_values: Vec<_> = selected.iter().map(|(_, item)| *item).collect();
-        let admissions = state
-            .max_tool_calls
-            .map(|_| current_round_tool_call_admissions(state, &selected_values));
+        let admissions = state.max_tool_calls.map(|_| {
+            // The borrowed projection is needed only for synchronous admission;
+            // release it before constructing the asynchronous dispatch future.
+            let values: Vec<_> = selected.iter().map(|(_, item)| *item).collect();
+            current_round_tool_call_admissions(state, &values)
+        });
         let context_size = ctx
             .filter_metadata
             .get("tool_parse.search_context_size")

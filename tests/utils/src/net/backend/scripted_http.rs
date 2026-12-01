@@ -635,6 +635,11 @@ fn parse_request_headers(lines: &[&str]) -> ParsedHeaders {
     for line in lines.iter().take_while(|line| !line.is_empty()) {
         apply_header_line(&mut state, line);
     }
+    if let Some(coding) = state.headers.get(http::header::TRANSFER_ENCODING) {
+        state.malformed |= !coding.as_bytes().eq_ignore_ascii_case(b"chunked")
+            || state.headers.get_all(http::header::TRANSFER_ENCODING).iter().count() != 1
+            || state.headers.contains_key(http::header::CONTENT_LENGTH);
+    }
     ParsedHeaders {
         body_bytes: state.body_bytes,
         connection_upgrade: state.connection_upgrade,
@@ -741,6 +746,43 @@ mod tests {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     use super::*;
+
+    /// Capture payload bytes independently of chunk sizes, extensions, and trailers.
+    #[tokio::test]
+    async fn scripted_http_backend_captures_chunked_request() {
+        let mut backend = start_scripted_http_backend(
+            "POST",
+            "/v1/responses",
+            vec![HttpServerAction::Json {
+                status: 200,
+                body: "{}".to_owned(),
+            }],
+        )
+        .await;
+        let mut stream = tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, backend.port()))
+            .await
+            .unwrap();
+        stream.write_all(b"POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n2;test=yes\r\n{\"\r\n5\r\nz\":1}\r\n0\r\nX-Test: done\r\n\r\n").await.unwrap();
+        let HttpBackendEvent::Request(request) = next_event(&mut backend).await else {
+            panic!("backend must capture the decoded request");
+        };
+        assert_eq!(request.body, Bytes::from_static(b"{\"z\":1}"));
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.unwrap();
+        assert!(response.starts_with(b"HTTP/1.1 200"));
+    }
+
+    /// The test backend supports one unambiguous transfer framing at a time.
+    #[test]
+    fn scripted_http_backend_rejects_ambiguous_transfer_framing() {
+        for headers in [
+            vec!["Transfer-Encoding: chunked", "Content-Length: 2"],
+            vec!["Transfer-Encoding: chunked", "Transfer-Encoding: chunked"],
+            vec!["Transfer-Encoding: gzip"],
+        ] {
+            assert!(parse_request_headers(&headers).malformed);
+        }
+    }
 
     /// Capture a request body exactly once and preserve its parsed metadata.
     #[tokio::test]

@@ -62,8 +62,31 @@ configured body limits.
 
 The initial endpoint scope is `POST /v1/chat/completions` (query strings do not
 change matching). Other methods, catalog/health requests, Responses, Anthropic,
-MCP, and A2A bypass this filter. Additional inference protocols require an
-agreed extraction and policy contract; accepting any JSON body is unsafe.
+MCP, and A2A bypass selection. Configure the filter's existing conditions as in
+the example to also exclude its pre-read buffering requirement:
+
+```yaml
+conditions:
+  - when:
+      methods: [POST]
+      path: /v1/chat/completions
+```
+
+The pinned Core adapters call `FilterPipeline::request_body_mode_for` before
+reading the body, excluding requirements ruled out by these method/path
+conditions. Without them, the filter's endpoint guard skips
+selection but its static `StreamBuffer` requirement still applies. Other
+applicable filters can require buffering. This behavior requires the condition
+planning in [Core PR #1733]. Additional protocols need an agreed extraction and
+policy contract; accepting any JSON body is unsafe.
+
+Matching chat requests still wait for the complete JSON: a late duplicate model
+or malformed tail must be rejected before any request is sent to a pool.
+Auto-route also needs the complete semantic input before selection and rewrite.
+Early forwarding would require a separate streaming contract; this change does
+not introduce one.
+
+[Core PR #1733]: https://github.com/praxis-proxy/praxis/pull/1733
 
 `model_to_header` remains permissive field promotion; `model_rewrite` remains
 static aliases/defaults. Changing their defaults would break existing

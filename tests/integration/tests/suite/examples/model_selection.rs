@@ -3,6 +3,8 @@
 
 //! Real HTTP routing through the example, with a controlled semantic integration.
 
+mod participation;
+
 use std::{
     collections::HashMap,
     sync::{
@@ -121,7 +123,13 @@ pub(crate) fn model_selection_auto_routes_missing_and_explicit_model_in_same_con
             request.body.as_bytes(),
             &["/model"],
         );
-        assert_eq!(serde_json::from_str::<Value>(&request.body).unwrap(), expected);
+        let actual: Value = serde_json::from_str(&request.body).unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(
+            praxis_test_utils::body_contract::retained_json_order_mismatch(&expected, &actual),
+            None,
+            "active model selection must retain object-member and nested order"
+        );
         assert_stamp_and_length(request, "reasoning-large");
     }
     assert_eq!(calls.load(Ordering::SeqCst), 2);

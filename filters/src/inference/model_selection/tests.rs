@@ -8,33 +8,88 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use super::*;
 use crate::test_utils::{make_filter_context, make_request};
 
-/// Shared tracing output sink for payload-privacy assertions.
-#[derive(Clone)]
-struct LogWriter(Arc<std::sync::Mutex<Vec<u8>>>);
-
-impl std::io::Write for LogWriter {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
+#[test]
+fn endpoint_guard_is_limited_to_chat_completions() {
+    for (method, path, applies) in [
+        (http::Method::POST, "/v1/chat/completions", true),
+        (http::Method::POST, "/v1/chat/completions?query=1", true),
+        (http::Method::GET, "/v1/chat/completions", false),
+        (http::Method::POST, "/v1/responses", false),
+        (http::Method::POST, "/mcp", false),
+    ] {
+        assert_eq!(is_chat_completion(&make_request(method, path)), applies);
     }
 }
 
-/// Capture all tracing levels on the current thread, independently of other tests.
+/// Existing model members keep their slot; an absent model is appended.
+const MODEL_POSITION_CASES: [(&str, &str); 4] = [
+    (
+        r#"{"model":"small","messages":[],"stream":true}"#,
+        r#"{"model":"reasoning-large","messages":[],"stream":true}"#,
+    ),
+    (
+        r#"{"messages":[],"model":"small","stream":true}"#,
+        r#"{"messages":[],"model":"reasoning-large","stream":true}"#,
+    ),
+    (
+        r#"{"messages":[],"stream":true,"model":"small"}"#,
+        r#"{"messages":[],"stream":true,"model":"reasoning-large"}"#,
+    ),
+    (
+        r#"{"messages":[],"stream":true}"#,
+        r#"{"messages":[],"stream":true,"model":"reasoning-large"}"#,
+    ),
+];
+
+#[tokio::test]
+async fn auto_route_preserves_model_member_position_during_active_mutation() {
+    let selector = selector("reasoning-large", None);
+    let filter = filter("mode: auto_route", &selector);
+    let request = make_request(http::Method::POST, "/v1/chat/completions");
+    for (raw, expected) in MODEL_POSITION_CASES {
+        let mut ctx = make_filter_context(&request);
+        let mut body = Some(Bytes::from_static(raw.as_bytes()));
+        assert!(matches!(
+            filter.on_request_body(&mut ctx, &mut body, true).await.unwrap(),
+            FilterAction::Continue
+        ));
+        assert_eq!(
+            body.as_deref().unwrap(),
+            expected.as_bytes(),
+            "active rewrite must preserve member positions"
+        );
+    }
+}
+
+/// Capture all tracing levels without a formatter's callsite filtering.
 fn capture_log_output(run: impl FnOnce()) -> String {
-    let output = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let writer = LogWriter(Arc::clone(&output));
-    let subscriber = tracing_subscriber::fmt()
-        .without_time()
-        .with_ansi(false)
-        .with_max_level(tracing::Level::TRACE)
-        .with_writer(move || writer.clone())
-        .finish();
+    use std::fmt::Write as _;
+
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    struct Capture(Arc<std::sync::Mutex<String>>);
+    struct Fields<'a>(&'a mut String);
+
+    impl tracing::field::Visit for Fields<'_> {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            write!(self.0, " {}={value:?}", field.name()).unwrap();
+        }
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Capture {
+        fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+            let mut line = event.metadata().level().to_string();
+            event.record(&mut Fields(&mut line));
+            let mut output = self.0.lock().unwrap();
+            output.push_str(&line);
+            output.push('\n');
+        }
+    }
+
+    let output = Arc::new(std::sync::Mutex::new(String::new()));
+    let subscriber = tracing_subscriber::registry().with(Capture(Arc::clone(&output)));
     tracing::subscriber::with_default(subscriber, run);
-    String::from_utf8(std::mem::take(&mut *output.lock().unwrap())).unwrap()
+    std::mem::take(&mut *output.lock().unwrap())
 }
 
 /// Deterministic policy/transport stand-in, with an observable invocation count.
