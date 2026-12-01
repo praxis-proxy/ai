@@ -5115,7 +5115,7 @@ async fn init_store_and_seed_owner_object(id: &str, owner: crate::StateOwner, st
         owner,
         created_at: 1000,
         model: "gpt-4.1".to_owned(),
-        response_object: json!({"id": id, "object": "response", "status": status}),
+        response_object: json!({"id": id, "object": "response", "background": true, "status": status}),
         input: json!([]),
         messages: json!([{"role": "user", "content": "hello"}]),
     };
@@ -5180,6 +5180,38 @@ async fn cancel_is_idempotent_for_an_already_cancelled_response() {
         "body should return the stored response unchanged"
     );
     assert_eq!(body["id"], "resp_cc", "body should be the stored response object");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_of_a_foreground_response_is_rejected_without_changing_the_record() {
+    // The OpenAI contract permits cancellation only for responses created
+    // with background mode; a foreground record in a cancellable-looking
+    // state is rejected unchanged rather than transitioned.
+    let registry =
+        init_store_and_seed_owner_object("resp_foreground", crate::test_utils::test_owner("default"), "queued").await;
+    // Strip the background flag the status helper seeds.
+    let owner = crate::test_utils::test_owner("default");
+    let scoped = registry.get_scoped("default", &owner).expect("store should resolve");
+    let mut record = scoped
+        .get_response("resp_foreground")
+        .await
+        .expect("record should exist")
+        .expect("record should exist");
+    record.response_object["background"] = json!(false);
+    scoped.upsert_response(&record).await.expect("reseed should succeed");
+
+    let rejection = run_cancel(&registry, "resp_foreground").await;
+    assert_eq!(rejection.status, 400, "a foreground response cannot be cancelled");
+
+    let reloaded = scoped
+        .get_response("resp_foreground")
+        .await
+        .expect("record should still exist")
+        .expect("record should still exist");
+    assert_eq!(
+        reloaded.response_object["status"], "queued",
+        "a rejected foreground cancel must not modify the stored response"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

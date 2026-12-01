@@ -824,20 +824,30 @@ async fn try_cancel_once(store: &OwnerScopedResponseStore, id: &str) -> Option<F
         .and_then(Value::as_str)
         .unwrap_or_default();
 
-    match status {
-        "queued" | "in_progress" => try_claim_cancelled(store, id, record).await,
-        "cancelled" => {
+    // The OpenAI contract permits cancellation only for responses created
+    // with background mode; a foreground record never legitimately carries
+    // `queued` or `in_progress`, so a non-background one in those states is
+    // rejected unchanged rather than transitioned.
+    let is_background = record
+        .response_object
+        .get("background")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    match (status, is_background) {
+        ("queued" | "in_progress", true) => try_claim_cancelled(store, id, record).await,
+        ("cancelled", _) => {
             debug!(
                 response_id = id,
                 "cancel is idempotent for an already-cancelled response"
             );
             Some(stored_response_rejection(&record.response_object))
         },
-        other => {
+        (other, _) => {
             debug!(
                 response_id = id,
                 status = other,
-                "cancel rejected for a terminal response"
+                "cancel rejected for a response that cannot be cancelled"
             );
             Some(FilterAction::Reject(cancel_terminal_rejection(id, other)))
         },
