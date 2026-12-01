@@ -1254,6 +1254,7 @@ mod tests {
                 vec!["messages_to_chat_completions"],
                 vec!["messages_to_chat_completions"],
                 vec!["messages_to_chat_completions"],
+                vec!["messages_to_chat_completions"],
                 vec!["messages_native_passthrough"],
                 vec!["messages_native_passthrough"],
                 vec!["messages_native_passthrough"],
@@ -1373,6 +1374,7 @@ mod tests {
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
                 CoverageStatus::LiveCovered,
                 CoverageStatus::LiveCovered,
                 CoverageStatus::LiveCovered,
@@ -1463,9 +1465,9 @@ mod tests {
                 CoverageStatus::SyntheticOnly,
             ]
         );
-        assert_eq!(report.features_total, 110, "manifest feature inventory count");
-        assert_eq!(report.scenarios_total, 85, "manifest scenario inventory count");
-        assert_eq!(report.recordings_total, 90, "manifest recording inventory count");
+        assert_eq!(report.features_total, 111, "manifest feature inventory count");
+        assert_eq!(report.scenarios_total, 86, "manifest scenario inventory count");
+        assert_eq!(report.recordings_total, 91, "manifest recording inventory count");
         assert_eq!(
             scenarios.keys().collect::<Vec<_>>(),
             vec![
@@ -1490,6 +1492,7 @@ mod tests {
                 "messages/native-count-tokens",
                 "messages/native-tool-use",
                 "messages/provider-parameter-passthrough",
+                "messages/replay-unsigned-thinking",
                 "messages/stop-sequence-nonstream",
                 "messages/stop-sequence-stream",
                 "messages/tool-input-presence",
@@ -1556,7 +1559,7 @@ mod tests {
                 "vertex/thought-usage",
             ]
         );
-        assert_eq!(manifest.features.len(), 110, "manifest must declare every feature");
+        assert_eq!(manifest.features.len(), 111, "manifest must declare every feature");
         assert_eq!(manifest.version, 1);
         assert_eq!(
             manifest
@@ -1661,6 +1664,10 @@ mod tests {
                 (
                     &"messages.request.degrade_extended_thinking".to_owned(),
                     &vec!["messages/degrade-features".to_owned()]
+                ),
+                (
+                    &"messages.request.replay_unsigned_thinking".to_owned(),
+                    &vec!["messages/replay-unsigned-thinking".to_owned()]
                 ),
                 (
                     &"messages.native.request".to_owned(),

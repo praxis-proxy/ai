@@ -36,13 +36,17 @@ env:
 jobs:
   gpu-start-runner:
     name: Start vision GPU runner
+    # The runner registers with the org's PRAXIS_RUNNER_PAT inside the org's
+    # AWS account (vars.AWS_ROLE_ARN); no other repository owner can hold
+    # either, so skip instead of failing at configure-aws-credentials.
     if: >-
-      github.event_name != 'pull_request' ||
+      github.repository_owner == 'praxis-proxy' &&
+      (github.event_name != 'pull_request' ||
       ((github.event.label.name == 'vllm-full-suite' ||
         (github.event.action == 'synchronize' &&
          contains(github.event.pull_request.labels.*.name, 'vllm-full-suite'))) &&
        github.event.pull_request.head.repo.full_name == github.repository &&
-       github.event.pull_request.user.login != 'dependabot[bot]')
+       github.event.pull_request.user.login != 'dependabot[bot]'))
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:

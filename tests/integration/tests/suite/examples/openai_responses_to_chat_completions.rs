@@ -187,7 +187,7 @@ fn openai_responses_to_chat_completions_rejects_malformed_input_before_upstream(
     assert_eq!(response["error"]["type"], "invalid_request_error");
     assert_eq!(
         response["error"]["message"],
-        "unsupported Responses input type for Chat Completions translation: number"
+        "unsupported Responses input type for Chat Completions translation: number. Send `input` as a string or array of input items."
     );
     assert!(
         backend.requests().is_empty(),

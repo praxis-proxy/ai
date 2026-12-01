@@ -535,6 +535,7 @@ class TestVertexGeminiChatCompletions:
                 ],
             )
         assert exc_info.value.status_code == 400
+        assert "Omit `image_url.detail`" in exc_info.value.response.json()["error"]["message"]
         assert FakeVertexGeminiHandler.last_request_body is None
 
     def test_strict_json_schema_is_rejected_before_vertex(self, openai_client: OpenAI) -> None:
@@ -548,6 +549,18 @@ class TestVertexGeminiChatCompletions:
                 }},
             )
         assert FakeVertexGeminiHandler.last_request_body is None, "strict output must not reach Vertex"
+
+    def test_malformed_strict_json_schema_is_rejected_before_vertex(self, openai_client: OpenAI) -> None:
+        FakeVertexGeminiHandler.last_request_body = None
+        with pytest.raises(BadRequestError, match=r"to a boolean or omit it"):
+            openai_client.chat.completions.create(
+                model="gemini-2.0-flash",
+                messages=[{"role": "user", "content": "Return JSON."}],
+                response_format={"type": "json_schema", "json_schema": {
+                    "name": "result", "strict": "true", "schema": {"type": "object"},
+                }},
+            )
+        assert FakeVertexGeminiHandler.last_request_body is None
 
     @pytest.mark.parametrize("vertex_proxy", [["strict_json_schema"]], indirect=True)
     def test_strict_json_schema_can_be_allowed_by_admin(self, openai_client: OpenAI) -> None:

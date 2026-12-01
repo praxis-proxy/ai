@@ -206,6 +206,13 @@ class RecordingBackend(BaseHTTPRequestHandler):
             ({"content": "4"}, None),
             ({}, "stop"),
         ]
+        if RecordingBackend.send_tool_reply_once:
+            RecordingBackend.send_tool_reply_once = False
+            outcomes[2:] = [
+                ({"tool_calls": [{"index": 0, "id": "call_1", "type": "function",
+                                  "function": {"name": "lookup", "arguments": "{}"}}]}, None),
+                ({}, "tool_calls"),
+            ]
         chunks = []
         for delta, finish_reason in outcomes:
             chunk = {
@@ -1292,6 +1299,70 @@ class TestRequestFieldHandling:
         assert message.content[1].text == "4"
         assert message.stop_reason == "end_turn"
 
+    @pytest.mark.parametrize("streaming", [False, True])
+    def test_unsigned_thinking_can_be_replayed_with_a_tool_result(self, anthropic_client, streaming):
+        RecordingBackend.bodies.clear()
+        messages = [{"role": "user", "content": "Look up the answer."}]
+        tools = [{"name": "lookup", "input_schema": {"type": "object"}}]
+        RecordingBackend.send_tool_reply_once = True
+        try:
+            if streaming:
+                RecordingBackend.reasoning_stream_once = True
+                with anthropic_client.messages.stream(
+                    model=MODEL, max_tokens=64, messages=messages, tools=tools
+                ) as stream:
+                    reply = stream.get_final_message()
+            else:
+                RecordingBackend.reasoning_reply_once = True
+                reply = anthropic_client.messages.create(
+                    model=MODEL, max_tokens=64, messages=messages, tools=tools
+                )
+        finally:
+            RecordingBackend.reasoning_reply_once = False
+            RecordingBackend.reasoning_stream_once = False
+            RecordingBackend.send_tool_reply_once = False
+
+        thinking, tool_use = reply.content
+        assert thinking.type == "thinking" and thinking.signature == ""
+        assert tool_use.type == "tool_use"
+
+        raw = anthropic_client.messages.with_raw_response.create(
+            model=MODEL,
+            max_tokens=64,
+            tools=tools,
+            messages=[
+                *messages,
+                {
+                    "role": "assistant",
+                    "content": [block.model_dump(exclude_none=True) for block in reply.content],
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "tool_result", "tool_use_id": tool_use.id, "content": "4"}
+                    ],
+                },
+            ],
+        )
+
+        assert DEGRADED_HEADER not in raw.http_response.headers
+        assert raw.parse().content[0].text == "4"
+        assert RecordingBackend.bodies[-1]["messages"] == [
+            {"role": "user", "content": "Look up the answer."},
+            {
+                "role": "assistant",
+                "reasoning": "thinking it through",
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "lookup", "arguments": "{}"},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": "4"},
+        ]
+
     def test_chat_completions_field_whose_output_is_discarded_is_rejected(
         self, anthropic_client
     ):
@@ -1555,7 +1626,8 @@ class TestStreamingResponseValidation:
         assert error.body.get("error", {}).get("type") == "api_error", "error envelope error type must be api_error"
         assert (
             error.body.get("error", {}).get("message")
-            == "upstream response could not be transformed"
+            == "upstream response could not be transformed. Ask your platform administrator to check "
+            "whether the Chat Completions backend returns valid streaming choices and tool calls."
         ), "error message must report the failed transformation"
         assert not any(event.type == "message_stop" for event in events), "aborted stream must not emit message_stop"
         assert not any(

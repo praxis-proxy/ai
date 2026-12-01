@@ -21,6 +21,8 @@ In the current profile, `tools/call` returns `-32601` unless `backend_sessions` 
 
 With `backend_sessions`, `initialize` issues signed gateway session ids, and a request carrying a well-formed id the broker did not issue, or one a `DELETE` ended, gets HTTP `404` on every method; the client sends a new `initialize` without the header. A malformed header (empty, too long, or with characters outside visible ASCII) gets `400`. A `DELETE` that would end a session still holding backend sessions created with other credentials answers `409` and leaves it usable. Ownership follows the forwarded credential, so a caller whose token was refreshed or re-minted gets `409` on its own session until the older backend sessions expire.
 
+A server with `discover: true` contributes the tools its own `tools/list` returns instead of `tools:`, cached per caller. In the current profile the listing runs inside the caller's backend session (which needs `backend_sessions`); the stateless profile forwards no client header. A `tool_overrides` entry replaces a listed tool's description or hides it (`hidden: true`), and never adds a tool. A listing older than `discovery.max_age_ms` is rediscovered before it is used; a failure keeps it for at most 30 seconds more, and a backend `401` or `403` drops it.
+
 Supports two protocol profiles: `current` (session-based, default) and `stateless` (MCP 2026-07-28, configurable). Version and cache fields are derived from the selected profile when omitted.
 
 ## Configuration
@@ -48,6 +50,13 @@ Supports two protocol profiles: `current` (session-based, default) and `stateles
 | `cache_scope` | `public` \| `private` | no | Cache scope for stateless responses. Requires `protocol_profile: stateless`. |
 | `cache_ttl_ms` | integer | no | Cache TTL in milliseconds for stateless responses. Requires `protocol_profile: stateless`. |
 | `default_version` | string | no | Fallback MCP protocol version. When omitted, derived from the profile. |
+| `discovery` | object | no | Runtime tool discovery settings for servers with `discover: true`. |
+| `discovery.max_age_ms` | integer | no | Age after which a caller's tools for a server are rediscovered, in milliseconds. A failed rediscovery keeps the older listing for at most 30 seconds more. |
+| `discovery.max_entries` | integer | no | Maximum cached `(caller, server)` tool listings. |
+| `discovery.max_response_bytes` | integer | no | Response body ceiling for each `tools/list` page, in bytes. Stateless profile only. |
+| `discovery.max_tools` | integer | no | Maximum tools one server may list. |
+| `discovery.outbound_filters` | FilterEntry[] | no | Extra filters run on each discovery subrequest before the broker's generated `load_balancer`. Stateless profile only. |
+| `discovery.timeout_ms` | integer | no | Deadline for one request's discovery of every server it needs, in milliseconds. Servers are discovered at once. |
 | `invalid_tool_policy` | `reject_server` \| `filter_out` | no | Behavior when a tool has an invalid schema. |
 | `path` | string | no | Public MCP path handled by Praxis. |
 | `protocol_profile` | `current` \| `stateless` | no | Protocol profile governing session semantics and header requirements for this broker instance. |
@@ -55,8 +64,13 @@ Supports two protocol profiles: `current` (session-based, default) and `stateles
 | `servers[].name` | string | yes | Unique server name. |
 | `servers[].cluster` | string | yes | Backend cluster name. |
 | `servers[].path` | string | no | Backend MCP path. |
+| `servers[].discover` | bool | no | Discover this server's tools from its `tools/list` instead of `tools`. |
 | `servers[].tool_prefix` | string | no | Tool prefix for this server. |
-| `servers[].tools` | object[] | no | Statically defined tools. |
+| `servers[].tool_overrides` | object[] | no | Changes to tools the server lists. Requires `discover`. |
+| `servers[].tool_overrides[].name` | string | yes | Tool name on the backend. |
+| `servers[].tool_overrides[].description` | string | no | Description shown instead of the listed one. |
+| `servers[].tool_overrides[].hidden` | bool | no | Leave the tool out of the catalog. |
+| `servers[].tools` | object[] | no | Statically defined tools. Not allowed with `discover`. |
 | `servers[].tools[].name` | string | yes | Tool name on the backend. |
 | `servers[].tools[].description` | string | no | Optional description. |
 | `servers[].tools[].inputSchema` | any | no | Optional input schema. `schema` is accepted as a local shorthand. |

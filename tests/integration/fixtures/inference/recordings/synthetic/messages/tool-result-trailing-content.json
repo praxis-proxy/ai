@@ -64,7 +64,7 @@
                           "type": "text"
                         }
                       ],
-                      "tool_use_id": "call_chart",
+                      "tool_use_id": "call_recorded_0001",
                       "type": "tool_result"
                     },
                     {
@@ -78,7 +78,7 @@
                   "content": [
                     {
                       "content": "ready",
-                      "tool_use_id": "call_ready",
+                      "tool_use_id": "call_recorded_0002",
                       "type": "tool_result"
                     }
                   ],

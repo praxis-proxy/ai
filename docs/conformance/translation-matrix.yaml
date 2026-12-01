@@ -350,15 +350,13 @@ surfaces:
           Upstream message reasoning (the vLLM `reasoning` field, falling back
           to the deprecated `reasoning_content` alias) is surfaced as a leading
           Anthropic thinking block on both the finite and the streaming path,
-          so billed reasoning output no longer vanishes. Lossy because the
-          Chat Completions protocol carries no Anthropic signature: the
-          translated block's signature is empty and cannot be replayed to a
-          native Anthropic API. A non-string reasoning field is rejected on
-          the finite path. A non-null finite `refusal` is read and refused
-          (the upstream success is rejected with 500); a non-null streaming
-          delta.refusal emits a terminal Anthropic error instead of being
-          silently dropped.
-        evidence: apis/src/anthropic/messages_to_chat_completions/response.rs:110-121; apis/src/anthropic/messages_to_chat_completions/response.rs:186-209; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:806-830; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1160-1240
+          so billed reasoning output stays visible. The translated block has an
+          empty signature, which the native Anthropic API rejects. On a translated
+          route, replay maps unsigned assistant thinking to Chat `reasoning`
+          without requiring an opt-in. The finite path rejects
+          non-string reasoning and non-null `refusal` fields with a 500. A non-null
+          streaming `delta.refusal` emits a terminal Anthropic error.
+        evidence: apis/src/anthropic/messages_to_chat_completions/request.rs:991-995; apis/src/anthropic/messages_to_chat_completions/request.rs:1526-1548; apis/src/anthropic/messages_to_chat_completions/request.rs:1674-1702; apis/src/anthropic/messages_to_chat_completions/response.rs:110-121; apis/src/anthropic/messages_to_chat_completions/response.rs:186-209; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:806-830; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1160-1240
       request-reasoning-cache-controls:
         status: rejected
         note: >-
@@ -608,17 +606,17 @@ surfaces:
           Gemini's OpenAPI subset, so unsupported keywords reach Vertex
           unchanged and fail upstream rather than at the edge. function.strict
           true is rejected 400.
-        evidence: apis/src/vertex/gemini/request.rs:985-1040
+        evidence: apis/src/vertex/gemini/request.rs:1005-1060
       tool-choice:
         status: translated
-        evidence: apis/src/vertex/gemini/request.rs:1052-1081
+        evidence: apis/src/vertex/gemini/request.rs:1072-1101
       parallel-tool-calls:
         status: rejected
         note: Only the default true is accepted and discarded; false is rejected 400.
         evidence: apis/src/vertex/gemini/request.rs:119-127
       hosted-tools:
         status: rejected
-        evidence: apis/src/vertex/gemini/request.rs:997-999
+        evidence: apis/src/vertex/gemini/request.rs:1016-1019
       structured-output:
         status: dropped
         blocker: https://github.com/praxis-proxy/ai/issues/1754
@@ -626,10 +624,11 @@ surfaces:
           Maps json_schema.schema to responseSchema. Requests with
           json_schema.strict set to true are rejected with HTTP 400 because
           the translator cannot preserve strictness. The administrator can opt in
-          with allow_lossy_features: [strict_json_schema]. Name and
-          description are omitted. Some valid JSON Schema shapes, such as
+          with allow_lossy_features: [strict_json_schema]. Malformed strict
+          values are rejected even with the opt-in. The cell is dropped because
+          name and description are silently omitted. Some JSON Schema shapes, such as
           nullable type unions, are incompatible with Vertex responseSchema.
-        evidence: apis/src/vertex/gemini/request.rs:148-175
+        evidence: apis/src/vertex/gemini/request.rs:148-172
       streaming:
         status: translated
         evidence: apis/src/vertex/gemini/response.rs:622-649; apis/src/vertex/gemini/response.rs:762-804; apis/src/vertex/gemini/mod.rs:405-455

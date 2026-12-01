@@ -10,7 +10,9 @@
   },
   "normalization": {
     "version": 1,
-    "linked_ids": {}
+    "linked_ids": {
+      "call_1": "call_recorded_0001"
+    }
   },
   "turns": [
     {
@@ -36,7 +38,7 @@
                   "content": [
                     {
                       "type": "tool_result",
-                      "tool_use_id": "call_1",
+                      "tool_use_id": "call_recorded_0001",
                       "content": [
                         {
                           "type": "text",
@@ -71,7 +73,7 @@
               "type": "error",
               "error": {
                 "type": "invalid_request_error",
-                "message": "tool_result `content` has an unsupported part `image`"
+                "message": "tool_result `content` has an unsupported part `image`. Replace it with a text part."
               },
               "request_id": null
             }

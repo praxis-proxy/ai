@@ -60,7 +60,7 @@
               },
               {
                 "event": null,
-                "data": "{\"error\":{\"code\":\"server_error\",\"message\":\"upstream SSE stream ended with errors or was truncated\",\"param\":null,\"type\":\"server_error\"}}",
+                "data": "{\"error\":{\"code\":\"server_error\",\"message\":\"upstream SSE stream ended with errors or was truncated. Ask your platform administrator to check the Vertex Gemini streaming response and route requests to a compatible backend if needed.\",\"param\":null,\"type\":\"server_error\"}}",
                 "id": null,
                 "retry": null
               }
@@ -931,7 +931,7 @@
               },
               {
                 "event": null,
-                "data": "{\"error\":{\"code\":\"server_error\",\"message\":\"upstream SSE stream ended with errors or was truncated\",\"param\":null,\"type\":\"server_error\"}}",
+                "data": "{\"error\":{\"code\":\"server_error\",\"message\":\"upstream SSE stream ended with errors or was truncated. Ask your platform administrator to check the Vertex Gemini streaming response and route requests to a compatible backend if needed.\",\"param\":null,\"type\":\"server_error\"}}",
                 "id": null,
                 "retry": null
               }

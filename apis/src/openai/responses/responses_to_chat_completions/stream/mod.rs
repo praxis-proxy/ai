@@ -2132,16 +2132,34 @@ fn failure_message(error: &ConvertError) -> &'static str {
         | ConvertError::ToolCallMissingIndex
         | ConvertError::UnsupportedToolCallType => "upstream sent an invalid tool-call stream",
         ConvertError::LegacyFunctionCall => "upstream used unsupported legacy function calling",
-        ConvertError::BufferOverflow => "upstream stream exceeded the SSE buffer limit",
-        ConvertError::EventLimit => "upstream stream exceeded the event limit",
-        ConvertError::FrameSizeLimit => "upstream stream exceeded the per-event size limit",
-        ConvertError::FrameLimit => "upstream stream exceeded the frame limit",
-        ConvertError::ByteLimit => "upstream stream exceeded the response size limit",
-        ConvertError::ReasoningLimit => "upstream reasoning exceeded the size limit",
+        ConvertError::BufferOverflow => {
+            "upstream stream exceeded the SSE buffer limit. Ask your platform administrator to check the backend event sizes and increase the translation buffer limit if needed."
+        },
+        ConvertError::EventLimit => {
+            "upstream stream exceeded the event limit. Try lowering `max_output_tokens`, or ask your platform administrator to increase the streaming event limit."
+        },
+        ConvertError::FrameSizeLimit => {
+            "upstream stream exceeded the per-event size limit. Ask your platform administrator to increase the translation event size limit."
+        },
+        ConvertError::FrameLimit => {
+            "upstream stream exceeded the frame limit. Try lowering `max_output_tokens`, or ask your platform administrator to increase the streaming frame limit."
+        },
+        ConvertError::ByteLimit => {
+            "upstream stream exceeded the response size limit. Try lowering `max_output_tokens`, or ask your platform administrator to increase the translation response budget."
+        },
+        ConvertError::ReasoningLimit => {
+            "upstream reasoning exceeded the size limit. Reduce `reasoning.effort` if your model supports it, or ask your platform administrator to increase the reasoning size limit."
+        },
         ConvertError::MalformedReasoning => "upstream returned malformed reasoning content",
-        ConvertError::ToolArgumentLimit => "upstream tool-call arguments exceeded the size limit",
-        ConvertError::ToolCountLimit => "upstream stream exceeded the tool-call limit",
-        ConvertError::Timeout => "upstream stream exceeded the time limit",
+        ConvertError::ToolArgumentLimit => {
+            "upstream tool-call arguments exceeded the size limit. Request smaller tool arguments in `input`, or ask your platform administrator to increase the tool argument size limit."
+        },
+        ConvertError::ToolCountLimit => {
+            "upstream stream exceeded the tool-call limit. Request fewer tool calls in `input`, or ask your platform administrator to increase the streaming tool-call limit."
+        },
+        ConvertError::Timeout => {
+            "upstream stream exceeded the time limit. Try lowering `max_output_tokens`, or ask your platform administrator to increase the streaming timeout."
+        },
         ConvertError::MissingFinishReason => "upstream stream ended without a finish reason",
         ConvertError::UnknownFinishReason => "upstream stream used an unrecognized finish reason",
         ConvertError::IncompleteFrame => "upstream stream ended with an incomplete frame",

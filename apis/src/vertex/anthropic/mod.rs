@@ -453,7 +453,7 @@ fn encoded_response_rejection(ctx: &HttpFilterContext<'_>) -> Option<Rejection> 
     Some(error_rejection(
         status,
         ErrorType::from_status(status),
-        "Vertex AI returned a content-encoded response that cannot be translated",
+        "Vertex AI returned a content-encoded response that cannot be translated. Ask your platform administrator to configure the upstream connection to return unencoded responses.",
     ))
 }
 
@@ -1026,6 +1026,12 @@ mod tests {
         assert_eq!(body["type"], "error");
         assert_eq!(body["error"]["type"], "api_error");
         assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("configure the upstream connection to return unencoded")
+        );
+        assert!(
             exchange(&ctx).unwrap().response.is_none(),
             "no body transform may run on an encoded response"
         );
@@ -1054,6 +1060,12 @@ mod tests {
         assert_eq!(rejection.status, 502);
         let body: serde_json::Value = serde_json::from_slice(rejection.body.as_ref().unwrap().as_ref()).unwrap();
         assert_eq!(body["error"]["type"], "api_error");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("configure the upstream connection to return unencoded")
+        );
         assert!(
             exchange(&ctx).unwrap().response.is_none(),
             "no SSE parser may be armed for an encoded stream"

@@ -142,9 +142,13 @@ const IMAGE_INPUT_REJECTION: &str = "Image content is not supported by the selec
 /// feature, and an `x-degraded-features` response header — because the
 /// request succeeds but the feature was silently dropped. `prompt_caching`
 /// removes `cache_control` markers (prompt and tool content are preserved, but
-/// explicit cache breakpoints are not honored, so cost and latency may differ);
-/// `extended_thinking` removes `thinking` and thinking-only `context_management`
-/// edits (the translated response carries no thinking blocks);
+/// explicit cache breakpoints are not honored, so cost and latency may differ).
+/// `extended_thinking` removes `thinking` request controls, thinking-only
+/// `context_management` edits. Translated upstream reasoning appears as an
+/// assistant `thinking` block with an empty signature. Clients can replay
+/// this shape on any translated route. It maps to assistant `reasoning` for
+/// Chat backends that support the field. Signed and redacted thinking blocks
+/// receive a 400.
 /// `mid_conversation_system` folds each eligible text-only `system` message
 /// with exactly `role` and `content` fields that appears after the first
 /// non-system turn into the single leading system message; other message or
@@ -261,7 +265,7 @@ impl AnthropicMessagesToChatCompletionsFilter {
         if buffer.overflowed {
             *body = Some(Bytes::from(wire::error_body(
                 wire::ErrorType::Api,
-                "Upstream response exceeds a size limit set by the platform administrator.",
+                "Upstream error response exceeds a size limit set by the platform administrator. Ask your platform administrator to check the backend error size and increase the translation response size limit if needed.",
                 request_id.as_deref(),
             )));
             return FilterAction::Continue;
@@ -437,7 +441,7 @@ impl HttpFilter for AnthropicMessagesToChatCompletionsFilter {
             return Ok(FilterAction::Reject(wire::error_rejection(
                 502,
                 wire::ErrorType::Api,
-                "Upstream response exceeds a size limit set by the platform administrator.",
+                "Upstream response exceeds a size limit set by the platform administrator. For successful responses, try lowering `max_tokens`. If the error persists, ask your platform administrator to increase the translation response size limit.",
             )));
         }
 
