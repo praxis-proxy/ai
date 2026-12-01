@@ -315,8 +315,8 @@ fn vertex_gemini_streaming_rejects_candidate_index_exceeding_requested_n() {
         "rejected stream must end with terminal error frame"
     );
     assert!(
-        body.contains("upstream SSE stream ended with errors or was truncated"),
-        "rejected stream error message must indicate terminal stream error"
+        body.contains("Ask your platform administrator to check the Vertex Gemini streaming response"),
+        "the terminal stream error must explain what the administrator should check"
     );
 
     drop(proxy);

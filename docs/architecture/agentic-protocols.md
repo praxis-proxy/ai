@@ -80,15 +80,15 @@ values. On a mismatch it can `reject` or `ignore`; on a missing header it can
 
 ### Broker architecture
 
-When the config has a `servers` key, the filter acts as an MCP broker with a
-static tool catalog:
+When the config has a `servers` key, the filter acts as an MCP broker over
+one catalog of tools from several servers:
 
 ```text
 Client --> MCP Broker Filter
              |
              +-- initialize: session + version
              |                negotiation
-             +-- tools/list:  aggregated catalog
+             +-- tools/list:  the caller's catalog
              |                from all servers
              +-- ping:        local response (current profile only)
              +-- tools/call:  routes by configured
@@ -102,6 +102,65 @@ Client --> MCP Broker Filter
 Each server entry has a name, upstream cluster, path prefix, tool prefix (for
 namespace isolation), and tool list. `tools/list` returns the tools of all
 configured servers as one catalog.
+
+### Tool discovery
+
+A server with `discover: true` contributes the tools its own `tools/list`
+returns instead of static `tools:`. Servers can show different tools to
+different callers, so the catalog is per caller:
+
+- In the current profile the listing runs inside the caller's backend session
+  for that server, with `backend_sessions.forward_headers`, so a later
+  `tools/call` reuses the session. A `tools/list` therefore opens backend
+  sessions for discovering servers that have none yet, and requires a gateway
+  `Mcp-Session-Id` (HTTP `400` without one, even when the caller's listing is
+  cached). A backend `404` during the listing reopens the session once.
+- The stateless profile sends `tools/list` without a session, with the
+  `Mcp-Method` header and `params._meta` the profile requires. It forwards no
+  client header: the server sees what its cluster and
+  `discovery.outbound_filters` add. The result is `cacheScope: private`.
+- A listing is cached per caller and server, keyed on the fingerprint of the
+  forwarded headers, so a refreshed token is a new caller until #2191 binds
+  callers to a verified identity.
+- The broker follows `nextCursor` for at most 100 pages,
+  `discovery.max_tools` tools, and 4 MiB of tool definitions. A server `ping`
+  on a listing's response stream is answered as during the handshake.
+- Servers that need a listing are discovered at once, and the request waits at
+  most `discovery.timeout_ms` for all of them.
+- A `tools/call` waits only on the server that owns the name: it rediscovers
+  that server when its listing is missing or older than
+  `discovery.max_age_ms`, so a call never routes on an aged listing. A name
+  that left the listing gets `unknown tool`.
+
+Each listed tool needs a name and an object `inputSchema`; an invalid tool is
+left out, or fails the server's listing under
+`invalid_tool_policy: reject_server`. A name listed twice fails the listing.
+Which tools a caller may see and call is a policy decision outside the broker
+(#2191 Phase 4).
+
+A `tool_overrides` entry replaces the description of the listed tool of the
+same name, or hides it with `hidden: true`. It never adds a tool the server
+does not list for the caller, and `tools:` is not allowed on a discovering
+server. Exposed names keep `tool_prefix`. When a server exposes a name an
+earlier server in `servers:` already exposes, the later server is left out of
+that caller's catalog and the collision is logged with both server names.
+
+A listing older than `discovery.max_age_ms` is rediscovered before it is used.
+When discovery fails (timeout, transport error, error status, JSON-RPC error,
+or a bound), the caller keeps its previous listing for that server for at most
+30 seconds past `max_age_ms`, and the next attempt waits 30 seconds (at most
+`max_age_ms`), so requests do not each wait out the deadline on a server that
+is down. A backend `401` or `403` drops the caller's listing at once. In the
+stateless profile a catalog that includes an aged listing is returned with
+`ttlMs: 0`. The other servers are unaffected. Each failure is logged and
+counted in `praxis_ai_mcp_broker_discovery_failures_total{server, reason}`.
+
+The cache holds at most `discovery.max_entries` listings, evicting the least
+recently read. Each new credential is a new caller, so a client that rotates
+tokens can fill the cache: size `max_entries` with the 4 MiB per-listing bound
+in mind. The cache is per filter instance, so a reload starts empty. Refresh on
+`notifications/tools/list_changed` and dropping tools of unhealthy servers are
+tracked in #2191.
 
 ### Current-profile backend sessions
 
@@ -120,9 +179,18 @@ tools/call (gateway session G, tool weather_x)
   +-- forward tools/call with Mcp-Session-Id B
   |   through the main chain (streams, policies apply)
   |
-  +-- backend 404 --> drop (G, weather); the next call
+  +-- backend 404 --> drop (G, weather); answer this call with
+                      a session_expired error; the next call
                       runs a fresh handshake
 ```
+
+The backend's `404` is about its own session, so it never reaches the client:
+on the gateway session it would tell the client to reinitialize. The call is
+answered with HTTP `200` and a `-32603` JSON-RPC error carrying
+`data.server` and `data.reason: session_expired`. The gateway session and its
+other backend sessions stay usable, and the client may resend the call.
+A `404` from a backend that issued no session is answered the same way, with
+`data.reason: rejected` and `data.status: 404`.
 
 #### Handshake
 
@@ -160,9 +228,9 @@ answers to server requests on the `initialize` stream,
 `notifications/initialized`, session `DELETE`, and every forwarded call to it
 through core's `pinned_endpoint_address`. The cluster's TLS and connection
 settings still apply, and on a multi-endpoint cluster each session stays on one
-replica. A `502` from the pinned endpoint drops the mapping like a `404`. So
-does a proxy `502` or `504` for a call that got no backend response at all
-(refused connection, reset, TLS failure, or timeout), so the next call
+replica. A `502` from the pinned endpoint drops the mapping and passes
+through. So does a proxy `502` or `504` for a call that got no backend response
+at all (refused connection, reset, TLS failure, or timeout), so the next call
 initializes on a reachable replica. Sessionless backends are not pinned.
 
 If a backend answers `initialize` with a protocol version outside the broker's

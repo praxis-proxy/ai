@@ -431,7 +431,7 @@ fn translate_stream_chunk(
     if end_of_stream && !state.failed && !state.decoder.is_empty() {
         append_sse_error(
             &mut sse_output,
-            "Bedrock event stream ended with an incomplete frame",
+            "Bedrock event stream ended with an incomplete frame. Ask your platform administrator to check why the upstream stream was truncated.",
             "incomplete_stream",
         );
         state.failed = true;
@@ -440,7 +440,7 @@ fn translate_stream_chunk(
     if end_of_stream && !state.failed && state.stream_state.finish_reason.is_none() {
         append_sse_error(
             &mut sse_output,
-            "Bedrock event stream ended before a messageStop event",
+            "Bedrock event stream ended before a messageStop event. Ask your platform administrator to check why the upstream stream ended early.",
             "incomplete_stream",
         );
         state.failed = true;
@@ -471,7 +471,7 @@ fn decode_stream_events(state: &mut BedrockStreamingState, request: &TranslatedR
             warn!(error = %error, "Bedrock EventStream decode error");
             append_sse_error(
                 output,
-                &format!("invalid Bedrock event stream: {error}"),
+                "Invalid Bedrock event stream. Ask your platform administrator to check the upstream event stream format and frame sizes.",
                 "stream_decode_error",
             );
             state.failed = true;
@@ -504,7 +504,7 @@ fn append_translated_stream_events(
                 warn!(error = %error, "Bedrock stream event translation failed");
                 append_sse_error(
                     output,
-                    &format!("invalid Bedrock stream event: {error}"),
+                    "Invalid Bedrock stream event. Ask your platform administrator to check the upstream event format or route requests to a compatible backend.",
                     "stream_translation_error",
                 );
                 state.failed = true;
@@ -780,7 +780,12 @@ mod tests {
         let error: Value = serde_json::from_slice(rejection.body.as_deref().unwrap()).unwrap();
         assert_eq!(error["error"]["type"], "invalid_request_error");
         assert_eq!(error["error"]["code"], "invalid_request");
-        assert!(error["error"]["message"].as_str().unwrap().contains("`n`"));
+        assert!(
+            error["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("`n` is not supported by the Bedrock Converse translator. Omit it from the request.")
+        );
     }
 
     #[tokio::test]

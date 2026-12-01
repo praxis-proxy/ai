@@ -110,6 +110,14 @@ pub struct McpMockConfig {
     /// carries a `ping` request with id `mock-ping-<session>`, and hold the
     /// `initialize` result until the client POSTs the pong, as MCP permits.
     pub ping_before_initialize_result: bool,
+
+    /// With `enforce_sessions`, forget each session as soon as its
+    /// `notifications/initialized` arrives, so the first request on a freshly
+    /// initialized session gets 404.
+    pub expire_sessions_once_initialized: bool,
+
+    /// Answer every `tools/call` with HTTP 404.
+    pub tools_call_not_found: bool,
 }
 
 impl Default for McpMockConfig {
@@ -129,11 +137,14 @@ impl Default for McpMockConfig {
             oversized_initialize_bytes: None,
             sse_initialize_held_open: false,
             ping_before_initialize_result: false,
+            expire_sessions_once_initialized: false,
+            tools_call_not_found: false,
         }
     }
 }
 
 /// A tool fixture advertised by the mock MCP server.
+#[derive(Clone)]
 pub struct McpToolFixture {
     /// Tool name used for matching in `tools/call`.
     pub name: String,
@@ -260,20 +271,35 @@ pub struct McpMockServerGuard {
     /// Captured requests.
     state: Arc<Mutex<Vec<McpRecordedRequest>>>,
 
-    /// Live sessions when `enforce_sessions` is set.
+    /// Live sessions and replaced tools, shared with every connection.
     sessions: Arc<MockSessions>,
 }
 
-/// Session bookkeeping for `enforce_sessions`.
+/// Runtime state every connection shares: session bookkeeping for
+/// `enforce_sessions` and the tools [`McpMockServerGuard::set_tools`] set.
 #[derive(Default)]
 struct MockSessions {
     /// Sessions minted so far.
     minted: AtomicUsize,
     /// Currently valid session ids.
     live: Mutex<HashSet<String>>,
+    /// Tools served instead of the configured ones, once replaced.
+    tools: Mutex<Option<Vec<McpToolFixture>>>,
 }
 
 impl McpMockServerGuard {
+    /// Serve `tools` from now on, in `tools/list` and `tools/call`, instead
+    /// of the configured tools.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `tools` has an invalid schema or the tools mutex is
+    /// poisoned.
+    pub fn set_tools(&self, tools: Vec<McpToolFixture>) {
+        validate_tool_schemas(&tools);
+        *self.sessions.tools.lock().unwrap() = Some(tools);
+    }
+
     /// Expire every live session so the next request carrying one gets 404.
     ///
     /// # Panics
@@ -517,12 +543,15 @@ fn dispatch_json_rpc(
         return;
     }
 
+    let replaced = sessions.tools.lock().unwrap().clone();
+    let tools = replaced.as_deref().unwrap_or(&config.tools);
     match method.as_deref() {
         Some("initialize") => handle_initialize(stream, config, &id, sessions, state),
         None if json.get("result").is_some() || json.get("error").is_some() => handle_notification(stream),
-        Some("notifications/initialized") => handle_notification(stream),
-        Some("tools/list") => handle_tools_list(stream, config, &id),
-        Some("tools/call") => handle_tools_call(stream, config, &id, tool_name),
+        Some("notifications/initialized") => handle_initialized(stream, config, sessions, req),
+        Some("tools/list") => handle_tools_list(stream, tools, &id),
+        Some("tools/call") if config.tools_call_not_found => write_response(stream, 404, "Not Found", &[], ""),
+        Some("tools/call") => handle_tools_call(stream, config, tools, &id, tool_name),
         Some("ping") => handle_ping(stream, &id),
         _ => handle_unknown_method(stream, &id),
     }
@@ -543,6 +572,22 @@ fn record_json_rpc(
         ..build_record(req)
     };
     record_request(state, record);
+}
+
+/// Accept `notifications/initialized`, first forgetting its session when
+/// `expire_sessions_once_initialized` is set.
+fn handle_initialized(
+    stream: &mut TcpStream,
+    config: &McpMockConfig,
+    sessions: &MockSessions,
+    req: &AgenticHttpRequest,
+) {
+    if config.expire_sessions_once_initialized
+        && let Some(session) = request_header(&req.headers, "mcp-session-id")
+    {
+        sessions.live.lock().unwrap().remove(session);
+    }
+    handle_notification(stream);
 }
 
 /// HTTP reason phrase for early-rejection status codes.
@@ -736,9 +781,8 @@ fn handle_notification(stream: &mut TcpStream) {
 
 /// Every emitted tool includes `inputSchema` to
 /// satisfy the MCP spec shape requirement.
-fn handle_tools_list(stream: &mut TcpStream, config: &McpMockConfig, id: &Option<Value>) {
-    let tools: Vec<Value> = config
-        .tools
+fn handle_tools_list(stream: &mut TcpStream, tools: &[McpToolFixture], id: &Option<Value>) {
+    let tools: Vec<Value> = tools
         .iter()
         .map(|t| {
             let mut tool = json!({
@@ -773,9 +817,15 @@ fn handle_tools_list(stream: &mut TcpStream, config: &McpMockConfig, id: &Option
 
 /// Known tools get a content result; unknown tools
 /// get `-32602` so tests can distinguish.
-fn handle_tools_call(stream: &mut TcpStream, config: &McpMockConfig, id: &Option<Value>, tool_name: Option<String>) {
+fn handle_tools_call(
+    stream: &mut TcpStream,
+    config: &McpMockConfig,
+    tools: &[McpToolFixture],
+    id: &Option<Value>,
+    tool_name: Option<String>,
+) {
     let name = tool_name.unwrap_or_default();
-    let known = config.tools.iter().any(|t| t.name == name);
+    let known = tools.iter().any(|t| t.name == name);
 
     if !known {
         write_unknown_tool_error(stream, id);
