@@ -3,6 +3,7 @@ scope:
   - chat_completions_to_bedrock_converse
   - messages_to_chat_completions
   - messages_native_passthrough
+  - openai_mcp_connector
   - responses_agentic_loop
   - responses_native_passthrough
   - openai_responses_to_chat_completions
@@ -22,6 +23,15 @@ features:
       synthetic:
         status: synthetic_only
   - id: bedrock.converse.response.text
+    scopes:
+      - chat_completions_to_bedrock_converse
+    status: synthetic_only
+    scenarios:
+      - bedrock/basic-nonstream
+    providers:
+      synthetic:
+        status: synthetic_only
+  - id: bedrock.converse.response.reasoning
     scopes:
       - chat_completions_to_bedrock_converse
     status: synthetic_only
@@ -57,6 +67,24 @@ features:
     status: synthetic_only
     scenarios:
       - messages/tool-input-presence
+    providers:
+      synthetic:
+        status: synthetic_only
+  - id: messages.request.tool_result_error
+    scopes:
+      - messages_to_chat_completions
+    status: synthetic_only
+    scenarios:
+      - messages/tool-result-error
+    providers:
+      synthetic:
+        status: synthetic_only
+  - id: messages.request.tool_result_image_promotion
+    scopes:
+      - messages_to_chat_completions
+    status: synthetic_only
+    scenarios:
+      - messages/tool-result-image-promotion
     providers:
       synthetic:
         status: synthetic_only
@@ -96,6 +124,25 @@ features:
     status: synthetic_only
     scenarios:
       - messages/invalid-tool-id
+    providers:
+      synthetic:
+        status: synthetic_only
+  - id: messages.mcp.streaming_model_tool_round
+    scopes:
+      - messages_to_chat_completions
+    status: synthetic_only
+    scenarios:
+      - messages/mcp-model-tool-stream
+    providers:
+      synthetic:
+        status: synthetic_only
+    reason: Wire replay covers the resolved model tool and its streamed arguments. The connector example reuses both sides of the fixture with a local MCP server to verify dispatch, result blocks, and continuation.
+  - id: messages.response.streaming_tool_use_stop
+    scopes:
+      - messages_to_chat_completions
+    status: synthetic_only
+    scenarios:
+      - messages/named-tool-stop-stream
     providers:
       synthetic:
         status: synthetic_only
@@ -171,6 +218,15 @@ features:
     status: synthetic_only
     scenarios:
       - messages/degrade-features
+    providers:
+      synthetic:
+        status: synthetic_only
+  - id: messages.request.replay_unsigned_thinking
+    scopes:
+      - messages_to_chat_completions
+    status: synthetic_only
+    scenarios:
+      - messages/replay-unsigned-thinking
     providers:
       synthetic:
         status: synthetic_only
@@ -382,6 +438,7 @@ features:
         status: synthetic_only
   - id: responses.agentic.deferred_mcp_connectors
     scopes:
+      - openai_mcp_connector
       - responses_agentic_loop
     status: synthetic_only
     scenarios:
@@ -675,6 +732,16 @@ features:
     providers:
       synthetic:
         status: synthetic_only
+  - id: vertex.gemini.request.strict_json_schema
+    scopes:
+      - openai_chat_completions_to_vertexai_gemini
+    status: synthetic_only
+    # Covers default strict rejection and malformed strict input before Vertex.
+    scenarios:
+      - vertex/invalid-content
+    providers:
+      synthetic:
+        status: synthetic_only
   - id: bedrock.converse.request.invalid_content
     scopes:
       - chat_completions_to_bedrock_converse
@@ -735,6 +802,24 @@ features:
     status: synthetic_only
     scenarios:
       - vertex/fallback-response-id
+    providers:
+      synthetic:
+        status: synthetic_only
+  - id: vertex.gemini.response.cached_usage
+    scopes:
+      - openai_chat_completions_to_vertexai_gemini
+    status: synthetic_only
+    scenarios:
+      - vertex/cached-usage
+    providers:
+      synthetic:
+        status: synthetic_only
+  - id: vertex.gemini.response.reasoning_usage
+    scopes:
+      - openai_chat_completions_to_vertexai_gemini
+    status: synthetic_only
+    scenarios:
+      - vertex/thought-usage
     providers:
       synthetic:
         status: synthetic_only
@@ -848,6 +933,7 @@ features:
         status: synthetic_only
   - id: responses.native.mcp_admission_untrusted_excluded
     scopes:
+      - openai_mcp_connector
       - responses_native_passthrough
     status: synthetic_only
     scenarios:
@@ -920,3 +1006,22 @@ features:
     providers:
       synthetic:
         status: synthetic_only
+  - id: messages.request.degrade_mid_conversation_system
+    scopes:
+      - messages_to_chat_completions
+    status: synthetic_only
+    scenarios:
+      - messages/degrade-features
+    providers:
+      synthetic:
+        status: synthetic_only
+  - id: responses.native.mcp_structured_result_projection
+    scopes:
+      - responses_native_passthrough
+    status: synthetic_only
+    scenarios:
+      - responses/mcp-structured-result-projection
+    providers:
+      synthetic:
+        status: synthetic_only
+    reason: Native-boundary projection evidence only. MCP execution and both output paths are covered through the real proxy by the OpenAI SDK tests; independent MCP callouts are outside the one-exchange replay model.

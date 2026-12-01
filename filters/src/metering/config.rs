@@ -33,9 +33,14 @@ const DEFAULT_SOURCE: &str = "ai-gateway";
 /// identity_metadata_namespace: "identity"
 /// default_username: "anonymous"
 /// default_model: "unknown"
+/// model_policy_check: true
 /// ```
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent billing and model-policy controls"
+)]
 pub(super) struct ExternalMeteringConfig {
     /// Base URL of the external metering service (required).
     pub metering_url: String,
@@ -63,10 +68,40 @@ pub(super) struct ExternalMeteringConfig {
     #[serde(default)]
     pub provider: Option<String>,
 
-    /// When `true` (default), requests proceed if the metering service
-    /// is unavailable. When `false`, requests are rejected with 503.
+    /// When `true` (default), requests proceed when the budget verdict is
+    /// unavailable — the metering service is unreachable, times out, or
+    /// returns an unusable payload. When `false`, such requests are
+    /// rejected with 503. This is the *billing* gate's availability
+    /// policy: with `model_policy_check` enabled, an unavailable model
+    /// verdict still rejects with 503 regardless of this setting.
     #[serde(default = "default_true")]
     pub fail_open: bool,
+
+    /// When `true`, the entitlement preflight also enforces the metering
+    /// service's model-policy verdict (`modelAllowed` in the response): an
+    /// explicit denial rejects with 403 before any provider request,
+    /// regardless of `fail_open`. Disabled by default for compatibility
+    /// with services that return only `hasAccess`.
+    ///
+    /// When enabled, every metered request needs a trusted tenant identity
+    /// and a resolvable public model; the request body is pre-read (bounded
+    /// by the standard JSON body limit, 10 MiB; larger bodies reject with
+    /// 413) so the verdict is decided before provider dispatch. Every
+    /// available model source — the identity header, the
+    /// `model_to_provider` client model, and (when no client model was
+    /// recorded, since a recorded rewrite leaves the body naming the
+    /// provider target) the request body — must agree: conflicting
+    /// non-empty sources, or a body `"model"` member that is ambiguous
+    /// (duplicate key spellings, whether plain or escaped) or undecodable
+    /// (an escaped or non-string value), reject with 403 rather than
+    /// authorizing a model the provider does not receive. A single escaped
+    /// key spelling such as `"\u006dodel"` still names `"model"` and is a
+    /// normal model source. When identity comes from
+    /// raw `{prefix}*` request headers, the ingress boundary must strip
+    /// client-supplied copies and set the headers from authenticated
+    /// data: this filter cannot distinguish client-set headers.
+    #[serde(default)]
+    pub model_policy_check: bool,
 
     /// Prefix for tenant identity headers to capture and strip.
     /// Expected headers: `{prefix}username`, `{prefix}group`,
@@ -80,6 +115,19 @@ pub(super) struct ExternalMeteringConfig {
     /// `metadata_namespace` setting when both run in one pipeline.
     #[serde(default = "default_identity_metadata_namespace")]
     pub identity_metadata_namespace: String,
+
+    /// Custom claim on a policy/auth filter's verified identity (tier 0) to
+    /// meter as the tenant username. When unset, the verified subject id is
+    /// used. Only consulted when an upstream filter (e.g. the `policy` engine)
+    /// published an `AuthenticatedIdentity` for the request.
+    #[serde(default)]
+    pub identity_username_claim: Option<String>,
+
+    /// Custom claim on a policy/auth filter's verified identity (tier 0) to
+    /// meter as the tenant group. When unset, no group is taken from the
+    /// verified identity.
+    #[serde(default)]
+    pub identity_group_claim: Option<String>,
 
     /// Fallback username when no identity header is present.
     /// If set, requests without `{prefix}username` are still metered

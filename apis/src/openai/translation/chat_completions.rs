@@ -226,7 +226,9 @@ pub(crate) enum TranslationError {
     #[error("{0} must be a JSON object")]
     ExpectedObject(&'static str),
     /// A Responses input value has no valid Chat Completions representation.
-    #[error("unsupported Responses input type for Chat Completions translation: {0}")]
+    #[error(
+        "unsupported Responses input type for Chat Completions translation: {0}. Send `input` as a string or array of input items."
+    )]
     UnsupportedInputType(&'static str),
     /// A Responses input item omitted a field required for faithful translation.
     #[error("Responses {item_type} input item is missing required field `{field}`")]
@@ -248,7 +250,9 @@ pub(crate) enum TranslationError {
     #[error("Responses function_call_output input item field `output` must be a string or array of input_text parts")]
     InvalidFunctionCallOutput,
     /// A function output array contains a part that cannot become tool text.
-    #[error("unsupported Responses function_call_output part for Chat Completions translation: {0}")]
+    #[error(
+        "unsupported Responses function_call_output part for Chat Completions translation: {0}. Send `output` as a string or an array of `input_text` parts."
+    )]
     UnsupportedFunctionCallOutputPart(String),
     /// A compaction item's `encrypted_content` is not valid base64 or UTF-8.
     #[error("Responses compaction input item field `encrypted_content` {0}")]
@@ -260,22 +264,30 @@ pub(crate) enum TranslationError {
     #[error("Responses input item field `type` must be a string")]
     InvalidInputItemType,
     /// A Responses input item has no Chat Completions-compatible representation.
-    #[error("unsupported Responses input item type for Chat Completions translation: {0}")]
+    #[error(
+        "unsupported Responses input item type for Chat Completions translation: {0}. Remove the unsupported item from `input` or use an endpoint that supports it."
+    )]
     UnsupportedInputItemType(String),
     /// A Responses content part has no Chat Completions-compatible representation.
-    #[error("unsupported Responses content part type for Chat Completions translation: {0}")]
+    #[error(
+        "unsupported Responses content part type for Chat Completions translation: {0}. Remove the unsupported part from `input` or use an endpoint that supports it."
+    )]
     UnsupportedContentPartType(String),
     /// A Responses content part has a supported type but unsupported fields.
     #[error("unsupported Responses content part for Chat Completions translation: {0}")]
     UnsupportedContentPart(String),
     /// A Responses tool has no Chat Completions-compatible representation.
-    #[error("unsupported Responses tool type for Chat Completions translation: {0}")]
+    #[error(
+        "unsupported Responses tool type for Chat Completions translation: {0}. Remove the unsupported entry from `tools` or use an endpoint that supports it."
+    )]
     UnsupportedToolType(String),
     /// A present tools field cannot be translated unless it is an array.
     #[error("Responses `tools` must be an array for Chat Completions translation")]
     InvalidTools,
     /// A Responses tool choice has no Chat Completions-compatible representation.
-    #[error("unsupported Responses tool_choice type for Chat Completions translation: {0}")]
+    #[error(
+        "unsupported Responses tool_choice type for Chat Completions translation: {0}. Omit `tool_choice` or select a supported tool."
+    )]
     UnsupportedToolChoiceType(String),
     /// A successful Chat Completions response is missing required translation state.
     #[error("invalid Chat Completions response: {0}")]
@@ -296,10 +308,12 @@ pub(crate) enum TranslationError {
     #[error("invalid Responses file_search tool for Chat Completions translation: {0}")]
     InvalidFileSearchTool(&'static str),
     /// A reasoning summary was requested for a dialect without a safe-summary contract.
-    #[error("reasoning.summary is not supported by the configured reasoning dialect")]
+    #[error(
+        "reasoning.summary is not supported by the configured reasoning dialect. Omit `reasoning.summary` or `reasoning.generate_summary`, or set the summary control to `auto`. For explicit summaries, ask your platform administrator for a route that supports them."
+    )]
     UnsupportedReasoningSummary,
     /// The request specified conflicting reasoning summary controls.
-    #[error("reasoning.summary and reasoning.generate_summary conflict")]
+    #[error("reasoning.summary and reasoning.generate_summary conflict. Send only `reasoning.summary`.")]
     ConflictingReasoningSummary,
     /// The provider returned more raw reasoning than the configured limit allows.
     #[error("raw reasoning content ({bytes} bytes) exceeds the configured maximum of {max_bytes} bytes")]
@@ -505,6 +519,17 @@ fn map_request_parameters(obj: &Map<String, Value>, chat: &mut Map<String, Value
 /// reported back as the default.
 #[expect(clippy::too_many_lines, reason = "sequential validation of request parameters")]
 fn validate_representable_parameters(obj: &Map<String, Value>) -> Result<(), TranslationError> {
+    if let Some(value) = obj
+        .get("stream_options")
+        .and_then(|options| options.get("include_obfuscation"))
+        && !value.is_boolean()
+    {
+        return Err(TranslationError::UnrepresentableRequestParameter {
+            parameter: "stream_options.include_obfuscation",
+            value: json_type_name(value),
+            supported: "a boolean",
+        });
+    }
     // Access program selection cannot be honored by the Chat backend. Keep
     // this check at translation so native Responses passthrough is unaffected.
     if let Some(access_programs) = obj.get("access_programs") {
@@ -1351,12 +1376,17 @@ fn function_tool_name(tool: &Map<String, Value>) -> Option<&str> {
 /// Validate fields understood by the existing local web-search executor.
 fn validate_web_search_tool(tool: &Map<String, Value>) -> Result<(), TranslationError> {
     for field in tool.keys() {
-        if !matches!(field.as_str(), "type" | "search_context_size" | "user_location") {
+        if !matches!(
+            field.as_str(),
+            "type" | "search_context_size" | "user_location" | "external_web_access" | "search_content_types"
+        ) {
             return Err(TranslationError::InvalidWebSearchTool(format!(
                 "field `{field}` is not supported by openai_web_search_dispatch"
             )));
         }
     }
+
+    validate_live_search_options(tool)?;
 
     if let Some(context_size) = tool.get("search_context_size")
         && !matches!(context_size.as_str(), Some("low" | "medium" | "high"))
@@ -1372,6 +1402,33 @@ fn validate_web_search_tool(tool: &Map<String, Value>) -> Result<(), Translation
         && !user_location.is_null()
     {
         validate_web_search_user_location(user_location)?;
+    }
+
+    Ok(())
+}
+
+/// Validate the live text-search options emitted by coding clients.
+fn validate_live_search_options(tool: &Map<String, Value>) -> Result<(), TranslationError> {
+    if tool
+        .get("external_web_access")
+        .is_some_and(|value| value.as_bool() != Some(true))
+    {
+        return Err(TranslationError::InvalidWebSearchTool(
+            "external_web_access must be true for live search".to_owned(),
+        ));
+    }
+    if let Some(types) = tool.get("search_content_types")
+        && !types.as_array().is_some_and(|types| {
+            !types.is_empty()
+                && types
+                    .iter()
+                    .all(|value| matches!(value.as_str(), Some("text" | "image")))
+                && types.iter().any(|value| value.as_str() == Some("text"))
+        })
+    {
+        return Err(TranslationError::InvalidWebSearchTool(
+            "search_content_types must allow text and contain only text or image".to_owned(),
+        ));
     }
 
     Ok(())
@@ -1441,7 +1498,7 @@ fn validate_web_search_user_location(user_location: &Value) -> Result<(), Transl
 }
 
 /// Build the private Chat Completions representation of hosted web search.
-fn synthesized_web_search_tool() -> Value {
+pub(crate) fn synthesized_web_search_tool() -> Value {
     json!({
         "type": "function",
         "function": {
@@ -1467,6 +1524,16 @@ fn synthesized_web_search_tool() -> Value {
             "strict": true
         }
     })
+}
+
+/// Build the flat Responses declaration from the shared search schema.
+pub(crate) fn synthesized_web_search_tool_responses() -> Value {
+    let mut tool = synthesized_web_search_tool();
+    let mut function = tool.get_mut("function").map(Value::take).unwrap_or_default();
+    if let Some(object) = function.as_object_mut() {
+        object.insert("type".into(), Value::String("function".into()));
+    }
+    function
 }
 
 /// Validate the vector stores that the callout will search.
@@ -2143,38 +2210,32 @@ fn build_output_items(
         output.push(reasoning_item);
     }
     let logprobs = chat_logprobs_content(choice);
-    append_message_output(&mut output, message, context, status, logprobs);
+    let content_items = message_content_items(message, logprobs);
+    if !content_items.is_empty() {
+        output.push(message_output_item(context, status, content_items, chat_completion_id));
+    }
     append_tool_call_outputs(&mut output, message, context, status)?;
 
     Ok(output)
 }
 
-/// Append a message output item when the Chat response includes assistant text.
-fn append_message_output(
-    output: &mut Vec<Value>,
-    message: Option<&Value>,
-    context: &ResponseContext<'_>,
-    status: &str,
-    logprobs: &[Value],
-) {
-    let content_items = message_content_items(message, logprobs);
-
-    if content_items.is_empty() {
-        return;
+/// Build an assistant message output item id that stays unique across agentic rounds.
+pub(crate) fn message_item_id(response_id: &str, chat_completion_id: Option<&str>) -> String {
+    match chat_completion_id.filter(|id| !id.is_empty()) {
+        Some(chat_id) => format!("msg_{response_id}_{chat_id}"),
+        None => format!("msg_{response_id}"),
     }
-
-    output.push(message_output_item(context, status, content_items));
-}
-
-/// Build a stable assistant message output item id.
-pub(crate) fn message_item_id(context: &ResponseContext<'_>) -> String {
-    format!("msg_{}", context.response_id)
 }
 
 /// Build a schema-complete `Responses` assistant message item.
-pub(crate) fn message_output_item(context: &ResponseContext<'_>, status: &str, content: Vec<Value>) -> Value {
+pub(crate) fn message_output_item(
+    context: &ResponseContext<'_>,
+    status: &str,
+    content: Vec<Value>,
+    chat_completion_id: Option<&str>,
+) -> Value {
     json!({
-        "id": message_item_id(context),
+        "id": message_item_id(&context.response_id, chat_completion_id),
         "type": "message",
         "status": status,
         "role": "assistant",

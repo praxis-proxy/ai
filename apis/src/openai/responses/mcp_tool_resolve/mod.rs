@@ -1,27 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Praxis Contributors
 
-//! Filter 18: resolve MCP tool declarations into concrete tool
-//! definitions by calling upstream MCP servers' `tools/list`.
+//! Discovery operation for the Responses MCP connector.
 //!
-//! Runs after `openai_tool_parse`, gated on `openai_tool_parse.has_mcp`.
-//! Reads MCP entries from the buffered request body, checks
-//! `previous_tools` for cached listings, calls `tools/list` via
-//! the `mcp_client` module, writes `mcp_tool_map` to
-//! [`ResponsesState`], and rewrites `type: "mcp"` entries in the
-//! request body to `type: "function"`.
-//!
-//! Configured `connector_id` entries with `defer_loading: true` are
-//! accepted when the request also includes a `tool_search` tool.
-//! Those entries are resolved to an internal endpoint without an
-//! eager `tools/list` call; `connector_id`, the configured URL, and
-//! credentials are stripped from the outbound body. Deferred loading
-//! requires `openai_mcp_dispatch` inside an agentic loop. The first
-//! inference round keeps a sanitized `type: mcp` stub plus
-//! `tool_search`; any later `tool_search_call` loads every pending
-//! deferred connector. Streaming deferred `tools/list` failures use the
-//! same header-phase SSE lifecycle as the initial resolver
-//! (`response.mcp_list_tools.failed` then `response.failed`).
+//! Expands admitted MCP declarations into function tools and stores their map
+//! in [`ResponsesState`]. Eager discovery runs once per logical request and
+//! reuses eligible private listings. Deferred discovery keeps a sanitized
+//! declaration until the loop owner assigns a hosted `tool_search_call`.
+//! Both operations use the same outbound pipeline and connector policy.
 //!
 //! # Function name encoding
 //!
@@ -39,7 +25,6 @@
 //!
 //! [`ResponsesState`]: super::state::ResponsesState
 
-mod config;
 
 #[cfg(test)]
 #[expect(clippy::allow_attributes, reason = "blanket test suppressions")]
@@ -61,24 +46,19 @@ use std::{
     time::Duration,
 };
 
-use async_trait::async_trait;
 use bytes::Bytes;
-use praxis_core::config::InsecureOptions;
 use praxis_filter::{
-    BodyAccess, BodyMode, BoundUpstreamBodyOutcome, ChainBindingContext, FilterAction, FilterError, FilterPipeline,
-    HttpFilter, HttpFilterContext, TerminalResponse, parse_filter_config,
+    FilterAction, FilterError, HttpFilter as _, HttpFilterContext, IterationState, Rejection, TerminalResponse,
 };
 use tracing::debug;
 
-use self::config::{McpToolResolveConfig, build_config};
+#[cfg(test)]
+use super::mcp_connector::config::{McpConnectorConfig, build_config};
 use super::{
     AgenticBudgetPolicy,
     agentic_loop::budget::input_charge,
-    bound_body_outcome,
     error::responses_error_rejection,
-    mcp_admission::{
-        ConnectorToolPolicy, McpAdmissionDecisions, McpAdmissionPolicy, McpDenyReason, McpToolVerdict, evaluate_tool,
-    },
+    mcp_connector::McpConnectorFilter,
     state::{DeferredMcpConnector, McpConnectorContextPolicy, ResponsesState},
 };
 use crate::{
@@ -86,13 +66,19 @@ use crate::{
     callout_headers::effective_body_callout_headers,
     callout_identity::{McpCalloutIdentity, stage_mcp_callout_identity},
     classifier::is_responses_create,
-    json_body::{MAX_JSON_BODY_BYTES, SerializedJson, serialize_json_body, serialized_len},
+    json_body::{BoundedJsonBody, MAX_JSON_BODY_BYTES, SerializedJson, serialize_json_body_within, serialized_len},
     mcp_client,
+    mcp_core::{
+        admission::{ConnectorToolPolicy, McpAdmissionDecisions, McpAdmissionPolicy, McpToolVerdict},
+        naming::encode_function_name,
+        tool_map::{
+            self, McpToolMapError, admit_deferred_tools, admit_tools, apply_allowed_tools_filter,
+            extract_allowed_tools, insert_tools, is_allowed_tool, protected_exclusion, protected_exclusion_reason,
+            reject_direct_server_urls, resolve_connector_ids, select_forward_headers, server_label,
+            tool_policy_for_entry,
+        },
+    },
 };
-
-/// Maximum length for generated function names per the OpenAI
-/// Responses POST schema (`^[a-zA-Z0-9_-]+$`, max 64 chars).
-const MAX_FUNCTION_NAME_LEN: usize = 64;
 
 /// The same listing can be held by rmcp, the converted JSON tree, generated
 /// functions, the dispatch map, the rewritten request, and public/private
@@ -387,280 +373,11 @@ fn discovery_retained_charge(
 
 
 // -----------------------------------------------------------------------------
-// McpToolResolveFilter
+// McpConnectorFilter
 // -----------------------------------------------------------------------------
 
-/// Resolves MCP tool entries from the Responses API `tools` array
-/// into concrete tool definitions by calling `tools/list` on each
-/// upstream MCP server.
-///
-/// Rejects the request with HTTP 400 before any callouts if two or
-/// more resolvable MCP entries share the same `server_label`
-/// (including entries that differ only by credentials).
-///
-/// With `require_connector: true`, raw client-selected `server_url` entries are
-/// rejected before identity staging or any MCP callout. `openai_mcp_dispatch`
-/// needs no duplicate gate: its existing connector-context policy already
-/// refuses ambient identity to non-connector entries and round-matches the
-/// resolver configuration, making resolve-side rejection the single effective
-/// connector-only gate.
-///
-/// Configured `connector_id` entries with `defer_loading: true` are
-/// accepted when the request also includes a `tool_search` tool.
-/// Those entries are resolved to an internal endpoint without an
-/// eager `tools/list` call; `connector_id`, the configured URL, and
-/// credentials are stripped from the outbound body. Deferred loading
-/// requires `openai_mcp_dispatch` inside an agentic loop. The first
-/// inference round keeps a sanitized `type: mcp` stub plus
-/// `tool_search` (an OpenAI-shaped hosted-tool backend); any later
-/// `tool_search_call` loads every pending deferred connector.
-///
-/// For streaming requests, a runtime or response-processing failure from
-/// `tools/list` is returned as a successful SSE transport
-/// containing `response.mcp_list_tools.failed` and a terminal
-/// `response.failed` event. Local policy failures such as SSRF blocking
-/// remain HTTP error responses.
-///
-/// On successful discovery, one `mcp_list_tools` output item per resolved server
-/// (in request order, including servers that resolve to zero tools) is seeded into
-/// `ResponsesState` for a downstream response-finalizing filter to surface: a
-/// buffered finalizer (`openai_agentic_loop` or `openai_mcp_dispatch`) lists it in
-/// `output`, and `openai_stream_events`, when placed inside the agentic loop on the
-/// streaming path, synthesizes its
-/// `output_item.added` → `mcp_list_tools.in_progress` → `mcp_list_tools.completed`
-/// → `output_item.done` lifecycle ahead of the model output. Unlike the failure
-/// lifecycle above — which
-/// this filter emits itself as a terminal SSE — a successful discovery must still
-/// proceed to inference, so it cannot be surfaced without one of those downstream
-/// filters; the minimal `mcp-tool-resolve.yaml` example therefore demonstrates
-/// resolution and the failure lifecycle only (see `agentic-loop.yaml` for a
-/// pipeline that surfaces successful listings). A previous-response cache hit
-/// surfaces the same item without re-calling `tools/list`, and internal retries
-/// reuse the item and its id rather than emitting a second discovery.
-///
-/// # YAML
-///
-/// ```yaml
-/// filter: openai_mcp_tool_resolve
-/// ```
-///
-/// # Full YAML
-///
-/// ```yaml
-/// filter: openai_mcp_tool_resolve
-/// forward_headers:
-///   - x-tenant-id
-///   - x-user-id
-/// timeout_ms: 5000
-/// max_rewritten_body_bytes: 67108864
-/// max_tools: 128
-/// # Operator-owned metadata admission (issue #1724). Defaults to advisory
-/// # (unchanged behavior); protected mode enforces the connector tool policy below.
-/// tool_admission:
-///   mode: protected          # advisory (default) | protected
-/// connectors:
-///   - id: corp_drive
-///     server_url: https://drive-mcp.internal/mcp
-///     # Connector policy defaults to deny. `allow_all` permits writes;
-///     # `read_only` admits only affirmed read-only tools.
-///     tool_policy: read_only
-/// ```
-///
-/// `forward_headers` applies only to configured `connector_id` targets. Direct
-/// client-selected `server_url` targets never receive ambient request headers.
-/// Credential headers are rejected; use the MCP tool entry's dedicated
-/// `authorization` field for per-target credentials.
-///
-/// ## Metadata admission and read-only enforcement
-///
-/// The client selector `allowed_tools.read_only` stays **advisory**: it filters
-/// using the server-supplied `annotations.readOnlyHint` and is preserved for API
-/// compatibility, not as an operator guarantee. Operator enforcement is
-/// configured under `tool_admission` and cannot be weakened by client fields,
-/// tool descriptions, annotations, labels, or a matching URL.
-///
-/// In `protected` mode a client-selected direct `server_url` is untrusted and
-/// its tools are excluded (the target is not even dialed). A connector is
-/// excluded unless the operator configures its `tool_policy`. `allow_all` admits
-/// all of its tools, including tools that write. `read_only` admits only tools
-/// with an affirmative `readOnlyHint`; writable, missing, malformed, or
-/// conflicting classifications are excluded. Eligibility is re-enforced at
-/// dispatch, so a model-generated call to an excluded tool cannot execute. The
-/// service remains the owner of its catalog and per-call authorization; Praxis
-/// does not duplicate that policy engine.
-pub struct McpToolResolveFilter {
-    /// Optional per-user bearer slot required for configured connectors.
-    user_credential_slot: Option<String>,
-
-    /// Optional opaque authorization assertion slot required for configured connectors.
-    authorization_assertion_slot: Option<String>,
-
-    /// Trusted request headers explicitly allowed across the MCP boundary.
-    forward_headers: Vec<http::HeaderName>,
-
-    /// Connector ID to server URL mapping.
-    connectors: HashMap<String, url::Url>,
-
-    /// Whether client-selected direct MCP `server_url` entries are rejected.
-    require_connector: bool,
-
-    /// Operator metadata-admission policy snapshot.
-    admission_policy: McpAdmissionPolicy,
-
-    /// Per-connector operator tool policies, keyed by connector id. Direct,
-    /// client-selected targets always use `Deny` and never appear here.
-    connector_tool_policies: HashMap<String, ConnectorToolPolicy>,
-
-    /// Maximum size in bytes of the body produced after expanding
-    /// `mcp` tool entries into `function` entries.
-    max_rewritten_body_bytes: usize,
-
-    /// Maximum number of distinct MCP servers per request.
-    max_servers: usize,
-
-    /// Maximum number of tools returned by a single MCP server.
-    max_tools: usize,
-
-    /// Bound outbound filter pipeline the `tools/list` callout dials through.
-    ///
-    /// Carries only the operator's cross-cutting filters (if any); the dial
-    /// target is staged separately by the transport, so no upstream-selecting
-    /// filter is prepended. Constructed by [`Self::from_config_with_binding`]
-    /// (real operator chain, inline or named) or [`Self::from_config`] (empty
-    /// pipeline).
-    outbound_pipeline: Arc<FilterPipeline>,
-
-    /// Per-server timeout for `tools/list` calls.
-    timeout: Duration,
-}
-
-impl McpToolResolveFilter {
-    /// Build from parsed YAML config as a plain builtin (no chain binding).
-    ///
-    /// This path cannot bind an operator `outbound_chain` (it has no
-    /// [`ChainBindingContext`]), so it builds an empty outbound pipeline and
-    /// rejects a configured `outbound_chain`. Production registers this filter as
-    /// chain-binding via [`Self::from_config_with_binding`]; this method exists
-    /// for the no-chain default and unit tests, and keeps the `name()` +
-    /// `from_config()` pair the filter-docs generator anchors on.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`FilterError`] if the config is invalid, carries an
-    /// `outbound_chain` (unsupported without chain binding), or the empty
-    /// outbound pipeline cannot be built.
-    pub fn from_config(config: &serde_yaml::Value) -> Result<Box<dyn HttpFilter>, FilterError> {
-        let cfg: McpToolResolveConfig = parse_filter_config("openai_mcp_tool_resolve", config)?;
-        let validated = build_config(cfg)?;
-        if validated.outbound_chain.is_some() {
-            return Err(FilterError::from(
-                "openai_mcp_tool_resolve: outbound_chain requires chain-binding registration; register this \
-                 filter with register_chain_binding, not as a plain builtin",
-            ));
-        }
-        // Empty outbound pipeline; posture stays at its safe default until
-        // pipeline finalization propagates the operator's global insecure options.
-        let outbound_pipeline = mcp_client::build_bare_outbound_pipeline(false)
-            .map_err(|error| FilterError::from(format!("openai_mcp_tool_resolve: {error}")))?;
-        Self::assemble(&validated, outbound_pipeline)
-    }
-
-    /// Build from parsed YAML config, binding the operator `outbound_chain`
-    /// against the active registry.
-    ///
-    /// Registered via [`FilterRegistry::register_chain_binding`]; the resolved
-    /// outbound pipeline is owned by the returned filter and participates in
-    /// runtime-resource propagation, hot-reload file discovery, and insecure-option
-    /// application through the delegating [`HttpFilter`] hooks. Because this runs
-    /// at top-level build time with a live [`ChainBindingContext`], both an inline
-    /// `outbound_chain` and a named reference (resolved against the top-level
-    /// `filter_chains`) are supported. The dial target is staged by the transport,
-    /// so the bound chain carries only cross-cutting outbound filters.
-    ///
-    /// [`FilterRegistry::register_chain_binding`]: praxis_filter::FilterRegistry::register_chain_binding
-    ///
-    /// # Errors
-    ///
-    /// Returns [`FilterError`] if the config is invalid or the outbound chain
-    /// cannot be bound (an unknown named reference, a cycle, excessive nesting, a
-    /// terminal filter, or an ordering violation).
-    pub fn from_config_with_binding(
-        config: &serde_yaml::Value,
-        ctx: &ChainBindingContext<'_>,
-    ) -> Result<Box<dyn HttpFilter>, FilterError> {
-        let cfg: McpToolResolveConfig = parse_filter_config("openai_mcp_tool_resolve", config)?;
-        let mut validated = build_config(cfg)?;
-        let outbound_chain = validated.outbound_chain.take();
-        let outbound_pipeline =
-            mcp_client::bind_mcp_outbound_chain(outbound_chain, ctx, "openai_mcp_tool_resolve_outbound")?;
-        Self::assemble(&validated, outbound_pipeline)
-    }
-
-    /// Build the filter with an allow-private outbound pipeline, for unit tests
-    /// that dial a loopback MCP server directly.
-    ///
-    /// In production the outbound pipeline's private-upstream posture is set by
-    /// pipeline finalization from the operator's global insecure options; a unit
-    /// test that constructs the filter in isolation has no finalization pass, so
-    /// this seam bakes an allow-private empty outbound pipeline instead.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`FilterError`] if the config is invalid or the empty outbound
-    /// pipeline cannot be built.
-    #[cfg(test)]
-    pub(crate) fn from_config_allow_private(config: &serde_yaml::Value) -> Result<Box<dyn HttpFilter>, FilterError> {
-        let cfg: McpToolResolveConfig = parse_filter_config("openai_mcp_tool_resolve", config)?;
-        let validated = build_config(cfg)?;
-        let outbound_pipeline = mcp_client::build_bare_outbound_pipeline(true)
-            .map_err(|error| FilterError::from(format!("openai_mcp_tool_resolve: {error}")))?;
-        Self::assemble(&validated, outbound_pipeline)
-    }
-
-    /// Assemble the filter from a validated config and a bound outbound pipeline.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`FilterError`] if a connector `server_url` cannot be parsed.
-    #[expect(clippy::too_many_lines, reason = "linear field assembly for the built filter")]
-    fn assemble(
-        validated: &McpToolResolveConfig,
-        outbound_pipeline: Arc<FilterPipeline>,
-    ) -> Result<Box<dyn HttpFilter>, FilterError> {
-        let connectors = validated
-            .connectors
-            .iter()
-            .map(|c| {
-                let url = url::Url::parse(&c.server_url)
-                    .map_err(|e| FilterError::from(format!("openai_mcp_tool_resolve: connector \"{}\": {e}", c.id)))?;
-                Ok((c.id.clone(), url))
-            })
-            .collect::<Result<HashMap<String, url::Url>, FilterError>>()?;
-        let connector_tool_policies = validated
-            .connectors
-            .iter()
-            .map(|c| (c.id.clone(), c.tool_policy.snapshot()))
-            .collect();
-        Ok(Box::new(Self {
-            user_credential_slot: validated.user_credential.clone(),
-            authorization_assertion_slot: validated.authorization_assertion.clone(),
-            forward_headers: validated
-                .forward_headers
-                .iter()
-                .filter_map(|name| http::HeaderName::from_bytes(name.as_bytes()).ok())
-                .collect(),
-            connectors,
-            require_connector: validated.require_connector,
-            admission_policy: validated.tool_admission.snapshot(),
-            connector_tool_policies,
-            max_rewritten_body_bytes: validated.max_rewritten_body_bytes,
-            max_servers: validated.max_servers,
-            max_tools: validated.max_tools,
-            outbound_pipeline,
-            timeout: Duration::from_millis(validated.timeout_ms),
-        }))
-    }
-
+#[expect(clippy::multiple_inherent_impl, reason = "keep discovery separate from dispatch")]
+impl McpConnectorFilter {
     /// Acquire the MCP callout for this request: capture the parent transport
     /// and downstream attributes and pair them with the bound outbound pipeline.
     ///
@@ -716,7 +433,7 @@ impl McpToolResolveFilter {
         } else {
             None
         };
-        require_tool_search_for_deferred(ctx, &mcp_entries.values)?;
+        require_tool_search_for_deferred(ctx, &mcp_entries.values, &parsed)?;
         self.validate_entries(&mcp_entries.values)?;
 
         // Capture the parent transport + downstream attributes for the outbound
@@ -725,7 +442,7 @@ impl McpToolResolveFilter {
         let callout = self.acquire_callout(ctx)?;
         let deferred_mcp = collect_deferred_connectors(
             &mcp_entries.values,
-            self.timeout,
+            self.discovery_timeout,
             self.max_tools,
             self.max_rewritten_body_bytes,
             &self.connector_tool_policies,
@@ -793,11 +510,17 @@ impl McpToolResolveFilter {
         if let Some(slot) = budget {
             preflight_tool_choice_expansion(parsed.get("tool_choice"), &tool_map, slot.map_bytes / 2)?;
         }
-        let Some(serialized) = rewrite_request_body(&mut parsed, mcp_entries, per_entry, &tool_map, &resolved_labels)?
+        let Some(serialized) = rewrite_request_body(
+            &mut parsed,
+            mcp_entries,
+            per_entry,
+            &tool_map,
+            &resolved_labels,
+            self.max_rewritten_body_bytes,
+        )?
         else {
             return Ok(FilterAction::Continue);
         };
-        check_body_size(&serialized, self.max_rewritten_body_bytes)?;
         let retained = if budget.is_some() {
             discovery_retained_charge(
                 &parsed,
@@ -848,7 +571,7 @@ impl McpToolResolveFilter {
         let owner_fingerprint = ctx
             .extensions
             .get::<StateOwner>()
-            .map(super::mcp_dispatch::owner_fingerprint);
+            .map(crate::mcp_core::fingerprint::owner_fingerprint);
         let effective_headers = effective_body_callout_headers(ctx, Cow::Borrowed(&ctx.request.headers));
         let forwarded_headers = select_forward_headers(&self.forward_headers, &effective_headers);
         self.resolve_all_entries(
@@ -972,7 +695,7 @@ impl McpToolResolveFilter {
         // covers `defer_loading: true` entries — a deferred direct `server_url`
         // (which `resolvable_server_url` reports as `None`) would otherwise
         // pass through to the backend, and a deferred untrusted connector would
-        // otherwise be dialed later by `openai_mcp_dispatch` (#1724).
+        // otherwise be dialed later by `openai_mcp_connector` (#1724).
         if let Some(reason) = protected_exclusion(entry, self.admission_policy, &self.connector_tool_policies) {
             debug!(label, ?reason, "protected mode: excluding MCP target without dialing");
             return Ok(Some(Vec::new()));
@@ -996,7 +719,7 @@ impl McpToolResolveFilter {
             // DNS resolution happens per path.
             mcp_client::validate_mcp_target(
                 server_url,
-                self.timeout,
+                self.discovery_timeout,
                 callout.allow_private(),
                 mcp_client::mcp_resolution_policy(is_connector),
             )
@@ -1011,7 +734,7 @@ impl McpToolResolveFilter {
         let options = FetchToolsOptions {
             forwarded_header_names: &self.forward_headers,
             forwarded_headers: is_connector.then_some(forwarded_headers),
-            timeout: self.timeout,
+            timeout: self.discovery_timeout,
             max_tools: self.max_tools,
             callout,
             connector_identity: is_connector.then_some(connector_identity).flatten(),
@@ -1019,66 +742,13 @@ impl McpToolResolveFilter {
         };
         fetch_tools(entry, server_url, options).await.map(Some)
     }
-}
 
-#[async_trait]
-impl HttpFilter for McpToolResolveFilter {
-    fn name(&self) -> &'static str {
-        "openai_mcp_tool_resolve"
-    }
-
-    fn visit_nested_pipelines(&mut self, visitor: &mut dyn FnMut(&mut FilterPipeline)) {
-        // Propagate runtime resources and the finalized SSRF posture into the
-        // bound outbound pipeline. It is uniquely owned during configuration, so
-        // `Arc::get_mut` succeeds; a shared handle would mean the pipeline was
-        // already cloned before finalization, which must not happen.
-        if let Some(pipeline) = Arc::get_mut(&mut self.outbound_pipeline) {
-            visitor(pipeline);
-        } else {
-            debug_assert!(false, "outbound pipeline must be uniquely owned during configuration");
-        }
-    }
-
-    fn referenced_files(&self) -> Vec<std::path::PathBuf> {
-        self.outbound_pipeline.referenced_files()
-    }
-
-    fn apply_insecure_options(&self, options: &InsecureOptions) {
-        self.outbound_pipeline.apply_insecure_options(options);
-    }
-
-    fn request_body_access(&self) -> BodyAccess {
-        BodyAccess::ReadWrite
-    }
-
-    fn bound_upstream_request_body_access(&self) -> BodyAccess {
-        BodyAccess::ReadWrite
-    }
-
-    fn request_body_mode(&self) -> BodyMode {
-        // Accept up to the absolute ceiling; the pipeline's body_limits
-        // decides the real raw cap. max_rewritten_body_bytes bounds only
-        // the post-expansion body produced during resolution.
-        BodyMode::StreamBuffer {
-            max_bytes: Some(MAX_JSON_BODY_BYTES),
-        }
-    }
-
-    async fn on_request(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
-        // A streaming `tools/list` runtime failure detected during the
-        // request-body pre-read is emitted here, in the header phase, because a
-        // `TerminalResponse` returned from a body-phase hook is discarded as
-        // `Continue`. Consuming the stash exactly once yields the terminal SSE;
-        // routing it through the response phase lets `openai_stream_events` and
-        // `openai_responses_store` observe and persist the failed response.
-        Ok(consume_pending_list_tools_failure(ctx).unwrap_or(FilterAction::Continue))
-    }
-
+    /// Prepare eager and deferred declarations before the first model round.
     #[expect(
         clippy::too_many_lines,
         reason = "body preflight and atomic MCP resolution share the hook"
     )]
-    async fn on_request_body(
+    pub(super) async fn prepare_mcp_tools(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,
@@ -1088,7 +758,14 @@ impl HttpFilter for McpToolResolveFilter {
             return Ok(FilterAction::Continue);
         }
 
-        if !has_mcp_tools(ctx) {
+        if !has_mcp_tools(ctx)
+            && !ctx.extensions.get::<ResponsesState>().is_some_and(|state| {
+                state
+                    .tools
+                    .iter()
+                    .any(|tool| tool.get("type").and_then(serde_json::Value::as_str) == Some("mcp"))
+            })
+        {
             return Ok(FilterAction::Continue);
         }
 
@@ -1117,7 +794,7 @@ impl HttpFilter for McpToolResolveFilter {
             return Ok(FilterAction::Continue);
         };
 
-        let streaming = is_streaming(ctx);
+        let streaming = is_streaming(ctx) || parsed.get("stream").and_then(serde_json::Value::as_bool) == Some(true);
 
         // `bytes` is an `Arc`-backed `Bytes`; cloning bumps a refcount rather than
         // copying the body, so keeping a handle for the failure path (which
@@ -1133,15 +810,6 @@ impl HttpFilter for McpToolResolveFilter {
                 Ok(resolve_error_action(ctx, &e, streaming, &bytes))
             },
         }
-    }
-
-    async fn on_bound_upstream_request_body(
-        &self,
-        ctx: &mut HttpFilterContext<'_>,
-        body: &mut Option<Bytes>,
-    ) -> Result<BoundUpstreamBodyOutcome, FilterError> {
-        let action = self.on_request_body(ctx, body, true).await?;
-        bound_body_outcome(action)
     }
 }
 
@@ -1254,6 +922,20 @@ pub(crate) enum ResolveError {
     InvalidAllowedTools(String),
 }
 
+impl From<McpToolMapError> for ResolveError {
+    fn from(error: McpToolMapError) -> Self {
+        match error {
+            McpToolMapError::NameCollision(name) => Self::NameCollision(name),
+            McpToolMapError::UnknownConnector(id) => Self::UnknownConnector(id),
+            McpToolMapError::DirectServerUrl => Self::DirectServerUrl,
+            McpToolMapError::MutuallyExclusiveTarget(id) => Self::MutuallyExclusiveTarget(id),
+            McpToolMapError::InvalidConnectorId => Self::InvalidConnectorId,
+            McpToolMapError::MissingConnectorLabel(id) => Self::MissingConnectorLabel(id),
+            McpToolMapError::InvalidAllowedTools(message) => Self::InvalidAllowedTools(message),
+        }
+    }
+}
+
 /// Per-entry resolution outcome.
 enum EntryResolution {
     /// Entry was not resolved (direct-URL deferred or no `server_url`).
@@ -1321,21 +1003,6 @@ struct McpListing {
 // Private Helpers
 // -----------------------------------------------------------------------------
 
-/// Reject the expanded body if it exceeds `max_rewritten_body_bytes`.
-fn check_body_size(serialized: &SerializedJson, max_rewritten_body_bytes: usize) -> Result<(), ResolveError> {
-    if serialized.len() > max_rewritten_body_bytes {
-        debug!(
-            actual = serialized.len(),
-            limit = max_rewritten_body_bytes,
-            "expanded request body exceeds configured limit"
-        );
-        return Err(ResolveError::BodyTooLarge {
-            actual: serialized.len(),
-            limit: max_rewritten_body_bytes,
-        });
-    }
-    Ok(())
-}
 
 /// Collect per-entry resolutions from task results.
 #[expect(
@@ -1484,70 +1151,6 @@ fn consume_task_result(
     }
 }
 
-/// Resolve connector IDs to server URLs for MCP tool entries.
-///
-/// Mutates entries in place, replacing `connector_id` with the
-/// corresponding `server_url` from the configured connectors map.
-fn resolve_connector_ids(
-    connectors: &HashMap<String, url::Url>,
-    entries: &mut [serde_json::Value],
-) -> Result<(), ResolveError> {
-    for entry in entries.iter_mut() {
-        let Some(connector_id_value) = entry.get("connector_id") else {
-            continue;
-        };
-
-        let connector_id = match connector_id_value.as_str() {
-            Some(s) if !s.is_empty() && s.len() <= config::MAX_CONNECTOR_ID_LEN => s.to_owned(),
-            _ => return Err(ResolveError::InvalidConnectorId),
-        };
-
-        validate_connector_entry(entry, &connector_id)?;
-
-        let resolved_url = connectors
-            .get(&connector_id)
-            .ok_or(ResolveError::UnknownConnector(connector_id))?;
-
-        if let Some(obj) = entry.as_object_mut() {
-            obj.insert(
-                "server_url".to_owned(),
-                serde_json::Value::String(resolved_url.to_string()),
-            );
-        }
-    }
-    Ok(())
-}
-
-/// Reject direct client-selected MCP destinations before any identity staging or
-/// outbound callout is acquired.
-///
-/// The error intentionally contains no request data: `server_url`,
-/// `server_label`, credentials, and assertions must not leak through the
-/// client-visible rejection.
-fn reject_direct_server_urls(entries: &[serde_json::Value]) -> Result<(), ResolveError> {
-    if entries.iter().any(|entry| entry.get("server_url").is_some()) {
-        return Err(ResolveError::DirectServerUrl);
-    }
-    Ok(())
-}
-
-/// Validate that a connector entry has required fields and no conflicts.
-fn validate_connector_entry(entry: &serde_json::Value, connector_id: &str) -> Result<(), ResolveError> {
-    let label = entry
-        .get("server_label")
-        .and_then(serde_json::Value::as_str)
-        .filter(|s| !s.is_empty());
-    if label.is_none() {
-        return Err(ResolveError::MissingConnectorLabel(connector_id.to_owned()));
-    }
-
-    if entry.get("server_url").is_some() {
-        return Err(ResolveError::MutuallyExclusiveTarget(connector_id.to_owned()));
-    }
-
-    Ok(())
-}
-
 #[expect(
     clippy::type_complexity,
     reason = "wrapping in a named type would obscure the call site"
@@ -1666,24 +1269,14 @@ fn resolve_error_status(err: &ResolveError) -> (u16, &'static str) {
 pub(crate) fn resolve_error_rejection(err: &ResolveError) -> FilterAction {
     let (status, error_type) = resolve_error_status(err);
     let msg = err.to_string();
-    debug!(error = %msg, "openai_mcp_tool_resolve rejected");
+    debug!(error = %msg, "openai_mcp_connector rejected");
     FilterAction::Reject(responses_error_rejection(status, error_type, &msg))
 }
 
-/// Map a [`ResolveError`] to the [`FilterAction`] returned from the
-/// request-body phase.
-///
-/// A streaming `tools/list` runtime failure is *deferred*: a compact
-/// [`PendingListToolsFailure`] descriptor is stashed and `Continue` is
-/// returned, because a `TerminalResponse` produced here (a body-phase hook)
-/// would be swallowed as `Continue` by the pipeline. The header-phase
-/// [`consume_pending_list_tools_failure`] consumes the stash and emits the
-/// terminal SSE so the response phase can observe and persist it. All other
-/// failures -- and every local request-policy failure such as SSRF -- are
-/// rejected immediately via [`FilterAction::Reject`].
-///
-/// Called from both the initial resolver and later-round deferred discovery
-/// in `openai_mcp_dispatch`.
+/// Return an HTTP rejection for local policy errors and nonstreaming failures.
+/// For a streaming runtime failure, IRR's executor accepts the complete SSE
+/// lifecycle as a body-phase local response. Listener pipelines stash it for
+/// their normal header-phase terminal response.
 pub(crate) fn resolve_error_action(
     ctx: &mut HttpFilterContext<'_>,
     err: &ResolveError,
@@ -1693,24 +1286,29 @@ pub(crate) fn resolve_error_action(
     if streaming && is_mcp_listing_runtime_failure(err) {
         let (_, error_type) = resolve_error_status(err);
         let msg = err.to_string();
-        debug!(error = %msg, "openai_mcp_tool_resolve rejected");
-        ctx.insert_filter_state(PendingListToolsFailure {
+        debug!(error = %msg, "openai_mcp_connector rejected");
+        let pending = PendingListToolsFailure {
             server_label: failure_server_label(err).to_owned(),
             error_type,
             message: msg,
             options: capture_echoed_options(body),
-        });
+        };
+        if ctx.extensions.get::<IterationState>().is_some() {
+            // IRR turns a body-phase local response into its terminal response;
+            // the nested header phase only recognizes rejections.
+            let response = build_list_tools_failure_response(ctx, &pending);
+            let mut rejection = Rejection::status(response.status).preserving_keepalive();
+            rejection.header_map = Some(Box::new(response.headers));
+            rejection.body = response.body;
+            return FilterAction::Reject(rejection);
+        }
+        ctx.insert_filter_state(pending);
         return FilterAction::Continue;
     }
     resolve_error_rejection(err)
 }
 
-/// Consume a stashed streaming listing failure and emit the terminal SSE.
-///
-/// Used from the header-phase `on_request` of both `openai_mcp_tool_resolve`
-/// (initial eager listing) and `openai_mcp_dispatch` (later-round deferred
-/// discovery). Filter state is keyed by the stashing filter's pipeline index,
-/// so each filter consumes only its own descriptor.
+/// Consume a listener-level discovery failure in the request header phase.
 pub(crate) fn consume_pending_list_tools_failure(ctx: &mut HttpFilterContext<'_>) -> Option<FilterAction> {
     let pending = ctx.remove_filter_state::<PendingListToolsFailure>()?;
     Some(FilterAction::TerminalResponse(Box::new(
@@ -1850,16 +1448,8 @@ fn capture_echoed_options(body: &[u8]) -> Option<serde_json::Value> {
     (!captured.is_empty()).then_some(serde_json::Value::Object(captured))
 }
 
-/// Build the terminal HTTP 200 SSE response for a deferred MCP discovery
-/// failure.
-///
-/// Consumes the [`PendingListToolsFailure`] stashed during the body pre-read.
-/// A successful HTTP status is required for Responses SDKs to expose SSE events
-/// to callers; the terminal `response.failed` event carries the request failure
-/// instead. Emitting as a `TerminalResponse` (rather than `Reject`) runs the
-/// already-executed request-phase filters on the response path, so
-/// `openai_stream_events` accumulates the failure and `openai_responses_store`
-/// persists it for later retrieval when `store` is enabled.
+/// Encode a discovery failure as a new SSE lifecycle or the terminal part
+/// of an active logical stream, and publish the same failed resource for storage.
 #[expect(
     clippy::too_many_lines,
     reason = "the complete local Responses failure lifecycle is easier to audit in event order"
@@ -1876,18 +1466,40 @@ fn build_list_tools_failure_response(
     // (the OpenAI default). `openai_stream_events` accumulates this failure into
     // `ResponsesState` and `openai_responses_store` persists it, so this flag must
     // match what the caller observes on retrieval.
-    let store = ctx.get_metadata("openai_responses_request.store") != Some("false");
-    let response_id = ctx
-        .get_metadata("responses.response_id")
-        .or_else(|| {
-            ctx.extensions
-                .get::<ResponsesState>()
-                .and_then(|state| state.response_id.as_deref())
-        })
+    let store = ctx.filter_metadata.get("openai_responses_request.store") != Some("false")
+        && ctx
+            .extensions
+            .get::<ResponsesState>()
+            .and_then(|state| state.request_body.get("store").and_then(serde_json::Value::as_bool))
+            != Some(false);
+    let continuing_stream = ctx
+        .extensions
+        .get::<ResponsesState>()
+        .is_some_and(|state| state.logical_stream_response_id.is_some());
+    let mut body = if continuing_stream {
+        let Some(body) = super::stream_events::prepare_local_terminal_events(ctx) else {
+            return discovery_failure_terminal(
+                super::stream_events::encode_local_error(ctx, "server_error", "response payload limit exceeded")
+                    .unwrap_or_default(),
+            );
+        };
+        body
+    } else {
+        Vec::new()
+    };
+    let flushed_bytes = body.len();
+    let state = ctx.extensions.get::<ResponsesState>();
+    let response_id = state
+        .and_then(|state| state.logical_stream_response_id.as_deref())
+        .or_else(|| ctx.filter_metadata.get("responses.response_id"))
+        .or_else(|| state.and_then(|state| state.response_id.as_deref()))
         .map_or_else(
             || format!("resp_{}", ctx.id_generator.generate(ctx.time_source)),
             ToOwned::to_owned,
         );
+    let (sequence, output_index) = state.filter(|_| continuing_stream).map_or((2, 0), |state| {
+        (state.logical_stream_sequence, state.accumulated_output.len())
+    });
     let item_id = format!("mcpl_{}", ctx.id_generator.generate(ctx.time_source));
     let created_at = ctx.time_source.now().as_secs();
     // Size-bounded, credential-free request options captured from the request
@@ -1906,7 +1518,8 @@ fn build_list_tools_failure_response(
     // even when no `ResponsesState` was built (e.g. no validate/rehydrate in the
     // pipeline); fall back to the captured options, then to an empty string.
     let model = ctx
-        .get_metadata("openai_responses_request.model")
+        .filter_metadata
+        .get("openai_responses_request.model")
         .or_else(|| {
             options
                 .and_then(|body| body.get("model"))
@@ -1921,7 +1534,6 @@ fn build_list_tools_failure_response(
         store,
         request: options,
     };
-    let response = discovery_response(&params, DiscoveryResponseState::InProgress);
     let pending_item = serde_json::json!({
         "id": item_id,
         "type": "mcp_list_tools",
@@ -1929,40 +1541,27 @@ fn build_list_tools_failure_response(
         "tools": [],
         "error": null,
     });
-    let mut body = Vec::new();
 
-    // Each lifecycle event embeds a response snapshot. `json!` takes `response`
-    // by reference (so the same value is reused across the created/in_progress
-    // frames without a `.clone()` at the call site), but interpolating a `Value`
-    // deep-copies it into each frame via `serde_json::to_value`. This is a cold,
-    // one-shot local failure path, so the extra copies are immaterial. The
-    // snapshot echoes the caller's request parameters (see `discovery_response`);
-    // request `input` and `tools` are intentionally absent, the latter because
-    // MCP entries can carry per-entry credentials that must not be persisted.
-    append_sse_event(
-        "response.created",
-        &serde_json::json!({
-            "type": "response.created",
-            "sequence_number": 0,
-            "response": response,
-        }),
-        &mut body,
-    );
-    append_sse_event(
-        "response.in_progress",
-        &serde_json::json!({
-            "type": "response.in_progress",
-            "sequence_number": 1,
-            "response": response,
-        }),
-        &mut body,
-    );
+    if !continuing_stream {
+        let response = discovery_response(&params, DiscoveryResponseState::InProgress);
+        for (sequence_number, event_type) in [(0, "response.created"), (1, "response.in_progress")] {
+            append_sse_event(
+                event_type,
+                &serde_json::json!({
+                    "type": event_type,
+                    "sequence_number": sequence_number,
+                    "response": response,
+                }),
+                &mut body,
+            );
+        }
+    }
     append_sse_event(
         "response.output_item.added",
         &serde_json::json!({
             "type": "response.output_item.added",
-            "sequence_number": 2,
-            "output_index": 0,
+            "sequence_number": sequence,
+            "output_index": output_index,
             "item": pending_item,
         }),
         &mut body,
@@ -1971,8 +1570,8 @@ fn build_list_tools_failure_response(
         "response.mcp_list_tools.in_progress",
         &serde_json::json!({
             "type": "response.mcp_list_tools.in_progress",
-            "sequence_number": 3,
-            "output_index": 0,
+            "sequence_number": sequence.saturating_add(1),
+            "output_index": output_index,
             "item_id": item_id,
         }),
         &mut body,
@@ -1982,8 +1581,8 @@ fn build_list_tools_failure_response(
         "response.mcp_list_tools.failed",
         &serde_json::json!({
             "type": "response.mcp_list_tools.failed",
-            "sequence_number": 4,
-            "output_index": 0,
+            "sequence_number": sequence.saturating_add(2),
+            "output_index": output_index,
             "item_id": item_id,
         }),
         &mut body,
@@ -1999,74 +1598,85 @@ fn build_list_tools_failure_response(
         "response.output_item.done",
         &serde_json::json!({
             "type": "response.output_item.done",
-            "sequence_number": 5,
-            "output_index": 0,
+            "sequence_number": sequence.saturating_add(3),
+            "output_index": output_index,
             "item": failed_item,
         }),
         &mut body,
     );
 
-    let response = discovery_response(
-        &params,
-        DiscoveryResponseState::Failed {
-            error_type,
-            message,
-            item: &failed_item,
-        },
-    );
+    let state = ctx.extensions.get_or_insert_with(ResponsesState::default);
+    if continuing_stream && !state.response_object.is_object() {
+        state.response_object = std::mem::take(&mut state.local_completion_response_template);
+    }
+    if let Some(response) = state.response_object.as_object_mut().filter(|_| continuing_stream) {
+        // Keep the fields already published for this logical response.
+        response.insert("status".to_owned(), serde_json::json!("failed"));
+        response.insert("completed_at".to_owned(), serde_json::Value::Null);
+        response.insert("incomplete_details".to_owned(), serde_json::Value::Null);
+        response.insert(
+            "error".to_owned(),
+            serde_json::json!({"code": error_type, "message": message}),
+        );
+        response.insert("store".to_owned(), serde_json::Value::Bool(store));
+    } else {
+        state.response_object = discovery_response(
+            &params,
+            DiscoveryResponseState::Failed {
+                error_type,
+                message,
+                item: &failed_item,
+            },
+        );
+    }
+    if continuing_stream {
+        // The same resource is used for the terminal frame and persistence.
+        // Canonicalize the already-streamed output before serializing it.
+        state.accumulated_output.push(failed_item);
+        if let Err(error) = super::stream_events::canonicalize_logical_response(state, state.history_rehydrated) {
+            state.response_object = serde_json::Value::Null;
+            body.truncate(flushed_bytes);
+            if let Some(error_body) = super::stream_events::encode_local_error(ctx, "server_error", &error.to_string())
+            {
+                body.extend_from_slice(&error_body);
+            }
+            return discovery_failure_terminal(Bytes::from(body));
+        }
+        state.logical_stream_sequence = sequence.saturating_add(5);
+        state.local_stream_terminal_emitted = true;
+    }
     append_sse_event(
         "response.failed",
-        &serde_json::json!({
-            "type": "response.failed",
-            "sequence_number": 6,
-            "response": response,
-        }),
+        &DiscoveryFailedEvent {
+            r#type: "response.failed",
+            sequence_number: sequence.saturating_add(4),
+            response: &state.response_object,
+        },
         &mut body,
     );
 
-    // Publish the terminal failed resource directly into the shared state so
-    // `openai_responses_store` can persist it. Streaming persistence reads
-    // `ResponsesState.response_object`, which is normally populated by
-    // `openai_stream_events` accumulating the terminal frame on the response
-    // phase. But this filter's short-circuiting `TerminalResponse` means any
-    // filter ordered *after* it never runs on the response phase, so persistence
-    // cannot rely on `openai_stream_events` to populate the field:
-    //   * In `agentic-loop.yaml`, `openai_stream_events` is nested in the iterative_request_router that follows this
-    //     filter, so it never runs.
-    //   * A pipeline with `openai_responses_store` + this filter but without
-    //     `openai_responses_request`/`openai_responses_rehydrate` never builds a `ResponsesState` up front, yet still
-    //     persists purely from `response_object` (the store reads only that field, not `request_body`).
-    // `get_or_insert_with` therefore both creates the state when absent and
-    // writes the snapshot, making persistence independent of pipeline ordering
-    // and of which upstream filters ran. When `openai_stream_events` *does* run
-    // on the response phase it overwrites this with the identical snapshot parsed
-    // from the same terminal frame (a full overwrite, not an append), so this
-    // write is a harmless no-op in that ordering. The echoed options borrow
-    // `pending` (not `ctx`) and the `model` metadata borrow of `ctx` both ended
-    // with the final `discovery_response` call above, so the snapshot is moved
-    // into state here without a clone.
-    ctx.extensions
-        .get_or_insert_with(ResponsesState::default)
-        .response_object = response;
+    discovery_failure_terminal(Bytes::from(body))
+}
 
-    // Emit as a header-phase `TerminalResponse`, not a `Reject`. A terminal
-    // response preserves downstream keepalive (this is a successful 200 transport
-    // of a failure, so it must pool like any normal Responses stream) and runs
-    // the response-phase filters that already executed in the request phase. That
-    // response-phase pass is the point: `openai_stream_events` accumulates the
-    // terminal `response.failed` into `ResponsesState` and `openai_responses_store`
-    // persists it, so a caller with `store` enabled can retrieve the failed
-    // response afterwards. The failure was stashed during the body pre-read and
-    // this response is built once here in the header phase, after the full request
-    // body was consumed, so upstream routing and I/O are skipped.
+/// Borrow the persisted snapshot when serializing the terminal SSE event.
+#[derive(serde::Serialize)]
+struct DiscoveryFailedEvent<'a> {
+    /// OpenAI event name.
+    r#type: &'static str,
+    /// Event ordinal in the logical response.
+    sequence_number: u64,
+    /// Failed Responses resource.
+    response: &'a serde_json::Value,
+}
+
+/// Wrap a local discovery failure stream in an HTTP terminal response.
+fn discovery_failure_terminal(body: Bytes) -> TerminalResponse {
     let mut headers = http::HeaderMap::new();
     headers.insert(
         http::header::CONTENT_TYPE,
         http::HeaderValue::from_static("text/event-stream"),
     );
-    TerminalResponse::new(200)
-        .with_headers(headers)
-        .with_body(Bytes::from(body))
+    TerminalResponse::new(200).with_headers(headers).with_body(body)
 }
 
 /// Lifecycle stage a discovery-failure response snapshot represents.
@@ -2178,11 +1788,11 @@ fn discovery_response(params: &DiscoveryResponseParams<'_>, state: DiscoveryResp
 }
 
 /// Serialize one named SSE frame.
-fn append_sse_event(event_type: &str, payload: &serde_json::Value, output: &mut Vec<u8>) {
+fn append_sse_event(event_type: &str, payload: &impl serde::Serialize, output: &mut Vec<u8>) {
     output.extend_from_slice(b"event: ");
     output.extend_from_slice(event_type.as_bytes());
     output.extend_from_slice(b"\ndata: ");
-    output.extend_from_slice(payload.to_string().as_bytes());
+    drop(serde_json::to_writer(&mut *output, payload));
     output.extend_from_slice(b"\n\n");
 }
 
@@ -2225,11 +1835,21 @@ fn is_deferred_connector(entry: &serde_json::Value) -> bool {
 fn require_tool_search_for_deferred(
     ctx: &HttpFilterContext<'_>,
     entries: &[serde_json::Value],
+    body: &serde_json::Value,
 ) -> Result<(), ResolveError> {
     let Some(entry) = entries.iter().find(|entry| is_deferred_connector(entry)) else {
         return Ok(());
     };
-    if has_tool_search(ctx) {
+    if has_tool_search(ctx)
+        || body
+            .get("tools")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|tools| {
+                tools
+                    .iter()
+                    .any(|tool| tool.get("type").and_then(serde_json::Value::as_str) == Some("tool_search"))
+            })
+    {
         return Ok(());
     }
     let connector_id = entry
@@ -2242,13 +1862,14 @@ fn require_tool_search_for_deferred(
 
 /// Check whether `openai_tool_parse` detected a `tool_search` tool.
 fn has_tool_search(ctx: &HttpFilterContext<'_>) -> bool {
-    ctx.get_metadata("openai_tool_parse.has_tool_search")
+    ctx.filter_metadata
+        .get("openai_tool_parse.has_tool_search")
         .is_some_and(|v| v == "true")
 }
 
 /// Snapshot deferred connector entries into request-scoped state.
 ///
-/// The deferred `tools/list` callout is issued later by `openai_mcp_dispatch`
+/// The deferred `tools/list` callout is issued later by `openai_mcp_connector`
 /// inside the IRR step, so its SSRF posture is governed by that filter's outbound
 /// callout — not captured here.
 #[expect(
@@ -2272,7 +1893,7 @@ fn collect_deferred_connectors(
             let tool_policy = connector_tool_policies.get(connector_id).copied().unwrap_or_default();
             // Protected mode excludes a connector that can supply no admissible
             // tool in `resolve_entry` without dialing, so never queue it for
-            // deferred discovery — doing so would make `openai_mcp_dispatch` dial
+            // deferred discovery — doing so would make `openai_mcp_connector` dial
             // the service only to deny every tool (and abort the request if it is
             // unreachable). Covers connectors with tool_policy: deny (#1724).
             if protected_exclusion_reason(tool_policy, policy).is_some() {
@@ -2293,7 +1914,7 @@ fn collect_deferred_connectors(
                 server_url: server_url.to_owned(),
                 timeout,
                 // Tool policy is stamped from operator configuration at resolve time so
-                // deferred discovery (which runs inside openai_mcp_dispatch) never
+                // deferred discovery (which runs inside openai_mcp_connector) never
                 // needs the resolver's connector config.
                 tool_policy,
             })
@@ -2466,25 +2087,14 @@ async fn fetch_tools(
     })
 }
 
-/// Select only configured headers from the effective body-phase request.
-fn select_forward_headers(names: &[http::HeaderName], source: &http::HeaderMap) -> http::HeaderMap {
-    let mut selected = http::HeaderMap::with_capacity(names.len());
-    for name in names {
-        if let Some(value) = source.get(name) {
-            selected.insert(name.clone(), value.clone());
-        }
-    }
-    selected
-}
-
 /// Rewrite the request body, replacing resolved `type: "mcp"`
 /// entries with `type: "function"` entries and translating any
 /// MCP `tool_choice` references.
 ///
 /// Returns `None` only when the body cannot be rewritten at all
 /// (unparseable body, non-object root, or missing `tools` array).
-/// The caller is responsible for checking the serialized size against
-/// `max_rewritten_body_bytes` before committing.
+/// Measure the exact size before allocation and cap serialization at
+/// `max_rewritten_body_bytes`; no oversized body reaches the caller.
 ///
 /// A resolved MCP entry is always dropped from the outgoing tools
 /// array, even when it produced zero permitted tools; otherwise the
@@ -2497,12 +2107,17 @@ fn select_forward_headers(names: &[http::HeaderName], source: &http::HeaderMap) 
 /// Connector-backed deferred entries are sanitized so the
 /// pipeline-local `connector_id`, configured URL, and credentials
 /// never reach the inference backend.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "tool rewriting needs owned entries, resolved selectors, and the output cap at the serialization boundary"
+)]
 fn rewrite_request_body(
     parsed: &mut serde_json::Value,
     mcp_entries: ExtractedMcpEntries,
     per_entry: Vec<EntryResolution>,
     tool_map: &HashMap<(String, String), serde_json::Value>,
     resolved_labels: &HashSet<String>,
+    max_rewritten_body_bytes: usize,
 ) -> Result<Option<SerializedJson>, ResolveError> {
     let Some(obj) = parsed.as_object_mut() else {
         return Ok(None);
@@ -2525,12 +2140,35 @@ fn rewrite_request_body(
     obj.insert("tools".to_owned(), serde_json::Value::Array(rewritten));
     rewrite_tool_choice(obj, tool_map, resolved_labels)?;
 
-    let serialized = serialize_json_body(parsed).map_err(|e| {
-        debug!(error = %e, "failed to serialize rewritten body");
-        ResolveError::Serialization(e)
-    })?;
+    let serialized = serialize_rewritten_body(parsed, max_rewritten_body_bytes)?;
     debug!(tool_count = rewritten_count, "rewrote MCP tools to function tools");
     Ok(Some(serialized))
+}
+
+/// Serialize the rewritten body, rejecting it with its exact size before
+/// allocating output when it exceeds `max_rewritten_body_bytes`.
+fn serialize_rewritten_body(
+    parsed: &serde_json::Value,
+    max_rewritten_body_bytes: usize,
+) -> Result<SerializedJson, ResolveError> {
+    match serialize_json_body_within(parsed, max_rewritten_body_bytes) {
+        Ok(BoundedJsonBody::Fits(serialized)) => Ok(serialized),
+        Ok(BoundedJsonBody::TooLarge { actual }) => {
+            debug!(
+                actual,
+                limit = max_rewritten_body_bytes,
+                "expanded request body exceeds configured limit"
+            );
+            Err(ResolveError::BodyTooLarge {
+                actual,
+                limit: max_rewritten_body_bytes,
+            })
+        },
+        Err(e) => {
+            debug!(error = %e, "failed to serialize rewritten body");
+            Err(ResolveError::Serialization(e))
+        },
+    }
 }
 
 /// Rewrite a tools array, replacing resolved MCP entries with
@@ -2602,19 +2240,11 @@ fn sanitize_deferred_connector_tool(tool: serde_json::Value) -> serde_json::Valu
 /// This only rejects collisions where lossy encoding produced a
 /// generated name that clashes with another tool.
 fn detect_name_collisions(tools: &[serde_json::Value], generated_names: &HashSet<String>) -> Result<(), ResolveError> {
-    let mut seen = HashSet::new();
-    for tool in tools {
-        if tool.get("type").and_then(serde_json::Value::as_str) != Some("function") {
-            continue;
-        }
-        let Some(name) = tool.get("name").and_then(serde_json::Value::as_str) else {
-            continue;
-        };
-        if !seen.insert(name) && generated_names.contains(name) {
-            return Err(ResolveError::NameCollision(name.to_owned()));
-        }
-    }
-    Ok(())
+    let function_names = tools
+        .iter()
+        .filter(|tool| tool.get("type").and_then(serde_json::Value::as_str) == Some("function"))
+        .filter_map(|tool| tool.get("name").and_then(serde_json::Value::as_str));
+    Ok(tool_map::detect_name_collisions(function_names, generated_names)?)
 }
 
 /// Rewrite `tool_choice` when it references MCP tools.
@@ -2921,97 +2551,6 @@ fn mcp_tool_to_list_tools_entry(definition: &serde_json::Value) -> serde_json::V
         obj.insert("annotations".to_owned(), annotations.clone());
     }
     serde_json::Value::Object(obj)
-}
-
-/// Encode `(label, tool_name)` into a bounded, schema-valid
-/// function name matching `^[a-zA-Z0-9_-]+$` with max 64 chars.
-///
-/// The `{label}__{tool_name}` prefix is required for dispatch:
-/// the backend has no concept of MCP servers, so the proxy must
-/// embed the server identity in the function name to route
-/// tool-call responses back to the correct upstream server.
-///
-/// Replaces invalid characters with `_` and truncates to fit
-/// within [`MAX_FUNCTION_NAME_LEN`]. Lossy: distinct inputs can
-/// produce the same output. Use [`detect_name_collisions`] after
-/// building the full tools array to catch this.
-pub(crate) fn encode_function_name(label: &str, tool_name: &str) -> String {
-    // Stop at the schema limit while building the string. Truncating a long
-    // allocation would leave its full capacity retained in every reference.
-    let mut sanitized = String::with_capacity(MAX_FUNCTION_NAME_LEN);
-    for character in label
-        .chars()
-        .chain("__".chars())
-        .chain(tool_name.chars())
-        .take(MAX_FUNCTION_NAME_LEN)
-    {
-        sanitized.push(
-            if character.is_ascii_alphanumeric() || character == '_' || character == '-' {
-                character
-            } else {
-                '_'
-            },
-        );
-    }
-    sanitized
-}
-
-/// Reverse lookup for model-facing MCP function names.
-///
-/// Building this once per filter phase avoids repeatedly encoding every
-/// resolved `(server_label, tool_name)` pair for each model-emitted call.
-/// Lossy name collisions remain explicit so dispatch can fail closed.
-pub(crate) struct McpToolIndex<'a> {
-    /// Encoded function names mapped to their unique entry or collision count.
-    entries: HashMap<String, McpToolMatch<'a>>,
-}
-
-/// Resolution state for one encoded MCP function name.
-#[derive(Clone, Copy)]
-pub(crate) enum McpToolMatch<'a> {
-    /// Exactly one resolved MCP tool owns the encoded name.
-    Unique {
-        /// Original `(server_label, tool_name)` key.
-        key: &'a (String, String),
-        /// Resolved dispatch metadata.
-        entry: &'a serde_json::Value,
-    },
-    /// Multiple tools collapsed to the same lossy encoded name.
-    Ambiguous {
-        /// Number of colliding tools.
-        count: usize,
-    },
-}
-
-impl<'a> McpToolIndex<'a> {
-    /// Build a reverse index for one resolved MCP tool map.
-    pub(crate) fn new(tool_map: &'a HashMap<(String, String), serde_json::Value>) -> Self {
-        let mut entries = HashMap::with_capacity(tool_map.len());
-        for (key @ (label, tool_name), entry) in tool_map {
-            let encoded_name = encode_function_name(label, tool_name);
-            entries
-                .entry(encoded_name)
-                .and_modify(|existing| {
-                    let count = match existing {
-                        McpToolMatch::Unique { .. } => 2,
-                        McpToolMatch::Ambiguous { count } => count.saturating_add(1),
-                    };
-                    *existing = McpToolMatch::Ambiguous { count };
-                })
-                .or_insert(McpToolMatch::Unique { key, entry });
-        }
-        Self { entries }
-    }
-
-    /// Return whether any resolved MCP tool owns `encoded_name`.
-    pub(crate) fn contains(&self, encoded_name: &str) -> bool {
-        self.entries.contains_key(encoded_name)
-    }
-
-    /// Return the unique entry or collision state for `encoded_name`.
-    pub(crate) fn get(&self, encoded_name: &str) -> Option<McpToolMatch<'a>> {
-        self.entries.get(encoded_name).copied()
-    }
 }
 
 /// Write the resolved tool map and rewritten body to
@@ -3639,13 +3178,15 @@ fn append_discovery_item(state: &mut ResponsesState, item: serde_json::Value) ->
 
 /// Check whether `openai_tool_parse` detected MCP tools.
 fn has_mcp_tools(ctx: &HttpFilterContext<'_>) -> bool {
-    ctx.get_metadata("openai_tool_parse.has_mcp")
+    ctx.filter_metadata
+        .get("openai_tool_parse.has_mcp")
         .is_some_and(|v| v == "true")
 }
 
 /// Check whether the request is streaming.
 fn is_streaming(ctx: &HttpFilterContext<'_>) -> bool {
-    ctx.get_metadata("openai_responses_request.stream")
+    ctx.filter_metadata
+        .get("openai_responses_request.stream")
         .is_some_and(|v| v == "true")
 }
 
@@ -3687,14 +3228,6 @@ fn reusable_listing_server_url(entry: &serde_json::Value) -> Option<&str> {
     }
 }
 
-/// Extract `server_label` from an MCP tool entry.
-fn server_label(entry: &serde_json::Value) -> &str {
-    entry
-        .get("server_label")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("unknown")
-}
-
 /// Move MCP tool entries out of the parsed request body for resolution.
 fn extract_mcp_entries(value: &mut serde_json::Value) -> ExtractedMcpEntries {
     let Some(tools) = value.get_mut("tools").and_then(serde_json::Value::as_array_mut) else {
@@ -3718,125 +3251,6 @@ fn extract_mcp_entries_from_tools(tools: &mut [serde_json::Value]) -> ExtractedM
         }
     }
     ExtractedMcpEntries { values, tool_indices }
-}
-
-/// Extract `allowed_tools` from an MCP tool entry.
-///
-/// Handles `null` (unrestricted, matching the OpenAI schema), the
-/// string-array form (`["a", "b"]`), and the `MCPToolFilter` object
-/// form (`{"tool_names": ["a"]}`).
-fn extract_allowed_tools(entry: &serde_json::Value) -> Result<AllowedTools, ResolveError> {
-    let Some(value) = entry.get("allowed_tools") else {
-        return Ok(AllowedTools::unrestricted());
-    };
-    if value.is_null() {
-        return Ok(AllowedTools::unrestricted());
-    }
-    if let Some(arr) = value.as_array() {
-        return validate_string_array(arr).map(|names| AllowedTools {
-            names: Some(names),
-            read_only: None,
-        });
-    }
-    if let Some(obj) = value.as_object() {
-        return extract_from_filter_object(obj);
-    }
-    Err(ResolveError::InvalidAllowedTools(format!(
-        "allowed_tools must be an array of strings or an MCPToolFilter object, got {}",
-        json_type_name(value),
-    )))
-}
-
-/// Recognized fields in an `MCPToolFilter` object.
-const ALLOWED_FILTER_FIELDS: &[&str] = &["tool_names", "read_only"];
-
-/// Parse an `MCPToolFilter` object: `{tool_names?, read_only?}`.
-fn extract_from_filter_object(obj: &serde_json::Map<String, serde_json::Value>) -> Result<AllowedTools, ResolveError> {
-    for key in obj.keys() {
-        if !ALLOWED_FILTER_FIELDS.contains(&key.as_str()) {
-            return Err(ResolveError::InvalidAllowedTools(format!(
-                "unknown field \"{key}\" in allowed_tools filter object",
-            )));
-        }
-    }
-    let names = match obj.get("tool_names") {
-        Some(v) => {
-            let arr = v.as_array().ok_or_else(|| {
-                ResolveError::InvalidAllowedTools(format!(
-                    "allowed_tools.tool_names must be an array, got {}",
-                    json_type_name(v),
-                ))
-            })?;
-            Some(validate_string_array(arr)?)
-        },
-        None => None,
-    };
-    let read_only = match obj.get("read_only") {
-        Some(v) => Some(v.as_bool().ok_or_else(|| {
-            ResolveError::InvalidAllowedTools(format!(
-                "allowed_tools.read_only must be a boolean, got {}",
-                json_type_name(v),
-            ))
-        })?),
-        None => None,
-    };
-    Ok(AllowedTools { names, read_only })
-}
-
-/// Validate that every element in a JSON array is a string.
-fn validate_string_array(arr: &[serde_json::Value]) -> Result<Vec<String>, ResolveError> {
-    let mut result = Vec::with_capacity(arr.len());
-    for (i, item) in arr.iter().enumerate() {
-        match item.as_str() {
-            Some(s) => result.push(s.to_owned()),
-            None => {
-                return Err(ResolveError::InvalidAllowedTools(format!(
-                    "allowed_tools[{i}] must be a string, got {}",
-                    json_type_name(item),
-                )));
-            },
-        }
-    }
-    Ok(result)
-}
-
-/// Human-readable JSON type name for error messages.
-fn json_type_name(v: &serde_json::Value) -> &'static str {
-    match v {
-        serde_json::Value::Null => "null",
-        serde_json::Value::Bool(_) => "boolean",
-        serde_json::Value::Number(_) => "number",
-        serde_json::Value::String(_) => "string",
-        serde_json::Value::Array(_) => "array",
-        serde_json::Value::Object(_) => "object",
-    }
-}
-
-/// Outcome of parsing `allowed_tools`.
-#[derive(Debug)]
-struct AllowedTools {
-    /// Optional tool-name allowlist.
-    names: Option<Vec<String>>,
-    /// `Some(true)` = only read-only tools,
-    /// `Some(false)` = only writable tools,
-    /// `None` = no read-only filter.
-    read_only: Option<bool>,
-}
-
-impl AllowedTools {
-    /// No filter — expose all tools.
-    fn unrestricted() -> Self {
-        Self {
-            names: None,
-            read_only: None,
-        }
-    }
-
-    /// Return the name list as a slice, or `None` if
-    /// unrestricted.
-    fn as_names(&self) -> Option<&[String]> {
-        self.names.as_deref()
-    }
 }
 
 /// Check `previous_tools` for a cached listing matching
@@ -3895,7 +3309,7 @@ fn find_cached_listing_budgeted(
         pt.get("server_label").and_then(serde_json::Value::as_str) == Some(label)
             && pt.get("server_url").and_then(serde_json::Value::as_str) == Some(server_url)
             && pt
-                .get(super::mcp_dispatch::OWNER_FINGERPRINT)
+                .get(crate::mcp_core::fingerprint::OWNER_FINGERPRINT)
                 .and_then(serde_json::Value::as_str)
                 == owner_fingerprint
     }) else {
@@ -3924,211 +3338,4 @@ fn find_cached_listing_budgeted(
     }
 
     Ok(Some(cached_tools.clone()))
-}
-
-/// Filter tools by name list and/or read-only annotation.
-fn apply_allowed_tools_filter(tools: Vec<serde_json::Value>, allowed: &AllowedTools) -> Vec<serde_json::Value> {
-    if allowed.as_names().is_none() && allowed.read_only.is_none() {
-        return tools;
-    }
-    tools
-        .into_iter()
-        .filter(|tool| is_allowed_tool(tool, allowed))
-        .collect()
-}
-
-/// Match the same allowed-tools policy during preflight and final filtering.
-fn is_allowed_tool(tool: &serde_json::Value, allowed: &AllowedTools) -> bool {
-    if let Some(names) = allowed.as_names() {
-        let matches_name = tool
-            .get("name")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|name| names.iter().any(|allowed_name| allowed_name == name));
-        if !matches_name {
-            return false;
-        }
-    }
-    allowed
-        .read_only
-        .is_none_or(|want_read_only| tool_read_only_hint(tool) == want_read_only)
-}
-
-/// Return whether an MCP tool has `annotations.readOnlyHint`
-/// set to `true` (defaults to `false` when absent).
-///
-/// This is the **advisory** server hint consulted by the standard client
-/// `allowed_tools.read_only` selector only. It is not a trusted classification;
-/// operator-enforced read-only uses [`super::mcp_admission`] instead.
-fn tool_read_only_hint(tool: &serde_json::Value) -> bool {
-    tool.get("annotations")
-        .and_then(|a| a.get("readOnlyHint"))
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false)
-}
-
-/// Apply operator metadata admission to the client-filtered tools of one entry.
-///
-/// In advisory mode this is a no-op: the tools pass through unchanged and no
-/// verdict is recorded, so existing behavior is byte-for-byte preserved. In
-/// protected mode each tool is evaluated against the operator policy and the
-/// resolving entry's connector policy ([`tool_policy_for_entry`]); admitted
-/// tools are returned (and reach the model + dispatch map), while denied tools are dropped
-/// and recorded in `decisions` so a later forged call can be rejected explicitly
-/// rather than mis-classified as a client function.
-fn admit_tools(
-    policy: McpAdmissionPolicy,
-    tool_policy: ConnectorToolPolicy,
-    label: &str,
-    tools: Vec<serde_json::Value>,
-    decisions: &mut McpAdmissionDecisions,
-) -> Vec<serde_json::Value> {
-    if !policy.is_protected() {
-        return tools;
-    }
-    let mut admitted = Vec::with_capacity(tools.len());
-    for tool in tools {
-        // A tool without a name has no dispatchable identity; in protected mode
-        // it is excluded rather than admitted under an unknown identity.
-        let Some(tool_name) = tool.get("name").and_then(serde_json::Value::as_str).map(str::to_owned) else {
-            continue;
-        };
-        let verdict = evaluate_tool(policy, tool_policy, &tool);
-        decisions.record(label, &tool_name, verdict);
-        if matches!(verdict, McpToolVerdict::Admitted(_)) {
-            admitted.push(tool);
-        }
-    }
-    admitted
-}
-
-/// Why protected mode excludes an MCP entry outright without dialing, or `None`
-/// if the target may be contacted.
-///
-/// A target is excluded without contact when its policy is `Deny` — direct
-/// `server_url` targets, denied connectors, and targetless (label-only) entries.
-///
-/// Centralizes the exclusion rule shared by `resolve_entry` (eager dial),
-/// `collect_resolutions` (deferred/targetless entries with no resolution task),
-/// and `collect_deferred_connectors` (deferred-discovery queueing) (#1724).
-fn protected_exclusion_reason(tool_policy: ConnectorToolPolicy, policy: McpAdmissionPolicy) -> Option<McpDenyReason> {
-    if !policy.is_protected() {
-        return None;
-    }
-    // Exhaustive over `ConnectorToolPolicy` on purpose: a new variant must force a
-    // decision here rather than silently become contactable.
-    match tool_policy {
-        ConnectorToolPolicy::Deny => Some(McpDenyReason::UntrustedSource),
-        ConnectorToolPolicy::AllowAll | ConnectorToolPolicy::ReadOnly => None,
-    }
-}
-
-/// [`protected_exclusion_reason`] resolved for one MCP entry via its connector
-/// policy ([`tool_policy_for_entry`]).
-fn protected_exclusion(
-    entry: &serde_json::Value,
-    policy: McpAdmissionPolicy,
-    connector_tool_policies: &HashMap<String, ConnectorToolPolicy>,
-) -> Option<McpDenyReason> {
-    protected_exclusion_reason(tool_policy_for_entry(entry, connector_tool_policies), policy)
-}
-
-/// Resolve the operator tool policy for one MCP entry.
-///
-/// A direct, client-selected `server_url` entry and an unknown connector are
-/// denied by default. A configured connector's policy is looked up by
-/// `connector_id`; a missing entry fails closed.
-fn tool_policy_for_entry(
-    entry: &serde_json::Value,
-    connector_tool_policies: &HashMap<String, ConnectorToolPolicy>,
-) -> ConnectorToolPolicy {
-    entry
-        .get("connector_id")
-        .and_then(serde_json::Value::as_str)
-        .and_then(|id| connector_tool_policies.get(id))
-        .copied()
-        .unwrap_or_default()
-}
-
-/// Evaluate operator admission for one deferred connector's client-filtered
-/// tools, returning the admitted tools and the `(tool_name, verdict)` pairs to
-/// record once concurrent discovery commits (the decisions live in `state`,
-/// which is not borrowed across the concurrent `tools/list` calls).
-///
-/// Advisory mode returns the tools unchanged with no verdicts.
-fn admit_deferred_tools(
-    policy: McpAdmissionPolicy,
-    tool_policy: ConnectorToolPolicy,
-    tools: Vec<serde_json::Value>,
-) -> (Vec<serde_json::Value>, Vec<(String, McpToolVerdict)>) {
-    if !policy.is_protected() {
-        return (tools, Vec::new());
-    }
-    let mut admitted = Vec::with_capacity(tools.len());
-    let mut verdicts = Vec::new();
-    for tool in tools {
-        let Some(tool_name) = tool.get("name").and_then(serde_json::Value::as_str).map(str::to_owned) else {
-            continue;
-        };
-        let verdict = evaluate_tool(policy, tool_policy, &tool);
-        verdicts.push((tool_name, verdict));
-        if matches!(verdict, McpToolVerdict::Admitted(_)) {
-            admitted.push(tool);
-        }
-    }
-    (admitted, verdicts)
-}
-
-/// Insert resolved tools into the tool map keyed by
-/// `(server_label, tool_name)`, consuming the definitions.
-#[expect(
-    clippy::too_many_lines,
-    reason = "explicit map construction moves tool definitions while preserving dispatch metadata"
-)]
-fn insert_tools(
-    tools: Vec<serde_json::Value>,
-    entry: &serde_json::Value,
-    tool_map: &mut HashMap<(String, String), serde_json::Value>,
-) {
-    let label = server_label(entry);
-    let server_url = entry
-        .get("server_url")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("unknown");
-    let headers = entry.get("headers");
-    let authorization = entry.get("authorization");
-    let require_approval = entry.get("require_approval");
-    let connector_id = entry.get("connector_id");
-
-    for tool in tools {
-        let tool_name = tool.get("name").and_then(serde_json::Value::as_str).map(str::to_owned);
-        let Some(tool_name) = tool_name else {
-            continue;
-        };
-
-        let key = (label.to_owned(), tool_name);
-        let mut dispatch = serde_json::Map::new();
-        dispatch.insert("server_label".to_owned(), serde_json::Value::String(label.to_owned()));
-        dispatch.insert(
-            "server_url".to_owned(),
-            serde_json::Value::String(server_url.to_owned()),
-        );
-        dispatch.insert(
-            "headers".to_owned(),
-            headers.cloned().unwrap_or(serde_json::Value::Null),
-        );
-        dispatch.insert(
-            "authorization".to_owned(),
-            authorization.cloned().unwrap_or(serde_json::Value::Null),
-        );
-        dispatch.insert(
-            "require_approval".to_owned(),
-            require_approval.cloned().unwrap_or(serde_json::Value::Null),
-        );
-        dispatch.insert(
-            "connector_id".to_owned(),
-            connector_id.cloned().unwrap_or(serde_json::Value::Null),
-        );
-        dispatch.insert("tool_definition".to_owned(), tool);
-        tool_map.insert(key, serde_json::Value::Object(dispatch));
-    }
 }

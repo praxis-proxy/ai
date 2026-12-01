@@ -99,39 +99,172 @@ fn permissive_conversations_ref(config: &serde_yaml::Value) -> Option<StoreRef> 
     }
 }
 
+/// One store filter declaration: its provisioned [`StoreRef`] and optional reaper
+/// policy (`None` when the filter sets no `ttl`).
+pub type StoreDeclaration = (StoreRef, Option<ReaperPolicy>);
+
+/// Registry name paired with a TTL-enabled reaper policy.
+pub type ReaperBinding = (Arc<str>, ReaperPolicy);
+
+/// YAML keys that select reaper retention on a store filter.
+const REAPER_FILTER_FIELDS: [&str; 3] = ["ttl", "sweep_interval", "sweep_batch_size"];
+
+/// Whether the filter YAML sets any reaper retention field.
+fn filter_sets_reaper_fields(filter_config: &serde_yaml::Value) -> bool {
+    REAPER_FILTER_FIELDS
+        .iter()
+        .any(|field| filter_config.get(field).is_some())
+}
+
+/// Pair a kept [`StoreRef`] with its reaper policy, failing closed only when the
+/// operator set reaper fields and those fields (or the surrounding store config
+/// needed to parse them) cannot be decoded. Incomplete filters with no reaper
+/// keys stay permissive: the ref is kept with `None` and pipeline/factory
+/// validation rejects them later.
+fn pair_reaper_policy<E>(
+    store_name: &str,
+    filter_config: &serde_yaml::Value,
+    store_ref: StoreRef,
+    parse: impl FnOnce(&serde_yaml::Value) -> Result<Option<ReaperPolicy>, E>,
+) -> Result<StoreDeclaration, ProvisionError>
+where
+    E: std::fmt::Display,
+{
+    match parse(filter_config) {
+        Ok(policy) => Ok((store_ref, policy)),
+        Err(error) if filter_sets_reaper_fields(filter_config) => {
+            Err(backend_error(store_name, BackendError::Config(error.to_string())))
+        },
+        Err(_) => Ok((store_ref, None)),
+    }
+}
+
+/// Discover response-store declarations with paired reaper policies.
+///
+/// # Errors
+///
+/// Returns [`ProvisionError`] when a kept declaration sets reaper fields that
+/// fail to parse.
+fn discover_response_declarations_permissive(
+    roots: &[String],
+    chains: &HashMap<&str, &[FilterEntry]>,
+) -> Result<Vec<StoreDeclaration>, ProvisionError> {
+    let mut declarations = Vec::new();
+    for config in find_store_configs(roots, chains, RESPONSE_STORE_FILTER_NAME)
+        .into_iter()
+        .filter_map(Result::ok)
+    {
+        let Ok(store_ref) = response_store_ref(&config) else {
+            continue;
+        };
+        declarations.push(pair_reaper_policy(
+            DEFAULT_STORE_NAME,
+            &config,
+            store_ref,
+            reaper_policy_from_response_store,
+        )?);
+    }
+    Ok(declarations)
+}
+
+/// Discover conversations-store declarations with paired reaper policies.
+///
+/// # Errors
+///
+/// Returns [`ProvisionError`] when a kept declaration sets reaper fields that
+/// fail to parse.
+#[cfg(feature = "openai-conversations")]
+fn discover_conversations_declarations_permissive(
+    roots: &[String],
+    chains: &HashMap<&str, &[FilterEntry]>,
+) -> Result<Vec<StoreDeclaration>, ProvisionError> {
+    let mut declarations = Vec::new();
+    for config in find_store_configs(roots, chains, CONVERSATIONS_STORE_FILTER_NAME)
+        .into_iter()
+        .filter_map(Result::ok)
+    {
+        // Conversations store-ref extraction parses the full filter config,
+        // including ttl, so a malformed reaper field fails before pairing.
+        // Propagate that as a reaper config error; keep skipping incomplete
+        // filters that set no reaper keys.
+        let store_ref = match conversations_store_ref(&config) {
+            Ok(store_ref) => store_ref,
+            Err(error) if filter_sets_reaper_fields(&config) => {
+                return Err(backend_error(
+                    CONVERSATIONS_STORE_NAME,
+                    BackendError::Config(error.to_string()),
+                ));
+            },
+            Err(error) => {
+                tracing::error!(
+                    error = %error,
+                    "conversations store config could not be prepared for provisioning"
+                );
+                continue;
+            },
+        };
+        declarations.push(pair_reaper_policy(
+            CONVERSATIONS_STORE_NAME,
+            &config,
+            store_ref,
+            reaper_policy_from_conversations,
+        )?);
+    }
+    Ok(declarations)
+}
+
+/// Discover store declarations with a reaper policy paired to each ref.
+///
+/// Walks the same filters as [`discover_store_refs_permissive`]. For every
+/// declaration that yields a [`StoreRef`], also parses the reaper policy from
+/// that filter's YAML. When the operator set `ttl` / `sweep_interval` /
+/// `sweep_batch_size` and those fields fail to parse, the error is returned —
+/// it is not treated as an unset `ttl`. Nested or response-store entries that
+/// cannot produce a store ref are still skipped. Incomplete filters that set no
+/// reaper keys keep their ref with `None` so permissive sibling discovery is
+/// unchanged. The raw filter YAML is parsed here before ttl fields are stripped
+/// from the forwarded [`StoreRef`] config.
+///
+/// # Errors
+///
+/// Returns [`ProvisionError`] when a discoverable store filter sets reaper
+/// fields that fail to parse (for example a malformed `ttl` duration).
+pub fn discover_store_declarations_permissive(
+    roots: &[String],
+    chains: &HashMap<&str, &[FilterEntry]>,
+) -> Result<Vec<StoreDeclaration>, ProvisionError> {
+    #[cfg(feature = "openai-conversations")]
+    {
+        let mut declarations = discover_response_declarations_permissive(roots, chains)?;
+        declarations.extend(discover_conversations_declarations_permissive(roots, chains)?);
+        Ok(declarations)
+    }
+    #[cfg(not(feature = "openai-conversations"))]
+    discover_response_declarations_permissive(roots, chains)
+}
+
 /// Discover reaper policy bindings reachable from the selected root chains.
 ///
-/// Returns one `(store_name, policy)` for each store filter that declares a
-/// `ttl`, keyed by the registry name the backend is provisioned under
+/// Returns one [`ReaperBinding`] for each store filter that declares a `ttl`,
+/// keyed by the registry name the backend is provisioned under
 /// ([`DEFAULT_STORE_NAME`] or [`CONVERSATIONS_STORE_NAME`]). Store filters
-/// without a `ttl` contribute nothing. Mirrors
-/// [`discover_store_refs_permissive`]: a malformed filter config is skipped
-/// rather than rejected, because such a config fails separately at pipeline
-/// construction. The raw filter YAML is parsed here, before the ttl fields are
-/// stripped from the forwarded [`StoreRef`] config.
-#[must_use]
+/// without a `ttl` contribute nothing. Derived from
+/// [`discover_store_declarations_permissive`] so each binding pairs with a
+/// kept store ref; a malformed reaper field on a discoverable filter fails
+/// rather than being counted as unset.
+///
+/// # Errors
+///
+/// Returns [`ProvisionError`] when a discoverable store filter sets reaper
+/// fields that fail to parse.
 pub fn discover_reaper_bindings_permissive(
     roots: &[String],
     chains: &HashMap<&str, &[FilterEntry]>,
-) -> Vec<(Arc<str>, ReaperPolicy)> {
-    let responses = find_store_configs(roots, chains, RESPONSE_STORE_FILTER_NAME)
+) -> Result<Vec<ReaperBinding>, ProvisionError> {
+    Ok(discover_store_declarations_permissive(roots, chains)?
         .into_iter()
-        .filter_map(Result::ok)
-        .filter_map(|config| reaper_policy_from_response_store(&config).ok().flatten())
-        .map(|policy| (Arc::<str>::from(DEFAULT_STORE_NAME), policy));
-    #[cfg(feature = "openai-conversations")]
-    {
-        let conversations = find_store_configs(roots, chains, CONVERSATIONS_STORE_FILTER_NAME)
-            .into_iter()
-            .filter_map(Result::ok)
-            .filter_map(|config| reaper_policy_from_conversations(&config).ok().flatten())
-            .map(|policy| (Arc::<str>::from(CONVERSATIONS_STORE_NAME), policy));
-        responses.chain(conversations).collect()
-    }
-    #[cfg(not(feature = "openai-conversations"))]
-    {
-        responses.collect()
-    }
+        .filter_map(|(store_ref, policy)| policy.map(|policy| (store_ref.name, policy)))
+        .collect())
 }
 
 /// Extract reaper policy from a response-store filter configuration.
@@ -372,6 +505,11 @@ fn validate_config_objects(name: &str, first: &Value, second: &Value) -> Result<
 }
 
 /// Form a combined table set only when non-table identities also match.
+///
+/// Schema-object collisions are not checked here. Speculative pairings still
+/// participate in candidate enumeration so ambiguous topologies stay
+/// unpromoted; [`coalesce_compatible_filter_refs`] rejects collisions only when
+/// a uniquely selected pairing is about to be written back.
 #[cfg(feature = "openai-conversations")]
 fn combined_config(
     response: &StoreRef,
@@ -397,9 +535,6 @@ fn combined_config(
         return Ok(None);
     };
     object.insert("items_table".to_owned(), items_table);
-    if complete_sql_inventory(&combined) {
-        validate_config_objects(&response.name, &combined, &combined)?;
-    }
     Ok(Some(combined))
 }
 
@@ -512,7 +647,8 @@ fn mutually_selected_candidate<'a>(
 ///
 /// # Errors
 ///
-/// Returns an error when a backend rejects a proposed combined configuration.
+/// Returns an error when a uniquely selected combined configuration has
+/// colliding SQL object names, or when a backend rejects the configuration.
 #[cfg(feature = "openai-conversations")]
 pub fn coalesce_compatible_filter_refs<P: AsRef<[StoreRef]> + AsMut<[StoreRef]>>(
     plans: &mut [P],
@@ -520,10 +656,17 @@ pub fn coalesce_compatible_filter_refs<P: AsRef<[StoreRef]> + AsMut<[StoreRef]>>
 ) -> Result<HashSet<StoreRefLocation>, ProvisionError> {
     let candidates = combined_candidates(plans, factories)?;
     let mut promoted = HashSet::new();
+    // Validate each uniquely selected pairing once; Responses and Conversations
+    // both promote the same candidate and must not re-run the inventory check.
+    let mut validated_pairs = HashSet::new();
     for (plan_index, plan) in plans.iter_mut().enumerate() {
         for (ref_index, store_ref) in plan.as_mut().iter_mut().enumerate() {
             if let Some(candidate) = mutually_selected_candidate(&candidates, (plan_index, ref_index), &store_ref.name)
             {
+                let pair = (candidate.response, candidate.conversation);
+                if validated_pairs.insert(pair) && complete_sql_inventory(&candidate.config) {
+                    validate_config_objects(DEFAULT_STORE_NAME, &candidate.config, &candidate.config)?;
+                }
                 store_ref.config.clone_from(&candidate.config);
                 promoted.insert((plan_index, ref_index));
             }
@@ -566,8 +709,9 @@ pub fn validate_sql_namespace_collisions<P: AsRef<[StoreRef]>>(
 /// Check cross-store SQL namespace collisions using the server's existing scope.
 ///
 /// Unknown factories and incomplete SQL inventories are left to backend/pipeline
-/// validation. Single-store collision checks remain part of combined promotion,
-/// not an additional validation pass over every raw reference.
+/// validation. Single-store collision checks run when a combined pairing is
+/// uniquely selected for promotion, not during speculative candidate
+/// enumeration and not as an additional pass over every raw reference.
 ///
 /// # Errors
 ///
@@ -678,6 +822,70 @@ mod tests {
         let roots = ["main".to_owned()];
         assert!(discover_store_refs_permissive(&roots, &chains).is_empty());
         assert!(discover_store_refs(&roots, &chains).is_err());
+    }
+
+    #[test]
+    fn paired_discovery_rejects_malformed_ttl_on_kept_ref() {
+        let filters: Vec<FilterEntry> = serde_yaml::from_str(
+            "- filter: openai_responses_store\n  backend: sqlite\n  database_url: 'sqlite::memory:'\n  \
+             responses_table: responses\n  conversations_table: conversations\n  ttl: 1h\n\
+             - filter: openai_responses_store\n  backend: sqlite\n  database_url: 'sqlite::memory:'\n  \
+             responses_table: responses\n  conversations_table: conversations\n  ttl: 1hr30",
+        )
+        .expect("filter chain");
+        let chains = HashMap::from([("main", filters.as_slice())]);
+        let roots = ["main".to_owned()];
+        let error = discover_store_declarations_permissive(&roots, &chains)
+            .expect_err("malformed ttl on a kept store ref must fail paired discovery");
+        let text = error.to_string();
+        assert!(
+            !text.contains("must retain their rows"),
+            "malformed ttl must not look like enabled-vs-unset: {error}"
+        );
+        assert!(
+            text.contains("ttl") || text.contains("duration") || text.contains("1hr30"),
+            "parse-related error expected: {error}"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "openai-conversations")]
+    fn paired_discovery_rejects_malformed_ttl_on_conversations_ref() {
+        let filters: Vec<FilterEntry> = serde_yaml::from_str(
+            "- filter: openai_conversations\n  backend: sqlite\n  database_url: 'sqlite::memory:'\n  \
+             conversations_table: conversations\n  items_table: items\n  ttl: 1hr30",
+        )
+        .expect("filter chain");
+        let chains = HashMap::from([("main", filters.as_slice())]);
+        let roots = ["main".to_owned()];
+        let error = discover_store_declarations_permissive(&roots, &chains)
+            .expect_err("malformed ttl on conversations must fail closed as a reaper config error");
+        let text = error.to_string();
+        assert!(
+            !text.contains("must retain their rows"),
+            "malformed conversations ttl must not look like enabled-vs-unset: {error}"
+        );
+        assert!(
+            text.contains("ttl") || text.contains("duration") || text.contains("1hr30"),
+            "parse-related reaper config error expected: {error}"
+        );
+    }
+
+    #[test]
+    fn paired_discovery_pairs_unset_and_enabled_ttl() {
+        let filters: Vec<FilterEntry> = serde_yaml::from_str(
+            "- filter: openai_responses_store\n  backend: sqlite\n  database_url: 'sqlite::memory:'\n  \
+             responses_table: responses\n  conversations_table: conversations\n\
+             - filter: openai_responses_store\n  backend: sqlite\n  database_url: 'sqlite::memory:'\n  \
+             responses_table: responses\n  conversations_table: conversations\n  ttl: 1h",
+        )
+        .expect("filter chain");
+        let chains = HashMap::from([("main", filters.as_slice())]);
+        let roots = ["main".to_owned()];
+        let declarations = discover_store_declarations_permissive(&roots, &chains).expect("valid configs");
+        assert_eq!(declarations.len(), 2);
+        assert!(declarations[0].1.is_none());
+        assert!(declarations[1].1.is_some());
     }
 
     #[cfg(feature = "openai-conversations")]
@@ -862,6 +1070,49 @@ mod tests {
             coalesce_compatible_filter_refs(&mut plans, &factories())
                 .expect("valid refs")
                 .is_empty()
+        );
+    }
+
+    #[cfg(feature = "openai-conversations")]
+    #[test]
+    fn unselected_pair_schema_collision_does_not_reject_ambiguous_plans() {
+        // Two Responses tables share one Conversations declaration. Naming
+        // items_table like responses_a collides only in that speculative pair;
+        // ambiguity must keep every reference unpromoted instead of failing.
+        let mut responses_a = reference(DEFAULT_STORE_NAME, "sqlite::memory:");
+        responses_a.config["responses_table"] = json!("responses_a");
+        responses_a.config["conversations_table"] = json!("conversations");
+        let mut responses_b = reference(DEFAULT_STORE_NAME, "sqlite::memory:");
+        responses_b.config["responses_table"] = json!("responses_b");
+        responses_b.config["conversations_table"] = json!("conversations");
+        let mut conversation = reference(CONVERSATIONS_STORE_NAME, "sqlite::memory:");
+        conversation.config["conversations_table"] = json!("conversations");
+        conversation.config["items_table"] = json!("responses_a");
+        let mut plans = vec![vec![responses_a, conversation.clone()], vec![responses_b, conversation]];
+
+        let promoted = coalesce_compatible_filter_refs(&mut plans, &factories()).expect("ambiguous plans");
+        assert!(
+            promoted.is_empty(),
+            "colliding speculative pair must not uniquely select"
+        );
+    }
+
+    #[cfg(feature = "openai-conversations")]
+    #[test]
+    fn selected_pair_schema_collision_still_rejects() {
+        let mut response = reference(DEFAULT_STORE_NAME, "sqlite::memory:");
+        response.config["responses_table"] = json!("responses_a");
+        response.config["conversations_table"] = json!("conversations");
+        let mut conversation = reference(CONVERSATIONS_STORE_NAME, "sqlite::memory:");
+        conversation.config["conversations_table"] = json!("conversations");
+        conversation.config["items_table"] = json!("responses_a");
+        let mut plans = vec![vec![response, conversation]];
+
+        let error = coalesce_compatible_filter_refs(&mut plans, &factories())
+            .expect_err("uniquely selected colliding pair must fail");
+        assert!(
+            error.to_string().contains("responses_table collides with items_table"),
+            "collision owners: {error}"
         );
     }
 

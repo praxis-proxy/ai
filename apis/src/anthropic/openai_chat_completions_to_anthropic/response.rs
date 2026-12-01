@@ -16,41 +16,86 @@ pub(crate) fn map_stop_reason(stop_reason: &str) -> Result<&'static str, String>
     }
 }
 
+/// Failure category for translating an Anthropic success response.
+#[derive(Debug, thiserror::Error)]
+pub(super) enum ResponseTranslationError {
+    /// The provider body is malformed JSON.
+    #[error("invalid Anthropic response JSON")]
+    InvalidJson,
+    /// The message envelope is missing a required field or has the wrong shape.
+    #[error("{0}")]
+    InvalidMessage(&'static str),
+    /// The provider sent an unsupported block or a malformed supported block.
+    #[error("{0}")]
+    InvalidContent(String),
+    /// The provider sent an unsupported stop reason.
+    #[error("{0}")]
+    UnsupportedStopReason(String),
+    /// Usage counters are missing, invalid, or overflowed.
+    #[error("{0}")]
+    InvalidUsage(String),
+    /// The translated response could not be serialized.
+    #[error("could not serialize Chat Completions response")]
+    Serialization,
+}
+
+impl ResponseTranslationError {
+    /// Bounded classification for logs. Error details may contain provider text.
+    pub(super) const fn category(&self) -> &'static str {
+        match self {
+            Self::InvalidJson => "invalid_json",
+            Self::InvalidMessage(_) => "invalid_message",
+            Self::InvalidContent(_) => "invalid_content",
+            Self::UnsupportedStopReason(_) => "unsupported_stop_reason",
+            Self::InvalidUsage(_) => "invalid_usage",
+            Self::Serialization => "serialization_failed",
+        }
+    }
+}
+
 /// Translate one successful Anthropic Messages response.
 #[expect(
     clippy::too_many_lines,
     reason = "The response conversion validates the complete envelope before serialization"
 )]
-pub(crate) fn translate_response(bytes: &[u8], client_model: &str) -> Result<Vec<u8>, String> {
-    let value: Value =
-        serde_json::from_slice(bytes).map_err(|error| format!("invalid Anthropic response JSON: {error}"))?;
-    let object = value.as_object().ok_or("Anthropic response must be a JSON object")?;
+pub(super) fn translate_response(bytes: &[u8], client_model: &str) -> Result<Vec<u8>, ResponseTranslationError> {
+    let value: Value = serde_json::from_slice(bytes).map_err(|_error| ResponseTranslationError::InvalidJson)?;
+    let object = value.as_object().ok_or(ResponseTranslationError::InvalidMessage(
+        "Anthropic response must be a JSON object",
+    ))?;
     if object.get("type").and_then(Value::as_str) != Some("message")
         || object.get("role").and_then(Value::as_str) != Some("assistant")
     {
-        return Err("Anthropic response is not an assistant message".to_owned());
+        return Err(ResponseTranslationError::InvalidMessage(
+            "Anthropic response is not an assistant message",
+        ));
     }
     let id = object
         .get("id")
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty())
-        .ok_or("Anthropic response requires id")?;
-    let (text, tool_calls) = translate_content_blocks(
+        .ok_or(ResponseTranslationError::InvalidMessage(
+            "Anthropic response requires id",
+        ))?;
+    let (text, tool_calls) = translate_content_blocks(object.get("content").and_then(Value::as_array).ok_or(
+        ResponseTranslationError::InvalidMessage("Anthropic response requires content array"),
+    )?)
+    .map_err(ResponseTranslationError::InvalidContent)?;
+    let stop_reason =
         object
-            .get("content")
-            .and_then(Value::as_array)
-            .ok_or("Anthropic response requires content array")?,
-    )?;
-    let stop_reason = object
-        .get("stop_reason")
-        .and_then(Value::as_str)
-        .ok_or("Anthropic response requires stop_reason")?;
-    let finish_reason = map_stop_reason(stop_reason)?;
+            .get("stop_reason")
+            .and_then(Value::as_str)
+            .ok_or(ResponseTranslationError::InvalidMessage(
+                "Anthropic response requires stop_reason",
+            ))?;
+    let finish_reason = map_stop_reason(stop_reason).map_err(ResponseTranslationError::UnsupportedStopReason)?;
     let usage = object
         .get("usage")
         .and_then(Value::as_object)
-        .ok_or("Anthropic response requires usage object")?;
-    let usage = translate_usage(usage)?;
+        .ok_or(ResponseTranslationError::InvalidMessage(
+            "Anthropic response requires usage object",
+        ))?;
+    let usage = translate_usage(usage).map_err(ResponseTranslationError::InvalidUsage)?;
     let content = if text.is_empty() && !tool_calls.is_empty() {
         Value::Null
     } else {
@@ -78,7 +123,7 @@ pub(crate) fn translate_response(bytes: &[u8], client_model: &str) -> Result<Vec
         "choices": [{"index":0,"message":Value::Object(message),"finish_reason":finish_reason}],
         "usage": Value::Object(usage_json)
     });
-    serde_json::to_vec(&result).map_err(|error| format!("serialize Chat Completions response: {error}"))
+    serde_json::to_vec(&result).map_err(|_error| ResponseTranslationError::Serialization)
 }
 
 /// Translate text and function blocks while rejecting unsupported modalities.
