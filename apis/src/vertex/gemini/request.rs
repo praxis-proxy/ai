@@ -149,28 +149,25 @@ fn validate_request_fields(
         let format = format.as_object().ok_or("`response_format` must be an object")?;
         match format.get("type").and_then(Value::as_str) {
             Some("text" | "json_object") => {},
-            Some("json_schema")
-                if format
+            Some("json_schema") => {
+                let schema = format
                     .get("json_schema")
-                    .and_then(|schema| schema.get("strict"))
-                    .and_then(Value::as_bool)
-                    == Some(true)
-                    && format
-                        .get("json_schema")
-                        .and_then(|schema| schema.get("schema"))
-                        .is_some() =>
-            {
-                crate::lossy_translation::require_opt_in(
-                    allow_lossy_features,
-                    &super::lossy_feature::LossyFeature::StrictJsonSchema,
-                    "`response_format.json_schema.strict` cannot be preserved by Vertex Gemini translation. Ask your administrator to enable lossy translation for this feature.",
-                )?;
+                    .and_then(Value::as_object)
+                    .filter(|schema| schema.contains_key("schema"))
+                    .ok_or("Provide `response_format.json_schema.schema` for JSON Schema output.")?;
+                let strict = match schema.get("strict") {
+                    None | Some(Value::Null) => false,
+                    Some(Value::Bool(strict)) => *strict,
+                    _ => return Err("Set `response_format.json_schema.strict` to a boolean or omit it.".to_owned()),
+                };
+                if strict {
+                    crate::lossy_translation::require_opt_in(
+                        allow_lossy_features,
+                        &super::lossy_feature::LossyFeature::StrictJsonSchema,
+                        "`response_format.json_schema.strict` cannot be preserved by Vertex Gemini translation. Ask your administrator to enable lossy translation for this feature.",
+                    )?;
+                }
             },
-            Some("json_schema")
-                if format
-                    .get("json_schema")
-                    .and_then(|schema| schema.get("schema"))
-                    .is_some() => {},
             _ => return Err("unsupported `response_format` for Vertex Gemini translation".to_owned()),
         }
     }
@@ -2133,6 +2130,39 @@ mod tests {
         let result = transform_request(explicit_false.to_string().as_bytes()).unwrap();
         let with_false: Value = serde_json::from_slice(&result.body).unwrap();
         assert_eq!(with_false, parsed, "strict false must match an omitted strict flag");
+    }
+
+    #[test]
+    fn response_format_strict_requires_opt_in_and_rejects_non_booleans() {
+        use super::super::lossy_feature::LossyFeature;
+
+        let mut request = serde_json::json!({
+            "model": "gemini-2.0-flash",
+            "messages": [{"role": "user", "content": "Return JSON."}],
+            "response_format": {"type": "json_schema", "json_schema": {
+                "strict": true, "schema": {"type": "object"}
+            }}
+        });
+        let allowed = [LossyFeature::StrictJsonSchema];
+        let body = request.to_string();
+        let rejection = transform_request(body.as_bytes()).unwrap_err();
+        assert!(rejection.contains("Ask your administrator to enable lossy translation"));
+
+        let translated = super::transform_request(body.as_bytes(), &allowed).unwrap();
+        request["response_format"]["json_schema"]["strict"] = Value::Bool(false);
+        assert_eq!(
+            translated.body,
+            transform_request(request.to_string().as_bytes()).unwrap().body
+        );
+
+        for malformed in [serde_json::json!("true"), serde_json::json!(1), serde_json::json!({})] {
+            request["response_format"]["json_schema"]["strict"] = malformed;
+            let body = request.to_string();
+            for policy in [&[][..], &allowed[..]] {
+                let error = super::transform_request(body.as_bytes(), policy).unwrap_err();
+                assert!(error.contains("to a boolean or omit it"));
+            }
+        }
     }
 
     // -------------------------------------------------------------------------
