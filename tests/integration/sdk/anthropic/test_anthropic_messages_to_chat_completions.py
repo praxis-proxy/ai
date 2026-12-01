@@ -1712,8 +1712,7 @@ class TestStreamingResponseValidation:
         assert error.body.get("error", {}).get("type") == "api_error", "error envelope error type must be api_error"
         assert (
             error.body.get("error", {}).get("message")
-            == "upstream response could not be transformed. Ask your platform administrator to check "
-            "whether the Chat Completions backend returns valid streaming choices and tool calls."
+            == "upstream response could not be transformed"
         ), "error message must report the failed transformation"
         assert not any(event.type == "message_stop" for event in events), "aborted stream must not emit message_stop"
         assert not any(
