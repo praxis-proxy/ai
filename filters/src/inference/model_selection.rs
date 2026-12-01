@@ -27,6 +27,8 @@ struct ModelRequest {
     request: Map<String, Value>,
     /// Validated original model, if the client supplied one.
     original: Option<String>,
+    /// Original model member index, or the insertion point at the object's end.
+    model_index: usize,
 }
 
 /// Administrator-selected model intent; never inferred from request contents.
@@ -84,7 +86,14 @@ pub trait SemanticModelSelector: Send + Sync {
 /// body limits bound inspection; response bodies (including SSE) are untouched.
 /// The configured model header on responses exposes the effective public model.
 /// Only `POST /v1/chat/completions` is supported initially. All other operations
-/// bypass selection; additional protocols need their own agreed semantic contract.
+/// bypass selection. Configure `conditions: [{when: {methods: [POST], path:
+/// /v1/chat/completions}}]` as in the example: the pinned Core revision excludes
+/// nonmatching method/path conditions before pre-reading. Without those
+/// conditions the endpoint guard still skips selection, but this filter retains
+/// its buffering requirement. Other applicable filters may require buffering.
+/// Matching chat requests wait for the complete JSON so late duplicate model
+/// members and malformed tails are rejected before forwarding. Additional
+/// protocols need their own agreed semantic contract.
 ///
 /// Respect mode requires a nonempty, header-safe model and preserves body bytes.
 /// The subsequent fail-closed model router owns catalog validation (unknown = 404).
@@ -100,6 +109,10 @@ pub trait SemanticModelSelector: Send + Sync {
 ///
 /// ```yaml
 /// filter: model_selection
+/// conditions:
+///   - when:
+///       methods: [POST]
+///       path: /v1/chat/completions
 /// mode: respect_client # optional; auto_route requires a wired semantic selector
 /// header: X-Gateway-Model-Name # optional; match the downstream model router
 /// ```
@@ -275,13 +288,14 @@ impl HttpFilter for ModelSelectionFilter {
         body: &mut Option<Bytes>,
         end_of_stream: bool,
     ) -> Result<FilterAction, FilterError> {
-        if !end_of_stream
-            || ctx.request.method != http::Method::POST
-            || ctx.request.uri.path() != "/v1/chat/completions"
-        {
+        if !end_of_stream || !is_chat_completion(ctx.request) {
             return Ok(FilterAction::Continue);
         }
-        let ModelRequest { mut request, original } = match parse_request(body.as_deref().unwrap_or_default()) {
+        let ModelRequest {
+            mut request,
+            original,
+            model_index,
+        } = match parse_request(body.as_deref().unwrap_or_default()) {
             Ok(parsed) => parsed,
             Err(rejection) => return Ok(FilterAction::Reject(rejection)),
         };
@@ -290,12 +304,18 @@ impl HttpFilter for ModelSelectionFilter {
             Err(rejection) => return Ok(FilterAction::Reject(rejection)),
         };
         if self.mode == SelectionMode::AutoRoute {
-            request.insert("model".to_owned(), Value::String(model.clone()));
+            // Only model was removed; the selector borrows the map, so this index remains valid.
+            request.shift_insert(model_index, "model".to_owned(), Value::String(model.clone()));
             replace_json_body(body, &Value::Object(request), "model_selection", "model")?;
         }
         self.publish(ctx, model, original)?;
         Ok(FilterAction::Continue)
     }
+}
+
+/// Endpoint guard for direct use outside a conditioned pipeline.
+fn is_chat_completion(request: &praxis_filter::Request) -> bool {
+    request.method == http::Method::POST && request.uri.path() == "/v1/chat/completions"
 }
 
 /// Parse once and separate client intent from semantic input, without copying messages.
@@ -306,8 +326,8 @@ fn parse_request(raw: &[u8]) -> Result<ModelRequest, Rejection> {
             error(400, "invalid_request", "Expected a JSON object.")
         },
     })?;
-    // Map::remove swaps the final member into this slot with preserve_order;
-    // shifting retains every unowned member's order when auto mode serializes.
+    let model_index = request.keys().position(|key| key == "model").unwrap_or(request.len());
+    // Shifting retains the other members; auto-route restores model at its saved index.
     let original = match request.shift_remove("model") {
         Some(Value::String(model)) if valid_model(&model) => Some(model),
         None => None,
@@ -319,7 +339,11 @@ fn parse_request(raw: &[u8]) -> Result<ModelRequest, Rejection> {
             ));
         },
     };
-    Ok(ModelRequest { request, original })
+    Ok(ModelRequest {
+        request,
+        original,
+        model_index,
+    })
 }
 
 /// Reject unsafe header bytes and unbounded identity values before promotion.

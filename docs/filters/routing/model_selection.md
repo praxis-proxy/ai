@@ -7,7 +7,7 @@ Enforces client-model intent before model-aware policy and pool routing.
 
 ## Configuration Notes
 
-Use on an incoming JSON inference chain, before API validation requiring a model, aliases/defaults, authorization/quota, guardrails, and routing. Body hooks must run in the main chain, not a conditional branch subchain. Pipeline body limits bound inspection; response bodies (including SSE) are untouched. The configured model header on responses exposes the effective public model. Only `POST /v1/chat/completions` is supported initially. All other operations bypass selection; additional protocols need their own agreed semantic contract.
+Use on an incoming JSON inference chain, before API validation requiring a model, aliases/defaults, authorization/quota, guardrails, and routing. Body hooks must run in the main chain, not a conditional branch subchain. Pipeline body limits bound inspection; response bodies (including SSE) are untouched. The configured model header on responses exposes the effective public model. Only `POST /v1/chat/completions` is supported initially. All other operations bypass selection. Configure `conditions: [{when: {methods: [POST], path: /v1/chat/completions}}]` as in the example: the pinned Core revision excludes nonmatching method/path conditions before pre-reading. Without those conditions the endpoint guard still skips selection, but this filter retains its buffering requirement. Other applicable filters may require buffering. Matching chat requests wait for the complete JSON so late duplicate model members and malformed tails are rejected before forwarding. Additional protocols need their own agreed semantic contract.
 
 Respect mode requires a nonempty, header-safe model and preserves body bytes. The subsequent fail-closed model router owns catalog validation (unknown = 404). Auto mode allows an omitted model, removes any supplied model from selector input, and writes its selected model into both body and routing header. A configured selector is required for auto mode; absence returns 503.
 
@@ -24,6 +24,10 @@ Unlike `model_to_header` (permissive field promotion) and `model_rewrite` (stati
 
 ```yaml
 filter: model_selection
+conditions:
+  - when:
+      methods: [POST]
+      path: /v1/chat/completions
 mode: respect_client # optional; auto_route requires a wired semantic selector
 header: X-Gateway-Model-Name # optional; match the downstream model router
 ```

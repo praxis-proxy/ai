@@ -16,6 +16,10 @@ filter_chains:
   - name: inference
     filters:
       - filter: model_selection
+        conditions:
+          - when:
+              methods: [POST]
+              path: /v1/chat/completions
         # Default is respect_client; shown explicitly for operators.
         mode: respect_client
       - filter: router
