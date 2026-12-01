@@ -521,6 +521,7 @@ jobs:
       contents: read
     env:
       VLLM_DECISIONS_MODEL: Qwen/Qwen3-0.6B
+      VLLM_DECISIONS_IMAGE: docker.io/vllm/vllm-openai-cpu:v0.34.0@sha256:1640fdc27ae499572f611ffd4dc55e0b07ce97608f33566d5834c98671b115d4
       PRAXIS_DECISIONS_URL: http://127.0.0.1:8080
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -542,18 +543,53 @@ jobs:
       - name: Start vLLM CPU with Qwen3-0.6B
         uses: ./.github/actions/start-vllm
         with:
-          image: docker.io/vllm/vllm-openai-cpu:v0.34.0@sha256:1640fdc27ae499572f611ffd4dc55e0b07ce97608f33566d5834c98671b115d4
+          image: ${{ env.VLLM_DECISIONS_IMAGE }}
           model: ${{ env.VLLM_DECISIONS_MODEL }}
           model-path: ${{ env.VLLM_DECISIONS_MODEL }}
-          device-args: --shm-size=2g --cap-add=SYS_NICE
+          device-args: --shm-size=4g --cap-add=SYS_NICE
           tool-call-parser: ""
           reasoning-parser: ""
           max-model-len: "2048"
-          extra-args: --revision c1899de289a04d12100db370d81485cdf75e47ca --dtype float32
+          # --enforce-eager skips the torch.compile warmup. Compiling on the
+          # 4-vCPU hosted runner kept the worker busy past the engine core's
+          # shared-memory broadcast timeout, and the container exited before it
+          # served a request.
+          extra-args: --revision c1899de289a04d12100db370d81485cdf75e47ca --dtype float32 --enforce-eager
 
       - name: Wait for vLLM
         id: wait-vllm
         uses: ./.github/actions/wait-vllm
+        # Continue so the merge queue can restart a container that died during
+        # boot; "Require vLLM to be serving" still fails the job everywhere else.
+        continue-on-error: true
+
+      - name: Remove failed vLLM container for the merge queue retry
+        if: ${{ !cancelled() && github.event_name == 'merge_group' && steps.wait-vllm.outcome == 'failure' }}
+        run: docker rm -f vllm || true
+
+      - name: Restart vLLM once for the merge queue
+        if: ${{ !cancelled() && github.event_name == 'merge_group' && steps.wait-vllm.outcome == 'failure' }}
+        uses: ./.github/actions/start-vllm
+        with:
+          image: ${{ env.VLLM_DECISIONS_IMAGE }}
+          model: ${{ env.VLLM_DECISIONS_MODEL }}
+          model-path: ${{ env.VLLM_DECISIONS_MODEL }}
+          device-args: --shm-size=4g --cap-add=SYS_NICE
+          tool-call-parser: ""
+          reasoning-parser: ""
+          max-model-len: "2048"
+          extra-args: --revision c1899de289a04d12100db370d81485cdf75e47ca --dtype float32 --enforce-eager
+
+      - name: Wait for vLLM after the merge queue retry
+        id: wait-vllm-retry
+        if: ${{ !cancelled() && github.event_name == 'merge_group' && steps.wait-vllm.outcome == 'failure' }}
+        uses: ./.github/actions/wait-vllm
+
+      - name: Require vLLM to be serving
+        if: ${{ !cancelled() && steps.wait-vllm.outcome == 'failure' && steps.wait-vllm-retry.outcome != 'success' }}
+        run: |
+          echo "::error::vLLM never became ready; see the container logs above"
+          exit 1
 
       - name: Start Praxis with the Decisions example
         run: |
@@ -579,7 +615,7 @@ jobs:
         run: uv run tests/integration/sdk/openai/test_openai_decisions_vllm.py -k test_system_one
 
       - name: Collect vLLM startup diagnostics
-        if: failure() && steps.wait-vllm.outcome == 'failure'
+        if: failure() && (steps.wait-vllm.outcome == 'failure' || steps.wait-vllm-retry.outcome == 'failure')
         run: |
           docker inspect --format '{{json .State}}' vllm || true
           sudo dmesg | grep -Ei 'oom-kill|out of memory|killed process' || true
