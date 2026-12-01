@@ -1238,6 +1238,12 @@ async fn translated_request_over_configured_limit_is_rejected() {
     assert_eq!(rejection.status, 413);
     let parsed: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().unwrap()).unwrap();
     assert_eq!(parsed["error"]["code"], "invalid_request_error");
+    let message = parsed["error"]["message"].as_str().unwrap();
+    assert!(message.contains("exceeds maximum (1024 bytes)"), "{message}");
+    assert!(
+        message.contains("Shorten `input` or remove unused `tools`"),
+        "{message}"
+    );
     assert!(
         context.get_filter_state::<Exchange>().is_none(),
         "oversized request must not arm response processing"

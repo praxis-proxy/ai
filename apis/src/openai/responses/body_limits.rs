@@ -45,20 +45,22 @@ pub(crate) fn validate_size_limit(filter: &str, field: &str, value: usize) -> Re
 /// filter's configured limit.
 ///
 /// `len` is the measured serialized length and `limit` the configured
-/// maximum. This is a pre-commitment rejection, so it always uses the
-/// JSON error envelope (see [`responses_error_rejection`]).
-pub(crate) fn rewritten_body_too_large_rejection(len: usize, limit: usize) -> Rejection {
-    responses_error_rejection(
-        413,
-        "invalid_request_error",
-        &format!("rewritten request body ({len} bytes) exceeds maximum ({limit} bytes)"),
-    )
+/// maximum. When supplied, `guidance` tells the caller how to reduce the
+/// rewritten request. This pre-commitment rejection always uses the JSON error
+/// envelope (see [`responses_error_rejection`]).
+pub(crate) fn rewritten_body_too_large_rejection(len: usize, limit: usize, guidance: Option<&str>) -> Rejection {
+    let mut message = format!("rewritten request body ({len} bytes) exceeds maximum ({limit} bytes)");
+    if let Some(guidance) = guidance {
+        message.push_str(". ");
+        message.push_str(guidance);
+    }
+    responses_error_rejection(413, "invalid_request_error", &message)
 }
 
 /// [`FilterAction::Reject`] wrapper over [`rewritten_body_too_large_rejection`]
 /// for filters that reject in the [`FilterAction`]-typed request phases.
 pub(crate) fn reject_rewritten_body_too_large(len: usize, limit: usize) -> FilterAction {
-    FilterAction::Reject(rewritten_body_too_large_rejection(len, limit))
+    FilterAction::Reject(rewritten_body_too_large_rejection(len, limit, None))
 }
 
 #[cfg(test)]
@@ -108,6 +110,11 @@ mod tests {
             panic!("expected a rejection");
         };
         assert_eq!(r.status, 413, "oversized rewritten body should be 413");
+        let body: serde_json::Value = serde_json::from_slice(r.body.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            body["error"]["message"],
+            "rewritten request body (100 bytes) exceeds maximum (50 bytes)"
+        );
         let ct = r.headers.iter().find(|(k, _)| k == "content-type");
         assert_eq!(
             ct.map(|(_, v)| v.as_str()),

@@ -41,6 +41,7 @@ use super::{
         AgenticBudgetPolicy,
         budget::{input_charge, output_charge},
     },
+    body_limits::rewritten_body_too_large_rejection,
     bounded_json_size, enforce_agentic_stream_guard,
     error::{responses_error_body, responses_error_rejection},
     state::ResponsesState,
@@ -250,10 +251,7 @@ impl ResponsesToChatCompletionsFilter {
             Ok(value) => value,
             Err(outcome) => return Ok(Err(outcome)),
         };
-        let stream = translated
-            .get("stream")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false);
+        let stream = translated.get("stream") == Some(&serde_json::Value::Bool(true));
         if !reserve_chat_request_wire(ctx, &translated) {
             return Ok(Err(chat_request_budget_rejection()));
         }
@@ -265,11 +263,14 @@ impl ResponsesToChatCompletionsFilter {
                 max_bytes = self.config.max_rewritten_body_bytes,
                 "translated request body exceeds maximum size"
             );
-            return Ok(Err(SelectedUpstreamBodyOutcome::Reject(responses_error_rejection(
-                413,
-                "invalid_request_error",
-                "The translated request exceeds the request size limit. Shorten `input` or remove unused `tools`. If you need to send the full request, ask your platform administrator to increase the translated request size limit.",
-            ))));
+            let rejection = rewritten_body_too_large_rejection(
+                serialized.len(),
+                self.config.max_rewritten_body_bytes,
+                Some(
+                    "Shorten `input` or remove unused `tools`. If you need to send the full request, ask your platform administrator to increase the translated request size limit.",
+                ),
+            );
+            return Ok(Err(SelectedUpstreamBodyOutcome::Reject(rejection)));
         }
         Ok(Ok((serialized, stream)))
     }
