@@ -222,6 +222,15 @@ mod sqlite {
             Ok(EffectiveConfigKey::new(key))
         }
 
+        fn schema_objects(&self, config: &Value) -> Result<Option<Vec<praxis_ai_store::SchemaObject>>, BackendError> {
+            let cfg = Self::parse(config)?;
+            Ok(Some(praxis_ai_store::responses_schema_objects(
+                &cfg.responses_table,
+                &cfg.conversations_table,
+                cfg.items_table.as_deref(),
+            )))
+        }
+
         #[expect(
             clippy::too_many_lines,
             reason = "SQLite URI mode, cache, and filename semantics form one namespace decision"
@@ -472,6 +481,15 @@ mod postgres {
             Ok(EffectiveConfigKey::new(key))
         }
 
+        fn schema_objects(&self, config: &Value) -> Result<Option<Vec<praxis_ai_store::SchemaObject>>, BackendError> {
+            let cfg = Self::parse(config)?;
+            Ok(Some(praxis_ai_store::responses_schema_objects(
+                &cfg.responses_table,
+                &cfg.conversations_table,
+                cfg.items_table.as_deref(),
+            )))
+        }
+
         fn namespace_key(&self, config: &Value) -> Result<Option<BackendNamespaceKey>, BackendError> {
             let cfg = Self::parse(config)?;
             super::postgres_namespace_key(cfg.database_url.expose_secret()).map(Some)
@@ -653,6 +671,10 @@ mod postgres_files_factory {
                 super::pool_fingerprint(cfg.pool.as_ref()),
             );
             Ok(EffectiveConfigKey::new(key))
+        }
+
+        fn schema_objects(&self, config: &Value) -> Result<Option<Vec<praxis_ai_store::SchemaObject>>, BackendError> {
+            Ok(Some(schema::schema_objects(&Self::parse(config)?.files_table)))
         }
 
         fn namespace_key(&self, config: &Value) -> Result<Option<BackendNamespaceKey>, BackendError> {

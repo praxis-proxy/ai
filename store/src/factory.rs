@@ -12,7 +12,7 @@ use std::{fmt, sync::Arc};
 
 use async_trait::async_trait;
 
-use crate::{files::FilesBackend, traits::PersistedStateBackend};
+use crate::{files::FilesBackend, schema_objects::SchemaObject, traits::PersistedStateBackend};
 
 /// Canonical dedup key for an effective backend configuration.
 ///
@@ -172,6 +172,19 @@ pub trait StoreBackendFactory: Send + Sync {
     ///
     /// Returns [`BackendError::Config`] when the configuration is malformed.
     fn namespace_key(&self, _config: &serde_json::Value) -> Result<Option<BackendNamespaceKey>, BackendError> {
+        Ok(None)
+    }
+
+    /// List the SQL tables and indexes this configuration creates.
+    ///
+    /// Planners compare inventories of configurations that share a namespace, so
+    /// colliding names fail before any connection opens. `None` means the factory
+    /// has no complete inventory, and the planner skips it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::Config`] when the configuration is malformed.
+    fn schema_objects(&self, _config: &serde_json::Value) -> Result<Option<Vec<SchemaObject>>, BackendError> {
         Ok(None)
     }
 

@@ -32,6 +32,22 @@ mod schema {
     }
 
     #[test]
+    fn schema_objects_match_generated_ddl() {
+        let mut inventory: Vec<String> = schema_objects("f1").into_iter().map(|object| object.name).collect();
+        inventory.sort();
+        let mut created: Vec<String> = generate_files_ddl("f1")
+            .unwrap()
+            .iter()
+            .filter_map(|statement| {
+                let (_, rest) = statement.split_once("IF NOT EXISTS ")?;
+                Some(rest.split([' ', '(']).next()?.to_owned())
+            })
+            .collect();
+        created.sort();
+        assert_eq!(inventory, created);
+    }
+
+    #[test]
     fn ddl_has_table_indexes_sequence_and_version_table() {
         let ddl = generate_files_ddl("f1").unwrap();
         assert_eq!(ddl.len(), 7);

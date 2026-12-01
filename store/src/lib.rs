@@ -17,6 +17,7 @@ mod owner;
 mod reaper_config;
 mod registry;
 mod retained_payload;
+mod schema_objects;
 mod size;
 mod traits;
 mod types;
@@ -48,6 +49,7 @@ pub use registry::{OwnerScopedStore, StoreRegistry};
 pub use retained_payload::{
     RETAINED_JSON_BYTE_MULTIPLIER, RETAINED_JSON_NODE_BYTES, json_payload_charge, json_values_charge, retained_charge,
 };
+pub use schema_objects::{SchemaObject, responses_schema_objects, responses_schema_objects_from_config};
 pub use size::json_values_fit;
 pub use traits::{ConversationItemStore, PersistedStateBackend, ResponseStore};
 pub use types::{
