@@ -6,15 +6,20 @@
 //!
 //! Upstream metadata is normalized once and rendered in both client formats:
 //!
-//! | Catalog field  | OpenAI upstream | Anthropic upstream | OpenAI response       | Anthropic response       |
-//! |----------------|-----------------|--------------------|-----------------------|--------------------------|
-//! | `created`      | `created`       | `created_at`       | `created` (0 unknown) | `created_at` (RFC 3339)  |
-//! | `owned_by`     | `owned_by`      | (none)             | `owned_by`            | (omitted)                |
-//! | `display_name` | (none)          | `display_name`     | `praxis.display_name` | `display_name` (ID if unknown) |
+//! | Catalog field      | OpenAI upstream | Anthropic upstream | OpenAI response       | Anthropic response                |
+//! |--------------------|-----------------|--------------------|-----------------------|-----------------------------------|
+//! | `created`          | `created`       | `created_at`       | `created` (0 unknown) | `created_at` (RFC 3339)           |
+//! | `owned_by`         | `owned_by`      | (none)             | `owned_by`            | (omitted)                         |
+//! | `display_name`     | (none)          | `display_name`     | `praxis.display_name` | `display_name` (ID if unknown)    |
+//! | `capabilities`     | (none)          | `capabilities`     | (omitted)             | `capabilities` (null if unknown)  |
+//! | `max_input_tokens` | (none)          | `max_input_tokens` | (omitted)             | `max_input_tokens` (null if unknown) |
+//! | `max_tokens`       | (none)          | `max_tokens`       | (omitted)             | `max_tokens` (null if unknown)    |
 //!
 //! Other upstream fields are dropped. Nothing is filled from config; fields the
 //! client SDK requires fall back as shown, and `owned_by` falls back to
-//! `praxis`.
+//! `praxis`. The Anthropic format requires `capabilities`, `max_input_tokens`,
+//! and `max_tokens` to be present, so they are `null` when the upstream
+//! reported none rather than omitted.
 //!
 //! OpenAI lists keep upstream (or config) order. Anthropic lists are newest
 //! first by `created`, with unknown times last and ties in listing order.
@@ -116,6 +121,15 @@ pub(super) struct UpstreamModel {
     /// Human-readable name (Anthropic `display_name`).
     #[serde(default)]
     display_name: Option<String>,
+    /// Capability details (Anthropic `capabilities`), preserved as reported.
+    #[serde(default)]
+    capabilities: Option<serde_json::Value>,
+    /// Maximum input context window in tokens (Anthropic `max_input_tokens`).
+    #[serde(default)]
+    max_input_tokens: Option<u64>,
+    /// Largest accepted `max_tokens` value (Anthropic `max_tokens`).
+    #[serde(default)]
+    max_tokens: Option<u64>,
 }
 
 impl UpstreamModel {
@@ -391,6 +405,12 @@ struct Identity<'a> {
     owned_by: Option<&'a str>,
     /// Human-readable name.
     display_name: Option<&'a str>,
+    /// Capability details.
+    capabilities: Option<&'a serde_json::Value>,
+    /// Maximum input context window.
+    max_input_tokens: Option<u64>,
+    /// Largest accepted `max_tokens` value.
+    max_tokens: Option<u64>,
 }
 
 impl<'a> Identity<'a> {
@@ -400,6 +420,9 @@ impl<'a> Identity<'a> {
             created: upstream.and_then(UpstreamModel::created),
             owned_by: upstream.and_then(|model| model.owned_by.as_deref()),
             display_name: upstream.and_then(|model| model.display_name.as_deref()),
+            capabilities: upstream.and_then(|model| model.capabilities.as_ref()),
+            max_input_tokens: upstream.and_then(|model| model.max_input_tokens),
+            max_tokens: upstream.and_then(|model| model.max_tokens),
         }
     }
 }
@@ -432,6 +455,12 @@ struct AnthropicModel<'a> {
     display_name: &'a str,
     /// RFC 3339 creation time, the Unix epoch when unknown.
     created_at: String,
+    /// Capability details, `null` when the upstream reports none.
+    capabilities: Option<&'a serde_json::Value>,
+    /// Maximum input context window, `null` when unknown.
+    max_input_tokens: Option<u64>,
+    /// Largest accepted `max_tokens` value, `null` when unknown.
+    max_tokens: Option<u64>,
     /// Catalog metadata, omitted when empty.
     #[serde(skip_serializing_if = "Option::is_none")]
     praxis: Option<&'a CatalogMeta<'a>>,
@@ -491,6 +520,9 @@ fn serialize_anthropic(id: &str, identity: &Identity<'_>, meta: &CatalogMeta<'_>
         created_at: DateTime::from_timestamp(created, 0)
             .unwrap_or_default()
             .to_rfc3339_opts(SecondsFormat::Secs, true),
+        capabilities: identity.capabilities,
+        max_input_tokens: identity.max_input_tokens,
+        max_tokens: identity.max_tokens,
         praxis: (!meta.is_empty()).then_some(meta),
     };
     to_bytes(id, &object)

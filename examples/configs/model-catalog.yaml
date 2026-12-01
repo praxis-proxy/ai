@@ -20,8 +20,9 @@
 # entry no upstream reports is not listed. Upstream models without an entry
 # (gpt-4o-mini, claude-sonnet-4-5) are listed as-is; set
 # unconfigured_models: hide to list only entries. Model metadata is never
-# configured: created/created_at, owned_by, and display_name come from the
-# upstream. Anthropic lists are newest first.
+# configured: created/created_at, owned_by, display_name, and the Anthropic
+# capabilities/max_input_tokens/max_tokens fields come from the upstream.
+# Anthropic lists are newest first.
 #
 # basic_auth publishes the verified subject, and model_catalog lists only the
 # models that subject may see. A hidden model returns the same 404 as an

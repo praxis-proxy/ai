@@ -70,8 +70,10 @@ const ANTHROPIC_MAX_LIMIT: usize = 1000;
 /// `created`/`created_at`, `owned_by`, and `display_name` come from the
 /// upstream. When the upstream omits one, `created` is `0` (the Unix epoch in
 /// `created_at`), `owned_by` is `praxis`, and `display_name` is the model ID.
-/// Aliases appear under a `praxis` key that clients ignore. OpenAI lists keep
-/// upstream order; Anthropic lists are newest first.
+/// Anthropic `capabilities`, `max_input_tokens`, and `max_tokens` are passed
+/// through to Anthropic-format responses and are `null` when the upstream
+/// reports none. Aliases appear under a `praxis` key that clients ignore.
+/// OpenAI lists keep upstream order; Anthropic lists are newest first.
 pub struct ModelCatalogFilter {
     /// Configured entries and visibility rules.
     overlay: Arc<Overlay>,

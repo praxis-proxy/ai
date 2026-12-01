@@ -55,6 +55,34 @@ ANTHROPIC_MODELS = {
             "type": "model",
             "display_name": "Claude Sonnet 4.5",
             "created_at": "2025-09-29T00:00:00Z",
+            "capabilities": {
+                "batch": {"supported": True},
+                "citations": {"supported": True},
+                "code_execution": {"supported": False},
+                "context_management": {
+                    "supported": True,
+                    "clear_thinking_20251015": {"supported": True},
+                    "clear_tool_uses_20250919": {"supported": True},
+                    "compact_20260112": None,
+                },
+                "effort": {
+                    "supported": True,
+                    "low": {"supported": True},
+                    "medium": {"supported": True},
+                    "high": {"supported": True},
+                    "max": {"supported": False},
+                    "xhigh": None,
+                },
+                "image_input": {"supported": True},
+                "pdf_input": {"supported": True},
+                "structured_outputs": {"supported": True},
+                "thinking": {
+                    "supported": True,
+                    "types": {"enabled": {"supported": True}, "adaptive": {"supported": False}},
+                },
+            },
+            "max_input_tokens": 200000,
+            "max_tokens": 64000,
         }
     ],
     "has_more": False,
@@ -224,9 +252,15 @@ class TestAnthropicClient:
             assert claude.type == "model"
             assert claude.display_name == "Claude Sonnet 4.5"
             assert claude.created_at.isoformat() == "2025-09-29T00:00:00+00:00"
+            assert claude.max_input_tokens == 200000
+            assert claude.max_tokens == 64000
+            assert claude.capabilities.thinking.types.enabled.supported is True
+            assert claude.capabilities.thinking.types.adaptive.supported is False
             gpt = client.models.retrieve("gpt-4o")
             assert gpt.display_name == "gpt-4o", "an unknown display_name falls back to the ID"
             assert gpt.created_at.isoformat() == "2024-05-10T18:50:49+00:00", "OpenAI created maps to created_at"
+            assert gpt.capabilities is None, "the Anthropic schema requires capabilities, null when unknown"
+            assert (gpt.max_input_tokens, gpt.max_tokens) == (None, None)
 
     def test_hidden_model_looks_unknown(self, anthropic_client):
         with anthropic_client("viewer") as client:

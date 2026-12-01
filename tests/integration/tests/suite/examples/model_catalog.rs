@@ -33,7 +33,18 @@ const VLLM_MODELS: &str = r#"{"object":"list","data":[
 
 /// Anthropic-shaped model list the `anthropic` upstream reports.
 const ANTHROPIC_MODELS: &str = r#"{"data":[
-    {"id":"claude-sonnet-4-5","type":"model","display_name":"Claude Sonnet 4.5","created_at":"2025-09-29T00:00:00Z"}],
+    {"id":"claude-sonnet-4-5","type":"model","display_name":"Claude Sonnet 4.5","created_at":"2025-09-29T00:00:00Z",
+     "capabilities":{
+       "batch":{"supported":true},
+       "citations":{"supported":true},
+       "code_execution":{"supported":false},
+       "context_management":{"supported":true,"clear_thinking_20251015":{"supported":true},"clear_tool_uses_20250919":{"supported":true},"compact_20260112":null},
+       "effort":{"supported":true,"low":{"supported":true},"medium":{"supported":true},"high":{"supported":true},"max":{"supported":false},"xhigh":null},
+       "image_input":{"supported":true},
+       "pdf_input":{"supported":true},
+       "structured_outputs":{"supported":true},
+       "thinking":{"supported":true,"types":{"enabled":{"supported":true},"adaptive":{"supported":false}}}},
+     "max_input_tokens":200000,"max_tokens":64000}],
     "has_more":false,"first_id":"claude-sonnet-4-5","last_id":"claude-sonnet-4-5"}"#;
 
 /// Credential the example's `model_discovery` chain injects for `openai`.
@@ -316,6 +327,24 @@ fn example_config_model_catalog_answers_anthropic_clients() {
     assert_eq!(claude["type"], "model");
     assert_eq!(claude["display_name"], "Claude Sonnet 4.5");
     assert_eq!(claude["created_at"], "2025-09-29T00:00:00Z");
+    assert_eq!(
+        claude["max_input_tokens"], 200_000,
+        "max_input_tokens comes from the upstream"
+    );
+    assert_eq!(claude["max_tokens"], 64_000, "max_tokens comes from the upstream");
+    assert_eq!(
+        claude["capabilities"]["thinking"]["types"]["enabled"]["supported"], true,
+        "capabilities are passed through"
+    );
+
+    let raw = harness.get_anthropic("/v1/models/gpt-4o", "viewer");
+    let gpt: Value = serde_json::from_str(&parse_body(&raw)).expect("model is JSON");
+    for field in ["capabilities", "max_input_tokens", "max_tokens"] {
+        assert!(
+            gpt.get(field).is_some_and(Value::is_null),
+            "the Anthropic schema requires {field} to be present and null when unknown"
+        );
+    }
 
     let hidden = harness.get_anthropic("/v1/models/llama-70b", "viewer");
     assert_eq!(parse_status(&hidden), 404);

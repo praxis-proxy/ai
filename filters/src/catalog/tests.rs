@@ -386,9 +386,13 @@ async fn anthropic_clients_get_anthropic_model_objects() {
             "type": "model",
             "display_name": "gpt-4o",
             "created_at": "1970-01-01T00:00:00Z",
+            "capabilities": null,
+            "max_input_tokens": null,
+            "max_tokens": null,
             "praxis": {"aliases": ["gpt4o"]},
         }),
-        "unknown display_name and created_at fall back to the ID and the epoch"
+        "unknown display_name and created_at fall back to the ID and the epoch; \
+         capabilities, max_input_tokens, and max_tokens are required and null"
     );
 
     let retrieved = respond(&filter, Client::Anthropic, "/v1/models/gpt4o").await;
@@ -698,12 +702,42 @@ fn anthropic_fixture_list() -> Value {
     json!({
         "data": [
             {"id": "claude-sonnet-4-5", "type": "model", "display_name": "Claude Sonnet 4.5",
-             "created_at": "2025-09-29T00:00:00Z"},
+             "created_at": "2025-09-29T00:00:00Z",
+             "capabilities": anthropic_capabilities(),
+             "max_input_tokens": 200_000_u64,
+             "max_tokens": 64_000_u64},
             {"id": "gpt-4o", "type": "model", "display_name": "Duplicate", "created_at": "2025-01-01T00:00:00Z"},
         ],
         "has_more": false,
         "first_id": "claude-sonnet-4-5",
         "last_id": "gpt-4o",
+    })
+}
+
+/// Capability details shaped like the pinned Anthropic schema.
+fn anthropic_capabilities() -> Value {
+    json!({
+        "batch": {"supported": true},
+        "citations": {"supported": true},
+        "code_execution": {"supported": false},
+        "context_management": {
+            "supported": true,
+            "clear_thinking_20251015": {"supported": true},
+            "clear_tool_uses_20250919": {"supported": true},
+            "compact_20260112": null,
+        },
+        "effort": {
+            "supported": true,
+            "low": {"supported": true},
+            "medium": {"supported": true},
+            "high": {"supported": true},
+            "max": {"supported": false},
+            "xhigh": null,
+        },
+        "image_input": {"supported": true},
+        "pdf_input": {"supported": true},
+        "structured_outputs": {"supported": true},
+        "thinking": {"supported": true, "types": {"enabled": {"supported": true}, "adaptive": {"supported": false}}},
     })
 }
 
@@ -770,6 +804,37 @@ async fn upstream_metadata_maps_into_both_formats() {
         claude.get("praxis").is_none(),
         "display_name is native in Anthropic format"
     );
+}
+
+#[tokio::test]
+async fn anthropic_capabilities_and_token_limits_are_preserved_or_null() {
+    let (_openai, _anthropic, filter) = overlay_fixture().await;
+    let body = body_json(&respond(&filter, Client::Anthropic, "/v1/models").await);
+
+    let claude = &body["data"][0];
+    assert_eq!(
+        claude["capabilities"],
+        anthropic_capabilities(),
+        "capabilities are passed through as the upstream reports them"
+    );
+    assert_eq!(claude["max_input_tokens"], 200_000);
+    assert_eq!(claude["max_tokens"], 64_000);
+
+    let gpt = &body["data"][1];
+    for field in ["capabilities", "max_input_tokens", "max_tokens"] {
+        assert!(
+            gpt.get(field).is_some_and(Value::is_null),
+            "the Anthropic schema requires {field} to be present and null when unknown"
+        );
+    }
+
+    let openai = alice_list(&filter).await;
+    for field in ["capabilities", "max_input_tokens", "max_tokens"] {
+        assert!(
+            openai["data"][3].get(field).is_none(),
+            "OpenAI model objects have no {field} field, and optional metadata is omitted"
+        );
+    }
 }
 
 #[tokio::test]
