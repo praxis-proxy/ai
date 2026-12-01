@@ -172,3 +172,19 @@ against individual requests, 768-dimensional finite vectors, token usage, and
 unknown-model handling. The workflow records the image and model revision in
 its summary and publishes JUnit results. Release qualification lists the
 latest eligible run for the release commit.
+
+### Embeddings limits and errors
+
+| Upstream | Live batch evidence | Limits for the tested configuration |
+| --- | --- | --- |
+| Official OpenAI | Two ordered inputs, 64 requested dimensions, and usage with `text-embedding-3-small` | Up to 2,048 input items, 8,192 tokens per input, and 300,000 tokens summed per request. [OpenAI API reference](https://developers.openai.com/api/reference/resources/embeddings/methods/create) |
+| vLLM CPU | Two ordered inputs checked against single-input requests, 768 dimensions, and usage with Granite Embedding 125M English | The workflow serves the model with a 512-token context limit. Batch capacity depends on the vLLM deployment. [Workflow](../../.github/workflows/vllm-embeddings.yaml) |
+| Azure OpenAI | Two ordered inputs, 64 requested dimensions, and usage through Azure's v1 endpoint | Up to 2,048 input items, 8,192 tokens per input, and 300,000 tokens summed per request for the documented embedding models. [Azure guidance](https://learn.microsoft.com/en-us/azure/foundry/openai/how-to/embeddings) |
+
+The live checks use small batches. The published limits above guide client
+batch sizing. Praxis forwards the body on these routes, with a path rewrite
+for Azure. A controlled integration test checks upstream responses for
+invalid input, an oversized batch, invalid dimensions, rate limiting, and
+service unavailability. Both route shapes preserve HTTP status and the
+error body, including `Retry-After` on HTTP 429. The test uses synthetic
+errors so it can run without provider quotas or credentials.

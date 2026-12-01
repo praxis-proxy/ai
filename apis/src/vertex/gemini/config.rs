@@ -7,6 +7,8 @@
 use praxis_filter::{FilterError, builtins::http::payload_processing::config_validation::validate_max_body_bytes};
 use serde::Deserialize;
 
+use super::lossy_feature::LossyFeature;
+
 // -----------------------------------------------------------------------------
 // Constants
 // -----------------------------------------------------------------------------
@@ -49,6 +51,10 @@ pub(crate) struct VertexGeminiConfig {
     /// GCP region for the Vertex AI endpoint path.
     #[serde(default = "default_region")]
     pub region: String,
+
+    /// Explicit exceptions for features that cannot be translated faithfully.
+    #[serde(default)]
+    pub allow_lossy_features: Vec<LossyFeature>,
 
     /// Maximum body size in bytes for `StreamBuffer` mode.
     #[serde(default = "default_max_body_bytes")]

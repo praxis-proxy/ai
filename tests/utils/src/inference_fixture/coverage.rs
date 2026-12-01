@@ -1308,6 +1308,7 @@ mod tests {
                 vec!["openai_chat_completions_to_azureai_chat_completions"],
                 vec!["openai_chat_completions_to_azureai_chat_completions"],
                 vec!["openai_chat_completions_to_vertexai_gemini"],
+                vec!["openai_chat_completions_to_vertexai_gemini"],
                 vec!["chat_completions_to_bedrock_converse"],
                 vec!["messages_to_chat_completions"],
                 vec!["openai_responses_to_chat_completions"],
@@ -1455,9 +1456,10 @@ mod tests {
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
             ]
         );
-        assert_eq!(report.features_total, 107, "manifest feature inventory count");
+        assert_eq!(report.features_total, 108, "manifest feature inventory count");
         assert_eq!(report.scenarios_total, 83, "manifest scenario inventory count");
         assert_eq!(report.recordings_total, 88, "manifest recording inventory count");
         assert_eq!(
@@ -1548,7 +1550,7 @@ mod tests {
                 "vertex/thought-usage",
             ]
         );
-        assert_eq!(manifest.features.len(), 107, "manifest must declare every feature");
+        assert_eq!(manifest.features.len(), 108, "manifest must declare every feature");
         assert_eq!(manifest.version, 1);
         assert_eq!(
             manifest
@@ -1904,6 +1906,10 @@ mod tests {
                 ),
                 (
                     &"vertex.gemini.request.invalid_content".to_owned(),
+                    &vec!["vertex/invalid-content".to_owned()]
+                ),
+                (
+                    &"vertex.gemini.request.strict_json_schema".to_owned(),
                     &vec!["vertex/invalid-content".to_owned()]
                 ),
                 (

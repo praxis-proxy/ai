@@ -260,7 +260,8 @@ impl McpSessionClient {
             Box::pin(transport.send_streaming_post(path, message, None, callout.forwarded_headers.clone(), &signal))
                 .await
                 .map_err(classify)?;
-        let (response, body, session_id) = accept_initialize_head(response, body).await?;
+        let (response, body, session_id) =
+            accept_initialize_head_past_deadline(response, body, callout.deadline).await?;
         if let Some(session_id) = session_id.as_ref() {
             // A cheap `Bytes` handle, kept so a failed handshake can end it.
             let _first = issued.set(session_id.clone());
@@ -670,6 +671,17 @@ async fn accept_initialize_head(
             Err(error)
         },
     }
+}
+
+/// Accept the initialize head, mapping a deadline `504` to [`McpSessionError::Timeout`].
+async fn accept_initialize_head_past_deadline(
+    response: SubResponse,
+    body: Option<Box<dyn StreamingResponseBody>>,
+    deadline: Instant,
+) -> Result<(SubResponse, Option<Box<dyn StreamingResponseBody>>, Option<HeaderValue>), McpSessionError> {
+    accept_initialize_head(response, body)
+        .await
+        .map_err(|error| past_deadline(error, deadline))
 }
 
 /// Read the JSON-RPC reply to `initialize` from a success response, within

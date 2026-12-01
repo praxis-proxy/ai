@@ -425,6 +425,9 @@ jobs:
       - name: Run Azure OpenAI Python SDK tests
         run: uv run tests/integration/sdk/openai/test_azure_chat_completions.py -s
 
+      - name: Verify Azure and Vertex gateway access controls
+        run: uv run --script tests/integration/sdk/openai/test_cloud_gateway_access.py
+
   # ----------------------------------------------------------------------------
   # Decisions pass-through and Models classification (local SDK backends)
   # ----------------------------------------------------------------------------

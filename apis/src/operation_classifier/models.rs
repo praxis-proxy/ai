@@ -44,6 +44,12 @@ const fn model_operations(
     ]
 }
 
+/// Specs consulted by the Models classifier for both client protocols.
+#[cfg(test)]
+pub(super) fn operation_specs() -> [&'static [OperationSpec]; 2] {
+    [&OPENAI_MODELS, &ANTHROPIC_MODELS]
+}
+
 /// Match an HTTP Models operation using the client protocol signal.
 pub(super) fn classify(method: &str, path: &str, headers: &HeaderMap) -> Option<AiOperationMatch> {
     let operations = if headers.contains_key("anthropic-version") {

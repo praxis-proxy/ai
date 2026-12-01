@@ -30,6 +30,7 @@ pub mod hash;
 mod history_allocation_tests;
 pub mod http_hop;
 pub mod json_body;
+mod lossy_translation;
 #[cfg(feature = "mcp-client")]
 #[cfg_attr(
     not(feature = "mcp"),
