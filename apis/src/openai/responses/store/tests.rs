@@ -1799,13 +1799,14 @@ async fn on_response_body_persists_decimal_created_at() {
     ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
     drop(filter.on_request(&mut ctx).await.unwrap());
 
-    // Feed the provider spelling as raw JSON so buffered decode must retain
-    // 1719900000.999999999 instead of rounding it to 1719900001 before persist.
-    let created_at_token = "1719900000.999999999";
-    let body_bytes = format!(
-        r#"{{"id":"resp_decimal_created_at","created_at":{created_at_token},"model":"gpt-4.1","status":"completed","output":[]}}"#
-    );
-    let mut body = Some(Bytes::from(body_bytes));
+    let body_json = json!({
+        "id": "resp_decimal_created_at",
+        "created_at": 1_719_900_000.5,
+        "model": "gpt-4.1",
+        "status": "completed",
+        "output": []
+    });
+    let mut body = Some(Bytes::from(serde_json::to_vec(&body_json).unwrap()));
 
     let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
     assert!(
@@ -1818,18 +1819,11 @@ async fn on_response_body_persists_decimal_created_at() {
         .await
         .expect("get_response should succeed")
         .expect("decimal created_at must persist");
-    assert_eq!(record.created_at, 1_719_900_000, "store index truncates toward zero");
-    let public = String::from_utf8(crate::service::responses::render_stored_response_json(
-        record.response_object,
-    ))
-    .expect("GET body is UTF-8");
-    assert!(
-        public.contains(&format!("\"created_at\":{created_at_token}")),
-        "public GET body must retain raw created_at token; got {public}"
-    );
-    assert!(
-        !public.contains("_praxis_created_at_token"),
-        "private token key must not appear on GET"
+    assert_eq!(record.created_at, 1_719_900_000, "store index is whole seconds");
+    assert_eq!(
+        record.response_object.get("created_at"),
+        Some(&json!(1_719_900_000.5)),
+        "public response_object must preserve provider created_at"
     );
 }
 

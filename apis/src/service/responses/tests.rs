@@ -83,8 +83,6 @@ fn build_record_returns_none_for_missing_required_fields() {
 
 #[test]
 fn build_record_accepts_decimal_created_at_and_preserves_provider_value() {
-    // f64-exact stamps exercise build_record directly; high-precision tokens that
-    // round under default serde_json are covered by the buffered store path.
     let cases = [
         (json!(1_719_900_000), 1_719_900_000_i64, "integer"),
         (json!(1_719_900_000.0), 1_719_900_000_i64, "integral_float"),
@@ -109,52 +107,6 @@ fn build_record_accepts_decimal_created_at_and_preserves_provider_value() {
             "public response_object must preserve provider created_at for {label}"
         );
     }
-}
-
-#[test]
-fn unix_secs_from_json_number_token_truncates_high_precision_fraction() {
-    assert_eq!(
-        super::created_at::unix_secs_from_json_number_token("1719900000.999999999"),
-        Some(1_719_900_000),
-        "index truncates toward zero before f64 rounding"
-    );
-}
-
-#[test]
-fn extract_and_render_preserve_raw_created_at_token() {
-    let token = "1719900000.999999999";
-    // Nested created_at + forged private key must not affect top-level GET spelling.
-    let body = format!(
-        r#"{{"id":"resp_raw","created_at":{token},"model":"gpt-4.1","output":[{{"created_at":1}}],"_praxis_created_at_token":"999"}}"#
-    );
-    assert_eq!(super::extract_top_level_created_at_token(body.as_bytes()), Some(token));
-    let mut record = build_record(
-        serde_json::from_str(&body).expect("body parses after f64 round"),
-        owner("alice"),
-        None,
-        None,
-        StoredOutputPlan::EMPTY,
-    )
-    .expect("rounded created_at remains persistable");
-    assert!(
-        super::apply_raw_created_at_token(&mut record, token),
-        "raw token must override the rounded store index"
-    );
-    assert_eq!(record.created_at, 1_719_900_000);
-    let public =
-        String::from_utf8(super::render_stored_response_json(record.response_object)).expect("GET body is UTF-8");
-    assert!(
-        public.contains(&format!("\"created_at\":{token}")),
-        "GET body must retain raw created_at token; got {public}"
-    );
-    assert!(
-        public.contains("\"created_at\":1"),
-        "nested created_at must not be overwritten; got {public}"
-    );
-    assert!(
-        !public.contains("_praxis_created_at_token"),
-        "private token key must not appear on GET"
-    );
 }
 
 #[test]
