@@ -11,11 +11,12 @@
 use std::{borrow::Cow, sync::Arc};
 
 use async_trait::async_trait;
+use praxis_ai_store::FilesBackend;
 use praxis_filter::{FilterAction, FilterError, HttpFilter, HttpFilterContext, TerminalResponse, parse_filter_config};
 use tracing::{debug, warn};
 
 use super::{
-    FileList, FileService, FileServiceError,
+    DefaultFileService, FILES_BACKEND_NAME, FileList, FileService, FileServiceError,
     config::{FILES_FILTER_NAME, FilesConfig, validate_config},
     contracts::{DeleteFileResponse, ListFilesResponse, OpenAiFile},
     handlers,
@@ -66,11 +67,7 @@ use crate::{
 ///     #           require_certificate_authentication, allow_private_database_url
 /// ```
 #[derive(Default)]
-pub struct OpenaiFilesFilter {
-    /// Service answering the local operations; `None` until a catalog is
-    /// provisioned, which yields a 503.
-    service: Option<Arc<dyn FileService>>,
-}
+pub struct OpenaiFilesFilter;
 
 impl OpenaiFilesFilter {
     /// Create a filter from parsed YAML config.
@@ -81,25 +78,14 @@ impl OpenaiFilesFilter {
     pub fn from_config(config: &serde_yaml::Value) -> Result<Box<dyn HttpFilter>, FilterError> {
         let config: FilesConfig = parse_filter_config(FILES_FILTER_NAME, config)?;
         validate_config(&config)?;
-        Ok(Box::new(Self::default()))
-    }
-
-    /// Create a filter that answers from `service`.
-    #[cfg(test)]
-    pub(crate) fn with_service(service: Arc<dyn FileService>) -> Self {
-        Self { service: Some(service) }
-    }
-
-    /// Resolve the service for this request.
-    fn resolve_service(&self, _ctx: &HttpFilterContext<'_>) -> Option<Arc<dyn FileService>> {
-        self.service.clone()
+        Ok(Box::new(Self))
     }
 }
 
 #[async_trait]
 impl HttpFilter for OpenaiFilesFilter {
     fn name(&self) -> &'static str {
-        FILES_FILTER_NAME
+        "openai_files"
     }
 
     async fn on_request(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
@@ -118,12 +104,22 @@ impl HttpFilter for OpenaiFilesFilter {
             Ok(owner) => owner,
             Err(action) => return Ok(action),
         };
-        let Some(service) = self.resolve_service(ctx) else {
+        let query = ctx.request.uri.query();
+        let Some(files) = provisioned_backend(ctx) else {
             warn!(operation = ?operation, status = 503_u16, "files service unavailable");
             return terminal(handlers::unavailable_response());
         };
-        serve(service.as_ref(), owner, &route, ctx.request.uri.query()).await
+        // Built per request, not cached: the backend is provisioned after the
+        // filter is built and changes on reload. Costs `Arc` clones only.
+        serve(&DefaultFileService::new(files.catalog, None), owner, &route, query).await
     }
+}
+
+/// The files backend provisioned for this request's listener, if any.
+fn provisioned_backend(ctx: &HttpFilterContext<'_>) -> Option<FilesBackend> {
+    ctx.extensions
+        .get::<ResponseStoreRegistry>()
+        .and_then(|registry| registry.files(FILES_BACKEND_NAME))
 }
 
 // -----------------------------------------------------------------------------
@@ -266,17 +262,19 @@ const fn client_error_code(error: &FileServiceError) -> Option<&'static str> {
     reason = "tests"
 )]
 mod tests {
+    use std::{sync::Arc, time::Duration};
+
     use http::Method;
-    use praxis_ai_store::CatalogError;
+    use praxis_ai_store::{
+        BackendHandle, CatalogError, CleanupClaim, FileCatalog, FileCompletion, FileListQuery, FileRecord,
+        FileRecordPage, FilesBackend, NewFile, StoreRegistry, StoredFile, memory::InMemoryStore,
+    };
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::{
-        openai::files::{FileDownload, FileInfo, FilePage, FilePurpose, FileUploadSession},
-        test_utils::{capture_log_output, make_filter_context, make_request},
-    };
+    use crate::test_utils::{capture_log_output, make_filter_context, make_request};
 
-    /// What the fake service returns for retrieve, list and delete.
+    /// What the fake catalog returns for retrieve, list and delete.
     #[derive(Clone, Copy)]
     enum Outcome {
         Found,
@@ -286,21 +284,23 @@ mod tests {
         CatalogDown,
     }
 
-    struct FakeService(Outcome);
+    /// A catalog that answers retrieve, list and delete per [`Outcome`].
+    struct FakeCatalog(Outcome);
 
-    fn info(filename: &str) -> FileInfo {
-        FileInfo {
+    fn record() -> FileRecord {
+        FileRecord {
             id: "file_1".to_owned(),
             bytes: 3,
             created_at: 10,
             expires_at: None,
-            filename: filename.to_owned(),
-            purpose: FilePurpose::Assistants,
+            filename: "marker-filename".to_owned(),
+            purpose: "assistants".to_owned(),
         }
     }
 
-    impl FakeService {
-        fn outcome<T>(&self, found: T) -> Result<T, FileServiceError> {
+    impl FakeCatalog {
+        /// The catalog failure this outcome stands for, if any.
+        fn failure(&self) -> Result<(), CatalogError> {
             match self.0 {
                 Outcome::Found => Ok(found),
                 Outcome::Missing => Err(FileServiceError::NotFound),
@@ -312,49 +312,112 @@ mod tests {
     }
 
     #[async_trait]
-    impl FileService for FakeService {
-        async fn begin_upload(
-            &self,
-            _owner: &StateOwner,
-            _filename: String,
-            _size_hint: Option<u64>,
-        ) -> Result<Box<dyn FileUploadSession + 'static>, FileServiceError> {
+    impl FileCatalog for FakeCatalog {
+        async fn create_pending(&self, _file: &NewFile) -> Result<u64, CatalogError> {
             unimplemented!()
         }
 
-        async fn retrieve(&self, _owner: &StateOwner, _id: &str) -> Result<FileInfo, FileServiceError> {
-            self.outcome(info("marker-filename"))
+        async fn complete_upload(
+            &self,
+            _owner: &StateOwner,
+            _id: &str,
+            _completion: FileCompletion,
+        ) -> Result<FileRecord, CatalogError> {
+            unimplemented!()
         }
 
-        async fn list(&self, _owner: &StateOwner, _options: &FileList) -> Result<FilePage, FileServiceError> {
-            self.outcome(FilePage {
-                data: vec![info("marker-filename")],
+        async fn fail_upload(&self, _owner: &StateOwner, _id: &str) -> Result<(), CatalogError> {
+            unimplemented!()
+        }
+
+        async fn get_ready(&self, _owner: &StateOwner, _id: &str) -> Result<Option<StoredFile>, CatalogError> {
+            self.failure()?;
+            Ok(matches!(self.0, Outcome::Found).then(|| StoredFile {
+                record: record(),
+                storage_key: "key".to_owned(),
+            }))
+        }
+
+        async fn list_ready(
+            &self,
+            _owner: &StateOwner,
+            _query: &FileListQuery,
+        ) -> Result<FileRecordPage, CatalogError> {
+            self.failure()?;
+            Ok(FileRecordPage {
+                data: if matches!(self.0, Outcome::Found) {
+                    vec![record()]
+                } else {
+                    Vec::new()
+                },
                 has_more: false,
             })
         }
 
-        async fn content(&self, _owner: &StateOwner, _id: &str) -> Result<FileDownload, FileServiceError> {
+        async fn mark_for_deletion(&self, _owner: &StateOwner, _id: &str) -> Result<bool, CatalogError> {
+            self.failure()?;
+            Ok(matches!(self.0, Outcome::Found))
+        }
+
+        async fn mark_expired_for_deletion(&self, _limit: u32) -> Result<u32, CatalogError> {
             unimplemented!()
         }
 
-        async fn delete(&self, _owner: &StateOwner, _id: &str) -> Result<(), FileServiceError> {
-            self.outcome(())
+        async fn fail_abandoned_uploads(&self, _after: Duration, _limit: u32) -> Result<u32, CatalogError> {
+            unimplemented!()
+        }
+
+        async fn claim_cleanup(&self, _lease: Duration, _limit: u32) -> Result<Vec<CleanupClaim>, CatalogError> {
+            unimplemented!()
+        }
+
+        async fn complete_cleanup(&self, _claim: &CleanupClaim) -> Result<bool, CatalogError> {
+            unimplemented!()
         }
     }
 
-    fn filter(outcome: Outcome) -> OpenaiFilesFilter {
-        OpenaiFilesFilter::with_service(Arc::new(FakeService(outcome)))
+    fn register(handle: BackendHandle) -> StoreRegistry {
+        let registry = StoreRegistry::new();
+        registry
+            .register_handle(&Arc::from(FILES_BACKEND_NAME), handle)
+            .unwrap();
+        registry
     }
 
-    /// Run the filter; `owned` installs a trusted owner first.
-    async fn run(filter: &OpenaiFilesFilter, method: Method, uri: &str, owned: bool) -> FilterAction {
+    /// A registry holding a files backend whose catalog answers per `outcome`.
+    fn registry(outcome: Outcome) -> StoreRegistry {
+        register(BackendHandle::files(FilesBackend {
+            catalog: Arc::new(FakeCatalog(outcome)),
+        }))
+    }
+
+    /// Run the filter against `registry`; `owned` installs a trusted owner first.
+    async fn run(registry: &StoreRegistry, method: Method, uri: &str, owned: bool) -> FilterAction {
+        run_with(Some(registry), method, uri, owned).await
+    }
+
+    /// Like [`run`], with no registry at all when `registry` is `None`.
+    async fn run_with(registry: Option<&StoreRegistry>, method: Method, uri: &str, owned: bool) -> FilterAction {
         let request = make_request(method, uri);
         let mut ctx = make_filter_context(&request);
         if owned {
             ctx.extensions
                 .insert(StateOwner::from_trusted_parts("tenant", "issuer", "subject").unwrap());
         }
-        filter.on_request(&mut ctx).await.unwrap()
+        if let Some(registry) = registry {
+            ctx.extensions.insert(ResponseStoreRegistry::from(registry.clone()));
+        }
+        OpenaiFilesFilter.on_request(&mut ctx).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn missing_or_wrong_kind_backend_is_503() {
+        let wrong_kind = register(BackendHandle::persisted_state(Arc::new(InMemoryStore::new())));
+        for registry in [Some(&StoreRegistry::new()), Some(&wrong_kind), None] {
+            let (status, body) = terminal_parts(run_with(registry, Method::GET, "/v1/files", true).await);
+            assert_eq!(status, 503);
+            assert_eq!(body["error"]["type"], "server_error");
+        }
     }
 
     fn terminal_parts(action: FilterAction) -> (u16, Value) {
@@ -369,12 +432,14 @@ mod tests {
 
     #[tokio::test]
     async fn retrieve_and_list_are_served_locally() {
-        let (status, body) = terminal_parts(run(&filter(Outcome::Found), Method::GET, "/v1/files/file_1", true).await);
+        let (status, body) =
+            terminal_parts(run(&registry(Outcome::Found), Method::GET, "/v1/files/file_1", true).await);
         assert_eq!(status, 200);
         assert_eq!(body["id"], "file_1");
         assert_eq!(body["status"], "processed");
 
-        let (status, body) = terminal_parts(run(&filter(Outcome::Found), Method::GET, "/v1/files?limit=5", true).await);
+        let (status, body) =
+            terminal_parts(run(&registry(Outcome::Found), Method::GET, "/v1/files?limit=5", true).await);
         assert_eq!(status, 200);
         assert_eq!(body["object"], "list");
         assert_eq!(body["first_id"], "file_1");
@@ -384,7 +449,7 @@ mod tests {
     #[tokio::test]
     async fn delete_is_served_locally() {
         let (status, body) =
-            terminal_parts(run(&filter(Outcome::Found), Method::DELETE, "/v1/files/file_1", true).await);
+            terminal_parts(run(&registry(Outcome::Found), Method::DELETE, "/v1/files/file_1", true).await);
         assert_eq!(status, 200);
         assert_eq!(body, json!({"id": "file_1", "object": "file", "deleted": true}));
     }
@@ -396,7 +461,7 @@ mod tests {
             (Method::GET, "/v1/files/file_1"),
             (Method::DELETE, "/v1/files/file_1"),
         ] {
-            let action = run(&filter(Outcome::Found), method.clone(), uri, false).await;
+            let action = run(&registry(Outcome::Found), method.clone(), uri, false).await;
             let FilterAction::Reject(rejection) = action else {
                 panic!("expected a rejection for {method} {uri}");
             };
@@ -445,7 +510,7 @@ mod tests {
     /// Assert the status and error type of a failed request, and that no
     /// backend error text reaches the body.
     async fn assert_error(outcome: Outcome, method: Method, uri: &str, expected: u16, error_type: &str) {
-        let (status, body) = terminal_parts(run(&filter(outcome), method.clone(), uri, true).await);
+        let (status, body) = terminal_parts(run(&registry(outcome), method.clone(), uri, true).await);
         assert_eq!(status, expected, "{method} {uri}");
         assert_eq!(body["error"]["type"], error_type);
         assert!(!body.to_string().contains("secret-dsn"));
@@ -455,7 +520,7 @@ mod tests {
     async fn invalid_limit_is_400_naming_the_field() {
         for query in ["limit=0", "limit=10001"] {
             let uri = format!("/v1/files?{query}");
-            let (status, body) = terminal_parts(run(&filter(Outcome::Found), Method::GET, &uri, true).await);
+            let (status, body) = terminal_parts(run(&registry(Outcome::Found), Method::GET, &uri, true).await);
             assert_eq!(status, 400);
             assert_eq!(body["error"]["param"], json!("limit"));
         }
@@ -464,7 +529,7 @@ mod tests {
     #[tokio::test]
     async fn delete_not_found_names_the_file() {
         let (_status, body) =
-            terminal_parts(run(&filter(Outcome::Missing), Method::DELETE, "/v1/files/file_9", true).await);
+            terminal_parts(run(&registry(Outcome::Missing), Method::DELETE, "/v1/files/file_9", true).await);
         assert_eq!(
             body,
             json!({"error": {"code": null, "message": "No such File object: file_9",
@@ -494,7 +559,7 @@ mod tests {
     #[tokio::test]
     async fn unprovisioned_catalog_is_503() {
         for (method, uri) in [(Method::GET, "/v1/files"), (Method::DELETE, "/v1/files/file_1")] {
-            let (status, body) = terminal_parts(run(&OpenaiFilesFilter::default(), method.clone(), uri, true).await);
+            let (status, body) = terminal_parts(run_with(None, method.clone(), uri, true).await);
             assert_eq!(status, 503, "{method} {uri}");
             assert_eq!(body["error"]["type"], "server_error");
         }
@@ -502,7 +567,7 @@ mod tests {
 
     #[tokio::test]
     async fn other_requests_continue_to_the_pipeline() {
-        let filter = filter(Outcome::Found);
+        let registry = registry(Outcome::Found);
         for (method, uri) in [
             (Method::POST, "/v1/files"),
             (Method::GET, "/v1/files/file_1/content"),
@@ -510,7 +575,7 @@ mod tests {
             (Method::POST, "/v1/responses"),
         ] {
             // Owner-less on purpose: passthrough must not demand one.
-            let action = run(&filter, method.clone(), uri, false).await;
+            let action = run(&registry, method.clone(), uri, false).await;
             assert!(matches!(action, FilterAction::Continue), "{method} {uri}");
         }
     }
@@ -532,7 +597,7 @@ mod tests {
                         (Outcome::Missing, Method::DELETE, "/v1/files/marker-id"),
                         (Outcome::CatalogDown, Method::DELETE, "/v1/files/marker-id"),
                     ] {
-                        drop(run(&filter(outcome), method, uri, true).await);
+                        drop(run(&registry(outcome), method, uri, true).await);
                     }
                 });
         });
