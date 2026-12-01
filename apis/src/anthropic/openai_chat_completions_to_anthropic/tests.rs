@@ -421,6 +421,7 @@ fn rejects_overflowed_cached_input_usage() {
     assert!(
         response::translate_response(body.as_bytes(), "client-model")
             .unwrap_err()
+            .to_string()
             .contains("overflow")
     );
 }
@@ -453,7 +454,9 @@ fn maps_refusal_stop_reason_to_content_filter() {
     assert_eq!(translated["choices"][0]["finish_reason"], "content_filter");
     let unsupported = br#"{"type":"message","id":"msg_future","role":"assistant","model":"claude","content":[],"stop_reason":"future_reason","usage":{"input_tokens":4,"output_tokens":0}}"#;
     assert_eq!(
-        response::translate_response(unsupported, "client-model").unwrap_err(),
+        response::translate_response(unsupported, "client-model")
+            .unwrap_err()
+            .to_string(),
         "unsupported Anthropic stop_reason \"future_reason\""
     );
 }
@@ -864,8 +867,22 @@ async fn split_response_limit_is_enforced_after_a_larger_request_limit_accepts()
 }
 
 #[tokio::test]
-#[expect(clippy::panic, reason = "tests assert that invalid provider JSON is rejected")]
-async fn rejects_invalid_provider_json_with_a_downstream_502() {
+async fn rejects_invalid_provider_responses_with_a_bounded_log_category() {
+    for (provider_body, category) in [
+        (br#"{"unexpected_provider_marker": invalid}"#.as_slice(), "invalid_json"),
+        (
+            br#"{"type":"message","role":"assistant","id":"msg","content":[{"type":"unexpected_provider_marker"}]}"#
+                .as_slice(),
+            "invalid_content",
+        ),
+    ] {
+        assert_invalid_provider_response(provider_body, category).await;
+    }
+}
+
+/// Check the client rejection and operator diagnostic for an invalid response.
+#[expect(clippy::panic, reason = "tests assert that invalid provider responses are rejected")]
+async fn assert_invalid_provider_response(provider_body: &'static [u8], category: &str) {
     let config: serde_yaml::Value = serde_yaml::from_str("{}").unwrap();
     let filter = OpenaiChatCompletionsToAnthropicFilter::from_config(&config).unwrap();
     let request = crate::test_utils::make_request(http::Method::POST, "/v1/chat/completions");
@@ -884,10 +901,18 @@ async fn rejects_invalid_provider_json_with_a_downstream_502() {
         FilterAction::Continue
     ));
 
-    let mut invalid_json = Some(Bytes::from_static(b"{not-json"));
-    let action = filter.on_response_body(&mut ctx, &mut invalid_json, true).unwrap();
-    let FilterAction::Reject(rejection) = action else {
-        panic!("invalid provider JSON must produce a downstream 502");
+    let mut invalid_response = Some(Bytes::from_static(provider_body));
+    let mut action = None;
+    let logs = crate::test_utils::capture_log_output(|| {
+        action = Some(filter.on_response_body(&mut ctx, &mut invalid_response, true).unwrap());
+    });
+    assert!(logs.contains(category), "{logs}");
+    assert!(
+        !logs.contains("unexpected_provider_marker"),
+        "provider content reached logs"
+    );
+    let FilterAction::Reject(rejection) = action.unwrap() else {
+        panic!("invalid provider response must produce a downstream 502");
     };
     assert_eq!(rejection.status, StatusCode::BAD_GATEWAY);
     let body: Value = serde_json::from_slice(rejection.body.as_deref().unwrap()).unwrap();
@@ -899,7 +924,7 @@ async fn rejects_invalid_provider_json_with_a_downstream_502() {
             .contains("check the upstream response format")
     );
     assert_eq!(
-        invalid_json,
+        invalid_response,
         Some(Bytes::new()),
         "invalid provider bytes must not reach the client"
     );

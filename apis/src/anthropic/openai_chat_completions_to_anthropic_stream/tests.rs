@@ -253,6 +253,43 @@ async fn partial_record_limit_fails_closed_with_terminal_error() {
     assert_eq!(trailing, Some(Bytes::new()));
 }
 
+#[tokio::test]
+async fn tool_block_limit_describes_the_upstream_response() {
+    let filter = filter("max_tool_blocks: 1");
+    let request = crate::test_utils::make_request(http::Method::POST, "/v1/chat/completions");
+    let mut response = sse_response();
+    let mut ctx = crate::test_utils::make_filter_context(&request);
+    arm(&mut ctx, false);
+    ctx.response_header = Some(&mut response);
+    assert!(matches!(
+        filter.on_response(&mut ctx).await.unwrap(),
+        FilterAction::Continue
+    ));
+
+    let mut body = Some(Bytes::from_static(
+        concat!(
+            "event: message_start\n",
+            r#"data: {"message":{"id":"msg_1","usage":{"input_tokens":3}}}"#,
+            "\n\n",
+            "event: content_block_start\n",
+            r#"data: {"index":0,"content_block":{"type":"tool_use","id":"first","name":"lookup"}}"#,
+            "\n\n",
+            "event: content_block_start\n",
+            r#"data: {"index":1,"content_block":{"type":"tool_use","id":"second","name":"lookup"}}"#,
+            "\n\n",
+        )
+        .as_bytes(),
+    ));
+    assert!(matches!(
+        filter.on_response_body(&mut ctx, &mut body, true).unwrap(),
+        FilterAction::Continue
+    ));
+    let output = std::str::from_utf8(body.as_ref().unwrap()).unwrap();
+    assert!(output.contains("upstream Anthropic response exceeded the streaming tool-block limit"));
+    assert!(output.contains("Ask your platform administrator to increase the streaming tool-call limit"));
+    assert!(output.contains("data: [DONE]"));
+}
+
 fn filter(yaml: &str) -> Box<dyn HttpFilter> {
     let config: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
     OpenaiChatCompletionsToAnthropicStreamFilter::from_config(&config).unwrap()

@@ -3,7 +3,12 @@
 
 //! Functional tests for Azure OpenAI translation example config.
 
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    io::{ErrorKind, Read as _, Write as _},
+    net::TcpStream,
+    time::Duration,
+};
 
 use praxis_test_utils::{
     Backend, StatefulCapturingBackend, free_port, http_send, json_post, parse_body, parse_header, parse_status,
@@ -279,16 +284,35 @@ fn azure_translation_sse_failure_after_headers_aborts_the_stream() {
         format!("data: {}\n\n", "x".repeat(1_048_576)),
     ])
     .header("content-type", "text/event-stream")
-    .chunk_delay(std::time::Duration::from_millis(100))
+    .chunk_delay(Duration::from_millis(100))
     .start_with_shutdown();
     let proxy = azure_proxy(backend.port());
 
     let body = r#"{"messages":[{"role":"user","content":"hi"}],"stream":true}"#;
-    let raw = http_send(proxy.addr(), &json_post("/v1/chat/completions", body));
+    let raw = read_until_disconnect(proxy.addr(), &json_post("/v1/chat/completions", body));
 
     assert_eq!(parse_status(&raw), 200, "{raw}");
     let response = parse_body(&raw);
     assert!(response.contains(r#""content":"partial""#), "{raw}");
     assert!(!response.contains("SSE parse error"), "{raw}");
+    // RFC 9112 §8 treats a chunked body without its final zero-sized chunk as incomplete.
+    assert_eq!(
+        parse_header(&raw, "transfer-encoding").as_deref(),
+        Some("chunked"),
+        "{raw}"
+    );
     assert!(!raw.ends_with("0\r\n\r\n"), "the chunked transfer must abort: {raw}");
+}
+
+
+/// Read an aborted response, failing on a timeout or unexpected transport error.
+fn read_until_disconnect(addr: &str, request: &str) -> String {
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut raw = String::new();
+    if let Err(error) = stream.read_to_string(&mut raw) {
+        assert_eq!(error.kind(), ErrorKind::ConnectionReset, "{error}: {raw}");
+    }
+    raw
 }

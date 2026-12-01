@@ -489,7 +489,7 @@ impl HttpFilter for OpenaiChatCompletionsToAnthropicStreamFilter {
             warn!(%error, "Anthropic SSE event could not be translated");
             let message = match error {
                 StreamTranslationError::ToolLimit => {
-                    "Anthropic tool block limit exceeded. Request fewer tool calls in `messages`, or ask your platform administrator to increase the streaming tool-call limit."
+                    "The upstream Anthropic response exceeded the streaming tool-block limit. Ask your platform administrator to increase the streaming tool-call limit."
                 },
                 StreamTranslationError::InvalidEvent(_) => {
                     "The Anthropic provider event could not be translated. Ask your platform administrator to check the upstream event format or route requests to a compatible backend."

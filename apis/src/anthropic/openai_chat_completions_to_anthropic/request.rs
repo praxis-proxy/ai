@@ -222,13 +222,15 @@ fn translate_messages(value: &Value) -> Result<(Vec<Value>, Option<String>), Str
             .get("role")
             .and_then(Value::as_str)
             .ok_or("each Chat Completions message requires a string role")?;
-        let allowed: &[&str] = match role {
-            "system" | "developer" | "user" => &["role", "content"],
-            "assistant" => &["role", "content", "tool_calls"],
-            "tool" => &["role", "content", "tool_call_id"],
-            _ => &[],
+        let allowed: Option<&[&str]> = match role {
+            "system" | "developer" | "user" => Some(&["role", "content"]),
+            "assistant" => Some(&["role", "content", "tool_calls"]),
+            "tool" => Some(&["role", "content", "tool_call_id"]),
+            _ => None,
         };
-        if let Some(field) = object.keys().find(|key| !allowed.contains(&key.as_str())) {
+        if let Some(allowed) = allowed
+            && let Some(field) = object.keys().find(|key| !allowed.contains(&key.as_str()))
+        {
             return Err(format!(
                 "unsupported Chat Completions message field {field:?} cannot be preserved by Anthropic Messages. Omit that field from the request."
             ));

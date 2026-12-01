@@ -945,7 +945,7 @@ fn emit_tool_block_start(
     let opened = get_tool_block_count(state);
     if opened >= max_tool_blocks {
         return Err(format!(
-            "Streaming tool call count exceeds the limit set by the platform administrator (maximum {max_tool_blocks}). Reduce the number of tool calls requested in `messages`, or ask your platform administrator to increase the streaming tool-call limit."
+            "Upstream streaming tool call count exceeds the limit set by the platform administrator (maximum {max_tool_blocks}). Ask your platform administrator to increase the streaming tool-call limit."
         )
         .into());
     }

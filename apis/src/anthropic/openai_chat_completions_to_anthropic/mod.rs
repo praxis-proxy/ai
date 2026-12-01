@@ -465,15 +465,20 @@ impl HttpFilter for OpenaiChatCompletionsToAnthropicFilter {
             response::translate_error(raw, status)
         } else {
             let client_model = ctx.filter_metadata.get(CLIENT_MODEL).unwrap_or("unknown");
-            let Ok(translated) = response::translate_response(raw, client_model) else {
-                warn!("Anthropic provider response translation failed");
-                return Ok(FilterAction::Reject(Self::openai_error_rejection(
-                    502,
-                    "server_error",
-                    "The Anthropic provider response could not be translated. Ask your platform administrator to check the upstream response format or route requests to a compatible backend.",
-                )));
-            };
-            translated
+            match response::translate_response(raw, client_model) {
+                Ok(translated) => translated,
+                Err(error) => {
+                    warn!(
+                        error_category = error.category(),
+                        "Anthropic provider response translation failed"
+                    );
+                    return Ok(FilterAction::Reject(Self::openai_error_rejection(
+                        502,
+                        "server_error",
+                        "The Anthropic provider response could not be translated. Ask your platform administrator to check the upstream response format or route requests to a compatible backend.",
+                    )));
+                },
+            }
         };
         *body = Some(Bytes::from(translated));
         Ok(FilterAction::Continue)
