@@ -161,17 +161,10 @@ const IMAGE_INPUT_REJECTION: &str = "Image content is not supported by the selec
 /// positions (Chat Completions represents them directly) and the backend
 /// decides whether to accept that ordering.
 ///
-/// Image input in message content follows the cluster the router selected. A
-/// request carrying an Anthropic `image` block in message content is
-/// translated only when the selected cluster declares `image` in
-/// `http.input_modalities`. Otherwise, including when the field is absent, the
-/// request is rejected with a 400 `invalid_request_error` before any backend
-/// call. Text requests do not depend on the declaration. `base64` sources
-/// become data URLs and `url` sources are forwarded unchanged for the backend
-/// to fetch; Praxis never fetches them. An image nested in `tool_result`
-/// content is rejected with a 400 whatever the cluster declares, because a
-/// Chat Completions tool message cannot carry it and moving it to a follow-up
-/// user message would lose its association with the tool result.
+/// Message `image` blocks are translated only when the selected cluster
+/// declares `image`, and images nested in `tool_result` content are always
+/// rejected; see
+/// [image input and cluster profiles](../../anthropic-messages.md#image-input-and-cluster-profiles).
 ///
 /// Translation ends the Anthropic wire contract, so the filter removes
 /// `anthropic-version` and both Anthropic credential forms (`x-api-key` from
@@ -1473,7 +1466,7 @@ mod tests {
             assert!(matches!(outcome, SelectedUpstreamBodyOutcome::Reject(_)));
         });
         assert!(
-            logs.contains("cluster=target"),
+            logs.contains(r#"cluster="target""#),
             "rejection should log the bounded cluster name: {logs}"
         );
         assert!(
