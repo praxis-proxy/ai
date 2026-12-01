@@ -49,6 +49,11 @@ filter_chains:
           - path_prefix: "/"
             cluster: backend
 
+      # provider: auto resolves its parser per request from the operation
+      # ai_operation classifies, so the classifier must run earlier in the
+      # chain; startup validation rejects the chain without it.
+      - filter: ai_operation
+
       # model_to_header promotes the request body's "model" field to the
       # X-Model request header and publishes it as model_to_header.model
       # metadata, so the praxis_ai_* token metrics emitted by token_count

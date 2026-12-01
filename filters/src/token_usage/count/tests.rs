@@ -1877,69 +1877,59 @@ async fn json_stream_buffer_released_fallback_beyond_limit_sets_overflow_status(
 // -----------------------------------------------------------------------------
 
 #[test]
-fn for_path_resolves_each_dialect() {
+fn for_classified_operation_resolves_each_dialect() {
     use ProviderKind::{Anthropic, Bedrock, BedrockInvokeModel, Google, OpenAi};
 
-    assert_eq!(ProviderKind::for_path("/v1/chat/completions"), Some(OpenAi));
-    assert_eq!(ProviderKind::for_path("/v1/completions"), Some(OpenAi));
-    assert_eq!(ProviderKind::for_path("/v1/responses"), Some(OpenAi));
     assert_eq!(
-        ProviderKind::for_path("/openai/deployments/my-deploy/chat/completions"),
-        Some(OpenAi),
-        "Azure exposes OpenAI paths with the OpenAI usage schema"
+        ProviderKind::for_classified_operation(&classified_match_for("/v1/responses")),
+        Some(OpenAi)
     );
-    assert_eq!(ProviderKind::for_path("/v1/messages"), Some(Anthropic));
     assert_eq!(
-        ProviderKind::for_path("/v1/models/gemini-pro:generateContent"),
+        ProviderKind::for_classified_operation(&classified_match_for("/v1/chat/completions")),
+        Some(OpenAi)
+    );
+    assert_eq!(
+        ProviderKind::for_classified_operation(&classified_match_for("/v1/messages")),
+        Some(Anthropic)
+    );
+    assert_eq!(
+        ProviderKind::for_classified_operation(&classified_match_for("/v1/models/gemini-pro:generateContent")),
         Some(Google)
     );
     assert_eq!(
-        ProviderKind::for_path("/v1/models/gemini-pro:streamGenerateContent"),
+        ProviderKind::for_classified_operation(&classified_match_for("/v1/models/gemini-pro:streamGenerateContent")),
         Some(Google)
     );
-    assert_eq!(ProviderKind::for_path("/model/converse"), Some(Bedrock));
-    assert_eq!(ProviderKind::for_path("/model/invoke"), Some(BedrockInvokeModel));
+    assert_eq!(
+        ProviderKind::for_classified_operation(&classified_match_for("/model/converse")),
+        Some(Bedrock)
+    );
+    assert_eq!(
+        ProviderKind::for_classified_operation(&classified_match_for("/model/invoke")),
+        Some(BedrockInvokeModel)
+    );
 }
 
 #[test]
-fn for_path_rejects_unmeterable_paths() {
+fn for_classified_operation_rejects_unmeterable_operations() {
     for path in [
-        "/healthz",
-        "/v1/models",
+        // Token-counting operations return an estimate for a request that
+        // never ran; metering them would double-count the real call.
         "/v1/messages/count_tokens",
-        "/v1/embeddings",
+        "/v1/models/gemini-pro:countTokens",
         // AWS streaming bodies are EventStream frames, not a format any
         // parser reads; mapping them would meter nothing while looking
         // metered.
         "/model/converse-stream",
         "/model/invoke-with-response-stream",
-        "/",
+        // Conversations carry no usage object.
+        "/v1/conversations",
     ] {
         assert!(
-            ProviderKind::for_path(path).is_none(),
-            "path '{path}' must not be metered by auto"
+            ProviderKind::for_classified_operation(&classified_match_for(path)).is_none(),
+            "the operation classified for '{path}' must not be metered by auto"
         );
     }
-}
-
-#[test]
-fn provider_meta_round_trip() {
-    for kind in [
-        ProviderKind::OpenAi,
-        ProviderKind::Anthropic,
-        ProviderKind::Google,
-        ProviderKind::Bedrock,
-        ProviderKind::BedrockInvokeModel,
-        ProviderKind::Azure,
-    ] {
-        assert_eq!(
-            ProviderKind::from_meta(kind.as_str()),
-            Some(kind),
-            "as_str/from_meta must round-trip for {kind:?}"
-        );
-    }
-    assert_eq!(ProviderKind::from_meta("auto"), None, "auto never round-trips");
-    assert_eq!(ProviderKind::from_meta("nonsense"), None);
 }
 
 /// Like [`run_json_extraction`], but with the request path under the
@@ -1951,6 +1941,7 @@ async fn run_json_extraction_at_path(
     let filter = make_filter(ProviderKind::Auto);
     let req = crate::test_utils::make_request(http::Method::POST, path);
     let mut ctx = make_ctx(&req);
+    ctx.extensions.insert(classified_match_for(path));
 
     let mut resp = make_response_with_content_type("application/json");
     ctx.response_header = Some(&mut resp);
@@ -1961,11 +1952,72 @@ async fn run_json_extraction_at_path(
     drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
 
     (
-        ctx.get_metadata("token.input").map(str::to_owned),
-        ctx.get_metadata("token.output").map(str::to_owned),
-        ctx.get_metadata("token.total").map(str::to_owned),
+        ctx.filter_metadata.get("token.input").map(str::to_owned),
+        ctx.filter_metadata.get("token.output").map(str::to_owned),
+        ctx.filter_metadata.get("token.total").map(str::to_owned),
     )
 }
+
+/// The `AiOperationMatch` the classifier publishes for a test path.
+///
+/// Mirrors the registries' path spaces: OpenAI, Anthropic, Gemini and
+/// Bedrock heads classify; token-counting and `EventStream` operations
+/// classify too, so the unmeterable mapping is exercised through them.
+fn classified_match_for(path: &str) -> AiOperationMatch {
+    use praxis_ai_apis::operation::{PathParameterOffsets, RequestBody, Transport};
+
+    let (protocol, operation_id) = classified_protocol_and_operation(path);
+
+    AiOperationMatch {
+        application_protocol: protocol,
+        operation_id,
+        transport: Transport::Http,
+        request_body: RequestBody::Json { required: true },
+        path_parameters: PathParameterOffsets::default(),
+    }
+}
+
+/// The protocol and operation ID the classifier publishes for a test path.
+fn classified_protocol_and_operation(path: &str) -> (praxis_ai_apis::operation::ApplicationProtocol, &'static str) {
+    use praxis_ai_apis::operation::ApplicationProtocol;
+
+    let (protocol, operation_id) = classified_suffix(path);
+    (ApplicationProtocol::new(protocol), operation_id)
+}
+
+/// The `(protocol, operation_id)` pair for a test path's classified suffix.
+fn classified_suffix(path: &str) -> (&'static str, &'static str) {
+    for (suffix, protocol, operation_id) in CLASSIFIED_SUFFIXES {
+        if path.ends_with(suffix) {
+            return (protocol, operation_id);
+        }
+    }
+    ("openai_conversations", "createConversation")
+}
+
+/// Test-path suffixes in specificity order, mirroring the registries.
+const CLASSIFIED_SUFFIXES: &[(&str, &str, &str)] = &[
+    ("/responses", "openai_responses", "createResponse"),
+    ("/chat/completions", "openai_chat_completions", "createChatCompletion"),
+    (
+        "/messages/count_tokens",
+        "anthropic_messages",
+        "messages_count_tokens_post",
+    ),
+    ("/messages", "anthropic_messages", "messages_post"),
+    (":countTokens", "google_gemini", "countTokens"),
+    (":generateContent", "google_gemini", "generateContent"),
+    (":streamGenerateContent", "google_gemini", "generateContent"),
+    ("/converse-stream", "amazon_bedrock", "ConverseStream"),
+    (
+        "/invoke-with-response-stream",
+        "amazon_bedrock",
+        "InvokeModelWithResponseStream",
+    ),
+    ("/converse", "amazon_bedrock", "Converse"),
+    ("/invoke", "amazon_bedrock", "InvokeModel"),
+    ("/input_tokens", "openai_responses", "Getinputtokencounts"),
+];
 
 #[tokio::test]
 async fn auto_meters_openai_dialect_on_anthropic_style_route() {
@@ -2028,12 +2080,8 @@ async fn auto_skips_unmeterable_path_without_metadata() {
     drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
 
     assert!(
-        ctx.get_metadata("token.input").is_none(),
-        "an unmeterable path must stay unmetered rather than guessed"
-    );
-    assert!(
-        ctx.get_metadata(META_PROVIDER).is_none(),
-        "no parser is stashed for a skipped response"
+        ctx.filter_metadata.get("token.input").is_none(),
+        "an unmeterable operation must stay unmetered rather than guessed"
     );
 }
 
@@ -2042,6 +2090,7 @@ async fn auto_bedrock_invoke_model_meters_from_headers() {
     let filter = make_filter(ProviderKind::Auto);
     let req = crate::test_utils::make_request(http::Method::POST, "/model/invoke");
     let mut ctx = make_ctx(&req);
+    ctx.extensions.insert(classified_match_for("/model/invoke"));
 
     let mut resp = make_response_with_status_and_content_type(http::StatusCode::OK, "application/json");
     resp.headers
@@ -2055,8 +2104,12 @@ async fn auto_bedrock_invoke_model_meters_from_headers() {
     let mut body = Some(Bytes::from_static(br#"{"body":"no usage here"}"#));
     drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
 
-    assert_eq!(ctx.get_metadata("token.input"), Some("17"), "InvokeModel headers meter");
-    assert_eq!(ctx.get_metadata("token.output"), Some("34"));
+    assert_eq!(
+        ctx.filter_metadata.get("token.input"),
+        Some("17"),
+        "InvokeModel headers meter"
+    );
+    assert_eq!(ctx.filter_metadata.get("token.output"), Some("34"));
 }
 
 #[tokio::test]
@@ -2064,6 +2117,7 @@ async fn auto_sse_anthropic_accumulates_events() {
     let filter = make_filter(ProviderKind::Auto);
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/messages");
     let mut ctx = make_ctx(&req);
+    ctx.extensions.insert(classified_match_for("/v1/messages"));
 
     let mut resp = make_response_with_content_type("text/event-stream");
     ctx.response_header = Some(&mut resp);
@@ -2077,12 +2131,12 @@ async fn auto_sse_anthropic_accumulates_events() {
     drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
 
     assert_eq!(
-        ctx.get_metadata("token.input"),
+        ctx.filter_metadata.get("token.input"),
         Some("25"),
         "auto resolves the Anthropic streaming parser from the path"
     );
-    assert_eq!(ctx.get_metadata("token.output"), Some("30"));
-    assert_eq!(ctx.get_metadata("token.total"), Some("55"));
+    assert_eq!(ctx.filter_metadata.get("token.output"), Some("30"));
+    assert_eq!(ctx.filter_metadata.get("token.total"), Some("55"));
 }
 
 #[tokio::test]
@@ -2096,10 +2150,9 @@ async fn auto_non_success_response_meters_nothing() {
     drop(filter.on_response(&mut ctx).await.unwrap());
     ctx.response_header = None;
 
-    assert!(ctx.get_metadata("token.input").is_none());
     assert!(
-        ctx.get_metadata(META_PROVIDER).is_none(),
-        "no parser stashed on error responses"
+        ctx.filter_metadata.get("token.input").is_none(),
+        "error responses stay unmetered"
     );
 }
 
