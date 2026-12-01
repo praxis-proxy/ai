@@ -8,7 +8,7 @@
 //! so it works without `ai_operation`. Upload and content are not implemented
 //! locally yet and pass through unchanged.
 
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 
 use async_trait::async_trait;
 use praxis_filter::{FilterAction, FilterError, HttpFilter, HttpFilterContext, TerminalResponse, parse_filter_config};
@@ -21,7 +21,10 @@ use super::{
     handlers,
     routes::{FilesOperation, MatchedFilesRoute, match_route},
 };
-use crate::state_owner::{StateOwner, require_state_owner};
+use crate::{
+    openai::query::decode_path_segment,
+    state_owner::{StateOwner, require_state_owner},
+};
 
 // -----------------------------------------------------------------------------
 // OpenaiFilesFilter
@@ -127,8 +130,14 @@ async fn serve(
     query: Option<&str>,
 ) -> Result<FilterAction, FilterError> {
     let response = match route.spec.operation {
-        FilesOperation::RetrieveFile => retrieve(service, owner, file_id(route)?).await,
-        FilesOperation::DeleteFile => delete(service, owner, file_id(route)?).await,
+        FilesOperation::RetrieveFile => match file_id(route)? {
+            Ok(id) => retrieve(service, owner, &id).await,
+            Err(invalid) => handlers::invalid_query_response(&invalid),
+        },
+        FilesOperation::DeleteFile => match file_id(route)? {
+            Ok(id) => delete(service, owner, &id).await,
+            Err(invalid) => handlers::invalid_query_response(&invalid),
+        },
         FilesOperation::ListFiles => list(service, owner, query).await,
         FilesOperation::CreateFile | FilesOperation::DownloadFile => {
             return Ok(FilterAction::Continue);
@@ -137,12 +146,22 @@ async fn serve(
     terminal(response)
 }
 
-/// The `file_id` path parameter of a matched single-file route.
-fn file_id<'path>(route: &MatchedFilesRoute<'path>) -> Result<&'path str, FilterError> {
-    route
+/// The percent-decoded `file_id` path parameter of a matched single-file
+/// route. The outer error is a routing bug; the inner one is a client error
+/// for a segment that is not valid UTF-8.
+fn file_id<'path>(
+    route: &MatchedFilesRoute<'path>,
+) -> Result<Result<Cow<'path, str>, handlers::InvalidQuery>, FilterError> {
+    let raw = route
         .params
         .get("file_id")
-        .ok_or_else(|| FilterError::from("openai_files: matched route missing file id"))
+        .ok_or_else(|| FilterError::from("openai_files: matched route missing file id"))?;
+    Ok(
+        decode_path_segment("file id", raw).map_err(|message| handlers::InvalidQuery {
+            param: Some("file_id".to_owned()),
+            message,
+        }),
+    )
 }
 
 /// Wrap a rendered response as the filter's terminal action.
@@ -209,16 +228,23 @@ async fn list(
     }
 }
 
-/// Log a failed operation with the service error's `Display` text, which is
-/// a fixed phrase per variant.
+/// Log a failed operation with a fixed code per variant. `InvalidInput`
+/// carries free text that may echo request content, so it is never logged.
 fn log_failure(operation: &'static str, error: &FileServiceError) {
-    if matches!(
-        error,
-        FileServiceError::NotFound | FileServiceError::CursorNotFound | FileServiceError::InvalidInput(_)
-    ) {
-        debug!(operation, error = %error, "files request failed");
+    if let Some(code) = client_error_code(error) {
+        debug!(operation, code, "files request failed");
     } else {
         warn!(operation, error = %error, "files request failed");
+    }
+}
+
+/// Fixed code for errors caused by the request, `None` for server faults.
+const fn client_error_code(error: &FileServiceError) -> Option<&'static str> {
+    match error {
+        FileServiceError::NotFound => Some("not_found"),
+        FileServiceError::CursorNotFound => Some("cursor_not_found"),
+        FileServiceError::InvalidInput(_) => Some("invalid_input"),
+        _ => None,
     }
 }
 
@@ -248,6 +274,7 @@ mod tests {
         Found,
         Missing,
         InvalidCursor,
+        InvalidInput,
         CatalogDown,
     }
 
@@ -270,6 +297,7 @@ mod tests {
                 Outcome::Found => Ok(found),
                 Outcome::Missing => Err(FileServiceError::NotFound),
                 Outcome::InvalidCursor => Err(CatalogError::InvalidCursor.into()),
+                Outcome::InvalidInput => Err(FileServiceError::InvalidInput("marker-input".to_owned())),
                 Outcome::CatalogDown => Err(CatalogError::Backend("secret-dsn".into()).into()),
             }
         }
@@ -437,6 +465,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn percent_encoded_file_id_is_decoded() {
+        for method in [Method::GET, Method::DELETE] {
+            let (status, body) =
+                terminal_parts(run(&filter(Outcome::Missing), method, "/v1/files/file%2D1%20x", true).await);
+            assert_eq!(status, 404);
+            assert_eq!(body["error"]["message"], "No such File object: file-1 x");
+        }
+    }
+
+    #[tokio::test]
+    async fn non_utf8_file_id_is_400() {
+        for method in [Method::GET, Method::DELETE] {
+            let (status, body) = terminal_parts(run(&filter(Outcome::Found), method, "/v1/files/%FF%FE", true).await);
+            assert_eq!(status, 400);
+            assert_eq!(body["error"]["param"], json!("file_id"));
+        }
+    }
+
+    #[tokio::test]
     async fn unprovisioned_catalog_is_503() {
         for (method, uri) in [(Method::GET, "/v1/files"), (Method::DELETE, "/v1/files/file_1")] {
             let (status, body) = terminal_parts(run(&OpenaiFilesFilter::default(), method.clone(), uri, true).await);
@@ -472,6 +519,7 @@ mod tests {
                         (Outcome::Found, Method::GET, "/v1/files/marker-id"),
                         (Outcome::Missing, Method::GET, "/v1/files/marker-id"),
                         (Outcome::CatalogDown, Method::GET, "/v1/files?after=marker-cursor"),
+                        (Outcome::InvalidInput, Method::GET, "/v1/files/marker-id"),
                         (Outcome::Found, Method::DELETE, "/v1/files/marker-id"),
                         (Outcome::Missing, Method::DELETE, "/v1/files/marker-id"),
                         (Outcome::CatalogDown, Method::DELETE, "/v1/files/marker-id"),
@@ -481,7 +529,13 @@ mod tests {
                 });
         });
         assert!(output.contains("operation"), "expected events: {output}");
-        for forbidden in ["marker-filename", "marker-id", "marker-cursor", "secret-dsn"] {
+        for forbidden in [
+            "marker-filename",
+            "marker-id",
+            "marker-cursor",
+            "marker-input",
+            "secret-dsn",
+        ] {
             assert!(!output.contains(forbidden), "{forbidden} leaked into logs: {output}");
         }
     }

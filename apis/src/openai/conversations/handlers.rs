@@ -5,7 +5,6 @@
 
 use std::{borrow::Cow, fmt, marker::PhantomData};
 
-use percent_encoding::percent_decode_str;
 use praxis_ai_store::{ConversationItemRecord, ConversationRecord, StoreError};
 use praxis_filter::{FilterAction, FilterError, HttpFilterContext, Rejection};
 use serde::{
@@ -26,7 +25,7 @@ use super::{
 use crate::{
     openai::{
         include::{IncludeFields, parse_include, project_item},
-        query::decode_query_component_strict,
+        query::{decode_path_segment, decode_query_component_strict},
     },
     service::{
         conversations::{build_item_records, duplicate_item_id, normalize_legacy_mcp_error, validate_item_count},
@@ -524,13 +523,6 @@ impl<'de, T: DeserializeOwned> Visitor<'de> for JsonObjectVisitor<T> {
 pub(super) fn generated_item_id(ctx: &HttpFilterContext<'_>) -> String {
     let raw_id = ctx.id_generator.generate(ctx.time_source);
     format!("item_{raw_id}")
-}
-
-/// Decode a URI path parameter the same way clients encode path segments.
-fn decode_path_segment<'a>(kind: &str, value: &'a str) -> Result<Cow<'a, str>, String> {
-    percent_decode_str(value)
-        .decode_utf8()
-        .map_err(|e| format!("{kind} path segment must be valid UTF-8: {e}"))
 }
 
 /// Decode a path parameter or return the invalid-input rejection.
