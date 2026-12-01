@@ -1126,7 +1126,7 @@ impl HttpFilter for McpBrokerFilter {
     }
 
     fn selects_cluster(&self) -> bool {
-        self.protocol_profile == ProtocolProfile::Stateless
+        self.protocol_profile == ProtocolProfile::Stateless || self.backend.is_some()
     }
 
     fn selected_clusters(&self) -> Vec<String> {
@@ -1134,7 +1134,7 @@ impl HttpFilter for McpBrokerFilter {
             return Vec::new();
         }
 
-        let mut clusters: Vec<String> = self.catalog.iter().map(|tool| tool.cluster.clone()).collect();
+        let mut clusters: Vec<String> = self.servers.iter().map(|server| server.cluster.to_string()).collect();
         clusters.sort_unstable();
         clusters.dedup();
         clusters

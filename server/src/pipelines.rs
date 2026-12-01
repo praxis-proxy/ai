@@ -1329,6 +1329,17 @@ filter_chains:
     }
 
     #[test]
+    fn mcp_broker_backend_sessions_validates_without_router() {
+        let config = Config::from_yaml(include_str!("../../examples/configs/mcp-session-broker.yaml")).unwrap();
+        let pipelines = resolve_mcp_broker(&config)
+            .expect("the current-profile broker example with backend sessions must pass startup validation");
+        assert!(
+            pipelines.get("default").is_some(),
+            "the current-profile MCP listener must be built"
+        );
+    }
+
+    #[test]
     fn build_registry_hands_policy_filters_the_shared_connector() {
         // Build-time contract for `policy` filters: pipeline construction must
         // hand the proxy's shared sub-request connector to the registry it
