@@ -727,7 +727,7 @@ features:
     scopes:
       - openai_chat_completions_to_vertexai_gemini
     status: synthetic_only
-    reason: Covers default strict rejection and rejection of malformed strict input before Vertex.
+    # Covers default strict rejection and malformed strict input before Vertex.
     scenarios:
       - vertex/invalid-content
     providers:
