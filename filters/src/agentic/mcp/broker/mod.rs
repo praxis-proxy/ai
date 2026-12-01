@@ -1134,10 +1134,7 @@ impl HttpFilter for McpBrokerFilter {
             return Vec::new();
         }
 
-        let mut clusters: Vec<String> = self.servers.iter().map(|server| server.cluster.to_string()).collect();
-        clusters.sort_unstable();
-        clusters.dedup();
-        clusters
+        self.servers.iter().map(|server| server.cluster.to_string()).collect()
     }
 
     fn request_body_access(&self) -> BodyAccess {
