@@ -27,7 +27,7 @@ mod tests;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use praxis_ai_apis::json_body::MAX_JSON_BODY_BYTES;
+use praxis_ai_apis::{json_body::MAX_JSON_BODY_BYTES, operation_classifier::AiOperationMatch};
 use praxis_filter::{
     BodyAccess, BodyMode, FilterAction, FilterError, HttpFilter, HttpFilterContext,
     builtins::http::payload_processing::config_validation::validate_max_body_bytes, parse_filter_config,
@@ -60,12 +60,6 @@ const DEFAULT_MAX_BODY_BYTES: usize = 1_048_576; // 1 MiB
 /// stream is 2 MiB either way.
 const DEFAULT_MAX_SCRATCH_BYTES: usize = 1_048_576; // 1 MiB
 
-/// Metadata key for the provider resolved per-response by `provider: auto`.
-///
-/// `on_response_body` cannot see the request path, so `on_response` stashes
-/// the parser it selected there. Only ever written when `provider: auto` is
-/// configured and the response carries a meterable content-type.
-const META_PROVIDER: &str = "token_count.provider";
 /// Bedrock `InvokeModel` response header carrying the input token count.
 const HEADER_BEDROCK_INPUT: &str = "x-amzn-bedrock-input-token-count";
 
@@ -161,73 +155,43 @@ impl ProviderKind {
         }
     }
 
-    /// Resolve the response dialect from a request endpoint path.
+    /// Resolve the parser for a request that `ai_operation` classified.
     ///
-    /// The endpoint determines the response format: `/v1/responses`
-    /// answers in Responses-API format even on a chain that otherwise
-    /// speaks Anthropic. `None` means the path has no meterable usage
-    /// format and extraction is skipped entirely.
+    /// Classification belongs to `ai_operation`; this decides how to extract
+    /// usage from the classified operation. `None` means the operation carries
+    /// no meterable usage format and extraction is skipped entirely:
     ///
-    /// `/v1/messages/count_tokens` deliberately matches nothing: its
-    /// count is a tokenizer estimate for a request that never ran, and
-    /// metering it would double-count against the real call.
+    /// - Token-counting operations (`count_tokens`, `countTokens`) return a tokenizer estimate for a request that never
+    ///   ran; metering them would double-count against the real call.
+    /// - The AWS `EventStream` operations stream frames none of the body parsers can read, so selecting a parser for
+    ///   them would meter nothing while pretending to be metered.
+    /// - Conversations, Files and Vector Stores operations carry no usage object in their responses.
     ///
-    /// The AWS streaming endpoints (`/converse-stream`,
-    /// `/invoke-with-response-stream`) also match nothing: their bodies
-    /// are AWS `EventStream` frames, which none of the body parsers can
-    /// read, so selecting a parser for them would meter nothing while
-    /// pretending to be metered.
-    fn for_path(path: &str) -> Option<Self> {
-        if path.ends_with("/responses") || path.ends_with("/chat/completions") || path.ends_with("/completions") {
-            // Azure exposes OpenAI paths (`/openai/deployments/...`) with
-            // the OpenAI usage schema, so these paths meter as OpenAI too.
-            Some(Self::OpenAi)
-        } else if path.ends_with("/messages") {
-            Some(Self::Anthropic)
-        } else if path.ends_with(":generateContent") || path.ends_with(":streamGenerateContent") {
-            Some(Self::Google)
-        } else if path.ends_with("/converse") {
-            Some(Self::Bedrock)
-        } else if path.ends_with("/invoke") {
-            Some(Self::BedrockInvokeModel)
-        } else {
-            None
-        }
-    }
-
-    /// Resolve the concrete provider for a request: `Auto` picks from the
-    /// endpoint path, every static provider is itself. `None` means the
-    /// request targets no meterable usage format and extraction is skipped.
-    fn resolve_for_request(self, path: &str) -> Option<Self> {
-        match self {
-            Self::Auto => Self::for_path(path),
-            other => Some(other),
-        }
-    }
-
-    /// Stable name for round-tripping through filter metadata.
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::OpenAi => "openai",
-            Self::Anthropic => "anthropic",
-            Self::Google => "google",
-            Self::Bedrock => "bedrock",
-            Self::BedrockInvokeModel => "bedrock_invoke_model",
-            Self::Azure => "azure",
-            Self::Auto => "auto",
-        }
-    }
-
-    /// Inverse of [`Self::as_str`], for the value stashed by `Auto`.
-    fn from_meta(value: &str) -> Option<Self> {
-        match value {
-            "openai" => Some(Self::OpenAi),
-            "anthropic" => Some(Self::Anthropic),
-            "google" => Some(Self::Google),
-            "bedrock" => Some(Self::Bedrock),
-            "bedrock_invoke_model" => Some(Self::BedrockInvokeModel),
-            "azure" => Some(Self::Azure),
+    /// An operation the classifier does not register is likewise unmetered:
+    /// auto mode only meters classified traffic.
+    fn for_classified_operation(matched: &AiOperationMatch) -> Option<Self> {
+        let protocol = matched.application_protocol.as_str();
+        match (protocol, matched.operation_id) {
+            ("openai_responses" | "openai_chat_completions", _) => Some(Self::OpenAi),
+            ("anthropic_messages", "messages_post") => Some(Self::Anthropic),
+            ("google_gemini", "generateContent" | "streamGenerateContent") => Some(Self::Google),
+            ("amazon_bedrock", "Converse") => Some(Self::Bedrock),
+            ("amazon_bedrock", "InvokeModel") => Some(Self::BedrockInvokeModel),
             _ => None,
+        }
+    }
+
+    /// Resolve the concrete provider for a request: `Auto` reads the
+    /// operation `ai_operation` classified, every static provider is itself.
+    /// `None` means the request targets no meterable usage format and
+    /// extraction is skipped.
+    fn resolve_for_request(self, ctx: &HttpFilterContext<'_>) -> Option<Self> {
+        match self {
+            Self::Auto => ctx
+                .extensions
+                .get::<AiOperationMatch>()
+                .and_then(Self::for_classified_operation),
+            other => Some(other),
         }
     }
 }
@@ -412,10 +376,10 @@ impl HttpFilter for TokenCountFilter {
             return Ok(FilterAction::Continue);
         }
 
-        let Some(provider) = self.provider.resolve_for_request(ctx.request.uri.path()) else {
+        let Some(provider) = self.provider.resolve_for_request(ctx) else {
             trace!(
                 path = ctx.request.uri.path(),
-                "request path has no meterable usage format, skipping token extraction"
+                "classified operation has no meterable usage format, skipping token extraction"
             );
             return Ok(FilterAction::Continue);
         };
@@ -430,18 +394,11 @@ impl HttpFilter for TokenCountFilter {
             return Ok(FilterAction::Continue);
         }
 
-        // Persist the resolved parser for `on_response_body`, which cannot
-        // see the request path itself. Stashed only once a mode exists, so
-        // responses that skip extraction leave no working state behind.
-        if self.provider == ProviderKind::Auto {
-            ctx.filter_metadata
-                .insert(META_PROVIDER.to_owned(), provider.as_str().to_owned());
-            debug!(
-                path = ctx.request.uri.path(),
-                provider = provider.as_str(),
-                "token_count auto: selected parser from request path"
-            );
-        }
+        debug!(
+            path = ctx.request.uri.path(),
+            provider = ?provider,
+            "token_count: selected parser for the classified operation"
+        );
 
         Ok(FilterAction::Continue)
     }
@@ -452,16 +409,11 @@ impl HttpFilter for TokenCountFilter {
         body: &mut Option<Bytes>,
         end_of_stream: bool,
     ) -> Result<FilterAction, FilterError> {
-        let provider = match self.provider {
-            ProviderKind::Auto => {
-                // Absent means this response was skipped by `on_response`
-                // (unmeterable path, non-success, or unparseable content).
-                match ctx.get_metadata(META_PROVIDER).and_then(ProviderKind::from_meta) {
-                    Some(kind) => kind,
-                    None => return Ok(FilterAction::Continue),
-                }
-            },
-            other => other,
+        // `on_response` already skipped responses with no meterable
+        // operation (unclassified, unmeterable, non-success, or unparseable
+        // content), so a `None` here means that skip happened.
+        let Some(provider) = self.provider.resolve_for_request(ctx) else {
+            return Ok(FilterAction::Continue);
         };
 
         if provider == ProviderKind::BedrockInvokeModel {
