@@ -79,12 +79,12 @@ features:
     providers:
       synthetic:
         status: synthetic_only
-  - id: messages.request.tool_result_image_promotion
+  - id: messages.request.tool_result_content_ordering
     scopes:
       - messages_to_chat_completions
     status: synthetic_only
     scenarios:
-      - messages/tool-result-image-promotion
+      - messages/tool-result-trailing-content
     providers:
       synthetic:
         status: synthetic_only
@@ -1033,12 +1033,12 @@ features:
     providers:
       synthetic:
         status: synthetic_only
-  - id: messages.request.tool_result_image_text_only_rejection
+  - id: messages.request.tool_result_image_rejection
     scopes:
       - messages_to_chat_completions
     status: synthetic_only
     scenarios:
-      - messages/tool-result-image-text-only
+      - messages/tool-result-image
     providers:
       synthetic:
         status: synthetic_only

@@ -157,14 +157,17 @@ const IMAGE_INPUT_REJECTION: &str = "Image content is not supported by the selec
 /// positions (Chat Completions represents them directly) and the backend
 /// decides whether to accept that ordering.
 ///
-/// Image input follows the cluster the router selected. A request carrying an
-/// Anthropic `image` block, in message content or nested in `tool_result`
-/// content, is translated only when the selected cluster declares `image` in
+/// Image input in message content follows the cluster the router selected. A
+/// request carrying an Anthropic `image` block in message content is
+/// translated only when the selected cluster declares `image` in
 /// `http.input_modalities`. Otherwise, including when the field is absent, the
 /// request is rejected with a 400 `invalid_request_error` before any backend
 /// call. Text requests do not depend on the declaration. `base64` sources
 /// become data URLs and `url` sources are forwarded unchanged for the backend
-/// to fetch; Praxis never fetches them.
+/// to fetch; Praxis never fetches them. An image nested in `tool_result`
+/// content is rejected with a 400 whatever the cluster declares, because a
+/// Chat Completions tool message cannot carry it and moving it to a follow-up
+/// user message would lose its association with the tool result.
 ///
 /// Translation ends the Anthropic wire contract, so the filter removes
 /// `anthropic-version` and both Anthropic credential forms (`x-api-key` from
@@ -361,7 +364,8 @@ impl HttpFilter for AnthropicMessagesToChatCompletionsFilter {
         let transformed = match serde_json::from_slice::<serde_json::Value>(bytes) {
             Ok(value) => {
                 extract_request_metadata(ctx, Some(&value));
-                if request::contains_image(&value) && !ctx.selected_input_modality_declared(InputModality::Image) {
+                let image_declared = ctx.selected_input_modality_declared(InputModality::Image);
+                if request::contains_message_image(&value) && !image_declared {
                     debug!(
                         cluster = ctx.cluster.as_deref(),
                         "selected cluster does not declare image input"
@@ -1372,10 +1376,10 @@ mod tests {
     const IMAGE_DECLARED_CLUSTER: &str = "{application_provider: vllm, input_modalities: [text, image]}";
 
     #[test]
-    fn image_policy_rejects_images_when_selected_cluster_does_not_declare_image() {
+    fn image_policy_rejects_message_images_when_selected_cluster_does_not_declare_image() {
         let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
         for http in IMAGE_UNDECLARED_CLUSTERS {
-            for (case, raw) in MESSAGE_IMAGE_BODIES.iter().chain(&TOOL_RESULT_IMAGE_BODIES) {
+            for (case, raw) in MESSAGE_IMAGE_BODIES {
                 let (outcome, body) = runtime.block_on(run_image_policy(http, raw));
                 let SelectedUpstreamBodyOutcome::Reject(rejection) = outcome else {
                     panic!("{case} must be rejected for cluster http {http:?}");
@@ -1385,6 +1389,31 @@ mod tests {
                 assert_eq!(error["type"], "error", "{case}");
                 assert_eq!(error["error"]["type"], "invalid_request_error", "{case}");
                 assert_eq!(error["error"]["message"], IMAGE_INPUT_REJECTION, "{case}");
+                assert_eq!(
+                    body.as_deref(),
+                    Some(raw.as_bytes()),
+                    "{case}: a rejected request must not be translated"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn image_policy_rejects_tool_result_images_for_every_cluster() {
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        for http in IMAGE_UNDECLARED_CLUSTERS.into_iter().chain([IMAGE_DECLARED_CLUSTER]) {
+            for (case, raw) in TOOL_RESULT_IMAGE_BODIES {
+                let (outcome, body) = runtime.block_on(run_image_policy(http, raw));
+                let SelectedUpstreamBodyOutcome::Reject(rejection) = outcome else {
+                    panic!("{case} must be rejected for cluster http {http:?}");
+                };
+                assert_eq!(rejection.status, 400, "{case}");
+                let error: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().unwrap()).unwrap();
+                assert_eq!(error["error"]["type"], "invalid_request_error", "{case}");
+                let message = error["error"]["message"].as_str().unwrap();
+                assert!(message.contains("tool_result"), "{case}: {message}");
+                assert!(message.contains("image"), "{case}: {message}");
+                assert_ne!(message, IMAGE_INPUT_REJECTION, "{case}");
                 assert_eq!(
                     body.as_deref(),
                     Some(raw.as_bytes()),
@@ -1410,32 +1439,6 @@ mod tests {
             let part = &chat["messages"][0]["content"][0];
             assert_eq!(part["type"], "image_url", "{case}");
             assert_eq!(part["image_url"]["url"], expected_url, "{case}");
-        }
-    }
-
-    #[test]
-    fn image_policy_translates_tool_result_images_when_selected_cluster_declares_image() {
-        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
-        for ((case, raw), expected_url) in TOOL_RESULT_IMAGE_BODIES.iter().zip([
-            "data:image/png;base64,iVBORw0KGgo",
-            "https://images.example.test/chart.png",
-        ]) {
-            let (outcome, body) = runtime.block_on(run_image_policy(IMAGE_DECLARED_CLUSTER, raw));
-            assert!(
-                matches!(outcome, SelectedUpstreamBodyOutcome::Continue),
-                "{case} must be translated for an image-declaring cluster"
-            );
-            let chat: serde_json::Value = serde_json::from_slice(body.as_deref().unwrap()).unwrap();
-            let urls: Vec<&str> = chat["messages"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter_map(|message| message["content"].as_array())
-                .flatten()
-                .filter(|part| part["type"] == "image_url")
-                .filter_map(|part| part["image_url"]["url"].as_str())
-                .collect();
-            assert_eq!(urls, [expected_url], "{case}");
         }
     }
 

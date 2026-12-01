@@ -548,13 +548,12 @@ translation also:
 - Translates `tool_result.is_error: true` by prefixing the tool message with
   `Anthropic tool_result error:` (a bare marker when the content is empty),
   since Chat Completions has no tool-result error flag.
-- Splits array-form `tool_result.content`. Text parts join the tool message.
-  Image parts move to a follow-up user message emitted after every tool
-  message of the same Anthropic message, because Chat Completions requires
-  all tool replies to follow the assistant `tool_calls` message directly.
-  `search_result` and `document` parts are flattened to text. Unsupported part
-  types, malformed image sources, and parts that flatten to nothing are
-  rejected.
+- Splits array-form `tool_result.content`. Text parts join the tool message;
+  `search_result` and `document` parts are flattened to text. Unsupported
+  part types and parts that flatten to nothing are rejected. An `image` part
+  is rejected with a 400 because a Chat Completions tool message cannot carry
+  it, and moving it to a follow-up user message would lose its association
+  with the tool result.
 - Maps `stop_sequences` to `stop`, plus `tool_choice` semantics and tool
   definitions.
 - Applies the selected cluster's image policy (see
@@ -620,13 +619,17 @@ share a protocol and provider and still differ:
       endpoints: ["10.0.0.11:8000"]
 ```
 
-- A cluster that declares `image` receives Anthropic image blocks as Chat
-  Completions `image_url` parts, including images nested in `tool_result`
-  content. `base64` sources become data URLs and `url` sources are forwarded
-  unchanged for the backend to fetch. Praxis never fetches a remote image.
-- A cluster that omits `input_modalities` or leaves out `image` rejects any
-  request carrying an image block with a 400 `invalid_request_error` before
+- A cluster that declares `image` receives Anthropic image blocks in message
+  content as Chat Completions `image_url` parts. `base64` sources become data
+  URLs and `url` sources are forwarded unchanged for the backend to fetch.
+  Praxis never fetches a remote image.
+- A cluster that omits `input_modalities` or leaves out `image` rejects a
+  request carrying a message image with a 400 `invalid_request_error` before
   any backend call. Text requests work either way.
+- An image nested in `tool_result` content is rejected with a 400 whatever the
+  cluster declares. A Chat Completions tool message cannot carry an image, and
+  moving it to a follow-up user message would lose its association with the
+  tool result.
 
 The vLLM translation path in
 [`messages-to-openai-vllm.yaml`](../examples/configs/anthropic/messages-to-openai-vllm.yaml)

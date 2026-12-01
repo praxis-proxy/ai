@@ -1106,16 +1106,14 @@ fn null_or_absent(value: &Value, key: &str) -> bool {
 }
 
 /// Check a `tool_result` content part against what
-/// `split_tool_result_parts` translates: text, promoted images, and
-/// flattened `search_result`/`document` blocks. Anything else fails closed.
+/// `split_tool_result_parts` translates: text and flattened
+/// `search_result`/`document` blocks. Anything else, including an `image`
+/// part, fails closed: a Chat Completions tool message cannot carry images, so
+/// forwarding one would lose the image and rejecting keeps the tool result
+/// intact.
 fn tool_result_part_is_supported(part: &Value) -> bool {
     match part.get("type").and_then(Value::as_str) {
         Some("text") => text_block_rejection(part).is_none(),
-        Some("image") => {
-            part.get("source").is_some_and(image_source_is_supported)
-                && has_only_keys(part, &["type", "source", "cache_control"])
-                && null_or_absent(part, "cache_control")
-        },
         Some("search_result") => search_result_part_is_supported(part),
         Some("document") => document_part_is_supported(part),
         _ => false,
@@ -1262,12 +1260,14 @@ fn direct_caller_is_supported(caller: &Value) -> bool {
             .is_some_and(|fields| fields.len() == 1 && fields.get("type").and_then(Value::as_str) == Some("direct"))
 }
 
-/// Whether any message carries an Anthropic `image` block, either directly in
-/// its content or nested in a `tool_result` block's content.
+/// Whether any message carries an Anthropic `image` block directly in its
+/// content.
 ///
 /// Scans borrowed JSON only, so the selected-cluster image policy can reject a
-/// request before translation without copying image data.
-pub(crate) fn contains_image(body: &Value) -> bool {
+/// request before translation without copying image data. Images nested in
+/// `tool_result` content are rejected during strict validation instead, since
+/// a Chat Completions tool message cannot carry them.
+pub(crate) fn contains_message_image(body: &Value) -> bool {
     let is_image = |block: &Value| block.get("type").and_then(Value::as_str) == Some("image");
     body.get("messages")
         .and_then(Value::as_array)
@@ -1275,14 +1275,7 @@ pub(crate) fn contains_image(body: &Value) -> bool {
         .flatten()
         .filter_map(|message| message.get("content").and_then(Value::as_array))
         .flatten()
-        .any(|block| {
-            is_image(block)
-                || (block.get("type").and_then(Value::as_str) == Some("tool_result")
-                    && block
-                        .get("content")
-                        .and_then(Value::as_array)
-                        .is_some_and(|parts| parts.iter().any(is_image)))
-        })
+        .any(is_image)
 }
 
 /// Check the fields used by `convert_image_source` without copying image data.
@@ -1453,17 +1446,16 @@ fn convert_messages(messages: &mut Vec<Value>, source: Option<Value>) {
         return;
     };
 
-    // Content deferred out of a tool-reply group: images promoted out of
-    // `tool_result` parts, plus the ordinary parts that follow them in the
-    // same message. Both are held until no further tool reply can arrive:
-    // Anthropic combines consecutive user messages into one turn, so parallel
-    // tool results may span several of them, and Chat Completions requires
-    // every tool reply to follow the assistant `tool_calls` message directly —
-    // a user message may only appear after the last tool message of the
-    // group, never between two of them. Deferring the trailing ordinary parts
-    // with the images keeps the backend-visible order intact: for
-    // `[tool_result(image A), text, image B]` the backend receives A, the
-    // text, then B, so "first image" keeps its Anthropic meaning.
+    // Content deferred out of a tool-reply group: the ordinary parts that
+    // follow a `tool_result` in the same message. They are held until no
+    // further tool reply can arrive: Anthropic combines consecutive user
+    // messages into one turn, so parallel tool results may span several of
+    // them, and Chat Completions requires every tool reply to follow the
+    // assistant `tool_calls` message directly — a user message may only appear
+    // after the last tool message of the group, never between two of them.
+    // Deferring the trailing ordinary parts keeps the backend-visible order
+    // intact: for `[tool_result, text]` followed by another tool reply, the
+    // backend receives every tool message first, then the text.
     let mut deferred_parts = Vec::new();
 
     for msg in anthropic_messages {
@@ -1512,23 +1504,23 @@ fn flush_deferred_parts(messages: &mut Vec<Value>, deferred_parts: &mut Vec<Valu
     if deferred_parts.is_empty() {
         return;
     }
-    let mut image_message = Map::new();
-    image_message.insert("role".to_owned(), Value::String("user".to_owned()));
-    image_message.insert("content".to_owned(), Value::Array(std::mem::take(deferred_parts)));
-    messages.push(Value::Object(image_message));
+    let mut deferred_message = Map::new();
+    deferred_message.insert("role".to_owned(), Value::String("user".to_owned()));
+    deferred_message.insert("content".to_owned(), Value::Array(std::mem::take(deferred_parts)));
+    messages.push(Value::Object(deferred_message));
 }
 
 /// Convert typed content blocks to Chat Completions-compatible format.
 /// Consumes the blocks to move their payloads into the translated message.
-/// Images promoted out of `tool_result` parts and the ordinary parts that
-/// follow them accumulate in `deferred_parts` for the caller to flush once
-/// the whole tool-reply group has been emitted.
+/// The ordinary parts that follow a `tool_result` accumulate in
+/// `deferred_parts` for the caller to flush once the whole tool-reply group
+/// has been emitted.
 fn convert_content_blocks(messages: &mut Vec<Value>, role: &str, blocks: Vec<Value>, deferred_parts: &mut Vec<Value>) {
     let mut content_parts = Vec::new();
     let mut tool_calls = Vec::new();
     // Once a `tool_result` block has been seen, ordinary parts can no longer
-    // be emitted in place: they would overtake the deferred images and could
-    // split the tool-reply group, so they join `deferred_parts` instead.
+    // be emitted in place: they could split the tool-reply group, so they join
+    // `deferred_parts` instead.
     let mut after_tool_result = false;
 
     for block in blocks {
@@ -1540,7 +1532,7 @@ fn convert_content_blocks(messages: &mut Vec<Value>, role: &str, blocks: Vec<Val
         if block_type == "tool_result" {
             after_tool_result = true;
             flush_content_parts(messages, &mut content_parts, role);
-            convert_tool_result_block(block, messages, deferred_parts);
+            convert_tool_result_block(block, messages);
         } else {
             let parts = if after_tool_result {
                 &mut *deferred_parts
@@ -1653,18 +1645,13 @@ fn convert_tool_use_block(mut block: Map<String, Value>, tool_calls: &mut Vec<Va
 
 /// Convert a `tool_result` content block to a Chat Completions tool message.
 ///
-/// Image parts cannot live in a tool message, so they are handed to
-/// `deferred_parts` and emitted as one follow-up user message after every
-/// tool message of the tool-reply group (see [`convert_content_blocks`]).
-fn convert_tool_result_block(
-    mut block: Map<String, Value>,
-    messages: &mut Vec<Value>,
-    deferred_parts: &mut Vec<Value>,
-) {
+/// A tool message can carry only text, so the block's text and flattened parts
+/// join it. Images are rejected during validation rather than dropped.
+fn convert_tool_result_block(mut block: Map<String, Value>, messages: &mut Vec<Value>) {
     let tool_call_id = take_string(&mut block, "tool_use_id").unwrap_or_default();
     let is_error = block.get("is_error").and_then(Value::as_bool) == Some(true);
 
-    let (mut result_content, image_content) = split_tool_result_content(block.remove("content"));
+    let mut result_content = split_tool_result_content(block.remove("content"));
 
     if is_error {
         result_content = mark_tool_result_error(result_content);
@@ -1675,8 +1662,6 @@ fn convert_tool_result_block(
     tool_message.insert("tool_call_id".to_owned(), Value::String(tool_call_id));
     tool_message.insert("content".to_owned(), Value::String(result_content));
     messages.push(Value::Object(tool_message));
-
-    deferred_parts.extend(image_content);
 }
 
 /// Emit the final message for accumulated content and tool calls.
@@ -1749,21 +1734,20 @@ fn convert_image_source(source: Value) -> Option<String> {
 // Tool Result Content Extraction
 // -----------------------------------------------------------------------------
 
-/// Split a `tool_result` block's `content` into its flattened text and the
-/// image parts promoted to a follow-up user message emitted after every tool
-/// message of the tool-reply group.
-fn split_tool_result_content(content: Option<Value>) -> (String, Vec<Value>) {
+/// Split a `tool_result` block's `content` into the text that joins the tool
+/// message.
+fn split_tool_result_content(content: Option<Value>) -> String {
     match content {
-        Some(Value::String(text)) => (text, Vec::new()),
+        Some(Value::String(text)) => text,
         Some(Value::Array(parts)) => split_tool_result_parts(parts),
-        _ => (String::new(), Vec::new()),
+        _ => String::new(),
     }
 }
 
-/// Split the parts of an array-form `tool_result.content`.
-fn split_tool_result_parts(parts: Vec<Value>) -> (String, Vec<Value>) {
+/// Split the parts of an array-form `tool_result.content`. Image parts never
+/// reach here: validation rejects them first.
+fn split_tool_result_parts(parts: Vec<Value>) -> String {
     let mut text_parts = Vec::new();
-    let mut image_parts = Vec::new();
 
     for part in parts {
         let Value::Object(mut part) = part else {
@@ -1785,12 +1769,11 @@ fn split_tool_result_parts(parts: Vec<Value>) -> (String, Vec<Value>) {
                     text_parts.push(text);
                 }
             },
-            Some("image") => convert_image_block(part, &mut image_parts),
             _ => {},
         }
     }
 
-    (text_parts.join("\n"), image_parts)
+    text_parts.join("\n")
 }
 
 /// Preserve Anthropic's `tool_result.is_error` semantic in text-only tool messages.
@@ -2594,34 +2577,18 @@ mod tests {
     }
 
     #[test]
-    fn tool_result_image_is_promoted() {
-        let body = br#"{"model":"claude-opus-4-8","max_tokens":1024,"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":[{"type":"text","text":"chart"},{"type":"image","source":{"type":"url","url":"https://example.com/chart.png"}}]}]}]}"#;
-        let result = transform_bytes(body).unwrap();
-        let parsed: Value = serde_json::from_slice(&result).unwrap();
-
-        assert_eq!(parsed["messages"][0]["role"], "tool", "tool role");
-        assert_eq!(parsed["messages"][0]["tool_call_id"], "call_1", "tool_call_id");
-        assert_eq!(
-            parsed["messages"][0]["content"], "chart",
-            "text part stays in the tool message"
-        );
-
-        assert_eq!(parsed["messages"][1]["role"], "user", "promoted image role");
-        assert_eq!(
-            parsed["messages"][1]["content"][0]["type"], "image_url",
-            "promoted image part type"
-        );
-        assert_eq!(
-            parsed["messages"][1]["content"][0]["image_url"]["url"], "https://example.com/chart.png",
-            "promoted image url"
-        );
-    }
-
-    #[test]
-    fn tool_result_image_with_bad_source_is_rejected() {
-        let body = br#"{"model":"claude-opus-4-8","max_tokens":1024,"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":[{"type":"image","source":{"type":"file","file_id":"file_abc"}}]}]}]}"#;
-        let error = transform_bytes(body).unwrap_err();
-        assert!(error.contains("tool_result"), "{error}");
+    fn tool_result_image_is_rejected() {
+        for source in [
+            r#"{"type":"url","url":"https://example.com/chart.png"}"#,
+            r#"{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo="}"#,
+        ] {
+            let body = format!(
+                r#"{{"model":"claude-opus-4-8","max_tokens":1024,"messages":[{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"call_1","content":[{{"type":"text","text":"chart"}},{{"type":"image","source":{source}}}]}}]}}]}}"#
+            );
+            let error = transform_bytes(body.as_bytes()).unwrap_err();
+            assert!(error.contains("tool_result"), "{error}");
+            assert!(error.contains("image"), "{error}");
+        }
     }
 
     #[test]
@@ -2673,36 +2640,13 @@ mod tests {
     }
 
     #[test]
-    fn tool_result_promotion_preserves_message_order() {
-        let body = br#"{"model":"claude-opus-4-8","max_tokens":1024,"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"call_1","name":"get_chart","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":[{"type":"text","text":"chart"},{"type":"image","source":{"type":"url","url":"https://example.com/chart.png"}}]}]},{"role":"user","content":"What does it show?"}]}"#;
-        let result = transform_bytes(body).unwrap();
-        let parsed: Value = serde_json::from_slice(&result).unwrap();
-
-        let roles: Vec<&str> = parsed["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|message| message["role"].as_str().unwrap())
-            .collect();
-        assert_eq!(roles, ["assistant", "tool", "user", "user"], "message order");
-        assert_eq!(
-            parsed["messages"][2]["content"][0]["image_url"]["url"], "https://example.com/chart.png",
-            "promoted image lands directly after the tool message"
-        );
-        assert_eq!(
-            parsed["messages"][3]["content"], "What does it show?",
-            "subsequent message is intact"
-        );
-    }
-
-    #[test]
-    fn parallel_tool_result_images_follow_all_tool_messages() {
+    fn parallel_tool_results_precede_trailing_content() {
         // With parallel tool calls, one Anthropic user message carries several
         // tool_result blocks. Chat Completions requires every tool reply to
-        // follow the assistant `tool_calls` message directly, so an image
-        // promoted out of the first result may only appear as a user message
-        // after the last tool message — never between two tool messages.
-        let body = br#"{"model":"claude-opus-4-8","max_tokens":1024,"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"call_1","name":"render_chart","input":{}},{"type":"tool_use","id":"call_2","name":"get_status","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":[{"type":"text","text":"chart"},{"type":"image","source":{"type":"url","url":"https://example.com/chart.png"}}]},{"type":"tool_result","tool_use_id":"call_2","content":"ready"}]}]}"#;
+        // follow the assistant `tool_calls` message directly, so trailing
+        // content may only appear as a user message after the last tool
+        // message — never between two tool messages.
+        let body = br#"{"model":"claude-opus-4-8","max_tokens":1024,"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"call_1","name":"render_chart","input":{}},{"type":"tool_use","id":"call_2","name":"get_status","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":"chart"},{"type":"tool_result","tool_use_id":"call_2","content":"ready"},{"type":"text","text":"meanwhile"}]}]}"#;
         let result = transform_bytes(body).unwrap();
         let parsed: Value = serde_json::from_slice(&result).unwrap();
 
@@ -2715,7 +2659,7 @@ mod tests {
         assert_eq!(
             roles,
             ["assistant", "tool", "tool", "user"],
-            "both tool replies precede the promoted image: {roles:?}"
+            "both tool replies precede the trailing content: {roles:?}"
         );
         assert_eq!(
             parsed["messages"][1]["tool_call_id"], "call_1",
@@ -2726,8 +2670,8 @@ mod tests {
             "second tool reply keeps its id"
         );
         assert_eq!(
-            parsed["messages"][3]["content"][0]["image_url"]["url"], "https://example.com/chart.png",
-            "promoted image follows the last tool message"
+            parsed["messages"][3]["content"][0]["text"], "meanwhile",
+            "trailing content follows the last tool message"
         );
     }
 
@@ -2740,7 +2684,7 @@ mod tests {
     }
 
     #[test]
-    fn contains_image_detects_message_and_tool_result_images() {
+    fn contains_message_image_detects_message_images() {
         for (body, expected, case) in [
             (
                 json!({"messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"abc"}}]}]}),
@@ -2754,8 +2698,8 @@ mod tests {
             ),
             (
                 json!({"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":[{"type":"image","source":{"type":"url","url":"https://example.test/i.png"}}]}]}]}),
-                true,
-                "nested tool_result image",
+                false,
+                "nested tool_result image is validation's concern",
             ),
             (
                 json!({"messages":[{"role":"user","content":"image"},{"role":"user","content":[{"type":"text","text":"image"}]}]}),
@@ -2769,7 +2713,7 @@ mod tests {
             ),
             (json!({"messages":"not-an-array"}), false, "malformed messages"),
         ] {
-            assert_eq!(contains_image(&body), expected, "{case}");
+            assert_eq!(contains_message_image(&body), expected, "{case}");
         }
     }
 
@@ -3097,12 +3041,12 @@ mod tests {
     }
 
     #[test]
-    fn parallel_tool_result_images_across_consecutive_user_messages() {
+    fn trailing_content_is_deferred_across_consecutive_user_messages() {
         // Anthropic combines consecutive user messages into one turn, so a
         // client may return parallel tool results in two separate user
-        // messages. The promoted image may only appear as a user message
-        // after the last tool reply of the whole group.
-        let body = br#"{"model":"claude-opus-4-8","max_tokens":1024,"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"call_1","name":"render_chart","input":{}},{"type":"tool_use","id":"call_2","name":"get_status","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":[{"type":"text","text":"chart"},{"type":"image","source":{"type":"url","url":"https://example.com/chart.png"}}]}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_2","content":"ready"}]}]}"#;
+        // messages. Deferred trailing content may only appear as a user
+        // message after the last tool reply of the whole group.
+        let body = br#"{"model":"claude-opus-4-8","max_tokens":1024,"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"call_1","name":"render_chart","input":{}},{"type":"tool_use","id":"call_2","name":"get_status","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":"chart"},{"type":"text","text":"meanwhile"}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_2","content":"ready"}]}]}"#;
         let result = transform_bytes(body).unwrap();
         let parsed: Value = serde_json::from_slice(&result).unwrap();
 
@@ -3115,7 +3059,7 @@ mod tests {
         assert_eq!(
             roles,
             ["assistant", "tool", "tool", "user"],
-            "both tool replies precede the promoted image: {roles:?}"
+            "both tool replies precede the trailing content: {roles:?}"
         );
         assert_eq!(
             parsed["messages"][1]["tool_call_id"], "call_1",
@@ -3125,67 +3069,11 @@ mod tests {
             parsed["messages"][2]["tool_call_id"], "call_2",
             "second tool reply keeps its id"
         );
-        assert_eq!(
-            parsed["messages"][3]["content"][0]["image_url"]["url"], "https://example.com/chart.png",
-            "promoted image follows the last tool reply of the group"
-        );
-    }
-
-    #[test]
-    fn tool_result_image_keeps_backend_order_with_trailing_content() {
-        // Ordinary content emitted in place would overtake the deferred image:
-        // for [tool_result(image A), text, image B] the backend must receive
-        // A, then the text, then B, so "first image" keeps its meaning.
-        let body = br#"{"model":"claude-opus-4-8","max_tokens":1024,"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"call_1","name":"render_chart","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":[{"type":"image","source":{"type":"url","url":"https://example.com/a.png"}}]},{"type":"text","text":"meanwhile"},{"type":"image","source":{"type":"url","url":"https://example.com/b.png"}}]},{"role":"assistant","content":"done"}]}"#;
-        let result = transform_bytes(body).unwrap();
-        let parsed: Value = serde_json::from_slice(&result).unwrap();
-
-        let roles: Vec<&str> = parsed["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|message| message["role"].as_str().unwrap())
-            .collect();
-        assert_eq!(roles, ["assistant", "tool", "user", "assistant"], "message order");
-
-        let deferred = &parsed["messages"][2]["content"];
-        assert_eq!(
-            deferred[0]["image_url"]["url"], "https://example.com/a.png",
-            "tool_result image stays first"
-        );
-        assert_eq!(deferred[1]["type"], "text", "trailing text follows the image");
-        assert_eq!(deferred[1]["text"], "meanwhile", "trailing text content");
-        assert_eq!(
-            deferred[2]["image_url"]["url"], "https://example.com/b.png",
-            "trailing image stays last"
-        );
-    }
-
-    #[test]
-    fn trailing_content_is_deferred_across_the_whole_tool_reply_group() {
-        // A user message may extend the group after ordinary content was
-        // deferred; that content may not split the tool replies.
-        let body = br#"{"model":"claude-opus-4-8","max_tokens":1024,"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"call_1","name":"render_chart","input":{}},{"type":"tool_use","id":"call_2","name":"get_status","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":[{"type":"image","source":{"type":"url","url":"https://example.com/chart.png"}}]},{"type":"text","text":"meanwhile"}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_2","content":"ready"}]}]}"#;
-        let result = transform_bytes(body).unwrap();
-        let parsed: Value = serde_json::from_slice(&result).unwrap();
-
-        let roles: Vec<&str> = parsed["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|message| message["role"].as_str().unwrap())
-            .collect();
-        assert_eq!(
-            roles,
-            ["assistant", "tool", "tool", "user"],
-            "both tool replies precede the deferred content: {roles:?}"
-        );
         let deferred = &parsed["messages"][3]["content"];
         assert_eq!(
-            deferred[0]["image_url"]["url"], "https://example.com/chart.png",
-            "deferred image keeps its place before the trailing text"
+            deferred[0]["text"], "meanwhile",
+            "trailing text follows the tool replies"
         );
-        assert_eq!(deferred[1]["text"], "meanwhile", "trailing text stays after the image");
     }
 
     #[test]
@@ -3816,33 +3704,28 @@ mod tests {
 
     #[test]
     fn extract_tool_result_content_null() {
-        let (text, images) = split_tool_result_content(Some(Value::Null));
+        let text = split_tool_result_content(Some(Value::Null));
         assert!(text.is_empty(), "null content should return empty string");
-        assert!(images.is_empty(), "null content carries no images");
     }
 
     #[test]
     fn extract_tool_result_content_missing() {
-        let (text, images) = split_tool_result_content(None);
+        let text = split_tool_result_content(None);
         assert!(text.is_empty(), "missing content should return empty string");
-        assert!(images.is_empty(), "missing content carries no images");
     }
 
     #[test]
-    fn tool_result_content_split_keeps_text_and_images_in_one_pass() {
+    fn tool_result_content_split_keeps_text_in_one_pass() {
         let content = json!([
             {"type": "text", "text": "before"},
-            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}},
-            {"type": "text", "text": "after"},
             {"type": "thinking", "thinking": "ignored"},
+            {"type": "text", "text": "after"},
             "not an object"
         ]);
 
-        let (text, images) = split_tool_result_content(Some(content));
+        let text = split_tool_result_content(Some(content));
 
-        assert_eq!(text, "before\nafter", "text parts join in order, skipping non-text");
-        assert_eq!(images.len(), 1, "one image part promoted");
-        assert_eq!(images[0]["image_url"]["url"], "data:image/png;base64,AAAA");
+        assert_eq!(text, "before\nafter", "text parts join in order, skipping other parts");
     }
 
     #[test]

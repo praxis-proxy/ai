@@ -30,7 +30,7 @@ The manifest declares **110 features** across **12 scopes**, linked to **85 scen
 | `messages_to_chat_completions` | `messages.request.client_tool_ownership` | `synthetic_only` | `messages/typed-server-tools` | `synthetic`: `synthetic_only` |
 | `messages_to_chat_completions` | `messages.request.tool_input_presence` | `synthetic_only` | `messages/tool-input-presence` | `synthetic`: `synthetic_only` |
 | `messages_to_chat_completions` | `messages.request.tool_result_error` | `synthetic_only` | `messages/tool-result-error` | `synthetic`: `synthetic_only` |
-| `messages_to_chat_completions` | `messages.request.tool_result_image_promotion` | `synthetic_only` | `messages/tool-result-image-promotion` | `synthetic`: `synthetic_only` |
+| `messages_to_chat_completions` | `messages.request.tool_result_content_ordering` | `synthetic_only` | `messages/tool-result-trailing-content` | `synthetic`: `synthetic_only` |
 | `messages_to_chat_completions` | `messages.response.text` | `live_covered` | `messages/basic-nonstream`<br>`messages/basic-stream` | `openai`: `covered`<br>`vllm`: `live_covered` |
 | `messages_to_chat_completions` | `messages.response.malformed_tool_arguments` | `synthetic_only` | `messages/malformed-tool-arguments` | `synthetic`: `synthetic_only` |
 | `messages_to_chat_completions` | `messages.response.empty_string_tool_arguments` | `synthetic_only` | `messages/empty-string-tool-arguments` | `synthetic`: `synthetic_only` |
@@ -132,7 +132,7 @@ The manifest declares **110 features** across **12 scopes**, linked to **85 scen
 | `responses_native_passthrough` | `responses.native.mcp_structured_result_projection` | `synthetic_only` | `responses/mcp-structured-result-projection` | `synthetic`: `synthetic_only` |
 | `messages_to_chat_completions` | `messages.request.image_input` | `synthetic_only` | `messages/image-input` | `synthetic`: `synthetic_only` |
 | `messages_to_chat_completions` | `messages.request.image_text_only_rejection` | `synthetic_only` | `messages/image-text-only` | `synthetic`: `synthetic_only` |
-| `messages_to_chat_completions` | `messages.request.tool_result_image_text_only_rejection` | `synthetic_only` | `messages/tool-result-image-text-only` | `synthetic`: `synthetic_only` |
+| `messages_to_chat_completions` | `messages.request.tool_result_image_rejection` | `synthetic_only` | `messages/tool-result-image` | `synthetic`: `synthetic_only` |
 <!-- END GENERATED INFERENCE COVERAGE -->
 
 ## Layout

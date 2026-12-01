@@ -58,10 +58,12 @@
 # non-empty citations are rejected with a 400.
 #
 # Images: this vLLM path is text-only. The cluster declares
-# `input_modalities: [text]`, so any request carrying an Anthropic image block
-# (in message content or nested in `tool_result` content) is rejected with a
-# 400 at the proxy and no `image_url` reaches vLLM. For a vision-capable model,
-# declare `input_modalities: [text, image]` on its cluster.
+# `input_modalities: [text]`, so a request carrying an Anthropic image block in
+# message content is rejected with a 400 at the proxy and no `image_url`
+# reaches vLLM. For a vision-capable model, declare
+# `input_modalities: [text, image]` on its cluster. Images nested in
+# `tool_result` content are rejected whatever the cluster declares, because a
+# Chat Completions tool message cannot carry them.
 #
 # The gateway password is resolved from `GATEWAY_AUTH_PASSWORD` at pipeline
 # build time; set it (and `VLLM_API_KEY`) in the proxy's environment.

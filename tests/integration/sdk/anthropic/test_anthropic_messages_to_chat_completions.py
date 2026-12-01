@@ -782,50 +782,50 @@ class TestRequestFieldHandling:
             "Anthropic tool_result error:\ncat: missing.txt: No such file or directory"
         )
 
-    def test_tool_result_image_content_is_promoted_to_user_message(self, anthropic_client):
+    def test_tool_result_image_content_is_rejected(self, anthropic_client):
+        # A Chat Completions tool message cannot carry an image, and moving it
+        # to a follow-up user message would lose its association with the tool
+        # result, so the request is rejected before any backend call even when
+        # the selected cluster accepts message images.
         RecordingBackend.bodies.clear()
 
-        response = anthropic_client.messages.create(
-            model=MODEL,
-            max_tokens=64,
-            messages=[
-                {"role": "user", "content": "Call lookup"},
-                {
-                    "role": "assistant",
-                    "content": [{"type": "tool_use", "id": "toolu_1", "name": "lookup", "input": {}}],
-                },
-                {
-                    "role": "user",
-                    "content": [{
-                        "type": "tool_result",
-                        "tool_use_id": "toolu_1",
-                        "content": [
-                            {"type": "text", "text": "chart"},
-                            {
-                                "type": "image",
-                                "source": {"type": "url", "url": "https://example.com/chart.png"},
-                            },
-                        ],
-                    }],
-                },
-            ],
-        )
+        with pytest.raises(BadRequestError) as caught:
+            anthropic_client.messages.create(
+                model=MODEL,
+                max_tokens=64,
+                messages=[
+                    {"role": "user", "content": "Call lookup"},
+                    {
+                        "role": "assistant",
+                        "content": [{"type": "tool_use", "id": "toolu_1", "name": "lookup", "input": {}}],
+                    },
+                    {
+                        "role": "user",
+                        "content": [{
+                            "type": "tool_result",
+                            "tool_use_id": "toolu_1",
+                            "content": [
+                                {"type": "text", "text": "chart"},
+                                {
+                                    "type": "image",
+                                    "source": {"type": "url", "url": "https://example.com/chart.png"},
+                                },
+                            ],
+                        }],
+                    },
+                ],
+            )
 
-        assert response.content[0].text == "4"
-        [upstream] = RecordingBackend.bodies
-        tool_message = upstream["messages"][2]
-        assert tool_message["role"] == "tool"
-        assert tool_message["content"] == "chart"
-        image_message = upstream["messages"][3]
-        assert image_message["role"] == "user"
-        assert image_message["content"][0]["type"] == "image_url"
-        assert image_message["content"][0]["image_url"]["url"] == "https://example.com/chart.png"
+        assert caught.value.status_code == 400
+        assert caught.value.body["error"]["type"] == "invalid_request_error"
+        assert "tool_result" in caught.value.body["error"]["message"]
+        assert RecordingBackend.bodies == [], "a rejected tool_result image must not reach the backend"
 
-    def test_parallel_tool_result_images_follow_all_tool_messages(self, anthropic_client):
+    def test_parallel_tool_results_precede_trailing_content(self, anthropic_client):
         # Chat Completions requires every tool reply to follow the assistant
-        # `tool_calls` message directly, so an image promoted out of the first
-        # of two parallel tool results may only appear as a user message after
-        # the last tool message — never between two tool messages.
+        # `tool_calls` message directly, so trailing content in the same user
+        # message may only appear as a user message after the last tool
+        # message — never between two tool messages.
         RecordingBackend.bodies.clear()
 
         response = anthropic_client.messages.create(
@@ -843,22 +843,9 @@ class TestRequestFieldHandling:
                 {
                     "role": "user",
                     "content": [
-                        {
-                            "type": "tool_result",
-                            "tool_use_id": "toolu_1",
-                            "content": [
-                                {"type": "text", "text": "chart"},
-                                {
-                                    "type": "image",
-                                    "source": {"type": "url", "url": "https://example.com/chart.png"},
-                                },
-                            ],
-                        },
-                        {
-                            "type": "tool_result",
-                            "tool_use_id": "toolu_2",
-                            "content": "ready",
-                        },
+                        {"type": "tool_result", "tool_use_id": "toolu_1", "content": "chart"},
+                        {"type": "tool_result", "tool_use_id": "toolu_2", "content": "ready"},
+                        {"type": "text", "text": "meanwhile"},
                     ],
                 },
             ],
@@ -870,9 +857,9 @@ class TestRequestFieldHandling:
         assert roles == ["user", "assistant", "tool", "tool", "user"], upstream["messages"]
         assert upstream["messages"][2]["tool_call_id"] == "toolu_1"
         assert upstream["messages"][3]["tool_call_id"] == "toolu_2"
-        image_message = upstream["messages"][4]
-        assert image_message["role"] == "user"
-        assert image_message["content"][0]["image_url"]["url"] == "https://example.com/chart.png"
+        trailing = upstream["messages"][4]
+        assert trailing["role"] == "user"
+        assert trailing["content"][0]["text"] == "meanwhile"
 
     def test_tool_result_search_result_part_is_flattened(self, anthropic_client):
         RecordingBackend.bodies.clear()
@@ -1124,11 +1111,11 @@ class TestRequestFieldHandling:
         assert "document" in str(excinfo.value), "error message must name the document part"
         assert RecordingBackend.bodies == [], "rejected request must not reach the backend"
 
-    def test_parallel_tool_result_images_across_consecutive_user_messages(self, anthropic_client):
+    def test_trailing_content_waits_for_consecutive_user_message_tool_results(self, anthropic_client):
         # Anthropic combines consecutive user messages into one turn, so a
         # client may return parallel tool results in two separate user
-        # messages. The image promoted out of the first result may only
-        # appear as a user message after the last tool reply of the group.
+        # messages. Deferred trailing content may only appear as a user
+        # message after the last tool reply of the group.
         RecordingBackend.bodies.clear()
 
         response = anthropic_client.messages.create(
@@ -1146,17 +1133,8 @@ class TestRequestFieldHandling:
                 {
                     "role": "user",
                     "content": [
-                        {
-                            "type": "tool_result",
-                            "tool_use_id": "toolu_1",
-                            "content": [
-                                {"type": "text", "text": "chart"},
-                                {
-                                    "type": "image",
-                                    "source": {"type": "url", "url": "https://example.com/chart.png"},
-                                },
-                            ],
-                        },
+                        {"type": "tool_result", "tool_use_id": "toolu_1", "content": "chart"},
+                        {"type": "text", "text": "meanwhile"},
                     ],
                 },
                 {
@@ -1178,58 +1156,9 @@ class TestRequestFieldHandling:
         assert roles == ["user", "assistant", "tool", "tool", "user"], upstream["messages"]
         assert upstream["messages"][2]["tool_call_id"] == "toolu_1"
         assert upstream["messages"][3]["tool_call_id"] == "toolu_2"
-        image_message = upstream["messages"][4]
-        assert image_message["role"] == "user"
-        assert image_message["content"][0]["image_url"]["url"] == "https://example.com/chart.png"
-
-    def test_tool_result_image_keeps_backend_order_with_trailing_content(self, anthropic_client):
-        # Ordinary content emitted in place would overtake the deferred image:
-        # for [tool_result(image A), text, image B] the backend must receive
-        # A, then the text, then B, so "first image" keeps its Anthropic
-        # meaning.
-        RecordingBackend.bodies.clear()
-
-        response = anthropic_client.messages.create(
-            model=MODEL,
-            max_tokens=64,
-            messages=[
-                {"role": "user", "content": "Call lookup"},
-                {
-                    "role": "assistant",
-                    "content": [{"type": "tool_use", "id": "toolu_1", "name": "lookup", "input": {}}],
-                },
-                {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "tool_result",
-                            "tool_use_id": "toolu_1",
-                            "content": [
-                                {
-                                    "type": "image",
-                                    "source": {"type": "url", "url": "https://example.com/a.png"},
-                                },
-                            ],
-                        },
-                        {"type": "text", "text": "meanwhile"},
-                        {
-                            "type": "image",
-                            "source": {"type": "url", "url": "https://example.com/b.png"},
-                        },
-                    ],
-                },
-                {"role": "assistant", "content": "done"},
-            ],
-        )
-
-        assert response.content[0].text == "4"
-        [upstream] = RecordingBackend.bodies
-        roles = [message["role"] for message in upstream["messages"]]
-        assert roles == ["user", "assistant", "tool", "user", "assistant"], upstream["messages"]
-        deferred = upstream["messages"][3]["content"]
-        assert deferred[0]["image_url"]["url"] == "https://example.com/a.png"
-        assert deferred[1] == {"type": "text", "text": "meanwhile"}
-        assert deferred[2]["image_url"]["url"] == "https://example.com/b.png"
+        trailing = upstream["messages"][4]
+        assert trailing["role"] == "user"
+        assert trailing["content"][0]["text"] == "meanwhile"
 
     def test_empty_string_tool_arguments_become_empty_input(self, anthropic_client):
         RecordingBackend.bodies.clear()
@@ -2023,22 +1952,20 @@ class TestSelectedClusterImagePolicy:
         assert part == {"type": "image_url", "image_url": {"url": EXPECTED_IMAGE_URLS[source]}}
 
     @pytest.mark.parametrize("source", IMAGE_SOURCES)
-    def test_image_capable_cluster_receives_tool_result_image(self, anthropic_client, source):
+    def test_image_capable_cluster_rejects_tool_result_images(self, anthropic_client, source):
+        # Nested tool_result images are never translated, even for a cluster
+        # that declares image: a Chat Completions tool message cannot carry
+        # them and promoting them loses their association with the tool result.
         RecordingBackend.bodies.clear()
 
-        anthropic_client.messages.create(
-            model=MODEL, max_tokens=16, messages=_tool_result_image(IMAGE_SOURCES[source])
-        )
+        with pytest.raises(BadRequestError) as caught:
+            anthropic_client.messages.create(
+                model=MODEL, max_tokens=16, messages=_tool_result_image(IMAGE_SOURCES[source])
+            )
 
-        assert len(RecordingBackend.bodies) == 1
-        parts = [
-            part
-            for message in RecordingBackend.bodies[0]["messages"]
-            if isinstance(message.get("content"), list)
-            for part in message["content"]
-            if part.get("type") == "image_url"
-        ]
-        assert parts == [{"type": "image_url", "image_url": {"url": EXPECTED_IMAGE_URLS[source]}}]
+        assert caught.value.body["error"]["type"] == "invalid_request_error"
+        assert "tool_result" in caught.value.body["error"]["message"]
+        assert RecordingBackend.bodies == [], "a rejected tool_result image must not reach the backend"
 
     @pytest.mark.parametrize("location", ["message", "tool_result"])
     @pytest.mark.parametrize("source", IMAGE_SOURCES)
@@ -2051,7 +1978,11 @@ class TestSelectedClusterImagePolicy:
 
         assert caught.value.body["type"] == "error"
         assert caught.value.body["error"]["type"] == "invalid_request_error"
-        assert "selected backend" in caught.value.body["error"]["message"]
+        message = caught.value.body["error"]["message"]
+        if location == "message":
+            assert "selected backend" in message
+        else:
+            assert "tool_result" in message
         assert RecordingBackend.bodies == [], "a rejected image request must not reach the backend"
 
     def test_text_only_cluster_serves_text_requests(self, text_only_client):

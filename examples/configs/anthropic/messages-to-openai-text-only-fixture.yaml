@@ -2,14 +2,13 @@
 #
 # Fixture-only variant of `messages-to-openai.yaml` whose selected cluster is
 # text-only. The cluster declares `input_modalities: [text]`, so a request
-# carrying an Anthropic image block, in message content or nested in
-# `tool_result` content, is rejected with a 400 `invalid_request_error` before
-# any backend call. See `messages-to-openai.yaml` for the image-capable
-# variant and `messages-to-openai-vllm.yaml` for the deployable text-only vLLM
-# path.
+# carrying an Anthropic image block in message content is rejected with a 400
+# `invalid_request_error` before any backend call. Images nested in
+# `tool_result` content are rejected whatever the cluster declares. See
+# `messages-to-openai.yaml` for the image-capable variant and
+# `messages-to-openai-vllm.yaml` for the deployable text-only vLLM path.
 #
-# This config exists to back the `messages/image-text-only` and
-# `messages/tool-result-image-text-only` inference fixtures
+# This config exists to back the `messages/image-text-only` inference fixture
 # (`tests/integration/fixtures/inference/`). It intentionally omits the gateway
 # authentication and credential-injection filters so the deterministic fixture
 # runner can replay it without secrets.

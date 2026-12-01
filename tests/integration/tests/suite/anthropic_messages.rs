@@ -626,49 +626,82 @@ fn same_provider_clusters_apply_declared_input_modalities() {
     ];
 
     for (source, expected_url) in sources {
-        for body in [image_request(source), tool_result_request(source)] {
-            // Same image request to each cluster: only the one declaring
-            // `image` receives it.
-            let raw = http_send(
-                proxy.addr(),
-                &anthropic_post_with_header("/v1/messages", &body, "x-backend: vision"),
-            );
-            assert_eq!(parse_status(&raw), 200, "vision cluster should accept {body}");
-            let forwarded: serde_json::Value = serde_json::from_str(
-                &vision
-                    .requests()
-                    .iter()
-                    .rev()
-                    .find(|request| request.method == "POST")
-                    .expect("vision backend should receive the image request")
-                    .body,
-            )
-            .unwrap();
-            let urls: Vec<&str> = forwarded["messages"]
-                .as_array()
-                .unwrap()
+        // Same message-image request to each cluster: only the one declaring
+        // `image` receives it.
+        let body = image_request(source);
+        let raw = http_send(
+            proxy.addr(),
+            &anthropic_post_with_header("/v1/messages", &body, "x-backend: vision"),
+        );
+        assert_eq!(parse_status(&raw), 200, "vision cluster should accept {body}");
+        let forwarded: serde_json::Value = serde_json::from_str(
+            &vision
+                .requests()
                 .iter()
-                .filter_map(|message| message["content"].as_array())
-                .flatten()
-                .filter(|part| part["type"] == "image_url")
-                .filter_map(|part| part["image_url"]["url"].as_str())
-                .collect();
-            assert_eq!(
-                urls,
-                [expected_url],
-                "vision cluster should receive the translated image"
-            );
+                .rev()
+                .find(|request| request.method == "POST")
+                .expect("vision backend should receive the image request")
+                .body,
+        )
+        .unwrap();
+        let urls: Vec<&str> = forwarded["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|message| message["content"].as_array())
+            .flatten()
+            .filter(|part| part["type"] == "image_url")
+            .filter_map(|part| part["image_url"]["url"].as_str())
+            .collect();
+        assert_eq!(
+            urls,
+            [expected_url],
+            "vision cluster should receive the translated image"
+        );
 
+        let raw = http_send(
+            proxy.addr(),
+            &anthropic_post_with_header("/v1/messages", &body, "x-backend: text"),
+        );
+        assert_eq!(parse_status(&raw), 400, "text cluster must reject {body}");
+        let error: serde_json::Value = serde_json::from_str(&parse_body(&raw)).unwrap();
+        assert_eq!(error["error"]["type"], "invalid_request_error");
+
+        // A tool_result image is rejected for both clusters: a Chat
+        // Completions tool message cannot carry it, so no cluster receives it.
+        let body = tool_result_request(source);
+        for backend in ["vision", "text"] {
             let raw = http_send(
                 proxy.addr(),
-                &anthropic_post_with_header("/v1/messages", &body, "x-backend: text"),
+                &anthropic_post_with_header("/v1/messages", &body, &format!("x-backend: {backend}")),
             );
-            assert_eq!(parse_status(&raw), 400, "text cluster must reject {body}");
+            assert_eq!(
+                parse_status(&raw),
+                400,
+                "{backend} cluster must reject a tool_result image"
+            );
             let error: serde_json::Value = serde_json::from_str(&parse_body(&raw)).unwrap();
             assert_eq!(error["error"]["type"], "invalid_request_error");
+            assert!(
+                error["error"]["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("tool_result")),
+                "rejection should name the tool_result part: {error}"
+            );
         }
     }
 
+    // Message images reached the vision cluster only; no image request of any
+    // kind reached the text cluster.
+    assert_eq!(
+        vision
+            .requests()
+            .iter()
+            .filter(|request| request.method == "POST")
+            .count(),
+        2,
+        "only the two message-image requests should reach the vision cluster"
+    );
     assert!(
         text.requests().iter().all(|request| request.method != "POST"),
         "no image request may reach the text cluster"

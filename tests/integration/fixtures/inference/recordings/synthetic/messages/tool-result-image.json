@@ -1,12 +1,12 @@
 {
   "version": 1,
-  "scenario_id": "messages/tool-result-image-text-only",
+  "scenario_id": "messages/tool-result-image",
   "protocol": "anthropic_messages",
   "provenance": {
     "kind": "synthetic",
     "provider": "synthetic",
     "model": "synthetic-tool-result-image-model",
-    "source_id": "controlled-anthropic-tool-result-image-text-only"
+    "source_id": "controlled-anthropic-tool-result-image"
   },
   "normalization": {
     "version": 1,
@@ -71,7 +71,7 @@
               "type": "error",
               "error": {
                 "type": "invalid_request_error",
-                "message": "Image content is not supported by the selected backend. Remove the image blocks from your request, or contact your platform administrator to enable image input for this backend."
+                "message": "tool_result `content` has an unsupported part `image`"
               },
               "request_id": null
             }

@@ -252,12 +252,19 @@ fn transform_vllm_rejects_images_before_text_only_backend() {
             assert_eq!(parse_status(&raw), 400, "{location} image must be rejected: {source}");
             let error: Value = serde_json::from_str(&parse_body(&raw)).expect("error should be JSON");
             assert_eq!(error["error"]["type"], "invalid_request_error", "{location}: {source}");
-            assert!(
-                error["error"]["message"]
-                    .as_str()
-                    .is_some_and(|message| message.contains("selected backend")),
-                "{location} rejection should name the image policy: {error}"
-            );
+            let message = error["error"]["message"].as_str().unwrap_or_default();
+            match location {
+                // A message image depends on the selected cluster's policy.
+                "message" => assert!(
+                    message.contains("selected backend"),
+                    "message rejection should name the image policy: {error}"
+                ),
+                // A tool_result image is rejected whatever the cluster declares.
+                _ => assert!(
+                    message.contains("tool_result"),
+                    "tool_result rejection should name the tool_result part: {error}"
+                ),
+            }
         }
     }
 
