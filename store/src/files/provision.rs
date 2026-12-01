@@ -14,9 +14,12 @@ use async_trait::async_trait;
 use serde_json::{Map, Value};
 
 use super::FileCatalog;
-use crate::factory::{
-    BackendError, BackendHandle, BackendNamespaceKey, EffectiveConfigKey, ProvisionedBackend, RetireBackend,
-    StoreBackendFactory,
+use crate::{
+    factory::{
+        BackendError, BackendHandle, BackendNamespaceKey, EffectiveConfigKey, ProvisionedBackend, RetireBackend,
+        StoreBackendFactory,
+    },
+    schema_objects::SchemaObject,
 };
 
 /// Everything the Files service needs from provisioning, bound together.
@@ -59,6 +62,14 @@ pub trait FileCatalogFactory: Send + Sync {
     ///
     /// Returns [`BackendError::Config`] when the configuration is malformed.
     fn namespace_key(&self, config: &Value) -> Result<Option<BackendNamespaceKey>, BackendError>;
+
+    /// List the SQL tables and indexes the catalog creates; see
+    /// [`StoreBackendFactory::schema_objects`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::Config`] when the configuration is malformed.
+    fn schema_objects(&self, config: &Value) -> Result<Option<Vec<SchemaObject>>, BackendError>;
 
     /// Validate configuration without I/O.
     ///
@@ -142,6 +153,11 @@ impl StoreBackendFactory for FilesBackendFactory {
     fn namespace_key(&self, config: &Value) -> Result<Option<BackendNamespaceKey>, BackendError> {
         let (factory, sub_config) = self.resolve_catalog(config)?;
         factory.namespace_key(&sub_config)
+    }
+
+    fn schema_objects(&self, config: &Value) -> Result<Option<Vec<SchemaObject>>, BackendError> {
+        let (factory, sub_config) = self.resolve_catalog(config)?;
+        factory.schema_objects(&sub_config)
     }
 
     fn validate_config(&self, config: &Value) -> Result<(), BackendError> {
@@ -268,6 +284,13 @@ mod tests {
             Ok(config["ns"].as_str().map(BackendNamespaceKey::new))
         }
 
+        fn schema_objects(&self, config: &Value) -> Result<Option<Vec<SchemaObject>>, BackendError> {
+            Ok(Some(vec![SchemaObject::new(
+                "fake table",
+                format!("{}_t", config["key"]),
+            )]))
+        }
+
         fn validate_config(&self, config: &Value) -> Result<(), BackendError> {
             if config.get("bad").is_some() {
                 return Err(BackendError::Config("bad".to_owned()));
@@ -317,6 +340,17 @@ mod tests {
         assert_ne!(k1, k2);
         assert!(k1.as_str().starts_with("files|"));
         assert!(k1.as_str().starts_with(&format!("files|{}:", "postgres:1:a".len())));
+    }
+
+    #[test]
+    fn schema_objects_are_the_catalogs() {
+        let (f, _) = factory();
+        // The sub-factory sees the `catalog` mapping, so its `key` selects the name.
+        assert_eq!(
+            f.schema_objects(&config("a")).unwrap(),
+            Some(vec![SchemaObject::new("fake table", "\"a\"_t")])
+        );
+        assert!(f.schema_objects(&json!({ "catalog": { "backend": "nope" } })).is_err());
     }
 
     #[test]

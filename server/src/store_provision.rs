@@ -29,8 +29,12 @@ use pingora_core::{
 };
 #[cfg(feature = "openai-files")]
 use praxis_ai_apis::store::files_backend_factory;
+#[cfg(any(feature = "openai-conversations", feature = "openai-files"))]
+use praxis_ai_apis::store::plan::validate_cross_store_collisions;
+#[cfg(feature = "openai-files")]
+use praxis_ai_apis::store::plan::validate_files_catalog_conflicts;
 #[cfg(feature = "openai-conversations")]
-use praxis_ai_apis::store::plan::{StoreRefLocation, coalesce_compatible_filter_refs, validate_cross_store_collisions};
+use praxis_ai_apis::store::plan::{StoreRefLocation, coalesce_compatible_filter_refs};
 #[cfg(feature = "openai-conversations")]
 use praxis_ai_apis::store::{CONVERSATIONS_STORE_NAME, DEFAULT_STORE_NAME};
 use praxis_ai_apis::store::{ResponseStoreRegistry, plan, store_backend_factories};
@@ -384,8 +388,12 @@ fn validate_and_deduplicate_refs(
         if let (Some(cache), Some(active_plans)) = (cache, active_plans) {
             preserve_active_store_configs(plans, active_plans, &factories, cache, &promoted)?;
         }
-        validate_cross_store_collisions(plans, &factories)?;
     }
+
+    #[cfg(any(feature = "openai-conversations", feature = "openai-files"))]
+    validate_cross_store_collisions(plans, &factories)?;
+    #[cfg(feature = "openai-files")]
+    validate_files_catalog_conflicts(plans, &factories)?;
 
     for plan in plans.iter_mut() {
         plan::deduplicate_refs(&format!("listener '{}'", plan.listener), &mut plan.refs, &factories)?;
@@ -3295,6 +3303,13 @@ filter_chains:
             Ok(EffectiveConfigKey::new(url))
         }
 
+        fn schema_objects(
+            &self,
+            config: &serde_json::Value,
+        ) -> Result<Option<Vec<praxis_ai_store::SchemaObject>>, BackendError> {
+            Ok(praxis_ai_store::responses_schema_objects_from_config(config))
+        }
+
         fn namespace_key(&self, config: &serde_json::Value) -> Result<Option<BackendNamespaceKey>, BackendError> {
             Ok(config
                 .get("database_url")
@@ -3379,6 +3394,13 @@ filter_chains:
             )))
         }
 
+        fn schema_objects(
+            &self,
+            config: &serde_json::Value,
+        ) -> Result<Option<Vec<praxis_ai_store::SchemaObject>>, BackendError> {
+            Ok(praxis_ai_store::responses_schema_objects_from_config(config))
+        }
+
         fn namespace_key(&self, config: &serde_json::Value) -> Result<Option<BackendNamespaceKey>, BackendError> {
             Ok(config
                 .get("database_url")
@@ -3423,6 +3445,13 @@ filter_chains:
                 field("responses_table"),
                 field("conversations_table"),
             )))
+        }
+
+        fn schema_objects(
+            &self,
+            config: &serde_json::Value,
+        ) -> Result<Option<Vec<praxis_ai_store::SchemaObject>>, BackendError> {
+            Ok(praxis_ai_store::responses_schema_objects_from_config(config))
         }
 
         fn namespace_key(&self, config: &serde_json::Value) -> Result<Option<BackendNamespaceKey>, BackendError> {

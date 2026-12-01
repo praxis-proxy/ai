@@ -7,7 +7,7 @@
 //! index names derive from it, the same way the response
 //! store derives its auxiliary names.
 
-use praxis_ai_store::{StoreError, validate_table_identifier};
+use praxis_ai_store::{SchemaObject, StoreError, validate_table_identifier};
 
 use crate::{
     postgres::{begin_initialization, check_schema_version, run_ddl, validate_expected_tables},
@@ -114,6 +114,22 @@ pub(super) fn pending_index(files: &str) -> String {
 /// Derive the cleanup lease index name from the files table name.
 pub(super) fn lease_index(files: &str) -> String {
     format!("{files}{LEASE_INDEX_SUFFIX}")
+}
+
+/// Every table and index the files schema creates for one files table name.
+///
+/// Must stay in lockstep with `generate_files_ddl`; the server's offline
+/// collision check compares these names.
+pub(crate) fn schema_objects(files: &str) -> Vec<SchemaObject> {
+    vec![
+        SchemaObject::new("files_table", files),
+        SchemaObject::new("files schema-version table", version_table(files)),
+        SchemaObject::new("files store-binding table", binding_table(files)),
+        SchemaObject::new("files list index", list_index(files)),
+        SchemaObject::new("files expiry index", expiry_index(files)),
+        SchemaObject::new("files pending index", pending_index(files)),
+        SchemaObject::new("files lease index", lease_index(files)),
+    ]
 }
 
 /// Validate the files table name against shared and `PostgreSQL` rules.
