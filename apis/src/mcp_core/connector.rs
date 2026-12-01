@@ -18,6 +18,7 @@ const MAX_CONNECTOR_URL_LEN: usize = 2048;
 /// Host of the internal URL that labels a connector served through the
 /// outbound chain. The reserved `.invalid` name never resolves, so a URL dial
 /// of this label fails closed.
+#[cfg(feature = "openai-mcp-tools")]
 const BROKER_LABEL_HOST: &str = "mcp-broker.invalid";
 
 // -----------------------------------------------------------------------------
@@ -105,6 +106,7 @@ impl ToolAdmissionConfig {
     }
 }
 
+#[cfg(feature = "openai-mcp-tools")]
 impl ConnectorConfig {
     /// The URL that identifies this connector's target: its `server_url`, or
     /// for a broker connector an internal label whose path is `broker_path`.
@@ -228,6 +230,7 @@ mod tests {
         serde_yaml::from_str(yaml).unwrap()
     }
 
+    #[cfg(feature = "openai-mcp-tools")]
     #[test]
     fn broker_path_connector_gets_an_unresolvable_label_url() {
         let parsed = connectors("[{id: tools, broker_path: /mcp}]");

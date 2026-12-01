@@ -105,14 +105,13 @@ fn broker_in_connector_chain_serves_session_policy_and_credentials() {
         sessions
             .iter()
             .all(|session| *session == sessions[0] && session.is_some()),
-        "both calls reuse the one backend session: {sessions:?}"
+        "both calls reuse the one backend session"
     );
     for request in weather.received_requests() {
         if request.json_rpc_method.as_deref() == Some("tools/call") {
             assert!(
                 has_header(&request.headers, "authorization", &format!("Bearer {TOOL_TOKEN}")),
-                "tools/call carries the forwarded credential: {:?}",
-                request.headers
+                "tools/call carries the forwarded credential"
             );
         }
     }
@@ -209,7 +208,12 @@ fn abandoned_call_does_not_leave_its_backend_session_in_use() {
 
     assert_eq!(parse_status(&raw), 200, "timed-out calls are tool errors: {raw}");
     let sessions = weather.session_ids_for("tools/call");
-    assert_eq!(sessions.len(), 2, "both calls reach the server: {sessions:?}");
+    assert_eq!(
+        sessions.len(),
+        2,
+        "both calls reach the server, got {} calls",
+        sessions.len()
+    );
     assert_ne!(
         sessions[0], sessions[1],
         "the second call must not reuse the session its abandoned call was on"
