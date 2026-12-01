@@ -181,7 +181,7 @@ impl HttpFilter for AnthropicMessagesToChatCompletionsStreamFilter {
             return Ok(FilterAction::Continue);
         }
 
-        if ctx.get_filter_state::<StreamState>().is_some_and(is_stream_failed) {
+        if ctx.get_filter_state::<StreamState>().is_some_and(is_stream_terminal) {
             if end_of_stream {
                 ctx.remove_filter_state::<StreamState>();
             }
@@ -245,14 +245,19 @@ fn decode_and_process_chunk(
         return Ok(None);
     }
 
-    process_sse_chunk(
+    let mut output = process_sse_chunk(
         state,
         chunk_str,
         end_of_stream,
         max_partial_event_bytes,
         max_tool_blocks,
-    )
-    .map(Some)
+    )?;
+    if end_of_stream && !is_stream_terminal(state) {
+        let mut buf = output.to_vec();
+        emit_missing_done_error(state, &mut buf);
+        output = Bytes::from(buf);
+    }
+    Ok(Some(output))
 }
 
 /// Prefix any incomplete UTF-8 bytes retained from the previous chunk.
@@ -367,13 +372,14 @@ enum StreamProgress {
     Waiting,
     /// A message is in progress.
     Started,
+    /// The `[DONE]` sentinel was received; suppress subsequent chunks.
+    Completed,
     /// A terminal error was emitted; suppress subsequent chunks.
     Failed,
 }
 
 /// Private state owned by one pipeline filter instance.
 #[derive(Default)]
-#[expect(clippy::struct_excessive_bools, reason = "streaming progress flags")]
 struct StreamState {
     /// Incremental SSE framing state.
     buffer: EventBuffer,
@@ -403,8 +409,6 @@ struct StreamState {
     input_tokens: Option<u64>,
     /// Most recently reported cached prompt token count.
     cache_read_tokens: Option<u64>,
-    /// Whether the upstream `[DONE]` sentinel was received.
-    done_received: bool,
 }
 
 /// Seed or access instance state in direct-hook tests.
@@ -455,14 +459,11 @@ fn process_sse_chunk(
         process_event_block(state, block, &mut output, max_tool_blocks)?;
         consumed = end + 2;
         buffer.scanned = consumed;
-        if is_stream_failed(state) {
+        if is_stream_terminal(state) {
             return Ok(Bytes::from(output));
         }
     }
     store_event_buffer(state, buffer, consumed, end_of_stream, max_partial_event_bytes)?;
-    if end_of_stream && !state.done_received && !is_stream_failed(state) {
-        emit_missing_done_error(state, &mut output);
-    }
     Ok(Bytes::from(output))
 }
 
@@ -480,7 +481,7 @@ fn process_unbuffered_chunk(
     let mut output = Vec::new();
     while let Some((block, tail)) = remaining.split_once("\n\n") {
         process_event_block(state, block, &mut output, max_tool_blocks)?;
-        if is_stream_failed(state) {
+        if is_stream_terminal(state) {
             return Ok(Bytes::from(output));
         }
         remaining = tail;
@@ -490,9 +491,6 @@ fn process_unbuffered_chunk(
     buffer.pending_cr = pending_cr;
     buffer.emitted_cr = !pending_cr && text.ends_with('\r');
     store_event_buffer(state, buffer, 0, end_of_stream, max_partial_event_bytes)?;
-    if end_of_stream && !state.done_received && !is_stream_failed(state) {
-        emit_missing_done_error(state, &mut output);
-    }
     Ok(Bytes::from(output))
 }
 
@@ -555,6 +553,11 @@ fn is_armed(ctx: &HttpFilterContext<'_>) -> bool {
 /// Whether a terminal error event has already ended the client-visible stream.
 fn is_stream_failed(state: &StreamState) -> bool {
     matches!(state.progress, StreamProgress::Failed)
+}
+
+/// Whether the stream has reached a terminal state (completed or failed).
+fn is_stream_terminal(state: &StreamState) -> bool {
+    matches!(state.progress, StreamProgress::Completed | StreamProgress::Failed)
 }
 
 /// Whether the filter should arm: streaming request, SSE Content-Type, success status.
@@ -1116,7 +1119,6 @@ fn close_tool_block(state: &mut StreamState, tool_call_key: &str, output: &mut V
 /// `message_stop` never appear without the required opening event, yielding a
 /// structurally valid (empty) Anthropic stream instead of a malformed one.
 fn emit_done(state: &mut StreamState, output: &mut Vec<u8>) {
-    state.done_received = true;
     if is_stream_failed(state) {
         return;
     }
@@ -1129,6 +1131,7 @@ fn emit_done(state: &mut StreamState, output: &mut Vec<u8>) {
     emit_final_block_stop(state, output);
     emit_message_delta(state, output);
     emit_event(output, "message_stop", &serde_json::json!({"type": "message_stop"}));
+    state.progress = StreamProgress::Completed;
     debug!("streaming transformation complete");
 }
 
@@ -1395,17 +1398,18 @@ fn emit_event(output: &mut Vec<u8>, event_type: &str, data: &Value) {
     output.extend_from_slice(b"\n\n");
 }
 
-/// Emit a client-safe terminal error for an upstream outcome that cannot be
-/// represented in Anthropic's streaming schema.
-fn emit_upstream_transform_error(output: &mut Vec<u8>) {
-    let body = crate::anthropic::wire::error_body(
-        crate::anthropic::wire::ErrorType::Api,
-        "upstream response could not be transformed. Ask your platform administrator to check whether the Chat Completions backend returns valid streaming choices and tool calls.",
-        None,
-    );
+/// Emit an `event: error` SSE frame with an Anthropic API error body.
+fn emit_api_error_event(output: &mut Vec<u8>, message: &str) {
+    let body = crate::anthropic::wire::error_body(crate::anthropic::wire::ErrorType::Api, message, None);
     output.extend_from_slice(b"event: error\ndata: ");
     output.extend_from_slice(&body);
     output.extend_from_slice(b"\n\n");
+}
+
+/// Emit a client-safe terminal error for an upstream outcome that cannot be
+/// represented in Anthropic's streaming schema.
+fn emit_upstream_transform_error(output: &mut Vec<u8>) {
+    emit_api_error_event(output, "upstream response could not be transformed");
 }
 
 /// Emit a terminal error when the upstream stream closes without a `[DONE]`
@@ -1417,10 +1421,8 @@ fn emit_missing_done_error(state: &mut StreamState, output: &mut Vec<u8>) {
     } else {
         "upstream stream ended before delivering any content"
     };
-    let body = crate::anthropic::wire::error_body(crate::anthropic::wire::ErrorType::Api, message, None);
-    output.extend_from_slice(b"event: error\ndata: ");
-    output.extend_from_slice(&body);
-    output.extend_from_slice(b"\n\n");
+    debug!("upstream stream closed without terminal event");
+    emit_api_error_event(output, message);
     mark_stream_failed(state);
 }
 
@@ -1671,6 +1673,80 @@ mod tests {
         assert!(
             out.contains("upstream stream ended without a terminal event"),
             "error message should indicate missing terminal event: {out}"
+        );
+    }
+
+    #[test]
+    fn post_done_data_in_same_chunk_suppressed() {
+        let (filter, mut ctx) = make_filter_and_context();
+
+        let chunk = concat!(
+            "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"index\":0,\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+            "data: {\"id\":\"c2\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"content\":\"extra\"},\"index\":0}]}\n\n",
+        );
+        let mut body = Some(Bytes::from(chunk));
+        drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+
+        let out = String::from_utf8(body.unwrap().to_vec()).unwrap();
+        assert!(
+            out.contains("message_stop"),
+            "normal [DONE] should emit message_stop: {out}"
+        );
+        assert!(
+            !out.contains("extra"),
+            "data after [DONE] must not appear in output: {out}"
+        );
+        assert!(
+            !out.contains("event: error"),
+            "completed stream should not emit error: {out}"
+        );
+    }
+
+    #[test]
+    fn post_done_data_in_next_chunk_suppressed() {
+        let (filter, mut ctx) = make_filter_and_context();
+
+        let chunk1 = concat!(
+            "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"index\":0,\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let mut body1 = Some(Bytes::from(chunk1));
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+
+        let chunk2 = "data: {\"id\":\"c2\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"content\":\"extra\"},\"index\":0}]}\n\n";
+        let mut body2 = Some(Bytes::from(chunk2));
+        drop(filter.on_response_body(&mut ctx, &mut body2, true).unwrap());
+
+        let out1 = String::from_utf8(body1.unwrap().to_vec()).unwrap();
+        assert!(
+            out1.contains("message_stop"),
+            "normal [DONE] should emit message_stop: {out1}"
+        );
+        assert_eq!(
+            body2,
+            Some(Bytes::new()),
+            "data after [DONE] in next chunk must be suppressed"
+        );
+    }
+
+    #[test]
+    fn unterminated_done_treated_as_truncation() {
+        let (filter, mut ctx) = make_filter_and_context();
+
+        let chunk =
+            "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"index\":0}]}\n\n";
+        let mut body1 = Some(Bytes::from(chunk));
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+
+        // [DONE] without terminating blank line — discarded per SSE spec.
+        let mut body2 = Some(Bytes::from("data: [DONE]\n"));
+        drop(filter.on_response_body(&mut ctx, &mut body2, true).unwrap());
+
+        let out = String::from_utf8(body2.unwrap().to_vec()).unwrap();
+        assert!(
+            out.contains("event: error"),
+            "unterminated [DONE] should be treated as truncation: {out}"
         );
     }
 

@@ -1461,7 +1461,7 @@ mod tests {
                 CoverageStatus::SyntheticOnly,
             ]
         );
-        assert_eq!(report.features_total, 108, "manifest feature inventory count");
+        assert_eq!(report.features_total, 109, "manifest feature inventory count");
         assert_eq!(report.scenarios_total, 84, "manifest scenario inventory count");
         assert_eq!(report.recordings_total, 89, "manifest recording inventory count");
         assert_eq!(
@@ -1554,7 +1554,7 @@ mod tests {
                 "vertex/thought-usage",
             ]
         );
-        assert_eq!(manifest.features.len(), 108, "manifest must declare every feature");
+        assert_eq!(manifest.features.len(), 109, "manifest must declare every feature");
         assert_eq!(manifest.version, 1);
         assert_eq!(
             manifest

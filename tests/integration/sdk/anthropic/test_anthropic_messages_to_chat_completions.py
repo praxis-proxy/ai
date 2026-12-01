@@ -1788,21 +1788,27 @@ class TestStreamingResponseValidation:
         RecordingBackend.eof_without_done_stream_once = True
         events = []
         try:
-            with anthropic_client.messages.stream(
-                model=MODEL,
-                max_tokens=64,
-                messages=[{"role": "user", "content": "Hi"}],
-            ) as stream:
-                events.extend(stream)
-        except Exception:
-            pass
+            with pytest.raises(APIStatusError) as excinfo:
+                with anthropic_client.messages.stream(
+                    model=MODEL,
+                    max_tokens=64,
+                    messages=[{"role": "user", "content": "Hi"}],
+                ) as stream:
+                    events.extend(stream)
         finally:
             RecordingBackend.eof_without_done_stream_once = False
 
-        error_events = [e for e in events if getattr(e, "type", None) == "error"]
-        assert len(error_events) <= 1, (
-            f"at most one error event expected, got {len(error_events)}"
+        error = excinfo.value
+        assert error.body.get("type") == "error", (
+            "error envelope type must be 'error'"
         )
+        assert error.body.get("error", {}).get("type") == "api_error", (
+            "error type must be 'api_error'"
+        )
+        assert "upstream stream ended without a terminal event" in (
+            error.body.get("error", {}).get("message", "")
+        ), "error message should indicate the missing terminal event"
+
         proxy = proxy_process.get("proxy")
         if proxy is not None:
             assert proxy.poll() is None, (
