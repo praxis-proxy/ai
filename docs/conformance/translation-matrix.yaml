@@ -351,7 +351,7 @@ surfaces:
           without requiring an opt-in. The finite path rejects
           non-string reasoning and non-null `refusal` fields with a 500. A non-null
           streaming `delta.refusal` emits a terminal Anthropic error.
-        evidence: apis/src/anthropic/messages_to_chat_completions/request.rs:991-995; apis/src/anthropic/messages_to_chat_completions/request.rs:1526-1553; apis/src/anthropic/messages_to_chat_completions/response.rs:110-121; apis/src/anthropic/messages_to_chat_completions/response.rs:186-209; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:806-830; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1160-1240
+        evidence: apis/src/anthropic/messages_to_chat_completions/request.rs:991-995; apis/src/anthropic/messages_to_chat_completions/request.rs:1526-1548; apis/src/anthropic/messages_to_chat_completions/request.rs:1674-1702; apis/src/anthropic/messages_to_chat_completions/response.rs:110-121; apis/src/anthropic/messages_to_chat_completions/response.rs:186-209; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:806-830; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1160-1240
       request-reasoning-cache-controls:
         status: rejected
         note: >-

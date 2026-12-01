@@ -1524,12 +1524,7 @@ fn convert_content_blocks(messages: &mut Vec<Value>, role: &str, blocks: Vec<Val
             flush_content_parts(messages, &mut content_parts, role);
             convert_tool_result_block(block, messages, deferred_parts);
         } else if block_type == "thinking" {
-            if let Some(text) = take_string(&mut block, "thinking") {
-                match &mut reasoning {
-                    Some(reasoning) => reasoning.push_str(&text),
-                    None => reasoning = Some(text),
-                }
-            }
+            append_reasoning(&mut reasoning, block);
         } else {
             let parts = if after_tool_result {
                 &mut *deferred_parts
@@ -1540,14 +1535,15 @@ fn convert_content_blocks(messages: &mut Vec<Value>, role: &str, blocks: Vec<Val
         }
     }
 
-    let message_index = messages.len();
-    finalize_content_blocks(messages, role, &mut content_parts, tool_calls);
-    if let Some(reasoning) = reasoning {
-        if messages.len() == message_index {
-            messages.push(text_message(role.to_owned(), String::new()));
-        }
-        if let Some(message) = messages.get_mut(message_index) {
-            message["reasoning"] = Value::String(reasoning);
+    finalize_content_blocks(messages, role, &mut content_parts, tool_calls, reasoning);
+}
+
+/// Accumulate unsigned assistant thinking in encounter order.
+fn append_reasoning(reasoning: &mut Option<String>, mut block: Map<String, Value>) {
+    if let Some(text) = take_string(&mut block, "thinking") {
+        match reasoning {
+            Some(reasoning) => reasoning.push_str(&text),
+            None => *reasoning = Some(text),
         }
     }
 }
@@ -1680,7 +1676,9 @@ fn finalize_content_blocks(
     role: &str,
     content_parts: &mut Vec<Value>,
     tool_calls: Vec<Value>,
+    reasoning: Option<String>,
 ) {
+    let message_index = messages.len();
     if role == "assistant" && !tool_calls.is_empty() {
         let mut msg = Map::new();
         msg.insert("role".to_owned(), Value::String("assistant".to_owned()));
@@ -1691,6 +1689,15 @@ fn finalize_content_blocks(
         messages.push(Value::Object(msg));
     } else {
         flush_content_parts(messages, content_parts, role);
+    }
+
+    if let Some(reasoning) = reasoning {
+        if messages.len() == message_index {
+            messages.push(text_message(role.to_owned(), String::new()));
+        }
+        if let Some(message) = messages.get_mut(message_index) {
+            message["reasoning"] = Value::String(reasoning);
+        }
     }
 }
 
