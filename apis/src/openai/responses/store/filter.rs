@@ -215,6 +215,12 @@ impl ResponseStoreFilter {
     /// Runs in [`Self::on_request`], before request-body validation, so the
     /// route's documented empty POST body reaches the handler. Returns `None`
     /// for every other request.
+    ///
+    /// This is the **store half** of the cancel contract: it transitions a
+    /// locally persisted record. Provider-forwarded background responses are
+    /// not yet supported (creates reject `background: true`), so the handler
+    /// never races a real provider job. When the runtime half lands, it must
+    /// use a status-guarded write to avoid overwriting `cancelled`.
     async fn try_handle_cancel(&self, ctx: &HttpFilterContext<'_>) -> Result<Option<FilterAction>, FilterError> {
         if ctx.request.method != http::Method::POST {
             return Ok(None);
@@ -232,11 +238,14 @@ impl ResponseStoreFilter {
     /// Handle `POST /v1/responses/{id}/cancel`.
     ///
     /// Serves the OpenAI cancel contract against stored state: `queued` and
-    /// `in_progress` atomically transition to `cancelled` via compare-and-set,
-    /// an already-`cancelled` response is returned unchanged (idempotent), and
+    /// `in_progress` transition to `cancelled` via compare-and-set, an
+    /// already-`cancelled` response is returned unchanged (idempotent), and
     /// any other status is terminal and rejected without changing the record.
-    /// Interception happens in [`Self::on_request`], before request-body
-    /// validation, so the documented empty POST body reaches the handler.
+    ///
+    /// The CAS guards the cancel-over-complete direction (a completed record
+    /// triggers a re-read and a 400). The reverse — a worker completing after
+    /// cancel — requires the runtime write path to check the current status
+    /// before persisting; this handler does not enforce that invariant.
     async fn handle_cancel(
         &self,
         ctx: &HttpFilterContext<'_>,
@@ -256,7 +265,7 @@ impl ResponseStoreFilter {
         // Every attempt lost the claim race: the record is being written at
         // least as fast as this handler observes it. Report the store as
         // unavailable rather than guessing a status.
-        warn!(response_id = id, "cancel lost every compare-and-set race");
+        warn!(id, "cancel lost every compare-and-set race");
         Ok(FilterAction::Reject(reject_store_error()))
     }
 
@@ -828,24 +837,20 @@ async fn try_cancel_once(store: &OwnerScopedResponseStore, id: &str) -> Option<F
         Err(action) => return Some(action),
     };
 
-    let status = record
-        .response_object
-        .get("status")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
+    let Some(status) = record.response_object.get("status").and_then(Value::as_str) else {
+        warn!(id, "stored response has no status field");
+        return Some(FilterAction::Reject(reject_store_error()));
+    };
 
     match (status, is_background_record(&record.response_object)) {
         ("queued" | "in_progress", true) => try_claim_cancelled(store, id, record).await,
         ("cancelled", _) => {
-            debug!(
-                response_id = id,
-                "cancel is idempotent for an already-cancelled response"
-            );
-            Some(stored_response_rejection(&record.response_object))
+            debug!(id, "cancel is idempotent for an already-cancelled response");
+            Some(cancel_success_rejection(&record.response_object))
         },
         (other, _) => {
             debug!(
-                response_id = id,
+                id,
                 status = other,
                 "cancel rejected for a response that cannot be cancelled"
             );
@@ -859,14 +864,24 @@ async fn load_for_cancel(store: &OwnerScopedResponseStore, id: &str) -> Result<R
     match store.get_response(id).await {
         Ok(Some(record)) => Ok(record),
         Ok(None) => {
-            debug!(response_id = id, "response not found for cancel");
+            debug!(id, "response not found for cancel");
             Err(FilterAction::Reject(reject_not_found(id)))
         },
         Err(e) => {
-            warn!(response_id = id, error = %e, "response cancel lookup failed");
+            warn!(id, error = %e, "response cancel lookup failed");
             Err(FilterAction::Reject(reject_store_error()))
         },
     }
+}
+
+/// Build a cancelled copy of the stored response object.
+///
+/// Returns `None` when the stored value is not a JSON object.
+fn build_cancelled_object(response_object: &Value) -> Option<Value> {
+    let mut cancelled = response_object.clone();
+    let object = cancelled.as_object_mut()?;
+    object.insert("status".to_owned(), Value::String("cancelled".to_owned()));
+    Some(cancelled)
 }
 
 /// Atomically claim a cancellable record for cancellation.
@@ -878,41 +893,61 @@ async fn try_claim_cancelled(
     id: &str,
     record: ResponseRecord,
 ) -> Option<FilterAction> {
-    let mut cancelled = record.response_object.clone();
-    if let Some(object) = cancelled.as_object_mut() {
-        object.insert("status".to_owned(), Value::String("cancelled".to_owned()));
-    }
+    let Some(cancelled) = build_cancelled_object(&record.response_object) else {
+        warn!(id, "stored response is not a JSON object");
+        return Some(FilterAction::Reject(reject_store_error()));
+    };
 
-    match store
-        .compare_and_swap_response_object(id, &record.response_object, &cancelled)
-        .await
-    {
+    map_cas_outcome(
+        store
+            .compare_and_swap_response_object(id, &record.response_object, &cancelled)
+            .await,
+        id,
+        &cancelled,
+    )
+}
+
+/// Translate a compare-and-set outcome into a cancel filter action.
+fn map_cas_outcome(
+    result: Result<ResponseCasOutcome, StoreError>,
+    id: &str,
+    cancelled: &Value,
+) -> Option<FilterAction> {
+    match result {
         Ok(ResponseCasOutcome::Applied) => {
-            debug!(response_id = id, "response cancelled");
-            Some(stored_response_rejection(&cancelled))
+            debug!(id, "response cancelled");
+            Some(cancel_success_rejection(cancelled))
         },
-        // A concurrent writer (a completing worker, another cancel) won the
-        // claim; the caller re-reads and acts on the new status.
         Ok(ResponseCasOutcome::Mismatch) => None,
         Ok(ResponseCasOutcome::NotFound) => {
-            debug!(response_id = id, "response vanished before cancel claim");
+            debug!(id, "response vanished before cancel claim");
             Some(FilterAction::Reject(reject_not_found(id)))
         },
         Err(e) => {
-            warn!(response_id = id, error = %e, "response cancel claim failed");
+            warn!(id, error = %e, "response cancel claim failed");
             Some(FilterAction::Reject(reject_store_error()))
         },
     }
 }
 
-/// Build the 200 rejection returning a stored response object, unchanged.
-fn stored_response_rejection(object: &Value) -> FilterAction {
-    let body = serde_json::to_vec(object).unwrap_or_default();
-    FilterAction::Reject(
-        Rejection::status(200)
-            .with_header("content-type", "application/json")
-            .with_body(body),
-    )
+/// Build the 200 rejection returning a stored response for the cancel endpoint.
+///
+/// Strips gateway-private keys (citation file map) so the response matches
+/// what `GET /v1/responses/{id}` returns.
+fn cancel_success_rejection(object: &Value) -> FilterAction {
+    let mut stripped = object.clone();
+    strip_stored_citation_files(&mut stripped);
+    match serde_json::to_vec(&stripped) {
+        Ok(body) => FilterAction::Reject(
+            Rejection::status(200)
+                .with_header("content-type", "application/json")
+                .with_body(body),
+        ),
+        Err(e) => {
+            warn!(error = %e, "cancel response serialization failed");
+            FilterAction::Reject(reject_store_error())
+        },
+    }
 }
 
 /// Build the 400 rejection for cancelling a terminal response.

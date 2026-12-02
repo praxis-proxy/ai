@@ -880,6 +880,23 @@ enum RecordingStoreFailure {
     Events,
 }
 
+/// CAS behavior override for cancel race tests.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum RecordingCasBehavior {
+    /// Normal compare-and-swap semantics.
+    Normal,
+    /// Every CAS call returns `Mismatch` without modifying the record.
+    AlwaysMismatch,
+    /// Every CAS call returns `NotFound`.
+    AlwaysNotFound,
+    /// Every CAS call returns a store error.
+    Error,
+    /// First CAS call sets the stored status to `"completed"` and returns
+    /// `Mismatch`; subsequent calls delegate to the normal CAS path (which
+    /// will also mismatch because the expected object is stale).
+    MismatchThenComplete,
+}
+
 struct RecordingResponseStore {
     upserts: std::sync::atomic::AtomicUsize,
     failure: RecordingStoreFailure,
@@ -888,6 +905,8 @@ struct RecordingResponseStore {
     /// `sequence_number`. Mirrors the real backend's owner-gated, insert-if-absent
     /// semantics so replay seam tests observe truthful behavior.
     events: std::sync::Mutex<std::collections::HashMap<String, Vec<crate::store::ResponseEventRecord>>>,
+    cas_behavior: RecordingCasBehavior,
+    cas_calls: std::sync::atomic::AtomicUsize,
 }
 
 impl RecordingResponseStore {
@@ -901,6 +920,8 @@ impl RecordingResponseStore {
             },
             records: std::sync::Mutex::new(std::collections::HashMap::new()),
             events: std::sync::Mutex::new(std::collections::HashMap::new()),
+            cas_behavior: RecordingCasBehavior::Normal,
+            cas_calls: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -909,6 +930,13 @@ impl RecordingResponseStore {
     fn new_failing_events() -> Self {
         Self {
             failure: RecordingStoreFailure::Events,
+            ..Self::new(false)
+        }
+    }
+
+    fn with_cas_behavior(cas_behavior: RecordingCasBehavior) -> Self {
+        Self {
+            cas_behavior,
             ..Self::new(false)
         }
     }
@@ -976,6 +1004,26 @@ impl crate::store::ResponseStore for RecordingResponseStore {
         expected_response_object: &serde_json::Value,
         response_object: &serde_json::Value,
     ) -> Result<crate::store::ResponseCasOutcome, crate::store::StoreError> {
+        let call_index = self.cas_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        match self.cas_behavior {
+            RecordingCasBehavior::AlwaysMismatch => return Ok(crate::store::ResponseCasOutcome::Mismatch),
+            RecordingCasBehavior::AlwaysNotFound => return Ok(crate::store::ResponseCasOutcome::NotFound),
+            RecordingCasBehavior::Error => {
+                return Err(crate::store::StoreError::Unavailable(
+                    "recording store: forced CAS failure".to_owned(),
+                ));
+            },
+            RecordingCasBehavior::MismatchThenComplete if call_index == 0 => {
+                let mut records = self.records.lock().expect("records mutex should not be poisoned");
+                if let Some(record) = records.get_mut(id).filter(|r| &r.owner == owner)
+                    && let Some(obj) = record.response_object.as_object_mut()
+                {
+                    obj.insert("status".to_owned(), serde_json::Value::String("completed".to_owned()));
+                }
+                return Ok(crate::store::ResponseCasOutcome::Mismatch);
+            },
+            RecordingCasBehavior::Normal | RecordingCasBehavior::MismatchThenComplete => {},
+        }
         let mut records = self.records.lock().expect("records mutex should not be poisoned");
         // Owner-scoped like the real backends: another principal's record is
         // reported as missing rather than swapped.
@@ -5281,6 +5329,128 @@ async fn cancel_after_a_completion_won_the_claim_reports_the_terminal_status() {
             .is_some_and(|m| m.contains("'completed'")),
         "error message should report the terminal status"
     );
+}
+
+/// Build a registry backed by a `RecordingResponseStore` with the given CAS
+/// behavior, seeded with one cancellable in-progress background record.
+fn init_cas_racing_registry(id: &str, cas_behavior: RecordingCasBehavior) -> ResponseStoreRegistry {
+    let owner = crate::test_utils::test_owner("default");
+    let store = Arc::new(RecordingResponseStore::with_cas_behavior(cas_behavior));
+    store
+        .records
+        .lock()
+        .expect("records mutex should not be poisoned")
+        .insert(
+            id.to_owned(),
+            ResponseRecord {
+                id: id.to_owned(),
+                owner,
+                created_at: 1000,
+                model: "gpt-4.1".to_owned(),
+                response_object: json!({"id": id, "object": "response", "background": true, "status": "in_progress"}),
+                input: json!([]),
+                messages: json!([{"role": "user", "content": "hello"}]),
+            },
+        );
+    let store_dyn: Arc<dyn PersistedStateBackend> = store;
+    let registry = ResponseStoreRegistry::new();
+    registry
+        .register(&Arc::from(DEFAULT_STORE_NAME), store_dyn)
+        .expect("recording store should register");
+    registry
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_cas_mismatch_then_completion_reports_terminal_status() {
+    let registry = init_cas_racing_registry("resp_cas_race", RecordingCasBehavior::MismatchThenComplete);
+
+    let rejection = run_cancel(&registry, "resp_cas_race").await;
+    assert_eq!(
+        rejection.status, 400,
+        "a completion that won the CAS race should produce 400 after re-read"
+    );
+
+    let body: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().expect("body should be present"))
+        .expect("body should be valid JSON");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("'completed'")),
+        "error message should report the terminal status that won the race"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_exhausted_cas_attempts_returns_500() {
+    let registry = init_cas_racing_registry("resp_cas_exhaust", RecordingCasBehavior::AlwaysMismatch);
+
+    let rejection = run_cancel(&registry, "resp_cas_exhaust").await;
+    assert_eq!(rejection.status, 500, "exhausting all CAS attempts should return 500");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_cas_not_found_returns_404() {
+    let registry = init_cas_racing_registry("resp_cas_vanish", RecordingCasBehavior::AlwaysNotFound);
+
+    let rejection = run_cancel(&registry, "resp_cas_vanish").await;
+    assert_eq!(
+        rejection.status, 404,
+        "a record deleted between read and CAS claim should return 404"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_cas_error_returns_500() {
+    let registry = init_cas_racing_registry("resp_cas_err", RecordingCasBehavior::Error);
+
+    let rejection = run_cancel(&registry, "resp_cas_err").await;
+    assert_eq!(rejection.status, 500, "a CAS store error should return 500");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_strips_citation_files_from_success_response() {
+    use crate::openai::responses::file_search_dispatch::citations::STORED_CITATION_FILES_KEY;
+
+    let owner = crate::test_utils::test_owner("default");
+    let store = Arc::new(RecordingResponseStore::new(false));
+    store
+        .records
+        .lock()
+        .expect("records mutex should not be poisoned")
+        .insert(
+            "resp_cit".to_owned(),
+            ResponseRecord {
+                id: "resp_cit".to_owned(),
+                owner,
+                created_at: 1000,
+                model: "gpt-4.1".to_owned(),
+                response_object: json!({
+                    "id": "resp_cit",
+                    "object": "response",
+                    "background": true,
+                    "status": "in_progress",
+                    STORED_CITATION_FILES_KEY: {"file-abc": "content.txt"}
+                }),
+                input: json!([]),
+                messages: json!([{"role": "user", "content": "hello"}]),
+            },
+        );
+    let store_dyn: Arc<dyn PersistedStateBackend> = store;
+    let registry = ResponseStoreRegistry::new();
+    registry
+        .register(&Arc::from(DEFAULT_STORE_NAME), store_dyn)
+        .expect("recording store should register");
+
+    let rejection = run_cancel(&registry, "resp_cit").await;
+    assert_eq!(rejection.status, 200, "cancel should succeed");
+
+    let body: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().expect("body should be present"))
+        .expect("body should be valid JSON");
+    assert!(
+        body.get(STORED_CITATION_FILES_KEY).is_none(),
+        "the gateway-private citation map must be stripped from the client response"
+    );
+    assert_eq!(body["status"], "cancelled", "status should be cancelled");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
