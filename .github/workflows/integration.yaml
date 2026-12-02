@@ -1029,23 +1029,36 @@ jobs:
 
       - name: Build test binary
         # Compiled outside the namespace, where the network still exists.
-        run: cargo test -p praxis-tests-integration --features openai-all,store-all --test suite --no-run
+        run: |
+          set -euo pipefail
+          suite_bin="$(
+            cargo test -p praxis-tests-integration --features openai-all,store-all \
+              --test suite --no-run --message-format=json-render-diagnostics \
+              | jq -ser '
+                  map(select(.reason == "compiler-artifact" and .target.name == "suite"
+                    and .profile.test == true and .executable != null) | .executable)
+                  | if length == 1 then .[0] else error("expected one suite executable") end
+                '
+          )"
+          test -x "$suite_bin"
+          echo "PRAXIS_PI_SUITE_BIN=$suite_bin" >> "$GITHUB_ENV"
 
       - name: pi acceptance (network namespace)
+        # Match the working directory Cargo uses for suite tests.
+        working-directory: tests/integration
         run: |
           runner_uid="$(id -u)"
           runner_gid="$(id -g)"
           runner_home="$HOME"
-          runner_cargo_home="$CARGO_HOME"
           runner_path="$PATH"
 
           sudo unshare --net -- bash -ceu '
             runner_uid="$1"
             runner_gid="$2"
             runner_home="$3"
-            runner_cargo_home="$4"
-            runner_path="$5"
-            pi_bin="$6"
+            runner_path="$4"
+            pi_bin="$5"
+            suite_bin="$6"
 
             ip link set lo up
             if ip route show default | grep -q .; then
@@ -1065,21 +1078,16 @@ jobs:
               --clear-groups \
               -- env \
                 HOME="$runner_home" \
-                CARGO_HOME="$runner_cargo_home" \
-                CARGO_INCREMENTAL=0 \
                 PATH="$runner_path" \
                 PRAXIS_TEST_PI_BIN="$pi_bin" \
-                bash -ceu "
-                  cargo test --offline -p praxis-tests-integration --features openai-all,store-all --test suite \
-                    pi:: -- --skip examples:: --nocapture
-                "
+                "$suite_bin" pi:: --skip examples:: --nocapture
           ' bash \
             "$runner_uid" \
             "$runner_gid" \
             "$runner_home" \
-            "$runner_cargo_home" \
             "$runner_path" \
-            "$PRAXIS_TEST_PI_BIN"
+            "$PRAXIS_TEST_PI_BIN" \
+            "$PRAXIS_PI_SUITE_BIN"
 
   # ----------------------------------------------------------------------------
   # OpenAI Python SDK vs Vertex/Gemini translation (local fake backend)
