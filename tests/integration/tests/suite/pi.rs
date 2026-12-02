@@ -1135,7 +1135,7 @@ fn pi_lane_is_wired_in_ci() {
         &format!("PI_VERSION: \"{PI_PINNED_VERSION}\""),
         "fixtures/pi-cli/",
         // `pi::` alone also matches `examples::vllm_agentic_api::`.
-        "pi:: -- --skip examples::",
+        r#""$suite_bin" pi:: --skip examples::"#,
     ] {
         assert!(
             yaml.contains(needle),
