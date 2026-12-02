@@ -613,8 +613,12 @@ insecure_options:
         praxis_core::config::Config::from_yaml(&yaml).expect("config with a named outbound chain should parse");
     let proxy = start_proxy(&config);
 
+    // `initialize` answers on an SSE stream the server keeps open. A chain
+    // that buffered replies would wait for the held stream to close and never
+    // finish the handshake, so discovery would not reach `tools/list`.
     let mcp = start_mcp_mock_server_with_config(McpMockConfig {
         tools: vec![McpToolFixture::new("get_weather")],
+        sse_initialize_held_open: true,
         ..McpMockConfig::default()
     });
 
@@ -640,6 +644,31 @@ insecure_options:
         parse_status(&raw),
         200,
         "a named outbound_chain should boot and complete successfully"
+    );
+    assert!(
+        model
+            .requests()
+            .iter()
+            .any(|request| request.body.contains("weather__get_weather")),
+        "the tool discovered over the held-open SSE handshake reaches the model"
+    );
+    let posts: Vec<_> = mcp
+        .received_requests()
+        .into_iter()
+        .filter(|request| request.http_method == "POST")
+        .collect();
+    assert!(
+        posts
+            .iter()
+            .any(|request| request.json_rpc_method.as_deref() == Some("tools/list")),
+        "discovery lists tools after the streamed initialize"
+    );
+    assert!(
+        posts.iter().all(|request| request
+            .headers
+            .iter()
+            .any(|(name, value)| name.eq_ignore_ascii_case("x-mcp-client") && value == "praxis-ai-gateway")),
+        "every MCP exchange runs the named chain's header filter"
     );
 }
 

@@ -208,14 +208,10 @@ fn abandoned_call_does_not_leave_its_backend_session_in_use() {
 
     assert_eq!(parse_status(&raw), 200, "timed-out calls are tool errors: {raw}");
     let sessions = weather.session_ids_for("tools/call");
-    assert_eq!(
-        sessions.len(),
-        2,
-        "both calls reach the server, got {} calls",
-        sessions.len()
-    );
-    assert_ne!(
-        sessions[0], sessions[1],
+    // Plain `assert!` keeps session ids out of the failure output.
+    assert!(sessions.len() == 2, "both calls reach the server");
+    assert!(
+        sessions[0] != sessions[1],
         "the second call must not reuse the session its abandoned call was on"
     );
 }
