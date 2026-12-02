@@ -78,6 +78,51 @@ fn claude_code_lane_is_wired_in_ci() {
     );
 }
 
+#[test]
+fn every_documented_claude_code_route_runs_on_a_bump() {
+    // The compatibility doc qualifies native Messages and Messages -> Chat
+    // Completions. A Claude Code bump PR must run a real-client scenario for
+    // each: the CPU lane covers the translated route on every PR, and the GPU
+    // lane covers both once the PR carries `vllm-full-suite`.
+    let workflows = repo_root().join(".github/workflows");
+    let read = |name: &str| std::fs::read_to_string(workflows.join(name)).expect("workflow should be readable");
+
+    let integration = read("integration.yaml");
+    let cpu = workflow_job(&integration, "test-integration");
+    assert!(
+        cpu.contains("PRAXIS_TEST_CLAUDE_CODE_BIN: claude"),
+        "`test-integration` must run the Claude Code Messages -> Chat Completions scenario"
+    );
+    assert!(
+        integration.contains("      - \"tests/**\"") && integration.contains("      - \"xtask/**\""),
+        "integration.yaml must trigger on the paths a pin bump rewrites"
+    );
+
+    let vllm = read("vllm-integration.yaml");
+    let gpu = workflow_job(&vllm, "vllm-gpu-claude-acceptance");
+    assert!(
+        gpu.contains("github.event.label.name == 'vllm-full-suite'"),
+        "`vllm-gpu-claude-acceptance` must run when a PR is labeled `vllm-full-suite`"
+    );
+    for scenario in [
+        "claude_code_vllm::pinned_claude_code_drives_native_vllm_through_full_flow",
+        "claude_code_vllm::pinned_claude_code_drives_transformed_vllm_through_full_flow",
+        "claude_code_vllm::pinned_claude_code_auto_mode_drives_native_vllm_through_full_flow",
+        "claude_code_vllm::pinned_claude_code_auto_mode_drives_transformed_vllm_through_full_flow",
+    ] {
+        assert!(
+            gpu.contains(scenario),
+            "`vllm-gpu-claude-acceptance` must run {scenario}"
+        );
+    }
+
+    let latest = read("claude-code-latest.yaml");
+    assert!(
+        latest.contains("claude_code::pinned_claude_code_completes_messages_coding_workflow"),
+        "the latest-stable workflow must run the CPU Claude Code scenario"
+    );
+}
+
 /// The CPU lane's workflow step that installs the pinned Claude Code from npm.
 const INSTALL_STEP: &str = "Install pinned Claude Code CLI";
 
