@@ -724,9 +724,10 @@ fn call_result_to_output(result: &rmcp::model::CallToolResult, max_result_bytes:
 /// Serialize rmcp `ContentBlock` values into one lossless output string.
 ///
 /// Text-only results keep the simple newline-joined form for readability and
-/// backward compatibility. Any result carrying non-text content (image, audio,
-/// embedded resource, or resource link) is serialized as the compact JSON MCP
-/// content array so that no block is silently dropped.
+/// backward compatibility. Separators follow block emission order, so empty
+/// text blocks still keep a `\n` boundary. Any result carrying non-text content
+/// (image, audio, embedded resource, or resource link) is serialized as the
+/// compact JSON MCP content array so that no block is silently dropped.
 ///
 /// # Errors
 ///
@@ -741,26 +742,7 @@ pub(crate) fn content_blocks_to_output(
         .iter()
         .all(|block| matches!(block, rmcp::model::ContentBlock::Text(_)))
     {
-        let mut output = String::new();
-        for block in blocks {
-            let rmcp::model::ContentBlock::Text(text) = block else {
-                unreachable!("text-only content was checked above")
-            };
-            let separator_bytes = usize::from(!output.is_empty());
-            let next_bytes = output
-                .len()
-                .checked_add(separator_bytes)
-                .and_then(|bytes| bytes.checked_add(text.text.len()))
-                .ok_or_else(|| MCP_RESULT_TOO_LARGE.to_owned())?;
-            if next_bytes > max_result_bytes {
-                return Err(MCP_RESULT_TOO_LARGE.to_owned());
-            }
-            if separator_bytes != 0 {
-                output.push('\n');
-            }
-            output.push_str(&text.text);
-        }
-        return Ok(output);
+        return join_text_content_blocks(blocks, max_result_bytes);
     }
 
     let output_bytes = serialized_len(blocks).map_err(|e| format!("failed to size MCP content blocks: {e}"))?;
@@ -768,6 +750,32 @@ pub(crate) fn content_blocks_to_output(
         return Err(MCP_RESULT_TOO_LARGE.to_owned());
     }
     serde_json::to_string(blocks).map_err(|e| format!("failed to serialize MCP content blocks: {e}"))
+}
+
+/// Join text-only MCP blocks with `\n`, preserving empty-block boundaries.
+fn join_text_content_blocks(blocks: &[rmcp::model::ContentBlock], max_result_bytes: usize) -> Result<String, String> {
+    let mut output = String::new();
+    let mut emitted_block = false;
+    for block in blocks {
+        let rmcp::model::ContentBlock::Text(text) = block else {
+            unreachable!("text-only content was checked above")
+        };
+        let separator_bytes = usize::from(emitted_block);
+        let next_bytes = output
+            .len()
+            .checked_add(separator_bytes)
+            .and_then(|bytes| bytes.checked_add(text.text.len()))
+            .ok_or_else(|| MCP_RESULT_TOO_LARGE.to_owned())?;
+        if next_bytes > max_result_bytes {
+            return Err(MCP_RESULT_TOO_LARGE.to_owned());
+        }
+        if separator_bytes != 0 {
+            output.push('\n');
+        }
+        output.push_str(&text.text);
+        emitted_block = true;
+    }
+    Ok(output)
 }
 
 #[cfg(test)]
