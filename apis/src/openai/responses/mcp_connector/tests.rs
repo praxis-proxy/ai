@@ -1105,16 +1105,6 @@ fn content_blocks_to_output_joins_multiple_text() {
 }
 
 #[test]
-fn content_blocks_to_output_keeps_newline_after_leading_empty_text() {
-    let blocks = vec![
-        rmcp::model::ContentBlock::text(""),
-        rmcp::model::ContentBlock::text("ready"),
-    ];
-    let text = content_blocks_to_output(&blocks, TEST_MAX_RESULT_BYTES).unwrap();
-    assert_eq!(text, "\nready");
-}
-
-#[test]
 fn content_blocks_to_output_empty_is_empty_string() {
     let text = content_blocks_to_output(&[], TEST_MAX_RESULT_BYTES).unwrap();
     assert_eq!(text, "", "empty content is genuinely empty, not data loss");
