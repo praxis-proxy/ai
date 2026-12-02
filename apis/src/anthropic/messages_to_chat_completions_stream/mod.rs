@@ -389,6 +389,8 @@ struct StreamState {
     input_tokens: Option<u64>,
     /// Most recently reported cached prompt token count.
     cache_read_tokens: Option<u64>,
+    /// Cached prompt token count emitted in the opening `message_start`.
+    start_cache_read_tokens: Option<u64>,
 }
 
 /// Seed or access instance state in direct-hook tests.
@@ -761,6 +763,7 @@ fn extract_usage_tokens(state: &mut StreamState, chunk: &Value) {
 /// Emit the initial `message_start` event and mark the stream as started.
 fn emit_message_start(state: &mut StreamState, chunk: &Value, output: &mut Vec<u8>) {
     let model = chunk.get("model").and_then(Value::as_str).unwrap_or("");
+    let usage = message_start_usage(state);
 
     emit_event(
         output,
@@ -776,11 +779,12 @@ fn emit_message_start(state: &mut StreamState, chunk: &Value, output: &mut Vec<u
                 "stop_reason": null,
                 "stop_sequence": null,
                 "stop_details": null,
-                "usage": message_start_usage(state),
+                "usage": usage,
                 "container": null
             }
         }),
     );
+    state.start_cache_read_tokens = state.cache_read_tokens;
     state.progress = StreamProgress::Started;
 }
 
@@ -1145,11 +1149,21 @@ fn emit_message_delta(state: &StreamState, output: &mut Vec<u8>) {
 }
 
 /// Build terminal delta usage from the retained typed counts.
+///
+/// A cache count cleared by the final usage object is emitted as an explicit
+/// zero rather than null: SDK accumulation treats an omitted delta count as
+/// "the `message_start` value survives", so null would leave the opening
+/// event's stale cache count in the client's final message.
 fn collect_delta_usage(state: &StreamState) -> MessageDeltaUsage {
+    let cache_read = match state.cache_read_tokens {
+        Some(cached) => Some(cached),
+        None => state.start_cache_read_tokens.map(|_| 0),
+    };
+
     MessageDeltaUsage::new(
         state.output_tokens,
         non_cached_input_tokens(state.input_tokens, state.cache_read_tokens),
-        state.cache_read_tokens,
+        cache_read,
     )
 }
 
@@ -2042,11 +2056,7 @@ mod tests {
         let delta = event_data(&out3, "message_delta");
         let delta_usage = delta.get("usage").unwrap();
         assert_u64_field(delta_usage, "input_tokens", 20, "message_delta usage");
-        assert_eq!(
-            delta_usage.get("cache_read_input_tokens"),
-            Some(&Value::Null),
-            "final usage without cache details must reset the cache count"
-        );
+        assert_u64_field(delta_usage, "cache_read_input_tokens", 0, "message_delta usage");
     }
 
     #[test]

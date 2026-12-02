@@ -117,6 +117,7 @@ class RecordingBackend(BaseHTTPRequestHandler):
     fragmented_stream_once = False
     usage_first_chunk_stream_once = False
     late_usage_stream_once = False
+    cleared_cache_stream_once = False
     plain_stream_once = False
     error_response_once = False
     named_tool_finish_gate = threading.Event()
@@ -180,6 +181,9 @@ class RecordingBackend(BaseHTTPRequestHandler):
             elif RecordingBackend.late_usage_stream_once:
                 RecordingBackend.late_usage_stream_once = False
                 self._send_late_usage_stream()
+            elif RecordingBackend.cleared_cache_stream_once:
+                RecordingBackend.cleared_cache_stream_once = False
+                self._send_cleared_cache_stream()
             elif RecordingBackend.plain_stream_once:
                 RecordingBackend.plain_stream_once = False
                 self._send_plain_stream()
@@ -520,6 +524,29 @@ class RecordingBackend(BaseHTTPRequestHandler):
             }),
             stub_stream_chunk({"role": "assistant", "content": "Hi"}, "stop"),
             stub_usage_chunk({"prompt_tokens": 14, "completion_tokens": 2, "total_tokens": 16}),
+        ])
+
+    def _send_cleared_cache_stream(self):
+        """Send a stream whose final usage clears an opening cache count.
+
+        The first chunk carries prompt usage with a cached-token detail, so
+        `message_start` reports a cache read; the final usage object reports
+        prompt counts without cache details, so the terminal `message_delta`
+        must clear the opening count with an explicit zero.
+        """
+        self._send_sse([
+            stub_stream_chunk(
+                {"role": "assistant"},
+                None,
+                {
+                    "prompt_tokens": 13,
+                    "completion_tokens": 0,
+                    "total_tokens": 13,
+                    "prompt_tokens_details": {"cached_tokens": 5},
+                },
+            ),
+            stub_stream_chunk({"role": "assistant", "content": "Hi"}, "stop"),
+            stub_usage_chunk({"prompt_tokens": 20, "completion_tokens": 2, "total_tokens": 22}),
         ])
 
     def _send_plain_stream(self):
@@ -1703,6 +1730,44 @@ class TestStreamingResponseValidation:
         assert delta_usage.cache_read_input_tokens is None, (
             "usage state must be replaced per usage object, not merged"
         )
+
+    def test_final_usage_clearing_start_cache_resets_sdk_usage(self, anthropic_client):
+        # The opening usage carries a cached-token detail and the final usage
+        # does not, so the terminal delta must clear the cache count with an
+        # explicit zero: SDK accumulation keeps the message_start count when a
+        # delta omits one, so a null would leave the stale value in the final
+        # message and overcount input tokens.
+        RecordingBackend.cleared_cache_stream_once = True
+        try:
+            with anthropic_client.messages.stream(
+                model=MODEL, max_tokens=64,
+                messages=[{"role": "user", "content": "hello"}],
+            ) as stream:
+                start_usage = None
+                delta_usage = None
+                for event in stream:
+                    if event.type == "message_start":
+                        start_usage = event.message.usage
+                    elif event.type == "message_delta":
+                        delta_usage = event.usage
+                final_usage = stream.get_final_message().usage
+        finally:
+            RecordingBackend.cleared_cache_stream_once = False
+
+        assert start_usage is not None, "stream must open with message_start"
+        assert start_usage.input_tokens == 8
+        assert start_usage.cache_read_input_tokens == 5
+        assert delta_usage is not None, "stream must close with message_delta"
+        assert delta_usage.input_tokens == 20
+        assert delta_usage.cache_read_input_tokens == 0, (
+            "a cleared cache count must be an explicit zero, not null"
+        )
+        assert final_usage.input_tokens == 20
+        assert final_usage.cache_read_input_tokens == 0, (
+            "the SDK-accumulated final message must not retain the opening "
+            f"cache count: {final_usage.cache_read_input_tokens} != 0"
+        )
+        assert final_usage.output_tokens == 2
 
     def test_message_start_usage_stays_zero_without_upstream_usage(self, anthropic_client):
         # A stream that carries no usage until the final chunk must report
