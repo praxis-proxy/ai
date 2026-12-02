@@ -2856,19 +2856,14 @@ async fn list_tools_rejects_oversized_response() {
     // dedicated `ResponseTooLarge` variant, which callers map to HTTP 413 —
     // distinct from the generic 502 a plain `ListTools` failure yields.
     //
-    // NOTE: tools/list is a ClientRequest, so rmcp routes it through the
-    // streaming post_message_with_max_sse_event_size path. The server returns
-    // JSON (not SSE), so praxis buffers anyway (Blocker 5). The executor
-    // backstop passed to execute_streaming is 2x the binding cap (spec §4.5 F3),
-    // so when praxis buffers and trips on an oversized response, it reports the
-    // 2x limit. This is intentional: the buffered fallback is memory-bounded at
-    // 2x the cap (see subrequest_transport.rs streaming_executor_backstop doc).
+    // tools/list is a ClientRequest, so rmcp sends it through the streaming
+    // POST path. The chainless pipeline selects streaming, and the JSON reply
+    // is collected against the control-response ceiling.
     match err {
         McpClientError::ResponseTooLarge { limit, .. } => {
             assert_eq!(
-                limit,
-                2 * MAX_CONTROL_RESPONSE_BYTES,
-                "buffered fallback in execute_streaming is bounded at 2x the binding cap"
+                limit, MAX_CONTROL_RESPONSE_BYTES,
+                "a streamed JSON reply is bounded at the control ceiling"
             );
         },
         other => panic!("oversized response should surface as ResponseTooLarge, got: {other:?}"),

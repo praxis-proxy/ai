@@ -34,8 +34,8 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use praxis_core::config::InsecureOptions;
 use praxis_filter::{
-    BodyAccess, BodyMode, ChainBindingContext, FilterAction, FilterError, FilterPipeline, HttpFilter,
-    HttpFilterContext, Rejection, parse_filter_config,
+    BodyAccess, BodyMode, FilterAction, FilterError, FilterPipeline, HttpFilter, HttpFilterContext, Rejection,
+    parse_filter_config,
 };
 use tracing::{debug, warn};
 
@@ -276,8 +276,17 @@ fn settle_mcp_execution(state: &mut ResponsesState, results: &[McpCallResult]) -
 ///
 /// Ambient credentials, assertions, and trusted forwarded headers are scoped
 /// to configured connectors. Client-selected servers use only their own
-/// request-supplied credentials. Both discovery and execution share the bound
-/// outbound chain and are capped by the IRR's remaining deadline.
+/// request-supplied credentials. Discovery and execution are capped by the
+/// IRR's remaining deadline.
+///
+/// `outbound_chain` (an inline chain or a top-level `filter_chains` name) runs
+/// around every MCP exchange; Praxis binds it to this filter instance. The
+/// transport stages and validates each destination first, except for a
+/// `broker_path` connector, whose destination the chain's `mcp` broker and
+/// `load_balancer` select. Praxis rejects a chain that buffers response
+/// bodies, and, when any connector sets `broker_path`, a chain that can
+/// neither select a destination nor answer locally. A `broker_path` call
+/// fails when no `outbound_chain` is configured.
 pub struct McpConnectorFilter {
     /// Per-filter namespace preventing sessions from crossing dispatcher
     /// configuration boundaries within one logical execution.
@@ -286,7 +295,9 @@ pub struct McpConnectorFilter {
     pub(super) user_credential_slot: Option<String>,
     /// Optional opaque assertion slot required for configured connectors.
     pub(super) authorization_assertion_slot: Option<String>,
-    /// Outbound pipeline shared by discovery and execution.
+    /// Selector-only pipeline for an instance without an `outbound_chain`.
+    /// Its finalized posture also decides whether private MCP destinations
+    /// are permitted.
     pub(super) outbound_pipeline: Arc<FilterPipeline>,
     /// Trusted request headers explicitly allowed across the MCP boundary.
     pub(super) forward_headers: Vec<http::HeaderName>,
@@ -337,52 +348,23 @@ pub struct McpConnectorFilter {
 }
 
 impl McpConnectorFilter {
-    /// Build from parsed YAML config as a plain builtin (no chain binding).
+    /// Build from parsed YAML config.
     ///
-    /// This path cannot bind an operator `outbound_chain` (it has no
-    /// [`ChainBindingContext`]), so it builds an empty outbound pipeline and
-    /// rejects a configured `outbound_chain`. Production registers this filter as
-    /// chain-binding via [`Self::from_config_with_binding`]; this method exists for
-    /// the no-chain default and unit tests, and keeps the `name()` +
-    /// `from_config()` pair the filter-docs generator anchors on.
-    ///
-    /// [`ChainBindingContext`]: praxis_filter::ChainBindingContext
+    /// Core binds a configured `outbound_chain` to this instance (see
+    /// [`HttpFilter::outbound_http_requirements`]). The selector-only pipeline
+    /// built here serves an instance without one.
     ///
     /// # Errors
     ///
-    /// Returns [`FilterError`] if the config is invalid, carries an
-    /// `outbound_chain` (unsupported without chain binding), or the empty outbound
+    /// Returns [`FilterError`] if the config is invalid or the selector-only
     /// pipeline cannot be built.
     pub fn from_config(config: &serde_yaml::Value) -> Result<Box<dyn HttpFilter>, FilterError> {
         let cfg: McpConnectorConfig = parse_filter_config("openai_mcp_connector", config)?;
         let validated = build_config(cfg)?;
-        if validated.outbound_chain.is_some() {
-            return Err(FilterError::from(
-                "openai_mcp_connector: outbound_chain requires chain-binding registration; register this \
-                 filter with register_chain_binding, not as a plain builtin",
-            ));
-        }
-        // Empty outbound pipeline; posture stays at its safe default until pipeline
-        // finalization propagates the operator's global insecure options.
+        // Posture stays at its safe default until pipeline finalization
+        // propagates the operator's global insecure options.
         let outbound_pipeline = mcp_client::build_bare_outbound_pipeline(false)
             .map_err(|error| FilterError::from(format!("openai_mcp_connector: {error}")))?;
-        Self::assemble(&validated, outbound_pipeline)
-    }
-
-    /// Bind the inline or named outbound chain once for all MCP exchanges.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`FilterError`] if the config is invalid or chain binding fails.
-    pub fn from_config_with_binding(
-        config: &serde_yaml::Value,
-        ctx: &ChainBindingContext<'_>,
-    ) -> Result<Box<dyn HttpFilter>, FilterError> {
-        let cfg: McpConnectorConfig = parse_filter_config("openai_mcp_connector", config)?;
-        let mut validated = build_config(cfg)?;
-        let outbound_chain = validated.outbound_chain.take();
-        let outbound_pipeline =
-            mcp_client::bind_mcp_outbound_chain(outbound_chain, ctx, "openai_mcp_connector_outbound")?;
         Self::assemble(&validated, outbound_pipeline)
     }
 
@@ -1148,6 +1130,16 @@ struct PreparedMcpTools;
 impl HttpFilter for McpConnectorFilter {
     fn name(&self) -> &'static str {
         "openai_mcp_connector"
+    }
+
+    /// Opt into Core's per-instance `outbound_chain`. A `broker_path`
+    /// connector stages no destination, so a chain serving one must select it
+    /// or answer locally; Core checks that at load.
+    fn outbound_http_requirements(&self) -> Option<praxis_filter::OutboundHttpRequirements> {
+        Some(praxis_filter::OutboundHttpRequirements {
+            caller_stages_destination: self.broker_connectors.is_empty(),
+            requires_streaming: true,
+        })
     }
 
     fn visit_nested_pipelines(&mut self, visitor: &mut dyn FnMut(&mut FilterPipeline)) {

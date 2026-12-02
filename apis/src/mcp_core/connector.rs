@@ -15,9 +15,12 @@ const MAX_CONNECTORS: usize = 64;
 pub(crate) const MAX_CONNECTOR_ID_LEN: usize = 128;
 /// Maximum length in bytes for a connector server URL.
 const MAX_CONNECTOR_URL_LEN: usize = 2048;
-/// Host of the internal URL that labels a connector served through the
-/// outbound chain. The reserved `.invalid` name never resolves, so a URL dial
-/// of this label fails closed.
+/// Host of the internal URL that identifies a `broker_path` connector in MCP
+/// tool entries, which are keyed by `server_url` for fingerprints, display, and
+/// session pooling. The transport never dials it: a broker connector's
+/// exchanges stage no destination and the `outbound_chain` selects one. The
+/// reserved `.invalid` name keeps it unresolvable. Goes away with `server_url`
+/// (#2191 Phase 6).
 #[cfg(feature = "openai-mcp-tools")]
 const BROKER_LABEL_HOST: &str = "mcp-broker.invalid";
 
@@ -110,8 +113,6 @@ impl ToolAdmissionConfig {
 impl ConnectorConfig {
     /// The URL that identifies this connector's target: its `server_url`, or
     /// for a broker connector an internal label whose path is `broker_path`.
-    ///
-    /// The label host never resolves, so only a chain dial can reach it.
     pub(crate) fn target_url(&self) -> Result<Url, url::ParseError> {
         match self.broker_path.as_deref() {
             Some(path) => Url::parse(&format!("http://{BROKER_LABEL_HOST}{path}")),

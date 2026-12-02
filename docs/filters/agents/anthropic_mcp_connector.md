@@ -13,6 +13,8 @@ On the first round it validates `mcp_servers` and `mcp_toolset` tools, lists eac
 
 A client server is matched to an operator connector by URL. Unmatched URLs are rejected unless `allow_client_servers` is set. With `stream: true`, model blocks stream as they arrive. Executed calls produce `mcp_tool_result` blocks and the client receives one message lifecycle with usage summed across inference rounds.
 
+`outbound_chain` (an inline chain or a top-level `filter_chains` name) runs around every MCP exchange; Praxis binds it to this filter instance and rejects a chain that buffers response bodies.
+
 ## Configuration
 
 | Field | Type | Required | Description |
@@ -28,7 +30,6 @@ A client server is matched to an operator connector by URL. Unmatched URLs are r
 | `forward_headers` | string[] | no | Trusted request headers forwarded to configured connectors only. |
 | `user_credential` | string | no | Callout-credential slot carrying the per-user bearer for connectors. |
 | `authorization_assertion` | string | no | Callout-credential slot carrying an opaque authorization assertion. |
-| `outbound_chain` | string \| object | no | Outbound filter chain every MCP callout runs through. |
 | `timeout_ms` | integer | no | Timeout for one MCP `tools/list` or `tools/call`, in milliseconds. |
 | `max_servers` | integer | no | Maximum number of MCP servers one request may declare. |
 | `max_tools` | integer | no | Maximum number of tools accepted from one MCP server. |

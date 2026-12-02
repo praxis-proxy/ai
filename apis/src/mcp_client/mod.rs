@@ -59,20 +59,19 @@ pub use self::{
     session::{
         McpInitializeError, McpListingScope, McpSessionCallout, McpSessionClient, McpSessionError, McpSessionInit,
     },
-    streaming_selector::McpStreamingSelectorFilter,
     subrequest_transport::{McpExchangeStage, McpStreamingRequested},
 };
-use self::{session_pool::PooledSession, subrequest_transport::MAX_CONTROL_RESPONSE_BYTES};
+use self::{
+    session_pool::PooledSession, streaming_selector::McpStreamingSelectorFilter,
+    subrequest_transport::MAX_CONTROL_RESPONSE_BYTES,
+};
 #[cfg_attr(
     not(feature = "mcp"),
     expect(unused_imports, reason = "the hosted MCP adapters import the rest of the client")
 )]
 pub(crate) use self::{
     session_pool::{McpPoolKey, McpPoolNamespace, McpSessionPool},
-    subrequest_transport::{
-        McpCallout, bind_mcp_outbound_chain, build_bare_outbound_pipeline, mcp_resolution_policy,
-        transport_signal_error,
-    },
+    subrequest_transport::{McpCallout, build_bare_outbound_pipeline, mcp_resolution_policy, transport_signal_error},
 };
 use crate::StateOwner;
 

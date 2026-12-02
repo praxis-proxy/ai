@@ -5,7 +5,6 @@
 
 use std::{collections::HashMap, time::Duration};
 
-use praxis_core::config::ChainRef;
 use praxis_filter::FilterError;
 use serde::Deserialize;
 
@@ -89,10 +88,6 @@ pub(super) struct AnthropicMcpConnectorConfig {
     /// Callout-credential slot carrying an opaque authorization assertion.
     #[serde(default)]
     pub authorization_assertion: Option<String>,
-
-    /// Outbound filter chain every MCP callout runs through.
-    #[serde(default)]
-    pub outbound_chain: Option<ChainRef>,
 
     /// Timeout for one MCP `tools/list` or `tools/call`, in milliseconds.
     #[serde(default = "default_timeout_ms")]
