@@ -303,15 +303,16 @@ surfaces:
           A stream that ends with the [DONE] sentinel emits the normal
           content_block_stop / message_delta / message_stop terminal
           sequence, provided no prior terminal error was emitted and
-          content blocks are open. A stream that closes without [DONE]
-          emits a terminal Anthropic error event. An upstream
-          Content-Length: 0 response is rejected 502 in on_response
-          before the body phase. Lossy: Anthropic's documented ping
-          keep-alive is not emitted because the filter is a synchronous
-          chunk-by-chunk transform with no independent timer, and the
-          upstream Chat Completions protocol has no ping concept to
-          forward.
-        evidence: apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:153-159; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:248-261; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1125-1140; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1426-1435
+          the stream has not already been marked failed. Any open
+          content blocks are closed before the terminal events. A
+          stream that closes without [DONE] emits a terminal Anthropic
+          error event. An upstream Content-Length: 0 response is
+          rejected 502 in on_response before the body phase. Lossy:
+          Anthropic's documented ping keep-alive is not emitted because
+          the filter is a synchronous chunk-by-chunk transform with no
+          independent timer, and the upstream Chat Completions protocol
+          has no ping concept to forward.
+        evidence: apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:153-159; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:248-261; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1124-1145; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1445-1457
       upstream-error-midstream:
         status: dropped
         note: >-
@@ -329,7 +330,7 @@ surfaces:
           streaming emits a terminal Anthropic error and suppresses subsequent
           deltas and message_stop. It does not silently map the outcome to
           end_turn.
-        evidence: apis/src/anthropic/messages_to_chat_completions/response.rs:123-126; apis/src/anthropic/messages_to_chat_completions/mod.rs:408-419; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:755-776; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1312-1334
+        evidence: apis/src/anthropic/messages_to_chat_completions/response.rs:123-126; apis/src/anthropic/messages_to_chat_completions/mod.rs:408-419; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:755-777
       usage-accounting:
         status: translated-lossy
         note: >-
@@ -343,7 +344,7 @@ surfaces:
           on every chunk including the first), message_start reports 0
           because the pinned Anthropic schema requires non-nullable integer
           token counts.
-        evidence: apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:679-689; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:746-764; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1166-1172
+        evidence: apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:779-798; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1189-1206; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1208-1224
       cache-accounting:
         status: translated-lossy
         note: >-
@@ -360,12 +361,16 @@ surfaces:
           so billed reasoning output no longer vanishes. Lossy because the
           Chat Completions protocol carries no Anthropic signature: the
           translated block's signature is empty and cannot be replayed to a
-          native Anthropic API. A non-string reasoning field is rejected on
-          the finite path. A non-null finite `refusal` is read and refused
-          (the upstream success is rejected with 500); a non-null streaming
-          delta.refusal emits a terminal Anthropic error instead of being
-          silently dropped.
-        evidence: apis/src/anthropic/messages_to_chat_completions/response.rs:110-121; apis/src/anthropic/messages_to_chat_completions/response.rs:186-209; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:914-927; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1283-1309
+          native Anthropic API. However, inbound assistant turns containing
+          unsigned thinking blocks (empty signature) are accepted by the
+          request translator and converted back to Chat Completions reasoning
+          without requiring extended_thinking opt-in, preserving multi-turn
+          reasoning continuity through the proxy. A non-string reasoning
+          field is rejected on the finite path. A non-null finite `refusal`
+          is read and refused (the upstream success is rejected with 500); a
+          non-null streaming delta.refusal emits a terminal Anthropic error
+          instead of being silently dropped.
+        evidence: apis/src/anthropic/messages_to_chat_completions/response.rs:110-121; apis/src/anthropic/messages_to_chat_completions/response.rs:186-209; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:914-927; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1299-1357
       request-reasoning-cache-controls:
         status: rejected
         note: >-

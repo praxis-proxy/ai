@@ -1986,9 +1986,8 @@ class TestStreamingResponseValidation:
         error = excinfo.value
         assert error.body.get("type") == "error", "error envelope type must be error"
         assert error.body.get("error", {}).get("type") == "api_error", "error envelope error type must be api_error"
-        assert (
-            error.body.get("error", {}).get("message")
-            == "upstream response could not be transformed"
+        assert "upstream response could not be transformed" in (
+            error.body.get("error", {}).get("message", "")
         ), "error message must report the failed transformation"
         assert not any(event.type == "message_stop" for event in events), "aborted stream must not emit message_stop"
         assert not any(
@@ -2083,6 +2082,13 @@ class TestStreamingResponseValidation:
         assert "upstream stream ended without a terminal event" in (
             error.body.get("error", {}).get("message", "")
         ), "error message should indicate the missing terminal event"
+
+        # The stream delivered content before the truncation error.
+        assert len(events) > 0, (
+            "stream must deliver content events before the terminal error"
+        )
+        # pytest.raises guarantees exactly one APIStatusError; the SDK stream
+        # context manager surfaces only the first error event as an exception.
 
         proxy = proxy_process.get("proxy")
         if proxy is not None:

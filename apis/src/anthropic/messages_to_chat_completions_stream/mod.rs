@@ -154,7 +154,7 @@ impl HttpFilter for AnthropicMessagesToChatCompletionsStreamFilter {
             return Ok(FilterAction::Reject(crate::anthropic::wire::error_rejection(
                 502,
                 crate::anthropic::wire::ErrorType::Api,
-                "upstream stream ended before delivering any content",
+                "upstream stream ended before delivering any content. Ask your platform administrator to verify that the upstream is configured for Chat Completions-format streaming",
             )));
         }
 
@@ -1436,7 +1436,10 @@ fn emit_api_error_event(output: &mut Vec<u8>, message: &str) {
 /// Emit a client-safe terminal error for an upstream outcome that cannot be
 /// represented in Anthropic's streaming schema.
 fn emit_upstream_transform_error(output: &mut Vec<u8>) {
-    emit_api_error_event(output, "upstream response could not be transformed");
+    emit_api_error_event(
+        output,
+        "upstream response could not be transformed. Ask your platform administrator to verify that the upstream model is compatible with the Anthropic Messages format",
+    );
 }
 
 /// Emit a terminal error when the upstream stream closes without a `[DONE]`
@@ -1444,9 +1447,9 @@ fn emit_upstream_transform_error(output: &mut Vec<u8>) {
 /// and one that never started.
 fn emit_missing_done_error(state: &mut StreamState, output: &mut Vec<u8>) {
     let message = if matches!(state.progress, StreamProgress::Started) {
-        "upstream stream ended without a terminal event"
+        "upstream stream ended without a terminal event. Ask your platform administrator to verify that the upstream is configured for Chat Completions-format streaming"
     } else {
-        "upstream stream ended before delivering any content"
+        "upstream stream ended before delivering any content. Ask your platform administrator to verify that the upstream is configured for Chat Completions-format streaming"
     };
     debug!("upstream stream closed without terminal event");
     emit_api_error_event(output, message);
