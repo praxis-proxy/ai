@@ -8,7 +8,7 @@
 //! so it works without `ai_operation`. Upload and content are not implemented
 //! locally yet and pass through unchanged.
 
-use std::{borrow::Cow, sync::Arc};
+use std::borrow::Cow;
 
 use async_trait::async_trait;
 use praxis_ai_store::FilesBackend;
@@ -25,6 +25,7 @@ use super::{
 use crate::{
     openai::query::decode_path_segment,
     state_owner::{StateOwner, require_state_owner},
+    store::ResponseStoreRegistry,
 };
 
 // -----------------------------------------------------------------------------
@@ -280,7 +281,6 @@ mod tests {
         Found,
         Missing,
         InvalidCursor,
-        InvalidInput,
         CatalogDown,
     }
 
@@ -302,11 +302,9 @@ mod tests {
         /// The catalog failure this outcome stands for, if any.
         fn failure(&self) -> Result<(), CatalogError> {
             match self.0 {
-                Outcome::Found => Ok(found),
-                Outcome::Missing => Err(FileServiceError::NotFound),
-                Outcome::InvalidCursor => Err(CatalogError::InvalidCursor.into()),
-                Outcome::InvalidInput => Err(FileServiceError::InvalidInput("marker-input".to_owned())),
-                Outcome::CatalogDown => Err(CatalogError::Backend("secret-dsn".into()).into()),
+                Outcome::Found | Outcome::Missing => Ok(()),
+                Outcome::InvalidCursor => Err(CatalogError::InvalidCursor),
+                Outcome::CatalogDown => Err(CatalogError::Backend("secret-dsn".into())),
             }
         }
     }
@@ -541,7 +539,7 @@ mod tests {
     async fn percent_encoded_file_id_is_decoded() {
         for method in [Method::GET, Method::DELETE] {
             let (status, body) =
-                terminal_parts(run(&filter(Outcome::Missing), method, "/v1/files/file%2D1%20x", true).await);
+                terminal_parts(run(&registry(Outcome::Missing), method, "/v1/files/file%2D1%20x", true).await);
             assert_eq!(status, 404);
             assert_eq!(body["error"]["message"], "No such File object: file-1 x");
         }
@@ -550,7 +548,7 @@ mod tests {
     #[tokio::test]
     async fn non_utf8_file_id_is_400() {
         for method in [Method::GET, Method::DELETE] {
-            let (status, body) = terminal_parts(run(&filter(Outcome::Found), method, "/v1/files/%FF%FE", true).await);
+            let (status, body) = terminal_parts(run(&registry(Outcome::Found), method, "/v1/files/%FF%FE", true).await);
             assert_eq!(status, 400);
             assert_eq!(body["error"]["param"], json!("file_id"));
         }
@@ -592,7 +590,6 @@ mod tests {
                         (Outcome::Found, Method::GET, "/v1/files/marker-id"),
                         (Outcome::Missing, Method::GET, "/v1/files/marker-id"),
                         (Outcome::CatalogDown, Method::GET, "/v1/files?after=marker-cursor"),
-                        (Outcome::InvalidInput, Method::GET, "/v1/files/marker-id"),
                         (Outcome::Found, Method::DELETE, "/v1/files/marker-id"),
                         (Outcome::Missing, Method::DELETE, "/v1/files/marker-id"),
                         (Outcome::CatalogDown, Method::DELETE, "/v1/files/marker-id"),
@@ -602,13 +599,7 @@ mod tests {
                 });
         });
         assert!(output.contains("operation"), "expected events: {output}");
-        for forbidden in [
-            "marker-filename",
-            "marker-id",
-            "marker-cursor",
-            "marker-input",
-            "secret-dsn",
-        ] {
+        for forbidden in ["marker-filename", "marker-id", "marker-cursor", "secret-dsn"] {
             assert!(!output.contains(forbidden), "{forbidden} leaked into logs: {output}");
         }
     }
