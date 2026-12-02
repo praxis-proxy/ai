@@ -25,6 +25,8 @@ name: FIPS
 on:
   push:
     branches: [main]
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened, labeled]
@@ -50,10 +52,11 @@ jobs:
     # Keep label-triggered runs separate from the required image check.
     name: ${{ github.event.action == 'labeled' && 'ubi-image (FIPS host request)' || 'ubi-image' }}
     if: >-
-      github.event.action != 'labeled'
-      || (github.event.label.name == 'run-fips-host'
-          && github.repository_owner == 'praxis-proxy'
-          && github.event.pull_request.head.repo.full_name == github.repository)
+      !github.event.deleted
+      && (github.event.action != 'labeled'
+          || (github.event.label.name == 'run-fips-host'
+              && github.repository_owner == 'praxis-proxy'
+              && github.event.pull_request.head.repo.full_name == github.repository))
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
@@ -111,6 +114,7 @@ jobs:
       && github.repository_owner == 'praxis-proxy'
       && (github.event_name == 'schedule'
           || github.event_name == 'workflow_dispatch'
+          || (github.event_name == 'push' && github.ref_type == 'tag')
           || (github.event_name == 'pull_request'
               && github.event.action == 'labeled'
               && github.event.label.name == 'run-fips-host'
