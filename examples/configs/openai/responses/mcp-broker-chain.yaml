@@ -5,9 +5,15 @@
 # connector has no `server_url`: its `broker_path` names the broker in the
 # connector's `outbound_chain`, and the broker picks the MCP server.
 #
+# Both `mcp` entries are the same filter type; the `name` labels tell them
+# apart. Without `servers` it classifies; with `servers` it is the broker.
+# One entry cannot do both jobs because `policy` must run between them: it
+# needs the classified tool name, and a denied call must stop before the
+# broker picks a server or opens a backend session.
+#
 # The outbound chain runs in this order on every MCP exchange:
 #
-# 1. `mcp` without `servers` classifies the JSON-RPC request and publishes
+# 1. `mcp-classify` classifies the JSON-RPC request and publishes
 #    `mcp.method` and `mcp.name`, which `policy` requires.
 # 2. `policy` allows or denies the call by its broker tool name. A denied
 #    call never reaches the MCP server; the model receives a tool error.
@@ -16,10 +22,9 @@
 #    and `DELETE` carry no JSON-RPC message, so `policy` sets
 #    `require_protocol_metadata: false` to admit them; the broker answers
 #    both itself.
-# 3. `mcp` with `servers` is the broker. It answers `initialize`,
-#    `tools/list`, and session `DELETE` itself, opens one backend session
-#    per server for each connector session, and routes `tools/call` to the
-#    server's cluster.
+# 3. `mcp-broker` answers `initialize`, `tools/list`, and session `DELETE`
+#    itself, opens one backend session per server for each connector
+#    session, and routes `tools/call` to the server's cluster.
 # 4. `load_balancer` dials the cluster the broker selected.
 #
 # The model sees the broker's prefixed tool names. The broker forwards the
@@ -80,9 +85,10 @@ filter_chains:
                   - id: tools
                     broker_path: /mcp
                 outbound_chain:
-                  name: mcp-broker
+                  name: mcp-gateway
                   filters:
                     - filter: mcp
+                      name: mcp-classify
                       conditions:
                         - when:
                             methods: ["POST"]
@@ -93,6 +99,7 @@ filter_chains:
                       require_protocol_metadata: false
 
                     - filter: mcp
+                      name: mcp-broker
                       path: /mcp
                       backend_sessions:
                         handshake_timeout_ms: 5000
