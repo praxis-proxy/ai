@@ -56,13 +56,18 @@ def capture_upstream(responses=None):
 
 
 def tenant_config(provider, tenant, port, backend_port):
-    config = gateway_config(provider, "fixture-model", port)
+    standard_embeddings = provider == "standard-embeddings"
+    config = gateway_config("azure-embeddings" if standard_embeddings else provider, "fixture-model", port)
     listener, = config["listeners"]
     listener["name"] = tenant
     listener["filter_chains"] = [tenant]
     chain, = config["filter_chains"]
     chain["name"] = tenant
     filters = chain["filters"]
+    if standard_embeddings:
+        # Official OpenAI and vLLM use the same path and Bearer credential.
+        filters.pop(0)
+        filters[-2]["clusters"][0].update(header="Authorization", header_prefix="Bearer ")
     filters.insert(0, {
         "filter": "basic_auth",
         "strip_authorization": True,
@@ -82,6 +87,7 @@ def tenant_config(provider, tenant, port, backend_port):
     ("vertex", "/v1/chat/completions",
      "/v1/projects/fixture-project/locations/global/publishers/google/models/fixture-model:generateContent"),
     ("azure-embeddings", "/v1/embeddings", "/openai/v1/embeddings"),
+    ("standard-embeddings", "/v1/embeddings", "/v1/embeddings"),
 ])
 def test_cloud_route_tenant_admission(tmp_path, monkeypatch, provider, path, upstream_path):
     monkeypatch.setenv("AZURE_OPENAI_RESOURCE", "fixture-resource")
@@ -110,7 +116,7 @@ def test_cloud_route_tenant_admission(tmp_path, monkeypatch, provider, path, ups
         stack.callback(gateway.terminate)
         client = stack.enter_context(httpx.Client(timeout=10, trust_env=False))
         body = {"model": "fixture-model"}
-        if provider == "azure-embeddings":
+        if provider.endswith("embeddings"):
             body["input"] = ["hello"]
         else:
             body["messages"] = [{"role": "user", "content": "hello"}]
@@ -127,14 +133,14 @@ def test_cloud_route_tenant_admission(tmp_path, monkeypatch, provider, path, ups
             assert response.status_code == 429
             (target, upstream_headers, upstream_body), = captured
             assert urlsplit(target).path == upstream_path
-            if provider == "vertex":
+            if provider in {"vertex", "standard-embeddings"}:
                 assert upstream_headers.get_all("Authorization") == [f"Bearer upstream-{tenant}"]
             else:
                 assert upstream_headers.get_all("api-key") == [f"upstream-{tenant}"]
                 assert upstream_headers.get("Authorization") is None
             if provider == "azure":
                 assert parse_qs(urlsplit(target).query) == {"api-version": ["2024-10-21"]}
-            if provider == "azure-embeddings":
+            if provider.endswith("embeddings"):
                 assert upstream_body == body
 
         assert [len(captured) for _, captured in upstreams] == [1, 1]
@@ -158,11 +164,9 @@ def test_embeddings_preserves_provider_errors(tmp_path, monkeypatch, azure):
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
             port = listener.getsockname()[1]
-        config = tenant_config("azure-embeddings", "alpha", port, upstream_port)
+        provider = "azure-embeddings" if azure else "standard-embeddings"
+        config = tenant_config(provider, "alpha", port, upstream_port)
         config["insecure_options"] = {"allow_private_endpoints": True}
-        if not azure:
-            # OpenAI and vLLM both use the standard upstream path.
-            config["filter_chains"][0]["filters"].pop(1)
         config_file = tmp_path / "gateway.json"
         config_file.write_text(json.dumps(config))
         gateway = stack.enter_context(subprocess.Popen([str(binary), "-c", str(config_file)]))
