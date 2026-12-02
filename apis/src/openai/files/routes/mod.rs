@@ -12,8 +12,10 @@
 //! Each operation declares its owned contract (parameters, request body,
 //! success response, and pinned error responses) once, and the runtime
 //! request-body shape is derived from that same declaration so the two cannot
-//! diverge. Entries stay `Passthrough` until local handlers land, so the
-//! success and error responses are contract groundwork; generation and
+//! diverge. Every operation is `Passthrough` while no production pipeline can
+//! select the `openai_files` filter. `listFiles`, `retrieveFile` and
+//! `deleteFile` already declare their contracts, and switch to `Local` once
+//! the filter is registered and provisioned (#504). Generation and
 //! conformance comparison follow the declared contract, not the handling mode.
 //! Operation IDs are the official ones from the pinned OpenAI specification,
 //! reproduced verbatim including
@@ -412,7 +414,7 @@ mod tests {
         use super::*;
 
         #[test]
-        fn every_spec_declares_a_contract_but_passthrough_does_not_own_it() {
+        fn every_spec_declares_a_contract_and_passthrough_operations_do_not_own_it() {
             for spec in OPERATION_SPECS {
                 assert!(
                     spec.owned_contract().is_some(),
@@ -421,8 +423,8 @@ mod tests {
                 );
                 assert!(
                     !spec.owns_contract(),
-                    "{} is passthrough; switching to local requires handler-produced rejection \
-                     tests for every declared error status",
+                    "{} is passthrough until the filter is registered and provisioned; flip it to Local together \
+                     with handler-produced tests for every declared error status",
                     spec.operation_id()
                 );
             }
