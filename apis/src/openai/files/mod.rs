@@ -5,10 +5,19 @@
 //!
 //! With `openai-files`, this module also exposes the service, metadata
 //! catalog, and byte-store contracts for a local implementation. The default
-//! service is currently a placeholder.
+//! service implements `retrieve`, `list` and `delete`; upload and content are
+//! still placeholders. The `openai_files` filter serves list, retrieve and
+//! delete from the catalog and passes the other operations through. The filter
+//! is not registered yet, so no pipeline can select it (#504).
 
 #[cfg(feature = "openai-files")]
+mod config;
+#[cfg(feature = "openai-files")]
 pub(crate) mod contracts;
+#[cfg(feature = "openai-files")]
+mod filter;
+#[cfg(feature = "openai-files")]
+mod handlers;
 #[cfg(feature = "openai-files")]
 mod mapping;
 #[cfg(feature = "openai-files")]
@@ -23,6 +32,8 @@ mod store;
 
 #[cfg(feature = "openai-files")]
 pub use contracts::{FilePurpose, InvalidField, ListOrder as FileListOrder, UploadPurpose};
+#[cfg(feature = "openai-files")]
+pub use filter::OpenaiFilesFilter;
 #[cfg(feature = "openai-files")]
 pub use model::{FileExpiration, FileInfo, FileList, FilePage, FileStream, FileUploadMetadata};
 #[cfg(feature = "openai-files")]

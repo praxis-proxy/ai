@@ -45,9 +45,9 @@ Before tagging a release:
       validation and renders `not validated` without one; the CI
       qualification section still reports ancestor nightly evidence
 - [ ] FIPS compliance evidence is current:
-  - The `fips-host` job succeeded for the release commit. The release
-    workflow's `fips-proof` gate checks this; a missing or failed run blocks
-    the release unless `skip-fips-proof` is dispatched
+  - Pushing the release tag starts the FIPS host suite. The release
+    workflow's `fips-proof` gate waits for a passing `fips-host` run at
+    the exact release commit unless `skip-fips-proof` is dispatched
   - The release CI evidence table shows the FIPS workflow as `success`
   - The Conversations and Responses mTLS tests ran in `test-postgres-fips-host`
   - `make fips-deps` passes locally for the release commit

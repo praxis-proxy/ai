@@ -44,8 +44,9 @@ curl --fail-with-body http://127.0.0.1:8080/v1/chat/completions \
 
 Expect Chat Completions JSON mapped from Converse. With `"stream":true` and
 `curl -N`, the adapter decodes AWS EventStream frames into Chat SSE ending in
-`[DONE]`. Gaps in reasoning, cache accounting, and history are listed in the
-[matrix](../../conformance/translation-matrix.md). The translator has no
+`[DONE]`. Reasoning text arrives in the vLLM `reasoning` field on messages and
+deltas. Reasoning limits and the cache-accounting and history gaps are listed
+in the [matrix](../../conformance/translation-matrix.md). The translator has no
 generated reference page yet because of a
 [documentation tooling gap](../../developing/documentation-audit.md#remaining-gaps-and-separate-blockers);
 the filter itself exists.

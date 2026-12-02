@@ -1532,7 +1532,7 @@ jobs:
     env:
       CODEX_ARCHIVE: codex-x86_64-unknown-linux-musl.tar.gz
       CODEX_BIN: codex-x86_64-unknown-linux-musl
-      CODEX_VERSION: "0.170.0"
+      CODEX_VERSION: "0.172.0"
       CODEX_VLLM_BASE_IMAGE: ${{ needs.pins.outputs.codex_vllm_base_image }}
       CODEX_VLLM_BAKED_IMAGE: ${{ needs.pins.outputs.codex_vllm_baked_image }}
       CODEX_VLLM_FLAGS: ${{ needs.pins.outputs.codex_vllm_flags }}

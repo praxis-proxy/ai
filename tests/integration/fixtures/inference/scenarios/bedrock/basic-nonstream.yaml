@@ -8,6 +8,7 @@ features:
   - bedrock.converse.request.text
   - bedrock.converse.response.text
   - bedrock.converse.response.reasoning
+  - bedrock.converse.streaming.reasoning
   - bedrock.converse.request.tool_results
   - bedrock.converse.request.invalid_types
   - bedrock.converse.request.invalid_content
@@ -142,6 +143,28 @@ turns:
           messages:
             - role: user
               content: Hello
+          stream: true
+    expect:
+      client_status: 200
+      client_body_kind: sse
+      upstream_path: /model/synthetic-bedrock-model/converse-stream
+      upstream_body_kind: json
+      client_sse_events: []
+      upstream_sse_events: []
+  - name: reasoning-stream
+    request:
+      method: POST
+      path: /v1/chat/completions
+      headers:
+        content-type:
+          - application/json
+      body:
+        kind: json
+        value:
+          model: ${MODEL}
+          messages:
+            - role: user
+              content: What is the capital of France?
           stream: true
     expect:
       client_status: 200
