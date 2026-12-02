@@ -70,7 +70,7 @@ pub fn project_state_owner(parent: &RequestExtensions, child: &mut RequestExtens
 ///
 /// Request-driven persisted-state filters fail closed when the security filter
 /// is absent or incorrectly ordered.
-#[cfg(feature = "store")]
+#[cfg(any(feature = "store", feature = "openai-files"))]
 pub(crate) fn require_state_owner<'a>(ctx: &'a HttpFilterContext<'_>) -> Result<&'a StateOwner, FilterAction> {
     ctx.extensions.get::<StateOwner>().ok_or_else(|| {
         log_owner_decision("deny", "request_context", "missing_owner");
@@ -618,7 +618,7 @@ impl HttpFilter for StateOwnerFilter {
     fn request_body_access(&self) -> BodyAccess {
         // This filter does not inspect body bytes. ReadOnly participation makes
         // it run before downstream StreamBuffer consumers during pre-read.
-        BodyAccess::ReadOnly
+        BodyAccess::ReadOnly(praxis_filter::BodyRequirement::Optional)
     }
 
     async fn on_request(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {

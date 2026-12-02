@@ -29,21 +29,24 @@ LINT_FMT_CARGO = PATH="$$(dirname "$$(rustup which --toolchain nightly cargo)"):
 # Experimental filter features are package-specific and off by default.
 # Basic Auth is exposed by praxis-ai-proxy and forwarded by the integration-test
 # crate; it is not a praxis-ai-filters feature.
-FILTER_EXPERIMENTAL_FEATURES := azure-ad-filter,gcp-adc-filter,http-callout-filter,token-rate-limit-filter,token-ceiling-filter,inflight-tracker-filter,vertex-anthropic-filter
-INTEGRATION_EXPERIMENTAL_FEATURES := azure-ad-filter,basic-auth-filter,gcp-adc-filter,http-callout-filter,token-rate-limit-filter,token-ceiling-filter,inflight-tracker-filter,vertex-anthropic-filter
+FILTER_EXPERIMENTAL_FEATURES := azure-ad-filter,gcp-adc-filter,http-callout-filter,token-rate-limit-filter,token-quota-filter,token-ceiling-filter,inflight-tracker-filter,vertex-anthropic-filter,anthropic-mcp-connector-filter
+INTEGRATION_EXPERIMENTAL_FEATURES := azure-ad-filter,basic-auth-filter,gcp-adc-filter,http-callout-filter,token-rate-limit-filter,token-quota-filter,token-ceiling-filter,inflight-tracker-filter,vertex-anthropic-filter,anthropic-mcp-connector-filter
 # Experimental praxis-ai-apis features, whose unit tests live in that crate.
-APIS_EXPERIMENTAL_FEATURES := vertex-anthropic
+APIS_EXPERIMENTAL_FEATURES := vertex-anthropic,anthropic-mcp-connector
 # Release and container builds exclude experimental Responses and agents.
 # Opt in with PRAXIS_AI_FEATURES=full,openai-all,store-sqlite when needed.
 PRAXIS_AI_FEATURES ?= full
 # Crates that must never enter the explicit lean (`standard`) proxy graph.
 # openssl-sys is not on the list: praxis performs all cryptography through the
-# system OpenSSL, so its bindings are part of every build by design.
-LEAN_GRAPH_DENY := sqlx sqlx-core libsqlite3-sys native-tls rmcp sse-stream \
+# system OpenSSL, so its bindings are part of every build by design. rmcp and
+# sse-stream are not on it either: the `mcp` broker's backend sessions use the
+# shared MCP client (praxis-ai-apis `mcp-client`: rmcp's client model and
+# Streamable HTTP trait, no HTTP client or TLS stack).
+LEAN_GRAPH_DENY := sqlx sqlx-core libsqlite3-sys native-tls \
 	jsonschema utoipa tiktoken-rs reqwest serde_json_path tonic prost
 # Upper bound on crates (name@version, normal + build edges, host target) in the
-# explicit lean graph. Linux hosts measure 431, macOS 435 with Cargo.lock.
-LEAN_GRAPH_BUDGET ?= 435
+# explicit lean graph. Linux measures 436 and macOS 440 with Cargo.lock.
+LEAN_GRAPH_BUDGET ?= 440
 STORE_BACKEND_FREE_FEATURES := standard,openai-all
 STORE_POSTGRES_FEATURES := standard,openai-all,store-postgres
 STORE_POSTGRES_CERT_AUTH_FEATURES := openai-responses,store-postgres-cert-auth
@@ -58,11 +61,13 @@ endif
 .PHONY: all build release check clean \
 	test test-unit test-unit-apis test-unit-filters test-unit-proxy \
 	test-schema test-integration test-integration-core test-integration-experimental \
-	test-inference-fixtures test-inference-fixtures-core test-inference-xtask bench-model-to-provider \
+	test-inference-fixtures test-inference-fixtures-core test-inference-xtask \
+	bench-model-to-provider bench-model-to-header \
 	test-anthropic-sdk test-anthropic-sdk-v1 test-anthropic-sdk-v2 \
 	test-store-features test-store-features-check test-store-features-clippy \
 	test-store-features-clippy-group test-store-features-test print-store-clippy-groups \
 	test-responses-features \
+	test-s3-file-store test-s3-file-store-unit test-s3-file-store-e2e \
 	test-postgres-unit test-postgres-integration test-environment test-environment-suite \
 	test-token-rate-limit-valkey-unit test-token-rate-limit-valkey-integration \
 	test-token-rate-limit-sentinel-integration \
@@ -81,7 +86,7 @@ endif
 	fips-host-check fips-runtime-probe fips-image-save fips-image-load fips-image-tag fips-version \
 	container-fips container-fips-run \
 	fips-check fips-check-ubi fips-deps fips-report fips-signature-store fips-verify-image \
-	fips-image-ref fips-oc fips-scan fips-scanner fips-smoke
+	fips-image-ref fips-oc fips-scan fips-scanner fips-smoke fips-ci-inputs fips-check-pins
 
 # -------------------------------------------------------------------
 # All
@@ -124,7 +129,9 @@ container-run: | require-container-engine
 # Test
 # -------------------------------------------------------------------
 
-test:
+# S3 is outside openai-all/store-all, so the workspace and API unit suites
+# both depend on the explicit S3 feature test.
+test: test-s3-file-store-unit
 	cargo build -p praxis-ai-proxy --bin praxis-ai --features openai-all,store-all
 	PRAXIS_AI_BIN=$(abspath $(or $(CARGO_TARGET_DIR),target)/debug/praxis-ai) \
 	cargo test --workspace --features $(STORE_ALL_WORKSPACE_FEATURES) $(_NOCAPTURE)
@@ -135,7 +142,7 @@ test:
 # recompile chain (which was the ~38m long pole of the Tests workflow).
 test-unit: test-unit-apis test-unit-filters test-unit-proxy
 
-test-unit-apis:
+test-unit-apis: test-s3-file-store-unit
 	cargo test -p praxis-ai-apis $(_NOCAPTURE)
 	cargo test -p praxis-ai-apis --features full,openai-all,store-postgres $(_NOCAPTURE)
 	cargo test -p praxis-ai-apis --features full,openai-all,store-postgres,$(APIS_EXPERIMENTAL_FEATURES) $(_NOCAPTURE)
@@ -151,6 +158,11 @@ test-unit-filters:
 bench-model-to-provider:
 	cargo test --locked --release -p praxis-ai-filters --lib \
 		inference::model_to_provider::tests::mapping_latency_microbenchmark \
+		-- --ignored --exact --nocapture
+
+bench-model-to-header:
+	cargo test --locked --release -p praxis-ai-filters --lib \
+		inference::model_to_header::tests::duplicate_model_scan_latency_microbenchmark \
 		-- --ignored --exact --nocapture
 
 test-unit-proxy:
@@ -259,7 +271,7 @@ test-schema:
 # the harness refuses to build it from inside a test (see praxis_ai_bin in
 # tests/utils), because a nested cargo build inherits the outer run's
 # instrumentation and target-dir locks and can run for minutes.
-test-integration: test-integration-core test-integration-experimental
+test-integration: test-integration-core test-integration-experimental test-s3-file-store-e2e
 
 test-integration-core:
 	cargo build -p praxis-ai-proxy --bin praxis-ai --features openai-all,store-all
@@ -274,8 +286,8 @@ test-integration-experimental:
 	cargo build -p praxis-ai-proxy --bin praxis-ai --features openai-all,store-all,$(INTEGRATION_EXPERIMENTAL_FEATURES)
 	PRAXIS_AI_BIN=$(abspath $(or $(CARGO_TARGET_DIR),target)/debug/praxis-ai) \
 	cargo test -p praxis-tests-integration --features openai-all,store-all,$(INTEGRATION_EXPERIMENTAL_FEATURES) --test suite \
-		-- examples::azure_ad examples::gcp_adc examples::lakera_guard examples::token_rate_limit examples::token_ceiling examples::inflight_tracking \
-		examples::vertex_anthropic body_contracts \
+		-- examples::azure_ad examples::gcp_adc examples::lakera_guard examples::token_rate_limit examples::token_quota examples::token_ceiling examples::inflight_tracking \
+		examples::vertex_anthropic examples::anthropic_mcp_connector body_contracts \
 		$(if $(V),--nocapture)
 
 test-inference-fixtures: test-inference-fixtures-core test-inference-xtask
@@ -307,11 +319,15 @@ test-anthropic-sdk-v2:
 	uv run --with "anthropic==2.3.0" --with "pytest>=8.0" \
 		tests/integration/sdk/anthropic/test_anthropic_sdk_compat.py -s --anthropic-sdk-version=2.x
 
-# Every ignored test in praxis-ai-apis is a PostgreSQL store contract, so
-# --ignored alone selects them all: no name filter can drop one silently.
+# Every ignored test in praxis-ai-apis's library is a PostgreSQL store
+# contract, so --ignored alone selects them all: no name filter can drop one
+# silently. --lib keeps out the ignored RustFS E2E tests in
+# apis/tests/s3_file_store.rs, which `openai-files-s3` (needed here for the
+# in-memory byte store) would otherwise build; they need RUSTFS_S3_* and run in
+# test-s3-file-store-e2e. Keep every other ignored test out of apis/src.
 # Backend history regressions run the same way with only PostgreSQL enabled.
 test-postgres-unit:
-	cargo test -p praxis-ai-apis --no-default-features --features openai-all,store-all -- --ignored $(if $(V),--nocapture)
+	cargo test -p praxis-ai-apis --no-default-features --features openai-all,openai-files-s3,store-all --lib -- --ignored $(if $(V),--nocapture)
 	cargo test -p praxis-ai-store-backends --no-default-features --features postgres \
 		-- --ignored $(if $(V),--nocapture)
 
@@ -327,6 +343,19 @@ test-postgres-integration:
 		openai_responses_store_postgres \
 		openai_responses_store_postgres_mtls \
 		openai_conversations_postgres_mtls $(if $(V),--nocapture)
+
+# The API unit tests use an in-memory store but compile only with the S3 gate.
+# The live lane supplies HTTP transport and crypto only in this explicit test
+# command; the production openai-files-s3 feature remains aws-base only.
+test-s3-file-store: test-s3-file-store-unit test-s3-file-store-e2e
+
+test-s3-file-store-unit:
+	cargo test -p praxis-ai-apis --no-default-features --features openai-files-s3 \
+		--lib openai::files::store $(if $(V),-- --nocapture)
+
+test-s3-file-store-e2e: | require-container-engine
+	CONTAINER_ENGINE="$(CONTAINER_ENGINE)" V="$(V)" \
+		bash tests/integration/fixtures/s3/run-rustfs-file-store.sh
 
 test-token-rate-limit-sentinel-integration:
 	@test -n "$(SENTINEL_IMAGE)" || { echo "SENTINEL_IMAGE must be an immutable @sha256 image reference" >&2; exit 2; }
@@ -412,8 +441,12 @@ lint: lint-clippy lint-xtask
 lint-clippy: setup-lint-toolchains
 	$(LINT_CARGO) clippy --workspace --all-targets -- -D warnings
 	$(LINT_CARGO) clippy --workspace --all-targets \
-		--features $(STORE_ALL_WORKSPACE_FEATURES),xtask/openai-all,praxis-ai-proxy/azure-ad-filter,praxis-ai-proxy/basic-auth-filter,praxis-ai-proxy/gcp-adc-filter,praxis-ai-proxy/http-callout-filter,praxis-ai-proxy/token-rate-limit-filter,praxis-ai-proxy/token-ceiling-filter,praxis-ai-proxy/inflight-tracker-filter,praxis-ai-proxy/vertex-anthropic-filter,praxis-tests-integration/azure-ad-filter,praxis-tests-integration/basic-auth-filter,praxis-tests-integration/gcp-adc-filter,praxis-tests-integration/http-callout-filter,praxis-tests-integration/token-rate-limit-filter,praxis-tests-integration/token-ceiling-filter,praxis-tests-integration/inflight-tracker-filter,praxis-tests-integration/vertex-anthropic-filter \
+		--features $(STORE_ALL_WORKSPACE_FEATURES),xtask/openai-all,praxis-ai-proxy/azure-ad-filter,praxis-ai-proxy/basic-auth-filter,praxis-ai-proxy/gcp-adc-filter,praxis-ai-proxy/http-callout-filter,praxis-ai-proxy/token-rate-limit-filter,praxis-ai-proxy/token-quota-filter,praxis-ai-proxy/token-ceiling-filter,praxis-ai-proxy/inflight-tracker-filter,praxis-ai-proxy/vertex-anthropic-filter,praxis-tests-integration/azure-ad-filter,praxis-tests-integration/basic-auth-filter,praxis-tests-integration/gcp-adc-filter,praxis-tests-integration/http-callout-filter,praxis-tests-integration/token-rate-limit-filter,praxis-tests-integration/token-quota-filter,praxis-tests-integration/token-ceiling-filter,praxis-tests-integration/inflight-tracker-filter,praxis-tests-integration/vertex-anthropic-filter \
 		-- -D warnings
+	$(LINT_CARGO) clippy -p praxis-ai-apis --all-targets --no-default-features \
+		--features openai-files-s3 -- -D warnings
+	$(LINT_CARGO) clippy -p praxis-ai-apis --test s3_file_store --no-default-features \
+		--features openai-files-s3,object_store/aws -- -D warnings
 	$(MAKE) lint-lean
 	$(MAKE) check-dep-budget
 	$(LINT_FMT_CARGO) fmt --all -- --check
@@ -450,6 +483,8 @@ lint-xtask: lint-license-headers
 	cargo xtask check-anthropic-messages-registry
 	cargo xtask openresponses-coverage
 	cargo xtask translation-matrix
+	python3 .github/scripts/hosted_translation_docs.py --check
+	python3 .github/scripts/hosted_passthrough_docs.py --check
 
 # Rust sources in this workspace use Apache-2.0. Catch accidental MIT headers
 # before the xtask lints; git grep limits the check to tracked Rust source files.
@@ -533,7 +568,7 @@ coverage-check:
 #   make release-fips FIPS_FEATURES=aws-sigv4-filter,openai-responses,openai-file-resolve-filter,openai-conversations,store-postgres-cert-auth
 # General SQLx password authentication, SQLite, compaction, and
 # MCP dependencies have not been cleared for the FIPS profile.
-# FIPS_FEATURES mirrors Containerfile.fips and xtask/src/fips.rs.
+# The default profile mirrors Containerfile.fips, fips-check.toml and the runtime probe.
 #
 # The FIPS build goes to its own target directory so it never overwrites,
 # or is mistaken for, the standard build.
@@ -562,14 +597,14 @@ coverage-check:
 #                          point podman at Red Hat's signature store; needed
 #                          once on Debian/Ubuntu hosts, a no-op elsewhere
 #
-# The report, the image verification and the signature-store setup are
-# `cargo xtask fips` commands (xtask/src/fips/). XTASK_FIPS builds xtask
-# without its default features, so these targets never compile the standard
-# proxy build to run.
+# The shared cargo-fips-check tool handles the report, image verification,
+# signature-store setup and host attestation. Make installs the pinned
+# revision on first use. XTASK_FIPS still drives the AI listener probe.
 #
 # See docs/developing/fips.md and docs/developing/getting-started.md.
 
-FIPS_FEATURES           ?= aws-sigv4-filter
+FIPS_DEFAULT_FEATURES   := aws-sigv4-filter
+FIPS_FEATURES           ?= $(FIPS_DEFAULT_FEATURES)
 # The same list qualified for a multi-package cargo invocation.
 _COMMA                  := ,
 FIPS_FEATURES_QUALIFIED := $(subst $(_COMMA),$(_COMMA)praxis-ai-proxy/,praxis-ai-proxy/$(FIPS_FEATURES))
@@ -582,6 +617,12 @@ FIPS_BIN                ?= $(FIPS_TARGET_DIR)/release/praxis-ai
 # workspace's rust-version.
 FIPS_CARGO_EXTRA        ?=
 FIPS_CARGO_ARGS         := -p praxis-ai-proxy --no-default-features --features $(FIPS_FEATURES) --target-dir $(FIPS_TARGET_DIR)
+FIPS_CHECK_REPO         := https://github.com/praxis-proxy/cargo-fips-check
+FIPS_CHECK_REV          := a8dae23f90eb77e6890cc86df5ec6cf6da4e2e79
+FIPS_TOOLS_DIR          := $(FIPS_TARGET_DIR)/tools/$(FIPS_CHECK_REV)
+FIPS_CHECK_INSTALLED    := $(FIPS_TOOLS_DIR)/bin/cargo-fips-check
+FIPS_CHECK              ?= $(FIPS_CHECK_INSTALLED)
+_FIPS_CHECK_DEP         := $(if $(filter $(FIPS_CHECK_INSTALLED),$(FIPS_CHECK)),$(FIPS_CHECK_INSTALLED))
 # Red Hat's scanner reads the crate list that `cargo auditable` embeds in the
 # binary (the .dep-v0 section); without it a binary is graded inconclusive.
 # `make release-fips` embeds it when cargo-auditable is installed (`cargo
@@ -639,10 +680,15 @@ UNAME_S                 := $(shell uname -s | tr '[:upper:]' '[:lower:]')
 UNAME_M                 := $(shell uname -m)
 SHA256SUM               := $(if $(filter darwin,$(UNAME_S)),gsha256sum,sha256sum)
 OC_VERSION              := 4.22.14
+OC_URL                  := https://mirror.openshift.com/pub/openshift-v4/$(UNAME_M)/clients/ocp/$(OC_VERSION)/openshift-client-linux-$(OC_VERSION).tar.gz
 OC_DIR                  := $(FIPS_TARGET_DIR)/bin
 OC                      := $(OC_DIR)/oc
 OC_SHA256_linux_x86_64  := 7dbe8c2813bc09e18a666155eb4fa88dc3260c3832c553aa16d86c7c4277ba03
 OC_SHA256               := $(OC_SHA256_$(UNAME_S)_$(UNAME_M))
+
+$(FIPS_CHECK_INSTALLED):
+	cargo install --locked --git $(FIPS_CHECK_REPO) --rev $(FIPS_CHECK_REV) \
+		--root $(FIPS_TOOLS_DIR) cargo-fips-check
 
 require-podman:
 	@command -v podman >/dev/null || { echo "podman is required: Red Hat image signatures can only be verified with podman"; exit 1; }
@@ -655,8 +701,7 @@ require-oc:
 
 $(OC):
 	@mkdir -p $(OC_DIR)
-	curl -sSfL -o $(OC_DIR)/oc.tar.gz \
-		https://mirror.openshift.com/pub/openshift-v4/$(UNAME_M)/clients/ocp/$(OC_VERSION)/openshift-client-linux-$(OC_VERSION).tar.gz
+	curl -sSfL -o $(OC_DIR)/oc.tar.gz $(OC_URL)
 	$(if $(OC_SHA256),echo "$(OC_SHA256)  $(OC_DIR)/oc.tar.gz" | $(SHA256SUM) -c,$(error no pinned SHA256 for oc on $(UNAME_S)/$(UNAME_M); refusing to use an unverified download))
 	tar xz -C $(OC_DIR) -f $(OC_DIR)/oc.tar.gz oc
 	rm -f $(OC_DIR)/oc.tar.gz
@@ -750,7 +795,7 @@ test-postgres-fips-host: | require-podman
 # that the provider reports FIPS and refuses MD5, and fail otherwise. Needs
 # the host's fips module (Fedora and RHEL ship /usr/lib64/ossl-modules/fips.so);
 # the same tests run inside the UBI 9 report stage (make fips-check), and
-# only a FIPS-mode host proves a deployment (docs/fips.md).
+# only a FIPS-mode host proves a deployment (docs/operations/fips.md).
 FIPS_PROVIDER_CNF       := $(CURDIR)/xtask/assets/fips/fips-provider.cnf
 test-fips-provider:
 	@OPENSSL_CONF=$(FIPS_PROVIDER_CNF) openssl list -providers 2>/dev/null | grep -q '^  fips$$' \
@@ -767,12 +812,18 @@ test-fips-provider:
 # every Red Hat image looks unsigned. This installs the bundled entry for the
 # current user when the registries.d podman reads names none, and does
 # nothing otherwise. CI runs it before fips-verify-image.
-fips-signature-store:
-	$(XTASK_FIPS) fips signature-store --install
+fips-signature-store: $(_FIPS_CHECK_DEP)
+	$(FIPS_CHECK) signature-store --install
 
-fips-verify-image: | require-podman
-	$(XTASK_FIPS) fips verify-image --pinned-in Containerfile.fips $(FIPS_UBI9_IMAGE)
-	$(XTASK_FIPS) fips verify-image --pinned-in Containerfile.fips $(FIPS_UBI9_MINIMAL_IMAGE)
+fips-verify-image: $(_FIPS_CHECK_DEP) | require-podman
+	$(FIPS_CHECK) verify-image --pinned-in Containerfile.fips $(FIPS_UBI9_IMAGE)
+	$(FIPS_CHECK) verify-image --pinned-in Containerfile.fips $(FIPS_UBI9_MINIMAL_IMAGE)
+
+# Emit the outputs consumed by the hosted cargo-fips-check action.
+fips-ci-inputs: fips-check-pins
+	@printf '%s\n' 'base-images<<EOF' '$(FIPS_UBI9_IMAGE)' '$(FIPS_UBI9_MINIMAL_IMAGE)' 'EOF' \
+		'image=$(FIPS_IMAGE_REF)' 'scanner-rev=$(CHECK_PAYLOAD_REV)' \
+		'oc-url=$(OC_URL)' 'oc-sha256=$(OC_SHA256)'
 
 fips-image-ref:
 	@printf '%s\n' '$(FIPS_IMAGE_REF)'
@@ -801,7 +852,7 @@ fips-toolchain: fips-verify-image
 # praxis-ai refuses to start as root, and the tests that boot the real
 # server would fail for that reason alone as container root.
 #
-# Needs rootless podman on a RHEL 9 host in FIPS mode (docs/fips.md). On any
+# Needs rootless podman on a RHEL 9 host in FIPS mode (docs/operations/fips.md). On any
 # other host it fails at the first test, by design.
 test-fips-host: fips-toolchain
 	podman run --rm --userns=keep-id --security-opt label=disable \
@@ -844,14 +895,14 @@ fips-host-facts:
 # The FIPS-host attestation: kernel flag, boot parameter, crypto policy and
 # the module the host's OpenSSL loads, then the same questions of the FIPS
 # image (the crypto policy podman propagates into it, and the build of
-# fips.so it carries, looked up in xtask/assets/fips/certified-modules.json).
+# fips.so it carries, looked up in the shared tool).
 # Exit 1 on any unmet requirement; a module build still in validation is a
 # warning unless FIPS_HOST_CHECK_ARGS adds --require-certified. Writes the
 # attestation to target/fips/ for CI to keep.
 FIPS_HOST_CHECK_ARGS    ?=
-fips-host-check: | require-podman
+fips-host-check: $(_FIPS_CHECK_DEP) | require-podman
 	@mkdir -p $(FIPS_TARGET_DIR)
-	$(XTASK_FIPS) fips host-check --image $(FIPS_IMAGE_REF) \
+	$(FIPS_CHECK) host-check --image $(FIPS_IMAGE_REF) \
 		--out $(FIPS_TARGET_DIR)/host-attestation.txt \
 		--json $(FIPS_TARGET_DIR)/host-attestation.json $(FIPS_HOST_CHECK_ARGS)
 
@@ -905,15 +956,24 @@ fips-check-ubi: fips-verify-image
 		-t $(FIPS_CHECK_IMAGE) .
 	podman run --rm $(FIPS_CHECK_IMAGE)
 
-fips-report:
-	$(XTASK_FIPS) fips report --features $(FIPS_FEATURES) $(FIPS_BIN)
+fips-report: $(_FIPS_CHECK_DEP)
+	$(FIPS_CHECK) report --features $(FIPS_FEATURES) $(FIPS_BIN)
 
-# The graph check is `cargo xtask fips report` (cargo tree scoped to the
+fips-check-pins:
+	@grep -qx 'ARG CARGO_FEATURES="$(FIPS_DEFAULT_FEATURES)"' Containerfile.fips && \
+		grep -qx 'features = "$(FIPS_DEFAULT_FEATURES)"' fips-check.toml || { \
+		echo "Containerfile.fips and fips-check.toml must default to $(FIPS_DEFAULT_FEATURES)"; exit 1; }
+	@grep -qx 'ARG CARGO_FIPS_CHECK_REV=$(FIPS_CHECK_REV)' Containerfile.fips || { \
+		echo "Containerfile.fips CARGO_FIPS_CHECK_REV differs from FIPS_CHECK_REV ($(FIPS_CHECK_REV))"; exit 1; }
+	@grep -q 'uses: praxis-proxy/cargo-fips-check@$(FIPS_CHECK_REV) ' .github/workflows/fips.yaml || { \
+		echo "FIPS workflow cargo-fips-check action differs from FIPS_CHECK_REV ($(FIPS_CHECK_REV))"; exit 1; }
+
+# The graph check is `cargo fips-check report` (cargo tree scoped to the
 # binary and its feature set) rather than cargo-deny: cargo-deny resolves
 # features workspace-wide, and the test crates enable the policy engine and
 # the stores on the binary, so it cannot see the FIPS build's real graph.
-fips-deps:
-	$(XTASK_FIPS) fips report --deps-only --features $(FIPS_FEATURES)
+fips-deps: fips-check-pins $(_FIPS_CHECK_DEP)
+	$(FIPS_CHECK) report --deps-only --features $(FIPS_FEATURES)
 
 # --fail-on-warnings makes an inconclusive verdict (for example a binary
 # without a crate manifest) fail, as Red Hat's gated scans do. Needs a Linux
@@ -940,25 +1000,25 @@ patch-praxis:
 		echo "ERROR: ../praxis not found — clone praxis core as a sibling directory first"; \
 		exit 1; \
 	fi
-	@if grep -q '\[patch\.crates-io\]' Cargo.toml; then \
+	@if grep -q '\[patch\."https://github\.com/praxis-proxy/praxis"\]' Cargo.toml; then \
 		echo "Already patched — run 'make unpatch-praxis' first"; \
 		exit 1; \
 	fi
-	@printf '\n[patch.crates-io]\n\
-	praxis-proxy-core = { path = "../praxis/core" }\n\
-	praxis-proxy-filter = { path = "../praxis/filter" }\n\
-	praxis-proxy-protocol = { path = "../praxis/protocol" }\n\
-	praxis-proxy-tls = { path = "../praxis/tls" }\n\
-	praxis-proxy = { path = "../praxis/server" }\n' >> Cargo.toml
+	@printf '\n[patch."https://github.com/praxis-proxy/praxis"]\n\
+	praxis-proxy-core = { path = "../praxis/crates/core" }\n\
+	praxis-proxy-filter = { path = "../praxis/crates/filter" }\n\
+	praxis-proxy-protocol = { path = "../praxis/crates/protocol" }\n\
+	praxis-proxy-tls = { path = "../praxis/crates/tls" }\n\
+	praxis-proxy = { path = "../praxis/crates/server" }\n' >> Cargo.toml
 	@echo "Patched Cargo.toml to use ../praxis path dependencies"
 
 unpatch-praxis:
-	@if ! grep -q '\[patch\.crates-io\]' Cargo.toml; then \
+	@if ! grep -q '\[patch\."https://github\.com/praxis-proxy/praxis"\]' Cargo.toml; then \
 		echo "Nothing to unpatch"; \
 		exit 0; \
 	fi
-	@sed -i.bak '/^\[patch\.crates-io\]/,$$d' Cargo.toml && rm -f Cargo.toml.bak
-	@echo "Removed [patch.crates-io] from Cargo.toml"
+	@sed -i.bak '\@^\[patch\."https://github\.com/praxis-proxy/praxis"\]@,$$d' Cargo.toml && rm -f Cargo.toml.bak
+	@echo "Removed the Praxis path overrides from Cargo.toml"
 
 # -------------------------------------------------------------------
 # Dev Setup
@@ -995,7 +1055,7 @@ help:
 	@echo "  test-store-features-test        run store API tests and TLS graph checks"
 	@echo "  test-responses-features  independent experimental gates and Responses-only SDK smoke tests"
 	@echo "  test-schema          schema validation tests"
-	@echo "  test-integration          full integration suite (core + experimental)"
+	@echo "  test-integration          full integration suite (core + experimental + RustFS S3)"
 	@echo "  test-integration-core     store-all integration suite"
 	@echo "  test-integration-experimental experimental-filter integration suite"
 	@echo "  test-inference-fixtures   inference fixtures, replay, and xtask tests"
@@ -1004,8 +1064,12 @@ help:
 	@echo "  test-anthropic-sdk-v1    Anthropic SDK 1.17.0 Messages compatibility lane"
 	@echo "  test-anthropic-sdk-v2    Anthropic SDK 2.3.0 Messages compatibility lane"
 	@echo "  bench-model-to-provider  optimized mapped and fallback request-body timings"
+	@echo "  bench-model-to-header    optimized duplicate-model scan and promotion timings"
 	@echo "  test-postgres-unit       postgres store unit tests (needs DATABASE_URL)"
 	@echo "  test-postgres-integration postgres store integration tests (needs container engine)"
+	@echo "  test-s3-file-store       S3 unit tests and live RustFS FileStore E2E (needs Docker/Podman and AWS CLI)"
+	@echo "  test-s3-file-store-unit  S3 adapter unit tests with production aws-base feature"
+	@echo "  test-s3-file-store-e2e   live RustFS FileStore E2E (needs Docker/Podman and AWS CLI; port 9000)"
 	@echo "  test-token-rate-limit-valkey-unit        token_rate_limit Valkey unit tests (needs TOKEN_RATE_LIMIT_VALKEY_URL)"
 	@echo "  test-token-rate-limit-valkey-integration token_rate_limit Valkey integration test (needs TOKEN_RATE_LIMIT_VALKEY_URL)"
 	@echo "  test-token-rate-limit-sentinel-integration Sentinel fixture smoke (needs SENTINEL_IMAGE; failover with SENTINEL_FAILOVER_BEFORE_COMMAND=1)"
@@ -1051,7 +1115,7 @@ help:
 	@echo "  fips-verify-image    verify the pinned UBI 9 base images are Red Hat's (digest + signature)"
 	@echo "  fips-signature-store point podman at Red Hat's signature store (once, on Debian/Ubuntu hosts)"
 	@echo ""
-	@echo "FIPS host (RHEL 9 in FIPS mode; see docs/fips.md):"
+	@echo "FIPS host (RHEL 9 in FIPS mode; see docs/operations/fips.md):"
 	@echo "  test-integration-fips  the integration suite as the FIPS build (in-process proxy, FIPS binary for subprocess tests)"
 	@echo "  test-schema-fips       the schema suite as the FIPS build"
 	@echo "  fips-toolchain         build the UBI 9 toolchain image the host run uses"
@@ -1065,5 +1129,5 @@ help:
 	@echo "  fips-version           the version the FIPS image is tagged with"
 	@echo ""
 	@echo "Praxis override:"
-	@echo "  patch-praxis         use ../praxis path deps instead of crates.io"
+	@echo "  patch-praxis         use ../praxis path deps instead of the pinned git revision"
 	@echo "  unpatch-praxis       restore the pinned Praxis git dependencies"

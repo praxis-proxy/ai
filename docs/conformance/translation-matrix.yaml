@@ -21,9 +21,12 @@
 # combines with another status.
 #
 # `dropped` is a defect, not a support level. The renderer MUST fail if a cell
-# has status `dropped` without a `blocker`, and MUST NOT emit `dropped` cells
-# into the customer-facing table — they render into a separate "Known gaps"
-# section so the matrix never claims support Praxis does not provide.
+# has status `dropped` without a `blocker`, or if a `blocker` is anything other
+# than a https://github.com/praxis-proxy/{ai,praxis}/issues/<number> URL. File
+# the issue first; release notes publish the blocker verbatim. The renderer
+# MUST NOT emit `dropped` cells into the customer-facing table — they render
+# into a separate "Known gaps" section so the matrix never claims support
+# Praxis does not provide.
 #
 # `evidence` is one or more `;`-separated `path:lines` citations. Repository
 # paths must exist and the cited lines must fit the file; citations into the
@@ -54,9 +57,9 @@ preconditions:
       when a matching filter installed a formatter. Otherwise that path emits
       RFC 9457 application/problem+json. Explicit filter and body-limit
       rejections carry their own bodies and bypass this formatting path.
-    evidence: praxis-proxy-protocol-0.8.0/src/http/pingora/handler/fail_to_proxy.rs:288-307
+    evidence: praxis-proxy-protocol-0.8.0/src/http/pingora/handler/fail_to_proxy.rs:299-340
     detail:
-      - "Installers: ai_operation (apis/src/operation_classifier/mod.rs:233-246, picks the
+      - "Installers: ai_operation (apis/src/operation_classifier/mod.rs:235-248, picks the
          OpenAI or Anthropic formatter from the matched protocol),
          openai_responses_request (apis/src/openai/responses/request/mod.rs:575 via
          apis/src/openai/responses/mod.rs:452-460),
@@ -121,6 +124,7 @@ features:
     label: Token usage accounting
   - id: cache-accounting
     label: Prompt-cache token accounting
+  # Covers reasoning payloads. Provider metadata used to resume a turn is outside this row.
   - id: reasoning-content
     label: Reasoning / thinking content
   - id: request-reasoning-cache-controls
@@ -300,7 +304,7 @@ surfaces:
           upstream stream ends without the sentinel, no message_delta and no
           message_stop are sent — a truncated response reported as success.
           Anthropic's documented `ping` keep-alive is never emitted either.
-        blocker: TODO-ISSUE emit terminal events at end-of-stream
+        blocker: https://github.com/praxis-proxy/ai/issues/2044
         evidence: apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:539-541; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:965-982; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:344-372
       upstream-error-midstream:
         status: dropped
@@ -309,7 +313,7 @@ surfaces:
           object, matches neither choices nor usage, and is discarded. The
           client sees a short clean completion for a failed generation. Only
           non-JSON and non-object data fails the stream.
-        blocker: TODO-ISSUE surface mid-stream upstream error objects
+        blocker: https://github.com/praxis-proxy/ai/issues/2045
         evidence: apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:559-575; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:583-645
       content-filter-signal:
         status: translated-lossy
@@ -326,7 +330,7 @@ surfaces:
           message_start.usage.input_tokens is hardcoded 0 rather than null, so
           clients reading prompt tokens at message_start get a wrong number,
           not a missing one. Finite-path usage is correct.
-        blocker: TODO-ISSUE populate or null message_start usage
+        blocker: https://github.com/praxis-proxy/ai/issues/2046
         evidence: apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1045-1047
       cache-accounting:
         status: translated-lossy
@@ -336,15 +340,18 @@ surfaces:
           counter, so cache-write billing is invisible.
         evidence: apis/src/anthropic/wire.rs:200-214; apis/src/anthropic/messages_to_chat_completions/response.rs:285-309; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1022-1042
       reasoning-content:
-        status: dropped
+        status: translated-lossy
         note: >-
-          Upstream message.reasoning_content is never read on either path, so
-          billed reasoning output vanishes. A non-null finite `refusal` is read
-          and refused (the upstream success is rejected with 500); a non-null
-          streaming delta.refusal emits a terminal Anthropic error instead of
-          being silently dropped.
-        blocker: TODO-ISSUE reject or surface reasoning_content
-        evidence: apis/src/anthropic/messages_to_chat_completions/response.rs:178-184; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:714-735; apis/src/anthropic/messages_to_chat_completions/response.rs:113-121; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:624-645
+          Upstream message reasoning (the vLLM `reasoning` field, falling back
+          to the deprecated `reasoning_content` alias) is surfaced as a leading
+          Anthropic thinking block on both the finite and the streaming path,
+          so billed reasoning output stays visible. The translated block has an
+          empty signature, which the native Anthropic API rejects. On a translated
+          route, replay maps unsigned assistant thinking to Chat `reasoning`
+          without requiring an opt-in. The finite path rejects
+          non-string reasoning and non-null `refusal` fields with a 500. A non-null
+          streaming `delta.refusal` emits a terminal Anthropic error.
+        evidence: apis/src/anthropic/messages_to_chat_completions/request.rs:991-995; apis/src/anthropic/messages_to_chat_completions/request.rs:1526-1548; apis/src/anthropic/messages_to_chat_completions/request.rs:1674-1702; apis/src/anthropic/messages_to_chat_completions/response.rs:110-121; apis/src/anthropic/messages_to_chat_completions/response.rs:186-209; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:806-830; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1160-1240
       request-reasoning-cache-controls:
         status: rejected
         note: >-
@@ -387,8 +394,8 @@ surfaces:
       oversized-body:
         status: dropped
         note: See the shared oversized-body gap below.
-        blocker: TODO-ISSUE format the 413 produced by the body-limit filter
-        evidence: praxis-proxy-protocol-0.8.0/src/http/body_limit.rs:28-49; praxis-proxy-protocol-0.8.0/src/http/pingora/handler/request_body_filter.rs:177-215
+        blocker: https://github.com/praxis-proxy/praxis/issues/1564
+        evidence: praxis-proxy-protocol-0.8.0/src/http/body_limit.rs:28-49; praxis-proxy-protocol-0.8.0/src/http/pingora/handler/request_body_filter.rs:169-213
 
   # -------------------------------------------------------------------------
   - id: responses-to-chat-completions
@@ -519,7 +526,7 @@ surfaces:
           — the model silently loses
           hosted-tool history. Separately, an unknown previous_response_id
           returns 400 where OpenAI returns 404.
-        blocker: TODO-ISSUE preserve or reject hosted-tool history on continuation
+        blocker: https://github.com/praxis-proxy/ai/issues/2048
         evidence: apis/src/openai/responses/rehydrate/mod.rs:1415-1433; apis/src/openai/responses/mod.rs:738-770; apis/src/openai/responses/rehydrate/mod.rs:1498-1501
       unsupported-operations:
         status: dropped
@@ -532,7 +539,7 @@ surfaces:
           guard says "this Responses operation has no Chat Completions
           translation". Accounts for 9 of the 10 templates the OpenResponses
           manifest marks inapplicable.
-        blocker: TODO-ISSUE reject untranslatable Responses operations at the edge
+        blocker: https://github.com/praxis-proxy/ai/issues/2049
         evidence: apis/src/classifier/mod.rs:116-118; apis/src/openai/responses/responses_to_chat_completions/mod.rs:853-856; apis/src/openai/responses/routes/mod.rs:200-208; apis/src/openai/responses/routes/mod.rs:256-264; apis/src/openai/responses/compact/mod.rs:415-599
       error-envelope:
         status: translated-lossy
@@ -544,8 +551,8 @@ surfaces:
       oversized-body:
         status: dropped
         note: See the shared oversized-body gap below.
-        blocker: TODO-ISSUE format the 413 produced by the body-limit filter
-        evidence: praxis-proxy-protocol-0.8.0/src/http/body_limit.rs:28-49; praxis-proxy-protocol-0.8.0/src/http/pingora/handler/request_body_filter.rs:177-215
+        blocker: https://github.com/praxis-proxy/praxis/issues/1564
+        evidence: praxis-proxy-protocol-0.8.0/src/http/body_limit.rs:28-49; praxis-proxy-protocol-0.8.0/src/http/pingora/handler/request_body_filter.rs:169-213
 
   # -------------------------------------------------------------------------
   - id: chat-completions-to-vertexai-gemini
@@ -594,26 +601,29 @@ surfaces:
           Gemini's OpenAPI subset, so unsupported keywords reach Vertex
           unchanged and fail upstream rather than at the edge. function.strict
           true is rejected 400.
-        evidence: apis/src/vertex/gemini/request.rs:985-1040
+        evidence: apis/src/vertex/gemini/request.rs:1005-1060
       tool-choice:
         status: translated
-        evidence: apis/src/vertex/gemini/request.rs:1052-1081
+        evidence: apis/src/vertex/gemini/request.rs:1072-1101
       parallel-tool-calls:
         status: rejected
         note: Only the default true is accepted and discarded; false is rejected 400.
         evidence: apis/src/vertex/gemini/request.rs:119-127
       hosted-tools:
         status: rejected
-        evidence: apis/src/vertex/gemini/request.rs:997-999
+        evidence: apis/src/vertex/gemini/request.rs:1016-1019
       structured-output:
         status: dropped
+        blocker: https://github.com/praxis-proxy/ai/issues/1754
         note: >-
-          json_schema translates, but only json_schema.schema is read: name,
-          description and strict are read by nothing. strict:true is accepted
-          and silently ignored, so structured-output strictness is lost with
-          no error.
-        blocker: TODO-ISSUE reject or honor response_format.json_schema.strict
-        evidence: apis/src/vertex/gemini/request.rs:146-151; apis/src/vertex/gemini/request.rs:942-969
+          Maps json_schema.schema to responseSchema. Requests with
+          json_schema.strict set to true are rejected with HTTP 400 because
+          the translator cannot preserve strictness. The administrator can opt in
+          with allow_lossy_features: [strict_json_schema]. Malformed strict
+          values are rejected even with the opt-in. The cell is dropped because
+          name and description are silently omitted. Some JSON Schema shapes, such as
+          nullable type unions, are incompatible with Vertex responseSchema.
+        evidence: apis/src/vertex/gemini/request.rs:148-172
       streaming:
         status: translated
         evidence: apis/src/vertex/gemini/response.rs:622-649; apis/src/vertex/gemini/response.rs:762-804; apis/src/vertex/gemini/mod.rs:405-455
@@ -637,26 +647,34 @@ surfaces:
           finish reasons are a hard error, not a silent "stop".
         evidence: apis/src/vertex/gemini/response.rs:467-514
       usage-accounting:
-        status: translated-lossy
+        status: translated
         note: >-
-          completion_tokens comes from candidatesTokenCount, which excludes
-          thoughtsTokenCount, so on thinking models it under-reports billed
-          output and total_tokens no longer equals prompt + completion.
-        evidence: apis/src/vertex/gemini/response.rs:521-534
+          completion_tokens is candidatesTokenCount plus thoughtsTokenCount,
+          matching OpenAI's inclusion of reasoning tokens in completion_tokens.
+          total_tokens keeps Vertex's totalTokenCount, which already counts
+          thoughts, and falls back to prompt + completion when absent.
+        evidence: apis/src/vertex/gemini/response.rs:529-565
       cache-accounting:
-        status: dropped
-        note: cachedContentTokenCount is discarded; no prompt_tokens_details.cached_tokens is emitted.
-        blocker: TODO-ISSUE map Gemini cachedContentTokenCount
-        evidence: apis/src/vertex/gemini/response.rs:521-534
-      reasoning-content:
-        status: dropped
+        status: translated
         note: >-
-          thoughtsTokenCount is discarded, so no
-          completion_tokens_details.reasoning_tokens is emitted. A Part with
-          thought:true fails the response, while a Part carrying only
-          thoughtSignature produces an empty delta and no error.
-        blocker: TODO-ISSUE map Gemini thoughtsTokenCount
-        evidence: apis/src/vertex/gemini/response.rs:323-325; apis/src/vertex/gemini/response.rs:345-357; apis/src/vertex/gemini/response.rs:521-534; apis/src/vertex/gemini/response.rs:907-909
+          cachedContentTokenCount maps to prompt_tokens_details.cached_tokens
+          on finite responses and on the trailing include_usage chunk. Both
+          counts are subsets of the prompt total, so prompt_tokens is
+          unchanged; the details object is omitted when Vertex reports no
+          cached count.
+        evidence: apis/src/vertex/gemini/response.rs:529-565; apis/src/vertex/gemini/response.rs:138-145; apis/src/vertex/gemini/response.rs:220-226; apis/src/vertex/gemini/response.rs:733-755
+      reasoning-content:
+        status: rejected
+        note: >-
+          thoughtsTokenCount maps to completion_tokens_details.reasoning_tokens
+          on finite responses and on the trailing include_usage chunk; the
+          details object is omitted when Vertex reports no thought count.
+          Thought text has no Chat Completions field, so a Part with
+          thought:true fails the response. This row covers reasoning payloads.
+          Gemini thoughtSignature is continuation metadata. Function-call
+          signatures round-trip through extra_content.google.thought_signature.
+          The translator omits signatures on text and metadata-only Parts.
+        evidence: apis/src/vertex/gemini/response.rs:354-372; apis/src/vertex/gemini/response.rs:529-565; apis/src/vertex/gemini/response.rs:733-755
       request-reasoning-cache-controls:
         status: rejected
         note: >-
@@ -690,8 +708,8 @@ surfaces:
       oversized-body:
         status: dropped
         note: See the shared oversized-body gap below.
-        blocker: TODO-ISSUE format the 413 produced by the body-limit filter
-        evidence: praxis-proxy-protocol-0.8.0/src/http/body_limit.rs:28-49; praxis-proxy-protocol-0.8.0/src/http/pingora/handler/request_body_filter.rs:177-215
+        blocker: https://github.com/praxis-proxy/praxis/issues/1564
+        evidence: praxis-proxy-protocol-0.8.0/src/http/body_limit.rs:28-49; praxis-proxy-protocol-0.8.0/src/http/pingora/handler/request_body_filter.rs:169-213
 
   # -------------------------------------------------------------------------
   - id: chat-completions-to-azureai
@@ -738,7 +756,7 @@ surfaces:
           only annotations is dropped whole unless it also carries usage or
           other top-level metadata, in which case it is forwarded with empty
           choices. Customers relying on Azure safety metadata lose it entirely.
-        blocker: TODO-ISSUE preserve or document Azure content-filter metadata
+        blocker: https://github.com/praxis-proxy/ai/issues/2052
         evidence: apis/src/azure/to_openai/response.rs:22; apis/src/azure/to_openai/response.rs:25; apis/src/azure/to_openai/response.rs:44-67; apis/src/azure/to_openai/response.rs:114-139; apis/src/azure/to_openai/mod.rs:379-389
       usage-accounting: {status: passthrough, evidence: "apis/src/azure/to_openai/response.rs:52-57"}
       cache-accounting: {status: passthrough, evidence: "apis/src/azure/to_openai/request.rs:19-26"}
@@ -756,8 +774,8 @@ surfaces:
       oversized-body:
         status: dropped
         note: See the shared oversized-body gap below.
-        blocker: TODO-ISSUE format the 413 produced by the body-limit filter
-        evidence: praxis-proxy-protocol-0.8.0/src/http/body_limit.rs:28-49; praxis-proxy-protocol-0.8.0/src/http/pingora/handler/request_body_filter.rs:177-215
+        blocker: https://github.com/praxis-proxy/praxis/issues/1564
+        evidence: praxis-proxy-protocol-0.8.0/src/http/body_limit.rs:28-49; praxis-proxy-protocol-0.8.0/src/http/pingora/handler/request_body_filter.rs:169-213
 
   # -------------------------------------------------------------------------
   - id: chat-completions-to-bedrock-converse
@@ -789,7 +807,7 @@ surfaces:
           and silently discarded, and a non-"function" tool_call type is
           accepted and emitted as a toolUse. An assistant turn with no content
           gets a synthetic empty-string block.
-        blocker: TODO-ISSUE add a per-message field allowlist to the Bedrock translator
+        blocker: https://github.com/praxis-proxy/ai/issues/2053
         evidence: apis/src/bedrock/converse/request.rs:274-325; apis/src/bedrock/converse/request.rs:440-518
       multimodal-image:
         status: rejected
@@ -832,43 +850,50 @@ surfaces:
         evidence: apis/src/bedrock/converse/request.rs:141-146; apis/src/bedrock/converse/request.rs:217
       streaming:
         status: translated
-        evidence: apis/src/bedrock/converse/response.rs:286-310; apis/src/bedrock/converse/response.rs:317-511
+        evidence: apis/src/bedrock/converse/response.rs:369-401; apis/src/bedrock/converse/response.rs:404-620
       streaming-terminal-events:
         status: translated
         note: >-
           [DONE] is appended only on a clean end of stream; truncation and
           decode failures become in-band SSE error frames instead.
-        evidence: apis/src/bedrock/converse/mod.rs:414-434
+        evidence: apis/src/bedrock/converse/mod.rs:414-442
       upstream-error-midstream:
         status: translated
         note: >-
           Exception and truncated frames become an in-band SSE error frame
           with a typed code and no [DONE].
-        evidence: apis/src/bedrock/converse/mod.rs:414-430; apis/src/bedrock/converse/mod.rs:453-509; apis/src/bedrock/converse/response.rs:514-552
+        evidence: apis/src/bedrock/converse/mod.rs:414-438; apis/src/bedrock/converse/mod.rs:461-519; apis/src/bedrock/converse/response.rs:622-661
       content-filter-signal:
         status: translated
         note: >-
           content_filtered and guardrail_intervened both map to
           content_filter. An unknown stopReason fails the response instead of
           defaulting to stop.
-        evidence: apis/src/bedrock/converse/response.rs:70-95; apis/src/bedrock/converse/response.rs:122-127
+        evidence: apis/src/bedrock/converse/response.rs:67-104; apis/src/bedrock/converse/response.rs:134-140
       usage-accounting:
         status: translated-lossy
         note: Missing token fields default to 0 rather than erroring.
-        evidence: apis/src/bedrock/converse/response.rs:221-240
+        evidence: apis/src/bedrock/converse/response.rs:310-330
       cache-accounting:
         status: dropped
         note: cacheReadInputTokens and cacheWriteInputTokens are discarded.
-        blocker: TODO-ISSUE map Bedrock cache token counters
-        evidence: apis/src/bedrock/converse/response.rs:221-240
+        blocker: https://github.com/praxis-proxy/ai/issues/2054
+        evidence: apis/src/bedrock/converse/response.rs:310-330
       reasoning-content:
-        status: dropped
+        status: translated-lossy
         note: >-
-          Streaming reasoningContent deltas return Ok(None) with no output and
-          no error. Citation, toolResult and image deltas take the same path
-          and vanish silently.
-        blocker: TODO-ISSUE reject or surface Bedrock reasoningContent and citations
-        evidence: apis/src/bedrock/converse/response.rs:441-451
+          Reasoning text is surfaced in the vLLM `reasoning` field on both the
+          finite message and streaming deltas. Lossy because reasoning
+          signatures and redactedContent have no Chat Completions field and are
+          omitted, so extended-thinking tool loops cannot be replayed to
+          Bedrock. Malformed or unknown reasoningContent variants are rejected.
+          Citation, toolResult and image content is rejected on both paths.
+          A finite rejection returns HTTP 500 only when it fails before the
+          upstream success headers reach the client; otherwise the proxy
+          aborts the body and the client sees a connection error or an
+          incomplete HTTP 200. A streaming rejection ends with an in-band error
+          frame, and no later frame or [DONE] follows it.
+        evidence: apis/src/bedrock/converse/response.rs:150-158; apis/src/bedrock/converse/response.rs:177-283; apis/src/bedrock/converse/response.rs:473-562; apis/src/bedrock/converse/mod.rs:401-422; apis/src/bedrock/converse/mod.rs:377-398
       request-reasoning-cache-controls:
         status: rejected
         note: >-
@@ -901,8 +926,8 @@ surfaces:
       oversized-body:
         status: dropped
         note: See the shared oversized-body gap below.
-        blocker: TODO-ISSUE format the 413 produced by the body-limit filter
-        evidence: praxis-proxy-protocol-0.8.0/src/http/body_limit.rs:28-49; praxis-proxy-protocol-0.8.0/src/http/pingora/handler/request_body_filter.rs:177-215
+        blocker: https://github.com/praxis-proxy/praxis/issues/1564
+        evidence: praxis-proxy-protocol-0.8.0/src/http/body_limit.rs:28-49; praxis-proxy-protocol-0.8.0/src/http/pingora/handler/request_body_filter.rs:169-213
 
 # ---------------------------------------------------------------------------
 # Defects that span surfaces. Rendered once, above the per-surface tables, so
@@ -910,14 +935,14 @@ surfaces:
 # ---------------------------------------------------------------------------
 cross_surface_gaps:
   - id: reasoning-and-cache-tokens-vanish
-    affects: [anthropic-messages-to-chat-completions, chat-completions-to-vertexai-gemini, chat-completions-to-bedrock-converse]
+    affects: [anthropic-messages-to-chat-completions, chat-completions-to-bedrock-converse]
     summary: >-
-      Reasoning content is silently discarded on the Anthropic and Bedrock
-      paths, and its token count on Vertex. Cache-token counters are discarded
-      entirely on Vertex and Bedrock; Anthropic maps cache reads and loses
-      only the cache-write counter. Customers are billed for tokens the matrix
-      would otherwise claim they receive.
-    blocker: TODO-ISSUE systematic handling of reasoning and cache tokens across translators
+      Both translations surface reasoning text, but neither carries a
+      replayable reasoning signature, so extended-thinking tool loops cannot
+      continue against the native provider API. Bedrock drops both
+      cache-token counters, and Anthropic maps cache reads while omitting the
+      cache-write counter.
+    blocker: https://github.com/praxis-proxy/ai/issues/2058
 
   - id: oversized-body-generic-413
     affects: [anthropic-messages-to-chat-completions, responses-to-chat-completions, chat-completions-to-vertexai-gemini, chat-completions-to-azureai, chat-completions-to-bedrock-converse]
@@ -929,7 +954,7 @@ cross_surface_gaps:
       declared-length admission, the global ceiling, SizeLimit and StreamBuffer
       limits, including pre-reads before request filters install a formatter.
       The body is no longer empty, but it still does not match the client dialect.
-    blocker: TODO-ISSUE format the 413 produced by the body-limit filter
+    blocker: https://github.com/praxis-proxy/praxis/issues/1564
 
   - id: divergent-error-envelopes
     affects: [chat-completions-to-vertexai-gemini, chat-completions-to-bedrock-converse, chat-completions-to-azureai]
@@ -938,7 +963,7 @@ cross_surface_gaps:
       includes param:null, Bedrock omits param and uses code "invalid_request",
       Azure rewrites whatever Azure returned. One client error handler cannot
       cover all three.
-    blocker: TODO-ISSUE converge on one OpenAI error envelope builder
+    blocker: https://github.com/praxis-proxy/ai/issues/2056
 
   - id: inverted-token-budget-precedence
     affects: [chat-completions-to-vertexai-gemini, chat-completions-to-bedrock-converse]
@@ -948,4 +973,4 @@ cross_surface_gaps:
       client request gets a different token budget depending on the backend.
       Vertex documents and tests its own precedence; nothing explains why the
       two differ.
-    blocker: TODO-ISSUE pick one max-tokens precedence across translators
+    blocker: https://github.com/praxis-proxy/ai/issues/2057

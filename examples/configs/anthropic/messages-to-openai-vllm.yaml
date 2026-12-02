@@ -111,9 +111,9 @@ filter_chains:
         #   - prompt_caching:    drop `cache_control` markers. Prompt and tool
         #     content are preserved; explicit cache breakpoints are not honored,
         #     so cost and latency may differ.
-        #   - extended_thinking: drop `thinking` and thinking-only
-        #     `context_management` edits. The translated response carries no
-        #     thinking blocks.
+        #   - extended_thinking removes thinking controls. Assistant reasoning
+        #     can be replayed independently. See the filter reference
+        #     for supported shapes.
         #   - mid_conversation_system: fold `system` messages that appear after
         #     the first non-system turn (Claude Code's environment block) into
         #     the single leading system message. Chat Completions permits them

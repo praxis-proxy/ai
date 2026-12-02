@@ -435,7 +435,7 @@ mod tests {
 
         assert_eq!(
             error,
-            "unsupported Responses input type for Chat Completions translation: number"
+            "unsupported Responses input type for Chat Completions translation: number. Send `input` as a string or array of input items."
         );
     }
 
@@ -651,6 +651,30 @@ mod tests {
     }
 
     #[test]
+    fn codex_live_search_declaration_maps_to_provider_function() {
+        let request = json!({"model":"test", "input":"search", "tools":[{
+            "type":"web_search", "external_web_access":true,
+            "search_content_types":["text","image"]
+        }]});
+        assert_eq!(map(&request)["tools"][0]["function"]["name"], "web_search");
+    }
+
+    #[test]
+    fn live_search_rejects_cached_only_and_non_text_declarations() {
+        for options in [
+            json!({"external_web_access":false}),
+            json!({"external_web_access":"true"}),
+            json!({"search_content_types":["image"]}),
+            json!({"search_content_types":[]}),
+            json!({"search_content_types":["text","video"]}),
+        ] {
+            let mut tool = options;
+            tool["type"] = json!("web_search");
+            assert!(map_error(&json!({"model":"test", "tools":[tool]})).contains("web"));
+        }
+    }
+
+    #[test]
     fn web_search_tools_map_to_one_bounded_private_function() {
         for tool_type in [
             "web_search",
@@ -831,7 +855,7 @@ mod tests {
 
         assert_eq!(
             error,
-            "unsupported Responses tool_choice type for Chat Completions translation: allowed_tools"
+            "unsupported Responses tool_choice type for Chat Completions translation: allowed_tools. Omit `tool_choice` or select a supported tool."
         );
     }
 
@@ -1807,7 +1831,7 @@ mod tests {
 
         assert_eq!(
             error,
-            "unsupported Responses input item type for Chat Completions translation: unknown"
+            "unsupported Responses input item type for Chat Completions translation: unknown. Remove the unsupported item from `input` or use an endpoint that supports it."
         );
     }
 
@@ -1900,7 +1924,7 @@ mod tests {
 
         assert_eq!(
             error,
-            "unsupported Responses content part type for Chat Completions translation: unknown"
+            "unsupported Responses content part type for Chat Completions translation: unknown. Remove the unsupported part from `input` or use an endpoint that supports it."
         );
     }
 
@@ -2038,7 +2062,9 @@ mod tests {
             }));
             assert_eq!(
                 error,
-                format!("unsupported Responses function_call_output part for Chat Completions translation: {reason}")
+                format!(
+                    "unsupported Responses function_call_output part for Chat Completions translation: {reason}. Send `output` as a string or an array of `input_text` parts."
+                )
             );
         }
     }
@@ -2278,7 +2304,7 @@ mod tests {
 
         assert_eq!(
             error,
-            "unsupported Responses tool type for Chat Completions translation: unknown"
+            "unsupported Responses tool type for Chat Completions translation: unknown. Remove the unsupported entry from `tools` or use an endpoint that supports it."
         );
     }
 
@@ -2358,7 +2384,7 @@ mod tests {
 
         assert_eq!(
             error,
-            "unsupported Responses tool_choice type for Chat Completions translation: number"
+            "unsupported Responses tool_choice type for Chat Completions translation: number. Omit `tool_choice` or select a supported tool."
         );
     }
 
@@ -2368,7 +2394,7 @@ mod tests {
 
         assert_eq!(
             error,
-            "unsupported Responses tool_choice type for Chat Completions translation: unknown"
+            "unsupported Responses tool_choice type for Chat Completions translation: unknown. Omit `tool_choice` or select a supported tool."
         );
     }
 
@@ -2383,7 +2409,7 @@ mod tests {
             }
         }));
 
-        assert!(error.ends_with(": mcp"));
+        assert!(error.contains(": mcp. Omit `tool_choice`"));
     }
 
     // -------------------------------------------------------------------------

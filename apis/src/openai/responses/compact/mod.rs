@@ -44,7 +44,7 @@ pub(super) mod config;
 )]
 mod tests;
 
-use std::{borrow::Cow, io, time::Duration};
+use std::{borrow::Cow, time::Duration};
 
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -69,8 +69,10 @@ use super::{
     state::{ResponsesState, mark_local_compaction_item},
 };
 use crate::{
+    RecordAiMetadata as _,
     callout_policy::OnFailure,
     json_body::MAX_JSON_BODY_BYTES,
+    model_field::{self, DUPLICATE_MODEL_MESSAGE, ParseError},
     state_owner::{StateOwner, require_state_owner},
     store::{OwnerScopedResponseStore, ResponseRecord, ResponseStoreRegistry, StoreError},
     subrequest::{self, SubRequest, SubRequestClient},
@@ -159,6 +161,11 @@ struct Summarization {
 /// Direct input requests (full conversation in `input` with no stored history) skip reactive compaction because
 /// `state.input == state.messages` - there is no separable "current turn" to preserve after summarization.
 /// Requests without rehydrated history are released without compaction.
+///
+/// Explicit compact owns its body parse, including the budgeted handoff where
+/// `openai_responses_request` releases before its duplicate-model check. A
+/// compact body that repeats its top-level `model` is refused with HTTP 400
+/// before any stored history is loaded or summarization call is made.
 ///
 /// On listeners with `openai_agentic_loop.max_retained_bytes`, explicit compact
 /// uses a bounded Store read and caps the summarization response before it is
@@ -567,26 +574,7 @@ fn compaction_response_limit(budget: Option<SimpleBudget>) -> Result<usize, Filt
 
 /// Count already parsed JSON without building another serialized payload.
 fn count_json_bytes<T: serde::Serialize>(value: &T) -> Option<usize> {
-    let mut counter = JsonByteCounter(0);
-    serde_json::to_writer(&mut counter, value).ok()?;
-    Some(counter.0)
-}
-
-/// Counts encoded JSON bytes without retaining the serialized payload.
-struct JsonByteCounter(usize);
-
-impl io::Write for JsonByteCounter {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0 = self
-            .0
-            .checked_add(buf.len())
-            .ok_or_else(|| io::Error::other("compaction JSON size overflow"))?;
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
+    praxis_filter::json_size::serialized_len(value).ok()
 }
 
 /// Budget failures always terminate the request, including fail-open callouts.
@@ -605,7 +593,7 @@ impl HttpFilter for CompactFilter {
     }
 
     fn request_body_access(&self) -> BodyAccess {
-        BodyAccess::ReadOnly
+        BodyAccess::ReadOnly(praxis_filter::BodyRequirement::Optional)
     }
 
     /// Also offer the bound-upstream phase so a chain may defer compaction until
@@ -620,7 +608,7 @@ impl HttpFilter for CompactFilter {
     /// minted once the body is bound. A standalone chain with no such condition
     /// still runs the pre-read hook.
     fn bound_upstream_request_body_access(&self) -> BodyAccess {
-        BodyAccess::ReadOnly
+        BodyAccess::ReadOnly(praxis_filter::BodyRequirement::Optional)
     }
 
     fn request_body_mode(&self) -> BodyMode {
@@ -676,7 +664,7 @@ impl HttpFilter for CompactFilter {
             Err(action) => return Ok(action),
         };
         self.apply_compaction(ctx, &summary);
-        ctx.set_metadata("responses.compacted", "true");
+        ctx.record_ai_metadata("responses.compacted", "true");
         Ok(FilterAction::Release)
     }
 
@@ -829,7 +817,7 @@ fn previous_usage_total(state: &ResponsesState) -> Option<u64> {
 
 /// Check whether this is an OpenAI Responses API request.
 fn is_responses_request(ctx: &HttpFilterContext<'_>) -> bool {
-    ctx.get_metadata("openai_responses_request.format") == Some("openai_responses")
+    ctx.filter_metadata.get("openai_responses_request.format") == Some("openai_responses")
 }
 
 // -----------------------------------------------------------------------------
@@ -874,10 +862,7 @@ fn parse_compact_request_body(body: &Option<Bytes>) -> Result<ExplicitCompactReq
         .as_ref()
         .filter(|b| !b.is_empty())
         .ok_or_else(|| reject_compact(400, "invalid_request_error", "request body is empty"))?;
-    let mut parsed: Value = serde_json::from_slice(bytes).map_err(|e| {
-        debug!(error = %e, "compact request body parse failed");
-        reject_compact(400, "invalid_request_error", "invalid JSON body")
-    })?;
+    let mut parsed = parse_compact_object(bytes)?;
     let model = parsed
         .get("model")
         .and_then(Value::as_str)
@@ -894,6 +879,25 @@ fn parse_compact_request_body(body: &Option<Bytes>) -> Result<ExplicitCompactReq
         previous_response_id,
         instructions,
     })
+}
+
+/// Parse a compact body, refusing a repeated top-level `model`.
+///
+/// Compact owns its parse, including the budgeted handoff where the request
+/// filter releases before its duplicate-model check. Refuse a repeat here rather
+/// than collapsing it to the last occurrence. A non-object cannot carry the
+/// required `model`, so it maps to [`Value::Null`] and the caller reports the
+/// field as missing.
+fn parse_compact_object(bytes: &[u8]) -> Result<Value, FilterAction> {
+    match model_field::parse_object(bytes) {
+        Ok(object) => Ok(Value::Object(object)),
+        Err(ParseError::DuplicateModel) => Err(reject_compact(400, "invalid_request_error", DUPLICATE_MODEL_MESSAGE)),
+        Err(ParseError::Json(error)) => {
+            debug!(error = %error, "compact request body parse failed");
+            Err(reject_compact(400, "invalid_request_error", "invalid JSON body"))
+        },
+        Err(ParseError::NotObject) => Ok(Value::Null),
+    }
 }
 
 /// Validate and own the optional `instructions` field.
@@ -1925,6 +1929,7 @@ fn replace_messages(state: &mut ResponsesState, compaction_item: &Value) {
     state.messages.clear();
     state.messages.push(compaction_item.clone());
     state.messages.append(&mut message_tail);
+    state.sync_current_input_start();
 
     if let (Some(persisted_messages), Some(mut persisted_tail), Some(persisted_compaction_item)) = (
         state.persisted_messages_mut(),

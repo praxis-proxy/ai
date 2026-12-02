@@ -25,8 +25,10 @@ are out of scope and named as such in the output.
 """
 
 import argparse
+from collections import namedtuple
 import json
 from pathlib import Path
+import re
 import sys
 from datetime import datetime, timezone
 
@@ -34,6 +36,49 @@ VERSION = 1
 PROFILE = "praxis-ai-release-support"
 START = "<!-- praxis:support-report:start -->"
 END = "<!-- praxis:support-report:end -->"
+# Release notes publish each translation gap's blocker verbatim, so it must
+# name a tracking issue rather than placeholder text.
+BLOCKER_ISSUE = re.compile(r"https://github\.com/praxis-proxy/(ai|praxis)/issues/[1-9][0-9]*")
+# Migration debt: v0.11.0 was tagged with these placeholders before the issues
+# were filed. Release recovery runs this script against the tagged matrix, so
+# resolve exactly these strings to their filed issues. Do not extend this table:
+# `cargo xtask translation-matrix` rejects placeholders in newer matrices.
+V0_11_0_PLACEHOLDER_BLOCKERS = {
+    "TODO-ISSUE add a per-message field allowlist to the Bedrock translator":
+        "https://github.com/praxis-proxy/ai/issues/2053",
+    "TODO-ISSUE converge on one OpenAI error envelope builder":
+        "https://github.com/praxis-proxy/ai/issues/2056",
+    "TODO-ISSUE emit terminal events at end-of-stream":
+        "https://github.com/praxis-proxy/ai/issues/2044",
+    "TODO-ISSUE format the 413 produced by the body-limit filter":
+        "https://github.com/praxis-proxy/praxis/issues/1564",
+    "TODO-ISSUE map Bedrock cache token counters":
+        "https://github.com/praxis-proxy/ai/issues/2054",
+    "TODO-ISSUE map Gemini cachedContentTokenCount":
+        "https://github.com/praxis-proxy/ai/issues/2051",
+    "TODO-ISSUE map Gemini thoughtsTokenCount":
+        "https://github.com/praxis-proxy/ai/issues/1755",
+    "TODO-ISSUE pick one max-tokens precedence across translators":
+        "https://github.com/praxis-proxy/ai/issues/2057",
+    "TODO-ISSUE populate or null message_start usage":
+        "https://github.com/praxis-proxy/ai/issues/2046",
+    "TODO-ISSUE preserve or document Azure content-filter metadata":
+        "https://github.com/praxis-proxy/ai/issues/2052",
+    "TODO-ISSUE preserve or reject hosted-tool history on continuation":
+        "https://github.com/praxis-proxy/ai/issues/2048",
+    "TODO-ISSUE reject or honor response_format.json_schema.strict":
+        "https://github.com/praxis-proxy/ai/issues/2050",
+    "TODO-ISSUE reject or surface Bedrock reasoningContent and citations":
+        "https://github.com/praxis-proxy/ai/issues/2055",
+    "TODO-ISSUE reject or surface reasoning_content":
+        "https://github.com/praxis-proxy/ai/issues/2047",
+    "TODO-ISSUE reject untranslatable Responses operations at the edge":
+        "https://github.com/praxis-proxy/ai/issues/2049",
+    "TODO-ISSUE surface mid-stream upstream error objects":
+        "https://github.com/praxis-proxy/ai/issues/2045",
+    "TODO-ISSUE systematic handling of reasoning and cache tokens across translators":
+        "https://github.com/praxis-proxy/ai/issues/2058",
+}
 
 TRANSLATION_STATUSES = {
     "native", "passthrough", "translated", "translated-lossy",
@@ -145,6 +190,16 @@ def harness_pins(root):
         rows.append({"client": client, "api": api, "version": version,
                      "manifest": str(manifest.relative_to(root))})
     return rows
+
+
+def resolve_placeholder_blockers(matrix):
+    gaps = list(matrix.get("cross_surface_gaps") or [])
+    for surface in matrix.get("surfaces") or []:
+        gaps.extend(surface.get("cells") or [])
+    for gap in gaps:
+        blocker = gap.get("blocker")
+        if blocker in V0_11_0_PLACEHOLDER_BLOCKERS:
+            gap["blocker"] = V0_11_0_PLACEHOLDER_BLOCKERS[blocker]
 
 
 def translation_section(matrix):
@@ -338,6 +393,12 @@ def known_gaps(translation, live):
     return gaps
 
 
+def untracked_gaps(gaps):
+    return [gap.get("id") or "(unnamed)" for gap in gaps
+            if gap.get("source") == "translation"
+            and not BLOCKER_ISSUE.fullmatch(gap.get("blocker") or "")]
+
+
 def cell_status_map(report):
     result = {}
     for surface in (report.get("translation") or {}).get("surfaces") or []:
@@ -386,6 +447,7 @@ def build(args):
     if missing:
         raise SystemExit("support report inputs missing or invalid: " + ", ".join(missing))
 
+    resolve_placeholder_blockers(matrix)
     translation = translation_section(matrix)
     live = live_validation(qualification, args.sha)
     # A qualification report from another checkout describes that checkout, not
@@ -416,6 +478,9 @@ def build(args):
         "ci_evidence": ci_evidence(release_qualification, args.sha),
     }
     report["known_gaps"] = known_gaps(translation, live)
+    untracked = untracked_gaps(report["known_gaps"])
+    if untracked:
+        raise SystemExit("translation gaps without a tracking issue blocker: " + ", ".join(untracked))
     report["previous"] = previous_diff(previous, report)
     # A nonempty workflow list is not evidence by itself: releases routinely
     # record workflows that never ran or could not be queried at this commit.
@@ -635,6 +700,72 @@ def render_live(report, lines):
         lines.append("")
 
 
+CODEX_ROUTES = ("Native Responses", "Responses → Chat Completions")
+CodexCapability = namedtuple("CodexCapability", "label assertion native translated proof")
+CODEX_CAPABILITIES = (
+    CodexCapability("Apply a file patch", "verified file edit", "codex_native", "codex_translated",
+     "Codex applies the patch, returns tool output through Praxis, and writes the exact expected file."),
+    CodexCapability("Cite a live web search", "cited live search source", "codex_native_search", "codex_translated_search",
+     "Codex completes a turn citing an exact source URL from a successful Tavily search through Praxis."),
+    CodexCapability("Compact a session", "client compaction observed", "codex_compaction", None,
+     "Codex sends a summarization request and resumes with compacted history."),
+    CodexCapability("Finish a task after compaction", "post-compaction task completion", "codex_compaction", None,
+     "Codex finishes the task and verifies the resulting file."),
+)
+
+
+def codex_inventory():
+    return table(("Capability", *CODEX_ROUTES, "What the test verifies"),
+                 [(item.label, "Release report", "Release report" if item.translated else "Outside test scope", item.proof)
+                  for item in CODEX_CAPABILITIES])
+
+
+def render_codex_capabilities(report, lines):
+    """Use only per-assertion evidence from the release checkout, including partial runs."""
+    live = report.get("live_validation") or {}
+    cases = ((live.get("suites") or {}).get("codex_acceptance") or {}).get("cases") or []
+    evidence_by_scenario = {}
+    setup_fields = ("client_version", "client_model", "served_model", "checkpoint",
+                    "transport", "sandbox", "web_search", "example")
+    for case in cases:
+        evidence = case.get("capabilities")
+        if case.get("status") != "success" or not isinstance(evidence, dict):
+            continue
+        if not all(isinstance(evidence.get(key), str) and evidence[key] for key in setup_fields):
+            continue
+        outcomes = evidence.get("outcomes")
+        if not isinstance(outcomes, list) or not all(
+            isinstance(pair, list) and len(pair) == 2 and all(isinstance(value, str) for value in pair)
+            for pair in outcomes
+        ):
+            continue
+        evidence_by_scenario[case.get("id")] = evidence
+
+    def outcome(scenario, capability):
+        if scenario is None:
+            return "Outside test scope"
+        evidence = evidence_by_scenario.get(scenario, {})
+        status = dict(evidence.get("outcomes") or []).get(capability)
+        return "**Verified**" if status == "passed" else "Unverified"
+
+    lines += ["### Codex CLI capabilities", ""]
+    lines += table(("Capability", *CODEX_ROUTES),
+                   [(item.label, outcome(item.native, item.assertion), outcome(item.translated, item.assertion))
+                    for item in CODEX_CAPABILITIES])
+    lines += ["", "**Unverified** means the release evidence does not establish the capability.",
+              "**Outside test scope** means this route has no scenario for the capability.", ""]
+    setups = {}
+    for item in CODEX_CAPABILITIES:
+        for route, scenario in zip(CODEX_ROUTES, (item.native, item.translated)):
+            evidence = evidence_by_scenario.get(scenario)
+            if evidence and scenario not in setups:
+                config = ("Codex {client_version}, {client_model} → {served_model} ({checkpoint}), "
+                          "{transport}, sandbox `{sandbox}`, web search {web_search}, example `{example}`").format(**evidence)
+                setups[scenario] = f"- **{route} · {item.label}** · {config}"
+    if setups:
+        lines += ["Tested setups", "", *setups.values(), ""]
+
+
 def render_pins(report, lines):
     pins = (report.get("provenance") or {}).get("harness_pins") or []
     if not pins:
@@ -714,6 +845,7 @@ def render(report):
     render_translation(report, lines)
     render_conformance(report, lines)
     render_live(report, lines)
+    render_codex_capabilities(report, lines)
     render_pins(report, lines)
     render_ci(report, lines)
     render_gaps(report, lines)

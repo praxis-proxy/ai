@@ -13,7 +13,10 @@ use praxis_filter::{
 use serde_json::json;
 
 use super::super::state::ResponsesState;
-use crate::test_utils::{make_filter_context, make_request};
+use crate::{
+    RecordAiMetadata as _,
+    test_utils::{make_filter_context, make_request},
+};
 
 // -----------------------------------------------------------------------------
 // Tests
@@ -54,7 +57,7 @@ fn body_rewrite_runs_after_upstream_selection() {
     assert_eq!(filter.request_body_access(), BodyAccess::None);
     assert_eq!(
         filter.selected_upstream_request_body_access(),
-        BodyAccess::ReadWrite,
+        BodyAccess::ReadWrite(praxis_filter::BodyRequirement::Optional),
         "openai_responses_proxy must rewrite only after upstream selection"
     );
 }
@@ -108,7 +111,7 @@ async fn selects_streaming_from_effective_passthrough_body() {
     let filter = make_filter();
     let req = make_request(Method::POST, "/v1/responses");
     let mut ctx = make_filter_context(&req);
-    ctx.set_metadata("openai_responses_request.stream", "false");
+    ctx.record_ai_metadata("openai_responses_request.stream", "false");
     let mut body = Some(Bytes::from_static(
         br#"{"model":"gpt-4.1","input":"hello","stream":true}"#,
     ));
@@ -163,7 +166,7 @@ async fn uses_rebuilt_state_body_not_client_intent_metadata() {
     let filter = make_filter();
     let req = make_request(Method::POST, "/v1/responses");
     let mut ctx = make_filter_context(&req);
-    ctx.set_metadata("openai_responses_request.stream", "true");
+    ctx.record_ai_metadata("openai_responses_request.stream", "true");
     let mut state = ResponsesState::from_request_body(json!({
         "model": "gpt-4.1",
         "input": "hello",
@@ -197,7 +200,7 @@ async fn selects_streaming_for_rebuilt_effective_body() {
     let filter = make_filter();
     let req = make_request(Method::POST, "/v1/responses");
     let mut ctx = make_filter_context(&req);
-    ctx.set_metadata("openai_responses_request.stream", "false");
+    ctx.record_ai_metadata("openai_responses_request.stream", "false");
     let mut state = ResponsesState::from_request_body(json!({
         "model": "gpt-4.1",
         "input": "hello",
@@ -611,6 +614,213 @@ async fn selected_rebuild_preserves_agentic_results_after_later_input_edit() {
     assert_eq!(
         selected_backend_body["input"][1]["type"], "function_call_output",
         "selected backend must retain the accumulated agentic tool result"
+    );
+}
+
+#[tokio::test]
+async fn selected_rebuild_preserves_agentic_results_after_document_preprocessing() {
+    let filter = make_filter();
+    let req = make_request(Method::POST, "/v1/responses");
+    let mut ctx = make_filter_context(&req);
+    let original = json!({
+        "type": "message",
+        "role": "user",
+        "content": [{
+            "type": "input_file",
+            "filename": "source.txt",
+            "file_data": "data:text/plain;base64,aGVsbG8="
+        }]
+    });
+    let rewritten = json!({
+        "type": "message",
+        "role": "user",
+        "content": [{
+            "type": "input_text",
+            "text": "[Source: source.txt]\nhello"
+        }]
+    });
+    let mut state = ResponsesState::from_request_body(json!({
+        "model": "gpt-4.1",
+        "input": [original]
+    }));
+    *state.messages.get_mut(0).unwrap() = rewritten.clone();
+    state.messages.push(json!({
+        "type": "function_call",
+        "id": "fc_doc",
+        "call_id": "call_doc",
+        "name": "file_search",
+        "arguments": "{\"query\":\"q\"}",
+        "status": "completed"
+    }));
+    state.messages.push(json!({
+        "type": "function_call_output",
+        "call_id": "call_doc",
+        "output": "PREPROCESSED_TOOL_RESULT"
+    }));
+    state.mark_request_body_for_rebuild();
+    ctx.extensions.insert(state);
+    let mut body = Some(Bytes::from(
+        serde_json::to_vec(&json!({
+            "model": "gpt-4.1",
+            "input": [rewritten]
+        }))
+        .unwrap(),
+    ));
+
+    let action = filter
+        .on_selected_upstream_request_body(&mut ctx, &mut body)
+        .await
+        .unwrap();
+
+    assert!(
+        matches!(action, SelectedUpstreamBodyOutcome::Continue),
+        "selected rebuild should continue after document preprocessing"
+    );
+    let selected_backend_body: serde_json::Value = serde_json::from_slice(body.as_ref().unwrap()).unwrap();
+    assert_eq!(
+        selected_backend_body["input"][0]["content"][0]["type"], "input_text",
+        "selected backend must keep the preprocessed document text"
+    );
+    assert_eq!(
+        selected_backend_body["input"][1]["type"], "function_call",
+        "selected backend must retain the executed tool call after preprocessing"
+    );
+    assert_eq!(
+        selected_backend_body["input"][2]["output"], "PREPROCESSED_TOOL_RESULT",
+        "selected backend must retain the executed tool result after preprocessing"
+    );
+}
+
+#[tokio::test]
+async fn selected_rebuild_preserves_agentic_results_after_preprocess_and_later_edit() {
+    let filter = make_filter();
+    let req = make_request(Method::POST, "/v1/responses");
+    let mut ctx = make_filter_context(&req);
+    let original = json!({
+        "type": "message",
+        "role": "user",
+        "content": [{
+            "type": "input_file",
+            "filename": "s.txt",
+            "file_data": "data:text/plain;base64,aGVsbG8="
+        }]
+    });
+    let rewritten = json!({
+        "type": "message",
+        "role": "user",
+        "content": [{
+            "type": "input_text",
+            "text": "[Source: s.txt]\nhello"
+        }]
+    });
+    let edited = json!({
+        "type": "message",
+        "role": "user",
+        "content": [{
+            "type": "input_text",
+            "text": "[Source: s.txt]\nREDACTED"
+        }]
+    });
+    let mut state = ResponsesState::from_request_body(json!({
+        "model": "gpt-4.1",
+        "input": [original]
+    }));
+    *state.messages.get_mut(0).unwrap() = rewritten;
+    state.messages.push(json!({
+        "type": "function_call_output",
+        "call_id": "call_edit",
+        "output": "EDIT_TOOL_RESULT"
+    }));
+    state.mark_request_body_for_rebuild();
+    ctx.extensions.insert(state);
+    let mut body = Some(Bytes::from(
+        serde_json::to_vec(&json!({
+            "model": "gpt-4.1",
+            "input": [edited]
+        }))
+        .unwrap(),
+    ));
+
+    let action = filter
+        .on_selected_upstream_request_body(&mut ctx, &mut body)
+        .await
+        .unwrap();
+
+    assert!(
+        matches!(action, SelectedUpstreamBodyOutcome::Continue),
+        "selected rebuild should continue after preprocess plus later edit"
+    );
+    let selected_backend_body: serde_json::Value = serde_json::from_slice(body.as_ref().unwrap()).unwrap();
+    assert_eq!(
+        selected_backend_body["input"][0]["content"][0]["text"], "[Source: s.txt]\nREDACTED",
+        "selected backend must receive the later live edit"
+    );
+    assert_eq!(
+        selected_backend_body["input"][1]["output"], "EDIT_TOOL_RESULT",
+        "selected backend must retain tool results when preprocess and later edit both diverge"
+    );
+}
+
+#[tokio::test]
+async fn selected_rebuild_preserves_agentic_results_after_file_resolve() {
+    let filter = make_filter();
+    let req = make_request(Method::POST, "/v1/responses");
+    let mut ctx = make_filter_context(&req);
+    let original = json!({
+        "type": "message",
+        "role": "user",
+        "content": [{
+            "type": "input_file",
+            "file_id": "file-abc",
+            "filename": "notes.pdf"
+        }]
+    });
+    let resolved = json!({
+        "type": "message",
+        "role": "user",
+        "content": [{
+            "type": "input_file",
+            "filename": "notes.pdf",
+            "file_data": "data:application/pdf;base64,JVBERi0="
+        }]
+    });
+    let mut state = ResponsesState::from_request_body(json!({
+        "model": "gpt-4.1",
+        "input": [original]
+    }));
+    *state.messages.get_mut(0).unwrap() = resolved.clone();
+    state.messages.push(json!({
+        "type": "function_call_output",
+        "call_id": "call_file_resolve",
+        "output": "FILE_RESOLVE_TOOL_RESULT"
+    }));
+    state.mark_request_body_for_rebuild();
+    ctx.extensions.insert(state);
+    let mut body = Some(Bytes::from(
+        serde_json::to_vec(&json!({
+            "model": "gpt-4.1",
+            "input": [resolved]
+        }))
+        .unwrap(),
+    ));
+
+    let action = filter
+        .on_selected_upstream_request_body(&mut ctx, &mut body)
+        .await
+        .unwrap();
+
+    assert!(
+        matches!(action, SelectedUpstreamBodyOutcome::Continue),
+        "selected rebuild should continue after file_resolve preprocessing"
+    );
+    let selected_backend_body: serde_json::Value = serde_json::from_slice(body.as_ref().unwrap()).unwrap();
+    assert_eq!(
+        selected_backend_body["input"][0]["content"][0]["file_data"], "data:application/pdf;base64,JVBERi0=",
+        "selected backend must keep the resolved file_data"
+    );
+    assert_eq!(
+        selected_backend_body["input"][1]["output"], "FILE_RESOLVE_TOOL_RESULT",
+        "selected backend must retain tool results after file_resolve rewriting"
     );
 }
 
@@ -1530,4 +1740,191 @@ fn make_native_responses_pipeline() -> FilterPipeline {
     );
     let mut entries: Vec<FilterEntry> = serde_yaml::from_str(yaml).unwrap();
     FilterPipeline::build(&mut entries, &registry).unwrap()
+}
+
+#[test]
+fn selected_body_caps_complete_raw_splice_and_preserves_exact_bytes() {
+    let body = Bytes::from_static(br#"{"opaque" : { "z":1, "a":2 }, "input": []}"#);
+    let state = ResponsesState::from_request_body(json!({"input": []}));
+    let filter = super::ResponsesProxyFilter {
+        config: super::ResponsesProxyConfig::default(),
+    };
+    let expected = br#"{"opaque" : { "z":1, "a":2 },"input": []}"#;
+    let output = filter
+        .serialize_selected_body(&body, &state, true, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(output, expected);
+    let config = serde_yaml::from_str(&format!("max_rewritten_body_bytes: {}", expected.len())).unwrap();
+    let exact = super::ResponsesProxyFilter {
+        config: super::build_config(serde_yaml::from_value(config).unwrap()).unwrap(),
+    };
+    assert_eq!(
+        exact
+            .serialize_selected_body(&body, &state, true, None)
+            .unwrap()
+            .unwrap(),
+        expected
+    );
+    let config = serde_yaml::from_str(&format!("max_rewritten_body_bytes: {}", expected.len() - 1)).unwrap();
+    let below = super::ResponsesProxyFilter {
+        config: super::build_config(serde_yaml::from_value(config).unwrap()).unwrap(),
+    };
+    assert!(
+        matches!(below.serialize_selected_body(&body, &state, true, None).unwrap(), Err(FilterAction::Reject(r)) if r.status == 413)
+    );
+    assert!(
+        matches!(exact.serialize_selected_body(&body, &state, true, Some(expected.len() - 1)).unwrap(), Err(FilterAction::Reject(r)) if r.status == 413)
+    );
+}
+
+#[test]
+fn oversized_selected_raw_splice_does_not_allocate_output() {
+    let body = Bytes::from(format!(r#"{{"opaque":"{}","input":[]}}"#, "x".repeat(1_048_576)));
+    let state = ResponsesState::from_request_body(json!({"input": []}));
+    let config = serde_yaml::from_str("max_rewritten_body_bytes: 1024").unwrap();
+    let filter = super::ResponsesProxyFilter {
+        config: super::build_config(serde_yaml::from_value(config).unwrap()).unwrap(),
+    };
+    let allocations = allocation_counter::measure(|| {
+        assert!(
+            matches!(filter.serialize_selected_body(&body, &state, true, None).unwrap(), Err(FilterAction::Reject(r)) if r.status == 413)
+        );
+    });
+    assert!(allocations.bytes_total < 16_384, "{allocations:?}");
+}
+
+#[test]
+fn oversized_selected_input_replacement_does_not_allocate_output() {
+    let body = Bytes::from_static(br#"{"input":[]}"#);
+    let mut state = ResponsesState::from_request_body(json!({"input": []}));
+    state
+        .messages
+        .push(json!({"role":"user", "content":"\u{0000}".repeat(1_048_576)}));
+    let filter = super::ResponsesProxyFilter {
+        config: super::build_config(serde_yaml::from_str("max_rewritten_body_bytes: 1024").unwrap()).unwrap(),
+    };
+    let allocations = allocation_counter::measure(|| {
+        assert!(
+            matches!(filter.serialize_selected_body(&body, &state, true, None).unwrap(), Err(FilterAction::Reject(r)) if r.status == 413)
+        );
+    });
+    assert!(allocations.bytes_total < 16_384, "{allocations:?}");
+}
+
+/// Records which sink methods a selected-body splice calls.
+#[derive(Default)]
+struct RecordingSink {
+    /// Number of input replacements emitted.
+    inputs: usize,
+    /// Number of generic JSON replacements serialized.
+    json: usize,
+}
+
+impl super::SelectedBodySink for RecordingSink {
+    fn raw(&mut self, _bytes: &[u8]) -> Result<(), praxis_filter::FilterError> {
+        Ok(())
+    }
+
+    fn json<T: serde::Serialize + ?Sized>(&mut self, _value: &T) -> Result<(), praxis_filter::FilterError> {
+        self.json += 1;
+        Ok(())
+    }
+
+    fn input(&mut self, _input: &super::SelectedMessages<'_>) -> Result<(), praxis_filter::FilterError> {
+        self.inputs += 1;
+        Ok(())
+    }
+}
+
+#[test]
+fn repeated_input_members_reuse_one_input_measurement() {
+    let body = Bytes::from_static(br#"{"input":[],"model":"m","input":[]}"#);
+    let mut state = ResponsesState::from_request_body(json!({"input": []}));
+    state
+        .messages
+        .push(json!({"role":"user", "content":"é 東京 🦀\n\t\"\\".repeat(4_096)}));
+    let members = super::scan_top_level_object(&body).unwrap();
+    let messages = super::selected_input::reconcile(&body, &members, &state, true).unwrap();
+    let input = super::SelectedMessages {
+        messages: &messages,
+        preserve_native_compaction: true,
+        provider_compaction_ids: &state.provider_compaction_ids,
+    };
+    let splice = super::SelectedBodySplice {
+        body: &body,
+        members: &members,
+        state: &state,
+        input: &input,
+        stream: None,
+    };
+    let mut sink = RecordingSink::default();
+    splice.write_to(&mut sink).unwrap();
+    assert_eq!(
+        (sink.inputs, sink.json),
+        (2, 0),
+        "input must route through the cached length"
+    );
+
+    let filter = super::ResponsesProxyFilter {
+        config: super::ResponsesProxyConfig::default(),
+    };
+    let output = filter
+        .serialize_selected_body(&body, &state, true, None)
+        .unwrap()
+        .unwrap();
+    let replacement = serde_json::to_vec(&input).unwrap();
+    assert_eq!(
+        output.len(),
+        2 * replacement.len() + br#"{"input":,"model":"m","input":}"#.len()
+    );
+
+    let limit = output.len() - 1;
+    let below = super::ResponsesProxyFilter {
+        config: super::build_config(serde_yaml::from_str(&format!("max_rewritten_body_bytes: {limit}")).unwrap())
+            .unwrap(),
+    };
+    let Err(FilterAction::Reject(rejection)) = below.serialize_selected_body(&body, &state, true, None).unwrap() else {
+        panic!("duplicate input members over the limit must be rejected");
+    };
+    assert_eq!(rejection.status, 413);
+    let message = String::from_utf8(rejection.body.unwrap().to_vec()).unwrap();
+    assert!(message.contains(&output.len().to_string()), "{message}");
+    assert!(message.contains(&limit.to_string()), "{message}");
+}
+
+#[tokio::test]
+async fn native_search_lowers_after_rich_client_tool_validation() {
+    let req = make_request(Method::POST, "/v1/responses");
+    let mut ctx = make_filter_context(&req);
+    let request = json!({"model":"qwen", "input":"search", "tools":[
+        {"type":"custom","name":"edit","format":{"type":"text"}},
+        {"type":"web_search","external_web_access":true,"search_content_types":["text","image"]}
+    ]});
+    ctx.extensions
+        .insert(ResponsesState::from_request_body(request.clone()));
+    ctx.extensions
+        .insert(super::super::web_search_dispatch::NativeWebSearchCompatibility);
+    let compat =
+        super::super::openai_client_tool_compat::ClientToolCompatFilter::from_config(&serde_yaml::Value::Null).unwrap();
+    let mut body = Some(Bytes::from(serde_json::to_vec(&request).unwrap()));
+    assert!(matches!(
+        compat.on_request_body(&mut ctx, &mut body, true).await.unwrap(),
+        FilterAction::Continue
+    ));
+    let proxy = make_filter();
+    assert!(matches!(
+        proxy
+            .on_selected_upstream_request_body(&mut ctx, &mut body)
+            .await
+            .unwrap(),
+        SelectedUpstreamBodyOutcome::Continue
+    ));
+    let outbound: serde_json::Value = serde_json::from_slice(body.as_ref().unwrap()).unwrap();
+    assert_eq!(outbound["tools"][1]["type"], "function");
+    assert_eq!(outbound["tools"][1]["name"], "web_search");
+    assert_eq!(
+        ctx.extensions.get::<ResponsesState>().unwrap().tools[1]["type"],
+        "web_search"
+    );
 }

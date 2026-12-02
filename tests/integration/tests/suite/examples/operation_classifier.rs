@@ -5,8 +5,7 @@
 //!
 //! The example branches on the classifier's published filter results, so the
 //! selected backend is the observable proof that a request was classified:
-//! Conversations and Chat Completions each reach their own backend, and
-//! everything else falls through to the default one. These tests assert that
+//! configured protocols reach their designated backends. These tests assert that
 //! routing, plus the boundary properties around the proxy-owned headers.
 //!
 //! `x-praxis-ai-*` uses a reserved prefix, so the protocol layer strips those
@@ -40,6 +39,15 @@ const VECTOR_STORES_MARKER: &str = "{\"selected\":\"vector-stores-backend\"}";
 /// Body returned by the Anthropic Messages backend, proving it was selected.
 const ANTHROPIC_MARKER: &str = "{\"selected\":\"anthropic-backend\"}";
 
+/// Body returned by the OpenAI Models backend, proving it was selected.
+const OPENAI_MODELS_MARKER: &str = "{\"selected\":\"openai-models-backend\"}";
+
+/// Body returned by the Gemini backend, proving it was selected.
+const GEMINI_MARKER: &str = "{\"selected\":\"gemini-backend\"}";
+
+/// Body returned by the Bedrock backend, proving it was selected.
+const BEDROCK_MARKER: &str = "{\"selected\":\"bedrock-backend\"}";
+
 /// Started example: a header-echoing default backend and marker-returning
 /// family backends.
 struct Harness {
@@ -55,6 +63,12 @@ struct Harness {
     _vector_stores: praxis_test_utils::CapturingBackendGuard,
     /// Anthropic Messages backend, which returns [`ANTHROPIC_MARKER`].
     _anthropic: praxis_test_utils::CapturingBackendGuard,
+    /// OpenAI Models backend, which returns [`OPENAI_MODELS_MARKER`].
+    _openai_models: praxis_test_utils::CapturingBackendGuard,
+    /// Gemini backend, which returns [`GEMINI_MARKER`].
+    _gemini: praxis_test_utils::CapturingBackendGuard,
+    /// Bedrock backend, which returns [`BEDROCK_MARKER`].
+    _bedrock: praxis_test_utils::CapturingBackendGuard,
     /// The running proxy.
     proxy: praxis_test_utils::ProxyGuard,
 }
@@ -67,6 +81,9 @@ fn start() -> Harness {
     let files = start_capturing_backend(FILES_MARKER);
     let vector_stores = start_capturing_backend(VECTOR_STORES_MARKER);
     let anthropic = start_capturing_backend(ANTHROPIC_MARKER);
+    let openai_models = start_capturing_backend(OPENAI_MODELS_MARKER);
+    let gemini = start_capturing_backend(GEMINI_MARKER);
+    let bedrock = start_capturing_backend(BEDROCK_MARKER);
     let proxy_port = free_port();
     let config = load_example_config(
         "openai/operation-classifier.yaml",
@@ -78,6 +95,9 @@ fn start() -> Harness {
             ("127.0.0.1:3004", files.port()),
             ("127.0.0.1:3005", vector_stores.port()),
             ("127.0.0.1:3006", anthropic.port()),
+            ("127.0.0.1:3007", gemini.port()),
+            ("127.0.0.1:3008", bedrock.port()),
+            ("127.0.0.1:3009", openai_models.port()),
         ]),
     );
     let proxy = start_proxy(&config);
@@ -88,6 +108,9 @@ fn start() -> Harness {
         _files: files,
         _vector_stores: vector_stores,
         _anthropic: anthropic,
+        _openai_models: openai_models,
+        _gemini: gemini,
+        _bedrock: bedrock,
         proxy,
     }
 }
@@ -517,6 +540,64 @@ fn a_classified_anthropic_messages_operation_selects_the_anthropic_backend() {
     );
 }
 
+/// A Gemini head selects the Gemini backend, with the action verb carried in
+/// the model segment after a colon.
+#[test]
+fn a_classified_gemini_operation_selects_the_gemini_backend() {
+    let h = start();
+
+    let raw = http_send(
+        h.proxy.addr(),
+        &json_post("/v1/models/gemini-2.0-flash:generateContent", r#"{"contents":[]}"#),
+    );
+
+    assert_eq!(parse_status(&raw), 200, "generateContent should be forwarded");
+    assert_eq!(
+        parse_body(&raw),
+        GEMINI_MARKER,
+        "google_gemini must branch to the Gemini backend"
+    );
+}
+
+/// A Bedrock head selects the Bedrock backend, with the model in its own
+/// path segment.
+#[test]
+fn a_classified_bedrock_operation_selects_the_bedrock_backend() {
+    let h = start();
+
+    let raw = http_send(
+        h.proxy.addr(),
+        &json_post("/model/us.anthropic.claude-3-7-sonnet/converse", r#"{"messages":[]}"#),
+    );
+
+    assert_eq!(parse_status(&raw), 200, "Converse should be forwarded");
+    assert_eq!(
+        parse_body(&raw),
+        BEDROCK_MARKER,
+        "amazon_bedrock must branch to the Bedrock backend"
+    );
+}
+
+/// A model path with no action verb classifies as nothing, so it falls
+/// through to the default backend rather than entering a family route a path
+/// prefix would have matched.
+#[test]
+fn verbless_model_paths_fall_through() {
+    let h = start();
+
+    for path in ["/v1/models/gemini-2.0-flash", "/model/us.anthropic.claude-3-7-sonnet"] {
+        let raw = http_send(h.proxy.addr(), &json_post(path, r#"{}"#));
+        assert_eq!(parse_status(&raw), 200, "POST {path} should be forwarded");
+        let body = parse_body(&raw);
+        assert_ne!(body, GEMINI_MARKER, "POST {path} must not reach the Gemini backend");
+        assert_ne!(body, BEDROCK_MARKER, "POST {path} must not reach the Bedrock backend");
+        assert!(
+            echoed(&raw).contains("content-type: application/json"),
+            "POST {path} must fall through to the header-echoing default backend"
+        );
+    }
+}
+
 /// The body cannot change which operation `POST /v1/messages` resolves to.
 /// A malformed, empty, or Chat Completions-shaped body on the Anthropic path
 /// still selects the Anthropic backend.
@@ -548,6 +629,57 @@ fn anthropic_messages_identity_does_not_depend_on_the_body() {
             parse_body(&raw),
             ANTHROPIC_MARKER,
             "{name} must still select the Anthropic backend"
+        );
+    }
+}
+
+/// Both model reads route based on the client protocol, including a paginated list.
+#[test]
+fn model_reads_select_the_client_protocol_backend() {
+    let h = start();
+    for path in ["/v1/models?limit=2", "/v1/models/model-1"] {
+        for (version, marker) in [
+            ("", OPENAI_MODELS_MARKER),
+            ("anthropic-version: 2023-06-01\r\n", ANTHROPIC_MARKER),
+        ] {
+            let raw = http_send(
+                h.proxy.addr(),
+                &format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n{version}Connection: close\r\n\r\n"),
+            );
+            assert_eq!(parse_status(&raw), 200, "{path}");
+            assert_eq!(parse_body(&raw), marker, "{path}");
+        }
+    }
+}
+
+/// Native Gemini clients use the same stable Models paths and retain fallback routing.
+#[test]
+fn gemini_model_reads_keep_their_default_route() {
+    let h = start();
+    for (path, headers) in [
+        ("/v1/models", "x-goog-api-key: test\r\n"),
+        ("/v1/models/gemini-test", "x-goog-api-key: test\r\n"),
+        ("/v1/models?key=test", ""),
+        ("/v1/models/gemini-test?%6bey=test", ""),
+        ("/v1/models?access_token=test", ""),
+        (
+            "/v1/models",
+            "Authorization: Bearer test\r\nx-goog-user-project: test-project\r\n",
+        ),
+        ("/v1/models/gemini-test?oauth_token=test", ""),
+        (
+            "/v1/models/gemini-test",
+            "Authorization: Bearer test\r\nx-goog-api-client: google-genai-sdk/test\r\n",
+        ),
+    ] {
+        let raw = http_send(
+            h.proxy.addr(),
+            &format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n{headers}Connection: close\r\n\r\n"),
+        );
+        assert_eq!(parse_status(&raw), 200, "{path}");
+        assert!(
+            echoed(&raw).contains("localhost"),
+            "{path} should reach the header-echoing default backend"
         );
     }
 }

@@ -73,7 +73,7 @@
               "type": "error",
               "error": {
                 "type": "invalid_request_error",
-                "message": "typed Anthropic tools cannot be translated to Chat Completions"
+                "message": "typed Anthropic tools cannot be translated to Chat Completions. Remove the typed tool or replace it with a custom tool that declares `name` and `input_schema`."
               },
               "request_id": null
             }

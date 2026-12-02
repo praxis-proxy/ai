@@ -11,6 +11,8 @@ pub use test_utils::load_example_config;
 mod agentic_routing;
 mod anthropic_full_flow_agentic;
 mod anthropic_full_flow_agentic_chat;
+#[cfg(feature = "anthropic-mcp-connector-filter")]
+mod anthropic_mcp_connector;
 #[cfg(feature = "openai-responses")]
 mod anthropic_messages;
 mod anthropic_messages_native_vllm;
@@ -32,8 +34,12 @@ mod client_tool_compat_chat_completions;
 #[cfg(feature = "store-sqlite")]
 mod compact;
 mod credential_injection;
+mod decisions;
 mod external_metering;
 mod external_metering_file_key;
+mod external_metering_model_policy;
+#[cfg(feature = "policy-engine")]
+mod external_metering_policy_identity;
 #[cfg(target_os = "linux")]
 mod file_descriptor_limits;
 #[cfg(feature = "openai-agentic-loop")]
@@ -84,6 +90,7 @@ mod model_to_header;
 mod model_to_header_body_limits;
 mod model_to_header_trust_existing;
 mod model_to_provider;
+mod multimodal_routing;
 #[cfg(all(feature = "openai-agentic-loop", feature = "openai-mcp-tools"))]
 #[cfg(feature = "store-sqlite")]
 mod openai_agentic_loop;
@@ -186,6 +193,8 @@ mod time_to_first_token;
 mod token_ceiling;
 mod token_count;
 mod token_counting;
+#[cfg(feature = "token-quota-filter")]
+mod token_quota;
 #[cfg(feature = "token-rate-limit-filter")]
 mod token_rate_limit;
 #[cfg(feature = "token-rate-limit-filter")]

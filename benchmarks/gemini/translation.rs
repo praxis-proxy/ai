@@ -24,6 +24,12 @@ use std::{hint::black_box, time::Duration};
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use serde_json::json;
 
+#[path = "../../apis/src/vertex/gemini/lossy_feature.rs"]
+mod lossy_feature;
+
+#[path = "../../apis/src/lossy_translation.rs"]
+mod lossy_translation;
+
 // The translator is `pub(crate)` in `praxis-ai-apis`, so the bench compiles
 // the self-contained module directly. The attribute stack mirrors the one
 // validated for path-imported translator modules: bench targets compile with
@@ -53,7 +59,7 @@ const PAIRS: [usize; 8] = [8, 16, 32, 64, 128, 256, 512, 1000];
 /// Run Gemini request translation on an opaque benchmark input.
 #[expect(clippy::expect_used, reason = "benchmark fixtures are built from valid JSON")]
 fn translate_gemini(body: &[u8]) {
-    let result = gemini_request::transform_request(black_box(body)).expect("fixture translates");
+    let result = gemini_request::transform_request(black_box(body), &[]).expect("fixture translates");
     black_box((
         &result.body,
         &result.model,

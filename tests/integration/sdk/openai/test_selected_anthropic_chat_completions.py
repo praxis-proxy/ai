@@ -398,8 +398,23 @@ def test_assistant_image_is_rejected_before_provider_contact(client: OpenAI) -> 
             max_tokens=16,
         )
     assert caught.value.status_code == 400, "unsupported or malformed images must return a client error"
-    assert "supported only in user messages" in str(caught.value), "assistant image rejection must explain the supported role"
+    assert "Move the image to a user message or replace it with text" in caught.value.response.json()["error"]["message"]
     assert not STATE.requests, "unsupported image roles must be rejected before provider contact"
+
+
+def test_unsupported_message_role_gets_role_guidance(client: OpenAI) -> None:
+    with pytest.raises(APIStatusError) as caught:
+        client.chat.completions.create(
+            model=MODEL,
+            messages=[{"role": "function", "name": "lookup", "content": "hello"}],
+            max_tokens=16,
+        )
+    assert caught.value.status_code == 400
+    error = caught.value.response.json()["error"]
+    assert error["type"] == "invalid_request_error"
+    assert "unsupported Chat Completions message role" in error["message"]
+    assert "Use `system`, `developer`, `user`, `assistant`, or `tool`." in error["message"]
+    assert not STATE.requests, "unsupported roles must be rejected before provider contact"
 
 
 def test_malformed_image_is_rejected_before_provider_contact(client: OpenAI) -> None:

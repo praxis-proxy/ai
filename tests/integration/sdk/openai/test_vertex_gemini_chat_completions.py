@@ -179,6 +179,10 @@ class FakeVertexGeminiHandler(BaseHTTPRequestHandler):
             response["candidates"][0]["content"]["parts"].append(
                 {"thoughtSignature": "sig-only"}
             )
+        if "trigger cached usage" in user_text.lower():
+            response["usageMetadata"]["cachedContentTokenCount"] = 8
+        if "trigger thought usage" in user_text.lower():
+            response["usageMetadata"].update({"thoughtsTokenCount": 20, "totalTokenCount": 35})
         self._send_json_response(200, response)
 
     def _handle_streaming(self, request_json: dict[str, Any]) -> None:
@@ -212,6 +216,10 @@ class FakeVertexGeminiHandler(BaseHTTPRequestHandler):
             if "trigger missing stream response id" in user_text.lower():
                 for chunk in chunks:
                     chunk.pop("responseId", None)
+            if "trigger cached usage" in user_text.lower():
+                chunks[-1]["usageMetadata"]["cachedContentTokenCount"] = 8
+            if "trigger thought usage" in user_text.lower():
+                chunks[-1]["usageMetadata"].update({"thoughtsTokenCount": 20, "totalTokenCount": 35})
             if "trigger text metadata" in user_text.lower():
                 chunks[0]["candidates"][0]["content"]["parts"][0]["thought"] = False
                 chunks[-1]["candidates"][0]["content"]["parts"].append(
@@ -404,7 +412,7 @@ class FakeVertexGeminiHandler(BaseHTTPRequestHandler):
 # ---------------------------------------------------------------------------
 
 
-def _write_vertex_config(proxy_port: int, backend_port: int) -> str:
+def _write_vertex_config(proxy_port: int, backend_port: int, lossy_features: list[str]) -> str:
     """Write Praxis config for Vertex Gemini filter backed by fake API."""
     config = {
         "listeners": [
@@ -441,6 +449,8 @@ def _write_vertex_config(proxy_port: int, backend_port: int) -> str:
         ],
         "insecure_options": {"allow_private_endpoints": True},
     }
+    if lossy_features:
+        config["filter_chains"][0]["filters"][0]["allow_lossy_features"] = lossy_features
     fd, path = tempfile.mkstemp(suffix=".yaml")
     with os.fdopen(fd, "w") as f:
         json.dump(config, f)
@@ -448,7 +458,7 @@ def _write_vertex_config(proxy_port: int, backend_port: int) -> str:
 
 
 @pytest.fixture(scope="module")
-def vertex_proxy():
+def vertex_proxy(request):
     """
     Start a Praxis proxy with the Vertex Gemini filter for the test module.
 
@@ -456,7 +466,7 @@ def vertex_proxy():
     """
     proxy_port = _free_port()
     backend_port = _free_port()
-    config_path = _write_vertex_config(proxy_port, backend_port)
+    config_path = _write_vertex_config(proxy_port, backend_port, getattr(request, "param", []))
 
     # Start fake backend
     backend = HTTPServer(("127.0.0.1", backend_port), FakeVertexGeminiHandler)
@@ -525,7 +535,48 @@ class TestVertexGeminiChatCompletions:
                 ],
             )
         assert exc_info.value.status_code == 400
+        assert "Omit `image_url.detail`" in exc_info.value.response.json()["error"]["message"]
         assert FakeVertexGeminiHandler.last_request_body is None
+
+    def test_strict_json_schema_is_rejected_before_vertex(self, openai_client: OpenAI) -> None:
+        FakeVertexGeminiHandler.last_request_body = None
+        with pytest.raises(BadRequestError, match=r"Ask your administrator to enable lossy translation"):
+            openai_client.chat.completions.create(
+                model="gemini-2.0-flash",
+                messages=[{"role": "user", "content": "Return JSON."}],
+                response_format={"type": "json_schema", "json_schema": {
+                    "name": "result", "strict": True, "schema": {"type": "object"},
+                }},
+            )
+        assert FakeVertexGeminiHandler.last_request_body is None, "strict output must not reach Vertex"
+
+    def test_malformed_strict_json_schema_is_rejected_before_vertex(self, openai_client: OpenAI) -> None:
+        FakeVertexGeminiHandler.last_request_body = None
+        with pytest.raises(BadRequestError, match=r"to a boolean or omit it"):
+            openai_client.chat.completions.create(
+                model="gemini-2.0-flash",
+                messages=[{"role": "user", "content": "Return JSON."}],
+                response_format={"type": "json_schema", "json_schema": {
+                    "name": "result", "strict": "true", "schema": {"type": "object"},
+                }},
+            )
+        assert FakeVertexGeminiHandler.last_request_body is None
+
+    @pytest.mark.parametrize("vertex_proxy", [["strict_json_schema"]], indirect=True)
+    def test_strict_json_schema_can_be_allowed_by_admin(self, openai_client: OpenAI) -> None:
+        FakeVertexGeminiHandler.last_request_body = None
+        schema = {"type": "object", "properties": {"answer": {"type": "string"}}}
+        response = openai_client.chat.completions.create(
+            model="gemini-2.0-flash",
+            messages=[{"role": "user", "content": "Return JSON."}],
+            response_format={"type": "json_schema", "json_schema": {
+                "name": "result", "strict": True, "schema": schema,
+            }},
+        )
+        assert response.choices, "lossy opt-in should forward the request"
+        config = json.loads(FakeVertexGeminiHandler.last_request_body)["generationConfig"]
+        assert config["responseSchema"] == schema
+        assert config["responseMimeType"] == "application/json"
 
     def test_non_string_text_part_is_rejected_before_vertex(self, openai_client: OpenAI) -> None:
         """A malformed text part is rejected, not silently dropped from the request."""
@@ -795,6 +846,90 @@ class TestVertexGeminiChatCompletions:
         # Verify finish_reason on final chunk
         final_chunk = chunks[-1]
         assert final_chunk.choices[0].finish_reason == "stop", "Final chunk should have finish_reason"
+
+    def test_cached_usage_maps_to_cached_tokens(self, openai_client: OpenAI) -> None:
+        """cachedContentTokenCount surfaces as prompt_tokens_details.cached_tokens."""
+        response = openai_client.chat.completions.create(
+            model="gemini-2.0-flash",
+            messages=[{"role": "user", "content": "Trigger cached usage"}],
+        )
+
+        assert response.usage is not None
+        assert response.usage.prompt_tokens == 10
+        assert response.usage.total_tokens == 15
+        assert response.usage.prompt_tokens_details is not None
+        assert response.usage.prompt_tokens_details.cached_tokens == 8
+
+    def test_uncached_usage_omits_prompt_tokens_details(self, openai_client: OpenAI) -> None:
+        """Usage without cachedContentTokenCount carries no cached-token details."""
+        response = openai_client.chat.completions.create(
+            model="gemini-2.0-flash",
+            messages=[{"role": "user", "content": "Hello"}],
+        )
+
+        assert response.usage is not None
+        assert response.usage.prompt_tokens == 10
+        assert response.usage.prompt_tokens_details is None
+
+    def test_streaming_cached_usage_maps_to_cached_tokens(self, openai_client: OpenAI) -> None:
+        """The trailing include_usage chunk carries cached_tokens."""
+        with openai_client.chat.completions.create(
+            model="gemini-2.0-flash",
+            messages=[{"role": "user", "content": "Trigger cached usage"}],
+            stream=True,
+            stream_options={"include_usage": True},
+        ) as stream:
+            chunks = list(stream)
+
+        usage_chunk = chunks[-1]
+        assert usage_chunk.choices == []
+        assert usage_chunk.usage is not None
+        assert usage_chunk.usage.prompt_tokens == 10
+        assert usage_chunk.usage.prompt_tokens_details is not None
+        assert usage_chunk.usage.prompt_tokens_details.cached_tokens == 8
+
+    def test_thought_usage_counts_inside_completion_tokens(self, openai_client: OpenAI) -> None:
+        """thoughtsTokenCount is added to completion_tokens and reported as reasoning_tokens."""
+        response = openai_client.chat.completions.create(
+            model="gemini-2.5-flash",
+            messages=[{"role": "user", "content": "Trigger thought usage"}],
+        )
+
+        assert response.usage is not None
+        assert response.usage.prompt_tokens == 10
+        assert response.usage.completion_tokens == 25
+        assert response.usage.total_tokens == 35
+        assert response.usage.completion_tokens_details is not None
+        assert response.usage.completion_tokens_details.reasoning_tokens == 20
+
+    def test_usage_without_thoughts_omits_completion_tokens_details(self, openai_client: OpenAI) -> None:
+        """Usage without thoughtsTokenCount carries no reasoning-token details."""
+        response = openai_client.chat.completions.create(
+            model="gemini-2.0-flash",
+            messages=[{"role": "user", "content": "Hello"}],
+        )
+
+        assert response.usage is not None
+        assert response.usage.completion_tokens == 5
+        assert response.usage.completion_tokens_details is None
+
+    def test_streaming_thought_usage_counts_inside_completion_tokens(self, openai_client: OpenAI) -> None:
+        """The trailing include_usage chunk counts thoughts inside completion_tokens."""
+        with openai_client.chat.completions.create(
+            model="gemini-2.5-flash",
+            messages=[{"role": "user", "content": "Trigger thought usage"}],
+            stream=True,
+            stream_options={"include_usage": True},
+        ) as stream:
+            chunks = list(stream)
+
+        usage_chunk = chunks[-1]
+        assert usage_chunk.choices == []
+        assert usage_chunk.usage is not None
+        assert usage_chunk.usage.completion_tokens == 25
+        assert usage_chunk.usage.total_tokens == 35
+        assert usage_chunk.usage.completion_tokens_details is not None
+        assert usage_chunk.usage.completion_tokens_details.reasoning_tokens == 20
 
     def test_truncated_stream_raises_after_preserving_valid_data(self, openai_client: OpenAI) -> None:
         """A clean EOF without finishReason is an SDK-visible failure."""

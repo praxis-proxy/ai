@@ -32,7 +32,7 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
-from openai import OpenAI
+from openai import BadRequestError, OpenAI
 
 MODEL = "anthropic.claude-3-haiku-20240307-v1:0"
 CONFIG_PATH = "examples/configs/bedrock/chat-completions-to-converse.yaml"
@@ -90,15 +90,30 @@ def _eventstream_string_header(name: str, value: str) -> bytes:
 def _stream_body() -> bytes:
     events = [
         ("messageStart", {"role": "assistant"}),
-        ("contentBlockStart", {"contentBlockIndex": 0, "start": {}}),
         (
             "contentBlockDelta",
             {
                 "contentBlockIndex": 0,
-                "delta": {"text": "Paris is the capital of France."},
+                "delta": {"reasoningContent": {"text": "Thinking"}},
+            },
+        ),
+        (
+            "contentBlockDelta",
+            {
+                "contentBlockIndex": 0,
+                "delta": {"reasoningContent": {"signature": "opaque"}},
             },
         ),
         ("contentBlockStop", {"contentBlockIndex": 0}),
+        ("contentBlockStart", {"contentBlockIndex": 1, "start": {}}),
+        (
+            "contentBlockDelta",
+            {
+                "contentBlockIndex": 1,
+                "delta": {"text": "Paris is the capital of France."},
+            },
+        ),
+        ("contentBlockStop", {"contentBlockIndex": 1}),
         ("messageStop", {"stopReason": "end_turn"}),
         (
             "metadata",
@@ -142,7 +157,17 @@ class BedrockSimulatorHandler(BaseHTTPRequestHandler):
                 "output": {
                     "message": {
                         "role": "assistant",
-                        "content": [{"text": "Paris is the capital of France."}],
+                        "content": [
+                            {
+                                "reasoningContent": {
+                                    "reasoningText": {
+                                        "text": "Thinking",
+                                        "signature": "opaque",
+                                    }
+                                }
+                            },
+                            {"text": "Paris is the capital of France."},
+                        ],
                     }
                 },
                 "stopReason": "end_turn",
@@ -247,6 +272,23 @@ def openai_client(bedrock_gateway):
     )
 
 
+def test_image_rejection_explains_how_to_change_the_request(openai_client: OpenAI) -> None:
+    with pytest.raises(BadRequestError) as raised:
+        openai_client.chat.completions.create(
+            model=MODEL,
+            messages=[{
+                "role": "user",
+                "content": [{"type": "image_url", "image_url": {"url": "https://example.test/image.png"}}],
+            }],
+        )
+    assert raised.value.status_code == 400
+    error = raised.value.response.json()["error"]
+    assert error["type"] == "invalid_request_error"
+    assert error["code"] == "invalid_request"
+    assert "Remove the image or replace it with a text description" in error["message"]
+    assert "ask your platform administrator for an endpoint that supports it" in error["message"]
+
+
 def test_finite_chat_completion(openai_client: OpenAI) -> None:
     response = openai_client.chat.completions.create(
         model=MODEL,
@@ -256,6 +298,7 @@ def test_finite_chat_completion(openai_client: OpenAI) -> None:
     assert response.object == "chat.completion"
     assert response.model == MODEL
     assert response.choices[0].message.content == "Paris is the capital of France."
+    assert getattr(response.choices[0].message, "reasoning", None) == "Thinking"
     assert response.choices[0].finish_reason == "stop"
     assert response.usage is not None
     assert response.usage.total_tokens == 19
@@ -272,8 +315,14 @@ def test_streaming_chat_completion(openai_client: OpenAI) -> None:
 
     text = "".join(chunk.choices[0].delta.content or "" for chunk in chunks if chunk.choices)
     finish_reasons = [chunk.choices[0].finish_reason for chunk in chunks if chunk.choices]
+    reasoning = "".join(
+        getattr(chunk.choices[0].delta, "reasoning", None) or ""
+        for chunk in chunks
+        if chunk.choices
+    )
     usage = [chunk.usage for chunk in chunks if chunk.usage is not None]
     assert text == "Paris is the capital of France."
+    assert reasoning == "Thinking"
     assert "stop" in finish_reasons
     assert usage[-1].total_tokens == 19
 

@@ -53,13 +53,18 @@ use super::{
     },
 };
 use crate::{
+    RecordAiMetadata as _,
     callout_identity::{CalloutContextMissing, CalloutIdentity, stage_callout_identity},
     callout_policy::MISSING_CALLOUT_CONTEXT,
     json_body::MAX_JSON_BODY_BYTES,
     web_search::{
         CalloutContext, OpenAiWebSearchConfig, SEARCH_UNAVAILABLE, SearchClient, SearchContextSize, SearchOutcome,
-        SearchQueryValidation, SearchResult, build_config, config::MAX_CALLS_PER_ROUND, format_search_results,
-        is_web_search_tool_type, provider::MAX_SEARCH_RESPONSE_BYTES, validate_search_query,
+        SearchQueryValidation, SearchResult, build_config,
+        config::MAX_CALLS_PER_ROUND,
+        domains::{DomainFilters, DomainList},
+        format_search_results, is_web_search_tool_type,
+        provider::MAX_SEARCH_RESPONSE_BYTES,
+        validate_search_query,
     },
 };
 
@@ -74,8 +79,42 @@ const MAX_CALLS_METADATA: &str = "responses.web_search_max_calls_per_round";
 /// stream filter, so it can bound a model-streamed item before dispatch runs.
 const MAX_QUERY_METADATA: &str = "responses.web_search_max_query_bytes";
 
+/// Country forwarded when the selected web-search tool omits `user_location` or
+/// sets it to `null`, matching the hosted OpenAI default.
+const DEFAULT_COUNTRY: &str = "US";
+
 /// Include value that gates `action.sources` in the output item.
 const INCLUDE_ACTION_SOURCES: &str = "web_search_call.action.sources";
+
+/// Maximum entries accepted in one `filters.allowed_domains` or
+/// `filters.blocked_domains` list.
+///
+/// Matches the hosted OpenAI limit per list and bounds the per-result matching
+/// work a client can request. The protocol-neutral
+/// [`crate::web_search::domains::DomainList`] itself accepts any length.
+const MAX_DOMAINS_PER_LIST: usize = 100;
+
+/// One client-declared web-search `filters` domain list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DomainField {
+    /// `filters.allowed_domains`: only these hosts and their subdomains are permitted.
+    Allowed,
+    /// `filters.blocked_domains`: these hosts and their subdomains are never permitted.
+    Blocked,
+}
+
+impl DomainField {
+    /// The JSON member name, used in client-facing messages.
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Allowed => "allowed_domains",
+            Self::Blocked => "blocked_domains",
+        }
+    }
+}
+
+/// The unparsed entries of one shape-checked `filters` domain list.
+type DomainEntries<'a> = Option<&'a [Value]>;
 
 /// Server-side hard cap on search queries dispatched in one continuation.
 ///
@@ -131,6 +170,44 @@ const PARTIAL_CLIPPED_OUTPUT: &str = "Web search was performed partially before 
 /// omitted it defaults to an empty inline chain (pure passthrough), so the
 /// central protections still apply.
 ///
+/// A client's web-search `filters.allowed_domains` and `filters.blocked_domains`
+/// are enforced by the proxy on every provider result, so a result outside the
+/// allow-list (or under a blocked domain) never reaches the model or
+/// `action.sources`. Malformed or unsupported `filters` are
+/// rejected with HTTP 400 before the first inference round whenever the
+/// request's `tool_choice` leaves a web-search tool eligible; a request that
+/// forbids every hosted search with `"none"` is not validated because no search
+/// can run. `filters` is accepted on every web-search tool type this filter
+/// executes, including the `web_search_preview` variants whose pinned schema
+/// does not declare it.
+///
+/// Domain handling matches hosted OpenAI where hosted documents it: each list
+/// accepts up to 100 bare domains (no scheme), both match subdomains, and an
+/// absent, null, or empty list restricts nothing. A wildcard entry such as
+/// `*.example.org` (including percent-encoded spellings) and an entry with an
+/// empty label are rejected rather than stored literally, and while either list
+/// is active a result whose URL is not an absolute `http`/`https` URL with a
+/// verifiable host is dropped. Hosted does not document how the two lists
+/// combine; dispatch applies the allow-list and then removes blocked domains,
+/// so a host matching both is blocked.
+///
+/// When a request declares more than one web-search tool, only the last one is
+/// used, whatever its type and regardless of `tool_choice`. Its `user_location`,
+/// `filters`, and `search_context_size` apply to every search in the request;
+/// the same settings on earlier web-search tools are ignored. An earlier tool's
+/// `allowed_domains` or `blocked_domains` therefore does not restrict results
+/// when a later web-search tool declares different or no `filters`. An earlier
+/// tool's `filters` must still be well formed (an object or null holding only
+/// `allowed_domains` and `blocked_domains`, each an array of at most 100
+/// strings or null), but its domain entries and `user_location` are not
+/// checked. This matches observed hosted OpenAI behavior, which is
+/// undocumented.
+///
+/// Only `user_location.country` is forwarded to the provider. An omitted or
+/// `null` `user_location` forwards `US`, the hosted OpenAI default; a location
+/// without a `country`, such as `{"type": "approximate"}`, forwards none.
+/// Tavily accepts no location field, so it never receives a country.
+///
 /// # YAML
 ///
 /// ```yaml
@@ -154,6 +231,8 @@ const PARTIAL_CLIPPED_OUTPUT: &str = "Web search was performed partially before 
 /// max_query_bytes: 8192
 /// ```
 pub struct WebSearchDispatchFilter {
+    /// Enables function lowering at the native outbound Responses boundary.
+    native_tool_compat: bool,
     /// The search client for executing queries.
     search_client: SearchClient,
     /// Default search context size.
@@ -255,9 +334,11 @@ impl WebSearchDispatchFilter {
             .into());
         }
         let max_calls_per_round = cfg.max_calls_per_round;
+        let native_tool_compat = cfg.native_tool_compat;
         let (validated, watch_handle) = build_config("openai_web_search_dispatch", &cfg.into_shared())?;
         let search_client = SearchClient::from_config("openai_web_search_dispatch", &validated, subrequest_client)?;
         Ok(Box::new(Self {
+            native_tool_compat,
             search_client,
             default_context_size: validated.default_context_size,
             max_calls_per_round,
@@ -325,7 +406,7 @@ impl WebSearchDispatchFilter {
         ctx: &mut HttpFilterContext<'_>,
         prepared: PreparedCall<'_>,
         context_size: SearchContextSize,
-        country: Option<&str>,
+        scope: SearchScope<'_>,
         identity: &CalloutIdentity,
         query_cap: usize,
     ) -> usize {
@@ -360,13 +441,19 @@ impl WebSearchDispatchFilter {
                     callout,
                     query,
                     Some(context_size),
-                    country,
+                    scope.country,
                     identity,
                     response_limit,
                 )
                 .await
             {
-                SearchOutcome::Results(mut query_results) => results.append(&mut query_results),
+                SearchOutcome::Results(mut query_results) => {
+                    // Providers cannot be trusted to honor a domain restriction, so
+                    // enforce it here before a result reaches the model or the
+                    // public `action.sources` (issue #1768).
+                    query_results.retain(|result| scope.domain_filters.permits_url(&result.url));
+                    results.append(&mut query_results);
+                },
                 SearchOutcome::RetainedLimitExceeded => {
                     record_web_search_budget_failure(ctx);
                     return dispatched;
@@ -419,34 +506,13 @@ impl WebSearchDispatchFilter {
     /// explicitly so a location-sensitive search never runs with location
     /// semantics the caller did not actually get.
     ///
-    /// A request may declare more than one web-search tool (e.g. `web_search`
-    /// alongside `web_search_preview`), so every declared tool's `user_location` is
-    /// inspected: an unsupported field on any of them is rejected. Because dispatch
-    /// forwards a single country, tools that declare *different* countries are also
-    /// rejected — honoring only the first would silently drop the others.
+    /// Only the selected (last) web-search tool is checked; the others are
+    /// ignored, as on hosted OpenAI. See [`selected_web_search_tool`].
     fn preflight_location_support(&self, state: &ResponsesState) -> Result<(), Rejection> {
-        let mut countries: Vec<&str> = Vec::new();
-        for user_location in web_search_user_locations_from_state(state) {
+        if let Some(user_location) = selected_web_search_tool(state).and_then(|tool| tool.get("user_location")) {
             self.reject_unsupported_location_fields(user_location)?;
-            if let Some(country) = user_location
-                .get("country")
-                .and_then(Value::as_str)
-                .filter(|country| !country.is_empty())
-                && !countries.contains(&country)
-            {
-                countries.push(country);
-            }
         }
-        if countries.len() > 1 {
-            return Err(responses_error_rejection_with_code(
-                400,
-                "invalid_request_error",
-                "invalid_value",
-                "web-search tools declare conflicting user_location.country values; \
-                 dispatch forwards a single country, so declare the same country on every tool.",
-            ));
-        }
-        if let Some(country) = countries.first() {
+        if let Some(country) = web_search_country_from_state(state) {
             self.reject_unrepresentable_country(country)?;
         }
         Ok(())
@@ -565,7 +631,7 @@ impl WebSearchDispatchFilter {
                 continue;
             };
             let dispatched = self
-                .execute_single_search(ctx, prepared, batch.context_size, batch.country, &identity, query_cap)
+                .execute_single_search(ctx, prepared, batch.context_size, batch.scope, &identity, query_cap)
                 .await;
             if dispatched > 0 {
                 calls_dispatched = calls_dispatched.saturating_add(1);
@@ -604,7 +670,7 @@ impl HttpFilter for WebSearchDispatchFilter {
     }
 
     fn request_body_access(&self) -> BodyAccess {
-        BodyAccess::ReadOnly
+        BodyAccess::ReadOnly(praxis_filter::BodyRequirement::Optional)
     }
 
     fn request_body_mode(&self) -> BodyMode {
@@ -617,7 +683,7 @@ impl HttpFilter for WebSearchDispatchFilter {
     }
 
     fn response_body_access(&self) -> BodyAccess {
-        BodyAccess::ReadOnly
+        BodyAccess::ReadOnly(praxis_filter::BodyRequirement::Optional)
     }
 
     fn response_body_mode(&self) -> BodyMode {
@@ -641,21 +707,41 @@ impl HttpFilter for WebSearchDispatchFilter {
         if !end_of_stream {
             return Ok(FilterAction::Continue);
         }
-        ctx.set_metadata(MAX_CALLS_METADATA, self.max_calls_per_round.to_string());
-        ctx.set_metadata(MAX_QUERY_METADATA, self.max_query_bytes.to_string());
+        ctx.record_ai_metadata(MAX_CALLS_METADATA, self.max_calls_per_round.to_string());
+        ctx.record_ai_metadata(MAX_QUERY_METADATA, self.max_query_bytes.to_string());
 
+        if self.native_tool_compat
+            && let Some(state) = ctx.extensions.get_mut::<ResponsesState>()
+        {
+            if state
+                .tools
+                .iter()
+                .any(|tool| tool["type"] == "function" && tool["name"] == "web_search")
+                && has_hosted_web_search(state)
+            {
+                return Ok(FilterAction::Reject(responses_error_rejection(
+                    400,
+                    "invalid_request_error",
+                    "function name web_search conflicts with hosted search",
+                )));
+            }
+            ctx.extensions.insert(NativeWebSearchCompatibility);
+        }
         let Some(state) = ctx.extensions.get::<ResponsesState>() else {
             return Ok(FilterAction::Continue);
         };
 
-        // Round-0 location preflight. The canonical web-search state preserves the
-        // full `user_location`, but the dispatcher only forwards a supported ISO
-        // `country` to the provider. Reject unsupported location use explicitly
-        // rather than silently changing location-sensitive search semantics by
-        // dropping fields the provider cannot honor (issue #1548).
+        // Round-0 location and domain-filter preflight. The canonical web-search
+        // state preserves the full `user_location` and `filters`, but the dispatcher
+        // only forwards a supported ISO `country` and enforces `allowed_domains`
+        // and `blocked_domains`. Reject anything else explicitly rather than
+        // silently changing search semantics by dropping constraints dispatch
+        // cannot honor (issues #1548, #1768).
         if is_initial_request(ctx)
             && request_declares_eligible_web_search(state)
-            && let Err(rejection) = self.preflight_location_support(state)
+            && let Err(rejection) = self
+                .preflight_location_support(state)
+                .and_then(|()| preflight_domain_filters(state))
         {
             return Ok(FilterAction::Reject(rejection));
         }
@@ -683,7 +769,8 @@ impl HttpFilter for WebSearchDispatchFilter {
             .max_tool_calls
             .map(|_| current_round_tool_call_admissions(state, &selected_values));
         let context_size = ctx
-            .get_metadata("tool_parse.search_context_size")
+            .filter_metadata
+            .get("tool_parse.search_context_size")
             .or_else(|| web_search_context_size_from_state(state))
             .map_or(self.default_context_size, SearchContextSize::from_str_or_default);
 
@@ -692,6 +779,10 @@ impl HttpFilter for WebSearchDispatchFilter {
         // takes a mutable borrow of state would otherwise conflict. The code is a
         // short alpha-2 string, so this owns the minimum needed across the boundary.
         let country: Option<String> = web_search_country_from_state(state).map(str::to_owned);
+        // Own the domain filters for the same reason. The round-0 preflight
+        // already rejected an unenforceable filter; should one still reach
+        // re-entry, fail closed by permitting no result rather than dropping it.
+        let domain_filters = web_search_domain_filters_from_state(state).unwrap_or(DomainFilters::DenyAll);
 
         // Only the ID and action fields need an async local owner while the
         // canonical full items stay in accumulated_output.
@@ -757,7 +848,10 @@ impl HttpFilter for WebSearchDispatchFilter {
                     call_budget,
                     query_budget: MAX_WEB_SEARCH_QUERIES_PER_CONTINUATION,
                     context_size,
-                    country: country.as_deref(),
+                    scope: SearchScope {
+                        country: country.as_deref(),
+                        domain_filters: &domain_filters,
+                    },
                 },
             )
             .await;
@@ -778,7 +872,7 @@ impl HttpFilter for WebSearchDispatchFilter {
 /// Return the response fan-out cap this dispatcher published for the owner.
 #[cfg(feature = "openai-agentic-loop")]
 pub(crate) fn configured_max_calls_per_round(ctx: &HttpFilterContext<'_>) -> Option<usize> {
-    ctx.get_metadata(MAX_CALLS_METADATA)?.parse().ok()
+    ctx.filter_metadata.get(MAX_CALLS_METADATA)?.parse().ok()
 }
 
 /// Replace the action of a model-streamed `web_search_call` that can never
@@ -795,7 +889,8 @@ pub(crate) fn bound_streamed_search_action(ctx: &HttpFilterContext<'_>, item: &m
         return;
     }
     let Some(max_query_bytes) = ctx
-        .get_metadata(MAX_QUERY_METADATA)
+        .filter_metadata
+        .get(MAX_QUERY_METADATA)
         .and_then(|value| value.parse::<usize>().ok())
     else {
         return;
@@ -892,7 +987,7 @@ fn tool_type_drives_web_search_continuation(tool_type: &str) -> bool {
 /// [`tool_type_drives_web_search_continuation`]); a `tool_search` only when the
 /// request declares a server-executed one (`server_tool_search`, resolved from
 /// `state.tools` because the selector carries no `execution`); and, additionally, a
-/// `function` entry that is actually a resolved MCP tool. `openai_mcp_tool_resolve`
+/// `function` entry that is actually a resolved MCP tool. `openai_mcp_connector`
 /// rewrites every MCP selector to a plain `{"type":"function","name":"<label>__<tool>"}`
 /// and overwrites `ResponsesState.tools`/`tool_choice`, erasing the `"mcp"` type;
 /// `mcp_tool_map` is the only surviving provenance. Such a function still drives an
@@ -939,7 +1034,7 @@ fn tool_search_is_client_executed(tool: &Value) -> bool {
 fn mcp_function_membership(
     mcp_tool_map: &std::collections::HashMap<(String, String), Value>,
 ) -> impl Fn(&str) -> bool + '_ {
-    let index = super::mcp_tool_resolve::McpToolIndex::new(mcp_tool_map);
+    let index = crate::mcp_core::naming::McpToolIndex::new(mcp_tool_map);
     move |name: &str| index.contains(name)
 }
 
@@ -1016,9 +1111,19 @@ struct PendingSearchBatch<'a> {
     query_budget: usize,
     /// Search result size requested for this response.
     context_size: SearchContextSize,
+    /// Request-wide constraints applied to every search in the batch.
+    scope: SearchScope<'a>,
+}
+
+/// Request-wide constraints the client declared on its web-search tools.
+#[derive(Clone, Copy)]
+struct SearchScope<'a> {
     /// Supported ISO country code forwarded to the provider, when the request's
     /// `user_location` set one (issue #1548). `None` leaves location unset.
     country: Option<&'a str>,
+    /// Domain filters enforced on every provider result (issue #1768).
+    /// [`DomainFilters::Unrestricted`] permits every result.
+    domain_filters: &'a DomainFilters,
 }
 
 /// Public and bridge identifiers for one appended web-search result.
@@ -1215,60 +1320,150 @@ fn status_and_notice(successful: usize, n_queries: usize, query_cap: usize) -> (
     ("completed", None)
 }
 
+/// The web-search tool declaration preflight and dispatch honor: the last one
+/// in `tools`.
+///
+/// Hosted OpenAI keeps only the last web-search tool, whatever its type, and
+/// ignores the others, including their `user_location`, `filters`, and
+/// `search_context_size`. `tool_choice` does not change the selection.
+fn selected_web_search_tool(state: &ResponsesState) -> Option<&Value> {
+    web_search_tools(state).next_back()
+}
+
+/// Every web-search tool declaration in `tools`, in order.
+fn web_search_tools(state: &ResponsesState) -> impl DoubleEndedIterator<Item = &Value> {
+    state.tools.iter().filter(|tool| {
+        tool.get("type")
+            .and_then(Value::as_str)
+            .is_some_and(is_web_search_tool_type)
+    })
+}
+
 /// Recover per-request search context after IRR resets step-local metadata.
 fn web_search_context_size_from_state(state: &ResponsesState) -> Option<&str> {
-    state.tools.iter().find_map(|tool| {
-        let tool_type = tool.get("type").and_then(Value::as_str)?;
-        if is_web_search_tool_type(tool_type) {
-            tool.get("search_context_size").and_then(Value::as_str)
-        } else {
-            None
-        }
-    })
-}
-
-/// Recover the first web-search tool's `user_location` object from request state.
-///
-/// The canonical state preserves the full `user_location` the client sent; the
-/// dispatcher and preflight read it from here after IRR resets step-local
-/// metadata.
-fn web_search_user_location_from_state(state: &ResponsesState) -> Option<&Value> {
-    state.tools.iter().find_map(|tool| {
-        let tool_type = tool.get("type").and_then(Value::as_str)?;
-        if is_web_search_tool_type(tool_type) {
-            tool.get("user_location")
-        } else {
-            None
-        }
-    })
-}
-
-/// Every web-search tool's `user_location` object from request state, in
-/// declaration order.
-///
-/// A request may declare more than one web-search tool, so the round-0 preflight
-/// inspects them all rather than only the first — an unsupported field or a
-/// conflicting country on a later tool must not slip past
-/// [`web_search_user_location_from_state`]'s first-match lookup.
-fn web_search_user_locations_from_state(state: &ResponsesState) -> impl Iterator<Item = &Value> {
-    state.tools.iter().filter_map(|tool| {
-        let tool_type = tool.get("type").and_then(Value::as_str)?;
-        is_web_search_tool_type(tool_type)
-            .then(|| tool.get("user_location"))
-            .flatten()
-    })
-}
-
-/// Extract the supported ISO `country` code from the request's `user_location`.
-///
-/// Only `country` is forwarded to providers (issue #1548); the round-0 preflight
-/// already rejected any unsupported field, so a value returned here is known to
-/// be provider-supported. A null or empty `country` is a canonical "unset".
-fn web_search_country_from_state(state: &ResponsesState) -> Option<&str> {
-    web_search_user_location_from_state(state)?
-        .get("country")
+    selected_web_search_tool(state)?
+        .get("search_context_size")
         .and_then(Value::as_str)
-        .filter(|country| !country.is_empty())
+}
+
+/// The ISO `country` code to forward, from the selected web-search tool.
+///
+/// An omitted or `null` `user_location` means [`DEFAULT_COUNTRY`], as on hosted
+/// OpenAI. A location with a missing, null, or empty `country` (e.g.
+/// `{"type": "approximate"}`) forwards no country. The round-0 preflight already
+/// rejected a country the provider cannot honor.
+fn web_search_country_from_state(state: &ResponsesState) -> Option<&str> {
+    match selected_web_search_tool(state)?.get("user_location") {
+        None | Some(Value::Null) => Some(DEFAULT_COUNTRY),
+        Some(user_location) => user_location
+            .get("country")
+            .and_then(Value::as_str)
+            .filter(|country| !country.is_empty()),
+    }
+}
+
+/// Fail closed with a 400 when the initial request declares web-search `filters`
+/// dispatch cannot enforce (issue #1768).
+///
+/// As on hosted OpenAI, every web-search tool's `filters` must be well formed,
+/// but only the selected tool's domain entries are parsed.
+fn preflight_domain_filters(state: &ResponsesState) -> Result<(), Rejection> {
+    let mut tools = web_search_tools(state);
+    let Some(selected) = tools.next_back() else {
+        return Ok(());
+    };
+    for tool in tools {
+        filter_domain_lists(tool)?;
+    }
+    tool_domain_filters(selected).map(drop)
+}
+
+/// Resolve the selected web-search tool's domain filters.
+///
+/// Filters on other web-search tools are ignored, as on hosted OpenAI.
+fn web_search_domain_filters_from_state(state: &ResponsesState) -> Result<DomainFilters, Rejection> {
+    selected_web_search_tool(state).map_or(Ok(DomainFilters::Unrestricted), tool_domain_filters)
+}
+
+/// Parse one web-search tool's `filters`, rejecting members dispatch cannot enforce.
+///
+/// Rejection messages never echo client-supplied keys or values.
+fn tool_domain_filters(tool: &Value) -> Result<DomainFilters, Rejection> {
+    let (allowed, blocked) = filter_domain_lists(tool)?;
+    Ok(DomainFilters::new(
+        domain_list(allowed, DomainField::Allowed)?,
+        domain_list(blocked, DomainField::Blocked)?,
+    ))
+}
+
+/// Check the shape of one web-search tool's `filters` and return its
+/// `allowed_domains` and `blocked_domains` entries, unparsed.
+///
+/// `filters` must be an object or null with only those two members. Hosted
+/// OpenAI enforces this shape on every web-search tool, including ignored ones.
+fn filter_domain_lists(tool: &Value) -> Result<(DomainEntries<'_>, DomainEntries<'_>), Rejection> {
+    let filters = match tool.get("filters") {
+        None | Some(Value::Null) => return Ok((None, None)),
+        Some(Value::Object(filters)) => filters,
+        Some(_) => return Err(invalid_filters("web search filters must be an object or null.")),
+    };
+    if filters
+        .keys()
+        .any(|key| !matches!(key.as_str(), "allowed_domains" | "blocked_domains"))
+    {
+        return Err(responses_error_rejection_with_code(
+            400,
+            "invalid_request_error",
+            "unsupported_parameter",
+            "web search filters support only allowed_domains and blocked_domains.",
+        ));
+    }
+    Ok((
+        domain_entries(filters.get("allowed_domains"), DomainField::Allowed)?,
+        domain_entries(filters.get("blocked_domains"), DomainField::Blocked)?,
+    ))
+}
+
+/// Check one `filters` domain list is null or an array of at most
+/// [`MAX_DOMAINS_PER_LIST`] strings, the hosted cap.
+fn domain_entries(value: Option<&Value>, field: DomainField) -> Result<DomainEntries<'_>, Rejection> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(entries)) if entries.iter().all(Value::is_string) => {
+            if entries.len() > MAX_DOMAINS_PER_LIST {
+                return Err(invalid_filters(&format!(
+                    "filters.{} accepts at most {MAX_DOMAINS_PER_LIST} domains.",
+                    field.as_str()
+                )));
+            }
+            Ok(Some(entries))
+        },
+        Some(_) => Err(invalid_filters(&format!(
+            "filters.{} must be an array of strings or null.",
+            field.as_str()
+        ))),
+    }
+}
+
+/// Parse one shape-checked `filters` domain list.
+///
+/// This adapter owns the client-facing message; the shared [`DomainList`] owns
+/// host parsing and matching.
+fn domain_list(entries: DomainEntries<'_>, field: DomainField) -> Result<Option<DomainList>, Rejection> {
+    let Some(entries) = entries else {
+        return Ok(None);
+    };
+    DomainList::parse(entries.iter().filter_map(Value::as_str)).map_err(|_entry_error| {
+        invalid_filters(&format!(
+            "filters.{} entries must be bare domain names such as `example.com`.",
+            field.as_str()
+        ))
+    })
+}
+
+/// A 400 `invalid_value` rejection for an unenforceable web-search `filters` value.
+fn invalid_filters(message: &str) -> Rejection {
+    responses_error_rejection_with_code(400, "invalid_request_error", "invalid_value", message)
 }
 
 /// Parse a hosted search action while preserving legacy compatibility. A valid,
@@ -1552,7 +1747,7 @@ fn push_search_turn(ctx: &mut HttpFilterContext<'_>, output_item: Value, bridge:
             });
             return;
         }
-        append_search_bridge(state, bridge);
+        state.append_local_tool_results(bridge);
         // Record execution provenance keyed on the item id `stream_events` reads:
         // this replaces the model's placeholder with an executed result, so only
         // now may the search's lifecycle be synthesized. A placeholder copied into
@@ -1564,26 +1759,6 @@ fn push_search_turn(ctx: &mut HttpFilterContext<'_>, output_item: Value, bridge:
             *slot = output_item;
         }
     }
-}
-
-/// Append backend bridge items to working history and, when enabled, its
-/// persistence mirror. Moving the pair is sufficient for store:false requests.
-fn append_search_bridge(state: &mut ResponsesState, bridge: [Value; 2]) {
-    let result_start = state.messages.len();
-    if state.captures_persistence_history() {
-        // Both histories retain the same immutable payloads; later mutation
-        // detaches only the changed item through MessageHistory's copy-on-write.
-        for item in bridge {
-            let item = Arc::new(item);
-            state.messages.push_shared(Arc::clone(&item));
-            if let Some(persisted) = state.persisted_messages_mut() {
-                persisted.push_shared(item);
-            }
-        }
-    } else {
-        state.messages.extend(bridge);
-    }
-    state.mark_local_tool_results_from(result_start);
 }
 
 /// Owned provider rows kept locally while a multi-query call is in flight.
@@ -1628,7 +1803,7 @@ fn record_web_search_budget_failure(ctx: &mut HttpFilterContext<'_>) {
             message: "Web search exceeds a processing limit set by the platform administrator.".to_owned(),
         });
     }
-    ctx.set_metadata("responses.skip_persist", "true");
+    ctx.record_ai_metadata("responses.skip_persist", "true");
 }
 
 // -----------------------------------------------------------------------------
@@ -1796,3 +1971,81 @@ pub(crate) fn bridge_call_id(source_id: &str, queries: &[&str], index: usize) ->
     }
     format!("ws_{index}_{hash:016x}")
 }
+
+
+/// Expose locally executed search as a function to inference backends.
+pub(crate) fn lower_native_web_search(state: &mut ResponsesState) {
+    let Some(tools) = state.request_body.get_mut("tools").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let mut changed = false;
+    for tool in tools {
+        if tool
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(is_web_search_tool_type)
+        {
+            *tool = crate::openai::translation::chat_completions::synthesized_web_search_tool_responses();
+            changed = true;
+        }
+    }
+    if changed {
+        if state
+            .request_body
+            .get("tool_choice")
+            .and_then(|v| v.get("type"))
+            .and_then(Value::as_str)
+            .is_some_and(is_web_search_tool_type)
+            && let Some(object) = state.request_body.as_object_mut()
+        {
+            object.insert(
+                "tool_choice".into(),
+                serde_json::json!({"type":"function","name":"web_search"}),
+            );
+        }
+        state.mark_request_body_for_rebuild();
+    }
+}
+
+/// Identify the private inference function that represents hosted search.
+pub(crate) fn private_web_search_call(item: &Value) -> bool {
+    item["type"] == "function_call" && item["name"] == "web_search"
+}
+
+/// Check the canonical tool declarations retained for local dispatch.
+pub(crate) fn has_hosted_web_search(state: &ResponsesState) -> bool {
+    state.tools.iter().any(|t| {
+        t.get("type")
+            .and_then(Value::as_str)
+            .is_some_and(is_web_search_tool_type)
+    })
+}
+
+/// Restore the private inference call before the agentic owner admits it.
+#[cfg(any(feature = "openai-agentic-loop", test))]
+pub(crate) fn restore_web_search_calls(response: &mut Value) {
+    let Some(items) = response.get_mut("output").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for item in items {
+        if private_web_search_call(item) {
+            let id = item
+                .get("id")
+                .or_else(|| item.get("call_id"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let arguments = item.get("arguments").and_then(Value::as_str).unwrap_or("");
+            if let Ok(restored) = crate::openai::translation::chat_completions::web_search_call_output_item_from_parts(
+                id,
+                arguments,
+                "in_progress",
+            ) {
+                *item = restored;
+            }
+        }
+    }
+}
+
+/// Request-scoped permission to lower hosted search at the native outbound boundary.
+#[derive(Clone, Copy)]
+pub(crate) struct NativeWebSearchCompatibility;

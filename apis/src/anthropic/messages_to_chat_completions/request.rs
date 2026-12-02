@@ -52,13 +52,13 @@ const UNREPRESENTABLE_FIELDS: [&str; 13] = [
 /// Names both connector surfaces so a client that sent either one learns the
 /// feature, not just the field, is unavailable on this route.
 const MCP_CONNECTOR_UNSUPPORTED: &str = "the MCP connector (`mcp_servers` and `mcp_toolset` tools) is not supported \
-                                         when translating Anthropic Messages to Chat Completions";
+                                         when translating Anthropic Messages to Chat Completions. Remove `mcp_servers` and `mcp_toolset` \
+                                         tools, or ask your platform administrator for a Messages endpoint that supports the MCP connector.";
 
 /// Anthropic Messages fields without a Chat Completions equivalent.
 ///
-/// The translated response cannot carry thinking blocks, `context_management`
-/// can edit them, and a top-level `cache_control` applies a cache marker Chat
-/// Completions has no concept of. Non-null values are rejected before
+/// Chat Completions has no equivalent for Anthropic thinking controls,
+/// context edits, or top-level cache markers. Non-null values are rejected before
 /// conversion; null values have no effect and are removed. Allowlisted lossy
 /// features ([`degrade_extended_thinking`], [`degrade_prompt_caching`]) strip
 /// their markers first, so a value only reaches this rejection when it was not
@@ -240,7 +240,10 @@ fn degrade_extended_thinking(body: &mut Map<String, Value>) -> Result<bool, Stri
     };
     if let Some(recognized) = thinking_recognized {
         if !recognized {
-            return Err("unsupported `thinking` shape for Chat Completions translation".to_owned());
+            return Err(
+                "unsupported `thinking` shape for Chat Completions translation. Omit `thinking` from the request."
+                    .to_owned(),
+            );
         }
         thinking_budget_within_max_tokens(body)?;
         body.remove("thinking");
@@ -347,7 +350,10 @@ fn thinking_budget_within_max_tokens(body: &Map<String, Value>) -> Result<(), St
 /// example `clear_tool_uses_*`), unknown edit field, or malformed `keep` is a
 /// shape the translator cannot honor and is rejected rather than silently dropped.
 fn recognized_thinking_edits(value: &Value) -> Result<usize, String> {
-    let error = || "unsupported `context_management` for Chat Completions translation".to_owned();
+    let error = || {
+        "unsupported `context_management` for Chat Completions translation. Omit `context_management` from the request."
+            .to_owned()
+    };
     let obj = value.as_object().ok_or_else(error)?;
     if obj.keys().any(|key| key != "edits") {
         return Err(error());
@@ -410,7 +416,9 @@ fn clear_thinking_keep_is_recognized(keep: Option<&Value>) -> bool {
 ///
 /// Walks only the positions the Anthropic schema places cache markers in: the
 /// top-level request `cache_control`, `system` text blocks, `tools` definitions,
-/// message content blocks, and the nested text parts of a `tool_result`. It
+/// message content blocks, and the nested text parts of a `tool_result` —
+/// including the `content` of a `search_result` part and the `source.content`
+/// of a `document` part. It
 /// never descends into a `tool_use` block's `input` or a tool's `input_schema`,
 /// because a `cache_control` key there is user data, not Anthropic metadata. A
 /// present but malformed marker is rejected with a specific 400.
@@ -442,19 +450,49 @@ fn degrade_prompt_caching(body: &mut Map<String, Value>) -> Result<bool, String>
             for block in blocks.iter_mut() {
                 strip_cache_control(block, &mut degraded)?;
                 // A tool_result's content is itself an array of Anthropic text
-                // blocks, each a valid marker position.
+                // blocks, each a valid marker position; a `search_result` part
+                // and a `document` part nest text blocks one level deeper (see
+                // [`strip_tool_result_part_markers`]).
                 if block.get("type").and_then(Value::as_str) == Some("tool_result")
                     && let Some(Value::Array(parts)) = block.get_mut("content")
                 {
-                    for part in parts.iter_mut() {
-                        strip_cache_control(part, &mut degraded)?;
-                    }
+                    strip_tool_result_part_markers(parts, &mut degraded)?;
                 }
             }
         }
     }
 
     Ok(degraded)
+}
+
+/// Strip cache markers from a `tool_result` block's content parts.
+///
+/// A `search_result` part carries a further nested `content` array and a
+/// `document` part a `source.content` array; their text blocks are valid
+/// marker positions too, so each is stripped in place like its parent part.
+fn strip_tool_result_part_markers(parts: &mut [Value], degraded: &mut bool) -> Result<(), String> {
+    for part in parts.iter_mut() {
+        strip_cache_control(part, degraded)?;
+        let nested = if part.get("type").and_then(Value::as_str) == Some("search_result") {
+            part.get_mut("content")
+        } else if part.get("type").and_then(Value::as_str) == Some("document")
+            && part
+                .get("source")
+                .and_then(|source| source.get("type"))
+                .and_then(Value::as_str)
+                == Some("content")
+        {
+            part.get_mut("source").and_then(|source| source.get_mut("content"))
+        } else {
+            None
+        };
+        if let Some(Value::Array(blocks)) = nested {
+            for block in blocks.iter_mut() {
+                strip_cache_control(block, degraded)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Remove a recognized `cache_control` marker from one block in place.
@@ -481,7 +519,10 @@ fn strip_map_cache_control(obj: &mut Map<String, Value>, degraded: &mut bool) ->
             *degraded = true;
             Ok(())
         },
-        Some(_) => Err("unsupported `cache_control` marker for Chat Completions translation".to_owned()),
+        Some(_) => Err(
+            "unsupported `cache_control` marker for Chat Completions translation. Remove the caching marker."
+                .to_owned(),
+        ),
     }
 }
 
@@ -784,7 +825,9 @@ fn system_parts_from_content(content: Value) -> SystemParts {
 fn validate_faithful_request(body: &Map<String, Value>) -> Result<(), String> {
     for field in UNMAPPABLE_FIELDS {
         if body.get(field).is_some_and(|value| !value.is_null()) {
-            return Err(format!("`{field}` cannot be translated to Chat Completions"));
+            return Err(format!(
+                "`{field}` cannot be translated to Chat Completions. Omit it from the request."
+            ));
         }
     }
     if let Some(system) = body.get("system") {
@@ -819,14 +862,14 @@ fn validate_faithful_request(body: &Map<String, Value>) -> Result<(), String> {
                 .get("user_id")
                 .is_some_and(|value| !value.is_null() && !value.is_string())
         {
-            return Err("unsupported Anthropic `metadata` for Chat Completions translation".to_owned());
+            return Err("unsupported Anthropic `metadata` for Chat Completions translation. Omit `metadata` or send only a string `metadata.user_id`.".to_owned());
         }
     }
     if let Some(messages) = body.get("messages") {
         let messages = messages.as_array().ok_or("`messages` must be an array")?;
         for message in messages {
             if !has_only_keys(message, &["role", "content"]) {
-                return Err("unsupported Anthropic message field for Chat Completions translation".to_owned());
+                return Err("unsupported Anthropic message field for Chat Completions translation. Keep only `role` and `content` in each message.".to_owned());
             }
             let role = message
                 .get("role")
@@ -835,7 +878,9 @@ fn validate_faithful_request(body: &Map<String, Value>) -> Result<(), String> {
             // Claude Code can put a text-only system message in this array.
             // Chat Completions represents it directly; the backend owns ordering.
             if !matches!(role, "system" | "user" | "assistant") {
-                return Err(format!("unsupported Anthropic message role `{role}`"));
+                return Err(format!(
+                    "unsupported Anthropic message role `{role}`. Use `user`, `assistant`, or `system`."
+                ));
             }
             match message.get("content") {
                 Some(Value::String(_)) => {},
@@ -857,7 +902,7 @@ fn validate_faithful_request(body: &Map<String, Value>) -> Result<(), String> {
                 _ => false,
             };
             if !supported_type {
-                return Err("typed Anthropic tools cannot be translated to Chat Completions".to_owned());
+                return Err("typed Anthropic tools cannot be translated to Chat Completions. Remove the typed tool or replace it with a custom tool that declares `name` and `input_schema`.".to_owned());
             }
             if !tool.get("name").is_some_and(Value::is_string) {
                 return Err("tool requires a string `name`".to_owned());
@@ -877,7 +922,7 @@ fn validate_faithful_request(body: &Map<String, Value>) -> Result<(), String> {
                 )
             }) {
                 return Err(format!(
-                    "unsupported Anthropic tool field `{key}` for Chat Completions translation"
+                    "unsupported Anthropic tool field `{key}` for Chat Completions translation. Omit that field from the tool."
                 ));
             }
             if tool
@@ -929,7 +974,7 @@ fn validate_faithful_request(body: &Map<String, Value>) -> Result<(), String> {
             .and_then(Value::as_array)
             .is_some_and(|tools| !tools.is_empty());
         if !valid || !valid_parallel || (needs_tools && !has_tools) {
-            return Err("unsupported Anthropic `tool_choice` for Chat Completions translation".to_owned());
+            return Err("unsupported Anthropic `tool_choice` for Chat Completions translation. Omit it or select a declared tool by name.".to_owned());
         }
     }
     Ok(())
@@ -954,9 +999,16 @@ fn validate_content_blocks(blocks: &[Value], role: &str) -> Result<(), String> {
                     || !has_only_keys(block, &["type", "source", "cache_control"])
                     || !null_or_absent(block, "cache_control")
                 {
-                    return Err("image block has an unsupported `source`".to_owned());
+                    return Err(
+                        "image block has an unsupported `source`. Use a URL or base64 image source, and omit `cache_control` and any extra fields from the image block.".to_owned(),
+                    );
                 }
             },
+            Some("thinking")
+                if role == "assistant"
+                    && block.get("signature").and_then(Value::as_str) == Some("")
+                    && block.get("thinking").is_some_and(Value::is_string)
+                    && has_only_keys(block, &["type", "thinking", "signature"]) => {},
             Some("tool_use") if role == "assistant" => {
                 // The converter serializes any present JSON input as arguments;
                 // an absent input retains its established empty-object default.
@@ -974,38 +1026,59 @@ fn validate_content_blocks(blocks: &[Value], role: &str) -> Result<(), String> {
                 }
             },
             Some("tool_result") if role == "user" => {
-                let unsupported_content = match block.get("content") {
-                    None | Some(Value::String(_)) => None,
-                    Some(Value::Array(parts)) => parts.iter().find_map(text_block_rejection),
-                    Some(_) => Some("`content` must be a string or array of text blocks".to_owned()),
-                };
-                if !block.get("tool_use_id").is_some_and(Value::is_string)
-                    || unsupported_content.is_some()
-                    || block.get("is_error") == Some(&Value::Bool(true))
-                    || block
-                        .get("is_error")
-                        .is_some_and(|value| !value.is_boolean() && !value.is_null())
-                    || !has_only_keys(
-                        block,
-                        &[
-                            "type",
-                            "tool_use_id",
-                            "content",
-                            "is_error",
-                            "toolset_name",
-                            "cache_control",
-                        ],
-                    )
-                    || !null_or_absent(block, "toolset_name")
+                if !block.get("tool_use_id").is_some_and(Value::is_string) {
+                    return Err("tool_result block requires a string `tool_use_id`".to_owned());
+                }
+                match block.get("content") {
+                    None | Some(Value::String(_)) => {},
+                    Some(Value::Array(parts)) => {
+                        if let Some(part) = parts.iter().find(|part| !tool_result_part_is_supported(part)) {
+                            // A `text` part keeps the field-naming strict
+                            // rejection, like a top-level message text block.
+                            let reason = if part.get("type").and_then(Value::as_str) == Some("text") {
+                                let reason =
+                                    text_block_rejection(part).unwrap_or_else(|| "`text` must be a string".to_owned());
+                                format!("tool_result `content` text block cannot be translated: {reason}")
+                            } else {
+                                let kind = part.get("type").and_then(Value::as_str).unwrap_or("missing");
+                                format!(
+                                    "tool_result `content` has an unsupported part `{kind}`. Replace it with a text part."
+                                )
+                            };
+                            return Err(reason);
+                        }
+                    },
+                    _ => {
+                        return Err("tool_result `content` must be a string or an array".to_owned());
+                    },
+                }
+                if block
+                    .get("is_error")
+                    .is_some_and(|value| !value.is_boolean() && !value.is_null())
+                {
+                    return Err("tool_result `is_error` must be a boolean or null".to_owned());
+                }
+                if !has_only_keys(
+                    block,
+                    &[
+                        "type",
+                        "tool_use_id",
+                        "content",
+                        "is_error",
+                        "toolset_name",
+                        "cache_control",
+                    ],
+                ) || !null_or_absent(block, "toolset_name")
                     || !null_or_absent(block, "cache_control")
                 {
-                    if let Some(reason) = unsupported_content {
-                        return Err(format!("tool_result content cannot be translated: {reason}"));
-                    }
-                    return Err("tool_result requires string `tool_use_id` and text `content`".to_owned());
+                    return Err("unsupported Anthropic tool_result field for Chat Completions translation. Keep only `type`, `tool_use_id`, `content`, and `is_error`.".to_owned());
                 }
             },
-            Some(kind) => return Err(format!("unsupported Anthropic content block `{kind}`")),
+            Some(kind) => {
+                return Err(format!(
+                    "unsupported Anthropic content block `{kind}`. Remove that block or replace it with text."
+                ));
+            },
             None => return Err("Anthropic content block requires a string `type`".to_owned()),
         }
     }
@@ -1035,7 +1108,9 @@ fn text_block_rejection(block: &Value) -> Option<String> {
         .get("citations")
         .is_some_and(|citations| !citations.is_null() && !citations.as_array().is_some_and(Vec::is_empty))
     {
-        return Some("`citations` cannot be translated to Chat Completions".to_owned());
+        return Some(
+            "`citations` cannot be translated to Chat Completions. Remove `citations` from the text block.".to_owned(),
+        );
     }
     if !null_or_absent(block, "cache_control") {
         return Some(
@@ -1056,6 +1131,155 @@ fn text_block_rejection(block: &Value) -> Option<String> {
 /// Nullable request metadata has no effect when absent or null.
 fn null_or_absent(value: &Value, key: &str) -> bool {
     value.get(key).is_none_or(Value::is_null)
+}
+
+/// Check a `tool_result` content part against what
+/// `split_tool_result_parts` translates: text, promoted images, and
+/// flattened `search_result`/`document` blocks. Anything else fails closed.
+fn tool_result_part_is_supported(part: &Value) -> bool {
+    match part.get("type").and_then(Value::as_str) {
+        Some("text") => text_block_rejection(part).is_none(),
+        Some("image") => {
+            part.get("source").is_some_and(image_source_is_supported)
+                && has_only_keys(part, &["type", "source", "cache_control"])
+                && null_or_absent(part, "cache_control")
+        },
+        Some("search_result") => search_result_part_is_supported(part),
+        Some("document") => document_part_is_supported(part),
+        _ => false,
+    }
+}
+
+/// Check a `search_result` part of a `tool_result` against what
+/// `flatten_search_result` translates. A part whose `title`, `source`, and
+/// `content` are all absent or empty flattens to nothing, so the tool
+/// message would silently lose it; such a part fails closed here instead.
+/// A `citations` config or `cache_control` marker the flattener would drop
+/// is likewise rejected rather than silently discarded, as is a `content`
+/// holding non-text blocks or blocks carrying fields the flattener drops:
+/// the pinned spec allows only `text` items there, and `extract_text_blocks`
+/// keeps just each block's `text`. Present `title` or `source` metadata must
+/// be a string, so a malformed value the flattener would silently drop
+/// fails closed instead.
+fn search_result_part_is_supported(part: &Value) -> bool {
+    null_or_absent(part, "citations")
+        && null_or_absent(part, "cache_control")
+        && field_is_absent_or_string(part, "title")
+        && field_is_absent_or_string(part, "source")
+        && has_only_keys(
+            part,
+            &["type", "title", "source", "content", "citations", "cache_control"],
+        )
+        && part.get("content").is_none_or(|content| {
+            // A present, non-null `content` must be an array of text
+            // blocks: any other shape carries text the flattener would
+            // silently drop while keeping the title.
+            content.is_null()
+                || content
+                    .as_array()
+                    .is_some_and(|blocks| blocks.iter().all(|block| text_block_rejection(block).is_none()))
+        })
+        && (non_empty_string_field(part, "title")
+            || non_empty_string_field(part, "source")
+            || part
+                .get("content")
+                .and_then(Value::as_array)
+                .is_some_and(|blocks| blocks.iter().any(text_block_has_text)))
+}
+
+/// Check a `document` part of a `tool_result` against what `flatten_document`
+/// translates. A part with no `title`, `context`, or translatable `source`
+/// would be silently dropped from the tool message, so it fails closed here
+/// instead, as does a `citations` config or `cache_control` marker the
+/// flattener would drop. A present `source` must itself be translatable:
+/// the flattener drops an unsupported source even when a `title` or
+/// `context` survives, so the whole part fails closed rather than lose it.
+/// Present `title` or `context` metadata must be a string, so a malformed
+/// value the flattener would silently drop fails closed instead.
+fn document_part_is_supported(part: &Value) -> bool {
+    null_or_absent(part, "citations")
+        && null_or_absent(part, "cache_control")
+        && field_is_absent_or_string(part, "title")
+        && field_is_absent_or_string(part, "context")
+        && has_only_keys(
+            part,
+            &["type", "title", "context", "source", "citations", "cache_control"],
+        )
+        && part
+            .get("source")
+            .filter(|source| !source.is_null())
+            .is_none_or(document_source_is_supported)
+        && (non_empty_string_field(part, "title")
+            || non_empty_string_field(part, "context")
+            || part.get("source").is_some_and(|source| !source.is_null()))
+}
+
+/// Check a `document` part's `source` against what `flatten_document_source`
+/// translates without data loss: a known source type carrying its extractable
+/// field. A `base64` source is rejected because the flattener keeps only its
+/// media type and drops the encoded payload, which would silently empty the
+/// document; `url` and `file` sources keep their reference string and stay
+/// accepted. A `content` source — whose schema (`ContentBlockSource`) allows
+/// a string or an array of text blocks — must hold only strictly
+/// translatable content, so nested `citations`, `cache_control`, or unknown
+/// fields that the flattener would drop fail closed instead.
+fn document_source_is_supported(source: &Value) -> bool {
+    let Some(fields) = source.as_object() else {
+        return false;
+    };
+    let variant = fields.get("type").and_then(Value::as_str);
+    // Each source variant carries only the keys its schema allows, so a
+    // field the flattener would silently drop — a source-level
+    // `cache_control`, for example — fails closed here instead.
+    let keys_supported = match variant {
+        Some("text") => has_only_keys(source, &["type", "data", "media_type"]),
+        Some("content") => has_only_keys(source, &["type", "content"]),
+        Some("url") => has_only_keys(source, &["type", "url"]),
+        Some("file") => has_only_keys(source, &["type", "file_id"]),
+        _ => return false,
+    };
+    keys_supported
+        && match variant {
+            Some("text") => non_empty_string_field(source, "data"),
+            // A `content` source may be the schema's string form or an
+            // array of text blocks; both flatten without loss, and any
+            // other shape carries text the flattener would drop.
+            Some("content") => match source.get("content") {
+                Some(Value::String(_)) => non_empty_string_field(source, "content"),
+                Some(Value::Array(blocks)) => {
+                    blocks.iter().all(|block| text_block_rejection(block).is_none())
+                        && blocks.iter().any(text_block_has_text)
+                },
+                _ => false,
+            },
+            Some("url") => non_empty_string_field(source, "url"),
+            Some("file") => non_empty_string_field(source, "file_id"),
+            _ => false,
+        }
+}
+
+/// Whether a block is a text block with non-empty text.
+fn text_block_has_text(block: &Value) -> bool {
+    block.get("type").and_then(Value::as_str) == Some("text")
+        && block
+            .get("text")
+            .and_then(Value::as_str)
+            .is_some_and(|text| !text.is_empty())
+}
+
+/// Whether `value` carries a non-empty string at `key`.
+fn non_empty_string_field(value: &Value, key: &str) -> bool {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .is_some_and(|field| !field.is_empty())
+}
+
+/// A present, non-null metadata field must be a string: the flattener keeps
+/// string metadata only, so any other shape would be silently discarded
+/// while the rest of the part still translates.
+fn field_is_absent_or_string(value: &Value, key: &str) -> bool {
+    value.get(key).is_none_or(|field| field.is_null() || field.is_string())
 }
 
 /// A direct caller is the only caller form this translator emits and consumes.
@@ -1108,7 +1332,7 @@ fn reject_unrepresentable_fields(body: &mut Map<String, Value>) -> Result<(), St
                 return Err(MCP_CONNECTOR_UNSUPPORTED.to_owned());
             }
             return Err(format!(
-                "`{field}` is not supported when translating Anthropic Messages to Chat Completions"
+                "`{field}` is not supported when translating Anthropic Messages to Chat Completions. Omit it from the request."
             ));
         }
     }
@@ -1234,6 +1458,19 @@ fn convert_messages(messages: &mut Vec<Value>, source: Option<Value>) {
         return;
     };
 
+    // Content deferred out of a tool-reply group: images promoted out of
+    // `tool_result` parts, plus the ordinary parts that follow them in the
+    // same message. Both are held until no further tool reply can arrive:
+    // Anthropic combines consecutive user messages into one turn, so parallel
+    // tool results may span several of them, and Chat Completions requires
+    // every tool reply to follow the assistant `tool_calls` message directly —
+    // a user message may only appear after the last tool message of the
+    // group, never between two of them. Deferring the trailing ordinary parts
+    // with the images keeps the backend-visible order intact: for
+    // `[tool_result(image A), text, image B]` the backend receives A, the
+    // text, then B, so "first image" keeps its Anthropic meaning.
+    let mut deferred_parts = Vec::new();
+
     for msg in anthropic_messages {
         let Value::Object(mut msg) = msg else {
             continue;
@@ -1244,23 +1481,61 @@ fn convert_messages(messages: &mut Vec<Value>, source: Option<Value>) {
 
         match msg.remove("content") {
             Some(Value::String(text)) => {
+                flush_deferred_parts(messages, &mut deferred_parts);
                 messages.push(text_message(role, text));
             },
             Some(Value::Array(blocks)) => {
-                convert_content_blocks(messages, &role, blocks);
+                // A user message carrying a `tool_result` may extend the
+                // ongoing tool-reply group, so the deferred content must be
+                // held back past it; anything else ends the group.
+                if !adds_tool_replies(&role, &blocks) {
+                    flush_deferred_parts(messages, &mut deferred_parts);
+                }
+                convert_content_blocks(messages, &role, blocks, &mut deferred_parts);
             },
             _ => {
+                flush_deferred_parts(messages, &mut deferred_parts);
                 messages.push(text_message(role, String::new()));
             },
         }
     }
+
+    flush_deferred_parts(messages, &mut deferred_parts);
+}
+
+/// Whether converting this message can append tool replies to the ongoing
+/// group: only a `user` message with a `tool_result` block does.
+fn adds_tool_replies(role: &str, blocks: &[Value]) -> bool {
+    role == "user"
+        && blocks
+            .iter()
+            .any(|block| block.get("type").and_then(Value::as_str) == Some("tool_result"))
+}
+
+/// Emit the deferred content of a tool-reply group as one user message.
+fn flush_deferred_parts(messages: &mut Vec<Value>, deferred_parts: &mut Vec<Value>) {
+    if deferred_parts.is_empty() {
+        return;
+    }
+    let mut image_message = Map::new();
+    image_message.insert("role".to_owned(), Value::String("user".to_owned()));
+    image_message.insert("content".to_owned(), Value::Array(std::mem::take(deferred_parts)));
+    messages.push(Value::Object(image_message));
 }
 
 /// Convert typed content blocks to Chat Completions-compatible format.
 /// Consumes the blocks to move their payloads into the translated message.
-fn convert_content_blocks(messages: &mut Vec<Value>, role: &str, blocks: Vec<Value>) {
+/// Images promoted out of `tool_result` parts and the ordinary parts that
+/// follow them accumulate in `deferred_parts` for the caller to flush once
+/// the whole tool-reply group has been emitted.
+fn convert_content_blocks(messages: &mut Vec<Value>, role: &str, blocks: Vec<Value>, deferred_parts: &mut Vec<Value>) {
     let mut content_parts = Vec::new();
     let mut tool_calls = Vec::new();
+    let mut reasoning: Option<String> = None;
+    // Once a `tool_result` block has been seen, ordinary parts can no longer
+    // be emitted in place: they would overtake the deferred images and could
+    // split the tool-reply group, so they join `deferred_parts` instead.
+    let mut after_tool_result = false;
 
     for block in blocks {
         let mut block = match block {
@@ -1268,22 +1543,39 @@ fn convert_content_blocks(messages: &mut Vec<Value>, role: &str, blocks: Vec<Val
             _ => Map::new(),
         };
         let block_type = take_string(&mut block, "type").unwrap_or_default();
-        convert_single_block(block, &block_type, messages, role, &mut content_parts, &mut tool_calls);
+        if block_type == "tool_result" {
+            after_tool_result = true;
+            flush_content_parts(messages, &mut content_parts, role);
+            convert_tool_result_block(block, messages, deferred_parts);
+        } else if block_type == "thinking" {
+            append_reasoning(&mut reasoning, block);
+        } else {
+            let parts = if after_tool_result {
+                &mut *deferred_parts
+            } else {
+                &mut content_parts
+            };
+            convert_single_block(block, &block_type, parts, &mut tool_calls);
+        }
     }
 
-    finalize_content_blocks(messages, role, &mut content_parts, tool_calls);
+    finalize_content_blocks(messages, role, &mut content_parts, tool_calls, reasoning);
 }
 
-/// Process a single content block within a message.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "accumulator pattern requires passing all state"
-)]
+/// Accumulate unsigned assistant thinking in encounter order.
+fn append_reasoning(reasoning: &mut Option<String>, mut block: Map<String, Value>) {
+    if let Some(text) = take_string(&mut block, "thinking") {
+        match reasoning {
+            Some(reasoning) => reasoning.push_str(&text),
+            None => *reasoning = Some(text),
+        }
+    }
+}
+
+/// Process a single non-`tool_result` content block within a message.
 fn convert_single_block(
     block: Map<String, Value>,
     block_type: &str,
-    messages: &mut Vec<Value>,
-    role: &str,
     content_parts: &mut Vec<Value>,
     tool_calls: &mut Vec<Value>,
 ) {
@@ -1293,13 +1585,6 @@ fn convert_single_block(
         "search_result" => convert_search_result_block(block, content_parts),
         "document" => convert_document_block(block, content_parts),
         "tool_use" => convert_tool_use_block(block, tool_calls),
-        "tool_result" => {
-            flush_content_parts(messages, content_parts, role);
-            convert_tool_result_block(block, messages);
-        },
-        "thinking" | "redacted_thinking" => {
-            warn!(block_type, "dropping unsupported Anthropic content block");
-        },
         _ => {
             warn!(block_type, "dropping unknown Anthropic content block type");
         },
@@ -1382,7 +1667,15 @@ fn convert_tool_use_block(mut block: Map<String, Value>, tool_calls: &mut Vec<Va
 }
 
 /// Convert a `tool_result` content block to a Chat Completions tool message.
-fn convert_tool_result_block(mut block: Map<String, Value>, messages: &mut Vec<Value>) {
+///
+/// Image parts cannot live in a tool message, so they are handed to
+/// `deferred_parts` and emitted as one follow-up user message after every
+/// tool message of the tool-reply group (see [`convert_content_blocks`]).
+fn convert_tool_result_block(
+    mut block: Map<String, Value>,
+    messages: &mut Vec<Value>,
+    deferred_parts: &mut Vec<Value>,
+) {
     let tool_call_id = take_string(&mut block, "tool_use_id").unwrap_or_default();
     let is_error = block.get("is_error").and_then(Value::as_bool) == Some(true);
 
@@ -1398,12 +1691,7 @@ fn convert_tool_result_block(mut block: Map<String, Value>, messages: &mut Vec<V
     tool_message.insert("content".to_owned(), Value::String(result_content));
     messages.push(Value::Object(tool_message));
 
-    if !image_content.is_empty() {
-        let mut image_message = Map::new();
-        image_message.insert("role".to_owned(), Value::String("user".to_owned()));
-        image_message.insert("content".to_owned(), Value::Array(image_content));
-        messages.push(Value::Object(image_message));
-    }
+    deferred_parts.extend(image_content);
 }
 
 /// Emit the final message for accumulated content and tool calls.
@@ -1412,7 +1700,9 @@ fn finalize_content_blocks(
     role: &str,
     content_parts: &mut Vec<Value>,
     tool_calls: Vec<Value>,
+    reasoning: Option<String>,
 ) {
+    let message_index = messages.len();
     if role == "assistant" && !tool_calls.is_empty() {
         let mut msg = Map::new();
         msg.insert("role".to_owned(), Value::String("assistant".to_owned()));
@@ -1423,6 +1713,15 @@ fn finalize_content_blocks(
         messages.push(Value::Object(msg));
     } else {
         flush_content_parts(messages, content_parts, role);
+    }
+
+    if let Some(reasoning) = reasoning {
+        if messages.len() == message_index {
+            messages.push(text_message(role.to_owned(), String::new()));
+        }
+        if let Some(message) = messages.get_mut(message_index) {
+            message["reasoning"] = Value::String(reasoning);
+        }
     }
 }
 
@@ -1477,7 +1776,8 @@ fn convert_image_source(source: Value) -> Option<String> {
 // -----------------------------------------------------------------------------
 
 /// Split a `tool_result` block's `content` into its flattened text and the
-/// image parts promoted to a follow-up user message.
+/// image parts promoted to a follow-up user message emitted after every tool
+/// message of the tool-reply group.
 fn split_tool_result_content(content: Option<Value>) -> (String, Vec<Value>) {
     match content {
         Some(Value::String(text)) => (text, Vec::new()),
@@ -1608,7 +1908,12 @@ fn flatten_document_source(source: Option<Value>) -> Option<String> {
             .filter(|data| !data.is_empty())
             .map(|data| format!("Content:\n{data}")),
         "content" => {
-            let lines = extract_text_blocks(source.remove("content"));
+            // The schema allows the string form as well as an array of
+            // text blocks; both carry text the flattener keeps.
+            let lines = match source.remove("content") {
+                Some(Value::String(text)) => vec![text],
+                other => extract_text_blocks(other),
+            };
             non_empty_lines(&lines).map(|content| format!("Content:\n{content}"))
         },
         "url" => take_string(&mut source, "url")
@@ -1748,7 +2053,7 @@ fn map_output_config(
     }
     match config.keys().next() {
         Some(key) => Err(format!(
-            "`output_config.{key}` is not supported when translating Anthropic Messages to Chat Completions"
+            "`output_config.{key}` is not supported when translating Anthropic Messages to Chat Completions. Omit that field from `output_config`."
         )),
         None => Ok(()),
     }
@@ -2300,17 +2605,164 @@ mod tests {
     }
 
     #[test]
-    fn tool_result_error_is_rejected() {
+    fn tool_result_error_is_translated() {
         let body = br#"{"model":"claude-opus-4-8","max_tokens":1024,"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":"cat: missing.txt: No such file or directory","is_error":true}]}]}"#;
+        let result = transform_bytes(body).unwrap();
+        let parsed: Value = serde_json::from_slice(&result).unwrap();
+
+        assert_eq!(parsed["messages"][0]["role"], "tool", "tool role");
+        assert_eq!(parsed["messages"][0]["tool_call_id"], "call_1", "tool_call_id");
+        assert_eq!(
+            parsed["messages"][0]["content"],
+            "Anthropic tool_result error:\ncat: missing.txt: No such file or directory",
+            "errored tool result content keeps the error marker"
+        );
+    }
+
+    #[test]
+    fn tool_result_image_is_promoted() {
+        let body = br#"{"model":"claude-opus-4-8","max_tokens":1024,"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":[{"type":"text","text":"chart"},{"type":"image","source":{"type":"url","url":"https://example.com/chart.png"}}]}]}]}"#;
+        let result = transform_bytes(body).unwrap();
+        let parsed: Value = serde_json::from_slice(&result).unwrap();
+
+        assert_eq!(parsed["messages"][0]["role"], "tool", "tool role");
+        assert_eq!(parsed["messages"][0]["tool_call_id"], "call_1", "tool_call_id");
+        assert_eq!(
+            parsed["messages"][0]["content"], "chart",
+            "text part stays in the tool message"
+        );
+
+        assert_eq!(parsed["messages"][1]["role"], "user", "promoted image role");
+        assert_eq!(
+            parsed["messages"][1]["content"][0]["type"], "image_url",
+            "promoted image part type"
+        );
+        assert_eq!(
+            parsed["messages"][1]["content"][0]["image_url"]["url"], "https://example.com/chart.png",
+            "promoted image url"
+        );
+    }
+
+    #[test]
+    fn tool_result_image_with_bad_source_is_rejected() {
+        let body = br#"{"model":"claude-opus-4-8","max_tokens":1024,"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":[{"type":"image","source":{"type":"file","file_id":"file_abc"}}]}]}]}"#;
         let error = transform_bytes(body).unwrap_err();
         assert!(error.contains("tool_result"), "{error}");
     }
 
     #[test]
-    fn tool_result_image_is_rejected() {
-        let body = br#"{"model":"claude-opus-4-8","max_tokens":1024,"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":[{"type":"text","text":"chart"},{"type":"image","source":{"type":"url","url":"https://example.com/chart.png"}}]}]}]}"#;
+    fn tool_result_error_with_empty_content_uses_bare_marker() {
+        let body = br#"{"model":"claude-opus-4-8","max_tokens":1024,"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":"","is_error":true}]}]}"#;
+        let result = transform_bytes(body).unwrap();
+        let parsed: Value = serde_json::from_slice(&result).unwrap();
+
+        assert_eq!(
+            parsed["messages"][0]["content"], "Anthropic tool_result error",
+            "empty errored tool result uses the bare marker"
+        );
+    }
+
+    #[test]
+    fn tool_result_error_with_omitted_content_uses_bare_marker() {
+        let body = br#"{"model":"claude-opus-4-8","max_tokens":1024,"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","is_error":true}]}]}"#;
+        let result = transform_bytes(body).unwrap();
+        let parsed: Value = serde_json::from_slice(&result).unwrap();
+
+        assert_eq!(
+            parsed["messages"][0]["content"], "Anthropic tool_result error",
+            "omitted errored tool result uses the bare marker"
+        );
+    }
+
+    #[test]
+    fn tool_result_false_and_null_is_error_leave_content_unchanged() {
+        for flag in ["false", "null"] {
+            let body = format!(
+                r#"{{"model":"claude-opus-4-8","max_tokens":1024,"messages":[{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"call_1","content":"72F sunny","is_error":{flag}}}]}}]}}"#
+            );
+            let result = transform_bytes(body.as_bytes()).unwrap();
+            let parsed: Value = serde_json::from_slice(&result).unwrap();
+
+            assert_eq!(
+                parsed["messages"][0]["content"], "72F sunny",
+                "is_error: {flag} must not add the error marker"
+            );
+        }
+    }
+
+    #[test]
+    fn tool_result_non_boolean_is_error_is_rejected() {
+        let body = br#"{"model":"claude-opus-4-8","max_tokens":1024,"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":"72F sunny","is_error":"yes"}]}]}"#;
         let error = transform_bytes(body).unwrap_err();
         assert!(error.contains("tool_result"), "{error}");
+        assert!(error.contains("is_error"), "{error}");
+    }
+
+    #[test]
+    fn tool_result_promotion_preserves_message_order() {
+        let body = br#"{"model":"claude-opus-4-8","max_tokens":1024,"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"call_1","name":"get_chart","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":[{"type":"text","text":"chart"},{"type":"image","source":{"type":"url","url":"https://example.com/chart.png"}}]}]},{"role":"user","content":"What does it show?"}]}"#;
+        let result = transform_bytes(body).unwrap();
+        let parsed: Value = serde_json::from_slice(&result).unwrap();
+
+        let roles: Vec<&str> = parsed["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|message| message["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(roles, ["assistant", "tool", "user", "user"], "message order");
+        assert_eq!(
+            parsed["messages"][2]["content"][0]["image_url"]["url"], "https://example.com/chart.png",
+            "promoted image lands directly after the tool message"
+        );
+        assert_eq!(
+            parsed["messages"][3]["content"], "What does it show?",
+            "subsequent message is intact"
+        );
+    }
+
+    #[test]
+    fn parallel_tool_result_images_follow_all_tool_messages() {
+        // With parallel tool calls, one Anthropic user message carries several
+        // tool_result blocks. Chat Completions requires every tool reply to
+        // follow the assistant `tool_calls` message directly, so an image
+        // promoted out of the first result may only appear as a user message
+        // after the last tool message — never between two tool messages.
+        let body = br#"{"model":"claude-opus-4-8","max_tokens":1024,"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"call_1","name":"render_chart","input":{}},{"type":"tool_use","id":"call_2","name":"get_status","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":[{"type":"text","text":"chart"},{"type":"image","source":{"type":"url","url":"https://example.com/chart.png"}}]},{"type":"tool_result","tool_use_id":"call_2","content":"ready"}]}]}"#;
+        let result = transform_bytes(body).unwrap();
+        let parsed: Value = serde_json::from_slice(&result).unwrap();
+
+        let roles: Vec<&str> = parsed["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|message| message["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            roles,
+            ["assistant", "tool", "tool", "user"],
+            "both tool replies precede the promoted image: {roles:?}"
+        );
+        assert_eq!(
+            parsed["messages"][1]["tool_call_id"], "call_1",
+            "first tool reply keeps its id"
+        );
+        assert_eq!(
+            parsed["messages"][2]["tool_call_id"], "call_2",
+            "second tool reply keeps its id"
+        );
+        assert_eq!(
+            parsed["messages"][3]["content"][0]["image_url"]["url"], "https://example.com/chart.png",
+            "promoted image follows the last tool message"
+        );
+    }
+
+    #[test]
+    fn tool_result_unsupported_content_part_is_rejected() {
+        let body = br#"{"model":"claude-opus-4-8","max_tokens":1024,"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":[{"type":"thinking","thinking":"internal"}]}]}]}"#;
+        let error = transform_bytes(body).unwrap_err();
+        assert!(error.contains("tool_result"), "{error}");
+        assert!(error.contains("thinking"), "{error}");
     }
 
     #[test]
@@ -2321,17 +2773,411 @@ mod tests {
     }
 
     #[test]
-    fn tool_result_search_result_is_rejected() {
+    fn tool_result_search_result_is_flattened() {
         let body = br#"{"model":"claude-opus-4-8","max_tokens":1024,"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":[{"type":"search_result","source":"kb://timeouts","title":"Timeout KB","content":[{"type":"text","text":"Timeouts default to 30 seconds."}]},{"type":"text","text":"Applies to version 2."}]}]}]}"#;
-        let error = transform_bytes(body).unwrap_err();
-        assert!(error.contains("tool_result"), "{error}");
+        let result = transform_bytes(body).unwrap();
+        let parsed: Value = serde_json::from_slice(&result).unwrap();
+
+        assert_eq!(parsed["messages"][0]["role"], "tool", "tool role");
+        assert_eq!(
+            parsed["messages"][0]["content"],
+            "Search result: \"Timeout KB\"\nSource: \"kb://timeouts\"\nContent:\nTimeouts default to 30 seconds.\nApplies to version 2.",
+            "search_result part is flattened into the tool message content"
+        );
     }
 
     #[test]
-    fn tool_result_document_is_rejected() {
+    fn tool_result_document_is_flattened() {
         let body = br#"{"model":"claude-opus-4-8","max_tokens":1024,"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":[{"type":"text","text":"Before document."},{"type":"document","source":{"type":"content","content":[{"type":"text","text":"Nested document fact."}]},"title":"Nested Doc"},{"type":"text","text":"After document."}]}]}]}"#;
+        let result = transform_bytes(body).unwrap();
+        let parsed: Value = serde_json::from_slice(&result).unwrap();
+
+        assert_eq!(parsed["messages"][0]["role"], "tool", "tool role");
+        assert_eq!(
+            parsed["messages"][0]["content"],
+            "Before document.\nDocument: \"Nested Doc\"\nContent:\nNested document fact.\nAfter document.",
+            "document part is flattened into the tool message content"
+        );
+    }
+
+    #[test]
+    fn tool_result_empty_search_result_part_is_rejected() {
+        // A search_result part with no title, source, or content flattens to
+        // nothing; rejecting it here fails closed instead of silently
+        // dropping the result from the tool message.
+        let body = br#"{"model":"claude-opus-4-8","max_tokens":1024,"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":[{"type":"search_result"}]}]}]}"#;
         let error = transform_bytes(body).unwrap_err();
-        assert!(error.contains("tool_result"), "{error}");
+        assert!(error.contains("search_result"), "{error}");
+    }
+
+    #[test]
+    fn tool_result_search_result_part_with_dropped_fields_is_rejected() {
+        // A citations config or cache_control marker on a search_result part
+        // is not translated, so it must fail closed rather than be dropped.
+        for (field, value) in [
+            ("citations", json!({"enabled": true})),
+            ("cache_control", json!({"type": "ephemeral"})),
+        ] {
+            let mut part = json!({"type": "search_result", "source": "kb://timeouts", "title": "Timeout KB"});
+            part.as_object_mut().unwrap().insert(field.to_owned(), value);
+            let body = json!({
+                "model": "claude-opus-4-8",
+                "max_tokens": 1024,
+                "messages": [{"role": "user", "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "call_1",
+                    "content": [part]
+                }]}]
+            });
+            let error = transform_bytes(body.to_string().as_bytes()).unwrap_err();
+            assert!(error.contains("search_result"), "{error}");
+        }
+    }
+
+    #[test]
+    fn tool_result_empty_document_part_is_rejected() {
+        // A document part with no title, context, or translatable source
+        // flattens to nothing and must fail closed instead of silently
+        // disappearing from the tool message.
+        for source in [
+            json!({"type": "unknown"}),
+            json!({"type": "url", "url": ""}),
+            json!({"type": "text", "data": ""}),
+        ] {
+            let body = json!({
+                "model": "claude-opus-4-8",
+                "max_tokens": 1024,
+                "messages": [{"role": "user", "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "call_1",
+                    "content": [{"type": "document", "source": source}]
+                }]}]
+            });
+            let error = transform_bytes(body.to_string().as_bytes()).unwrap_err();
+            assert!(error.contains("document"), "{error}");
+        }
+    }
+
+    #[test]
+    fn tool_result_document_source_only_part_is_flattened() {
+        // A document part whose source alone carries extractable data (here a
+        // file reference) still translates, so it must not be rejected.
+        let body = br#"{"model":"claude-opus-4-8","max_tokens":1024,"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":[{"type":"document","source":{"type":"file","file_id":"file_abc"}}]}]}]}"#;
+        let result = transform_bytes(body).unwrap();
+        let parsed: Value = serde_json::from_slice(&result).unwrap();
+        assert_eq!(
+            parsed["messages"][0]["content"], "Document\nSource: \"file:file_abc\"",
+            "source-only document part is flattened into the tool message"
+        );
+    }
+
+    #[test]
+    fn tool_result_search_result_non_text_content_is_rejected() {
+        // The pinned spec allows only `text` blocks in a search_result's
+        // content, and the flattener would drop anything else, so a non-text
+        // block fails closed even when a title would keep the part alive.
+        let body = br#"{"model":"claude-opus-4-8","max_tokens":1024,"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":[{"type":"search_result","title":"Timeout KB","content":[{"type":"text","text":"Timeouts default to 30 seconds."},{"type":"image","source":{"type":"url","url":"https://example.test/chart.png"}}]}]}]}]}"#;
+        let error = transform_bytes(body).unwrap_err();
+        assert!(error.contains("search_result"), "{error}");
+    }
+
+    #[test]
+    fn tool_result_search_result_nested_block_fields_are_rejected() {
+        // A nested text block carrying a citations config, a cache marker,
+        // or an unknown field would be flattened to its `text` only, so the
+        // dropped fields fail closed instead of being silently discarded.
+        for extra in [
+            json!({"citations": [{"type": "char_location", "cited_text": "t", "start_index": 0, "end_index": 1}]}),
+            json!({"cache_control": {"type": "ephemeral"}}),
+            json!({"unknown_field": "value"}),
+        ] {
+            let mut block = json!({"type": "text", "text": "Timeouts default to 30 seconds."});
+            block
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().iter().map(|(k, v)| (k.clone(), v.clone())));
+            let body = json!({
+                "model": "claude-opus-4-8",
+                "max_tokens": 1024,
+                "messages": [{"role": "user", "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "call_1",
+                    "content": [{
+                        "type": "search_result",
+                        "title": "Timeout KB",
+                        "content": [block]
+                    }]
+                }]}]
+            });
+            let error = transform_bytes(body.to_string().as_bytes()).unwrap_err();
+            assert!(error.contains("search_result"), "{error}");
+        }
+    }
+
+    #[test]
+    fn tool_result_document_source_nested_block_fields_are_rejected() {
+        // A text block inside a document's `source.content` carrying fields
+        // the flattener drops fails closed, mirroring the search_result rule.
+        let body = br#"{"model":"claude-opus-4-8","max_tokens":1024,"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":[{"type":"document","title":"Nested Doc","source":{"type":"content","content":[{"type":"text","text":"Nested fact.","citations":[{"type":"char_location","cited_text":"t","start_index":0,"end_index":1}]}]}}]}]}]}"#;
+        let error = transform_bytes(body).unwrap_err();
+        assert!(error.contains("document"), "{error}");
+    }
+
+    #[test]
+    fn tool_result_nested_cache_markers_stripped_when_prompt_caching_allowlisted() {
+        // With prompt_caching allowlisted, cache markers on the nested text
+        // blocks of search_result and document parts are stripped and
+        // recorded as degraded, so the parts still translate; without the
+        // allowlist the same request fails closed.
+        let body = json!({
+            "model": "claude-opus-4-8",
+            "max_tokens": 1024,
+            "messages": [{"role": "user", "content": [{
+                "type": "tool_result",
+                "tool_use_id": "call_1",
+                "content": [
+                    {"type": "search_result", "title": "Timeout KB", "content": [
+                        {"type": "text", "text": "Timeouts default to 30 seconds.", "cache_control": {"type": "ephemeral"}}
+                    ]},
+                    {"type": "document", "title": "Nested Doc", "source": {"type": "content", "content": [
+                        {"type": "text", "text": "Nested fact.", "cache_control": {"type": "ephemeral"}}
+                    ]}}
+                ]
+            }]}]
+        });
+
+        let output = transform_request_degrading(body.clone(), CACHE).unwrap();
+        assert!(
+            output.degraded.prompt_caching,
+            "nested markers must be recorded as degraded"
+        );
+        let parsed: Value = serde_json::from_slice(&output.body).unwrap();
+        assert_eq!(
+            parsed["messages"][0]["content"],
+            "Search result: \"Timeout KB\"\nContent:\nTimeouts default to 30 seconds.\nDocument: \"Nested Doc\"\nContent:\nNested fact.",
+            "marker-carrying nested blocks still translate under the allowlist"
+        );
+
+        let error = transform_request_degrading(body, LossyFeatureAllowlist::default()).unwrap_err();
+        assert!(error.contains("search_result"), "{error}");
+    }
+
+    #[test]
+    fn tool_result_document_base64_source_is_rejected() {
+        // The flattener keeps only the media type of a base64 source and
+        // drops the encoded payload, so the part fails closed instead of
+        // forwarding a document label with no content — even with a title.
+        let body = br#"{"model":"claude-opus-4-8","max_tokens":1024,"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":[{"type":"document","title":"Contract","source":{"type":"base64","media_type":"application/pdf","data":"JVBERi0xLjcK"}}]}]}]}"#;
+        let error = transform_bytes(body).unwrap_err();
+        assert!(error.contains("document"), "{error}");
+    }
+
+    #[test]
+    fn tool_result_document_unsupported_source_with_title_is_rejected() {
+        // The flattener drops an unsupported source even when a title
+        // survives, so the whole part fails closed rather than lose it.
+        let body = br#"{"model":"claude-opus-4-8","max_tokens":1024,"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":[{"type":"document","title":"Contract","source":{"type":"unknown","data":"ignored"}}]}]}]}"#;
+        let error = transform_bytes(body).unwrap_err();
+        assert!(error.contains("document"), "{error}");
+    }
+
+    #[test]
+    fn tool_result_search_result_non_array_content_is_rejected() {
+        // A string `content` carries text the flattener would silently drop
+        // while keeping the title, so a present, non-null `content` must be
+        // an array of text blocks.
+        let body = br#"{"model":"claude-opus-4-8","max_tokens":1024,"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":[{"type":"search_result","title":"KB","content":"Important result"}]}]}]}"#;
+        let error = transform_bytes(body).unwrap_err();
+        assert!(error.contains("search_result"), "{error}");
+    }
+
+    #[test]
+    fn tool_result_document_source_unknown_field_is_rejected() {
+        // A source-level field outside the variant's schema — a
+        // `cache_control` marker, for example — is dropped by the flattener
+        // without the prompt-caching allowlist ever seeing it, so it fails
+        // closed even when the source otherwise carries valid text.
+        let body = br#"{"model":"claude-opus-4-8","max_tokens":1024,"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":[{"type":"document","title":"Contract","source":{"type":"content","content":[{"type":"text","text":"Valid fact."}],"cache_control":{"type":"ephemeral"}}}]}]}]}"#;
+        let error = transform_bytes(body).unwrap_err();
+        assert!(error.contains("document"), "{error}");
+    }
+
+    #[test]
+    fn tool_result_document_source_string_content_is_flattened() {
+        // The ContentBlockSource schema allows `content` to be a string or
+        // an array of text blocks; the string form is valid client output,
+        // so it flattens instead of failing closed.
+        let body = br#"{"model":"claude-opus-4-8","max_tokens":1024,"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":[{"type":"document","title":"Contract","source":{"type":"content","content":"The full contract text."}}]}]}]}"#;
+        let result = transform_bytes(body).unwrap();
+        let parsed: Value = serde_json::from_slice(&result).unwrap();
+        assert_eq!(
+            parsed["messages"][0]["content"], "Document: \"Contract\"\nContent:\nThe full contract text.",
+            "string-form source.content flattens into the tool message"
+        );
+    }
+
+    #[test]
+    fn tool_result_document_source_non_text_content_is_rejected() {
+        // Neither the string nor the array form: a numeric `content` carries
+        // text the flattener would drop, so it fails closed.
+        let body = br#"{"model":"claude-opus-4-8","max_tokens":1024,"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":[{"type":"document","source":{"type":"content","content":42}}]}]}]}"#;
+        let error = transform_bytes(body).unwrap_err();
+        assert!(error.contains("document"), "{error}");
+    }
+
+    #[test]
+    fn tool_result_search_result_malformed_metadata_is_rejected() {
+        // A non-string `title` (or `source`) would be silently dropped by
+        // the flattener while the rest of the part translates, so present
+        // metadata must be a string.
+        for field in ["title", "source"] {
+            let mut part = json!({
+                "type": "search_result",
+                "content": [{"type": "text", "text": "Timeouts default to 30 seconds."}]
+            });
+            part.as_object_mut().unwrap().insert(field.to_owned(), json!(42));
+            let body = json!({
+                "model": "claude-opus-4-8",
+                "max_tokens": 1024,
+                "messages": [{"role": "user", "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "call_1",
+                    "content": [part]
+                }]}]
+            });
+            let error = transform_bytes(body.to_string().as_bytes()).unwrap_err();
+            assert!(error.contains("search_result"), "{error}");
+        }
+    }
+
+    #[test]
+    fn tool_result_document_malformed_metadata_is_rejected() {
+        // A non-string `title` or `context` would be silently dropped by
+        // the flattener while the source still translates, so present
+        // metadata must be a string.
+        for field in ["title", "context"] {
+            let mut part = json!({
+                "type": "document",
+                "source": {"type": "text", "data": "Contract text."}
+            });
+            part.as_object_mut().unwrap().insert(field.to_owned(), json!(42));
+            let body = json!({
+                "model": "claude-opus-4-8",
+                "max_tokens": 1024,
+                "messages": [{"role": "user", "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "call_1",
+                    "content": [part]
+                }]}]
+            });
+            let error = transform_bytes(body.to_string().as_bytes()).unwrap_err();
+            assert!(error.contains("document"), "{error}");
+        }
+    }
+
+    #[test]
+    fn tool_result_document_text_source_media_type_is_accepted() {
+        // `media_type` is part of the plain-text source schema, so it stays
+        // accepted even though the flattener only forwards the `data` text.
+        let body = br#"{"model":"claude-opus-4-8","max_tokens":1024,"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":[{"type":"document","source":{"type":"text","media_type":"text/plain","data":"The grass is green."}}]}]}]}"#;
+        let result = transform_bytes(body).unwrap();
+        let parsed: Value = serde_json::from_slice(&result).unwrap();
+        assert_eq!(
+            parsed["messages"][0]["content"], "Document\nContent:\nThe grass is green.",
+            "text source with media_type flattens its data"
+        );
+    }
+
+    #[test]
+    fn parallel_tool_result_images_across_consecutive_user_messages() {
+        // Anthropic combines consecutive user messages into one turn, so a
+        // client may return parallel tool results in two separate user
+        // messages. The promoted image may only appear as a user message
+        // after the last tool reply of the whole group.
+        let body = br#"{"model":"claude-opus-4-8","max_tokens":1024,"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"call_1","name":"render_chart","input":{}},{"type":"tool_use","id":"call_2","name":"get_status","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":[{"type":"text","text":"chart"},{"type":"image","source":{"type":"url","url":"https://example.com/chart.png"}}]}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_2","content":"ready"}]}]}"#;
+        let result = transform_bytes(body).unwrap();
+        let parsed: Value = serde_json::from_slice(&result).unwrap();
+
+        let roles: Vec<&str> = parsed["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|message| message["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            roles,
+            ["assistant", "tool", "tool", "user"],
+            "both tool replies precede the promoted image: {roles:?}"
+        );
+        assert_eq!(
+            parsed["messages"][1]["tool_call_id"], "call_1",
+            "first tool reply keeps its id"
+        );
+        assert_eq!(
+            parsed["messages"][2]["tool_call_id"], "call_2",
+            "second tool reply keeps its id"
+        );
+        assert_eq!(
+            parsed["messages"][3]["content"][0]["image_url"]["url"], "https://example.com/chart.png",
+            "promoted image follows the last tool reply of the group"
+        );
+    }
+
+    #[test]
+    fn tool_result_image_keeps_backend_order_with_trailing_content() {
+        // Ordinary content emitted in place would overtake the deferred image:
+        // for [tool_result(image A), text, image B] the backend must receive
+        // A, then the text, then B, so "first image" keeps its meaning.
+        let body = br#"{"model":"claude-opus-4-8","max_tokens":1024,"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"call_1","name":"render_chart","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":[{"type":"image","source":{"type":"url","url":"https://example.com/a.png"}}]},{"type":"text","text":"meanwhile"},{"type":"image","source":{"type":"url","url":"https://example.com/b.png"}}]},{"role":"assistant","content":"done"}]}"#;
+        let result = transform_bytes(body).unwrap();
+        let parsed: Value = serde_json::from_slice(&result).unwrap();
+
+        let roles: Vec<&str> = parsed["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|message| message["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(roles, ["assistant", "tool", "user", "assistant"], "message order");
+
+        let deferred = &parsed["messages"][2]["content"];
+        assert_eq!(
+            deferred[0]["image_url"]["url"], "https://example.com/a.png",
+            "tool_result image stays first"
+        );
+        assert_eq!(deferred[1]["type"], "text", "trailing text follows the image");
+        assert_eq!(deferred[1]["text"], "meanwhile", "trailing text content");
+        assert_eq!(
+            deferred[2]["image_url"]["url"], "https://example.com/b.png",
+            "trailing image stays last"
+        );
+    }
+
+    #[test]
+    fn trailing_content_is_deferred_across_the_whole_tool_reply_group() {
+        // A user message may extend the group after ordinary content was
+        // deferred; that content may not split the tool replies.
+        let body = br#"{"model":"claude-opus-4-8","max_tokens":1024,"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"call_1","name":"render_chart","input":{}},{"type":"tool_use","id":"call_2","name":"get_status","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":[{"type":"image","source":{"type":"url","url":"https://example.com/chart.png"}}]},{"type":"text","text":"meanwhile"}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_2","content":"ready"}]}]}"#;
+        let result = transform_bytes(body).unwrap();
+        let parsed: Value = serde_json::from_slice(&result).unwrap();
+
+        let roles: Vec<&str> = parsed["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|message| message["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            roles,
+            ["assistant", "tool", "tool", "user"],
+            "both tool replies precede the deferred content: {roles:?}"
+        );
+        let deferred = &parsed["messages"][3]["content"];
+        assert_eq!(
+            deferred[0]["image_url"]["url"], "https://example.com/chart.png",
+            "deferred image keeps its place before the trailing text"
+        );
+        assert_eq!(deferred[1]["text"], "meanwhile", "trailing text stays after the image");
     }
 
     #[test]
@@ -2790,10 +3636,54 @@ mod tests {
     }
 
     #[test]
-    fn thinking_block_is_rejected() {
-        let body = br#"{"model":"claude-opus-4-8","max_tokens":1024,"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"Let me think..."}]}]}"#;
-        let error = transform_bytes(body).unwrap_err();
-        assert!(error.contains("thinking"), "{error}");
+    fn unsigned_thinking_replay_preserves_assistant_turns_and_tool_calls() {
+        let body = br#"{"model":"claude-opus-4-8","max_tokens":1024,"messages":[
+            {"role":"user","content":"Look up the answer."},
+            {"role":"assistant","content":[
+                {"type":"thinking","signature":"","thinking":"Use lookup."},
+                {"type":"text","text":"Checking."},
+                {"type":"tool_use","id":"call_1","name":"lookup","input":{}}
+            ]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":"4"}]},
+            {"role":"assistant","content":[{"type":"thinking","signature":"","thinking":"More reasoning."}]},
+            {"role":"user","content":"Continue."}
+        ]}"#;
+        let (translated, degraded) =
+            degrade(serde_json::from_slice(body).unwrap(), LossyFeatureAllowlist::default()).unwrap();
+        assert!(!degraded.extended_thinking);
+        assert_eq!(
+            translated["messages"],
+            json!([
+                {"role":"user","content":"Look up the answer."},
+                {"role":"assistant","reasoning":"Use lookup.","content":"Checking.",
+                 "tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},
+                {"role":"tool","tool_call_id":"call_1","content":"4"},
+                {"role":"assistant","reasoning":"More reasoning.","content":""},
+                {"role":"user","content":"Continue."}
+            ])
+        );
+    }
+
+    #[test]
+    fn thinking_replay_rejects_blocks_outside_the_translated_shape() {
+        for (role, block) in [
+            ("assistant", json!({"type":"thinking","thinking":"a"})),
+            (
+                "assistant",
+                json!({"type":"thinking","thinking":"a","signature":"native"}),
+            ),
+            ("assistant", json!({"type":"thinking","thinking":42,"signature":""})),
+            (
+                "assistant",
+                json!({"type":"thinking","thinking":"a","signature":"","extra":true}),
+            ),
+            ("assistant", json!({"type":"redacted_thinking","data":"opaque"})),
+            ("user", json!({"type":"thinking","thinking":"a","signature":""})),
+        ] {
+            let body = json!({"messages": [{"role": role, "content": [block]}]});
+            let error = transform_bytes(&serde_json::to_vec(&body).unwrap()).unwrap_err();
+            assert!(error.contains("thinking"), "{error}");
+        }
     }
 
     #[test]

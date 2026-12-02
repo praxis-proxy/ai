@@ -23,8 +23,6 @@ use bytes::Bytes;
 #[cfg(any(test, feature = "openai-agentic-loop"))]
 use praxis_filter::FilterAction;
 
-#[cfg(feature = "openai-mcp-tools")]
-use super::mcp_classify::ApprovalFloor;
 #[cfg(any(test, feature = "openai-agentic-loop"))]
 use super::{bounded_json_size, error::responses_error_rejection, file_search_dispatch::citations::annotate_response};
 use super::{
@@ -32,6 +30,8 @@ use super::{
 };
 #[cfg(any(test, feature = "openai-agentic-loop"))]
 use crate::json_body::MAX_JSON_BODY_BYTES;
+#[cfg(feature = "openai-mcp-tools")]
+use crate::mcp_core::classify::ApprovalFloor;
 
 /// Internal persisted field identifying a Praxis-generated compaction item.
 ///
@@ -237,7 +237,7 @@ pub(crate) struct ClientToolEcho {
 /// MCP calls (`mcp_call`, `mcp_approval_request`, `mcp_list_tools`) and the
 /// pre-dispatch `function_call` items that encode them are deliberately absent:
 /// the OpenAI Responses API scopes `max_tool_calls` to *built-in* tools and
-/// keeps MCP tools on their own limits (see `openai_mcp_dispatch`'s
+/// keeps MCP tools on their own limits (see `openai_mcp_connector`'s
 /// `max_calls_per_round`). Counting MCP here would let it silently starve the
 /// built-in budget, which the provider contract forbids.
 pub(crate) fn is_builtin_tool_call(item: &serde_json::Value) -> bool {
@@ -426,6 +426,14 @@ pub(crate) struct ResponsesState {
     pub(crate) simple_budget: Option<super::agentic_loop::budget::SimpleBudget>,
     /// Maps file IDs to filenames for citation annotation extraction.
     pub citation_files: HashMap<String, String>,
+    /// File IDs in [`Self::citation_files`] restored from a stored
+    /// `previous_response_id` record rather than retrieved by this exchange.
+    ///
+    /// Restored entries do not consume this exchange's [`MAX_CITATION_FILES`]
+    /// budget for newly retrieved files, so a long continuation chain keeps
+    /// rendering fresh results; persistence prefers this exchange's entries
+    /// when the combined map exceeds the cap.
+    pub(crate) restored_citation_file_ids: HashSet<String>,
 
     /// Truncation strategy for managing context window limits.
     ///
@@ -506,6 +514,16 @@ pub(crate) struct ResponsesState {
     /// the edited item, leaving this view pointing at the original payload.
     pub input: MessageHistory,
 
+    /// Index in [`Self::messages`] where the current-request input run begins.
+    ///
+    /// Rehydrate prepends stored history and compaction replaces the history
+    /// prefix; both update this index so selected-input merge can find the
+    /// agentic tool suffix without matching message content. Document and file
+    /// preprocessing rewrite the current-input run in place and must leave this
+    /// index unchanged — `state.input` stays the original client snapshot while
+    /// the working history may diverge (#1907).
+    pub current_input_start: usize,
+
     /// Original JSON shape of the request's `input` (missing/null/string/object/
     /// array), kept so the current-request view reproduces the client's form
     /// without retaining a second decoded copy in [`Self::request_body`] (#1618).
@@ -522,9 +540,9 @@ pub(crate) struct ResponsesState {
 
     /// Configured MCP connectors waiting for `tool_search` discovery.
     ///
-    /// Populated by `openai_mcp_tool_resolve` when a request uses
+    /// Populated by `openai_mcp_connector` when a request uses
     /// `connector_id` with `defer_loading: true`. Consumed by
-    /// `openai_mcp_dispatch` on a later `tool_search_call` to load
+    /// `openai_mcp_connector` on a later `tool_search_call` to load
     /// definitions from the internally resolved endpoint. Holds the
     /// pipeline-local URL and credentials; never serialized to the
     /// inference backend, client responses, or persisted records.
@@ -536,8 +554,8 @@ pub(crate) struct ResponsesState {
 
     /// Slot policy under which configured MCP connector state was resolved.
     ///
-    /// `openai_mcp_tool_resolve` records this while building MCP state.
-    /// `openai_mcp_dispatch` compares it with its own configuration before
+    /// `openai_mcp_connector` records this while building MCP state.
+    /// `openai_mcp_connector` compares it with its own configuration before
     /// issuing a configured-connector callout, preventing discovery and
     /// execution from silently using different request-scoped credential or
     /// authorization slots. Direct `server_url` entries ignore this field.
@@ -546,20 +564,20 @@ pub(crate) struct ResponsesState {
 
     /// Operator metadata-admission decisions for this request (#1724).
     ///
-    /// Stamped afresh by `openai_mcp_tool_resolve` from operator configuration
+    /// Stamped afresh by `openai_mcp_connector` from operator configuration
     /// (admission mode + connector tool policy), extended through deferred discovery, and
     /// re-enforced at dispatch. Verdicts are typed and operator-owned; client
     /// fields, cached definitions, and restored history never supply admission
     /// authority. Defaults to advisory (empty, no enforcement).
     #[cfg(feature = "openai-mcp-tools")]
-    pub mcp_admission: super::mcp_admission::McpAdmissionDecisions,
+    pub mcp_admission: crate::mcp_core::admission::McpAdmissionDecisions,
 
-    /// Operator approval floor published by `openai_mcp_dispatch` during the
+    /// Operator approval floor published by `openai_mcp_connector` during the
     /// request phase for the `openai_agentic_loop` owner to apply when it
     /// partitions approvals in the response phase of the same IRR iteration.
     ///
     /// Carried as typed request state (not step metadata) because the floor is a
-    /// security control that must never be silently dropped: `set_metadata` caps
+    /// security control that must never be silently dropped: `FilterMetadata::insert` caps
     /// at a fixed number of entries and drops a new key once full, so a saturated
     /// metadata map could silently disable the floor and let a client
     /// `require_approval: "never"` call execute automatically. A struct field has
@@ -576,7 +594,7 @@ pub(crate) struct ResponsesState {
     /// Resolved MCP tool definitions keyed by `(server_label,
     /// tool_name)`.
     ///
-    /// Built by `openai_mcp_tool_resolve` from `tools/list` responses.
+    /// Built by `openai_mcp_connector` from `tools/list` responses.
     /// Consumed by `mcp_tool` (#27) for dispatch routing.
     pub mcp_tool_map: HashMap<(String, String), serde_json::Value>,
 
@@ -677,7 +695,7 @@ pub(crate) struct ResponsesState {
 
     /// Server-owned pending MCP approvals emitted during this request.
     ///
-    /// Populated by `mcp_dispatch` when it pauses on an
+    /// Populated by `mcp_connector` when it pauses on an
     /// `mcp_approval_request`, this is drained by the store filter and
     /// persisted as the authoritative record for correlating a later
     /// `mcp_approval_response`. Consent provenance lives here and in the
@@ -689,7 +707,7 @@ pub(crate) struct ResponsesState {
     ///
     /// Set by `openai_responses_store` during the request phase only after it
     /// initializes and registers a backend AND classifies this request as one
-    /// whose response will be persisted. `mcp_dispatch` reads this
+    /// whose response will be persisted. `mcp_connector` reads this
     /// exchange-scoped marker before emitting an `mcp_approval_request`: unlike
     /// pipeline-scoped registry membership, it proves the store filter actually
     /// ran and intends to persist THIS response, so it also catches a store
@@ -784,7 +802,7 @@ pub(crate) struct ResponsesState {
     /// `tool_search_call` items from the current inference response.
     ///
     /// Cleared by `openai_agentic_loop` at the start of each iteration.
-    /// `openai_mcp_dispatch` consumes these to load deferred connector
+    /// `openai_mcp_connector` consumes these to load deferred connector
     /// tools before the next inference round.
     #[cfg(any(test, feature = "openai-agentic-loop", feature = "openai-mcp-tools"))]
     pub tool_search_calls: Vec<OutputAssignment>,
@@ -835,7 +853,7 @@ pub(crate) struct ResponsesState {
     ///
     /// Each round's model output items and MCP execution results are
     /// appended here so the final response contains the complete
-    /// trace. `openai_agentic_loop` writes model items, `mcp_dispatch`
+    /// trace. `openai_agentic_loop` writes model items, `mcp_connector`
     /// writes `mcp_call` and `mcp_approval_request` items.
     pub accumulated_output: Vec<serde_json::Value>,
 
@@ -896,7 +914,7 @@ pub(crate) struct ResponsesState {
     /// `accumulated_output` (via `agentic_loop::collect_streaming_output_items`),
     /// so keying synthesis on item type alone would fabricate an
     /// `in_progress`/`searching`/`done` lifecycle for a search that never ran.
-    /// `mcp_dispatch` records both the approval-request and result item ids;
+    /// `mcp_connector` records both the approval-request and result item ids;
     /// `web_search` records the id it replaces with executed results.
     pub locally_executed_output_items: HashSet<String>,
 
@@ -1013,7 +1031,7 @@ pub(crate) struct CollectedRound {
 
 /// Internally resolved MCP connector waiting for deferred discovery.
 ///
-/// The deferred `tools/list` callout is issued later by `openai_mcp_dispatch`,
+/// The deferred `tools/list` callout is issued later by `openai_mcp_connector`,
 /// so its private/loopback posture is governed by that filter's bound outbound
 /// pipeline (via the per-request `McpCallout`) rather than a field captured here.
 #[derive(Clone)]
@@ -1055,11 +1073,11 @@ pub(crate) struct DeferredMcpConnector {
 
     /// Operator tool policy stamped from connector configuration at resolve time.
     ///
-    /// Deferred discovery runs inside `openai_mcp_dispatch`, which has no access
+    /// Deferred discovery runs inside `openai_mcp_connector`, which has no access
     /// to the resolver's connector configuration, so the policy is carried here —
     /// operator-owned and never derived from server, cached, or client data.
     #[cfg(feature = "openai-mcp-tools")]
-    pub tool_policy: super::mcp_admission::ConnectorToolPolicy,
+    pub tool_policy: crate::mcp_core::admission::ConnectorToolPolicy,
 }
 
 /// Request-scoped slot policy bound to configured MCP connector state.
@@ -1120,6 +1138,7 @@ impl Default for ResponsesState {
         Self {
             simple_budget: None,
             citation_files: HashMap::new(),
+            restored_citation_file_ids: HashSet::new(),
             context_management: None,
             conversation: None,
             include: Vec::new(),
@@ -1131,13 +1150,14 @@ impl Default for ResponsesState {
             current_round_output_start: None,
             history_rehydrated: false,
             input: MessageHistory::default(),
+            current_input_start: 0,
             input_form: InputForm::default(),
             iteration: 0,
             deferred_mcp: Vec::new(),
             #[cfg(feature = "openai-mcp-tools")]
             mcp_connector_context_policy: McpConnectorContextPolicy::default(),
             #[cfg(feature = "openai-mcp-tools")]
-            mcp_admission: super::mcp_admission::McpAdmissionDecisions::default(),
+            mcp_admission: crate::mcp_core::admission::McpAdmissionDecisions::default(),
             #[cfg(feature = "openai-mcp-tools")]
             mcp_operator_approval_floor: ApprovalFloor::None,
             max_tool_calls: None,
@@ -1393,6 +1413,20 @@ impl ResponsesState {
         }
     }
 
+    /// Record where the current-request input run starts in [`Self::messages`].
+    ///
+    /// Call after layout changes that prepend or replace history around the
+    /// immutable `input` length (rehydrate, compaction). Do not call after the
+    /// agentic loop appends tool results — those sit after the current input and
+    /// must not move this boundary.
+    ///
+    /// Only the store-backed rehydrate path and compaction rewrite that layout;
+    /// a plain `openai-responses` build keeps the default start of `0`.
+    #[cfg(any(feature = "store", feature = "openai-compact"))]
+    pub(crate) fn sync_current_input_start(&mut self) {
+        self.current_input_start = self.messages.len().saturating_sub(self.input.len());
+    }
+
     /// Identify opaque provider compaction items already present in a stateless
     /// input array. Locally generated summaries use the `compact_` ID prefix or
     /// carry the private provenance marker and must still be translated.
@@ -1440,6 +1474,30 @@ impl ResponsesState {
     /// Require the proxy to serialize provider-visible request state.
     pub(crate) fn mark_request_body_for_rebuild(&mut self) {
         self.request_body_rebuild = RequestBodyRebuild::Required;
+    }
+
+    /// Citation-file slots left for files this exchange retrieves.
+    ///
+    /// Counts only entries this exchange added, so files restored from a
+    /// stored continuation never starve a fresh search of citation metadata.
+    pub(crate) fn new_citation_file_slots(&self) -> usize {
+        let fresh = self
+            .citation_files
+            .len()
+            .saturating_sub(self.restored_citation_file_ids.len());
+        MAX_CITATION_FILES.saturating_sub(fresh)
+    }
+
+    /// Restore a stored continuation's citation map without charging it
+    /// against this exchange's new-file budget.
+    #[cfg(feature = "store")]
+    pub(crate) fn restore_citation_files(&mut self, restored: HashMap<String, String>) {
+        for (file_id, filename) in restored {
+            if !self.citation_files.contains_key(&file_id) {
+                self.restored_citation_file_ids.insert(file_id.clone());
+                self.citation_files.insert(file_id, filename);
+            }
+        }
     }
 
     /// Mark a suffix containing newly appended local tool results.
@@ -1509,6 +1567,30 @@ impl ResponsesState {
     /// Borrow the durable history only when the request can persist it.
     pub(crate) fn persisted_messages_mut(&mut self) -> Option<&mut MessageHistory> {
         self.persistence_history_enabled.then_some(&mut self.persisted_messages)
+    }
+
+    /// Append locally executed tool-result items to the working history and,
+    /// when this exchange persists, to the durable history, then mark them for
+    /// the local-tool guardrail.
+    ///
+    /// The items land after the round's collected output, so a
+    /// `previous_response_id` continuation and a later compaction replay the
+    /// same call/result prefix the next inference round received (#2036). Both
+    /// histories share one immutable payload per item, so persistence adds no
+    /// copy; later working-history edits detach through `MessageHistory`'s
+    /// copy-on-write. A non-persisting exchange moves the items unchanged.
+    pub(crate) fn append_local_tool_results(&mut self, items: impl IntoIterator<Item = serde_json::Value>) {
+        let result_start = self.messages.len();
+        if self.persistence_history_enabled {
+            for item in items {
+                let item = std::sync::Arc::new(item);
+                self.messages.push_shared(std::sync::Arc::clone(&item));
+                self.persisted_messages.push_shared(item);
+            }
+        } else {
+            self.messages.extend(items);
+        }
+        self.mark_local_tool_results_from(result_start);
     }
 
     /// Append a persistence-only item when durable history capture is enabled.
@@ -2901,6 +2983,28 @@ mod tests {
             1,
             "nothing is moved when there is nothing to finalize"
         );
+    }
+
+    #[cfg(feature = "store")]
+    #[test]
+    fn restored_citation_files_leave_new_file_slots_untouched() {
+        let mut state = ResponsesState::default();
+        state.restore_citation_files(
+            (0..MAX_CITATION_FILES)
+                .map(|index| (format!("file-{index}"), "old.txt".to_owned()))
+                .collect(),
+        );
+        assert_eq!(state.citation_files.len(), MAX_CITATION_FILES);
+        assert_eq!(
+            state.new_citation_file_slots(),
+            MAX_CITATION_FILES,
+            "a full restored map must not starve this exchange's search"
+        );
+
+        state
+            .citation_files
+            .insert("file-fresh".to_owned(), "fresh.txt".to_owned());
+        assert_eq!(state.new_citation_file_slots(), MAX_CITATION_FILES - 1);
     }
 
     #[test]

@@ -29,6 +29,7 @@ import base64
 import http.server
 import json
 import os
+from typing import ClassVar
 import signal
 import socket
 import sqlite3
@@ -224,6 +225,57 @@ def _write_tenant_config(port: int, db_path: str) -> str:
     with os.fdopen(fd, "w") as f:
         json.dump(config, f)
     return path
+
+
+DECIMAL_CREATED_AT_CASES = (
+    (1_719_900_000, "resp_decimal_int"),
+    (1_719_900_000.0, "resp_decimal_float0"),
+    (1_719_900_000.5, "resp_decimal_frac"),
+)
+
+
+class _DecimalCreatedAtResponsesBackend(http.server.BaseHTTPRequestHandler):
+    """Native Responses backend emitting a fixed decimal ``created_at`` per case."""
+
+    protocol_version = "HTTP/1.1"
+    created_at_stamp: ClassVar[float | int] = 1_719_900_000
+    response_id: ClassVar[str] = "resp_decimal_int"
+
+    def do_POST(self):  # noqa: N802 - BaseHTTPRequestHandler API
+        content_length = int(self.headers.get("Content-Length", "0"))
+        self.rfile.read(content_length)
+        body = json.dumps(
+            {
+                "id": type(self).response_id,
+                "object": "response",
+                "status": "completed",
+                "created_at": type(self).created_at_stamp,
+                "model": "gpt-4.1",
+                "tools": [],
+                "output": [
+                    {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "stored"}],
+                    },
+                ],
+                "parallel_tool_calls": True,
+                "metadata": {},
+                "tool_choice": "auto",
+                "temperature": 1.0,
+                "top_p": 1.0,
+            },
+            separators=(",", ":"),
+        ).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+        self.wfile.flush()
+
+    def log_message(self, _format, *_args):
+        return
 
 
 class _ChunkedResponsesBackend(http.server.BaseHTTPRequestHandler):
@@ -847,6 +899,61 @@ def managed_state_client():
         os.unlink(config_path)
 
 
+@pytest.fixture(
+    params=DECIMAL_CREATED_AT_CASES,
+    ids=["integer", "integral_float", "fractional"],
+)
+def decimal_created_at_store(request):
+    """Start a scripted native backend and response-store proxy for one stamp."""
+    stamp, resp_id = request.param
+
+    class Backend(_DecimalCreatedAtResponsesBackend):
+        created_at_stamp = stamp
+        response_id = resp_id
+
+    backend = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Backend)
+    backend_thread = threading.Thread(target=backend.serve_forever, daemon=True)
+    backend_thread.start()
+
+    with tempfile.TemporaryDirectory() as db_dir:
+        proxy_port = _free_port()
+        readiness_port = _free_port()
+        db_path = os.path.join(db_dir, "responses.db")
+        config_path = _write_chunked_response_config(
+            proxy_port, backend.server_port, db_path
+        )
+        binary = _find_binary()
+        proc = subprocess.Popen(
+            [binary, "-c", config_path],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=_proxy_env(readiness_port),
+        )
+        try:
+            _wait_for_proxy(proxy_port, proc)
+            _wait_for_store_ready(readiness_port, proc)
+            client = OpenAI(
+                api_key="not-needed",
+                base_url=f"http://127.0.0.1:{proxy_port}/v1",
+                default_headers={OWNER_HEADER: _owner_assertion("alice")},
+                max_retries=0,
+                timeout=10.0,
+            )
+            yield client, stamp, resp_id
+        finally:
+            proc.send_signal(signal.SIGINT)
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            os.unlink(config_path)
+            backend.shutdown()
+            backend.server_close()
+            backend_thread.join(timeout=5)
+
+
 @pytest.fixture
 def chunked_response_store():
     """Start a composed response-store/Conversations proxy and chunked backend."""
@@ -1191,6 +1298,26 @@ class TestOpenAIConversations:
         assert retrieved.id == response.id
         assert retrieved.status == "completed"
 
+    def test_decimal_created_at_persists_and_retrieves_through_sdk(
+        self, decimal_created_at_store
+    ):
+        """Buffered store must persist finite JSON numbers in ``created_at`` (#2181)."""
+        client, stamp, response_id = decimal_created_at_store
+        response = client.responses.create(
+            model="gpt-4.1",
+            input="timestamp",
+            store=True,
+        )
+
+        assert response.status == "completed"
+        assert response.id == response_id
+        assert response.created_at == stamp
+
+        retrieved = client.responses.retrieve(response.id)
+        assert retrieved.id == response_id
+        assert retrieved.status == "completed"
+        assert retrieved.created_at == stamp
+
     @pytest.mark.skipif(
         DATABASE_URL.startswith("postgres"),
         reason="deterministic response-store outage uses a temporary SQLite table",
@@ -1337,6 +1464,8 @@ class TestOpenAIConversations:
                 OWNER_HEADER: _owner_assertion("alice"),
                 "Connection": "Upgrade",
                 "Upgrade": "websocket",
+                "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
+                "Sec-WebSocket-Version": "13",
             },
             timeout=10,
         )
@@ -3426,9 +3555,12 @@ def rate_limited_conversation_clients(request):
             config = json.load(config_file)
         control_chain = json.loads(json.dumps(config["filter_chains"][0]))
         control_chain["name"] = "control"
-        config["filter_chains"][0]["filters"][-1]["rate_limit"] = {
-            "mode": "global", "rate": getattr(request, "param", 0.000001), "burst": 1,
-        }
+        rate_limit = {"mode": "global", "rate": getattr(request, "param", 0.000001), "burst": 1}
+        # The recovery test uses explicit Core scope. The contract matrix
+        # exercises older configurations that omit it.
+        if hasattr(request, "param"):
+            rate_limit["scope"] = "local"
+        config["filter_chains"][0]["filters"][-1]["rate_limit"] = rate_limit
         config["filter_chains"].append(control_chain)
         config["listeners"].append({
             "name": "control", "address": f"127.0.0.1:{control_port}",
