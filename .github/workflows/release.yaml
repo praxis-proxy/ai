@@ -306,13 +306,9 @@ jobs:
   # FIPS proof of record: the tagged commit must hold a green fips-host run
   # ----------------------------------------------------------------------------
   #
-  # The FIPS workflow does not run on tags, so this job links the release to
-  # the runtime proof: the exact commit being released must have a recorded
-  # successful fips-host run (the full suites on the FIPS runner, see
-  # .github/workflows/fips.yaml). The push run for that commit may still be
-  # in flight when the tag lands, so the check polls instead of failing on
-  # the race. A commit with no such run fails here: dispatch the FIPS
-  # workflow on the tag's ref, let fips-host pass, then re-run this workflow.
+  # A release tag starts the FIPS workflow and this workflow independently.
+  # Poll for a successful fips-host run at the exact release commit, allowing
+  # time for GitHub to list the tag-triggered run.
 
   fips-proof:
     needs: [validate]
@@ -335,20 +331,18 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           # An annotated tag's github.sha can name the tag object, not the
           # commit; peel to the commit the release actually ships.
           sha=$(git rev-parse 'HEAD^{commit}')
           echo "requiring a successful fips-host run of the FIPS workflow at $sha"
           deadline=$(( $(date +%s) + 185 * 60 ))
+          discovery_deadline=$(( $(date +%s) + 5 * 60 ))
           while :; do
             pending=""
             if runs=$(gh api "repos/$REPO/actions/workflows/fips.yaml/runs?head_sha=$sha&per_page=100" \
               --jq '.workflow_runs[] | "\(.id) \(.status)"'); then
-              if [ -z "$runs" ]; then
-                echo "::error::no FIPS workflow run exists for $sha; dispatch the FIPS workflow on this ref, let fips-host pass, then re-run the release workflow"
-                exit 1
-              fi
               while read -r id status; do
                 [ -n "$id" ] || continue
                 job=$(gh api "repos/$REPO/actions/runs/$id/jobs?per_page=100" \
@@ -368,8 +362,12 @@ jobs:
                 esac
               done <<< "$runs"
               if [ -z "$pending" ]; then
-                echo "::error::no successful fips-host run for $sha and none in flight; make one pass (re-run its fips-host job, or dispatch the FIPS workflow on this ref), then re-run the release workflow"
-                exit 1
+                if [ "$EVENT_NAME" = "push" ] && [ "$(date +%s)" -lt "$discovery_deadline" ]; then
+                  pending="the release tag's FIPS run to appear"
+                else
+                  echo "::error::no successful fips-host run for $sha and none in flight; make one pass (re-run its fips-host job, or dispatch the FIPS workflow on this ref), then re-run the release workflow"
+                  exit 1
+                fi
               fi
             else
               pending="the runs listing (query failed)"
@@ -395,12 +393,13 @@ jobs:
   # kept attestation artifacts instead of holding the release back.
 
   fips-host:
-    needs: [validate, container-fips]
+    needs: [validate, container-fips, fips-proof]
     if: >-
       !cancelled()
       && !inputs.skip-fips-proof
       && needs.validate.result == 'success'
       && needs.container-fips.result == 'success'
+      && needs.fips-proof.result == 'success'
       && needs.container-fips.outputs.fips-digest != ''
     runs-on: [self-hosted, fips, rhel]
     concurrency:
