@@ -454,7 +454,7 @@ async fn request_headers_wait_for_successful_classification() {
 }
 
 #[tokio::test]
-async fn non_create_request_continues_without_rewriting_or_arming() {
+async fn non_responses_traffic_continues_without_rewriting_or_arming() {
     let filter = ResponsesToChatCompletionsFilter::from_config(&serde_yaml::Value::Null).unwrap();
     let request = crate::test_utils::make_request(http::Method::GET, "/v1/responses");
     let mut context = filter_context(&request);
@@ -468,7 +468,7 @@ async fn non_create_request_continues_without_rewriting_or_arming() {
 
     assert!(
         matches!(action, SelectedUpstreamBodyOutcome::Continue),
-        "a non-create request must pass through unchanged"
+        "a non-Responses request without an operation match must pass through unchanged"
     );
     assert_eq!(body.as_deref(), Some(original.as_ref()));
     assert!(
@@ -479,6 +479,159 @@ async fn non_create_request_continues_without_rewriting_or_arming() {
         recorded_created_at(&context).is_none(),
         "non-create request must not set created_at"
     );
+}
+
+#[tokio::test]
+async fn websocket_upgrade_rejected_on_translated_route() {
+    use crate::operation::RequestBody;
+    use crate::operation_classifier::AiOperationMatch;
+    use crate::openai::responses::routes;
+
+    let filter = ResponsesToChatCompletionsFilter::from_config(&serde_yaml::Value::Null).unwrap();
+    let request = crate::test_utils::make_request(http::Method::GET, "/v1/responses");
+    let mut context = filter_context(&request);
+    context.extensions.insert(AiOperationMatch {
+        application_protocol: routes::APPLICATION_PROTOCOL,
+        operation_id: "praxis_createResponseWebSocket",
+        transport: crate::operation::Transport::WebSocket,
+        request_body: RequestBody::None,
+        path_parameters: Default::default(),
+    });
+    let mut body = None;
+
+    let action = filter
+        .on_selected_upstream_request_body(&mut context, &mut body)
+        .await
+        .unwrap();
+
+    let SelectedUpstreamBodyOutcome::Reject(rejection) = action else {
+        panic!("WebSocket upgrade on a translated route must be rejected");
+    };
+    assert_eq!(rejection.status, 400);
+    let error: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().unwrap()).unwrap();
+    assert_eq!(error["error"]["type"], "invalid_request_error");
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("praxis_createResponseWebSocket"),
+        "error must name the operation"
+    );
+    assert!(
+        context.get_filter_state::<Exchange>().is_none(),
+        "rejected request must not arm response processing"
+    );
+}
+
+#[tokio::test]
+async fn compact_rejected_on_translated_route() {
+    use crate::operation::RequestBody;
+    use crate::operation_classifier::AiOperationMatch;
+    use crate::openai::responses::routes;
+
+    let filter = ResponsesToChatCompletionsFilter::from_config(&serde_yaml::Value::Null).unwrap();
+    let request = crate::test_utils::make_request(http::Method::POST, "/v1/responses/compact");
+    let mut context = filter_context(&request);
+    context.extensions.insert(AiOperationMatch {
+        application_protocol: routes::APPLICATION_PROTOCOL,
+        operation_id: "Compactconversation",
+        transport: crate::operation::Transport::Http,
+        request_body: RequestBody::Json { required: false },
+        path_parameters: Default::default(),
+    });
+    let original = Bytes::from_static(br#"{"previous_response_id":"resp_abc"}"#);
+    let mut body = Some(original);
+
+    let action = filter
+        .on_selected_upstream_request_body(&mut context, &mut body)
+        .await
+        .unwrap();
+
+    let SelectedUpstreamBodyOutcome::Reject(rejection) = action else {
+        panic!("compact on a translated route must be rejected");
+    };
+    assert_eq!(rejection.status, 400);
+    let error: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().unwrap()).unwrap();
+    assert_eq!(error["error"]["type"], "invalid_request_error");
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Compactconversation"),
+        "error must name the operation"
+    );
+    assert!(
+        context.get_filter_state::<Exchange>().is_none(),
+        "rejected request must not arm response processing"
+    );
+}
+
+#[tokio::test]
+async fn count_input_tokens_rejected_on_translated_route() {
+    use crate::operation::RequestBody;
+    use crate::operation_classifier::AiOperationMatch;
+    use crate::openai::responses::routes;
+
+    let filter = ResponsesToChatCompletionsFilter::from_config(&serde_yaml::Value::Null).unwrap();
+    let request = crate::test_utils::make_request(http::Method::POST, "/v1/responses/input_tokens");
+    let mut context = filter_context(&request);
+    context.extensions.insert(AiOperationMatch {
+        application_protocol: routes::APPLICATION_PROTOCOL,
+        operation_id: "Getinputtokencounts",
+        transport: crate::operation::Transport::Http,
+        request_body: RequestBody::Json { required: false },
+        path_parameters: Default::default(),
+    });
+    let mut body = Some(Bytes::from_static(br#"{"model":"gpt-4.1","input":"hello"}"#));
+
+    let action = filter
+        .on_selected_upstream_request_body(&mut context, &mut body)
+        .await
+        .unwrap();
+
+    let SelectedUpstreamBodyOutcome::Reject(rejection) = action else {
+        panic!("count input tokens on a translated route must be rejected");
+    };
+    assert_eq!(rejection.status, 400);
+    let error: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().unwrap()).unwrap();
+    assert_eq!(error["error"]["type"], "invalid_request_error");
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Getinputtokencounts"),
+        "error must name the operation"
+    );
+}
+
+#[tokio::test]
+async fn non_responses_operation_continues_on_translated_route() {
+    use crate::operation::RequestBody;
+    use crate::operation_classifier::AiOperationMatch;
+
+    let filter = ResponsesToChatCompletionsFilter::from_config(&serde_yaml::Value::Null).unwrap();
+    let request = crate::test_utils::make_request(http::Method::POST, "/v1/chat/completions");
+    let mut context = filter_context(&request);
+    context.extensions.insert(AiOperationMatch {
+        application_protocol: crate::operation::ApplicationProtocol::new("openai_chat_completions"),
+        operation_id: "createChatCompletion",
+        transport: crate::operation::Transport::Http,
+        request_body: RequestBody::Json { required: true },
+        path_parameters: Default::default(),
+    });
+    let original = Bytes::from_static(br#"{"model":"gpt-4.1","messages":[{"role":"user","content":"hi"}]}"#);
+    let mut body = Some(original.clone());
+
+    let action = filter
+        .on_selected_upstream_request_body(&mut context, &mut body)
+        .await
+        .unwrap();
+
+    assert!(
+        matches!(action, SelectedUpstreamBodyOutcome::Continue),
+        "Chat Completions traffic must pass through the translator unchanged"
+    );
+    assert_eq!(body.as_deref(), Some(original.as_ref()));
 }
 
 #[test]
