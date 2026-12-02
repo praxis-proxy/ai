@@ -332,10 +332,12 @@ surfaces:
           as the terminal delta. Usage arriving in later chunks, even before
           the first text delta, is reported only in the final message_delta
           because the opening event has already been emitted. When the
-          upstream withholds usage until the final chunk (OpenAI, vLLM),
-          message_start reports 0 because the pinned Anthropic schema
-          requires non-nullable integer token counts.
-        evidence: apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:679-685; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1127-1143
+          upstream delivers no usage before the final chunk (OpenAI; vLLM
+          without stream_options.continuous_usage_stats, which reports usage
+          on every chunk including the first), message_start reports 0
+          because the pinned Anthropic schema requires non-nullable integer
+          token counts.
+        evidence: apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:679-689; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:746-764; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1166-1172
       cache-accounting:
         status: translated-lossy
         note: >-

@@ -23,7 +23,7 @@ use self::config::{AnthropicMessagesToChatCompletionsStreamConfig, build_config}
 use crate::{
     anthropic::{
         messages_to_chat_completions::client_stop_sequences,
-        wire::{ContentBlock, MessageDeltaUsage, MessageUsage},
+        wire::{ContentBlock, MessageDeltaUsage, MessageUsage, non_cached_input_tokens},
     },
     is_event_stream_content_type,
 };
@@ -738,6 +738,11 @@ fn reject_untranslatable_choice(state: &mut StreamState, choice: &Value, output:
 }
 
 /// Retain typed token usage from a chunk.
+///
+/// Each usage object replaces the input-side counts as a unit: a cache-read
+/// detail is only retained alongside the prompt count it arrived with, so a
+/// later usage object without `prompt_tokens_details` resets the cache count
+/// instead of mixing chunks' counts.
 fn extract_usage_tokens(state: &mut StreamState, chunk: &Value) {
     if let Some(usage) = chunk.get("usage") {
         if let Some(ot) = usage.get("completion_tokens").and_then(Value::as_u64) {
@@ -745,13 +750,10 @@ fn extract_usage_tokens(state: &mut StreamState, chunk: &Value) {
         }
         if let Some(pt) = usage.get("prompt_tokens").and_then(Value::as_u64) {
             state.input_tokens = Some(pt);
-        }
-        if let Some(ct) = usage
-            .get("prompt_tokens_details")
-            .and_then(|d| d.get("cached_tokens"))
-            .and_then(Value::as_u64)
-        {
-            state.cache_read_tokens = Some(ct);
+            state.cache_read_tokens = usage
+                .get("prompt_tokens_details")
+                .and_then(|d| d.get("cached_tokens"))
+                .and_then(Value::as_u64);
         }
     }
 }
@@ -1144,16 +1146,11 @@ fn emit_message_delta(state: &StreamState, output: &mut Vec<u8>) {
 
 /// Build terminal delta usage from the retained typed counts.
 fn collect_delta_usage(state: &StreamState) -> MessageDeltaUsage {
-    let output_tokens = state.output_tokens;
-    let prompt_tokens = state.input_tokens;
-    let cache_read = state.cache_read_tokens;
-
-    let input_tokens = prompt_tokens.map(|pt| match cache_read {
-        Some(cached) => pt.saturating_sub(cached),
-        None => pt,
-    });
-
-    MessageDeltaUsage::new(output_tokens, input_tokens, cache_read)
+    MessageDeltaUsage::new(
+        state.output_tokens,
+        non_cached_input_tokens(state.input_tokens, state.cache_read_tokens),
+        state.cache_read_tokens,
+    )
 }
 
 /// Build a schema-complete Anthropic `Message.usage` value for `message_start`.
@@ -1167,12 +1164,11 @@ fn collect_delta_usage(state: &StreamState) -> MessageDeltaUsage {
 /// opening event has already been emitted. `output_tokens` stays `0`: the
 /// authoritative output count arrives in the final `message_delta` usage.
 fn message_start_usage(state: &StreamState) -> MessageUsage {
-    let input_tokens = state.input_tokens.map(|pt| match state.cache_read_tokens {
-        Some(cached) => pt.saturating_sub(cached),
-        None => pt,
-    });
-
-    MessageUsage::new(input_tokens.unwrap_or(0), 0, state.cache_read_tokens)
+    MessageUsage::new(
+        non_cached_input_tokens(state.input_tokens, state.cache_read_tokens).unwrap_or(0),
+        0,
+        state.cache_read_tokens,
+    )
 }
 
 /// Map `OpenAI` finish reasons to Anthropic stop reasons.
@@ -1961,25 +1957,10 @@ mod tests {
     }
 
     #[test]
-    fn message_start_usage_without_upstream_usage_stays_zero() {
-        let (filter, mut ctx) = make_filter_and_context();
-
-        let chunk = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"role\":\"assistant\"},\"index\":0}]}\n\n";
-        let mut body = Some(Bytes::from(chunk));
-        drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
-
-        let out = String::from_utf8(body.unwrap().to_vec()).unwrap();
-        let event = event_data(&out, "message_start");
-        let usage = event.pointer("/message/usage").unwrap();
-        assert_u64_field(usage, "input_tokens", 0, "message_start usage");
-        assert_u64_field(usage, "output_tokens", 0, "message_start usage");
-    }
-
-    #[test]
     fn message_delta_prefers_final_usage_over_first_chunk() {
         let (filter, mut ctx) = make_filter_and_context();
 
-        let chunk1 = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"role\":\"assistant\"},\"index\":0}],\"usage\":{\"prompt_tokens\":13,\"completion_tokens\":0}}\n\n";
+        let chunk1 = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"role\":\"assistant\"},\"index\":0}],\"usage\":{\"prompt_tokens\":13,\"completion_tokens\":0,\"total_tokens\":13}}\n\n";
         let mut body1 = Some(Bytes::from(chunk1));
         drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
 
@@ -2030,6 +2011,42 @@ mod tests {
         let delta = event_data(&out3, "message_delta");
         let delta_usage = delta.get("usage").unwrap();
         assert_u64_field(delta_usage, "input_tokens", 13, "message_delta usage");
+    }
+
+    #[test]
+    fn final_usage_without_cache_details_resets_cache_read() {
+        let (filter, mut ctx) = make_filter_and_context();
+
+        // The final usage object reports no cached tokens, so the opening
+        // chunk's cache count must not be applied to its prompt count: usage
+        // state is replaced per usage object, not merged field by field.
+        let chunk1 = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"role\":\"assistant\"},\"index\":0}],\"usage\":{\"prompt_tokens\":13,\"completion_tokens\":0,\"total_tokens\":13,\"prompt_tokens_details\":{\"cached_tokens\":5}}}\n\n";
+        let mut body1 = Some(Bytes::from(chunk1));
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+
+        let out1 = String::from_utf8(body1.unwrap().to_vec()).unwrap();
+        let start = event_data(&out1, "message_start");
+        let start_usage = start.pointer("/message/usage").unwrap();
+        assert_u64_field(start_usage, "input_tokens", 8, "message_start usage");
+        assert_u64_field(start_usage, "cache_read_input_tokens", 5, "message_start usage");
+
+        let chunk2 = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":2,\"total_tokens\":22}}\n\n";
+        let mut body2 = Some(Bytes::from(chunk2));
+        drop(filter.on_response_body(&mut ctx, &mut body2, false).unwrap());
+
+        let done = "data: [DONE]\n\n";
+        let mut body3 = Some(Bytes::from(done));
+        drop(filter.on_response_body(&mut ctx, &mut body3, false).unwrap());
+
+        let out3 = String::from_utf8(body3.unwrap().to_vec()).unwrap();
+        let delta = event_data(&out3, "message_delta");
+        let delta_usage = delta.get("usage").unwrap();
+        assert_u64_field(delta_usage, "input_tokens", 20, "message_delta usage");
+        assert_eq!(
+            delta_usage.get("cache_read_input_tokens"),
+            Some(&Value::Null),
+            "final usage without cache details must reset the cache count"
+        );
     }
 
     #[test]

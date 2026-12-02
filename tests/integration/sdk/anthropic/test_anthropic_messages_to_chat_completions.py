@@ -73,6 +73,34 @@ def _wait_for_proxy(port: int, timeout: float = 10.0) -> None:
     raise TimeoutError(f"proxy did not start within {timeout}s on port {port}")
 
 
+def stub_stream_chunk(delta, finish_reason, usage=None):
+    """Build a Chat Completions streaming chunk with one choice."""
+    return {
+        "id": "chatcmpl-stub",
+        "object": "chat.completion.chunk",
+        "created": 1_700_000_000,
+        "model": MODEL,
+        "choices": [{
+            "index": 0,
+            "delta": delta,
+            "finish_reason": finish_reason,
+        }],
+        "usage": usage,
+    }
+
+
+def stub_usage_chunk(usage):
+    """Build a Chat Completions usage-only streaming chunk."""
+    return {
+        "id": "chatcmpl-stub",
+        "object": "chat.completion.chunk",
+        "created": 1_700_000_000,
+        "model": MODEL,
+        "choices": [],
+        "usage": usage,
+    }
+
+
 class RecordingBackend(BaseHTTPRequestHandler):
     """Chat Completions stub that keeps the last request body it received."""
 
@@ -426,6 +454,17 @@ class RecordingBackend(BaseHTTPRequestHandler):
         self.wfile.write(wire)
         self.wfile.flush()
 
+    def _send_sse(self, chunks):
+        """Serialize Chat Completions chunks as one SSE response with [DONE]."""
+        wire = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks)
+        wire = (wire + "data: [DONE]\n\n").encode()
+        self.send_response(200)
+        self.send_header("content-type", "text/event-stream")
+        self.send_header("content-length", str(len(wire)))
+        self.end_headers()
+        self.wfile.write(wire)
+        self.wfile.flush()
+
     def _send_usage_first_chunk_stream(self):
         """Send a stream whose first chunk carries a prompt token count.
 
@@ -434,56 +473,25 @@ class RecordingBackend(BaseHTTPRequestHandler):
         cached-token detail, content follows, and a final usage-only chunk
         supersedes the opening counts.
         """
-        def chunk(delta, finish_reason, usage):
-            return {
-                "id": "chatcmpl-stub",
-                "object": "chat.completion.chunk",
-                "created": 1_700_000_000,
-                "model": MODEL,
-                "choices": [{
-                    "index": 0,
-                    "delta": delta,
-                    "finish_reason": finish_reason,
-                }],
-                "usage": usage,
-            }
-
-        opening = chunk(
-            {"role": "assistant"},
-            None,
-            {
-                "prompt_tokens": 13,
-                "completion_tokens": 0,
-                "total_tokens": 13,
-                "prompt_tokens_details": {"cached_tokens": 5},
-            },
-        )
-        content = chunk({"role": "assistant", "content": "Hi"}, "stop", None)
-        final = {
-            "id": "chatcmpl-stub",
-            "object": "chat.completion.chunk",
-            "created": 1_700_000_000,
-            "model": MODEL,
-            "choices": [],
-            "usage": {
+        self._send_sse([
+            stub_stream_chunk(
+                {"role": "assistant"},
+                None,
+                {
+                    "prompt_tokens": 13,
+                    "completion_tokens": 0,
+                    "total_tokens": 13,
+                    "prompt_tokens_details": {"cached_tokens": 5},
+                },
+            ),
+            stub_stream_chunk({"role": "assistant", "content": "Hi"}, "stop"),
+            stub_usage_chunk({
                 "prompt_tokens": 20,
                 "completion_tokens": 2,
                 "total_tokens": 22,
                 "prompt_tokens_details": {"cached_tokens": 6},
-            },
-        }
-        wire = (
-            f"data: {json.dumps(opening)}\n\n"
-            f"data: {json.dumps(content)}\n\n"
-            f"data: {json.dumps(final)}\n\n"
-            "data: [DONE]\n\n"
-        ).encode()
-        self.send_response(200)
-        self.send_header("content-type", "text/event-stream")
-        self.send_header("content-length", str(len(wire)))
-        self.end_headers()
-        self.wfile.write(wire)
-        self.wfile.flush()
+            }),
+        ])
 
     def _send_late_usage_stream(self):
         """Send a stream whose usage first appears in the second chunk.
@@ -491,92 +499,29 @@ class RecordingBackend(BaseHTTPRequestHandler):
         The opening chunk is role-only, so `message_start` is emitted before
         any usage exists; the prompt token count arrives next — still before
         the first text delta — and can only surface in the final
-        `message_delta`.
+        `message_delta`. The late usage carries a cached-token detail while
+        the final usage does not, so the final `message_delta` also proves
+        that usage state is replaced per usage object rather than merged.
         """
-        def chunk(delta, finish_reason, usage):
-            return {
-                "id": "chatcmpl-stub",
-                "object": "chat.completion.chunk",
-                "created": 1_700_000_000,
-                "model": MODEL,
-                "choices": [{
-                    "index": 0,
-                    "delta": delta,
-                    "finish_reason": finish_reason,
-                }],
-                "usage": usage,
-            }
-
-        opening = chunk({"role": "assistant"}, None, None)
-        late_usage = {
-            "id": "chatcmpl-stub",
-            "object": "chat.completion.chunk",
-            "created": 1_700_000_000,
-            "model": MODEL,
-            "choices": [],
-            "usage": {"prompt_tokens": 13, "completion_tokens": 0, "total_tokens": 13},
-        }
-        content = chunk({"role": "assistant", "content": "Hi"}, "stop", None)
-        final = {
-            "id": "chatcmpl-stub",
-            "object": "chat.completion.chunk",
-            "created": 1_700_000_000,
-            "model": MODEL,
-            "choices": [],
-            "usage": {"prompt_tokens": 14, "completion_tokens": 2, "total_tokens": 16},
-        }
-        wire = (
-            f"data: {json.dumps(opening)}\n\n"
-            f"data: {json.dumps(late_usage)}\n\n"
-            f"data: {json.dumps(content)}\n\n"
-            f"data: {json.dumps(final)}\n\n"
-            "data: [DONE]\n\n"
-        ).encode()
-        self.send_response(200)
-        self.send_header("content-type", "text/event-stream")
-        self.send_header("content-length", str(len(wire)))
-        self.end_headers()
-        self.wfile.write(wire)
-        self.wfile.flush()
+        self._send_sse([
+            stub_stream_chunk({"role": "assistant"}, None),
+            stub_usage_chunk({
+                "prompt_tokens": 13,
+                "completion_tokens": 0,
+                "total_tokens": 13,
+                "prompt_tokens_details": {"cached_tokens": 5},
+            }),
+            stub_stream_chunk({"role": "assistant", "content": "Hi"}, "stop"),
+            stub_usage_chunk({"prompt_tokens": 14, "completion_tokens": 2, "total_tokens": 16}),
+        ])
 
     def _send_plain_stream(self):
         """Send a minimal stream with no usage until a final usage-only chunk."""
-        def chunk(delta, finish_reason):
-            return {
-                "id": "chatcmpl-stub",
-                "object": "chat.completion.chunk",
-                "created": 1_700_000_000,
-                "model": MODEL,
-                "choices": [{
-                    "index": 0,
-                    "delta": delta,
-                    "finish_reason": finish_reason,
-                }],
-                "usage": None,
-            }
-
-        opening = chunk({"role": "assistant"}, None)
-        content = chunk({"role": "assistant", "content": "Hi"}, "stop")
-        final = {
-            "id": "chatcmpl-stub",
-            "object": "chat.completion.chunk",
-            "created": 1_700_000_000,
-            "model": MODEL,
-            "choices": [],
-            "usage": {"prompt_tokens": 14, "completion_tokens": 2, "total_tokens": 16},
-        }
-        wire = (
-            f"data: {json.dumps(opening)}\n\n"
-            f"data: {json.dumps(content)}\n\n"
-            f"data: {json.dumps(final)}\n\n"
-            "data: [DONE]\n\n"
-        ).encode()
-        self.send_response(200)
-        self.send_header("content-type", "text/event-stream")
-        self.send_header("content-length", str(len(wire)))
-        self.end_headers()
-        self.wfile.write(wire)
-        self.wfile.flush()
+        self._send_sse([
+            stub_stream_chunk({"role": "assistant"}, None),
+            stub_stream_chunk({"role": "assistant", "content": "Hi"}, "stop"),
+            stub_usage_chunk({"prompt_tokens": 14, "completion_tokens": 2, "total_tokens": 16}),
+        ])
 
     def log_message(self, format, *args):
         pass
@@ -1682,6 +1627,11 @@ class TestStreamingResponseValidation:
             "the late usage chunk must reach message_delta via the final counts"
         )
         assert delta_usage.output_tokens == 2
+        # The final usage object reports no cached tokens, so the late usage
+        # chunk's cache count must not be applied to the final prompt count.
+        assert delta_usage.cache_read_input_tokens is None, (
+            "usage state must be replaced per usage object, not merged"
+        )
 
     def test_message_start_usage_stays_zero_without_upstream_usage(self, anthropic_client):
         # A stream that carries no usage until the final chunk must report
