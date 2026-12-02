@@ -107,8 +107,8 @@ pub(crate) struct McpConnectorContext<'a> {
 pub const MAX_LISTING_RESPONSE_BYTES: usize = 4 * MAX_CONTROL_RESPONSE_BYTES;
 
 /// Per-call ceilings reserved by the Responses request-wide budget before a
-/// budgeted MCP side effect. Budgeted calls use fresh sessions so an older
-/// pooled transport cannot retain a less restrictive response ceiling.
+/// budgeted MCP side effect. Each call installs them on the session it uses,
+/// including a pooled session's open GET stream.
 #[derive(Clone, Copy)]
 pub(crate) struct McpBudgetedCallLimits {
     /// Maximum raw bytes in one JSON-RPC response or SSE operation.
@@ -773,8 +773,7 @@ async fn call_tool_with_limits(
             session.finish_call(&signal);
             return match outcome {
                 Ok(Ok(result)) => {
-                    let rejected = pool.checkin(key.clone(), session);
-                    session_pool::close_sessions_in_background(rejected);
+                    check_in_session(pool, key, session, budgeted_limits).await;
                     Ok(result)
                 },
                 // A reused session's failure is evicted, never retried: rmcp already transparently reinitializes a 404
@@ -827,10 +826,7 @@ async fn call_tool_with_limits(
     match outcome {
         Ok(Ok(result)) => {
             match (pool, session.take()) {
-                (Some((pool, key)), Some(session)) => {
-                    let rejected = pool.checkin(key.clone(), session);
-                    session_pool::close_sessions_in_background(rejected);
-                },
+                (Some((pool, key)), Some(session)) => check_in_session(pool, key, session, budgeted_limits).await,
                 (None, Some(session)) => close_fresh_session(session, deadline, budgeted_limits).await,
                 (_, None) => {},
             }
@@ -857,6 +853,24 @@ async fn call_tool_with_limits(
                 |signal| classify_deadline(&signal, &display_url, timeout),
             ))
         },
+    }
+}
+
+/// Return a successful call's session to the pool. The pool may turn a
+/// session away when its idle slots are full. A budgeted call's reservation
+/// covers that session's DELETE, so the call waits for the close before it
+/// returns; an unbudgeted call closes it in the background.
+async fn check_in_session(
+    pool: &McpSessionPool,
+    key: &McpPoolKey,
+    session: PooledSession,
+    budgeted_limits: Option<McpBudgetedCallLimits>,
+) {
+    let rejected = pool.checkin(key.clone(), session);
+    if budgeted_limits.is_some() {
+        futures::future::join_all(rejected.into_iter().map(PooledSession::close_budgeted)).await;
+    } else {
+        session_pool::close_sessions_in_background(rejected);
     }
 }
 

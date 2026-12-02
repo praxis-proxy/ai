@@ -268,6 +268,18 @@ impl TransportSignalState {
         *self.limits.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Ceilings a GET stream applies under the limits in force: the
+    /// tool-result wire cap per event, the cumulative backstop, and the
+    /// budgeted preparse ceiling.
+    pub(super) fn get_stream_caps(&self) -> crate::mcp_client::sse_adapter::SseCaps {
+        let limits = self.limits();
+        crate::mcp_client::sse_adapter::SseCaps::new(
+            limits.tool_result_bytes,
+            limits.stream_cumulative_cap,
+            limits.budgeted.map(|budget| budget.parse_charge_limit),
+        )
+    }
+
     /// Apply `limits` to the session's next exchanges.
     pub(crate) fn install_limits(&self, limits: McpCallLimits) {
         *self.limits.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = limits;
@@ -1128,7 +1140,6 @@ impl McpSubrequestClient {
         &self,
         response: SubResponse,
         body: Option<Box<dyn StreamingResponseBody>>,
-        max_sse_event_size: usize,
         signal: crate::mcp_client::sse_adapter::SseSignalTarget,
     ) -> Result<BoxStream<'static, Result<Sse, SseError>>, StreamableHttpError<McpTransportError>> {
         let status = StatusCode::from_u16(response.status)
@@ -1173,16 +1184,13 @@ impl McpSubrequestClient {
             return Err(StreamableHttpError::ServerDoesNotSupportSse);
         };
 
-        Ok(crate::mcp_client::sse_adapter::sse_stream_from_body_with_budget(
+        // The GET stream outlives the call that opened it, so it reads the
+        // session's current call limits (wire cap per event, cumulative
+        // backstop, preparse ceiling) for every chunk and event.
+        Ok(crate::mcp_client::sse_adapter::sse_stream_from_body_with_limits(
             body,
-            self.wire_cap(),
-            self.stream_cumulative_cap(),
-            // rmcp always passes its `config.max_sse_event_size` (16 MiB default),
-            // which is only an outer sanity backstop. Raise it to the wire cap so it
-            // can never clamp the authoritative per-event bound below `wire_cap()`.
-            max_sse_event_size.max(self.wire_cap()),
+            crate::mcp_client::sse_adapter::SseLimits::Session(Arc::clone(&self.signal_state)),
             signal,
-            self.budgeted_limits().map(|limits| limits.parse_charge_limit),
         ))
     }
 
@@ -1520,7 +1528,9 @@ impl StreamableHttpClient for McpSubrequestClient {
         last_event_id: Option<String>,
         auth_header: Option<String>,
         custom_headers: HashMap<HeaderName, HeaderValue>,
-        max_sse_event_size: usize,
+        // rmcp's outer backstop never binds: the session's tool-result wire
+        // cap is the authoritative per-event bound for the GET stream.
+        _max_sse_event_size: usize,
     ) -> Result<BoxStream<'static, Result<Sse, SseError>>, StreamableHttpError<McpTransportError>> {
         let headers = self.build_get_stream_headers(
             auth_header,
@@ -1545,7 +1555,6 @@ impl StreamableHttpClient for McpSubrequestClient {
         self.classify_get_stream_response(
             response,
             body,
-            max_sse_event_size,
             crate::mcp_client::sse_adapter::SseSignalTarget::Active(Arc::clone(&self.signal_state)),
         )
         .await
@@ -3278,7 +3287,7 @@ mod tests {
             ));
         let response = sub_response(200, Some("text/event-stream"), b"");
         let stream = client()
-            .classify_get_stream_response(response, Some(body), 16 * 1024 * 1024, test_signal().into())
+            .classify_get_stream_response(response, Some(body), test_signal().into())
             .await
             .unwrap();
         let mut stream = stream;
@@ -3306,11 +3315,46 @@ mod tests {
             ));
         let response = sub_response(200, Some("text/event-stream"), b"");
         let mut stream = client()
-            .classify_get_stream_response(response, Some(body), 8, test_signal().into())
+            .classify_get_stream_response(response, Some(body), test_signal().into())
             .await
             .unwrap();
         let first = futures::StreamExt::next(&mut stream).await.expect("event").expect("ok");
         assert_eq!(first.data.as_deref(), Some("{\"jsonrpc\":\"2.0\"}"));
+    }
+
+    /// A pooled session's GET stream outlives the call that opened it. A later
+    /// call that installs a tighter budget must bound the stream's next event,
+    /// including one already open when the limits change.
+    #[tokio::test]
+    async fn open_get_stream_applies_the_current_call_limits() {
+        let event = Bytes::from(format!("data: {{\"pad\":\"{}\"}}\n\n", "x".repeat(200)));
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let chunks = [event.clone(), event];
+        let body = Box::new(crate::mcp_client::sse_adapter::FakeStreamingBody::from_chunks(
+            chunks, cancelled,
+        ));
+        let (client, signal) = (client(), test_signal());
+        let response = sub_response(200, Some("text/event-stream"), b"");
+        let get = client.classify_get_stream_response(response, Some(body), Arc::clone(&signal).into());
+        let mut stream = get.await.unwrap();
+        let first = futures::StreamExt::next(&mut stream).await.expect("event");
+        assert!(first.is_ok(), "the opening call's limits admit the first event");
+
+        let budget = McpBudgetedCallLimits {
+            wire_limit: 64,
+            parse_charge_limit: 64,
+        };
+        let limits = McpCallLimits::for_tool(1024, Some(budget));
+        client.signal_state.install_limits(limits);
+
+        assert!(
+            futures::StreamExt::next(&mut stream).await.expect("event").is_err(),
+            "the same event shape now exceeds the current call's budget"
+        );
+        assert!(matches!(
+            signal.get(),
+            Some(TransportSignal::ResponseTooLarge { limit: 64 })
+        ));
     }
 
     /// Streaming-POST twin: a tiny `max_sse_event_size` must not clamp the
@@ -3347,7 +3391,7 @@ mod tests {
         );
         let response = sub_response(405, None, b"");
         let result = client()
-            .classify_get_stream_response(response, Some(body), 16 * 1024 * 1024, test_signal().into())
+            .classify_get_stream_response(response, Some(body), test_signal().into())
             .await;
         assert!(matches!(result, Err(StreamableHttpError::ServerDoesNotSupportSse)));
         assert!(
@@ -3360,7 +3404,7 @@ mod tests {
     async fn classify_get_stream_none_body_is_server_does_not_support_sse() {
         let response = sub_response(200, Some("text/event-stream"), b"");
         let result = client()
-            .classify_get_stream_response(response, None, 16 * 1024 * 1024, test_signal().into())
+            .classify_get_stream_response(response, None, test_signal().into())
             .await;
         assert!(
             matches!(result, Err(StreamableHttpError::ServerDoesNotSupportSse)),
@@ -3409,7 +3453,7 @@ mod tests {
             HeaderValue::from_static("Bearer realm=\"mcp\""),
         );
         let result = client()
-            .classify_get_stream_response(response, Some(body), 16 * 1024 * 1024, test_signal().into())
+            .classify_get_stream_response(response, Some(body), test_signal().into())
             .await;
         assert!(
             matches!(result, Err(StreamableHttpError::AuthRequired(_))),
@@ -3433,7 +3477,7 @@ mod tests {
             HeaderValue::from_static("Bearer scope=\"admin\""),
         );
         let result = client()
-            .classify_get_stream_response(response, Some(body), 16 * 1024 * 1024, test_signal().into())
+            .classify_get_stream_response(response, Some(body), test_signal().into())
             .await;
         assert!(
             matches!(result, Err(StreamableHttpError::InsufficientScope(_))),
@@ -3453,7 +3497,7 @@ mod tests {
         );
         let response = sub_response(401, None, b"");
         let result = client()
-            .classify_get_stream_response(response, Some(body), 16 * 1024 * 1024, test_signal().into())
+            .classify_get_stream_response(response, Some(body), test_signal().into())
             .await;
         assert!(
             matches!(result, Err(StreamableHttpError::ServerDoesNotSupportSse)),
@@ -3473,7 +3517,7 @@ mod tests {
         );
         let response = sub_response(405, None, b"");
         let result = client()
-            .classify_get_stream_response(response, Some(body), 16 * 1024 * 1024, test_signal().into())
+            .classify_get_stream_response(response, Some(body), test_signal().into())
             .await;
         assert!(
             matches!(result, Err(StreamableHttpError::ServerDoesNotSupportSse)),

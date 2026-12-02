@@ -56,6 +56,47 @@ impl From<Arc<OnceLock<TransportSignal>>> for SseSignalTarget {
     }
 }
 
+/// Byte and preparse ceilings one SSE stream enforces.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SseCaps {
+    /// Retained size of one SSE event.
+    per_event: usize,
+    /// Cumulative raw bytes across the stream.
+    operation: usize,
+    /// Structural preparse ceiling for each event's data, if budgeted.
+    parse_charge: Option<usize>,
+}
+
+impl SseCaps {
+    /// Ceilings for one stream.
+    pub(super) fn new(per_event: usize, operation: usize, parse_charge: Option<usize>) -> Self {
+        Self {
+            per_event,
+            operation,
+            parse_charge,
+        }
+    }
+}
+
+/// Where an SSE stream reads its ceilings.
+pub(super) enum SseLimits {
+    /// A POST response: ceilings fixed for its one exchange.
+    Fixed(SseCaps),
+    /// A session's standalone GET stream. It can outlive the call that opened
+    /// it, so it applies the ceilings of the session's current call.
+    Session(Arc<TransportSignalState>),
+}
+
+impl SseLimits {
+    /// The ceilings in force now.
+    fn current(&self) -> SseCaps {
+        match self {
+            Self::Fixed(caps) => *caps,
+            Self::Session(state) => state.get_stream_caps(),
+        }
+    }
+}
+
 /// Credential-safe failure surfaced from the SSE byte adapter.
 ///
 /// Every variant carries only sizes — never the URL, headers, or body — so it
@@ -193,8 +234,8 @@ struct ByteState {
     body: Box<dyn StreamingResponseBody>,
     /// Cumulative bytes emitted so far.
     emitted: usize,
-    /// Total operation-stream byte ceiling.
-    operation_cap: usize,
+    /// Source of the ceilings applied to each chunk.
+    limits: Arc<SseLimits>,
     /// Per-event size limiter.
     per_event: SseEventSizeLimiter,
     /// Out-of-band signal for recording `ResponseTooLarge`.
@@ -226,10 +267,6 @@ pub(super) fn sse_stream_from_body(
     clippy::too_many_arguments,
     reason = "adds one optional parse bound to the SSE adapter"
 )]
-#[expect(
-    clippy::too_many_lines,
-    reason = "two-budget byte-layer adapter is inherently sequential"
-)]
 pub(super) fn sse_stream_from_body_with_budget(
     body: Box<dyn StreamingResponseBody>,
     per_event_cap: usize,
@@ -238,13 +275,29 @@ pub(super) fn sse_stream_from_body_with_budget(
     signal: SseSignalTarget,
     parse_charge_limit: Option<usize>,
 ) -> BoxStream<'static, Result<Sse, SseError>> {
-    let effective_per_event = per_event_cap.min(max_sse_event_size);
+    let caps = SseCaps::new(per_event_cap.min(max_sse_event_size), operation_cap, parse_charge_limit);
+    sse_stream_from_body_with_limits(body, SseLimits::Fixed(caps), signal)
+}
+
+/// Adapt `body`, reading its ceilings from `limits` for every chunk and every
+/// completed event.
+#[expect(
+    clippy::too_many_lines,
+    reason = "two-budget byte-layer adapter is inherently sequential"
+)]
+pub(super) fn sse_stream_from_body_with_limits(
+    body: Box<dyn StreamingResponseBody>,
+    limits: SseLimits,
+    signal: SseSignalTarget,
+) -> BoxStream<'static, Result<Sse, SseError>> {
+    let limits = Arc::new(limits);
+    let parse_limits = Arc::clone(&limits);
     let parse_signal = signal.clone();
     let state = ByteState {
         body,
         emitted: 0,
-        operation_cap,
-        per_event: SseEventSizeLimiter::new(effective_per_event),
+        per_event: SseEventSizeLimiter::new(limits.current().per_event),
+        limits,
         signal,
     };
 
@@ -252,15 +305,20 @@ pub(super) fn sse_stream_from_body_with_budget(
         loop {
             match st.body.next_chunk().await {
                 Ok(Some(chunk)) => {
+                    // A session's GET stream outlives the call that opened it,
+                    // so read the ceilings in force now. The per-event bound
+                    // also covers an event already partly received.
+                    let caps = st.limits.current();
+                    st.per_event.max_size = caps.per_event;
                     // Reject before scanning the chunk for SSE lines. A single
                     // network chunk may contain several valid small events, so
                     // only the cumulative ceiling applies to its raw length.
                     let Some(total) = st
                         .emitted
                         .checked_add(chunk.len())
-                        .filter(|total| *total <= st.operation_cap)
+                        .filter(|total| *total <= caps.operation)
                     else {
-                        let limit = st.operation_cap;
+                        let limit = caps.operation;
                         st.signal.record(TransportSignal::ResponseTooLarge { limit });
                         return Err(SseByteStreamError::Ceiling { limit });
                     };
@@ -291,7 +349,7 @@ pub(super) fn sse_stream_from_body_with_budget(
 
     SseStream::from_bytes_stream(byte_stream)
         .map(move |event| {
-            if let (Some(limit), Ok(value)) = (parse_charge_limit, &event)
+            if let (Some(limit), Ok(value)) = (parse_limits.current().parse_charge, &event)
                 && let Some(data) = &value.data
                 && mcp_result_charge(data.as_bytes()).is_none_or(|charge| charge > limit)
             {

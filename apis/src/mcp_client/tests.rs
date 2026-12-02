@@ -2429,8 +2429,9 @@ async fn pool_drain_explicitly_closes_idle_server_session() {
     ct.cancel();
 }
 
-#[tokio::test]
-async fn budgeted_session_close_waits_for_delayed_delete_after_deadline() {
+/// Start an MCP server whose session DELETE completes 100 ms late, and return
+/// its URL, shutdown token, and a flag set once a DELETE has completed.
+async fn start_delayed_delete_server() -> (String, tokio_util::sync::CancellationToken, StdArc<AtomicUsize>) {
     let ct = tokio_util::sync::CancellationToken::new();
     let config = StreamableHttpServerConfig::default()
         .with_sse_keep_alive(None)
@@ -2466,14 +2467,14 @@ async fn budgeted_session_close_waits_for_delayed_delete_after_deadline() {
                 .await,
         );
     });
+    (url, ct, delete_completed)
+}
 
-    let limits = McpBudgetedCallLimits {
-        wire_limit: 4_096,
-        parse_charge_limit: 262_144,
-    };
+/// Open one budgeted tool session against `url`.
+async fn open_budgeted_session(url: &str, limits: McpBudgetedCallLimits) -> PooledSession {
     let callout = McpCallout::fabricated(true).unwrap();
-    let session = open_tool_session(
-        &url,
+    open_tool_session(
+        url,
         None,
         None,
         &[],
@@ -2483,16 +2484,50 @@ async fn budgeted_session_close_waits_for_delayed_delete_after_deadline() {
         TEST_MAX_RESULT_BYTES,
         Some(limits),
         &callout,
-        &parse_display_url(&url),
+        &parse_display_url(url),
     )
     .await
-    .unwrap();
-    close_fresh_session(session, tokio::time::Instant::now(), Some(limits)).await;
+    .unwrap()
+}
+
+/// Request-wide limits for the delayed-DELETE tests.
+const DELAYED_DELETE_LIMITS: McpBudgetedCallLimits = McpBudgetedCallLimits {
+    wire_limit: 4_096,
+    parse_charge_limit: 262_144,
+};
+
+#[tokio::test]
+async fn budgeted_session_close_waits_for_delayed_delete_after_deadline() {
+    let (url, ct, delete_completed) = start_delayed_delete_server().await;
+    let session = open_budgeted_session(&url, DELAYED_DELETE_LIMITS).await;
+    close_fresh_session(session, tokio::time::Instant::now(), Some(DELAYED_DELETE_LIMITS)).await;
     assert_eq!(
         delete_completed.load(Ordering::SeqCst),
         1,
         "the request cannot settle its callout reservation while rmcp still holds the transport"
     );
+    ct.cancel();
+}
+
+#[tokio::test]
+async fn budgeted_check_in_waits_for_a_rejected_sessions_delete() {
+    let (url, ct, delete_completed) = start_delayed_delete_server().await;
+    let pool = McpSessionPool::new();
+    let key = McpPoolKey::new(McpPoolNamespace::new(), "identity-shared".to_owned()).unwrap();
+    for _ in 0..MAX_IDLE_PER_KEY {
+        let idle = open_budgeted_session(&url, DELAYED_DELETE_LIMITS).await;
+        assert!(pool.checkin(key.clone(), idle).is_empty(), "the pool has a free slot");
+    }
+
+    let session = open_budgeted_session(&url, DELAYED_DELETE_LIMITS).await;
+    check_in_session(&pool, &key, session, Some(DELAYED_DELETE_LIMITS)).await;
+
+    assert_eq!(
+        delete_completed.load(Ordering::SeqCst),
+        1,
+        "a budgeted call returns only after the session the full pool turned away is closed"
+    );
+    pool.drain().await;
     ct.cancel();
 }
 
