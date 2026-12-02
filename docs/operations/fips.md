@@ -203,8 +203,8 @@ a SCRAM challenge (details in [The FIPS host run](../developing/fips.md#the-fips
 drives raw TLS probes against its listener (approved algorithms negotiated,
 ChaCha20-only and X25519-only clients refused), and checks the startup line.
 
-The CI `FIPS` workflow runs all four on a RHEL 9 runner in FIPS mode for every
-change. A release requires a recorded green `fips-host` run for the exact
+The CI `FIPS` workflow runs all four on a RHEL 9 runner in FIPS mode. A
+release requires a recorded green `fips-host` run for the exact
 commit being released, and the release workflow attests and probes the exact
 pushed image, pulled back by digest, on the release run itself. See
 [The runner job](../developing/fips.md#the-runner-job).

@@ -855,45 +855,50 @@ surfaces:
         evidence: apis/src/bedrock/converse/request.rs:141-146; apis/src/bedrock/converse/request.rs:217
       streaming:
         status: translated
-        evidence: apis/src/bedrock/converse/response.rs:315-340; apis/src/bedrock/converse/response.rs:346-510
+        evidence: apis/src/bedrock/converse/response.rs:369-401; apis/src/bedrock/converse/response.rs:404-620
       streaming-terminal-events:
         status: translated
         note: >-
           [DONE] is appended only on a clean end of stream; truncation and
           decode failures become in-band SSE error frames instead.
-        evidence: apis/src/bedrock/converse/mod.rs:414-434
+        evidence: apis/src/bedrock/converse/mod.rs:414-442
       upstream-error-midstream:
         status: translated
         note: >-
           Exception and truncated frames become an in-band SSE error frame
           with a typed code and no [DONE].
-        evidence: apis/src/bedrock/converse/mod.rs:414-430; apis/src/bedrock/converse/mod.rs:453-509; apis/src/bedrock/converse/response.rs:543-601
+        evidence: apis/src/bedrock/converse/mod.rs:414-438; apis/src/bedrock/converse/mod.rs:461-519; apis/src/bedrock/converse/response.rs:622-661
       content-filter-signal:
         status: translated
         note: >-
           content_filtered and guardrail_intervened both map to
           content_filter. An unknown stopReason fails the response instead of
           defaulting to stop.
-        evidence: apis/src/bedrock/converse/response.rs:70-95; apis/src/bedrock/converse/response.rs:122-127
+        evidence: apis/src/bedrock/converse/response.rs:67-104; apis/src/bedrock/converse/response.rs:134-140
       usage-accounting:
         status: translated-lossy
         note: Missing token fields default to 0 rather than erroring.
-        evidence: apis/src/bedrock/converse/response.rs:250-269
+        evidence: apis/src/bedrock/converse/response.rs:310-330
       cache-accounting:
         status: dropped
         note: cacheReadInputTokens and cacheWriteInputTokens are discarded.
         blocker: https://github.com/praxis-proxy/ai/issues/2054
-        evidence: apis/src/bedrock/converse/response.rs:250-269
+        evidence: apis/src/bedrock/converse/response.rs:310-330
       reasoning-content:
-        status: dropped
+        status: translated-lossy
         note: >-
-          Finite single-member object reasoningContent and streaming object
-          reasoningContent are omitted while adjacent answer text is preserved;
-          finite empty or multi-member reasoning unions are rejected. Streaming
-          citation, toolResult and image deltas take the same path and vanish
-          silently.
-        blocker: https://github.com/praxis-proxy/ai/issues/2055
-        evidence: apis/src/bedrock/converse/response.rs:162-222; apis/src/bedrock/converse/response.rs:470-477
+          Reasoning text is surfaced in the vLLM `reasoning` field on both the
+          finite message and streaming deltas. Lossy because reasoning
+          signatures and redactedContent have no Chat Completions field and are
+          omitted, so extended-thinking tool loops cannot be replayed to
+          Bedrock. Malformed or unknown reasoningContent variants are rejected.
+          Citation, toolResult and image content is rejected on both paths.
+          A finite rejection returns HTTP 500 only when it fails before the
+          upstream success headers reach the client; otherwise the proxy
+          aborts the body and the client sees a connection error or an
+          incomplete HTTP 200. A streaming rejection ends with an in-band error
+          frame, and no later frame or [DONE] follows it.
+        evidence: apis/src/bedrock/converse/response.rs:150-158; apis/src/bedrock/converse/response.rs:177-283; apis/src/bedrock/converse/response.rs:473-562; apis/src/bedrock/converse/mod.rs:401-422; apis/src/bedrock/converse/mod.rs:377-398
       request-reasoning-cache-controls:
         status: rejected
         note: >-
@@ -937,9 +942,11 @@ cross_surface_gaps:
   - id: reasoning-and-cache-tokens-vanish
     affects: [anthropic-messages-to-chat-completions, chat-completions-to-bedrock-converse]
     summary: >-
-      The Anthropic and Bedrock translations can silently discard reasoning
-      content. Bedrock drops both cache-token counters, and Anthropic maps
-      cache reads while omitting the cache-write counter.
+      Both translations surface reasoning text, but neither carries a
+      replayable reasoning signature, so extended-thinking tool loops cannot
+      continue against the native provider API. Bedrock drops both
+      cache-token counters, and Anthropic maps cache reads while omitting the
+      cache-write counter.
     blocker: https://github.com/praxis-proxy/ai/issues/2058
 
   - id: oversized-body-generic-413

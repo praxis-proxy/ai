@@ -218,6 +218,11 @@ impl EventStreamDecoder {
         self.buf.is_empty()
     }
 
+    /// Drop any buffered partial frame and release its allocation.
+    pub(crate) fn clear(&mut self) {
+        self.buf = BytesMut::new();
+    }
+
     /// Append raw bytes to the internal buffer.
     ///
     /// This is cheap — `BytesMut` never copies if capacity is available.
