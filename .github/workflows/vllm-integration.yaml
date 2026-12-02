@@ -550,11 +550,11 @@ jobs:
           tool-call-parser: ""
           reasoning-parser: ""
           max-model-len: "2048"
-          # --enforce-eager skips the torch.compile warmup. Compiling on the
-          # 4-vCPU hosted runner kept the worker busy past the engine core's
-          # shared-memory broadcast timeout, and the container exited before it
-          # served a request.
-          extra-args: --revision c1899de289a04d12100db370d81485cdf75e47ca --dtype float32 --enforce-eager
+          # No --enforce-eager here: the compiled kernels are what keep the
+          # Decisions test inside its 60s client timeout, and eager mode moved
+          # that cost into the first request. Start-up robustness comes from the
+          # larger shared memory segment and the merge queue retry below.
+          extra-args: --revision c1899de289a04d12100db370d81485cdf75e47ca --dtype float32
 
       - name: Wait for vLLM
         id: wait-vllm
@@ -578,7 +578,7 @@ jobs:
           tool-call-parser: ""
           reasoning-parser: ""
           max-model-len: "2048"
-          extra-args: --revision c1899de289a04d12100db370d81485cdf75e47ca --dtype float32 --enforce-eager
+          extra-args: --revision c1899de289a04d12100db370d81485cdf75e47ca --dtype float32
 
       - name: Wait for vLLM after the merge queue retry
         id: wait-vllm-retry
