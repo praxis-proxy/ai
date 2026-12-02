@@ -198,6 +198,19 @@ impl DirectCaller {
     }
 }
 
+/// Derive Anthropic non-cached input tokens from Chat Completions counts.
+///
+/// Anthropic's `input_tokens` excludes cached tokens (they are reported
+/// separately via `cache_read_input_tokens`), whereas Chat Completions'
+/// `prompt_tokens` includes them. The subtraction saturates so a cache count
+/// larger than the prompt count cannot underflow.
+pub(crate) fn non_cached_input_tokens(prompt_tokens: Option<u64>, cache_read: Option<u64>) -> Option<u64> {
+    prompt_tokens.map(|pt| match cache_read {
+        Some(cached) => pt.saturating_sub(cached),
+        None => pt,
+    })
+}
+
 /// Complete Anthropic Messages usage object.
 #[derive(Serialize)]
 pub(crate) struct MessageUsage {
