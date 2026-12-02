@@ -1235,6 +1235,7 @@ mod tests {
                 vec!["chat_completions_to_bedrock_converse"],
                 vec!["chat_completions_to_bedrock_converse"],
                 vec!["chat_completions_to_bedrock_converse"],
+                vec!["chat_completions_to_bedrock_converse"],
                 vec!["messages_to_chat_completions"],
                 vec!["messages_to_chat_completions"],
                 vec!["messages_to_chat_completions"],
@@ -1352,6 +1353,7 @@ mod tests {
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
                 CoverageStatus::LiveCovered,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
@@ -1459,7 +1461,7 @@ mod tests {
                 CoverageStatus::SyntheticOnly,
             ]
         );
-        assert_eq!(report.features_total, 108, "manifest feature inventory count");
+        assert_eq!(report.features_total, 109, "manifest feature inventory count");
         assert_eq!(report.scenarios_total, 83, "manifest scenario inventory count");
         assert_eq!(report.recordings_total, 88, "manifest recording inventory count");
         assert_eq!(
@@ -1550,7 +1552,7 @@ mod tests {
                 "vertex/thought-usage",
             ]
         );
-        assert_eq!(manifest.features.len(), 108, "manifest must declare every feature");
+        assert_eq!(manifest.features.len(), 109, "manifest must declare every feature");
         assert_eq!(manifest.version, 1);
         assert_eq!(
             manifest
@@ -1569,6 +1571,10 @@ mod tests {
                 ),
                 (
                     &"bedrock.converse.response.reasoning".to_owned(),
+                    &vec!["bedrock/basic-nonstream".to_owned()]
+                ),
+                (
+                    &"bedrock.converse.streaming.reasoning".to_owned(),
                     &vec!["bedrock/basic-nonstream".to_owned()]
                 ),
                 (
