@@ -540,18 +540,15 @@ surfaces:
         blocker: https://github.com/praxis-proxy/ai/issues/2048
         evidence: apis/src/openai/responses/rehydrate/mod.rs:1415-1433; apis/src/openai/responses/mod.rs:738-770; apis/src/openai/responses/rehydrate/mod.rs:1498-1501
       unsupported-operations:
-        status: dropped
+        status: translated
         note: >-
-          The GET /v1/responses WebSocket upgrade is positively classified as
-          Responses traffic, and POST /v1/responses/compact is too unless
-          openai_responses_compact is in the chain to answer it locally. The
-          translator passes anything that is not POST /v1/responses through
-          untouched, so both reach a Chat-Completions-only backend verbatim. No
-          guard says "this Responses operation has no Chat Completions
-          translation". Accounts for 9 of the 10 templates the OpenResponses
-          manifest marks inapplicable.
-        blocker: https://github.com/praxis-proxy/ai/issues/2049
-        evidence: apis/src/classifier/mod.rs:116-118; apis/src/openai/responses/responses_to_chat_completions/mod.rs:853-856; apis/src/openai/responses/routes/mod.rs:200-208; apis/src/openai/responses/routes/mod.rs:256-264; apis/src/openai/responses/compact/mod.rs:415-599
+          The translator rejects any Responses operation classified by
+          ai_operation that is not createResponse, returning a 400 with an
+          OpenAI-shaped error naming the operation. WebSocket upgrades, compact
+          (without openai_responses_compact), count-input-tokens, and resource
+          endpoints are all rejected on translated routes. Native passthrough
+          routes are unaffected.
+        evidence: apis/src/openai/responses/responses_to_chat_completions/mod.rs
       error-envelope:
         status: translated-lossy
         note: >-
