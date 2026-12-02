@@ -631,7 +631,7 @@ model name.
 OpenCode 1.x and 2.x ship as different npm packages (`opencode-ai` for 1.x,
 `@opencode/cli` for 2.x) with different configuration schemas, so a 1.x
 configuration does not carry over. Check with `opencode --version`: 1.x prints a bare version such as `1.19.6`, and 2.x
-prints `opencode v2.1.2`.
+prints `opencode v2.4.3`.
 
 Both use the native Claude configuration from section 2, which forwards
 `/v1/chat/completions` to vLLM and authenticates clients with Basic auth
@@ -942,9 +942,9 @@ the token wherever `baseURL` points.
 
 ## 6. Connect pi
 
-These steps are verified against pi 1.5.2. Install that version from the
-[upstream release](https://github.com/earendil-works/pi/releases/tag/v1.5.2),
-or with `npm install -g @earendil-works/pi-coding-agent@1.5.2` (Node 22.19 or
+These steps are verified against pi 1.7.0. Install that version from the
+[upstream release](https://github.com/earendil-works/pi/releases/tag/v1.7.0),
+or with `npm install -g @earendil-works/pi-coding-agent@1.7.0` (Node 22.19 or
 later), and check it with `pi --version`.
 
 pi reaches custom endpoints through providers in `~/.pi/agent/models.json`.
@@ -989,7 +989,7 @@ Then launch pi from that shell. pi does not need `VLLM_API_KEY`:
 pi --model "praxis/$VLLM_MODEL"
 ```
 
-Notes on this configuration, verified against pi 1.5.2:
+Notes on this configuration, verified against pi 1.7.0:
 
 - **`apiKey` is a placeholder, but it must be set.** Without it, pi reports
   `No API key found for praxis.` and sends nothing. The configured
