@@ -7,7 +7,7 @@ use http::StatusCode;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use crate::anthropic::wire::{self, ContentBlock, MessageResponse, MessageUsage};
+use crate::anthropic::wire::{self, ContentBlock, MessageResponse, MessageUsage, non_cached_input_tokens};
 
 // -----------------------------------------------------------------------------
 // Constants
@@ -331,10 +331,7 @@ fn build_usage(obj: &Map<String, Value>) -> MessageUsage {
         .and_then(|d| d.get("cached_tokens"))
         .and_then(Value::as_u64);
 
-    let input_tokens = match cache_read {
-        Some(cached) => prompt_tokens.saturating_sub(cached),
-        None => prompt_tokens,
-    };
+    let input_tokens = non_cached_input_tokens(Some(prompt_tokens), cache_read).unwrap_or(0);
 
     MessageUsage::new(input_tokens, output_tokens, cache_read)
 }
