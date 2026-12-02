@@ -186,7 +186,7 @@ impl HttpFilter for McpFilter {
             },
         };
 
-        let mcp_envelope = extract_mcp_envelope(&parsed.value, &parsed.method, &ctx.request.headers);
+        let mut mcp_envelope = extract_mcp_envelope(&parsed.value, &parsed.method, &ctx.request.headers);
 
         // ── MCP metrics (request phase) ──
         // Recorded before selector/header validation so rejected requests
