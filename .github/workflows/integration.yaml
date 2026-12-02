@@ -1072,6 +1072,7 @@ jobs:
 
             # `pi::` also matches `examples::vllm_agentic_api::`, so skip the
             # examples tree; it runs in test-integration.
+            # The gateway fixture reads CARGO_PKG_NAME for its dummy upstream credential.
             setpriv \
               --reuid="$runner_uid" \
               --regid="$runner_gid" \
@@ -1080,6 +1081,7 @@ jobs:
                 HOME="$runner_home" \
                 PATH="$runner_path" \
                 PRAXIS_TEST_PI_BIN="$pi_bin" \
+                CARGO_PKG_NAME=praxis-tests-integration \
                 "$suite_bin" pi:: --skip examples:: --nocapture
           ' bash \
             "$runner_uid" \
