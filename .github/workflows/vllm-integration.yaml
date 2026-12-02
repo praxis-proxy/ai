@@ -1113,7 +1113,10 @@ jobs:
           # The child enters the network namespace via `ip netns exec`, which
           # needs CAP_NET_ADMIN, so the test binary runs under sudo. Only the
           # native acceptance test runs, exactly once, with no retry.
-          sudo --preserve-env=PRAXIS_TEST_CLAUDE_CODE_BIN,PRAXIS_TEST_VLLM_BASE_URL,PRAXIS_TEST_VLLM_MODEL,VLLM_API_KEY,PRAXIS_TEST_CLAUDE_CODE_NETNS,PRAXIS_TEST_LISTEN_ADDRESS,PRAXIS_TEST_CLAUDE_CODE_REQUIRE_LIVE,PRAXIS_TEST_REQUIRE_EGRESS_ISOLATION \
+          PRAXIS_TEST_CLAUDE_CODE_EVIDENCE="$(mktemp -d "$RUNNER_TEMP/claude-native-edits-evidence.XXXXXX")/evidence.json"
+          export PRAXIS_TEST_CLAUDE_CODE_EVIDENCE
+          echo "CLAUDE_NATIVE_EDITS_EVIDENCE=$PRAXIS_TEST_CLAUDE_CODE_EVIDENCE" >> "$GITHUB_ENV"
+          sudo --preserve-env=PRAXIS_TEST_CLAUDE_CODE_EVIDENCE,PRAXIS_TEST_CLAUDE_CODE_BIN,PRAXIS_TEST_VLLM_BASE_URL,PRAXIS_TEST_VLLM_MODEL,VLLM_API_KEY,PRAXIS_TEST_CLAUDE_CODE_NETNS,PRAXIS_TEST_LISTEN_ADDRESS,PRAXIS_TEST_CLAUDE_CODE_REQUIRE_LIVE,PRAXIS_TEST_REQUIRE_EGRESS_ISOLATION \
             "$TEST_BIN" \
             claude_code_vllm::pinned_claude_code_drives_native_vllm_through_full_flow \
             --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/acceptance-native.log"
@@ -1135,7 +1138,10 @@ jobs:
           # after the native test so the two never contend for the runner. This
           # path routes through anthropic_messages_to_chat_completions to vLLM's
           # /v1/chat/completions surface. Runs once, no retry.
-          sudo --preserve-env=PRAXIS_TEST_CLAUDE_CODE_BIN,PRAXIS_TEST_VLLM_BASE_URL,PRAXIS_TEST_VLLM_MODEL,VLLM_API_KEY,PRAXIS_TEST_CLAUDE_CODE_NETNS,PRAXIS_TEST_LISTEN_ADDRESS,PRAXIS_TEST_CLAUDE_CODE_REQUIRE_LIVE,PRAXIS_TEST_REQUIRE_EGRESS_ISOLATION \
+          PRAXIS_TEST_CLAUDE_CODE_EVIDENCE="$(mktemp -d "$RUNNER_TEMP/claude-translated-edits-evidence.XXXXXX")/evidence.json"
+          export PRAXIS_TEST_CLAUDE_CODE_EVIDENCE
+          echo "CLAUDE_TRANSLATED_EDITS_EVIDENCE=$PRAXIS_TEST_CLAUDE_CODE_EVIDENCE" >> "$GITHUB_ENV"
+          sudo --preserve-env=PRAXIS_TEST_CLAUDE_CODE_EVIDENCE,PRAXIS_TEST_CLAUDE_CODE_BIN,PRAXIS_TEST_VLLM_BASE_URL,PRAXIS_TEST_VLLM_MODEL,VLLM_API_KEY,PRAXIS_TEST_CLAUDE_CODE_NETNS,PRAXIS_TEST_LISTEN_ADDRESS,PRAXIS_TEST_CLAUDE_CODE_REQUIRE_LIVE,PRAXIS_TEST_REQUIRE_EGRESS_ISOLATION \
             "$TEST_BIN" \
             claude_code_vllm::pinned_claude_code_drives_transformed_vllm_through_full_flow \
             --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/acceptance-transformed.log"
@@ -1156,7 +1162,10 @@ jobs:
           # No tools are preapproved in this scenario. Claude Code must issue
           # its client-side classifier requests through Praxis before Edit and
           # Bash can complete; the Rust harness pins AUTO_MODE_SERVER=0.
-          sudo --preserve-env=PRAXIS_TEST_CLAUDE_CODE_BIN,PRAXIS_TEST_VLLM_BASE_URL,PRAXIS_TEST_VLLM_MODEL,VLLM_API_KEY,PRAXIS_TEST_CLAUDE_CODE_NETNS,PRAXIS_TEST_LISTEN_ADDRESS,PRAXIS_TEST_CLAUDE_CODE_REQUIRE_LIVE,PRAXIS_TEST_REQUIRE_EGRESS_ISOLATION \
+          PRAXIS_TEST_CLAUDE_CODE_EVIDENCE="$(mktemp -d "$RUNNER_TEMP/claude-native-auto-evidence.XXXXXX")/evidence.json"
+          export PRAXIS_TEST_CLAUDE_CODE_EVIDENCE
+          echo "CLAUDE_NATIVE_AUTO_EVIDENCE=$PRAXIS_TEST_CLAUDE_CODE_EVIDENCE" >> "$GITHUB_ENV"
+          sudo --preserve-env=PRAXIS_TEST_CLAUDE_CODE_EVIDENCE,PRAXIS_TEST_CLAUDE_CODE_BIN,PRAXIS_TEST_VLLM_BASE_URL,PRAXIS_TEST_VLLM_MODEL,VLLM_API_KEY,PRAXIS_TEST_CLAUDE_CODE_NETNS,PRAXIS_TEST_LISTEN_ADDRESS,PRAXIS_TEST_CLAUDE_CODE_REQUIRE_LIVE,PRAXIS_TEST_REQUIRE_EGRESS_ISOLATION \
             "$TEST_BIN" \
             claude_code_vllm::pinned_claude_code_auto_mode_drives_native_vllm_through_full_flow \
             --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/acceptance-auto-native.log"
@@ -1176,7 +1185,10 @@ jobs:
           set -uo pipefail
           # The same client-classified auto-mode flow, with Praxis translating
           # every inference request to vLLM's Chat Completions surface.
-          sudo --preserve-env=PRAXIS_TEST_CLAUDE_CODE_BIN,PRAXIS_TEST_VLLM_BASE_URL,PRAXIS_TEST_VLLM_MODEL,VLLM_API_KEY,PRAXIS_TEST_CLAUDE_CODE_NETNS,PRAXIS_TEST_LISTEN_ADDRESS,PRAXIS_TEST_CLAUDE_CODE_REQUIRE_LIVE,PRAXIS_TEST_REQUIRE_EGRESS_ISOLATION \
+          PRAXIS_TEST_CLAUDE_CODE_EVIDENCE="$(mktemp -d "$RUNNER_TEMP/claude-translated-auto-evidence.XXXXXX")/evidence.json"
+          export PRAXIS_TEST_CLAUDE_CODE_EVIDENCE
+          echo "CLAUDE_TRANSLATED_AUTO_EVIDENCE=$PRAXIS_TEST_CLAUDE_CODE_EVIDENCE" >> "$GITHUB_ENV"
+          sudo --preserve-env=PRAXIS_TEST_CLAUDE_CODE_EVIDENCE,PRAXIS_TEST_CLAUDE_CODE_BIN,PRAXIS_TEST_VLLM_BASE_URL,PRAXIS_TEST_VLLM_MODEL,VLLM_API_KEY,PRAXIS_TEST_CLAUDE_CODE_NETNS,PRAXIS_TEST_LISTEN_ADDRESS,PRAXIS_TEST_CLAUDE_CODE_REQUIRE_LIVE,PRAXIS_TEST_REQUIRE_EGRESS_ISOLATION \
             "$TEST_BIN" \
             claude_code_vllm::pinned_claude_code_auto_mode_drives_transformed_vllm_through_full_flow \
             --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/acceptance-auto-transformed.log"
@@ -1202,7 +1214,10 @@ jobs:
           # model with a parser for another family, or with thinking on, turns
           # it red. Shares the same vLLM container and namespace, sequentially
           # after the four acceptance runs. Runs once, no retry.
-          sudo --preserve-env=PRAXIS_TEST_CLAUDE_CODE_BIN,PRAXIS_TEST_VLLM_BASE_URL,PRAXIS_TEST_VLLM_MODEL,VLLM_API_KEY,PRAXIS_TEST_CLAUDE_CODE_NETNS,PRAXIS_TEST_LISTEN_ADDRESS,PRAXIS_TEST_CLAUDE_CODE_REQUIRE_LIVE,PRAXIS_TEST_REQUIRE_EGRESS_ISOLATION \
+          PRAXIS_TEST_CLAUDE_CODE_EVIDENCE="$(mktemp -d "$RUNNER_TEMP/claude-planning-evidence.XXXXXX")/evidence.json"
+          export PRAXIS_TEST_CLAUDE_CODE_EVIDENCE
+          echo "CLAUDE_PLANNING_EVIDENCE=$PRAXIS_TEST_CLAUDE_CODE_EVIDENCE" >> "$GITHUB_ENV"
+          sudo --preserve-env=PRAXIS_TEST_CLAUDE_CODE_EVIDENCE,PRAXIS_TEST_CLAUDE_CODE_BIN,PRAXIS_TEST_VLLM_BASE_URL,PRAXIS_TEST_VLLM_MODEL,VLLM_API_KEY,PRAXIS_TEST_CLAUDE_CODE_NETNS,PRAXIS_TEST_LISTEN_ADDRESS,PRAXIS_TEST_CLAUDE_CODE_REQUIRE_LIVE,PRAXIS_TEST_REQUIRE_EGRESS_ISOLATION \
             "$TEST_BIN" \
             claude_code_vllm::pinned_claude_code_planning_turn_converges_without_reasoning_leakage_on_native_vllm \
             --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/acceptance-planning.log"
@@ -1236,7 +1251,10 @@ jobs:
           # egress isolation is unaffected. Shares the same vLLM container and
           # namespace, sequentially after the other acceptance runs. Runs once, no
           # retry.
-          sudo --preserve-env=PRAXIS_TEST_CLAUDE_CODE_BIN,PRAXIS_TEST_VLLM_BASE_URL,PRAXIS_TEST_VLLM_MODEL,VLLM_API_KEY,PRAXIS_TEST_CLAUDE_CODE_NETNS,PRAXIS_TEST_LISTEN_ADDRESS,PRAXIS_TEST_CLAUDE_CODE_REQUIRE_LIVE,PRAXIS_TEST_REQUIRE_EGRESS_ISOLATION,TAVILY_API_KEY,PRAXIS_TEST_REQUIRE_LIVE_WEB_SEARCH \
+          PRAXIS_TEST_CLAUDE_CODE_EVIDENCE="$(mktemp -d "$RUNNER_TEMP/claude-web-search-evidence.XXXXXX")/evidence.json"
+          export PRAXIS_TEST_CLAUDE_CODE_EVIDENCE
+          echo "CLAUDE_WEB_SEARCH_EVIDENCE=$PRAXIS_TEST_CLAUDE_CODE_EVIDENCE" >> "$GITHUB_ENV"
+          sudo --preserve-env=PRAXIS_TEST_CLAUDE_CODE_EVIDENCE,PRAXIS_TEST_CLAUDE_CODE_BIN,PRAXIS_TEST_VLLM_BASE_URL,PRAXIS_TEST_VLLM_MODEL,VLLM_API_KEY,PRAXIS_TEST_CLAUDE_CODE_NETNS,PRAXIS_TEST_LISTEN_ADDRESS,PRAXIS_TEST_CLAUDE_CODE_REQUIRE_LIVE,PRAXIS_TEST_REQUIRE_EGRESS_ISOLATION,TAVILY_API_KEY,PRAXIS_TEST_REQUIRE_LIVE_WEB_SEARCH \
             "$TEST_BIN" \
             claude_code_vllm::pinned_claude_code_resolves_server_side_web_search_through_tavily \
             --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/acceptance-web-search.log"
@@ -1262,7 +1280,10 @@ jobs:
           # every post-compaction request traverse ANTHROPIC_BASE_URL; the egress
           # namespace guarantees Praxis is the client's only route. Runs once, no
           # retry.
-          sudo --preserve-env=PRAXIS_TEST_CLAUDE_CODE_BIN,PRAXIS_TEST_VLLM_BASE_URL,PRAXIS_TEST_VLLM_MODEL,VLLM_API_KEY,PRAXIS_TEST_CLAUDE_CODE_NETNS,PRAXIS_TEST_LISTEN_ADDRESS,PRAXIS_TEST_CLAUDE_CODE_REQUIRE_LIVE,PRAXIS_TEST_REQUIRE_EGRESS_ISOLATION \
+          PRAXIS_TEST_CLAUDE_CODE_EVIDENCE="$(mktemp -d "$RUNNER_TEMP/claude-compaction-evidence.XXXXXX")/evidence.json"
+          export PRAXIS_TEST_CLAUDE_CODE_EVIDENCE
+          echo "CLAUDE_COMPACTION_EVIDENCE=$PRAXIS_TEST_CLAUDE_CODE_EVIDENCE" >> "$GITHUB_ENV"
+          sudo --preserve-env=PRAXIS_TEST_CLAUDE_CODE_EVIDENCE,PRAXIS_TEST_CLAUDE_CODE_BIN,PRAXIS_TEST_VLLM_BASE_URL,PRAXIS_TEST_VLLM_MODEL,VLLM_API_KEY,PRAXIS_TEST_CLAUDE_CODE_NETNS,PRAXIS_TEST_LISTEN_ADDRESS,PRAXIS_TEST_CLAUDE_CODE_REQUIRE_LIVE,PRAXIS_TEST_REQUIRE_EGRESS_ISOLATION \
             "$TEST_BIN" \
             claude_code_vllm::pinned_claude_code_compaction_crosses_context_window_on_native_vllm \
             --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/acceptance-compaction.log"
@@ -1416,13 +1437,16 @@ jobs:
           ANTHROPIC_MCP_CONNECTOR: ${{ steps.anthropic_mcp_connector.outcome }}
           ANTHROPIC_CREDENTIALED_WEB_SEARCH: ${{ steps.anthropic_credentialed_web_search.outcome }}
           SELECTED_ANTHROPIC_OPENAI_CHAT: ${{ steps.selected_anthropic_openai_chat.outcome }}
+          # The baked vLLM image this lane served, as prepare-vllm-gpu-image
+          # recorded it; absent when the job failed before preparing it.
+          CLAUDE_IMAGE_RECORD: ${{ runner.temp }}/claude-vllm-image.json
         run: |
+          python3 .github/scripts/vllm_qualification.py capture-claude --output "$RUNNER_TEMP/claude-acceptance.json"
           python3 - "$RUNNER_TEMP/claude-acceptance.json" <<'PY'
-          import json, os, pathlib, subprocess, sys
-          names = ("CLAUDE_NATIVE_EDITS", "CLAUDE_TRANSLATED_EDITS", "CLAUDE_NATIVE_AUTO",
-                   "CLAUDE_TRANSLATED_AUTO", "CLAUDE_PLANNING", "CLAUDE_WEB_SEARCH",
-                   "CLAUDE_COMPACTION",
-                   "ANTHROPIC_MESSAGES", "ANTHROPIC_STUBBED_WEB_SEARCH",
+          import json, os, pathlib, sys
+          output = pathlib.Path(sys.argv[1])
+          data = json.loads(output.read_text())
+          names = ("ANTHROPIC_MESSAGES", "ANTHROPIC_STUBBED_WEB_SEARCH",
                    "ANTHROPIC_MCP_CONNECTOR",
                    "ANTHROPIC_CREDENTIALED_WEB_SEARCH",
                    "SELECTED_ANTHROPIC_OPENAI_CHAT")
@@ -1437,18 +1461,8 @@ jobs:
               path = pathlib.Path(os.environ["RUNNER_TEMP"]) / filename
               if path.exists():
                   next(item for item in cases if item["id"] == case)["pytest"] = json.loads(path.read_text())
-          data = {
-              "run_id": int(os.environ["GITHUB_RUN_ID"]),
-              "attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]),
-              "checkout_sha": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
-              "cases": cases,
-          }
-          # The baked vLLM image this lane served, as prepare-vllm-gpu-image
-          # recorded it; absent when the job failed before preparing it.
-          image_record = pathlib.Path(os.environ["RUNNER_TEMP"]) / "claude-vllm-image.json"
-          if image_record.exists():
-              data["backend"] = json.loads(image_record.read_text())
-          pathlib.Path(sys.argv[1]).write_text(json.dumps(data, indent=2) + "\n")
+          data["cases"] += cases
+          output.write_text(json.dumps(data, indent=2) + "\n")
           PY
 
       - name: Upload Claude and Anthropic acceptance results

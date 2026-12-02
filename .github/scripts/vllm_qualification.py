@@ -267,6 +267,39 @@ def capture_codex(output):
                         "attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]), "checkout_sha": sha, "cases": cases})
 
 
+CLAUDE_SCENARIOS = ("CLAUDE_NATIVE_EDITS", "CLAUDE_TRANSLATED_EDITS", "CLAUDE_NATIVE_AUTO",
+                    "CLAUDE_TRANSLATED_AUTO", "CLAUDE_PLANNING", "CLAUDE_WEB_SEARCH", "CLAUDE_COMPACTION")
+
+
+def flag_value(flags, name):
+    values = flags.split()
+    return next((values[index + 1] for index, value in enumerate(values[:-1]) if value == name), None)
+
+
+def capture_claude(output):
+    """Write Claude Code step statuses, enriching test evidence with the lane's backend."""
+    sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    image = read_json(os.environ.get("CLAUDE_IMAGE_RECORD"))
+    image = image if isinstance(image, dict) else {}
+    flags = os.environ.get("VLLM_FLAGS") or ""
+    cases = []
+    for name in CLAUDE_SCENARIOS:
+        case = {"id": name.lower(), "status": os.environ.get(name) or "unexecuted"}
+        evidence = read_json(os.environ.get(name + "_EVIDENCE"))
+        if isinstance(evidence, dict):
+            evidence.update(checkpoint=image.get("model"), resolved_revision=image.get("model_revision"),
+                            served_model=os.environ.get("VLLM_SERVED_MODEL"), image=image.get("image_tag"),
+                            tool_parser=flag_value(flags, "--tool-call-parser"),
+                            reasoning_parser=flag_value(flags, "--reasoning-parser"))
+            case["capabilities"] = evidence
+        cases.append(case)
+    data = {"run_id": int(os.environ["GITHUB_RUN_ID"]),
+            "attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]), "checkout_sha": sha, "cases": cases}
+    if image:
+        data["backend"] = image
+    write_json(output, data)
+
+
 def acceptance(path, job_result, run_id, attempt, sha, scope):
     raw = read_json(path)
     if (not isinstance(raw, dict) or raw.get("run_id") != run_id
@@ -701,6 +734,7 @@ def main():
     cap.add_argument("--setup", choices=("passed", "failed"), required=True)
     cap.add_argument("--output", required=True)
     sub.add_parser("capture-codex").add_argument("--output", required=True)
+    sub.add_parser("capture-claude").add_argument("--output", required=True)
     fin = sub.add_parser("finish")
     fin.add_argument("--raw", required=True)
     fin.add_argument("--requested", choices=("true", "false"), required=True)
@@ -726,6 +760,8 @@ def main():
         capture(args)
     elif args.command == "capture-codex":
         capture_codex(args.output)
+    elif args.command == "capture-claude":
+        capture_claude(args.output)
     elif args.command == "finish":
         report = finish(args.raw, args.requested == "true", args.start_result, args.suite_result,
                         args.claude_result, args.codex_result, int(args.run_id), int(args.attempt), args.url, args.sha,

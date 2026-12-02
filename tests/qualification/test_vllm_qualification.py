@@ -103,6 +103,41 @@ class QualificationTest(unittest.TestCase):
             suite = qualification.acceptance(output, "failure", 17, 2, "abcd", "Codex")
             self.assertEqual(suite["cases"][0], {"id": "codex_native", "status": "failure"})
 
+    def test_claude_capture_adds_lane_backend_to_each_scenario(self):
+        with tempfile.TemporaryDirectory() as directory:
+            evidence = Path(directory, "native.json")
+            evidence.write_text(json.dumps({"client_version": "2.1.332", "gateway_filters": ["basic_auth"],
+                                            "outcomes": [["verified coding task", "passed"]]}))
+            invalid = Path(directory, "invalid.json")
+            invalid.write_text("[]")
+            image = Path(directory, "image.json")
+            image.write_text(json.dumps({"image_tag": "registry/image:tag", "model": "Qwen/Qwen3-8B",
+                                         "model_revision": None}))
+            output = Path(directory, "acceptance.json")
+            env = {"GITHUB_RUN_ID": "17", "GITHUB_RUN_ATTEMPT": "2", "CLAUDE_IMAGE_RECORD": str(image),
+                   "VLLM_SERVED_MODEL": "qwen3-8b",
+                   "VLLM_FLAGS": "--model /opt/m --tool-call-parser hermes --reasoning-parser qwen3",
+                   "CLAUDE_NATIVE_EDITS": "success", "CLAUDE_NATIVE_EDITS_EVIDENCE": str(evidence),
+                   "CLAUDE_TRANSLATED_EDITS": "failure", "CLAUDE_TRANSLATED_EDITS_EVIDENCE": str(invalid)}
+            with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+                subprocess, "check_output", return_value="abcd"
+            ):
+                qualification.capture_claude(output)
+            suite = qualification.acceptance(output, "success", 17, 2, "abcd", "Claude")
+            native, translated, *rest = suite["cases"]
+            self.assertEqual(native["capabilities"], {
+                "client_version": "2.1.332", "gateway_filters": ["basic_auth"],
+                "outcomes": [["verified coding task", "passed"]], "checkpoint": "Qwen/Qwen3-8B",
+                "resolved_revision": None, "served_model": "qwen3-8b", "image": "registry/image:tag",
+                "tool_parser": "hermes", "reasoning_parser": "qwen3",
+            })
+            self.assertEqual(translated, {"id": "claude_translated_edits", "status": "failure"})
+            self.assertEqual([case["id"] for case in rest],
+                             ["claude_native_auto", "claude_translated_auto", "claude_planning",
+                              "claude_web_search", "claude_compaction"])
+            self.assertTrue(all(case["status"] == "unexecuted" for case in rest))
+            self.assertEqual(suite["backend"]["image_tag"], "registry/image:tag")
+
     def test_release_uses_recent_ancestor_nightly_and_discloses_newer_failure(self):
         timestamp = qualification.now()
         def run(identifier, conclusion="success", sha="a" * 40, created=timestamp):

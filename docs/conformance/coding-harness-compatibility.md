@@ -60,7 +60,7 @@ These outcomes are **Not validated** by the cited harness baseline for either cl
 
 ## Read the evidence for your build
 
-The [upstream run][run] publishes qualification.json. Inspect the individual cases under suites.codex_acceptance and suites.claude_acceptance. Codex case capabilities and provenance identify the executable version, model, parsers, image and gateway filters. Claude scenarios use step outcomes and the [manifest at the tested commit][claude-pin]. For a Praxis release, use its attached support-report.md and support-report.json and check the live-validation commit. The [qualification guide](../developing/vllm-qualification.md) explains ancestor evidence; the [GPU inventory](../developing/gpu-nightly-suite.md) covers OpenCode, pi and SDK lanes.
+The [upstream run][run] publishes qualification.json. Inspect the individual cases under suites.codex_acceptance and suites.claude_acceptance. Case capabilities and provenance identify the executable version, model, parsers, image and gateway filters for each Codex and Claude Code scenario. Runs that predate Claude Code case capabilities record step outcomes only; use the [manifest at the tested commit][claude-pin] for those. For a Praxis release, use its attached support-report.md and support-report.json and check the live-validation commit. The [qualification guide](../developing/vllm-qualification.md) explains ancestor evidence; the [GPU inventory](../developing/gpu-nightly-suite.md) covers OpenCode, pi and SDK lanes.
 
 [run]: https://github.com/praxis-proxy/ai/actions/runs/45546536176
 [build]: https://github.com/praxis-proxy/ai/tree/55e32bae0ed0f6e4b7e1a8cf38a8ad033be9ac19
