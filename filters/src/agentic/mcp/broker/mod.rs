@@ -1125,6 +1125,18 @@ impl HttpFilter for McpBrokerFilter {
         "mcp"
     }
 
+    fn selects_cluster(&self) -> bool {
+        self.protocol_profile == ProtocolProfile::Stateless || self.backend.is_some()
+    }
+
+    fn selected_clusters(&self) -> Vec<String> {
+        if !self.selects_cluster() {
+            return Vec::new();
+        }
+
+        self.servers.iter().map(|server| server.cluster.to_string()).collect()
+    }
+
     fn request_body_access(&self) -> BodyAccess {
         BodyAccess::ReadWrite(praxis_filter::BodyRequirement::Optional)
     }
