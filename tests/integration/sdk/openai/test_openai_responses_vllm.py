@@ -3088,6 +3088,48 @@ class TestOpenAIResponsesVLLM:
             openai_client.responses.input_items.list(response.id)
         assert exc_info.value.status_code == 404
 
+    def test_input_items_after_foreign_item_id_returns_404(self, openai_client):
+        """listInputItems must 404 when `after` names an item from another response."""
+        response_a = openai_client.responses.create(
+            model=VLLM_MODEL,
+            input="first",
+            store=True,
+            max_output_tokens=16,
+        )
+        response_b = openai_client.responses.create(
+            model=VLLM_MODEL,
+            input="second",
+            store=True,
+            max_output_tokens=16,
+        )
+
+        a_items = openai_client.responses.input_items.list(response_a.id, order="asc")
+        b_items = openai_client.responses.input_items.list(response_b.id, order="asc")
+        assert len(a_items.data) == 1
+        assert len(b_items.data) == 1
+        aid = a_items.data[0].id
+        bid = b_items.data[0].id
+        assert aid != bid
+
+        # Positive control: own-response after cursor yields an empty page.
+        own_page = openai_client.responses.input_items.list(
+            response_b.id,
+            after=bid,
+            order="asc",
+        )
+        assert own_page.object == "list"
+        assert own_page.data == []
+
+        with pytest.raises(NotFoundError) as exc_info:
+            openai_client.responses.input_items.list(
+                response_b.id,
+                after=aid,
+                order="asc",
+            )
+        assert exc_info.value.status_code == 404, (
+            "a genuine item id from another same-owner response must be 404, not 400"
+        )
+
     def test_duplicate_input_item_ids_auto_paginate(self, witness_backend_client):
         client, _forwarded = witness_backend_client
         response = client.responses.create(

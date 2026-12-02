@@ -153,6 +153,7 @@ pub(crate) fn transform_request_degrading(
     // degraders walk only Anthropic-structured positions and never descend
     // into user-controlled tool `input` or `input_schema` JSON (see
     // [`degrade_prompt_caching`]).
+    strip_redundant_system_message_output_config(&mut body);
     let mut degraded = DegradedFeatures::default();
     if allow.extended_thinking {
         degraded.extended_thinking = degrade_extended_thinking(&mut body)?;
@@ -199,6 +200,36 @@ pub(crate) fn transform_request_degrading(
 
     let body = serde_json::to_vec(&Value::Object(chat)).map_err(|e| format!("serialization failed: {e}"))?;
     Ok(TransformOutput { body, degraded })
+}
+
+/// Remove an `output_config` on a `system`-role message when it equals the
+/// top-level `output_config`.
+///
+/// Claude Code 2.1.332 and later repeats the request's top-level
+/// `output_config` on the in-array system message that carries its
+/// environment block. The top-level value is already translated to Chat
+/// Completions controls, so the copy adds nothing. Any other per-message
+/// `output_config` (on a non-system message, without a top-level value, or
+/// with a different value) is left in place for the strict validator to
+/// reject, because dropping it would silently lose client intent.
+fn strip_redundant_system_message_output_config(body: &mut Map<String, Value>) {
+    // Take the top-level value out so the messages can be borrowed mutably
+    // while comparing against it, then put it back for `map_output_config`.
+    let Some(top_level) = body.remove("output_config") else {
+        return;
+    };
+    if !top_level.is_null()
+        && let Some(Value::Array(messages)) = body.get_mut("messages")
+    {
+        for message in messages.iter_mut().filter_map(Value::as_object_mut) {
+            if message.get("role").and_then(Value::as_str) == Some("system")
+                && message.get("output_config") == Some(&top_level)
+            {
+                message.remove("output_config");
+            }
+        }
+    }
+    body.insert("output_config".to_owned(), top_level);
 }
 
 /// Remove nullable prompt-caching markers from Anthropic tool definitions.
@@ -868,8 +899,11 @@ fn validate_faithful_request(body: &Map<String, Value>) -> Result<(), String> {
     if let Some(messages) = body.get("messages") {
         let messages = messages.as_array().ok_or("`messages` must be an array")?;
         for message in messages {
-            if !has_only_keys(message, &["role", "content"]) {
-                return Err("unsupported Anthropic message field for Chat Completions translation. Keep only `role` and `content` in each message.".to_owned());
+            let fields = message.as_object().ok_or("message must be an object")?;
+            if let Some(key) = fields.keys().find(|key| !matches!(key.as_str(), "role" | "content")) {
+                return Err(format!(
+                    "unsupported Anthropic message field `{key}` for Chat Completions translation. Keep only `role` and `content` in each message."
+                ));
             }
             let role = message
                 .get("role")
@@ -3405,6 +3439,73 @@ mod tests {
     }
 
     #[test]
+    fn system_message_output_config_matching_top_level_is_dropped() {
+        // Claude Code 2.1.332+ repeats the top-level `output_config` on its
+        // in-array system message; the top-level value already maps.
+        let body = br#"{"model":"m","max_tokens":1024,"output_config":{"effort":"medium"},"messages":[{"role":"user","content":"Hi"},{"role":"system","content":"env","output_config":{"effort":"medium"}}]}"#;
+        let result = transform_bytes(body).unwrap();
+        let parsed: Value = serde_json::from_slice(&result).unwrap();
+
+        assert_eq!(parsed["reasoning_effort"], "medium", "top-level effort still mapped");
+        let system = &parsed["messages"][1];
+        assert_eq!(system["role"], "system", "system message kept in place");
+        assert!(
+            system.get("output_config").is_none(),
+            "per-message copy must not travel"
+        );
+    }
+
+    #[test]
+    fn redundant_system_output_config_is_dropped_before_mid_conversation_fold() {
+        let body = json!({
+            "model": "m",
+            "output_config": {"effort": "medium"},
+            "messages": [
+                {"role": "user", "content": "Hi"},
+                {"role": "system", "content": "env", "output_config": {"effort": "medium"}}
+            ]
+        });
+        let (translated, degraded) = degrade(body, MIDSYS).unwrap();
+        assert!(
+            degraded.mid_conversation_system,
+            "message must fold once the copy is gone"
+        );
+        assert_eq!(
+            translated["messages"][0]["role"], "system",
+            "folded into the leading system message"
+        );
+    }
+
+    #[test]
+    fn message_output_config_without_matching_top_level_is_rejected() {
+        let cases = [
+            (
+                "differs from top level",
+                r#"{"model":"m","max_tokens":1,"output_config":{"effort":"medium"},"messages":[{"role":"system","content":"env","output_config":{"effort":"high"}}]}"#,
+            ),
+            (
+                "no top level",
+                r#"{"model":"m","max_tokens":1,"messages":[{"role":"system","content":"env","output_config":{"effort":"medium"}}]}"#,
+            ),
+            (
+                "null top level",
+                r#"{"model":"m","max_tokens":1,"output_config":null,"messages":[{"role":"system","content":"env","output_config":null}]}"#,
+            ),
+            (
+                "non-system role",
+                r#"{"model":"m","max_tokens":1,"output_config":{"effort":"medium"},"messages":[{"role":"user","content":"Hi","output_config":{"effort":"medium"}}]}"#,
+            ),
+        ];
+        for (case, body) in cases {
+            let error = transform_bytes(body.as_bytes()).unwrap_err();
+            assert!(
+                error.contains("unsupported Anthropic message field `output_config`"),
+                "{case}: rejection must name the key: {error}"
+            );
+        }
+    }
+
+    #[test]
     fn chat_fields_whose_effect_the_response_cannot_carry_are_rejected() {
         for field in [
             "n",
@@ -4367,7 +4468,7 @@ mod tests {
         });
         let error = degrade(body, MIDSYS).unwrap_err();
         assert!(
-            error.contains("unsupported Anthropic message field"),
+            error.contains("unsupported Anthropic message field `name`"),
             "an extra message field must keep the strict rejection: {error}"
         );
     }
