@@ -238,7 +238,7 @@ files_operations! {
         method: Get,
         transport: Http,
         path: "/files",
-        mode: Local,
+        mode: Passthrough,
         contract: {
             parameters: [
                 query_parameter!("purpose", String, "Only return files with the given purpose."),
@@ -281,7 +281,7 @@ files_operations! {
         method: Get,
         transport: Http,
         path: "/files/{file_id}",
-        mode: Local,
+        mode: Passthrough,
         contract: {
             parameters: [path_parameter!("file_id", "The ID of the file to use for this request.")],
             request: [none],

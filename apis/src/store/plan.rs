@@ -557,12 +557,6 @@ fn combined_config(
         return Ok(None);
     };
     object.insert("items_table".to_owned(), items_table);
-    if let Some(objects) = factory
-        .schema_objects(&combined)
-        .map_err(|source| backend_error(&response.name, source))?
-    {
-        validate_objects(&response.name, &objects, &objects)?;
-    }
     Ok(Some(combined))
 }
 
@@ -685,8 +679,12 @@ pub fn coalesce_compatible_filter_refs<P: AsRef<[StoreRef]> + AsMut<[StoreRef]>>
             if let Some(candidate) = mutually_selected_candidate(&candidates, (plan_index, ref_index), &store_ref.name)
             {
                 let pair = (candidate.response, candidate.conversation);
-                if validated_pairs.insert(pair) && complete_sql_inventory(&candidate.config) {
-                    validate_config_objects(DEFAULT_STORE_NAME, &candidate.config, &candidate.config)?;
+                if validated_pairs.insert(pair)
+                    && let Some(objects) = factory_for(store_ref, factories)?
+                        .schema_objects(&candidate.config)
+                        .map_err(|source| backend_error(DEFAULT_STORE_NAME, source))?
+                {
+                    validate_objects(DEFAULT_STORE_NAME, &objects, &objects)?;
                 }
                 store_ref.config.clone_from(&candidate.config);
                 promoted.insert((plan_index, ref_index));

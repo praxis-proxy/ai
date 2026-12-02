@@ -137,14 +137,6 @@ pub(super) fn unavailable_response() -> Result<TerminalResponse, FilterError> {
     )
 }
 
-/// Render a missing or unprovisioned catalog as a 503.
-pub(super) fn unavailable_response() -> Result<TerminalResponse, FilterError> {
-    json_response(
-        503,
-        &ErrorResponse::new("Files service unavailable.", "server_error", None, None),
-    )
-}
-
 /// Serialize `body` as a buffered JSON response.
 pub(super) fn json_response<T: Serialize>(status: u16, body: &T) -> Result<TerminalResponse, FilterError> {
     let bytes = serde_json::to_vec(body)
