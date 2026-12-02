@@ -21,7 +21,6 @@ mod discovery;
 )]
 mod discovery_tests;
 mod gateway;
-mod selector;
 #[cfg(test)]
 #[expect(clippy::allow_attributes, reason = "blanket test suppressions")]
 #[allow(
@@ -36,6 +35,7 @@ mod selector;
 )]
 mod session_tests;
 mod sessions;
+mod stage;
 
 #[cfg(test)]
 #[expect(clippy::allow_attributes, reason = "blanket test suppressions")]
@@ -75,11 +75,10 @@ use praxis_filter::{
 };
 use tracing::{debug, trace, warn};
 
-pub use self::selector::McpBrokerBackendSelectorFilter;
 use self::{
     backend::{
-        BackendCallout, BackendInit, BackendTarget, FilteredMcpBackendClient, IssuedSession, MCP_PROTOCOL_VERSION,
-        MCP_SESSION_ID, McpBackendClient, McpBackendError,
+        BackendCallout, BackendClusters, BackendInit, BackendTarget, FilteredMcpBackendClient, IssuedSession,
+        MCP_PROTOCOL_VERSION, MCP_SESSION_ID, McpBackendClient, McpBackendError,
     },
     config::{CacheScope, CatalogTool, McpBrokerConfig, McpServerConfig, ValidatedBackendSessions, build_config},
     discovery::{
@@ -220,16 +219,17 @@ struct ForwardedCall {
 /// In the current profile, `tools/call` returns `-32601` unless
 /// `backend_sessions` is configured. With it, the broker lazily runs the
 /// backend `initialize` / `notifications/initialized` handshake once per
-/// `(Mcp-Session-Id, server)` pair through a generated outbound chain that
-/// dials the server's top-level cluster, then forwards the call to that
+/// `(Mcp-Session-Id, server)` pair at the server's top-level cluster, keeping
+/// every later exchange on the endpoint `initialize` reached, then forwards
+/// the call to that
 /// cluster with the backend `Mcp-Session-Id`. A backend `404` means that
 /// backend session expired: the broker drops the mapping, answers the call
 /// with a `-32603` JSON-RPC error whose `data.reason` is `session_expired`,
 /// and reinitializes on the next call. A `404` from a backend that issued no
 /// session is answered with `data.reason` `rejected` instead. The gateway
 /// session stays valid.
-/// Server clusters must be declared in top-level `clusters:` so the handshake
-/// chain can reference them.
+/// Server clusters must be declared in top-level `clusters:`; an undeclared
+/// one fails config load.
 ///
 /// With `backend_sessions`, `initialize` issues signed gateway session ids,
 /// and a request carrying a well-formed id the broker did not issue, or one
@@ -318,14 +318,15 @@ impl McpBrokerFilter {
         Self::from_config_with_binding(config, None, None)
     }
 
-    /// Create a filter, binding the backend handshake chain when
-    /// `backend_sessions` is configured.
+    /// Create a filter, resolving server clusters and binding the backend
+    /// outbound chain when `backend_sessions` is configured.
     ///
     /// # Errors
     ///
     /// Returns [`FilterError`] if the config is invalid, if
-    /// `backend_sessions` is configured without a chain-binding context, or
-    /// if the generated handshake chain cannot be bound.
+    /// `backend_sessions` is configured without a chain-binding context, if a
+    /// server cluster is not declared, or if the outbound chain cannot be
+    /// bound.
     #[expect(
         clippy::too_many_lines,
         reason = "binds the session and discovery transports in one place"
@@ -353,9 +354,10 @@ impl McpBrokerFilter {
                 let Some(binding) = binding else {
                     return Err("mcp: backend_sessions requires chain-binding registration".into());
                 };
-                let pipeline = Arc::new(bind_backend_chain(BACKEND_CHAIN_NAME, &servers_cfg, filters, binding)?);
+                let (pipeline, clusters) = bind_backend_chain(BACKEND_CHAIN_NAME, &servers_cfg, filters, binding)?;
                 let client = Arc::new(FilteredMcpBackendClient::new(
-                    pipeline,
+                    Arc::new(pipeline),
+                    clusters,
                     settings.max_response_bytes,
                     settings.handshake_timeout,
                 ));
@@ -378,14 +380,11 @@ impl McpBrokerFilter {
                         let Some(binding) = binding else {
                             return Err("mcp: discover requires chain-binding registration".into());
                         };
-                        let pipeline = Arc::new(bind_backend_chain(
-                            DISCOVERY_CHAIN_NAME,
-                            &servers_cfg,
-                            discovery_filters,
-                            binding,
-                        )?);
+                        let (pipeline, clusters) =
+                            bind_backend_chain(DISCOVERY_CHAIN_NAME, &servers_cfg, discovery_filters, binding)?;
                         Arc::new(FilteredMcpBackendClient::new(
-                            pipeline,
+                            Arc::new(pipeline),
+                            clusters,
                             stateless.max_response_bytes,
                             settings.timeout,
                         ))
@@ -1575,56 +1574,52 @@ fn group_by_server(catalog: Vec<CatalogTool>, server_count: usize) -> Vec<Server
     grouped.into_iter().map(Arc::from).collect()
 }
 
-/// Bind the generated handshake chain: the backend selector, any operator
-/// `outbound_filters`, and a `load_balancer` referencing each server's
-/// top-level cluster.
+/// Bind a backend callout chain: the MCP streaming selector, then any
+/// operator `outbound_filters`. Each exchange is staged at its server's
+/// cluster, so the chain selects no destination; the clusters are resolved
+/// here so an undeclared one fails config load.
 fn bind_backend_chain(
     name: &str,
     servers: &[McpServerConfig],
     outbound_filters: Vec<FilterEntry>,
     binding: &ChainBindingContext<'_>,
-) -> Result<praxis_filter::FilterPipeline, FilterError> {
-    let mut clusters: Vec<&str> = Vec::with_capacity(servers.len());
-    for server in servers {
-        if !clusters.contains(&server.cluster.as_str()) {
-            clusters.push(server.cluster.as_str());
-        }
-    }
-    if clusters.is_empty() {
+) -> Result<(praxis_filter::FilterPipeline, BackendClusters), FilterError> {
+    if servers.is_empty() {
         return Err("mcp: backend_sessions requires at least one server".into());
     }
+    let mut clusters = BackendClusters::with_capacity(servers.len());
+    for server in servers {
+        if clusters.contains_key(server.cluster.as_str()) {
+            continue;
+        }
+        let cluster = binding.cluster(&server.cluster).map_err(|e| {
+            FilterError::from(format!(
+                "mcp: {name} cannot reach server '{}' (declare cluster '{}' in top-level `clusters:`): {e}",
+                server.name, server.cluster
+            ))
+        })?;
+        clusters.insert(Arc::from(server.cluster.as_str()), cluster);
+    }
 
-    let (selector, load_balancer) = generated_chain_entries(&clusters)?;
-    let mut filters = Vec::with_capacity(outbound_filters.len().saturating_add(2));
-    filters.push(selector);
+    let mut filters = Vec::with_capacity(outbound_filters.len().saturating_add(1));
+    filters.push(streaming_selector_entry()?);
     filters.extend(outbound_filters);
-    filters.push(load_balancer);
-
-    binding
+    let pipeline = binding
         .bind_chain(&ChainRef::Inline {
             name: name.to_owned(),
             filters,
         })
-        .map_err(|e| {
-            FilterError::from(format!(
-                "mcp: {name} chain failed to bind (declare each server cluster in top-level `clusters:`): {e}"
-            ))
-        })
+        .map_err(|e| FilterError::from(format!("mcp: {name} chain failed to bind: {e}")))?;
+    Ok((pipeline, clusters))
 }
 
-/// Build the generated selector and `load_balancer` entries for `clusters`.
-fn generated_chain_entries(clusters: &[&str]) -> Result<(FilterEntry, FilterEntry), FilterError> {
-    let selector = serde_yaml::to_value(serde_json::json!({
-        "filter": McpBrokerBackendSelectorFilter::NAME,
-        "clusters": clusters,
+/// The chain entry that streams an SSE reply as it arrives.
+fn streaming_selector_entry() -> Result<FilterEntry, FilterError> {
+    let entry = serde_yaml::to_value(serde_json::json!({
+        "filter": praxis_ai_apis::McpStreamingSelectorFilter::NAME,
     }))
-    .map_err(|e| FilterError::from(format!("mcp: backend selector config: {e}")))?;
-    let load_balancer = serde_yaml::to_value(serde_json::json!({
-        "filter": "load_balancer",
-        "clusters": clusters.iter().map(|name| serde_json::json!({ "name": name })).collect::<Vec<_>>(),
-    }))
-    .map_err(|e| FilterError::from(format!("mcp: backend load_balancer config: {e}")))?;
-    Ok((filter_entry(selector)?, filter_entry(load_balancer)?))
+    .map_err(|e| FilterError::from(format!("mcp: streaming selector config: {e}")))?;
+    filter_entry(entry)
 }
 
 /// Sub-request nesting depth, preferring IRR-owned state over the framework

@@ -123,10 +123,9 @@ pub fn build_ai_registry() -> FilterRegistry {
 
 /// Register agentic protocol filters (A2A, MCP).
 ///
-/// `mcp` is chain-binding so the static catalog broker can bind its
-/// `backend_sessions` handshake chain against top-level clusters. The
-/// generated chain starts with `mcp_broker_backend`, which is registered as a
-/// plain filter so the chain can instantiate it.
+/// `mcp` is chain-binding so the broker can resolve its servers' top-level
+/// clusters and bind the outbound chain its backend callouts run through. That
+/// chain starts with the MCP streaming selector, registered here for it.
 #[expect(clippy::panic, reason = "matches register_filters! macro convention")]
 fn register_agentic_filters(registry: &mut FilterRegistry, subrequest_client: Option<&SubRequestClient>) {
     praxis_filter::register_filters!(
@@ -144,7 +143,7 @@ fn register_agentic_filters(registry: &mut FilterRegistry, subrequest_client: Op
         .unwrap_or_else(|_| panic!("duplicate filter name: 'mcp'"));
     praxis_filter::register_filters!(
         @register registry,
-        http "mcp_broker_backend" => crate::agentic::mcp::McpBrokerBackendSelectorFilter::from_config
+        http "openai_mcp_streaming_selector" => praxis_ai_apis::McpStreamingSelectorFilter::from_config
     );
 }
 
@@ -372,8 +371,6 @@ fn register_anthropic_filters(registry: &mut FilterRegistry, subrequest_client: 
     register_anthropic_web_search(registry, subrequest_client);
     #[cfg(feature = "anthropic-mcp-connector-filter")]
     register_anthropic_mcp_connector(registry);
-    #[cfg(any(feature = "openai-mcp-tools", feature = "anthropic-mcp-connector-filter"))]
-    register_mcp_streaming_selector(registry);
 }
 
 /// Register `anthropic_mcp_connector` as a chain-binding filter.
@@ -542,19 +539,6 @@ fn register_openai_mcp_connector(registry: &mut FilterRegistry) {
             ::std::sync::Arc::new(praxis_ai_apis::openai::McpConnectorFilter::from_config_with_binding),
         )
         .unwrap_or_else(|_| panic!("duplicate filter name: 'openai_mcp_connector'"));
-}
-
-/// Register the selector that every MCP outbound chain auto-injects.
-///
-/// OpenAI Responses `mcp` tools and the Anthropic MCP connector both bind
-/// outbound chains that start with it, so it registers when either adapter
-/// is built.
-#[cfg(any(feature = "openai-mcp-tools", feature = "anthropic-mcp-connector-filter"))]
-fn register_mcp_streaming_selector(registry: &mut FilterRegistry) {
-    praxis_filter::register_filters!(
-        @register registry,
-        http "openai_mcp_streaming_selector" => praxis_ai_apis::McpStreamingSelectorFilter::from_config
-    );
 }
 
 /// Register the experimental OpenAI agentic loop only when explicitly selected.
@@ -992,13 +976,6 @@ provider:
         ("openai_responses_compact", cfg!(feature = "openai-compact")),
         ("openai_mcp_connector", cfg!(feature = "openai-mcp-tools")),
         (
-            "openai_mcp_streaming_selector",
-            cfg!(any(
-                feature = "openai-mcp-tools",
-                feature = "anthropic-mcp-connector-filter"
-            )),
-        ),
-        (
             "anthropic_mcp_connector",
             cfg!(feature = "anthropic-mcp-connector-filter"),
         ),
@@ -1014,6 +991,10 @@ provider:
         }
         assert!(!names.contains(&"openai_mcp_tool_resolve"));
         assert!(!names.contains(&"openai_mcp_dispatch"));
+        assert!(
+            names.contains(&"openai_mcp_streaming_selector"),
+            "the mcp broker's outbound chain needs the streaming selector in every build"
+        );
     }
 
     /// Disabled experimental OpenAI filters fail before a pipeline can serve traffic.

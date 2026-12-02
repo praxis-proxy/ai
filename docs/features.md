@@ -108,7 +108,7 @@ tracked in [#1717](https://github.com/praxis-proxy/ai/issues/1717).
 | `openai-files` | none yet (Files wire contracts, generated OpenAPI, and conformance checks) | `utoipa`; activates `experimental` |
 | `openai-files-s3` | `openai-files`; S3 byte store adapter with OpenSSL signing | `object_store/aws-base` (HTTP transport supplied by caller) |
 | `openai-compact` | `openai_responses_compact` | `tiktoken-rs`, a store backend |
-| `openai-mcp-tools` | `openai_mcp_connector`, `openai_mcp_streaming_selector` | `rmcp`, a store backend |
+| `openai-mcp-tools` | `openai_mcp_connector` | `rmcp`, a store backend |
 | `openai-all` | every OpenAI group above, without choosing a store backend | |
 | `full` | every non-experimental filter (currently `standard`) | |
 
