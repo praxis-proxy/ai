@@ -1584,7 +1584,7 @@ fn core_binds_the_outbound_chain_of_a_url_connector() {
 #[test]
 fn broker_connector_chain_must_select_the_destination() {
     let Err(error) = build_connector_pipeline(
-        "- filter: openai_mcp_connector\n  connectors: [{id: tools, broker_path: /mcp}]\n  \
+        "- filter: openai_mcp_connector\n  require_connector: true\n  connectors: [{id: tools, broker_path: /mcp}]\n  \
          outbound_chain:\n    name: no-selector\n    filters:\n      - filter: headers\n        request_set:\n          \
          - name: x-probe\n            value: v\n",
     ) else {
@@ -5064,4 +5064,33 @@ fn extract_approval_responses_filters_only_responses() {
     let responses = extract_approval_responses(&messages);
     assert_eq!(responses.len(), 2);
     assert!(responses.iter().copied().all(is_approval_response));
+}
+
+#[test]
+fn broker_connectors_reject_url_connectors_in_the_same_filter() {
+    let Err(error) = McpConnectorFilter::from_config(
+        &serde_yaml::from_str(
+            "require_connector: true\nconnectors:\n  - {id: tools, broker_path: /mcp}\n  \
+         - {id: drive, server_url: 'https://mcp.example/mcp'}\n",
+        )
+        .unwrap(),
+    ) else {
+        panic!("a URL connector must not share the broker's chain");
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("set broker_path on every connector or on none"),
+        "{error}"
+    );
+}
+
+#[test]
+fn broker_connectors_require_require_connector() {
+    let Err(error) = McpConnectorFilter::from_config(
+        &serde_yaml::from_str("connectors:\n  - {id: tools, broker_path: /mcp}\n").unwrap(),
+    ) else {
+        panic!("client server_url entries must not run through the broker's chain");
+    };
+    assert!(error.to_string().contains("require_connector: true"), "{error}");
 }

@@ -3,7 +3,9 @@
 #
 # Serves a Responses `mcp` tool through the `mcp` broker. The `tools`
 # connector has no `server_url`: its `broker_path` names the broker in the
-# connector's `outbound_chain`, and the broker picks the MCP server.
+# connector's `outbound_chain`, and the broker picks the MCP server. Every
+# exchange runs through that chain, so the filter accepts only `broker_path`
+# connectors and `require_connector: true` rejects client `server_url` tools.
 #
 # Both `mcp` entries are the same filter type; the `name` labels tell them
 # apart. Without `servers` it classifies; with `servers` it is the broker.
@@ -81,6 +83,7 @@ filter_chains:
               - filter: openai_stream_events
 
               - filter: openai_mcp_connector
+                require_connector: true
                 connectors:
                   - id: tools
                     broker_path: /mcp

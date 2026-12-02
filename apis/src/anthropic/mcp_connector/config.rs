@@ -12,7 +12,7 @@ use crate::{
     json_body::MAX_JSON_BODY_BYTES,
     mcp_core::{
         admission::{ConnectorToolPolicy, McpAdmissionPolicy},
-        connector::{ConnectorConfig, ToolAdmissionConfig, validate_connectors},
+        connector::{ToolAdmissionConfig, UrlConnectorConfig, validate_connectors},
         execute::MIN_RETAINED_RESULT_BYTES,
     },
 };
@@ -66,7 +66,7 @@ pub(super) struct AnthropicMcpConnectorConfig {
     /// `url` equals a connector's `server_url` is executed through that
     /// connector, with operator identity and tool policy.
     #[serde(default)]
-    pub connectors: Vec<ConnectorConfig>,
+    pub connectors: Vec<UrlConnectorConfig>,
 
     /// Whether client `mcp_servers` URLs that match no connector may be dialed
     /// directly. Off by default: unmatched servers are rejected with a 400.
@@ -207,7 +207,7 @@ pub(super) struct ValidatedConfig {
 /// connector, or for two connectors sharing one URL.
 #[expect(clippy::too_many_lines, reason = "linear validation and connector indexing")]
 pub(super) fn build_config(cfg: AnthropicMcpConnectorConfig) -> Result<ValidatedConfig, FilterError> {
-    validate_connectors(FILTER_NAME, &cfg.connectors, false)?;
+    validate_connectors(FILTER_NAME, &cfg.connectors)?;
     validate_slot("user_credential", cfg.user_credential.as_deref())?;
     validate_slot("authorization_assertion", cfg.authorization_assertion.as_deref())?;
     let forward_headers = parse_forward_headers(&cfg.forward_headers)?;

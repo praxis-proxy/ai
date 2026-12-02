@@ -239,6 +239,36 @@ fn default_max_tools() -> usize {
     DEFAULT_MAX_TOOLS
 }
 
+/// Keep URL-dialed exchanges out of a chain that holds the `mcp` broker.
+///
+/// A `broker_path` connector needs an `outbound_chain` holding the broker, and
+/// every MCP exchange of the filter instance runs through that chain. A
+/// URL-dialed exchange there could reach the broker, which would answer it or
+/// add broker session headers to it. So an instance with a `broker_path`
+/// connector accepts only `broker_path` connectors and requires
+/// `require_connector`, which rejects client-selected `server_url` entries.
+fn validate_broker_dial_mode(cfg: &McpConnectorConfig) -> Result<(), FilterError> {
+    if cfg.connectors.iter().all(|connector| connector.broker_path.is_none()) {
+        return Ok(());
+    }
+    if let Some(url_connector) = cfg.connectors.iter().find(|connector| connector.broker_path.is_none()) {
+        return Err(format!(
+            "openai_mcp_connector: connector \"{}\" sets server_url while another connector sets broker_path; \
+             set broker_path on every connector or on none",
+            url_connector.id
+        )
+        .into());
+    }
+    if !cfg.require_connector {
+        return Err(
+            "openai_mcp_connector: broker_path connectors require require_connector: true, so \
+                    client-selected server_url entries never run through the broker's outbound_chain"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 /// Validate the parsed configuration.
 #[expect(
     clippy::too_many_lines,
@@ -270,7 +300,8 @@ pub(crate) fn build_config(mut cfg: McpConnectorConfig) -> Result<McpConnectorCo
     if cfg.max_tools == 0 {
         return Err("openai_mcp_connector: max_tools must be greater than 0".into());
     }
-    validate_connectors("openai_mcp_connector", &cfg.connectors, true)?;
+    validate_connectors("openai_mcp_connector", &cfg.connectors)?;
+    validate_broker_dial_mode(&cfg)?;
     if cfg.call_timeout_ms == 0 {
         return Err("openai_mcp_connector: call_timeout_ms must be greater than 0".into());
     }
