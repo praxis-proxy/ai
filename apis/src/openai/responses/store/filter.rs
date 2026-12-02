@@ -1402,6 +1402,11 @@ fn build_input_items_response(
 ) -> FilterAction {
     match list_input_items(record, params, includes) {
         Ok(page) => build_input_items_ok(id, &page),
+        Err(StoreError::NotFound) => {
+            let after = params.cursor.as_deref().unwrap_or_default();
+            debug!(response_id = id, after, "input_items after cursor not found");
+            FilterAction::Reject(reject_item_not_found(after))
+        },
         Err(StoreError::InvalidInput(msg)) => {
             debug!(response_id = id, error = %msg, "invalid input_items pagination parameter");
             FilterAction::Reject(reject_invalid_input(&msg))
@@ -1641,6 +1646,15 @@ fn reject_not_found(id: &str) -> Rejection {
         404,
         "invalid_request_error",
         &format!("No response found with id '{id}'."),
+    )
+}
+
+/// Build a 404 when `after` names an item that is not on this response.
+fn reject_item_not_found(item_id: &str) -> Rejection {
+    responses_error_rejection(
+        404,
+        "invalid_request_error",
+        &format!("No item found with id '{item_id}'."),
     )
 }
 
