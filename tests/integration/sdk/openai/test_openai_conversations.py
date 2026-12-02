@@ -1876,6 +1876,62 @@ class TestOpenAIConversations:
                 conversation_id=conversation.id,
             )
 
+    def test_default_item_projection_keeps_required_keys(self, openai_client):
+        conversation = openai_client.conversations.create()
+        try:
+            created = openai_client.conversations.items.create(
+                conversation.id,
+                items=[
+                    {"type": "message", "role": "assistant", "content": "hello"},
+                    {
+                        "type": "code_interpreter_call",
+                        "id": "ci_fixture",
+                        "code": None,
+                        "status": "completed",
+                        "container_id": "cntr_fixture",
+                        "outputs": [{"type": "logs", "logs": "done"}],
+                    },
+                ],
+            )
+            listed = openai_client.conversations.items.list(conversation.id)
+
+            for source_name, rows in (
+                ("create", created.data),
+                ("list", listed.data),
+            ):
+                message = next(row for row in rows if row.type == "message")
+                code = next(row for row in rows if row.type == "code_interpreter_call")
+                message_json = message.model_dump(mode="json")
+                code_json = code.model_dump(mode="json")
+                assert message_json["content"][0]["logprobs"] == [], (
+                    f"{source_name} must keep required empty logprobs"
+                )
+                assert code_json["outputs"] is None, (
+                    f"{source_name} must keep required outputs as null when withheld"
+                )
+
+                retrieved_message = openai_client.conversations.items.retrieve(
+                    message.id,
+                    conversation_id=conversation.id,
+                )
+                retrieved_code = openai_client.conversations.items.retrieve(
+                    code.id,
+                    conversation_id=conversation.id,
+                )
+                assert retrieved_message.model_dump(mode="json")["content"][0]["logprobs"] == []
+                assert retrieved_code.model_dump(mode="json")["outputs"] is None
+
+                included_code = openai_client.conversations.items.retrieve(
+                    code.id,
+                    conversation_id=conversation.id,
+                    include=["code_interpreter_call.outputs"],
+                )
+                assert included_code.model_dump(mode="json")["outputs"] == [
+                    {"type": "logs", "logs": "done"}
+                ]
+        finally:
+            openai_client.conversations.delete(conversation.id)
+
     @pytest.mark.parametrize("initial_items", [True, False], ids=["create", "append"])
     @pytest.mark.parametrize("call_id", ["omitted", None, "call_preserved"])
     @pytest.mark.parametrize(

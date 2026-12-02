@@ -140,9 +140,11 @@ pub(crate) fn parse_include(query: Option<&str>) -> Result<IncludeFields, String
 /// Project `include`-gated fields for a returned item.
 ///
 /// Truly optional fields are removed when unrequested. Fields that the
-/// published item schemas still mark required (code-interpreter `outputs`
-/// and message `output_text.logprobs`) are redacted to empty arrays instead,
-/// so default projections stay schema-valid without disclosing extra content.
+/// published item schemas still mark required stay present: message
+/// `output_text.logprobs` redacts to an empty array, and code-interpreter
+/// `outputs` redacts to `null` (matching OpenAI's default when the include
+/// is omitted), so default projections stay schema-valid without disclosing
+/// extra content.
 pub(crate) fn project_item(item: &mut Value, includes: IncludeFields) {
     let Some(object) = item.as_object_mut() else {
         return;
@@ -159,7 +161,7 @@ pub(crate) fn project_item(item: &mut Value, includes: IncludeFields) {
             includes.contains(IncludeField::FileSearchCallResults),
         ),
         ProjectionKind::WebSearch => project_web_search_fields(object, includes),
-        ProjectionKind::CodeInterpreter => redact_array_unless_included(
+        ProjectionKind::CodeInterpreter => redact_null_unless_included(
             object,
             "outputs",
             includes.contains(IncludeField::CodeInterpreterCallOutputs),
@@ -213,6 +215,13 @@ fn remove_unless_included(object: &mut Map<String, Value>, field: &str, included
 fn redact_array_unless_included(object: &mut Map<String, Value>, field: &str, included: bool) {
     if !included {
         object.insert(field.to_owned(), Value::Array(Vec::new()));
+    }
+}
+
+/// Keep a required nullable field present as JSON null unless it was requested.
+fn redact_null_unless_included(object: &mut Map<String, Value>, field: &str, included: bool) {
+    if !included {
+        object.insert(field.to_owned(), Value::Null);
     }
 }
 
@@ -373,8 +382,8 @@ mod tests {
         );
         assert_eq!(
             items[3]["outputs"],
-            serde_json::json!([]),
-            "code-interpreter outputs should redact to an empty array"
+            Value::Null,
+            "code-interpreter outputs should redact to null when withheld"
         );
         assert!(
             items[4]["output"].get("image_url").is_none(),
@@ -413,7 +422,7 @@ mod tests {
         project_item(&mut code, IncludeFields::default());
 
         assert_eq!(message["content"][0]["logprobs"], serde_json::json!([]));
-        assert_eq!(code["outputs"], serde_json::json!([]));
+        assert_eq!(code["outputs"], Value::Null);
     }
 
     #[test]

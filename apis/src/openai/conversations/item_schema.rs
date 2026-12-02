@@ -214,7 +214,7 @@ mod tests {
         project_item(&mut code, IncludeFields::default());
 
         assert_eq!(message.pointer("/content/0/logprobs"), Some(&json!([])));
-        assert_eq!(code.get("outputs"), Some(&json!([])));
+        assert_eq!(code.get("outputs"), Some(&json!(null)));
         validate_output_item(&message).unwrap();
         validate_output_item(&code).unwrap();
     }

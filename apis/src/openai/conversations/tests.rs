@@ -2038,8 +2038,8 @@ async fn item_endpoints_keep_required_fields_on_default_projection() {
             } else {
                 assert_eq!(
                     value["outputs"],
-                    serde_json::json!([]),
-                    "{endpoint} default code interpreter call must redact outputs"
+                    Value::Null,
+                    "{endpoint} default code interpreter call must redact outputs to null"
                 );
             }
             validate_output_item(value)
