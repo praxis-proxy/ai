@@ -162,6 +162,14 @@ pub struct McpToolFixture {
     /// Optional MCP tool annotations (e.g. `{"readOnlyHint": true}`) emitted in
     /// `tools/list`. Used to exercise metadata-admission and read-only trust.
     pub annotations: Option<Value>,
+
+    /// Text this tool returns in its `tools/call` content result. When `None`
+    /// the mock returns the default `mock result for {name}`.
+    ///
+    /// A caller that must prove one specific result travelled end to end (for
+    /// example a pinned CLI invoking this server through a gateway) sets a
+    /// unique marker here and asserts that marker at the far end.
+    pub result_text: Option<String>,
 }
 
 impl McpToolFixture {
@@ -179,6 +187,7 @@ impl McpToolFixture {
             description: None,
             input_schema: json!({"type": "object"}),
             annotations: None,
+            result_text: None,
         }
     }
 
@@ -193,6 +202,13 @@ impl McpToolFixture {
     #[must_use]
     pub fn with_annotations(mut self, annotations: Value) -> Self {
         self.annotations = Some(annotations);
+        self
+    }
+
+    /// Set the text this tool returns in its `tools/call` content result.
+    #[must_use]
+    pub fn with_result_text(mut self, result_text: impl Into<String>) -> Self {
+        self.result_text = Some(result_text.into());
         self
     }
 
@@ -829,12 +845,13 @@ fn handle_tools_call(
     tool_name: Option<String>,
 ) {
     let name = tool_name.unwrap_or_default();
-    let known = tools.iter().any(|t| t.name == name);
+    let fixture = tools.iter().find(|t| t.name == name);
     if let Some(delay) = config.tool_call_delay {
         std::thread::sleep(delay);
     }
+    let result_text = tool_result_text(fixture, &name);
 
-    if !known {
+    if fixture.is_none() {
         write_unknown_tool_error(stream, id);
     } else if config.failing_tools.iter().any(|t| t == &name) {
         write_failing_tool_result(stream, id, &name);
@@ -842,13 +859,20 @@ fn handle_tools_call(
         write_known_tool_result_sse(
             stream,
             id,
-            &name,
+            &result_text,
             config.oversized_sse_bytes,
             config.structured_content.as_ref(),
         );
     } else {
-        write_known_tool_result(stream, id, &name, config.structured_content.as_ref());
+        write_known_tool_result(stream, id, &result_text, config.structured_content.as_ref());
     }
+}
+
+/// The `tools/call` content text for a known tool.
+fn tool_result_text(fixture: Option<&McpToolFixture>, name: &str) -> String {
+    fixture
+        .and_then(|tool| tool.result_text.clone())
+        .unwrap_or_else(|| format!("mock result for {name}"))
 }
 
 /// Empty result object per MCP spec.
@@ -988,14 +1012,14 @@ fn record_request(state: &Mutex<Vec<McpRecordedRequest>>, record: McpRecordedReq
 }
 
 /// Successful `tools/call` content result.
-fn write_known_tool_result(stream: &mut TcpStream, id: &Option<Value>, name: &str, structured: Option<&Value>) {
+fn write_known_tool_result(stream: &mut TcpStream, id: &Option<Value>, text: &str, structured: Option<&Value>) {
     let mut result = json!({
         "jsonrpc": "2.0",
         "id": id,
         "result": {
             "content": [{
                 "type": "text",
-                "text": format!("mock result for {name}"),
+                "text": text,
             }],
             "isError": false,
         }
@@ -1018,7 +1042,7 @@ fn write_known_tool_result(stream: &mut TcpStream, id: &Option<Value>, name: &st
 fn write_known_tool_result_sse(
     stream: &mut TcpStream,
     id: &Option<Value>,
-    name: &str,
+    text: &str,
     oversized_bytes: Option<usize>,
     structured: Option<&Value>,
 ) {
@@ -1026,7 +1050,7 @@ fn write_known_tool_result_sse(
         "jsonrpc": "2.0",
         "id": id,
         "result": {
-            "content": [{"type": "text", "text": format!("mock result for {name}")}],
+            "content": [{"type": "text", "text": text}],
             "isError": false,
         }
     });
