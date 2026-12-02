@@ -1403,9 +1403,9 @@ fn build_input_items_response(
     match list_input_items(record, params, includes) {
         Ok(page) => build_input_items_ok(id, &page),
         Err(StoreError::NotFound) => {
-            let after = params.cursor.as_deref().unwrap_or_default();
-            debug!(response_id = id, after, "input_items after cursor not found");
-            FilterAction::Reject(reject_item_not_found(after))
+            let after_cursor = params.cursor.as_deref().unwrap_or_default();
+            debug!(response_id = id, after_cursor, "input_items after cursor not found");
+            FilterAction::Reject(reject_item_not_found(after_cursor))
         },
         Err(StoreError::InvalidInput(msg)) => {
             debug!(response_id = id, error = %msg, "invalid input_items pagination parameter");
