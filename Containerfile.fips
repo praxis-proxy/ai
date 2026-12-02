@@ -94,6 +94,7 @@ COPY store-backends store-backends
 COPY apis apis
 COPY filters filters
 COPY server server
+COPY examples/configs examples/configs
 COPY integrations integrations
 COPY tests tests
 COPY xtask xtask

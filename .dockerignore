@@ -22,3 +22,11 @@ deny.toml
 # report stage.
 Makefile
 examples/
+
+# Keep only example configs embedded by pipeline startup tests.
+!examples/
+examples/*
+!examples/configs/
+examples/configs/*
+!examples/configs/mcp-session-broker.yaml
+!examples/configs/mcp-stateless-broker.yaml
