@@ -36,11 +36,15 @@ mod tests;
 ///
 /// Returns `None` when the object is null (an incomplete stream) or is
 /// missing a required field (`id`, `created_at`, `model`), i.e. it is not
-/// persistable. `request_input` is the original create-request `input`;
-/// `state_messages` is the accumulated persistence history when rehydrate
-/// populated it. `plan` carries the agentic collection metadata used to
-/// reconcile stored history so collected output is not duplicated by the final
-/// append, and to place late reasoning ahead of its turn.
+/// persistable. `created_at` follows the Response schema (`number` /
+/// `unixtime`): integer and floating JSON numbers are accepted for the store's
+/// whole-second index, while the public `response_object` keeps the provider
+/// value unchanged.
+/// `request_input` is the original create-request `input`; `state_messages` is
+/// the accumulated persistence history when rehydrate populated it. `plan`
+/// carries the agentic collection metadata used to reconcile stored history so
+/// collected output is not duplicated by the final append, and to place late
+/// reasoning ahead of its turn.
 pub(crate) fn build_record(
     response_object: Value,
     owner: StateOwner,
@@ -54,7 +58,7 @@ pub(crate) fn build_record(
     }
 
     let id = response_object.get("id").and_then(Value::as_str);
-    let created_at = response_object.get("created_at").and_then(Value::as_i64);
+    let created_at = response_object.get("created_at").and_then(created_at_unix_secs);
     let model = response_object.get("model").and_then(Value::as_str);
 
     let (Some(id), Some(created_at), Some(model)) = (id, created_at, model) else {
@@ -73,6 +77,41 @@ pub(crate) fn build_record(
         input: capture.input,
         messages: capture.messages,
     })
+}
+
+/// Largest absolute Unix-seconds magnitude accepted from a JSON float.
+///
+/// Stays inside the exact-integer range of `f64` (2^53 − 1) so the later
+/// truncation to `i64` does not depend on an `i64`→`f64` bound cast.
+const MAX_UNIX_SECS_FROM_FLOAT: f64 = 9_007_199_254_740_991.0;
+
+/// Whole-second Unix index from a Response `created_at` JSON number.
+///
+/// Prefer an exact integer parse, then accept a finite float (including
+/// integral-with-decimal forms such as `1719900000.0`) truncated toward zero.
+/// Out-of-range or non-numeric values return `None` so the response is not
+/// treated as persistable.
+fn created_at_unix_secs(value: &Value) -> Option<i64> {
+    let number = value.as_number()?;
+    if let Some(secs) = number.as_i64() {
+        return Some(secs);
+    }
+    if let Some(secs) = number.as_u64() {
+        return i64::try_from(secs).ok();
+    }
+    let float = number.as_f64()?;
+    if !float.is_finite() {
+        return None;
+    }
+    let truncated = float.trunc();
+    if !(-MAX_UNIX_SECS_FROM_FLOAT..=MAX_UNIX_SECS_FROM_FLOAT).contains(&truncated) {
+        return None;
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "truncated float is range-checked into exact i64 whole seconds"
+    )]
+    Some(truncated as i64)
 }
 
 /// Stored input and message history extracted from a Responses API exchange.

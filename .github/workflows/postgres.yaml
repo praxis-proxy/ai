@@ -15,6 +15,7 @@ on:
       - "apis/src/service/**"
       - "apis/src/openai/responses/store/**"
       - "apis/src/openai/conversations/**"
+      - "apis/src/openai/files/**"
       - "examples/configs/openai/responses/response-store.yaml"
       - "examples/configs/openai/responses/response-store-postgres-mtls.yaml"
       - "examples/configs/openai/conversations/conversations-postgres-mtls.yaml"
@@ -42,6 +43,7 @@ on:
       - "apis/src/service/**"
       - "apis/src/openai/responses/store/**"
       - "apis/src/openai/conversations/**"
+      - "apis/src/openai/files/**"
       - "examples/configs/openai/responses/response-store.yaml"
       - "examples/configs/openai/responses/response-store-postgres-mtls.yaml"
       - "examples/configs/openai/conversations/conversations-postgres-mtls.yaml"
@@ -108,6 +110,7 @@ jobs:
             'apis/src/service/' \
             'apis/src/openai/responses/store/' \
             'apis/src/openai/conversations/' \
+            'apis/src/openai/files/' \
             'examples/configs/openai/responses/response-store.yaml' \
             'examples/configs/openai/responses/response-store-postgres-mtls.yaml' \
             'examples/configs/openai/conversations/conversations-postgres-mtls.yaml' \

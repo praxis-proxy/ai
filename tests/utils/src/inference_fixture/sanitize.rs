@@ -749,7 +749,13 @@ fn encode_base64_fallibly(decoded: &[u8]) -> Result<String, FixtureError> {
 fn is_identifier_key(key: &str) -> bool {
     matches!(
         key,
-        "id" | "response_id" | "previous_response_id" | "call_id" | "tool_call_id" | "conversation_id" | "item_id"
+        "id" | "response_id"
+            | "previous_response_id"
+            | "call_id"
+            | "tool_call_id"
+            | "tool_use_id"
+            | "conversation_id"
+            | "item_id"
     )
 }
 
@@ -1555,6 +1561,7 @@ mod tests {
         json!({
             "response_id": "resp_source",
             "call_id": "call_source",
+            "tool_use_id": "call_source",
             "model": "resp_model_request",
             "unrelated_id": "resp_not_an_identifier",
             "arguments": "{\"z\":1,\"a\":{\"y\":2,\"x\":3}}",
@@ -1683,6 +1690,7 @@ mod tests {
         };
         assert_eq!(client_request["response_id"], "resp_recorded_0002");
         assert_eq!(client_request["call_id"], "call_recorded_0001");
+        assert_eq!(client_request["tool_use_id"], "call_recorded_0001");
         assert_eq!(client_request["model"], "resp_model_request");
         assert_eq!(client_request["unrelated_id"], "resp_not_an_identifier");
         let client_response = &fixture.turns[0].client.response.body;

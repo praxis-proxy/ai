@@ -136,24 +136,176 @@ fn current_profile_backend_404_reinitializes_on_next_call() {
 
     weather.expire_sessions();
     let expired = http_send(proxy.addr(), &tools_call(&gateway, 2, "weather_get_weather"));
+
+    assert_backend_session_expired(&expired, 2);
+    assert_eq!(
+        weather.tool_call_count("get_weather"),
+        2,
+        "the expired call must be dispatched once, not retried"
+    );
+    assert_eq!(weather.sessions_minted(), 1, "the handshake waits for the next call");
+
     let recovered = http_send(proxy.addr(), &tools_call(&gateway, 3, "weather_get_weather"));
 
-    assert_eq!(parse_status(&expired), 404, "the backend 404 must reach the client");
     assert_eq!(
         parse_status(&recovered),
         200,
-        "the next call must reinitialize: {recovered}"
+        "the next call on the same gateway session must reinitialize: {recovered}"
     );
     assert_eq!(weather.sessions_minted(), 2, "a fresh backend session must be created");
     assert_eq!(
-        weather
-            .session_ids_for("tools/call")
-            .last()
-            .cloned()
-            .flatten()
-            .as_deref(),
-        Some("mock-mcp-session-2"),
+        weather.session_ids_for("tools/call"),
+        ["mock-mcp-session-1", "mock-mcp-session-1", "mock-mcp-session-2"].map(|id| Some(id.to_owned())),
         "the recovered call must use the new backend session"
+    );
+}
+
+#[test]
+fn current_profile_backend_404_on_first_forwarded_call_keeps_gateway_session() {
+    let weather = start_mcp_mock_server_with_config(McpMockConfig {
+        enforce_sessions: true,
+        expire_sessions_once_initialized: true,
+        tools: vec![McpToolFixture::new("get_weather")],
+        ..McpMockConfig::default()
+    });
+    let calendar = start_session_backend("create_event");
+    let proxy = start_proxy(&Config::from_yaml(&session_broker_yaml(&weather, &calendar, "")).unwrap());
+    let gateway = initialize_gateway(proxy.addr());
+
+    let expired = http_send(proxy.addr(), &tools_call(&gateway, 1, "weather_get_weather"));
+
+    assert_backend_session_expired(&expired, 1);
+    assert_eq!(
+        weather.tool_call_count("get_weather"),
+        1,
+        "the expired call must be dispatched once, not retried"
+    );
+
+    let next = http_send(proxy.addr(), &tools_call(&gateway, 2, "weather_get_weather"));
+
+    assert_backend_session_expired(&next, 2);
+    assert_eq!(weather.sessions_minted(), 2, "the next call must run a fresh handshake");
+    let other = http_send(proxy.addr(), &tools_call(&gateway, 3, "cal_create_event"));
+    assert_eq!(
+        parse_status(&other),
+        200,
+        "the gateway session must stay usable: {other}"
+    );
+}
+
+#[test]
+fn current_profile_sessionless_backend_404_keeps_gateway_session() {
+    let weather = start_mcp_mock_server_with_config(McpMockConfig {
+        stateful_sessions: false,
+        tools_call_not_found: true,
+        tools: vec![McpToolFixture::new("get_weather")],
+        ..McpMockConfig::default()
+    });
+    let calendar = start_session_backend("create_event");
+    let proxy = start_proxy(&Config::from_yaml(&session_broker_yaml(&weather, &calendar, "")).unwrap());
+    let gateway = initialize_gateway(proxy.addr());
+
+    let rejected = http_send(proxy.addr(), &tools_call(&gateway, 1, "weather_get_weather"));
+
+    assert_eq!(
+        parse_status(&rejected),
+        200,
+        "a backend 404 must not reach the client: {rejected}"
+    );
+    let body: serde_json::Value = serde_json::from_str(&parse_body(&rejected)).unwrap();
+    assert_eq!(body["id"], 1, "client request id must be preserved: {body}");
+    assert_eq!(body["error"]["code"], -32603, "a rejected call must be -32603: {body}");
+    assert_eq!(
+        body["error"]["data"],
+        serde_json::json!({ "server": "weather", "reason": "rejected", "status": 404 }),
+        "the error must name the server, the reason, and the backend status: {body}"
+    );
+    assert_eq!(
+        weather.session_ids_for("tools/call"),
+        [None],
+        "the call must be dispatched once, without a session"
+    );
+    let other = http_send(proxy.addr(), &tools_call(&gateway, 2, "cal_create_event"));
+    assert_eq!(
+        parse_status(&other),
+        200,
+        "the gateway session must stay usable: {other}"
+    );
+}
+
+#[test]
+fn current_profile_backend_404_leaves_other_backend_sessions_in_use() {
+    let weather = start_session_backend("get_weather");
+    let calendar = start_session_backend("create_event");
+    let proxy = start_proxy(&Config::from_yaml(&session_broker_yaml(&weather, &calendar, "")).unwrap());
+    let gateway = initialize_gateway(proxy.addr());
+    for (id, tool) in [(1, "weather_get_weather"), (2, "cal_create_event")] {
+        let raw = http_send(proxy.addr(), &tools_call(&gateway, id, tool));
+        assert_eq!(parse_status(&raw), 200, "{tool} must succeed: {raw}");
+    }
+
+    weather.expire_sessions();
+    let expired = http_send(proxy.addr(), &tools_call(&gateway, 3, "weather_get_weather"));
+    let other = http_send(proxy.addr(), &tools_call(&gateway, 4, "cal_create_event"));
+
+    assert_backend_session_expired(&expired, 3);
+    assert_eq!(
+        parse_status(&other),
+        200,
+        "the calendar call must succeed on the same gateway session: {other}"
+    );
+    assert_eq!(
+        calendar.method_count("initialize"),
+        1,
+        "the calendar session must not be reinitialized"
+    );
+    assert_eq!(
+        calendar.session_ids_for("tools/call"),
+        vec![Some("mock-mcp-session-1".to_owned()); 2],
+        "both calendar calls must use the original backend session"
+    );
+}
+
+#[test]
+fn current_profile_failed_handshake_after_backend_404_keeps_gateway_session() {
+    let weather = start_session_backend("get_weather");
+    let calendar = start_session_backend("create_event");
+    let proxy = start_proxy(&Config::from_yaml(&session_broker_yaml(&weather, &calendar, "")).unwrap());
+    let gateway = initialize_gateway(proxy.addr());
+    assert_eq!(
+        parse_status(&http_send(
+            proxy.addr(),
+            &tools_call(&gateway, 1, "weather_get_weather")
+        )),
+        200
+    );
+    weather.expire_sessions();
+    assert_backend_session_expired(
+        &http_send(proxy.addr(), &tools_call(&gateway, 2, "weather_get_weather")),
+        2,
+    );
+    let weather_endpoint = weather.endpoint();
+    drop(weather);
+    wait_until_refused(&weather_endpoint);
+
+    let failed = http_send(proxy.addr(), &tools_call(&gateway, 3, "weather_get_weather"));
+    let other = http_send(proxy.addr(), &tools_call(&gateway, 4, "cal_create_event"));
+
+    assert_eq!(
+        parse_status(&failed),
+        200,
+        "a failed handshake is a JSON-RPC error: {failed}"
+    );
+    let body: serde_json::Value = serde_json::from_str(&parse_body(&failed)).unwrap();
+    assert_eq!(body["id"], 3, "client request id must be preserved: {body}");
+    assert_eq!(
+        body["error"]["message"], "backend session initialization failed",
+        "the fresh handshake failure must be reported: {body}"
+    );
+    assert_eq!(
+        parse_status(&other),
+        200,
+        "the gateway session must stay usable: {other}"
     );
 }
 
@@ -444,6 +596,69 @@ fn current_profile_handshake_works_through_a_buffering_outbound_filter() {
 }
 
 #[test]
+fn current_profile_discovery_follows_a_changed_tool_list() {
+    let weather = start_session_backend("radar");
+    let calendar = start_session_backend("create_event");
+    let proxy = start_proxy(&Config::from_yaml(&discovery_broker_yaml(&weather, &calendar)).unwrap());
+    let gateway = initialize_gateway(proxy.addr());
+
+    let first = listed_tools(proxy.addr(), &gateway);
+    assert_eq!(
+        first,
+        ["weather_radar", "cal_create_event"],
+        "the weather tools come from its tools/list, kept prefixed"
+    );
+    assert_eq!(
+        weather.session_ids_for("tools/list"),
+        vec![Some("mock-mcp-session-1".to_owned())],
+        "discovery runs inside the caller's backend session"
+    );
+    assert_eq!(
+        calendar.method_count("initialize"),
+        0,
+        "static servers are not contacted"
+    );
+
+    let raw = http_send(proxy.addr(), &tools_call(&gateway, 3, "weather_radar"));
+    assert_eq!(parse_status(&raw), 200, "a discovered tool is callable: {raw}");
+    assert!(parse_body(&raw).contains("mock result for radar"), "{raw}");
+    assert_eq!(
+        weather.session_ids_for("tools/call"),
+        vec![Some("mock-mcp-session-1".to_owned())],
+        "the call reuses the discovery session"
+    );
+    assert_eq!(weather.sessions_minted(), 1);
+
+    weather.set_tools(vec![McpToolFixture::new("alerts")]);
+    // Past max_age (200 ms), with no tools/list in between.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+
+    let raw = http_send(proxy.addr(), &tools_call(&gateway, 4, "weather_radar"));
+    let body: serde_json::Value = serde_json::from_str(&parse_body(&raw)).unwrap();
+    assert_eq!(
+        body["error"]["message"], "unknown tool",
+        "a call past max_age rediscovers the server first, and the removed tool is unknown: {body}"
+    );
+    assert_eq!(weather.tool_call_count("radar"), 1, "the removed tool is not forwarded");
+    assert_eq!(
+        weather.method_count("tools/list"),
+        2,
+        "the call refreshed the aged listing"
+    );
+
+    assert_eq!(
+        listed_tools(proxy.addr(), &gateway),
+        ["weather_alerts", "cal_create_event"],
+        "the rediscovered listing replaces the server's tools"
+    );
+    assert_eq!(
+        weather.method_count("tools/list"),
+        2,
+        "the refreshed listing is reused while fresh"
+    );
+}
+
+#[test]
 fn current_profile_tools_call_without_gateway_session_is_rejected() {
     let weather = start_session_backend("get_weather");
     let calendar = start_session_backend("create_event");
@@ -627,6 +842,57 @@ insecure_options:
         weather = weather.endpoint(),
         calendar = calendar.endpoint(),
     )
+}
+
+/// [`session_broker_yaml`] with discovery on the weather server, rediscovered
+/// after 200 ms.
+fn discovery_broker_yaml(weather: &McpMockServerGuard, calendar: &McpMockServerGuard) -> String {
+    session_broker_yaml(weather, calendar, "")
+        .replace(
+            "        backend_sessions:",
+            "        discovery:\n          max_age_ms: 200\n        backend_sessions:",
+        )
+        .replace(
+            "            tool_prefix: \"weather_\"\n            tools:\n              - name: get_weather",
+            "            tool_prefix: \"weather_\"\n            discover: true",
+        )
+}
+
+/// The tool names a gateway session's `tools/list` returns.
+fn listed_tools(addr: &str, gateway: &str) -> Vec<String> {
+    let raw = http_send(
+        addr,
+        &json_post(
+            "/mcp",
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+            Some(gateway),
+        ),
+    );
+    assert_eq!(parse_status(&raw), 200, "tools/list should succeed: {raw}");
+    let body: serde_json::Value = serde_json::from_str(&parse_body(&raw)).unwrap();
+    body["result"]["tools"]
+        .as_array()
+        .unwrap_or_else(|| panic!("tools/list must return tools: {body}"))
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// Assert `raw` answers call `id` with the broker's backend-session-expired
+/// error instead of the backend's `404`.
+fn assert_backend_session_expired(raw: &str, id: u64) {
+    assert_eq!(parse_status(raw), 200, "a backend 404 must not reach the client: {raw}");
+    let body: serde_json::Value = serde_json::from_str(&parse_body(raw)).unwrap();
+    assert_eq!(body["id"], id, "client request id must be preserved: {body}");
+    assert_eq!(
+        body["error"]["code"], -32603,
+        "backend session expiry must be -32603: {body}"
+    );
+    assert_eq!(
+        body["error"]["data"],
+        serde_json::json!({ "server": "weather", "reason": "session_expired" }),
+        "the error must name the server and the reason: {body}"
+    );
 }
 
 /// Wait until a stopped mock no longer accepts connections on `endpoint`.

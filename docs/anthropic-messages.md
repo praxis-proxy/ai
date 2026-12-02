@@ -572,9 +572,10 @@ translation also:
   `top_logprobs`, `audio`, `modalities`, `functions`, `function_call`,
   `web_search_options`, `moderation`). A `null` or the field's documented
   default (for example `n: 1`) is dropped instead.
-- Rejects non-null `thinking` and `context_management`, and `thinking` blocks
-  or blocks with non-empty citations or prompt-cache controls, unless the
-  matching lossy feature is enabled.
+- Rejects non-empty `citations` and unsupported thinking and cache controls
+  with a 400. See the
+  [translation filter reference](filters/apis/anthropic_messages_to_chat_completions.md)
+  for the `allow_lossy_features` options and supported replay shapes.
 - Forwards every other field (for example `top_k`) for the backend to
   validate.
 - Keeps a text-only `system` message inside `messages` in place unless

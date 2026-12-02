@@ -414,6 +414,14 @@ fn translate_stream_chunk(
         failed: false,
     });
 
+    if state.failed {
+        // The terminal error frame was already sent; consume the rest of the
+        // upstream body so no frame follows it, wherever the chunks split.
+        state.decoder.clear();
+        *body = Some(Bytes::new());
+        return FilterAction::Continue;
+    }
+
     let mut sse_output: Vec<u8> = Vec::new();
 
     state.decoder.push(&chunk);
@@ -423,7 +431,7 @@ fn translate_stream_chunk(
     if end_of_stream && !state.failed && !state.decoder.is_empty() {
         append_sse_error(
             &mut sse_output,
-            "Bedrock event stream ended with an incomplete frame",
+            "Bedrock event stream ended with an incomplete frame. Ask your platform administrator to check why the upstream stream was truncated.",
             "incomplete_stream",
         );
         state.failed = true;
@@ -432,7 +440,7 @@ fn translate_stream_chunk(
     if end_of_stream && !state.failed && state.stream_state.finish_reason.is_none() {
         append_sse_error(
             &mut sse_output,
-            "Bedrock event stream ended before a messageStop event",
+            "Bedrock event stream ended before a messageStop event. Ask your platform administrator to check why the upstream stream ended early.",
             "incomplete_stream",
         );
         state.failed = true;
@@ -463,7 +471,7 @@ fn decode_stream_events(state: &mut BedrockStreamingState, request: &TranslatedR
             warn!(error = %error, "Bedrock EventStream decode error");
             append_sse_error(
                 output,
-                &format!("invalid Bedrock event stream: {error}"),
+                "Invalid Bedrock event stream. Ask your platform administrator to check the upstream event stream format and frame sizes.",
                 "stream_decode_error",
             );
             state.failed = true;
@@ -496,12 +504,14 @@ fn append_translated_stream_events(
                 warn!(error = %error, "Bedrock stream event translation failed");
                 append_sse_error(
                     output,
-                    &format!("invalid Bedrock stream event: {error}"),
+                    "Invalid Bedrock stream event. Ask your platform administrator to check the upstream event format or route requests to a compatible backend.",
                     "stream_translation_error",
                 );
                 state.failed = true;
-                break;
             },
+        }
+        if state.failed {
+            break;
         }
     }
 }
@@ -770,7 +780,12 @@ mod tests {
         let error: Value = serde_json::from_slice(rejection.body.as_deref().unwrap()).unwrap();
         assert_eq!(error["error"]["type"], "invalid_request_error");
         assert_eq!(error["error"]["code"], "invalid_request");
-        assert!(error["error"]["message"].as_str().unwrap().contains("`n`"));
+        assert!(
+            error["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("`n` is not supported by the Bedrock Converse translator. Omit it from the request.")
+        );
     }
 
     #[tokio::test]
@@ -1119,5 +1134,81 @@ mod tests {
         let text = std::str::from_utf8(body.as_deref().unwrap()).unwrap();
         assert!(text.contains("stream_translation_error"));
         assert!(!text.contains("[DONE]"));
+    }
+
+    #[test]
+    fn rejected_stream_delta_suppresses_frames_in_later_chunks() {
+        let filter = make_filter("{}");
+        let req = make_request(Method::POST, "/v1/chat/completions");
+        let mut ctx = filter_context(&req);
+        responding(
+            &mut ctx,
+            TranslatedRequest::default(),
+            ResponseTranslation::Stream(None),
+        );
+
+        let mut first = event_stream_frame("messageStart", br#"{"role":"assistant"}"#);
+        first.extend(event_stream_frame(
+            "contentBlockDelta",
+            br#"{"contentBlockIndex":0,"delta":{"citation":{"title":"doc"}}}"#,
+        ));
+        let mut body = Some(Bytes::from(first));
+        filter.on_response_body(&mut ctx, &mut body, false).unwrap();
+        let text = std::str::from_utf8(body.as_deref().unwrap()).unwrap();
+        assert!(
+            text.contains(r#""role":"assistant""#),
+            "frames before the rejection are kept"
+        );
+        assert!(
+            text.contains("stream_translation_error"),
+            "the rejection must reach the client"
+        );
+
+        let mut second = event_stream_frame(
+            "contentBlockDelta",
+            br#"{"contentBlockIndex":0,"delta":{"text":"after"}}"#,
+        );
+        second.extend(event_stream_frame("messageStop", br#"{"stopReason":"end_turn"}"#));
+        let mut body = Some(Bytes::from(second));
+        filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+        assert_eq!(
+            body.as_deref(),
+            Some(&b""[..]),
+            "no frame, finish reason, or [DONE] may follow the error frame"
+        );
+    }
+
+    #[test]
+    fn stream_exception_suppresses_later_events_in_same_chunk() {
+        let filter = make_filter("{}");
+        let req = make_request(Method::POST, "/v1/chat/completions");
+        let mut ctx = filter_context(&req);
+        responding(
+            &mut ctx,
+            TranslatedRequest::default(),
+            ResponseTranslation::Stream(None),
+        );
+
+        let mut frames = build_frame(
+            &[
+                (":message-type", "exception"),
+                (":exception-type", "throttlingException"),
+            ],
+            br#"{"message":"slow down"}"#,
+        );
+        frames.extend(event_stream_frame("messageStop", br#"{"stopReason":"end_turn"}"#));
+        let mut body = Some(Bytes::from(frames));
+        filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+
+        let text = std::str::from_utf8(body.as_deref().unwrap()).unwrap();
+        assert!(
+            text.contains("throttlingException"),
+            "the exception must reach the client"
+        );
+        assert_eq!(
+            text.matches("data: ").count(),
+            1,
+            "nothing may follow the exception frame"
+        );
     }
 }

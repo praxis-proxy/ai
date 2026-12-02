@@ -82,6 +82,51 @@ fn build_record_returns_none_for_missing_required_fields() {
 }
 
 #[test]
+fn build_record_accepts_decimal_created_at_and_preserves_provider_value() {
+    let cases = [
+        (json!(1_719_900_000), 1_719_900_000_i64, "integer"),
+        (json!(1_719_900_000.0), 1_719_900_000_i64, "integral_float"),
+        (json!(1_719_900_000.5), 1_719_900_000_i64, "fractional"),
+    ];
+    for (stamp, index_secs, label) in cases {
+        let response_object = json!({
+            "id": "resp_decimal_created_at",
+            "created_at": stamp.clone(),
+            "model": "gpt-4.1",
+            "output": []
+        });
+        let record = build_record(response_object, owner("alice"), None, None, StoredOutputPlan::EMPTY)
+            .unwrap_or_else(|| panic!("created_at {label}={stamp} should be persistable"));
+        assert_eq!(
+            record.created_at, index_secs,
+            "store index is whole seconds for {label}"
+        );
+        assert_eq!(
+            record.response_object.get("created_at"),
+            Some(&stamp),
+            "public response_object must preserve provider created_at for {label}"
+        );
+    }
+}
+
+#[test]
+fn build_record_returns_none_for_non_numeric_created_at() {
+    let record = build_record(
+        json!({
+            "id": "resp_bad_created_at",
+            "created_at": "1719900000",
+            "model": "gpt-4.1",
+            "output": []
+        }),
+        owner("alice"),
+        None,
+        None,
+        StoredOutputPlan::EMPTY,
+    );
+    assert!(record.is_none(), "string created_at is not persistable");
+}
+
+#[test]
 fn build_record_uses_request_input_when_state_messages_absent() {
     let request_input = json!([{"role": "user", "content": "Captured streaming input"}]);
     let response_object = json!({

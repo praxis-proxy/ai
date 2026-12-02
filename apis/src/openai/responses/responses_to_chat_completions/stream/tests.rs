@@ -1471,6 +1471,12 @@ fn frame_limit_emits_failed() {
         "response.failed",
         "an unbounded run of no-op frames must trip the frame limit and fail closed",
     );
+    assert!(
+        events.last().unwrap().1["response"]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("ask your platform administrator to increase the streaming frame limit")
+    );
 }
 
 #[test]
