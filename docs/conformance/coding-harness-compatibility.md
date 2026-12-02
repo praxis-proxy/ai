@@ -15,7 +15,7 @@ Can a developer edit a file through Praxis on a self-hosted model? The November 
 
 | Developer capability | Native Responses | Responses → Chat | What the CLI demonstrated or what remains open |
 | --- | --- | --- | --- |
-| Start a session and receive a usable tool call | Supported | Supported | The pinned CLI starts the edit with its grammar-based patch tool. Exhaustive first-request coverage of namespace, shell, tool search and developer-configured MCP declarations together is unvalidated. |
+| Start a session and receive a usable tool call | Supported | Supported | The pinned CLI starts the edit with its grammar-based patch tool. Exhaustive first-request coverage of namespace and shell declarations alongside that tool search is unvalidated. |
 | Apply a patch, send the tool result and run a shell verifier | Supported | Supported | Codex created the exact expected file, sent the patch output through Praxis and verified the workspace. This exercises a client-owned tool loop. |
 | Replay full history with `store:false`; obey developer instructions across turns | Not validated | Not validated | The edit includes multiple exchanges. Independent assertions on replayed history and instruction retention are needed for these claims. |
 | Return reasoning usage on an edit | Supported | Not validated | The native edit requires positive reasoning-token usage on a completed turn. |
@@ -23,7 +23,8 @@ Can a developer edit a file through Praxis on a self-hosted model? The November 
 | Continue sending requests after compaction | Supported | Not validated | Native requires continued traffic with compacted history. |
 | Finish and verify the task after compaction | Not validated | Not validated | On this Qwen3-8B nightly the native test permits skipping the final file and verifier assertions. |
 | Use stored continuation with `previous_response_id` | Not validated | Not validated | The [Responses parameter table](openai-responses-state-conformance.md#responses-support-and-qualification) covers gateway storage and SDK evidence. |
-| Invoke developer-configured MCP; edit inside OpenShell | Not validated | Not validated | Each needs its own client scenario: consume the MCP result, or run the edit and verifier inside the sandbox. |
+| Invoke a developer-configured MCP tool | Not validated | Not validated | A deterministic test runs the pinned CLI against a local Streamable HTTP MCP server through `openai_client_tool_compat`. It asserts the CLI's own `tool_search` discovery, the lowered `mcp__{server}` namespace member on the backend wire, and the returned marker in both the backend conversation and a completed client turn. The backend is scripted and no model is involved, so this qualifies the client and gateway contract rather than a GPU configuration. |
+| Edit inside OpenShell | Not validated | Not validated | Requires a client scenario that runs the edit and verifier inside the sandbox. |
 | Hosted web search from Codex | Supported | Supported | The [November 26 GPU run](https://github.com/praxis-proxy/ai/actions/runs/45806924447) completed authenticated Tavily searches on both routes. Each CLI answer cited an exact returned source URL. Native enables native_tool_compat. Search uses read-only sandbox mode and live web search. |
 | Image input or WebSocket sessions | Not validated | Not validated | The edit used text and HTTP. The vision workflow exercises SDK image input. |
 

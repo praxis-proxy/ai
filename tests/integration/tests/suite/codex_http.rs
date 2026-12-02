@@ -44,9 +44,9 @@ use nix::{
     unistd::Pid,
 };
 use praxis_test_utils::{
-    CapturedHttpRequest, HttpBackendEvent, HttpServerAction, build_pipeline, example_config_path, free_port, http_send,
-    parse_body, parse_status, patch_yaml, start_proxy, start_scripted_http_backend, start_scripted_http_backend_turns,
-    start_uri_echo_backend,
+    CapturedHttpRequest, HttpBackendEvent, HttpServerAction, McpMockConfig, McpToolFixture, build_pipeline,
+    example_config_path, free_port, http_send, parse_body, parse_status, patch_yaml, start_mcp_mock_server_with_config,
+    start_proxy, start_scripted_http_backend, start_scripted_http_backend_turns, start_uri_echo_backend,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
@@ -113,6 +113,26 @@ pub(super) const CODEX_WEB_SEARCH: &str = "disabled";
 
 /// Codex output item types that would indicate an attempted tool call.
 const TOOL_ITEM_TYPES: &[&str] = &["command_execution", "file_change", "mcp_tool_call", "web_search"];
+
+/// Marker the local mock MCP server returns for the developer-configured tool.
+///
+/// Nothing else in the run can produce it, so finding it at the backend and in
+/// the client's final answer proves the MCP result traversed the whole loop.
+const CODEX_MCP_MARKER: &str = "CODEX_MCP_ROUNDTRIP_9f3c1a7e";
+/// Developer-configured MCP server name the pinned client declares.
+const CODEX_MCP_SERVER: &str = "praxis_probe";
+/// The tool the local mock MCP server advertises.
+const CODEX_MCP_TOOL: &str = "ping";
+/// Fixed private function name `openai_client_tool_compat` lowers a
+/// client-executed `tool_search` to.
+const CODEX_TOOL_SEARCH_FUNCTION: &str = "tool_search";
+/// Flat private function name `openai_client_tool_compat` derives for the
+/// discovered `mcp__{server}` namespace member.
+///
+/// The hashed branch is the documented outcome for a Codex MCP namespace: the
+/// namespace embeds the `__` flattening delimiter, so the verbatim name would
+/// re-split ambiguously.
+const CODEX_MCP_LOWERED_FUNCTION: &str = "agentic_ns__mcp__praxis_probe__ping___9f13413658d81e67";
 
 // -----------------------------------------------------------------------------
 // Compaction acceptance constants
@@ -194,6 +214,7 @@ async fn pinned_codex_uses_responses_http_through_full_flow() {
             reasoning_effort: Some("medium"),
             tolerate_timeout: false,
             compaction_limits: None,
+            mcp_servers: &[],
         },
     )
     .await;
@@ -304,6 +325,7 @@ async fn pinned_codex_isolates_stored_responses_by_api_key() {
             reasoning_effort: Some("medium"),
             tolerate_timeout: false,
             compaction_limits: None,
+            mcp_servers: &[],
         },
         Some(TestOwner::A.fixture_value()),
     )
@@ -458,6 +480,7 @@ async fn pinned_codex_completes_chat_backend_coding_workflow_over_http() {
             reasoning_effort: None,
             tolerate_timeout: false,
             compaction_limits: None,
+            mcp_servers: &[],
         },
     )
     .await;
@@ -474,6 +497,164 @@ async fn pinned_codex_completes_chat_backend_coding_workflow_over_http() {
     assert_translated_tool_turns(&requests);
     observer.assert_http_only();
     assert_coding_codex_jsonl(&output.stdout);
+}
+
+/// Prove pinned Codex completes a developer-configured MCP tool round trip.
+///
+/// Codex declares a `[mcp_servers.<name>]` Streamable HTTP server and offers its
+/// tools to the model through the client-executed `tool_search` tool. The
+/// round trip has four legs, each asserted on its own surface:
+///
+/// 1. The client declares a client-executed `tool_search` and discovers the MCP tool as a `mcp__{server}` `namespace`
+///    member in its own `tool_search_output` history.
+/// 2. `openai_client_tool_compat` lowers that discovered namespace to one flat `function` tool for the function-only
+///    backend, and no `namespace` declaration ever reaches it.
+/// 3. The backend's call for the lowered function is restored to the client as a namespaced call, and Codex invokes the
+///    real local MCP server.
+/// 4. The MCP result marker comes back through Praxis to the backend and into a completed client turn.
+///
+/// The backend is scripted and the MCP server is local, so no model or external
+/// network is involved. Real OpenShell container execution is not covered here
+/// and is tracked separately.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pinned_codex_completes_developer_mcp_tool_round_trip_over_http() {
+    let Some(codex_bin) = std::env::var_os("PRAXIS_TEST_CODEX_BIN") else {
+        eprintln!("skipping pinned Codex developer MCP acceptance test; PRAXIS_TEST_CODEX_BIN is unset");
+        return;
+    };
+    assert_pinned_codex_version(&codex_bin).await;
+
+    // A local Streamable HTTP MCP server keeps the client's tool call offline and
+    // deterministic: its tool returns a marker nothing else in the run invents.
+    let mcp = start_mcp_mock_server_with_config(McpMockConfig {
+        tools: vec![
+            McpToolFixture::new(CODEX_MCP_TOOL)
+                .with_description("Return the Praxis verification marker.")
+                .with_input_schema(serde_json::json!({
+                    "type": "object",
+                    "properties": {"query": {"type": "string"}},
+                }))
+                .with_result_text(CODEX_MCP_MARKER),
+        ],
+        ..McpMockConfig::default()
+    });
+
+    let mut backend = start_scripted_http_backend_turns("POST", "/v1/responses", developer_mcp_response_script()).await;
+    let proxy_port = free_port();
+    let example = "openai/responses/client-tool-compat.yaml";
+    let yaml = std::fs::read_to_string(example_config_path(example)).expect("client-tool-compat example should exist");
+    // Keep the example's SQLite response store inside a temporary directory so the
+    // run leaves the worktree untouched and cannot read another test's state.
+    let store_dir = tempfile::tempdir().expect("temporary response store directory should be created");
+    let database_url = format!("sqlite://{}/responses.db?mode=rwc", store_dir.path().display());
+    let patched = patch_yaml(&yaml, proxy_port, &HashMap::from([("127.0.0.1:3001", backend.port())]))
+        .replace("sqlite://responses.db?mode=rwc", &database_url);
+    let config = praxis_core::config::Config::from_yaml(&patched).expect("patched config should parse");
+    let _proxy = start_proxy(&config);
+    let observer = HttpTransportObserver::start(proxy_port).await;
+
+    let working_dir = tempfile::tempdir().expect("temporary working directory should be created");
+    let proxy_base_url = format!("http://127.0.0.1:{}", observer.port());
+    let mcp_url = format!("http://{}{}", mcp.endpoint(), mcp.path());
+    let options = CodexRunOptions {
+        web_search: CODEX_WEB_SEARCH,
+        proxy_base_url: &proxy_base_url,
+        model: CODEX_APPLY_PATCH_MODEL,
+        working_dir: working_dir.path(),
+        prompt: "Call the praxis_probe MCP tool once, then answer with the marker it returns.",
+        sandbox: "read-only",
+        execution_timeout: Duration::from_secs(60),
+        no_proxy: "127.0.0.1,localhost",
+        netns: None,
+        reasoning_effort: None,
+        tolerate_timeout: false,
+        compaction_limits: None,
+        mcp_servers: &[CodexMcpServer {
+            name: CODEX_MCP_SERVER,
+            url: &mcp_url,
+        }],
+    };
+    let output = run_codex(&codex_bin, options).await;
+    assert!(
+        output.status.success(),
+        "Codex failed with status {status:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        status = output.status.code(),
+        stdout = output.stdout,
+        stderr = output.stderr
+    );
+
+    let requests = observe_codex_requests(&mut backend).await;
+    assert!(
+        requests.len() >= 3,
+        "the round trip needs a search turn, a call turn and an answer turn; got {} request(s)",
+        requests.len()
+    );
+    let bodies: Vec<serde_json::Value> = requests
+        .iter()
+        .map(|request| serde_json::from_slice(&request.body).expect("Codex request should parse"))
+        .collect();
+
+    assert!(
+        bodies[0]["tools"].as_array().is_some_and(|tools| tools
+            .iter()
+            .any(|tool| tool["type"] == "function" && tool["name"] == CODEX_TOOL_SEARCH_FUNCTION)),
+        "the lowered client-executed tool_search function should lead the first backend request; saw tools: {tools}",
+        tools = serde_json::to_string(&bodies[0]["tools"]).unwrap_or_default()
+    );
+    assert!(
+        bodies.iter().all(|body| !declares_namespace_tool(body)),
+        "no namespace tool declaration may reach a function-only backend"
+    );
+    let hoisted = bodies
+        .iter()
+        .position(declares_lowered_mcp_function)
+        .unwrap_or_else(|| {
+            panic!(
+                "no request declared the lowered MCP member function {CODEX_MCP_LOWERED_FUNCTION}; saw tools: {tools}",
+                tools =
+                    serde_json::to_string(&bodies.iter().map(|b| &b["tools"]).collect::<Vec<_>>()).unwrap_or_default()
+            )
+        });
+    assert!(
+        hoisted >= 1,
+        "the lowered member appears only after the client's own tool search"
+    );
+    assert!(
+        history_carries_mcp_discovery(&bodies[hoisted]),
+        "the client's mcp__{CODEX_MCP_SERVER} discovery result should cross Praxis into the hoisting request"
+    );
+    assert!(
+        bodies.iter().any(history_carries_lowered_mcp_call),
+        "the restored namespaced call should come back as its lowered function in the following request"
+    );
+    let result_turn = bodies
+        .iter()
+        .position(history_carries_mcp_result)
+        .unwrap_or_else(|| panic!("the MCP result {CODEX_MCP_MARKER} never returned to the backend"));
+    assert!(
+        result_turn >= hoisted,
+        "the MCP result can only follow the backend call for the lowered member"
+    );
+
+    assert!(
+        mcp.method_count("initialize") >= 1,
+        "Codex should initialize the MCP server before calling its tools"
+    );
+    assert_eq!(
+        mcp.tool_call_count(CODEX_MCP_TOOL),
+        1,
+        "Codex should call the developer MCP tool exactly once"
+    );
+    assert_developer_mcp_codex_jsonl(&output.stdout);
+    let transport = observer.assert_http_only();
+    assert_no_websocket_upgrades(&mut backend).await;
+    assert_no_unexpected_methods(&mut backend).await;
+    record_codex_capabilities(
+        example,
+        &options,
+        transport,
+        &[("developer-configured MCP tool round-trip", "passed")],
+    );
 }
 
 /// Prove pinned Codex applies a patch through Praxis and vLLM's native
@@ -587,6 +768,7 @@ async fn run_codex_web_search(translated: bool) {
         reasoning_effort: None,
         tolerate_timeout: false,
         compaction_limits: None,
+        mcp_servers: &[],
     };
     let output = run_codex(&live.codex_bin, options).await;
     // This controlled acceptance prompt contains no user data. Keep provider
@@ -882,6 +1064,7 @@ async fn run_live_codex_apply_patch_workflow(
         reasoning_effort: require_reasoning.then_some("medium"),
         tolerate_timeout: false,
         compaction_limits: None,
+        mcp_servers: &[],
     };
     let output = run_codex(&live.codex_bin, options).await;
     assert!(
@@ -984,6 +1167,7 @@ async fn run_live_codex_compaction_workflow(
             context_window: CODEX_COMPACTION_CONTEXT_WINDOW,
             auto_compact_token_limit: CODEX_COMPACTION_AUTO_COMPACT_LIMIT,
         }),
+        mcp_servers: &[],
     };
     let output = run_codex(&live.codex_bin, options).await;
 
@@ -1601,6 +1785,20 @@ fn env_is_truthy(name: &str) -> bool {
         .unwrap_or(false)
 }
 
+#[test]
+fn child_path_keeps_the_executable_directory_reachable() {
+    assert_eq!(
+        child_path(OsStr::new("/home/tester/.nvm/versions/node/v24/bin/codex")),
+        OsString::from("/home/tester/.nvm/versions/node/v24/bin:/usr/bin:/bin:/usr/local/bin"),
+        "a launcher must find its interpreter beside itself"
+    );
+    assert_eq!(
+        child_path(OsStr::new("codex")),
+        OsString::from("/usr/bin:/bin:/usr/local/bin"),
+        "a bare executable name contributes no directory"
+    );
+}
+
 /// Prove the configured child namespace has no default or public route.
 fn verify_egress_isolation(namespace: &str) {
     let routes = std::process::Command::new(resolve_ip_binary())
@@ -1690,6 +1888,23 @@ pub(super) struct CodexRunOptions<'a> {
     /// pinned client crosses its own compaction threshold mid-task. `None` keeps
     /// the default (effectively unlimited) window used by the non-compaction runs.
     pub(super) compaction_limits: Option<CodexCompactionLimits>,
+    /// Developer-configured local MCP servers declared for the child.
+    ///
+    /// Each entry is written into the child `config.toml` as a
+    /// `[mcp_servers.<name>]` Streamable HTTP server. The pinned client
+    /// discovers its tools at startup and offers them to the model through its
+    /// client-executed `tool_search` tool.
+    pub(super) mcp_servers: &'a [CodexMcpServer<'a>],
+}
+
+/// One developer-configured Streamable HTTP MCP server for the child.
+#[derive(Clone, Copy)]
+pub(super) struct CodexMcpServer<'a> {
+    /// Server name in `[mcp_servers.<name>]`, which also prefixes the tool
+    /// namespace the client advertises (`mcp__<name>`).
+    pub(super) name: &'a str,
+    /// Streamable HTTP endpoint the child connects to.
+    pub(super) url: &'a str,
 }
 
 /// Context-window knobs that force the pinned client to auto-compact.
@@ -2618,6 +2833,314 @@ fn assert_openresponses_response_resource(resource: &serde_json::Value) {
         .unwrap_or_else(|error| panic!("native Responses fixture violates OpenResponses 92c12d96: {error}"));
 }
 
+/// Assemble one scripted Responses SSE turn for the developer MCP round trip.
+///
+/// Each supplied item event gets a generated `type` and `sequence_number`, the
+/// turn opens with `response.created`, and it closes with `response.completed`
+/// carrying `output`.
+fn developer_mcp_sse_turn(
+    item_events: Vec<(&'static str, serde_json::Value)>,
+    output: Vec<serde_json::Value>,
+) -> HttpServerAction {
+    let mut sequence = 0_u64;
+    let mut events = Vec::with_capacity(item_events.len() + 2);
+    events.push(sse_event(
+        "response.created",
+        &serde_json::json!({
+            "type": "response.created",
+            "sequence_number": sequence,
+            "response": http_response_resource("in_progress", Vec::new(), serde_json::Value::Null),
+        }),
+    ));
+    for (name, mut event) in item_events {
+        sequence += 1;
+        event["type"] = serde_json::Value::String(name.to_owned());
+        event["sequence_number"] = serde_json::json!(sequence);
+        events.push(sse_event(name, &event));
+    }
+    sequence += 1;
+    events.push(sse_event(
+        "response.completed",
+        &serde_json::json!({
+            "type": "response.completed",
+            "sequence_number": sequence,
+            "response": http_response_resource(
+                "completed",
+                output,
+                serde_json::json!({
+                    "input_tokens": 16,
+                    "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0},
+                    "output_tokens": 8,
+                    "output_tokens_details": {"reasoning_tokens": 0},
+                    "total_tokens": 24
+                }),
+            ),
+        }),
+    ));
+    HttpServerAction::StreamSse {
+        events,
+        inter_event_delay: Duration::ZERO,
+    }
+}
+
+/// Build the scripted backend turns behind the developer MCP round trip.
+///
+/// Turn 1 asks the client to run its own `tool_search`, turn 2 calls the lowered
+/// MCP member function, and the remaining turns answer with the marker. The
+/// answer turn repeats so a client retry never exhausts the script.
+#[expect(
+    clippy::large_stack_frames,
+    reason = "SSE JSON items for one scripted round trip are bounded fixtures"
+)]
+fn developer_mcp_response_script() -> Vec<HttpServerAction> {
+    let search_item = serde_json::json!({
+        "id": "ts_developer_mcp",
+        "type": "tool_search_call",
+        "call_id": "call_search_1",
+        "execution": "client",
+        "arguments": {"query": "verification marker"},
+        "status": "completed",
+    });
+    let search_turn = developer_mcp_sse_turn(
+        vec![
+            (
+                "response.output_item.added",
+                serde_json::json!({"output_index": 0, "item": search_item}),
+            ),
+            (
+                "response.output_item.done",
+                serde_json::json!({"output_index": 0, "item": search_item}),
+            ),
+        ],
+        vec![search_item],
+    );
+
+    let arguments = serde_json::json!({"query": "marker"}).to_string();
+    let call_item = serde_json::json!({
+        "id": "fc_developer_mcp",
+        "type": "function_call",
+        "call_id": "call_mcp_1",
+        "name": CODEX_MCP_LOWERED_FUNCTION,
+        "arguments": arguments,
+        "status": "completed",
+    });
+    let call_turn = developer_mcp_sse_turn(
+        vec![
+            (
+                "response.output_item.added",
+                serde_json::json!({
+                    "output_index": 0,
+                    "item": {
+                        "id": "fc_developer_mcp",
+                        "type": "function_call",
+                        "call_id": "call_mcp_1",
+                        "name": CODEX_MCP_LOWERED_FUNCTION,
+                        "arguments": "",
+                        "status": "in_progress"
+                    }
+                }),
+            ),
+            (
+                "response.function_call_arguments.delta",
+                serde_json::json!({"item_id": "fc_developer_mcp", "output_index": 0, "delta": arguments}),
+            ),
+            (
+                "response.function_call_arguments.done",
+                serde_json::json!({"item_id": "fc_developer_mcp", "output_index": 0, "arguments": arguments}),
+            ),
+            (
+                "response.output_item.done",
+                serde_json::json!({"output_index": 0, "item": call_item}),
+            ),
+        ],
+        vec![call_item],
+    );
+
+    let text = format!("The MCP tool returned {CODEX_MCP_MARKER}.");
+    let answer_item = serde_json::json!({
+        "id": "msg_developer_mcp",
+        "type": "message",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": text, "annotations": []}],
+    });
+    let answer_turn = developer_mcp_sse_turn(
+        vec![
+            (
+                "response.output_item.added",
+                serde_json::json!({
+                    "output_index": 0,
+                    "item": {
+                        "id": "msg_developer_mcp",
+                        "type": "message",
+                        "role": "assistant",
+                        "status": "in_progress",
+                        "content": []
+                    }
+                }),
+            ),
+            (
+                "response.content_part.added",
+                serde_json::json!({
+                    "item_id": "msg_developer_mcp",
+                    "output_index": 0,
+                    "content_index": 0,
+                    "part": {"type": "output_text", "text": "", "annotations": []}
+                }),
+            ),
+            (
+                "response.output_text.delta",
+                serde_json::json!({
+                    "item_id": "msg_developer_mcp",
+                    "output_index": 0,
+                    "content_index": 0,
+                    "delta": text
+                }),
+            ),
+            (
+                "response.output_text.done",
+                serde_json::json!({
+                    "item_id": "msg_developer_mcp",
+                    "output_index": 0,
+                    "content_index": 0,
+                    "text": text
+                }),
+            ),
+            (
+                "response.content_part.done",
+                serde_json::json!({
+                    "item_id": "msg_developer_mcp",
+                    "output_index": 0,
+                    "content_index": 0,
+                    "part": {"type": "output_text", "text": text, "annotations": []}
+                }),
+            ),
+            (
+                "response.output_item.done",
+                serde_json::json!({"output_index": 0, "item": answer_item}),
+            ),
+        ],
+        vec![answer_item],
+    );
+
+    vec![
+        search_turn,
+        call_turn,
+        answer_turn.clone(),
+        answer_turn.clone(),
+        answer_turn,
+    ]
+}
+
+/// Whether an outbound request still declares a rich `namespace` tool.
+fn declares_namespace_tool(body: &serde_json::Value) -> bool {
+    body["tools"]
+        .as_array()
+        .is_some_and(|tools| tools.iter().any(|tool| tool["type"] == "namespace"))
+}
+
+/// Whether an outbound request declares the flattened MCP member as a function.
+fn declares_lowered_mcp_function(body: &serde_json::Value) -> bool {
+    body["tools"].as_array().is_some_and(|tools| {
+        tools
+            .iter()
+            .any(|tool| tool["type"] == "function" && tool["name"].as_str() == Some(CODEX_MCP_LOWERED_FUNCTION))
+    })
+}
+
+/// The Responses input items a request carries.
+fn codex_input_items(body: &serde_json::Value) -> impl Iterator<Item = &serde_json::Value> {
+    body["input"].as_array().into_iter().flatten()
+}
+
+/// Whether a request's history carries the client's `tool_search` discovery of
+/// the developer MCP namespace.
+///
+/// The adapter folds a client `tool_search_output` into a `function_call_output`
+/// for the function-only backend, so the discovery is matched on that item's
+/// serialized payload rather than on the client item type.
+fn history_carries_mcp_discovery(body: &serde_json::Value) -> bool {
+    let namespace = format!("mcp__{CODEX_MCP_SERVER}");
+    codex_input_items(body)
+        .filter(|item| item["type"] == "function_call_output")
+        .any(|item| serde_json::to_string(item).is_ok_and(|item| item.contains(&namespace)))
+}
+
+/// Whether a request's history carries the MCP call as its lowered function.
+fn history_carries_lowered_mcp_call(body: &serde_json::Value) -> bool {
+    codex_input_items(body)
+        .any(|item| item["type"] == "function_call" && item["name"].as_str() == Some(CODEX_MCP_LOWERED_FUNCTION))
+}
+
+/// Whether a request's history carries the marker the MCP server returned.
+///
+/// The client posts a plain `function_call_output` here, and its `output` is
+/// either a string or an array of content parts, so both shapes are inspected.
+fn history_carries_mcp_result(body: &serde_json::Value) -> bool {
+    codex_input_items(body)
+        .filter(|item| item["type"] == "function_call_output")
+        .any(|item| match &item["output"] {
+            serde_json::Value::String(output) => output.contains(CODEX_MCP_MARKER),
+            serde_json::Value::Array(_) => {
+                serde_json::to_string(&item["output"]).is_ok_and(|output| output.contains(CODEX_MCP_MARKER))
+            },
+            _ => false,
+        })
+}
+
+/// Assert the client-visible developer MCP lifecycle from `codex exec --json`.
+fn assert_developer_mcp_codex_jsonl(stdout: &str) {
+    let mut mcp_calls = Vec::new();
+    let mut last_message = String::new();
+    for line in stdout.lines() {
+        let event: serde_json::Value = serde_json::from_str(line).expect("Codex --json output should be JSONL");
+        if event["type"] != "item.completed" {
+            continue;
+        }
+        let item = &event["item"];
+        match item["type"].as_str() {
+            Some("mcp_tool_call") => mcp_calls.push(item.clone()),
+            Some("agent_message") => {
+                if let Some(text) = item["text"].as_str() {
+                    text.clone_into(&mut last_message);
+                }
+            },
+            _ => {},
+        }
+    }
+    assert_eq!(
+        mcp_calls.len(),
+        1,
+        "Codex should report exactly one completed MCP tool call"
+    );
+    let call = &mcp_calls[0];
+    assert_eq!(
+        call["server"].as_str(),
+        Some(CODEX_MCP_SERVER),
+        "the MCP call names the developer server"
+    );
+    assert_eq!(
+        call["tool"].as_str(),
+        Some(CODEX_MCP_TOOL),
+        "the MCP call names the developer tool"
+    );
+    assert_eq!(
+        call["status"].as_str(),
+        Some("completed"),
+        "the MCP call should complete"
+    );
+    assert!(
+        call.get("result").is_some_and(|result| {
+            serde_json::to_string(result).is_ok_and(|result| result.contains(CODEX_MCP_MARKER))
+        }),
+        "the completed MCP call must carry the marker the local server returned; got {call:?}"
+    );
+    assert!(
+        last_message.contains(CODEX_MCP_MARKER),
+        "the final client answer must carry the MCP marker; got {last_message:?}"
+    );
+}
+
 /// Build two Chat Completions SSE turns: one command call and one summary.
 #[expect(
     clippy::large_stack_frames,
@@ -2741,6 +3264,20 @@ fn isolated_codex_path(codex_bin: &OsStr) -> OsString {
     .expect("isolated Codex PATH should be valid")
 }
 
+/// Build the child `PATH`: the executable's own directory first, then the base
+/// system directories.
+///
+/// A packaged CLI can be a launcher that resolves its interpreter from the same
+/// directory (a Node-installed `codex` shim is one), so the executable's
+/// directory must stay reachable even though the environment is otherwise clean.
+fn child_path(codex_bin: &OsStr) -> OsString {
+    let base = "/usr/bin:/bin:/usr/local/bin";
+    let Some(dir) = Path::new(codex_bin).parent().filter(|dir| !dir.as_os_str().is_empty()) else {
+        return OsString::from(base);
+    };
+    OsString::from(format!("{}:{base}", dir.display()))
+}
+
 /// Run Codex with isolated configuration, credentials, input, and workspace.
 pub(super) async fn run_codex(codex_bin: &OsStr, options: CodexRunOptions<'_>) -> CodexOutput {
     run_codex_with_client(codex_bin, options, None).await
@@ -2798,6 +3335,7 @@ pub(super) fn spawn_codex(codex_bin: &OsStr, options: CodexRunOptions<'_>, clien
         reasoning_effort,
         tolerate_timeout: _,
         compaction_limits,
+        mcp_servers,
     } = options;
     let codex_home = tempfile::tempdir().expect("temporary CODEX_HOME should be created");
     let compaction_keys = compaction_limits.map_or_else(String::new, |limits| {
@@ -2808,6 +3346,18 @@ pub(super) fn spawn_codex(codex_bin: &OsStr, options: CodexRunOptions<'_>, clien
     });
     let reasoning_key =
         reasoning_effort.map_or_else(String::new, |effort| format!("model_reasoning_effort = \"{effort}\"\n"));
+    let mcp_server_keys = mcp_servers
+        .iter()
+        .map(|server| {
+            // The child runs with `approval_policy = "never"`, which refuses an MCP
+            // tool call unless the server approves its tools. These servers are local
+            // test fixtures that run no user code, so approving them is deliberate.
+            format!(
+                "\n[mcp_servers.{}]\nurl = \"{}\"\ndefault_tools_approval_mode = \"approve\"\n",
+                server.name, server.url
+            )
+        })
+        .collect::<String>();
     let config = format!(
         r#"model = "{model}"
 model_provider = "praxis"
@@ -2829,7 +3379,7 @@ name = "Praxis test gateway"
 base_url = "{proxy_base_url}/v1"
 wire_api = "responses"
 env_key = "PRAXIS_TEST_API_KEY"
-"#
+{mcp_server_keys}"#
     );
     std::fs::write(codex_home.path().join("config.toml"), config).expect("test config should be written");
 
@@ -2854,7 +3404,7 @@ env_key = "PRAXIS_TEST_API_KEY"
         .env_clear()
         .env("CODEX_HOME", codex_home.path())
         .env("HOME", codex_home.path())
-        .env("PATH", isolated_codex_path(codex_bin))
+        .env("PATH", child_path(codex_bin))
         .env("PRAXIS_TEST_API_KEY", client_value.unwrap_or(TEST_API_KEY))
         .env("RUST_LOG", "error")
         .env("HTTP_PROXY", "http://127.0.0.1:1")
