@@ -149,6 +149,46 @@ fn broker_in_connector_chain_streams_mcp_calls_before_completion() {
     assert_eq!(weather.tool_call_count("get_weather"), 1);
 }
 
+/// With `discover: true`, the broker learns the server's tools from the
+/// server's own `tools/list`, sent inside the caller's backend session, and
+/// answers the connector's `tools/list` from that listing.
+#[test]
+fn broker_in_connector_chain_discovers_server_tools() {
+    let model = start_tool_round_model();
+    let weather = start_weather_server();
+    let proxy = start_proxy(&discovery_config(model.port(), &weather));
+
+    let raw = http_send(proxy.addr(), &json_post("/v1/responses", &request_body(false)));
+
+    assert_eq!(parse_status(&raw), 200, "Responses request should succeed: {raw}");
+    assert_eq!(
+        weather.method_count("tools/list"),
+        1,
+        "the broker lists the server's tools once for this caller"
+    );
+    assert!(
+        weather.received_requests().iter().any(|request| {
+            request.json_rpc_method.as_deref() == Some("tools/list")
+                && has_header(&request.headers, "authorization", &format!("Bearer {TOOL_TOKEN}"))
+        }),
+        "discovery runs with the caller's credential"
+    );
+    let first_round = model.requests().into_iter().next().expect("the model is called");
+    assert!(
+        first_round.body.contains(ALLOWED_TOOL),
+        "the model sees the discovered tool under the broker's prefix"
+    );
+    assert!(
+        !first_round.body.contains("delete_forecast"),
+        "a tool hidden by tool_overrides never reaches the model"
+    );
+    assert_eq!(
+        weather.tool_call_count("get_weather"),
+        1,
+        "the discovered tool is callable"
+    );
+}
+
 /// With room for one backend session, a slot the broker failed to release
 /// would refuse the next Responses request's call. A backend error must
 /// release it through the completion hook.
@@ -196,10 +236,10 @@ fn abandoned_call_does_not_leave_its_backend_session_in_use() {
         ..McpMockConfig::default()
     });
     let config = example_config_with(model.port(), &weather, |yaml| {
-        yaml.replacen(
+        replace_once(
+            &yaml,
             "              - filter: openai_mcp_connector\n",
             "              - filter: openai_mcp_connector\n                call_timeout_ms: 200\n",
-            1,
         )
     });
     let proxy = start_proxy(&config);
@@ -272,10 +312,29 @@ fn start_tool_round_model() -> praxis_test_utils::StatefulCapturingGuard {
 /// [`example_config`] with room for a single backend session.
 fn one_session_config(model_port: u16, weather: &McpMockServerGuard) -> praxis_core::config::Config {
     example_config_with(model_port, weather, |yaml| {
-        yaml.replacen(
+        replace_once(
+            &yaml,
             "                        handshake_timeout_ms: 5000\n",
             "                        handshake_timeout_ms: 5000\n                        max_sessions: 1\n",
-            1,
+        )
+    })
+}
+
+/// [`example_config`] with the weather server's tools discovered instead of
+/// listed, and `delete_forecast` hidden.
+fn discovery_config(model_port: u16, weather: &McpMockServerGuard) -> praxis_core::config::Config {
+    example_config_with(model_port, weather, |yaml| {
+        replace_once(
+            &yaml,
+            "                          tools:\n\
+             \x20                           - name: get_weather\n\
+             \x20                             description: Get the weather for a location\n\
+             \x20                           - name: delete_forecast\n\
+             \x20                             description: Delete a stored forecast\n",
+            "                          discover: true\n\
+             \x20                         tool_overrides:\n\
+             \x20                           - name: delete_forecast\n\
+             \x20                             hidden: true\n",
         )
     })
 }
@@ -298,6 +357,12 @@ fn example_config(model_port: u16, weather: &McpMockServerGuard) -> praxis_core:
     example_config_with(model_port, weather, |yaml| yaml)
 }
 
+/// `yaml` with its one occurrence of `from` replaced by `to`.
+fn replace_once(yaml: &str, from: &str, to: &str) -> String {
+    assert!(yaml.contains(from), "the edit must apply to the example");
+    yaml.replacen(from, to, 1)
+}
+
 /// [`example_config`] with `edit` applied to the example YAML.
 fn example_config_with(
     model_port: u16,
@@ -305,9 +370,7 @@ fn example_config_with(
     edit: impl FnOnce(String) -> String,
 ) -> praxis_core::config::Config {
     let path = example_config_path("openai/responses/mcp-broker-chain.yaml");
-    let original = std::fs::read_to_string(path).unwrap();
-    let yaml = edit(original.clone());
-    assert!(yaml.len() >= original.len(), "the edit must apply to the example");
+    let yaml = edit(std::fs::read_to_string(path).unwrap());
     let policy = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../examples/configs/openai/responses/mcp-broker-chain.ppe.yaml")
         .canonicalize()
