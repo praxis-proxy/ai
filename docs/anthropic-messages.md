@@ -562,7 +562,9 @@ translation also:
 - Maps `metadata.user_id` to `safety_identifier` as its SHA-256 hex digest,
   `output_config.effort` to `reasoning_effort`, and a `json_schema`
   `output_config.format` (or the deprecated `output_format`) to a strict
-  `response_format`. Any other `output_config` key gets a 400.
+  `response_format`. Any other `output_config` key gets a 400. A `system`
+  message's `output_config` that equals the top-level one is dropped; any
+  other per-message `output_config` gets a 400.
 - Rejects the MCP connector (`mcp_servers` or any `mcp_toolset` tool) with a
   400 that names it, unless `anthropic_mcp_connector` resolved it earlier in
   the step (see [MCP connector](#mcp-connector)).
