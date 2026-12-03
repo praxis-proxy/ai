@@ -326,6 +326,19 @@ def _write_config(proxy_port: int, model_port: int, mcp_url: str, router_setting
         config = replaced
     if router_settings:
         router_settings = dict(router_settings)
+        if header := router_settings.pop("outbound_header", None):
+            name, value = header
+            chain = (
+                "                timeout_ms: 30000\n"
+                "                outbound_chain:\n"
+                "                  name: mcp-connector-outbound\n"
+                "                  filters:\n"
+                "                    - filter: headers\n"
+                "                      request_set:\n"
+                f"                        - name: {name}\n"
+                f"                          value: {value}"
+            )
+            config = config.replace("                timeout_ms: 30000", chain)
         if limit := router_settings.pop("connector_max_body_bytes", None):
             config = config.replace("                timeout_ms: 30000",
                                     f"                timeout_ms: 30000\n                max_body_bytes: {limit}")
@@ -389,6 +402,7 @@ def stack(request):
 def client(stack):
     stack["model"].requests.clear()
     stack["mcp"].requests.clear()
+    stack["mcp"].headers.clear()
     return Anthropic(
         base_url=f"http://127.0.0.1:{stack['proxy_port']}",
         api_key="test-anthropic-key",
@@ -654,6 +668,18 @@ class TestAnthropicMcpConnector:
                 seen.extend(event.type for event in stream)
         assert failure.value.status_code == 200 and seen.count("message_start") == 1
         assert len(stack["model"].requests) == 1 and not stack["mcp"].calls("tools/call")
+
+    @pytest.mark.parametrize("stack", [{"outbound_header": ("X-MCP-Client", "praxis-ai-gateway")}], indirect=True)
+    def test_outbound_chain_runs_on_every_mcp_exchange(self, client, stack):
+        response = client.beta.messages.create(**_connector_kwargs(stack))
+
+        assert [block.type for block in response.content][-1] == "text"
+        methods = [message.get("method") for message in stack["mcp"].requests]
+        assert "tools/list" in methods and "tools/call" in methods, methods
+        assert stack["mcp"].headers, "the MCP server received no requests"
+        assert all(h.get("x-mcp-client") == "praxis-ai-gateway" for h in stack["mcp"].headers), (
+            "every MCP request passes through the bound outbound chain"
+        )
 
     @pytest.mark.parametrize("stack", [{"connector_max_body_bytes": 2048}], indirect=True)
     @pytest.mark.parametrize("prompt", ["truncated HTTP error", "oversized HTTP error"])

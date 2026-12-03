@@ -651,8 +651,13 @@ pub(crate) async fn execute_single_call<R: McpCallOutcome>(
     // The opaque key binds target identity to this dispatcher's outbound
     // pipeline, timeout, and forwarding policy. Empty fingerprints construct no
     // key and therefore remain fail-closed and unpooled.
+    let callout = callout.for_entry(entry);
+    let callout = callout.as_ref();
+    let session_key = mcp_client::McpPoolKey::new(options.pool_namespace, target_fingerprint(entry));
+    let pool = session_key.as_ref().map(|key| (options.session_pool, key));
     let result = if let Some(limits) = options.transport_budget {
         mcp_client::call_tool_with_forwarded_headers_budgeted(
+            pool,
             server_url,
             headers,
             authorization,
@@ -668,9 +673,8 @@ pub(crate) async fn execute_single_call<R: McpCallOutcome>(
         )
         .await
     } else {
-        let session_key = mcp_client::McpPoolKey::new(options.pool_namespace, target_fingerprint(entry));
         mcp_client::call_tool_with_forwarded_headers(
-            session_key.as_ref().map(|key| (options.session_pool, key)),
+            pool,
             server_url,
             headers,
             authorization,

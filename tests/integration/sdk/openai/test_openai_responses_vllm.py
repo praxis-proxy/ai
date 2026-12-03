@@ -8571,7 +8571,6 @@ def test_mcp_connector_inside_irr(tmp_path, nemo_guardrails_server, scenario):
                 "\nfilter_chains:\n"
                 "  - name: test-mcp-egress\n"
                 "    filters:\n"
-                "      - filter: openai_mcp_streaming_selector\n"
                 "      - filter: headers\n"
                 "        request_set:\n"
                 "          - name: x-mcp-egress\n"

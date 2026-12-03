@@ -14,9 +14,8 @@
 # credential, add tracing headers, or enforce an allow-list before the request
 # leaves the proxy.
 #
-# An inline outbound chain gets the MCP streaming selector automatically.
-# A named outbound chain must start with openai_mcp_streaming_selector as
-# its first unconditional filter. Both forms work inside the IRR.
+# The chain may be inline or a named `filter_chains` entry; both work inside
+# the IRR.
 #
 # SSRF posture: the outbound MCP callout is validated against the pipeline's
 # `insecure_options.allow_private_upstreams`. This example enables it so the
