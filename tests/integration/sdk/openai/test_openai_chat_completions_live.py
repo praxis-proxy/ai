@@ -16,7 +16,7 @@ import secrets
 from urllib.parse import urlsplit
 
 import pytest
-from openai import NotFoundError, OpenAI
+from openai import BadRequestError, NotFoundError, OpenAI
 
 MODEL = "gpt-4.1-mini-2025-04-14"
 EMBEDDING_MODEL = "text-embedding-3-small"
@@ -116,6 +116,13 @@ def test_embeddings_batch_preserves_order_dimensions_and_usage(client):
     assert response.data[0].embedding != response.data[1].embedding
     assert response.usage.prompt_tokens > 0
     assert response.usage.total_tokens == response.usage.prompt_tokens
+
+
+def test_embeddings_rejects_invalid_dimensions(client):
+    with pytest.raises(BadRequestError) as error:
+        client.embeddings.create(model=EMBEDDING_MODEL, input="Hello.", dimensions=-1)
+    assert error.value.status_code == 400
+    assert "dimensions" in error.value.message
 
 
 def test_responses_reports_text_and_usage(client):

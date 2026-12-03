@@ -547,84 +547,11 @@ fn delete_cleanup_routes_through_outbound_chain() {
 }
 
 // -----------------------------------------------------------------------------
-// Scenario 5: Named outbound chain without selector fails to boot
+// Scenario 5: Named outbound chain boots and streams
 // -----------------------------------------------------------------------------
 
 #[test]
-fn named_outbound_chain_without_selector_fails_to_boot() {
-    let yaml = format!(
-        r#"
-listeners:
-  - name: ai-gateway
-    address: "127.0.0.1:{}"
-    filter_chains: [mcp-pipeline]
-
-filter_chains:
-  - name: mcp-pipeline
-    filters:
-      - filter: ai_operation
-      - filter: openai_responses_request
-        initialize_state: false
-        on_invalid: continue
-        headers:
-          format: x-praxis-ai-format
-          model: x-praxis-ai-model
-          stream: x-praxis-ai-stream
-      - filter: openai_tool_parse
-      - filter: openai_mcp_connector
-        discovery_timeout_ms: 5000
-        outbound_chain: mcp-egress
-      - filter: openai_responses_proxy
-      - filter: router
-        routes:
-          - path: "/v1/responses"
-            headers:
-              x-praxis-ai-format: "openai_responses"
-            cluster: "inference-backend"
-      - filter: load_balancer
-        clusters:
-          - name: "inference-backend"
-            endpoints:
-              - "127.0.0.1:3001"
-
-  # Named chain WITHOUT the selector first - should be rejected
-  - name: mcp-egress
-    filters:
-      - filter: headers
-        request_set:
-          - name: X-MCP-Client
-            value: praxis-ai-gateway
-
-insecure_options:
-  allow_private_endpoints: true
-  allow_private_upstreams: true
-"#,
-        free_port()
-    );
-
-    let config_result = praxis_core::config::Config::from_yaml(&yaml);
-    assert!(
-        config_result.is_ok(),
-        "config parsing should succeed; bind-time validation happens at start_proxy"
-    );
-
-    let result = std::panic::catch_unwind(|| {
-        let config = config_result.unwrap();
-        let _proxy = start_proxy(&config);
-    });
-
-    assert!(
-        result.is_err(),
-        "start_proxy should panic when named outbound_chain lacks selector-first"
-    );
-}
-
-// -----------------------------------------------------------------------------
-// Scenario 6: Named outbound chain with selector first boots and streams
-// -----------------------------------------------------------------------------
-
-#[test]
-fn named_outbound_chain_with_selector_first_boots_and_streams() {
+fn named_outbound_chain_boots_and_streams() {
     let proxy_port = free_port();
     let model = StatefulCapturingBackend::new(vec![(
         200,
@@ -667,10 +594,9 @@ filter_chains:
             endpoints:
               - "127.0.0.1:{backend_port}"
 
-  # Named chain WITH the selector first - should be accepted
+  # Named chain: Praxis binds it and requests streamed replies itself.
   - name: mcp-egress
     filters:
-      - filter: openai_mcp_streaming_selector
       - filter: headers
         request_set:
           - name: X-MCP-Client
@@ -684,11 +610,15 @@ insecure_options:
     );
 
     let config =
-        praxis_core::config::Config::from_yaml(&yaml).expect("config with selector-first named chain should parse");
+        praxis_core::config::Config::from_yaml(&yaml).expect("config with a named outbound chain should parse");
     let proxy = start_proxy(&config);
 
+    // `initialize` answers on an SSE stream the server keeps open. A chain
+    // that buffered replies would wait for the held stream to close and never
+    // finish the handshake, so discovery would not reach `tools/list`.
     let mcp = start_mcp_mock_server_with_config(McpMockConfig {
         tools: vec![McpToolFixture::new("get_weather")],
+        sse_initialize_held_open: true,
         ..McpMockConfig::default()
     });
 
@@ -713,22 +643,46 @@ insecure_options:
     assert_eq!(
         parse_status(&raw),
         200,
-        "named outbound_chain with selector first should boot and complete successfully"
+        "a named outbound_chain should boot and complete successfully"
+    );
+    assert!(
+        model
+            .requests()
+            .iter()
+            .any(|request| request.body.contains("weather__get_weather")),
+        "the tool discovered over the held-open SSE handshake reaches the model"
+    );
+    let posts: Vec<_> = mcp
+        .received_requests()
+        .into_iter()
+        .filter(|request| request.http_method == "POST")
+        .collect();
+    assert!(
+        posts
+            .iter()
+            .any(|request| request.json_rpc_method.as_deref() == Some("tools/list")),
+        "discovery lists tools after the streamed initialize"
+    );
+    assert!(
+        posts.iter().all(|request| request
+            .headers
+            .iter()
+            .any(|(name, value)| name.eq_ignore_ascii_case("x-mcp-client") && value == "praxis-ai-gateway")),
+        "every MCP exchange runs the named chain's header filter"
     );
 }
 
 // -----------------------------------------------------------------------------
-// Scenario 7: StreamBuffer outbound filter fails to boot
+// Scenario 6: StreamBuffer outbound filter fails to boot
 // -----------------------------------------------------------------------------
-// bind_mcp_outbound_chain rejects, at bind time, any outbound chain whose
-// aggregate response-body mode is StreamBuffer, because buffering the response
-// defeats SSE streaming. The stock filters usable in an MCP outbound chain
-// never report a response-body StreamBuffer, so we register a test-only filter
-// (ResponseStreamBufferFilter, name "test_response_stream_buffer") that does,
-// placed after the selector (so the selector-first check passes and the
-// StreamBuffer arm is the reason boot fails). Scenario 6 proves the same chain
-// shape boots when the trailing filter is a stock `headers` filter, so a boot
-// failure here isolates the StreamBuffer rejection.
+// Praxis rejects, at load, an outbound chain whose aggregate response-body
+// mode is StreamBuffer when its caller requires streaming, because buffering
+// the response defeats SSE streaming. The stock filters usable in an MCP
+// outbound chain never report a response-body StreamBuffer, so we register a
+// test-only filter (ResponseStreamBufferFilter, name
+// "test_response_stream_buffer") that does. Scenario 5 proves a named chain
+// with a stock `headers` filter boots, so a boot failure here isolates the
+// StreamBuffer rejection.
 
 #[test]
 fn streambuffer_outbound_filter_fails_to_boot() {
@@ -767,11 +721,9 @@ filter_chains:
             endpoints:
               - "127.0.0.1:3001"
 
-  # Selector first (passes the selector-first check) followed by a response-body
-  # buffering filter - must be rejected at bind time.
+  # A response-body buffering filter - must be rejected at load.
   - name: mcp-egress
     filters:
-      - filter: openai_mcp_streaming_selector
       - filter: test_response_stream_buffer
 
 insecure_options:

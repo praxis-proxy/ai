@@ -678,8 +678,8 @@ async fn initialize_returns_session_and_id() {
             let parsed: serde_json::Value = serde_json::from_str(body_str).unwrap();
             assert_eq!(parsed["result"]["serverInfo"]["name"], "praxis");
             assert!(
-                parsed["result"]["serverInfo"].get("version").is_none(),
-                "current-profile initialize must not include serverInfo.version"
+                parsed["result"]["serverInfo"]["version"].is_string(),
+                "serverInfo is an MCP Implementation, which requires version"
             );
             assert_session_id_format(rejection);
         },
