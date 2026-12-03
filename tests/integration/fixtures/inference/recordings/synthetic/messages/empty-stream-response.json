@@ -50,7 +50,7 @@
             "kind": "json",
             "value": {
               "error": {
-                "message": "upstream stream ended before delivering any content",
+                "message": "upstream stream ended before delivering any content. Ask your platform administrator to verify that the upstream is configured for Chat Completions-format streaming",
                 "type": "api_error"
               },
               "request_id": null,

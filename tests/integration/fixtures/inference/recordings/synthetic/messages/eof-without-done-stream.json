@@ -73,7 +73,7 @@
               },
               {
                 "event": "error",
-                "data": "{\"error\":{\"message\":\"upstream stream ended without a terminal event\",\"type\":\"api_error\"},\"request_id\":null,\"type\":\"error\"}",
+                "data": "{\"error\":{\"message\":\"upstream stream ended without a terminal event. Ask your platform administrator to verify that the upstream is configured for Chat Completions-format streaming\",\"type\":\"api_error\"},\"request_id\":null,\"type\":\"error\"}",
                 "id": null,
                 "retry": null
               }
