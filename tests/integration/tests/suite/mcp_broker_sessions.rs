@@ -552,11 +552,11 @@ fn current_profile_handshake_answers_backend_ping_before_initialize_result() {
 
 #[test]
 fn current_profile_handshake_works_through_a_buffering_outbound_filter() {
-    // `json_body` buffers response bodies, so the handshake reply is read
-    // whole instead of streamed.
+    // `json_body` with a response operation buffers response bodies, so the
+    // handshake reply is read whole instead of streamed.
     let weather = start_session_backend("get_weather");
     let calendar = start_session_backend("create_event");
-    let extra = "outbound_filters:\n            - filter: json_body\n              content_types: [application/json]\n              request_extract:\n                - pointer: /method\n                  metadata: mcp.method";
+    let extra = "outbound_filters:\n            - filter: json_body\n              content_types: [application/json]\n              request_extract:\n                - pointer: /method\n                  metadata: mcp.method\n              response_remove: [/unused]";
     let proxy = start_proxy(&Config::from_yaml(&session_broker_yaml(&weather, &calendar, extra)).unwrap());
     let gateway = initialize_gateway(proxy.addr());
 
