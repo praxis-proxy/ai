@@ -708,7 +708,7 @@ jobs:
   pins:
     name: Load Claude Code + Codex + OpenCode + pi + vLLM acceptance pins
     if: >-
-      (github.event_name == 'schedule' && !inputs.scheduled_codex_candidate) ||
+      github.event_name == 'schedule' ||
       github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'pull_request' &&
        github.event.action == 'labeled' &&
@@ -1525,7 +1525,7 @@ jobs:
         )
       )
     runs-on: ${{ needs.gpu-start-runner.outputs.label }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     permissions:
       contents: read
       packages: read
@@ -1554,7 +1554,9 @@ jobs:
           || inputs.codex_reasoning_parser || 'deepseek_r1' }}
       CODEX_SKIP_TRANSLATED: >-
         ${{ inputs.scheduled_codex_candidate || inputs.codex_skip_translated }}
-      CODEX_TENSOR_PARALLEL_SIZE: ${{ inputs.codex_tensor_parallel_size || '1' }}
+      CODEX_TENSOR_PARALLEL_SIZE: >-
+        ${{ (inputs.scheduled_codex_candidate && '4')
+          || inputs.codex_tensor_parallel_size || '1' }}
       CODEX_MAX_MODEL_LEN: ${{ inputs.codex_max_model_len }}
       GPU_HF_CACHE_DIR: /tmp/praxis-huggingface
     steps:
@@ -1934,7 +1936,7 @@ jobs:
 
       - name: Run Codex live web search (native)
         id: codex_native_search
-        if: ${{ always() && !cancelled() && !inputs.run_compaction_only && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && steps.codex_vllm_preflight.outcome == 'success' && steps.codex_namespace.outcome == 'success' && steps.codex_test_binary.outcome == 'success' }}
+        if: ${{ always() && !cancelled() && !inputs.run_compaction_only && (env.CODEX_CANDIDATE != 'true' || inputs.codex_search_only) && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && steps.codex_vllm_preflight.outcome == 'success' && steps.codex_namespace.outcome == 'success' && steps.codex_test_binary.outcome == 'success' }}
         env:
           TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
           PRAXIS_TEST_CODEX_VLLM_BASE_URL: http://127.0.0.1:8000
@@ -1948,7 +1950,7 @@ jobs:
 
       - name: Run Codex live web search (translated)
         id: codex_translated_search
-        if: ${{ always() && !cancelled() && !inputs.run_compaction_only && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && steps.codex_vllm_preflight.outcome == 'success' && steps.codex_namespace.outcome == 'success' && steps.codex_test_binary.outcome == 'success' && env.CODEX_SKIP_TRANSLATED != 'true' }}
+        if: ${{ always() && !cancelled() && !inputs.run_compaction_only && (env.CODEX_CANDIDATE != 'true' || inputs.codex_search_only) && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && steps.codex_vllm_preflight.outcome == 'success' && steps.codex_namespace.outcome == 'success' && steps.codex_test_binary.outcome == 'success' && env.CODEX_SKIP_TRANSLATED != 'true' }}
         env:
           TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
           PRAXIS_TEST_CODEX_VLLM_BASE_URL: http://127.0.0.1:8000
@@ -3100,7 +3102,7 @@ jobs:
         id: runner-config
         env:
           RUNNER_INSTANCE_TYPE: >-
-            ${{ (inputs.scheduled_codex_candidate && 'p5.4xlarge')
+            ${{ (inputs.scheduled_codex_candidate && 'g6e.12xlarge')
               || inputs.gpu_instance_type || env.GPU_INSTANCE_TYPE }}
         run: |
           printf 'instance-type=%s\n' "$RUNNER_INSTANCE_TYPE" \

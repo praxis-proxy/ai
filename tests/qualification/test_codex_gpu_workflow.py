@@ -49,23 +49,33 @@ class CodexGpuScheduleTest(unittest.TestCase):
             "(github.event_name == 'schedule' ||",
             start,
         )
-        self.assertIn("inputs.scheduled_codex_candidate && 'p5.4xlarge'", start)
+        self.assertIn("inputs.scheduled_codex_candidate && 'g6e.12xlarge'", start)
         self.assertIn("&& vars.AWS_GPU_FALLBACK_SUBNET_IDS || ''", start)
         for job in ("vllm-responses", "vllm-live-cpu", "vllm-responses-postgres"):
             with self.subTest(job=job):
                 self.assertIn("github.event_name != 'schedule'", job_body(job).split("    steps:", 1)[0])
-        for job in ("pins", "vllm-gpu-claude-acceptance", "vllm-gpu-opencode-acceptance",
+        # The pins job MUST still run on scheduled candidate runs because
+        # vllm-gpu-codex-acceptance requires its exported base image and flags.
+        pins_condition = " ".join(job_body("pins").split("    steps:", 1)[0].split())
+        self.assertIn("github.event_name == 'schedule'", pins_condition)
+        self.assertNotIn("!inputs.scheduled_codex_candidate", pins_condition)
+        for job in ("vllm-gpu-claude-acceptance", "vllm-gpu-opencode-acceptance",
                     "vllm-gpu-pi-acceptance", "vllm-gpu-full-suite"):
             with self.subTest(job=job):
                 condition = " ".join(job_body(job).split("    steps:", 1)[0].split())
                 self.assertIn("github.event_name == 'schedule' && !inputs.scheduled_codex_candidate", condition)
         codex = " ".join(job_body(CODEX_JOB).split())
         self.assertIn("needs.gpu-start-runner.result == 'success'", codex)
-        for value in ("openai/gpt-oss-120b", "gpt-oss-120b", "openai", "openai_gptoss"):
+        self.assertIn("timeout-minutes: 90", codex)
+        for value in ("openai/gpt-oss-120b", "gpt-oss-120b", "openai", "openai_gptoss", "4"):
             self.assertIn(f"inputs.scheduled_codex_candidate && '{value}'", codex)
         self.assertIn("CODEX_CANDIDATE: >- ${{ inputs.scheduled_codex_candidate ||", codex)
         self.assertIn("inputs.scheduled_codex_candidate || inputs.codex_skip_translated", codex)
         self.assertIn("env.CODEX_SKIP_TRANSLATED != 'true'", codex)
+        for search_case in ("codex_native_search", "codex_translated_search"):
+            with self.subTest(case=search_case):
+                step = job_body(CODEX_JOB).split(f"        id: {search_case}\n", 1)[1].split("\n      - ", 1)[0]
+                self.assertIn("(env.CODEX_CANDIDATE != 'true' || inputs.codex_search_only)", step)
         for case in ("codex_native", "codex_compaction"):
             with self.subTest(case=case):
                 step = job_body(CODEX_JOB).split(f"        id: {case}\n", 1)[1].split("\n      - ", 1)[0]
@@ -115,6 +125,58 @@ class CodexGpuScheduleTest(unittest.TestCase):
                     )
                     self.assertNotEqual(result.returncode, 0)
                     self.assertFalse(output.exists())
+
+    def test_validate_runner_dry_runs_primary_and_fallback_subnets(self):
+        step = RUNNER_ACTION.split("    - name: Validate EC2 runner configuration\n", 1)[1].split("\n    - ", 1)[0]
+        script = "\n".join(line.removeprefix("        ") for line in step.split("      run: |\n", 1)[1].splitlines())
+        primary, first, second = ("subnet-11111111", "subnet-22222222", "subnet-33333333")
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            aws_stub = directory / "aws"
+            aws_stub.write_text(
+                '#!/bin/bash\n'
+                'printf "%s\\n" "$*" >> "$AWS_LOG"\n'
+                'echo "An error occurred (DryRunOperation) when calling RunInstances" >&2\n'
+                'exit 254\n'
+            )
+            aws_stub.chmod(0o755)
+            aws_log = directory / "aws.log"
+            base_env = {
+                **os.environ,
+                "PATH": f"{directory}:{os.environ['PATH']}",
+                "AWS_LOG": str(aws_log),
+                "AWS_REGION": "us-east-2",
+                "AWS_GPU_AMI_ID": "ami-test",
+                "AWS_SUBNET_ID": primary,
+                "AWS_SECURITY_GROUP_ID": "sg-test",
+                "INSTANCE_TYPE": "g6e.12xlarge",
+                "FALLBACK_SUBNET_IDS": f"{first}\r\n{second}\n{primary}",
+            }
+            result = subprocess.run(["bash", "-c", script], env=base_env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("primary + 2 fallback subnet(s) (3 total)", result.stdout)
+            calls = aws_log.read_text().splitlines()
+            self.assertEqual(len(calls), 3)
+            for subnet, call in zip((primary, first, second), calls, strict=True):
+                self.assertIn(f"--subnet-id {subnet}", call)
+                self.assertIn("--dry-run", call)
+
+            aws_log.unlink()
+            result_primary_only = subprocess.run(
+                ["bash", "-c", script], env={**base_env, "FALLBACK_SUBNET_IDS": ""},
+                capture_output=True, text=True,
+            )
+            self.assertEqual(result_primary_only.returncode, 0, result_primary_only.stderr)
+            self.assertIn("primary subnet only (no fallback subnets configured)", result_primary_only.stdout)
+            self.assertEqual(len(aws_log.read_text().splitlines()), 1)
+
+            for bad in ("not-a-subnet", f"{first} {second} subnet-44444444"):
+                with self.subTest(bad=bad):
+                    bad_result = subprocess.run(
+                        ["bash", "-c", script], env={**base_env, "FALLBACK_SUBNET_IDS": bad},
+                        capture_output=True, text=True,
+                    )
+                    self.assertNotEqual(bad_result.returncode, 0)
 
 
 class CodexGpuDispatchTest(unittest.TestCase):

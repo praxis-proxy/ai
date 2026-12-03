@@ -63,6 +63,7 @@ runs:
         AWS_REGION: ${{ inputs.aws-region }}
         AWS_GPU_AMI_ID: ${{ inputs.ami-id }}
         AWS_SUBNET_ID: ${{ inputs.subnet-id }}
+        FALLBACK_SUBNET_IDS: ${{ inputs.fallback-subnet-ids }}
         AWS_SECURITY_GROUP_ID: ${{ inputs.security-group-id }}
         INSTANCE_TYPE: ${{ inputs.instance-type }}
       run: |
@@ -75,23 +76,50 @@ runs:
           fi
         done
 
+        # Parse and deduplicate primary and fallback subnets across all
+        # whitespace (spaces, tabs, newlines, CRLF) before dry-run.
+        parsed_subnets="$(python3 - <<'PY'
+        import os
+        import re
+
+        primary = os.environ["AWS_SUBNET_ID"].strip()
+        fallback = os.environ.get("FALLBACK_SUBNET_IDS", "").split()
+        subnets = list(dict.fromkeys([primary, *fallback]))
+        subnet_id = re.compile(r"subnet-(?:[0-9a-f]{8}|[0-9a-f]{17})")
+        if len(subnets) > 3 or not all(map(subnet_id.fullmatch, subnets)):
+            raise SystemExit("Expected at most three valid EC2 subnet IDs")
+        for subnet in subnets:
+            print(subnet)
+        PY
+        )"
+        mapfile -t subnets <<< "$parsed_subnets"
+        fallback_count=$(( ${#subnets[@]} - 1 ))
+
         # Fail fast with a clear message when the AMI/subnet/SG are wrong,
         # instead of booting an instance that never registers as a runner.
-        if validation="$(aws ec2 run-instances \
-          --region "$AWS_REGION" \
-          --image-id "$AWS_GPU_AMI_ID" \
-          --instance-type "$INSTANCE_TYPE" \
-          --subnet-id "$AWS_SUBNET_ID" \
-          --security-group-ids "$AWS_SECURITY_GROUP_ID" \
-          --dry-run 2>&1)"; then
-          echo "EC2 dry-run unexpectedly succeeded without returning DryRunOperation" >&2
-          exit 1
-        elif [[ "$validation" != *DryRunOperation* ]]; then
-          echo "$validation" >&2
-          exit 1
-        fi
+        for subnet in "${subnets[@]}"; do
+          if validation="$(aws ec2 run-instances \
+            --region "$AWS_REGION" \
+            --image-id "$AWS_GPU_AMI_ID" \
+            --instance-type "$INSTANCE_TYPE" \
+            --subnet-id "$subnet" \
+            --security-group-ids "$AWS_SECURITY_GROUP_ID" \
+            --dry-run 2>&1)"; then
+            echo "EC2 dry-run unexpectedly succeeded for $subnet" >&2
+            exit 1
+          elif [[ "$validation" != *DryRunOperation* ]]; then
+            echo "EC2 dry-run failed for subnet $subnet: $validation" >&2
+            exit 1
+          fi
+        done
 
-        echo "Validated AMI, subnet, and security group for $INSTANCE_TYPE in $AWS_REGION"
+        if (( fallback_count > 0 )); then
+          echo "Validated AMI, primary + $fallback_count fallback subnet(s)" \
+            "(${#subnets[@]} total), and SG for $INSTANCE_TYPE in $AWS_REGION"
+        else
+          echo "Validated AMI, primary subnet only (no fallback subnets" \
+            "configured), and SG for $INSTANCE_TYPE in $AWS_REGION"
+        fi
 
     - name: Build EC2 subnet fallback
       id: subnets
