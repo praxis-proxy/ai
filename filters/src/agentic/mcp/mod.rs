@@ -4,9 +4,9 @@
 //! MCP protocol filter for body-aware routing and static catalog behavior.
 
 mod broker;
-pub(crate) mod metrics;
 pub(crate) mod config;
 pub(crate) mod envelope;
+pub(crate) mod metrics;
 pub(crate) mod protocol;
 
 #[cfg(test)]
@@ -37,13 +37,9 @@ use tracing::{trace, warn};
 
 use self::{
     config::{McpConfig, MismatchBehavior, MissingHeaderBehavior, build_config},
-    envelope::{McpEnvelope, extract_mcp_envelope},
+    envelope::{McpEnvelope, McpMethod, extract_mcp_envelope},
+    metrics::{McpMetricsState, record_filter_rejection, record_mcp_request, record_tool_call_completed},
 };
-use self::metrics::{
-    record_mcp_request, record_filter_rejection, record_tool_call_completed,
-    McpMetricsState,
-};
-use self::envelope::McpMethod;
 
 // -----------------------------------------------------------------------------
 // McpFilter
@@ -192,10 +188,7 @@ impl HttpFilter for McpFilter {
         // Recorded before selector/header validation so rejected requests
         // are still counted in praxis_mcp_requests_total.
         let method_str = mcp_envelope.method.as_str();
-        let pv = mcp_envelope
-            .protocol_version
-            .as_deref()
-            .unwrap_or("unknown");
+        let pv = mcp_envelope.protocol_version.as_deref().unwrap_or("unknown");
         record_mcp_request(method_str, pv);
 
         if let Some(action) = reject_missing_required_selector(&mcp_envelope, &parsed.envelope, &self.config) {
@@ -226,10 +219,7 @@ impl HttpFilter for McpFilter {
         // Uses filter_state (keyed by current_filter_id) so two MCP filter
         // instances in the same pipeline do not overwrite each other.
         if matches!(mcp_envelope.method, McpMethod::ToolsCall) {
-            let tool_name = mcp_envelope
-                .name
-                .take()
-                .unwrap_or_else(|| "unknown".to_owned());
+            let tool_name = mcp_envelope.name.take().unwrap_or_else(|| "unknown".to_owned());
             ctx.insert_filter_state(McpMetricsState {
                 start: Instant::now(),
                 tool_name,
@@ -239,10 +229,7 @@ impl HttpFilter for McpFilter {
         Ok(FilterAction::Release)
     }
 
-    async fn on_response(
-        &self,
-        ctx: &mut HttpFilterContext<'_>,
-    ) -> Result<FilterAction, FilterError> {
+    async fn on_response(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
         // Only record duration for tool calls that stored metrics state.
         // Uses filter_state (per-instance) so two MCP filters in the same
         // pipeline each track their own tool call independently.
@@ -250,16 +237,11 @@ impl HttpFilter for McpFilter {
             let duration_seconds = state.start.elapsed().as_secs_f64();
 
             let tool = &state.tool_name;
-            let cluster = ctx
-                .cluster_name()
-                .unwrap_or("unknown");
+            let cluster = ctx.cluster_name().unwrap_or("unknown");
 
             // transport_status reflects HTTP status only. JSON-RPC
             // application errors inside HTTP 200 are recorded as "ok".
-            let is_error = ctx
-                .response_header
-                .as_ref()
-                .map_or(true, |r| r.status.as_u16() >= 400);
+            let is_error = ctx.response_header.as_ref().is_none_or(|r| r.status.as_u16() >= 400);
             let transport_status = if is_error { "error" } else { "ok" };
 
             record_tool_call_completed(tool, cluster, transport_status, duration_seconds);
@@ -305,9 +287,9 @@ fn reject_missing_required_selector(
     if requires && mcp.name.is_none() {
         match config.on_invalid {
             OnInvalidBehavior::Reject | OnInvalidBehavior::Error => {
-                    record_filter_rejection(mcp.method.as_str(), "invalid_params");
-                    Some(mcp_invalid_params_rejection(envelope))
-                },
+                record_filter_rejection(mcp.method.as_str(), "invalid_params");
+                Some(mcp_invalid_params_rejection(envelope))
+            },
             OnInvalidBehavior::Continue => Some(FilterAction::Continue),
         }
     } else {
@@ -346,6 +328,7 @@ fn validate_mcp_headers(
 
 /// Validate a single MCP header value against its body-derived counterpart.
 #[expect(clippy::too_many_lines, reason = "present/missing/invalid UTF-8 branches")]
+#[expect(clippy::too_many_arguments, reason = "method needed for metrics rejection labels")]
 fn validate_single_header(
     ctx: &mut HttpFilterContext<'_>,
     header_name: &str,
@@ -361,7 +344,7 @@ fn validate_single_header(
                     MismatchBehavior::Reject => {
                         warn!(header_name = header_name, "MCP header contains invalid UTF-8");
                         record_filter_rejection(method, "header_mismatch");
-                return Err(mcp_header_mismatch_rejection(envelope));
+                        return Err(mcp_header_mismatch_rejection(envelope));
                     },
                     MismatchBehavior::Ignore => return Ok(()),
                 }
@@ -376,7 +359,7 @@ fn validate_single_header(
                             "MCP header/body mismatch"
                         );
                         record_filter_rejection(method, "header_mismatch");
-                return Err(mcp_header_mismatch_rejection(envelope));
+                        return Err(mcp_header_mismatch_rejection(envelope));
                     },
                     MismatchBehavior::Ignore => {},
                 }
