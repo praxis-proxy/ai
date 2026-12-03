@@ -98,7 +98,7 @@ use praxis_ai_store::{
     SweepStats, json_payload_charge, json_values_charge, json_values_fit, retained_charge,
 };
 #[cfg(any(feature = "sqlite", feature = "_postgres"))]
-pub use provisioning::{file_catalog_factories, store_backend_factories};
+pub use provisioning::store_backend_factories;
 #[cfg(feature = "_postgres")]
 pub use schemas::{validate_postgres_table_identifiers, validate_postgres_table_set_identifiers};
 #[cfg(feature = "sqlite")]

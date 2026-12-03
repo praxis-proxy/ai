@@ -39,9 +39,8 @@ pub use factory::{
     StoreBackendFactory,
 };
 pub use files::{
-    CatalogError, CleanupClaim, CleanupState, FileCatalog, FileCatalogFactory, FileCompletion, FileListQuery,
-    FileRecord, FileRecordPage, FilesBackend, FilesBackendFactory, NewFile, ProvisionedFileCatalog, SortDirection,
-    StoredFile,
+    CatalogError, CleanupClaim, CleanupState, FileCatalog, FileCompletion, FileListQuery, FileRecord, FileRecordPage,
+    NewFile, POSTGRES_FILE_CATALOG_BACKEND_ID, SortDirection, StoredFile,
 };
 pub use owner::{StateOwner, StateOwnerError, validate_component};
 pub use reaper_config::{DEFAULT_SWEEP_BATCH_SIZE, DEFAULT_SWEEP_INTERVAL_SECS, ReaperConfig, ReaperPolicy};

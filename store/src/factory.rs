@@ -12,7 +12,7 @@ use std::{fmt, sync::Arc};
 
 use async_trait::async_trait;
 
-use crate::{files::FilesBackend, schema_objects::SchemaObject, traits::PersistedStateBackend};
+use crate::{files::FileCatalog, schema_objects::SchemaObject, traits::PersistedStateBackend};
 
 /// Canonical dedup key for an effective backend configuration.
 ///
@@ -110,7 +110,7 @@ pub trait RetireBackend: Send + Sync {
 
 /// A provisioned backend of one kind, as registered for request-path use.
 ///
-/// Persisted-state backends and the Files backend are separate traits, so the
+/// Persisted-state backends and the file catalog are separate traits, so the
 /// registry, the lifecycle cache and [`ProvisionedBackend`] carry this enum.
 /// Use the explicit constructors: generic `From<Arc<T>>` impls for both
 /// variants would overlap under coherence.
@@ -118,8 +118,8 @@ pub trait RetireBackend: Send + Sync {
 pub enum BackendHandle {
     /// Combined response and conversation-item backend.
     PersistedState(Arc<dyn PersistedStateBackend>),
-    /// Files backend (the catalog today).
-    Files(FilesBackend),
+    /// Durable file catalog.
+    FileCatalog(Arc<dyn FileCatalog>),
 }
 
 impl BackendHandle {
@@ -129,10 +129,10 @@ impl BackendHandle {
         Self::PersistedState(backend)
     }
 
-    /// Wrap a Files backend.
+    /// Wrap a file catalog.
     #[must_use]
-    pub fn files(backend: FilesBackend) -> Self {
-        Self::Files(backend)
+    pub fn file_catalog(catalog: Arc<dyn FileCatalog>) -> Self {
+        Self::FileCatalog(catalog)
     }
 }
 

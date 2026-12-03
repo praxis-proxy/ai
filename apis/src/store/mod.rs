@@ -33,14 +33,11 @@ mod tests;
 
 use std::sync::Arc;
 
-#[cfg(feature = "openai-files")]
-pub use praxis_ai_store::FilesBackendFactory;
-use praxis_ai_store::StoreRegistry;
 // The persistence contracts moved to praxis-ai-store; re-exported at their old
 // paths so existing `crate::store::*` references keep compiling. OwnerScopedStore
 // keeps its former name here.
 pub use praxis_ai_store::{
-    BudgetedRecord, ConversationItemRecord, ConversationItemStore, ConversationRecord, EventLogStatus, FilesBackend,
+    BudgetedRecord, ConversationItemRecord, ConversationItemStore, ConversationRecord, EventLogStatus,
     OwnerScopedStore as OwnerScopedResponseStore, PendingApprovalRecord, PersistedStateBackend, ResponseCasOutcome,
     ResponseEventRecord, ResponseRecord, ResponseStore, StoreError, json_payload_charge, json_values_charge,
     json_values_fit,
@@ -48,6 +45,7 @@ pub use praxis_ai_store::{
 // TLS mode and compression config live in the SQL-free contract crate,
 // re-exported here at their old paths.
 pub use praxis_ai_store::{CompressionAlgorithm, SslMode, StoreCompressionConfig};
+use praxis_ai_store::{FileCatalog, StoreRegistry};
 #[cfg(feature = "store-sqlite")]
 pub use praxis_ai_store_backends::SqliteResponseStore;
 #[cfg(any(feature = "store-sqlite", feature = "_store-postgres"))]
@@ -58,20 +56,6 @@ pub use praxis_ai_store_backends::to_pg_ssl_mode;
 pub use praxis_ai_store_backends::{PgTlsConfig, PostgresResponseStore};
 
 use crate::StateOwner;
-
-/// Build the files combinator factory with every compiled-in catalog backend.
-///
-/// Without `_store-postgres` there is no catalog backend, so any files config
-/// fails validation with an unknown-catalog-backend error.
-#[cfg(feature = "openai-files")]
-#[must_use]
-pub fn files_backend_factory() -> Arc<dyn praxis_ai_store::StoreBackendFactory> {
-    #[cfg(feature = "_store-postgres")]
-    let catalogs = praxis_ai_store_backends::file_catalog_factories();
-    #[cfg(not(feature = "_store-postgres"))]
-    let catalogs = Vec::new();
-    Arc::new(FilesBackendFactory::new(catalogs))
-}
 
 // -----------------------------------------------------------------------------
 // ResponseStoreRegistry
@@ -108,10 +92,10 @@ impl ResponseStoreRegistry {
         self.inner.register(name, store)
     }
 
-    /// Look up a Files backend by name.
+    /// Look up a file catalog by name.
     #[must_use]
-    pub fn files(&self, name: &str) -> Option<FilesBackend> {
-        self.inner.files(name)
+    pub fn file_catalog(&self, name: &str) -> Option<Arc<dyn FileCatalog>> {
+        self.inner.file_catalog(name)
     }
 
     /// Look up a backend by name and bind all request-driven access to `owner`.
@@ -167,7 +151,10 @@ pub use crate::openai::conversations::{CONVERSATIONS_STORE_NAME, store_ref_confi
 /// Registry name of the files backend, and the helper that builds its store
 /// ref config from a filter entry.
 #[cfg(feature = "openai-files")]
-pub use crate::openai::files::{FILES_BACKEND_NAME, FILES_FILTER_NAME, store_ref_config as files_store_ref_config};
+pub use crate::openai::files::{
+    FILE_CATALOG_NAME, FILES_FILTER_NAME, catalog_backend_id as files_catalog_backend_id,
+    store_ref_config as files_store_ref_config,
+};
 pub use crate::openai::responses::DEFAULT_STORE_NAME;
 
 /// Filter type that configures the response store. The serving runtime scans

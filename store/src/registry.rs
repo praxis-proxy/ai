@@ -18,7 +18,7 @@ use dashmap::{DashMap, mapref::entry::Entry};
 
 use crate::{
     factory::BackendHandle,
-    files::FilesBackend,
+    files::FileCatalog,
     owner::StateOwner,
     traits::{PersistedStateBackend, ResponseStore},
     types::{
@@ -641,13 +641,13 @@ impl StoreRegistry {
         self.get_backend(name)
     }
 
-    /// Look up a Files backend by name.
+    /// Look up a file catalog by name.
     ///
     /// Returns `None` when the name is unregistered or holds a different kind
     /// of backend. Clones the handle's `Arc`s only.
     #[must_use]
-    pub fn files(&self, name: &str) -> Option<FilesBackend> {
-        self.get_files(name)
+    pub fn file_catalog(&self, name: &str) -> Option<Arc<dyn FileCatalog>> {
+        self.get_file_catalog(name)
     }
 
     /// Mark this listener's complete store set ready for request traffic.
@@ -670,14 +670,14 @@ impl StoreRegistry {
     fn get_backend(&self, name: &str) -> Option<Arc<dyn PersistedStateBackend>> {
         match self.get_handle(name)? {
             BackendHandle::PersistedState(backend) => Some(backend),
-            BackendHandle::Files(_) => None,
+            BackendHandle::FileCatalog(_) => None,
         }
     }
 
-    /// Internal lookup of a Files backend by name.
-    fn get_files(&self, name: &str) -> Option<FilesBackend> {
+    /// Internal lookup of a file catalog by name.
+    fn get_file_catalog(&self, name: &str) -> Option<Arc<dyn FileCatalog>> {
         match self.get_handle(name)? {
-            BackendHandle::Files(files) => Some(files),
+            BackendHandle::FileCatalog(catalog) => Some(catalog),
             BackendHandle::PersistedState(_) => None,
         }
     }
@@ -773,9 +773,7 @@ mod tests {
     }
 
     fn files_handle() -> BackendHandle {
-        BackendHandle::files(FilesBackend {
-            catalog: Arc::new(StubCatalog),
-        })
+        BackendHandle::file_catalog(Arc::new(StubCatalog))
     }
 
     fn persisted_handle() -> BackendHandle {
@@ -800,10 +798,10 @@ mod tests {
             "files handle is not persisted state"
         );
         assert!(registry.get_scoped("files", &owner).is_none());
-        assert!(registry.files("state").is_none(), "persisted state is not files");
-        assert!(registry.files("missing").is_none());
+        assert!(registry.file_catalog("state").is_none(), "persisted state is not files");
+        assert!(registry.file_catalog("missing").is_none());
         assert!(registry.backend("state").is_some());
-        assert!(registry.files("files").is_some());
+        assert!(registry.file_catalog("files").is_some());
         assert!(registry.contains("files"), "contains is kind-agnostic");
     }
 

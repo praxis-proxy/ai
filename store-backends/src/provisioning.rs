@@ -525,8 +525,8 @@ mod postgres_files_factory {
 
     use async_trait::async_trait;
     use praxis_ai_store::{
-        BackendNamespaceKey, CatalogError, EffectiveConfigKey, FileCatalogFactory, PoolConfig, ProvisionedFileCatalog,
-        RetireBackend, SslMode,
+        BackendHandle, BackendNamespaceKey, CatalogError, EffectiveConfigKey, POSTGRES_FILE_CATALOG_BACKEND_ID,
+        PoolConfig, ProvisionedBackend, RetireBackend, SslMode, StoreBackendFactory,
     };
     use secrecy::{ExposeSecret as _, SecretString};
     use serde::Deserialize;
@@ -541,10 +541,7 @@ mod postgres_files_factory {
         },
     };
 
-    /// Backend id the Postgres catalog factory answers to.
-    pub(crate) const BACKEND_ID: &str = "postgres";
-
-    /// The `catalog` mapping without `backend`.
+    /// The flat catalog mapping.
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct CatalogConfig {
@@ -592,7 +589,7 @@ mod postgres_files_factory {
         /// Everything that needs no I/O: host, TLS, table identifier, quota.
         fn validate(&self) -> Result<(), BackendError> {
             super::validate_host_and_tls(
-                BACKEND_ID,
+                POSTGRES_FILE_CATALOG_BACKEND_ID,
                 self.database_url.expose_secret(),
                 self.allow_private_database_url,
                 &self.tls_config(),
@@ -642,16 +639,16 @@ mod postgres_files_factory {
     pub(crate) struct PostgresFileCatalogFactory;
 
     impl PostgresFileCatalogFactory {
-        /// Parse the `catalog` mapping, failing with a config error.
+        /// Parse the catalog mapping, failing with a config error.
         fn parse(config: &Value) -> Result<CatalogConfig, BackendError> {
             serde_json::from_value(config.clone()).map_err(|e| BackendError::Config(e.to_string()))
         }
     }
 
     #[async_trait]
-    impl FileCatalogFactory for PostgresFileCatalogFactory {
+    impl StoreBackendFactory for PostgresFileCatalogFactory {
         fn backend_id(&self) -> &str {
-            BACKEND_ID
+            POSTGRES_FILE_CATALOG_BACKEND_ID
         }
 
         fn effective_key(&self, config: &Value) -> Result<EffectiveConfigKey, BackendError> {
@@ -686,7 +683,7 @@ mod postgres_files_factory {
             Self::parse(config)?.validate()
         }
 
-        async fn build(&self, config: &Value) -> Result<ProvisionedFileCatalog, BackendError> {
+        async fn build(&self, config: &Value) -> Result<ProvisionedBackend, BackendError> {
             let cfg = Self::parse(config)?;
             // Re-validate on every attempt: the host check guards DNS rebinding.
             cfg.validate()?;
@@ -706,11 +703,11 @@ mod postgres_files_factory {
             .map_err(|_elapsed| permanent(url, "backend initialization timed out after 30 seconds"))?
             .map_err(|error| classify_initialization_error(url, &error))?;
             let catalog = Arc::new(catalog);
-            Ok(ProvisionedFileCatalog {
+            Ok(ProvisionedBackend {
                 retire: Arc::new(CatalogRetire {
                     catalog: Arc::clone(&catalog),
                 }),
-                catalog,
+                backend: BackendHandle::file_catalog(catalog),
             })
         }
     }
@@ -727,23 +724,6 @@ pub fn store_backend_factories() -> Vec<std::sync::Arc<dyn praxis_ai_store::Stor
     factories.push(std::sync::Arc::new(sqlite::SqliteBackendFactory));
     #[cfg(feature = "_postgres")]
     factories.push(std::sync::Arc::new(postgres::PostgresBackendFactory));
-    factories
-}
-
-/// The file-catalog sub-factories compiled into this build, for the
-/// [`praxis_ai_store::FilesBackendFactory`] combinator. Empty without Postgres.
-#[cfg(any(feature = "sqlite", feature = "_postgres"))]
-#[must_use]
-#[cfg_attr(
-    feature = "_postgres",
-    expect(clippy::vec_init_then_push, reason = "the push is feature-gated")
-)]
-#[cfg_attr(
-    not(feature = "_postgres"),
-    expect(unused_mut, reason = "no catalog factory without Postgres")
-)]
-pub fn file_catalog_factories() -> Vec<std::sync::Arc<dyn praxis_ai_store::FileCatalogFactory>> {
-    let mut factories: Vec<std::sync::Arc<dyn praxis_ai_store::FileCatalogFactory>> = Vec::new();
     #[cfg(feature = "_postgres")]
     factories.push(std::sync::Arc::new(postgres_files_factory::PostgresFileCatalogFactory));
     factories
@@ -1233,9 +1213,7 @@ mod tests {
 #[expect(clippy::allow_attributes, reason = "blanket test suppressions")]
 #[allow(clippy::expect_used, clippy::indexing_slicing, clippy::panic, reason = "tests")]
 mod postgres_tests {
-    use praxis_ai_store::{
-        BackendError, BackendHandle, FileCatalogFactory as _, FilesBackendFactory, StoreBackendFactory as _, StoreError,
-    };
+    use praxis_ai_store::{BackendError, BackendHandle, StoreBackendFactory as _, StoreError};
     use serde_json::json;
 
     use super::{
@@ -1439,14 +1417,24 @@ mod postgres_tests {
     }
 
     #[test]
-    fn combinator_validates_and_keys_a_postgres_catalog() {
-        let factory = FilesBackendFactory::new(super::file_catalog_factories());
-        let mut catalog = catalog_config();
-        catalog["backend"] = json!("postgres");
-        let config = json!({ "catalog": catalog });
-        factory.validate_config(&config).expect("valid");
-        assert!(factory.effective_key(&config).is_ok());
-        assert!(factory.namespace_key(&config).expect("namespace").is_some());
+    fn factory_validates_and_keys_a_postgres_catalog() {
+        let config = catalog_config();
+        PostgresFileCatalogFactory.validate_config(&config).expect("valid");
+        assert!(PostgresFileCatalogFactory.effective_key(&config).is_ok());
+        assert!(
+            PostgresFileCatalogFactory
+                .namespace_key(&config)
+                .expect("namespace")
+                .is_some()
+        );
+    }
+
+    /// `BackendCache` keys factories by id; a duplicate would silently replace one.
+    #[test]
+    fn factory_ids_are_unique() {
+        let factories = super::store_backend_factories();
+        let ids: std::collections::HashSet<String> = factories.iter().map(|f| f.backend_id().to_owned()).collect();
+        assert_eq!(ids.len(), factories.len());
     }
 
     #[test]
@@ -1478,25 +1466,23 @@ mod postgres_tests {
         ));
     }
 
-    /// Builds through the combinator against a disposable database, then retires.
+    /// Builds through the factory against a disposable database, then retires.
     #[tokio::test]
     #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
-    async fn combinator_builds_a_postgres_catalog_and_retire_closes_it() {
+    async fn factory_builds_a_postgres_catalog_and_retire_closes_it() {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .expect("clock")
             .as_nanos();
-        let config = json!({ "catalog": {
-            "backend": "postgres",
+        let config = json!({
             "database_url": std::env::var("DATABASE_URL").expect("DATABASE_URL"),
             "files_table": format!("factory_{nanos}"),
             "tenant_quota_bytes": 1024,
             "ssl_mode": "disable",
             "allow_private_database_url": true,
-        }});
-        let factory = FilesBackendFactory::new(super::file_catalog_factories());
-        let built = factory.build(&config).await.expect("build");
-        assert!(matches!(built.backend, BackendHandle::Files(_)));
+        });
+        let built = PostgresFileCatalogFactory.build(&config).await.expect("build");
+        assert!(matches!(built.backend, BackendHandle::FileCatalog(_)));
         built.retire.retire().await;
     }
 }
