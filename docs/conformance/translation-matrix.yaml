@@ -537,13 +537,17 @@ surfaces:
       unsupported-operations:
         status: rejected
         note: >-
-          The translator rejects any Responses operation that is not
-          createResponse, returning a 400 with an OpenAI-shaped error naming the
-          operation. WebSocket upgrades are caught in the request-head phase;
-          compact, count-input-tokens, and resource endpoints are caught in the
-          body phase. The route registry is matched directly, so the guard does
-          not depend on ai_operation. Native passthrough routes are unaffected.
-        evidence: apis/src/openai/responses/responses_to_chat_completions/mod.rs:1248-1320
+          The translator rejects any Responses HTTP operation other than
+          createResponse that reaches its body hook, returning a 400 with an
+          OpenAI-shaped error naming the operation. The guard fires after
+          upstream routing, so earlier filters may serve an operation before
+          the translator sees it (openai_responses_store answers
+          get/delete/input_items locally on translated routes that include
+          it). WebSocket upgrades are blocked earlier by core's body mode
+          guard (StreamBuffer rejects opaque upgrades with a generic 403).
+          The route registry is matched directly, so the guard does not
+          depend on ai_operation.
+        evidence: apis/src/openai/responses/responses_to_chat_completions/mod.rs:916-919; apis/src/openai/responses/responses_to_chat_completions/mod.rs:1237-1262
       error-envelope:
         status: translated-lossy
         note: >-

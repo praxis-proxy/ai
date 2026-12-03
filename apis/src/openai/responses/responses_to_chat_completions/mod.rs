@@ -789,17 +789,6 @@ impl HttpFilter for ResponsesToChatCompletionsFilter {
         true
     }
 
-    fn runs_request_head(&self) -> bool {
-        true
-    }
-
-    async fn on_request_head(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
-        if let Some(rejection) = reject_websocket_upgrade(ctx) {
-            return Ok(rejection);
-        }
-        Ok(FilterAction::Continue)
-    }
-
     async fn on_request(&self, _ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
         Ok(FilterAction::Continue)
     }
@@ -1238,85 +1227,51 @@ fn non_ok_sse_rejection() -> FilterAction {
     ))
 }
 
-/// Reject a Responses WebSocket upgrade before the body conflict guard.
-///
-/// The translator declares `BodyMode::StreamBuffer`, so core refuses an
-/// opaque WebSocket upgrade before the body phase. Rejecting in the
-/// request-head phase returns an OpenAI-shaped 400 instead of core's
-/// generic 403. Only WebSocket is checked here; body-bearing operations
-/// are caught later in [`reject_untranslatable_operation`].
-fn reject_websocket_upgrade(ctx: &HttpFilterContext<'_>) -> Option<FilterAction> {
-    if request_transport(ctx) != Transport::WebSocket {
-        return None;
-    }
-    let matched = responses_routes::match_route(ctx.request.method.as_str(), ctx.request.uri.path(), Transport::WebSocket)?;
-    debug!(
-        operation_id = matched.spec.operation_id(),
-        "rejecting Responses WebSocket operation with no Chat Completions translation"
-    );
-    Some(FilterAction::Reject(untranslatable_rejection(
-        matched.spec.operation_id(),
-    )))
-}
-
 /// Reject a non-create Responses HTTP operation, or pass through traffic
 /// that is not a Responses operation at all.
 ///
 /// Uses the route registry directly so the guard does not depend on
-/// `ai_operation` being in the pipeline. WebSocket upgrades are handled
-/// earlier in [`reject_websocket_upgrade`]; only HTTP operations reach
-/// this point.
+/// `ai_operation` being in the pipeline. WebSocket upgrades never reach
+/// this point: the translator's `StreamBuffer` body mode causes core to
+/// reject opaque upgrades before the body phase.
 fn reject_untranslatable_operation(ctx: &HttpFilterContext<'_>) -> SelectedUpstreamBodyOutcome {
-    if let Some(matched) = responses_routes::match_route(ctx.request.method.as_str(), ctx.request.uri.path(), Transport::Http) {
-        if matched.spec.operation != ResponsesOperation::CreateResponse {
-            debug!(
-                operation_id = matched.spec.operation_id(),
-                "rejecting Responses operation with no Chat Completions translation"
-            );
-            return SelectedUpstreamBodyOutcome::Reject(untranslatable_rejection(
-                matched.spec.operation_id(),
-            ));
-        }
+    if let Some(matched) =
+        responses_routes::match_route(ctx.request.method.as_str(), ctx.request.uri.path(), Transport::Http)
+        && matched.spec.operation != ResponsesOperation::CreateResponse
+    {
+        debug!(
+            operation_id = matched.spec.operation_id(),
+            "rejecting Responses operation with no Chat Completions translation"
+        );
+        return SelectedUpstreamBodyOutcome::Reject(untranslatable_rejection(matched.spec.operation));
     }
     SelectedUpstreamBodyOutcome::Continue
 }
 
+/// Client-facing label for a rejected Responses operation.
+fn client_facing_operation_label(operation: ResponsesOperation) -> &'static str {
+    match operation {
+        ResponsesOperation::CompactConversation => "compact",
+        ResponsesOperation::CountInputTokens => "count input tokens",
+        ResponsesOperation::CancelResponse => "cancel",
+        ResponsesOperation::GetResponse => "get response",
+        ResponsesOperation::DeleteResponse => "delete response",
+        ResponsesOperation::ListInputItems => "list input items",
+        ResponsesOperation::CreateResponse | ResponsesOperation::CreateResponseWebSocket => "create response",
+    }
+}
+
 /// Build the rejection for an untranslatable Responses operation.
-fn untranslatable_rejection(operation_id: &str) -> Rejection {
+fn untranslatable_rejection(operation: ResponsesOperation) -> Rejection {
+    let label = client_facing_operation_label(operation);
     responses_error_rejection(
         400,
         "invalid_request_error",
         &format!(
-            "The '{operation_id}' operation is not supported on a Chat Completions \
+            "The '{label}' operation is not supported on a Chat Completions \
              translation route. Use a native Responses endpoint for this operation.",
         ),
     )
-}
-
-/// Determine the transport from request headers.
-fn request_transport(ctx: &HttpFilterContext<'_>) -> Transport {
-    if ctx.request.method != http::Method::GET {
-        return Transport::Http;
-    }
-    let connection_upgrades = ctx
-        .request
-        .headers
-        .get_all(http::header::CONNECTION)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(','))
-        .any(|token| token.trim().eq_ignore_ascii_case("upgrade"));
-    let mut upgrade_values = ctx.request.headers.get_all(http::header::UPGRADE).iter();
-    let upgrades_to_websocket = upgrade_values
-        .next()
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.trim().eq_ignore_ascii_case("websocket"))
-        && upgrade_values.next().is_none();
-    if connection_upgrades && upgrades_to_websocket {
-        Transport::WebSocket
-    } else {
-        Transport::Http
-    }
 }
 
 /// Build the fail-closed [`Rejection`] for missing classifier or validator state.
