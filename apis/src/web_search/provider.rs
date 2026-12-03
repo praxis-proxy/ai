@@ -656,7 +656,17 @@ impl SearchClient {
     /// Kept as a dedicated leaf so the executor's large run future is boxed in a
     /// minimal frame: the box keeps this future's state machine small (satisfies
     /// `large_futures`) while the surrounding locals stay off the stack that
-    /// materializes the box (satisfies `large_stack_frames`).
+    /// materializes the box. The executor future itself sits at the
+    /// `large_stack_frames` threshold, so whether that lint fires depends on
+    /// the target's layout.
+    #[expect(
+        clippy::allow_attributes,
+        reason = "large_stack_frames fires only on targets where the executor future crosses the threshold"
+    )]
+    #[allow(
+        clippy::large_stack_frames,
+        reason = "the executor future materializes transiently on the stack before `Box::pin` moves it to the heap"
+    )]
     async fn dispatch_callout(
         executor: FilteredSubrequestExecutor,
         outbound: &Arc<FilterPipeline>,
