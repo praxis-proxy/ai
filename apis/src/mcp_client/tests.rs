@@ -2229,7 +2229,7 @@ async fn reused_session_failure_evicts_without_retry() {
         "at-most-once: round 1 (ok) + round 2 reuse attempt (rejected), never a third retry"
     );
     assert!(
-        pool.checkout(&key, TEST_MAX_RESULT_BYTES).session.is_none(),
+        pool.checkout(&key).session.is_none(),
         "a failed reused session must be evicted, not returned to the pool"
     );
 }
@@ -2287,7 +2287,7 @@ async fn reused_session_transparently_reinitializes_after_server_404() {
         "the stale request must be rejected before execution, leaving exactly one execution per round"
     );
 
-    let checkout = pool.checkout(&key, TEST_MAX_RESULT_BYTES);
+    let checkout = pool.checkout(&key);
     assert!(
         checkout.rejected.is_empty(),
         "the reinitialized session must remain compatible"
@@ -2302,14 +2302,18 @@ async fn reused_session_transparently_reinitializes_after_server_404() {
 }
 
 #[tokio::test]
-async fn payload_limit_change_replaces_session_without_fragmenting_identity_key() {
+async fn budgeted_calls_reuse_the_pooled_session() {
     let (url, ct, methods) = start_method_recording_mcp_server().await;
     let pool = McpSessionPool::new();
     let key = McpPoolKey::new(McpPoolNamespace::new(), "identity-shared".to_owned()).unwrap();
     let callout = McpCallout::fabricated(true).unwrap();
+    let generous = McpBudgetedCallLimits {
+        wire_limit: 1024 * 1024,
+        parse_charge_limit: 64 * 1024 * 1024,
+    };
 
     for limit in [TEST_MAX_RESULT_BYTES, TEST_MAX_RESULT_BYTES / 2] {
-        call_tool_with_forwarded_headers(
+        call_tool_with_forwarded_headers_budgeted(
             Some((&pool, &key)),
             &url,
             None,
@@ -2322,6 +2326,7 @@ async fn payload_limit_change_replaces_session_without_fragmenting_identity_key(
             INTEGRATION_TIMEOUT,
             limit,
             &callout,
+            generous,
         )
         .await
         .unwrap();
@@ -2329,10 +2334,60 @@ async fn payload_limit_change_replaces_session_without_fragmenting_identity_key(
 
     assert_eq!(
         method_count(&methods, "initialize"),
-        2,
-        "a different immutable transport limit must replace, not reuse, the warm session"
+        1,
+        "a budgeted call under new limits reuses the warm session"
     );
     assert_eq!(method_count(&methods, "tools/call"), 2);
+    pool.drain().await;
+    ct.cancel();
+}
+
+#[tokio::test]
+async fn reused_session_enforces_the_new_calls_budget() {
+    let (url, ct, methods) = start_method_recording_mcp_server().await;
+    let pool = McpSessionPool::new();
+    let key = McpPoolKey::new(McpPoolNamespace::new(), "identity-shared".to_owned()).unwrap();
+    let callout = McpCallout::fabricated(true).unwrap();
+    let call = |limits| {
+        call_tool_with_forwarded_headers_budgeted(
+            Some((&pool, &key)),
+            &url,
+            None,
+            None,
+            &[],
+            None,
+            None,
+            "echo",
+            serde_json::json!({ "message": "ok" }),
+            INTEGRATION_TIMEOUT,
+            TEST_MAX_RESULT_BYTES,
+            &callout,
+            limits,
+        )
+    };
+
+    call(McpBudgetedCallLimits {
+        wire_limit: 1024 * 1024,
+        parse_charge_limit: 64 * 1024 * 1024,
+    })
+    .await
+    .unwrap();
+    let error = call(McpBudgetedCallLimits {
+        wire_limit: 8,
+        parse_charge_limit: 64 * 1024 * 1024,
+    })
+    .await
+    .expect_err("the reused session must apply the smaller wire limit");
+
+    assert!(
+        matches!(error, McpClientError::ResponseTooLarge { .. }),
+        "an over-limit reply on a reused session is a size error: {error:?}"
+    );
+    assert_eq!(
+        method_count(&methods, "initialize"),
+        1,
+        "the second call reused the session"
+    );
     pool.drain().await;
     ct.cancel();
 }
@@ -2374,8 +2429,9 @@ async fn pool_drain_explicitly_closes_idle_server_session() {
     ct.cancel();
 }
 
-#[tokio::test]
-async fn budgeted_session_close_waits_for_delayed_delete_after_deadline() {
+/// Start an MCP server whose session DELETE completes 100 ms late, and return
+/// its URL, shutdown token, and a flag set once a DELETE has completed.
+async fn start_delayed_delete_server() -> (String, tokio_util::sync::CancellationToken, StdArc<AtomicUsize>) {
     let ct = tokio_util::sync::CancellationToken::new();
     let config = StreamableHttpServerConfig::default()
         .with_sse_keep_alive(None)
@@ -2411,14 +2467,14 @@ async fn budgeted_session_close_waits_for_delayed_delete_after_deadline() {
                 .await,
         );
     });
+    (url, ct, delete_completed)
+}
 
-    let limits = McpBudgetedCallLimits {
-        wire_limit: 4_096,
-        parse_charge_limit: 262_144,
-    };
+/// Open one budgeted tool session against `url`.
+async fn open_budgeted_session(url: &str, limits: McpBudgetedCallLimits) -> PooledSession {
     let callout = McpCallout::fabricated(true).unwrap();
-    let session = open_tool_session(
-        &url,
+    open_tool_session(
+        url,
         None,
         None,
         &[],
@@ -2428,16 +2484,50 @@ async fn budgeted_session_close_waits_for_delayed_delete_after_deadline() {
         TEST_MAX_RESULT_BYTES,
         Some(limits),
         &callout,
-        &parse_display_url(&url),
+        &parse_display_url(url),
     )
     .await
-    .unwrap();
-    close_fresh_session(session, tokio::time::Instant::now(), Some(limits)).await;
+    .unwrap()
+}
+
+/// Request-wide limits for the delayed-DELETE tests.
+const DELAYED_DELETE_LIMITS: McpBudgetedCallLimits = McpBudgetedCallLimits {
+    wire_limit: 4_096,
+    parse_charge_limit: 262_144,
+};
+
+#[tokio::test]
+async fn budgeted_session_close_waits_for_delayed_delete_after_deadline() {
+    let (url, ct, delete_completed) = start_delayed_delete_server().await;
+    let session = open_budgeted_session(&url, DELAYED_DELETE_LIMITS).await;
+    close_fresh_session(session, tokio::time::Instant::now(), Some(DELAYED_DELETE_LIMITS)).await;
     assert_eq!(
         delete_completed.load(Ordering::SeqCst),
         1,
         "the request cannot settle its callout reservation while rmcp still holds the transport"
     );
+    ct.cancel();
+}
+
+#[tokio::test]
+async fn budgeted_check_in_waits_for_a_rejected_sessions_delete() {
+    let (url, ct, delete_completed) = start_delayed_delete_server().await;
+    let pool = McpSessionPool::new();
+    let key = McpPoolKey::new(McpPoolNamespace::new(), "identity-shared".to_owned()).unwrap();
+    for _ in 0..MAX_IDLE_PER_KEY {
+        let idle = open_budgeted_session(&url, DELAYED_DELETE_LIMITS).await;
+        assert!(pool.checkin(key.clone(), idle).is_empty(), "the pool has a free slot");
+    }
+
+    let session = open_budgeted_session(&url, DELAYED_DELETE_LIMITS).await;
+    check_in_session(&pool, &key, session, Some(DELAYED_DELETE_LIMITS)).await;
+
+    assert_eq!(
+        delete_completed.load(Ordering::SeqCst),
+        1,
+        "a budgeted call returns only after the session the full pool turned away is closed"
+    );
+    pool.drain().await;
     ct.cancel();
 }
 
@@ -2503,7 +2593,7 @@ async fn open_pooled_session(url: &str, callout: &McpCallout) -> PooledSession {
 async fn drain_key(pool: &McpSessionPool, key: &McpPoolKey) -> usize {
     let mut count = 0;
     loop {
-        let checkout = pool.checkout(key, TEST_MAX_RESULT_BYTES);
+        let checkout = pool.checkout(key);
         close_sessions(checkout.rejected).await;
         let Some(session) = checkout.session else {
             break;
@@ -2525,12 +2615,12 @@ async fn checkout_removes_emptied_key() {
 
     let rejected = pool.checkin(key.clone(), open_pooled_session(&url, &callout).await);
     close_sessions(rejected).await;
-    let checkout = pool.checkout(&key, TEST_MAX_RESULT_BYTES);
+    let checkout = pool.checkout(&key);
     close_sessions(checkout.rejected).await;
     let session = checkout.session.expect("the single warm session must check out once");
     session.close().await;
     assert!(
-        pool.checkout(&key, TEST_MAX_RESULT_BYTES).session.is_none(),
+        pool.checkout(&key).session.is_none(),
         "the emptied key must be removed, so a second checkout finds nothing"
     );
     ct.cancel();
@@ -2547,7 +2637,7 @@ async fn checkout_rejects_expired_session_before_tool_delivery() {
     close_sessions(rejected).await;
     pool.expire_all_for_test();
 
-    let checkout = pool.checkout(&key, TEST_MAX_RESULT_BYTES);
+    let checkout = pool.checkout(&key);
     assert!(
         checkout.session.is_none(),
         "an expired session must never carry a tool call"
@@ -2572,7 +2662,7 @@ async fn checkout_rejects_session_after_idle_timer_wins_race() {
     close_sessions(rejected).await;
     pool.claim_all_idle_timeouts_for_test();
 
-    let checkout = pool.checkout(&key, TEST_MAX_RESULT_BYTES);
+    let checkout = pool.checkout(&key);
     assert!(
         checkout.session.is_none(),
         "a timer-owned cancellation must never escape checkout as reusable"
@@ -2801,19 +2891,14 @@ async fn list_tools_rejects_oversized_response() {
     // dedicated `ResponseTooLarge` variant, which callers map to HTTP 413 —
     // distinct from the generic 502 a plain `ListTools` failure yields.
     //
-    // NOTE: tools/list is a ClientRequest, so rmcp routes it through the
-    // streaming post_message_with_max_sse_event_size path. The server returns
-    // JSON (not SSE), so praxis buffers anyway (Blocker 5). The executor
-    // backstop passed to execute_streaming is 2x the binding cap (spec §4.5 F3),
-    // so when praxis buffers and trips on an oversized response, it reports the
-    // 2x limit. This is intentional: the buffered fallback is memory-bounded at
-    // 2x the cap (see subrequest_transport.rs streaming_executor_backstop doc).
+    // tools/list is a ClientRequest, so rmcp sends it through the streaming
+    // POST path. The chainless pipeline selects streaming, and the JSON reply
+    // is collected against the control-response ceiling.
     match err {
         McpClientError::ResponseTooLarge { limit, .. } => {
             assert_eq!(
-                limit,
-                2 * MAX_CONTROL_RESPONSE_BYTES,
-                "buffered fallback in execute_streaming is bounded at 2x the binding cap"
+                limit, MAX_CONTROL_RESPONSE_BYTES,
+                "a streamed JSON reply is bounded at the control ceiling"
             );
         },
         other => panic!("oversized response should surface as ResponseTooLarge, got: {other:?}"),
