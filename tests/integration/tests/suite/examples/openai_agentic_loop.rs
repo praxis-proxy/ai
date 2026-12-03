@@ -3866,15 +3866,12 @@ fn two_tool_rounds_accumulate_output_and_usage() {
         "model backend should receive exactly three requests"
     );
 
-    // This example enables max_retained_bytes. Each budgeted tools/call uses a
-    // fresh transport so an older pooled session cannot carry a larger wire or
-    // parser ceiling into the next round. Discovery and both dispatch rounds
-    // therefore initialize separately; unbudgeted pooling is covered by the
-    // mcp_client session-pool tests.
+    // Discovery closes its session; the second round's budgeted tools/call
+    // reuses the first round's pooled session under its own limits.
     assert_eq!(
         mcp.method_count("initialize"),
-        3,
-        "one discovery handshake and one bounded dispatch handshake per tool round"
+        2,
+        "one discovery handshake and one dispatch handshake shared by both rounds"
     );
     assert_eq!(
         mcp.method_count("tools/list"),

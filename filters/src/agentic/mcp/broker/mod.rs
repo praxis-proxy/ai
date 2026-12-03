@@ -1574,10 +1574,10 @@ fn group_by_server(catalog: Vec<CatalogTool>, server_count: usize) -> Vec<Server
     grouped.into_iter().map(Arc::from).collect()
 }
 
-/// Bind a backend callout chain: the MCP streaming selector, then any
-/// operator `outbound_filters`. Each exchange is staged at its server's
-/// cluster, so the chain selects no destination; the clusters are resolved
-/// here so an undeclared one fails config load.
+/// Bind a backend callout chain of the operator's `outbound_filters`. Each
+/// exchange stages its server's cluster and its response mode, so the chain
+/// selects neither; the clusters are resolved here so an undeclared one fails
+/// config load.
 fn bind_backend_chain(
     name: &str,
     servers: &[McpServerConfig],
@@ -1601,25 +1601,13 @@ fn bind_backend_chain(
         clusters.insert(Arc::from(server.cluster.as_str()), cluster);
     }
 
-    let mut filters = Vec::with_capacity(outbound_filters.len().saturating_add(1));
-    filters.push(streaming_selector_entry()?);
-    filters.extend(outbound_filters);
     let pipeline = binding
         .bind_chain(&ChainRef::Inline {
             name: name.to_owned(),
-            filters,
+            filters: outbound_filters,
         })
         .map_err(|e| FilterError::from(format!("mcp: {name} chain failed to bind: {e}")))?;
     Ok((pipeline, clusters))
-}
-
-/// The chain entry that streams an SSE reply as it arrives.
-fn streaming_selector_entry() -> Result<FilterEntry, FilterError> {
-    let entry = serde_yaml::to_value(serde_json::json!({
-        "filter": praxis_ai_apis::McpStreamingSelectorFilter::NAME,
-    }))
-    .map_err(|e| FilterError::from(format!("mcp: streaming selector config: {e}")))?;
-    filter_entry(entry)
 }
 
 /// Sub-request nesting depth, preferring IRR-owned state over the framework
@@ -1633,11 +1621,6 @@ fn callout_depth(iteration_state: Option<&IterationState>, headers: &http::Heade
         },
         IterationState::depth,
     )
-}
-
-/// Deserialize one generated chain entry through [`FilterEntry`]'s own path.
-fn filter_entry(value: serde_yaml::Value) -> Result<FilterEntry, FilterError> {
-    serde_yaml::from_value(value).map_err(|e| FilterError::from(format!("mcp: generated chain entry: {e}")))
 }
 
 /// Rewrite a current-profile `tools/call` for its backend and swap the
@@ -2126,6 +2109,7 @@ fn initialize_response_body(envelope: &JsonRpcEnvelope, protocol_version: &str) 
             },
             "serverInfo": {
                 "name": SERVER_NAME,
+                "version": SERVER_VERSION,
             },
         },
     })

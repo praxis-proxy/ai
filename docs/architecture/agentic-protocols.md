@@ -195,8 +195,7 @@ A `404` from a backend that issued no session is answered the same way, with
 #### Handshake
 
 The handshake runs as a filtered subrequest staged at the server's cluster,
-through an outbound chain of the MCP streaming selector and any
-`outbound_filters`. Server clusters must therefore be declared in top-level
+through an outbound chain of any `outbound_filters`. Server clusters must therefore be declared in top-level
 `clusters:`. The cluster's strategy picks the endpoint for `initialize`; every
 later exchange on the session is pinned to that endpoint. Each exchange goes
 through the MCP client the hosted MCP paths use (`praxis_ai_apis::mcp_session`): `rmcp`

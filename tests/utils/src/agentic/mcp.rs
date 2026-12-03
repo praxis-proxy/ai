@@ -118,6 +118,9 @@ pub struct McpMockConfig {
 
     /// Answer every `tools/call` with HTTP 404.
     pub tools_call_not_found: bool,
+
+    /// Wait this long before answering each `tools/call`.
+    pub tool_call_delay: Option<Duration>,
 }
 
 impl Default for McpMockConfig {
@@ -139,6 +142,7 @@ impl Default for McpMockConfig {
             ping_before_initialize_result: false,
             expire_sessions_once_initialized: false,
             tools_call_not_found: false,
+            tool_call_delay: None,
         }
     }
 }
@@ -826,6 +830,9 @@ fn handle_tools_call(
 ) {
     let name = tool_name.unwrap_or_default();
     let known = tools.iter().any(|t| t.name == name);
+    if let Some(delay) = config.tool_call_delay {
+        std::thread::sleep(delay);
+    }
 
     if !known {
         write_unknown_tool_error(stream, id);

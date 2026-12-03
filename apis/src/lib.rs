@@ -39,10 +39,6 @@ mod lossy_translation;
 pub(crate) mod mcp_client;
 #[cfg(feature = "mcp")]
 pub(crate) mod mcp_core;
-/// Outbound MCP chain selector shared by every MCP adapter. Registered under
-/// its historical `openai_mcp_streaming_selector` name for config stability.
-#[cfg(feature = "mcp-client")]
-pub use mcp_client::McpStreamingSelectorFilter;
 /// MCP session lifecycle for callers that keep their own session map.
 #[cfg(feature = "mcp-client")]
 pub mod mcp_session {

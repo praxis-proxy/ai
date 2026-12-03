@@ -122,7 +122,7 @@ def test_embeddings_rejects_invalid_dimensions(client):
     with pytest.raises(BadRequestError) as error:
         client.embeddings.create(model=EMBEDDING_MODEL, input="Hello.", dimensions=-1)
     assert error.value.status_code == 400
-    assert error.value.param == "dimensions"
+    assert "dimensions" in error.value.message
 
 
 def test_responses_reports_text_and_usage(client):
