@@ -259,7 +259,6 @@ impl McpSessionClient {
 
     /// POST `initialize` and read the session id and negotiated version from
     /// the reply, whether it arrives as JSON or on an SSE stream.
-    #[expect(clippy::large_stack_frames, reason = "executor futures are inherently large")]
     #[expect(
         clippy::too_many_arguments,
         reason = "transport, stage, path, callout, version, and issued-session cell describe one exchange"
@@ -366,7 +365,6 @@ impl McpSessionClient {
     }
 
     /// POST `tools/list` and decode the page from the reply.
-    #[expect(clippy::large_stack_frames, reason = "executor futures are inherently large")]
     #[expect(
         clippy::too_many_arguments,
         reason = "transport, stage, path, callout, scope, and cursor describe one exchange"

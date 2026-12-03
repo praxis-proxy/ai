@@ -1554,36 +1554,47 @@ fn from_config_rejects_zero_timeout() {
     assert!(McpConnectorFilter::from_config(&config).is_err());
 }
 
+/// Build a one-filter pipeline through Core, which binds `outbound_chain`.
+fn build_connector_pipeline(entry: &str) -> Result<praxis_filter::FilterPipeline, praxis_filter::FilterError> {
+    let mut registry = praxis_filter::FilterRegistry::with_builtins();
+    registry
+        .register(
+            "openai_mcp_connector",
+            praxis_filter::FilterFactory::Http(Arc::new(McpConnectorFilter::from_config)),
+        )
+        .unwrap();
+    let mut entries: Vec<praxis_filter::FilterEntry> = serde_yaml::from_str(entry).unwrap();
+    praxis_filter::FilterPipeline::build(&mut entries, &registry)
+}
+
 #[test]
-fn from_config_rejects_inline_outbound_chain() {
-    // The plain-builtin `from_config` path has no chain-binding context, so it
-    // cannot bind *any* configured `outbound_chain` (inline or named). Production
-    // registers this filter as chain-binding via `from_config_with_binding`; the
-    // plain path must reject a configured chain rather than silently drop it.
-    let config = serde_yaml::from_str::<serde_yaml::Value>(
-        "outbound_chain:\n  name: mcp-outbound\n  filters:\n    - filter: headers\n      request_set:\n        - name: x-probe\n          value: v\n",
-    )
-    .unwrap();
-    let Err(error) = McpConnectorFilter::from_config(&config) else {
-        panic!("a configured outbound_chain must be rejected by the plain builtin path");
-    };
+fn core_binds_the_outbound_chain_of_a_url_connector() {
+    let built = build_connector_pipeline(
+        "- filter: openai_mcp_connector\n  connectors: [{id: drive, server_url: 'https://mcp.example/mcp'}]\n  \
+         outbound_chain:\n    name: mcp-egress\n    filters:\n      - filter: headers\n        request_set:\n          \
+         - name: x-probe\n            value: v\n",
+    );
     assert!(
-        error.to_string().contains("chain-binding registration"),
-        "error should point at chain-binding registration: {error}"
+        built.is_ok(),
+        "a URL connector stages its destination: {:?}",
+        built.err()
     );
 }
 
 #[test]
-fn from_config_rejects_named_outbound_chain() {
-    // The plain-builtin path rejects a named chain for the same reason as an
-    // inline one: it has no chain-binding context to resolve it.
-    let config = serde_yaml::from_str::<serde_yaml::Value>("outbound_chain: mcp-outbound\n").unwrap();
-    let Err(error) = McpConnectorFilter::from_config(&config) else {
-        panic!("a named outbound_chain must be rejected");
+fn broker_connector_chain_must_select_the_destination() {
+    let Err(error) = build_connector_pipeline(
+        "- filter: openai_mcp_connector\n  require_connector: true\n  connectors: [{id: tools, broker_path: /mcp}]\n  \
+         outbound_chain:\n    name: no-selector\n    filters:\n      - filter: headers\n        request_set:\n          \
+         - name: x-probe\n            value: v\n",
+    ) else {
+        panic!("a broker_path connector's chain must select its destination");
     };
     assert!(
-        error.to_string().contains("chain-binding registration"),
-        "error should point at chain-binding registration: {error}"
+        error
+            .to_string()
+            .contains("must select a destination or answer locally"),
+        "{error}"
     );
 }
 
@@ -5053,4 +5064,33 @@ fn extract_approval_responses_filters_only_responses() {
     let responses = extract_approval_responses(&messages);
     assert_eq!(responses.len(), 2);
     assert!(responses.iter().copied().all(is_approval_response));
+}
+
+#[test]
+fn broker_connectors_reject_url_connectors_in_the_same_filter() {
+    let Err(error) = McpConnectorFilter::from_config(
+        &serde_yaml::from_str(
+            "require_connector: true\nconnectors:\n  - {id: tools, broker_path: /mcp}\n  \
+         - {id: drive, server_url: 'https://mcp.example/mcp'}\n",
+        )
+        .unwrap(),
+    ) else {
+        panic!("a URL connector must not share the broker's chain");
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("set broker_path on every connector or on none"),
+        "{error}"
+    );
+}
+
+#[test]
+fn broker_connectors_require_require_connector() {
+    let Err(error) = McpConnectorFilter::from_config(
+        &serde_yaml::from_str("connectors:\n  - {id: tools, broker_path: /mcp}\n").unwrap(),
+    ) else {
+        panic!("client server_url entries must not run through the broker's chain");
+    };
+    assert!(error.to_string().contains("require_connector: true"), "{error}");
 }
