@@ -13,9 +13,9 @@
 #[cfg(feature = "openai-files")]
 mod config;
 
-/// Registry name the files backend is provisioned under.
+/// Registry name the file catalog is provisioned under.
 #[cfg(feature = "openai-files")]
-pub const FILES_BACKEND_NAME: &str = "files";
+pub const FILE_CATALOG_NAME: &str = "file_catalog";
 #[cfg(feature = "openai-files")]
 pub(crate) mod contracts;
 #[cfg(feature = "openai-files")]
@@ -35,7 +35,7 @@ mod service;
 mod store;
 
 #[cfg(feature = "openai-files")]
-pub use config::{FILES_FILTER_NAME, store_ref_config};
+pub use config::{FILES_FILTER_NAME, catalog_backend_id, store_ref_config};
 #[cfg(feature = "openai-files")]
 pub use contracts::{FilePurpose, InvalidField, ListOrder as FileListOrder, UploadPurpose};
 #[cfg(feature = "openai-files")]

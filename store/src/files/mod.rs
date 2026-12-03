@@ -9,12 +9,15 @@
 
 mod catalog;
 mod error;
-mod provision;
 mod types;
+
+/// Backend id of the Postgres file catalog factory.
+///
+/// Lives in this SQL-free crate so both `apis` and `store-backends` can name it.
+pub const POSTGRES_FILE_CATALOG_BACKEND_ID: &str = "postgres_file_catalog";
 
 pub use catalog::FileCatalog;
 pub use error::CatalogError;
-pub use provision::{FileCatalogFactory, FilesBackend, FilesBackendFactory, ProvisionedFileCatalog};
 pub use types::{
     CleanupClaim, CleanupState, FileCompletion, FileListQuery, FileRecord, FileRecordPage, NewFile, SortDirection,
     StoredFile,

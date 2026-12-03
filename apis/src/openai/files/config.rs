@@ -3,7 +3,7 @@
 
 //! Configuration for the `openai_files` filter.
 
-use praxis_ai_store::{PoolConfig, SslMode, validate_table_identifier};
+use praxis_ai_store::{POSTGRES_FILE_CATALOG_BACKEND_ID, PoolConfig, SslMode, validate_table_identifier};
 #[cfg(feature = "_store-postgres")]
 use praxis_ai_store_backends::{PgTlsConfig, postgres_url};
 use praxis_filter::{FilterError, parse_filter_config};
@@ -22,8 +22,8 @@ const DEFAULT_FILES_TABLE: &str = "openai_files";
 // CatalogBackend
 // -----------------------------------------------------------------------------
 
-/// Supported file catalog backends. The value is the sub-factory id the files
-/// combinator dispatches on, so it passes through to provisioning unchanged.
+/// Supported file catalog backends. [`catalog_backend_id`] maps each to the id
+/// of the factory that provisions it.
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum CatalogBackend {
@@ -177,15 +177,26 @@ pub(crate) fn validate_config(cfg: &FilesConfig) -> Result<(), FilterError> {
 // Store Ref
 // -----------------------------------------------------------------------------
 
-/// Build the files combinator config for a filter-chain entry:
-/// `{ "catalog": { "backend": .., .. } }`.
+/// Id of the store backend factory that provisions this filter entry's catalog.
 ///
-/// The serving-runtime provisioner reads this so it can register the files
-/// backend into the per-listener registry the filter resolves at request time.
-/// The parsed config applies the defaults (`files_table`); every other value,
+/// # Errors
+///
+/// Returns [`FilterError`] when the config does not parse.
+pub fn catalog_backend_id(filter_config: &serde_yaml::Value) -> Result<&'static str, FilterError> {
+    let cfg: FilesConfig = parse_filter_config(FILES_FILTER_NAME, filter_config)?;
+    Ok(match cfg.catalog.backend {
+        CatalogBackend::Postgres => POSTGRES_FILE_CATALOG_BACKEND_ID,
+    })
+}
+
+/// Build the catalog factory config for a filter-chain entry: the flat
+/// `catalog` mapping without `backend`.
+///
+/// The serving-runtime provisioner reads this so it can register the catalog
+/// into the per-listener registry the filter resolves at request time. The
+/// parsed config applies the defaults (`files_table`); every other value,
 /// including secrets, passes through from the original YAML without a
-/// round-trip. `backend` stays in the mapping because the combinator selects
-/// the catalog sub-factory by it.
+/// round-trip. The backend is selected by [`catalog_backend_id`].
 ///
 /// # Errors
 ///
@@ -195,12 +206,12 @@ pub fn store_ref_config(filter_config: &serde_yaml::Value) -> Result<Value, Filt
     let cfg: FilesConfig = parse_filter_config(FILES_FILTER_NAME, filter_config)?;
     let mut config = serde_json::to_value(filter_config)
         .map_err(|e| FilterError::from(format!("{FILES_FILTER_NAME}: config is not representable as JSON: {e}")))?;
-    let catalog = config
-        .get_mut("catalog")
-        .and_then(Value::as_object_mut)
-        .ok_or_else(|| FilterError::from(format!("{FILES_FILTER_NAME}: 'catalog' must be a mapping")))?;
+    let Some(Value::Object(mut catalog)) = config.get_mut("catalog").map(Value::take) else {
+        return Err(format!("{FILES_FILTER_NAME}: 'catalog' must be a mapping").into());
+    };
+    catalog.remove("backend");
     catalog.insert("files_table".to_owned(), Value::String(cfg.catalog.files_table));
-    Ok(config)
+    Ok(Value::Object(catalog))
 }
 
 #[cfg(test)]
@@ -218,16 +229,19 @@ mod tests {
         "catalog:\n  backend: postgres\n  database_url: postgres://u:p@127.0.0.1/db\n  tenant_quota_bytes: 1024\n";
 
     #[test]
-    fn store_ref_config_applies_defaults_and_keeps_backend() {
+    fn store_ref_config_applies_defaults_and_drops_backend() {
         let config = store_ref_config(&yaml(MINIMAL)).expect("config");
         assert_eq!(
             config,
-            json!({"catalog": {
-                "backend": "postgres",
+            json!({
                 "database_url": "postgres://u:p@127.0.0.1/db",
                 "tenant_quota_bytes": 1024,
                 "files_table": "openai_files",
-            }})
+            })
+        );
+        assert_eq!(
+            catalog_backend_id(&yaml(MINIMAL)).expect("id"),
+            POSTGRES_FILE_CATALOG_BACKEND_ID
         );
     }
 
@@ -235,10 +249,9 @@ mod tests {
     fn store_ref_config_keeps_configured_table_and_passthrough_fields() {
         let text = format!("{MINIMAL}  files_table: my_files\n  ssl_mode: require\n  pool:\n    max_connections: 3\n");
         let config = store_ref_config(&yaml(&text)).expect("config");
-        let catalog = &config["catalog"];
-        assert_eq!(catalog["files_table"], "my_files");
-        assert_eq!(catalog["ssl_mode"], "require");
-        assert_eq!(catalog["pool"]["max_connections"], 3);
+        assert_eq!(config["files_table"], "my_files");
+        assert_eq!(config["ssl_mode"], "require");
+        assert_eq!(config["pool"]["max_connections"], 3);
     }
 
     #[test]

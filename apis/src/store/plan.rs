@@ -25,7 +25,7 @@ use serde_json::Value;
 use super::{CONVERSATIONS_STORE_FILTER_NAME, CONVERSATIONS_STORE_NAME, conversations_store_ref_config};
 use super::{DEFAULT_STORE_NAME, RESPONSE_STORE_FILTER_NAME, discovery::find_store_configs};
 #[cfg(feature = "openai-files")]
-use super::{FILES_BACKEND_NAME, FILES_FILTER_NAME, FilesBackendFactory, files_store_ref_config};
+use super::{FILE_CATALOG_NAME, FILES_FILTER_NAME, files_catalog_backend_id, files_store_ref_config};
 
 /// Location of a store reference within a transport's registry plans.
 pub type StoreRefLocation = (usize, usize);
@@ -76,9 +76,9 @@ fn discover_files_refs(
     find_store_configs(roots, chains, FILES_FILTER_NAME)
         .into_iter()
         .map(|config| {
-            let config = config.map_err(|source| backend_error(FILES_BACKEND_NAME, source))?;
+            let config = config.map_err(|source| backend_error(FILE_CATALOG_NAME, source))?;
             files_store_ref(&config)
-                .map_err(|error| backend_error(FILES_BACKEND_NAME, BackendError::Config(error.to_string())))
+                .map_err(|error| backend_error(FILE_CATALOG_NAME, BackendError::Config(error.to_string())))
         })
         .collect()
 }
@@ -428,13 +428,12 @@ fn conversations_store_ref(filter_config: &serde_yaml::Value) -> Result<StoreRef
     })
 }
 
-/// Build the files combinator ref: the catalog sub-factory is chosen by
-/// `catalog.backend` inside the config.
+/// Build the file catalog ref; `catalog.backend` selects the factory id.
 #[cfg(feature = "openai-files")]
 fn files_store_ref(filter_config: &serde_yaml::Value) -> Result<StoreRef, FilterError> {
     Ok(StoreRef {
-        name: Arc::from(FILES_BACKEND_NAME),
-        backend_id: Arc::from(FilesBackendFactory::BACKEND_ID),
+        name: Arc::from(FILE_CATALOG_NAME),
+        backend_id: Arc::from(files_catalog_backend_id(filter_config)?),
         config: files_store_ref_config(filter_config)?,
     })
 }
@@ -792,7 +791,7 @@ pub fn validate_files_catalog_conflicts<P: AsRef<[StoreRef]>>(
     let refs: Vec<&StoreRef> = plans
         .iter()
         .flat_map(AsRef::as_ref)
-        .filter(|store_ref| store_ref.backend_id.as_ref() == FilesBackendFactory::BACKEND_ID)
+        .filter(|store_ref| store_ref.name.as_ref() == FILE_CATALOG_NAME)
         .collect();
     for (index, first) in refs.iter().enumerate() {
         let Some(namespace) = namespace_key(first, factory_for(first, factories)?)? else {
@@ -816,10 +815,10 @@ pub fn validate_files_catalog_conflicts<P: AsRef<[StoreRef]>>(
     Ok(())
 }
 
-/// One field of a files ref's `catalog` mapping.
+/// One field of a files ref's config.
 #[cfg(feature = "openai-files")]
 fn catalog_field<'a>(store_ref: &'a StoreRef, field: &str) -> Option<&'a Value> {
-    store_ref.config.get("catalog")?.get(field)
+    store_ref.config.get(field)
 }
 
 /// Collapse repeated bindings within one registry, rejecting different identities.
@@ -1242,7 +1241,6 @@ mod tests {
         }
     }
 
-
     #[cfg(feature = "openai-files")]
     const FILES_FILTER: &str = "- filter: openai_files\n  catalog:\n    backend: postgres\n    database_url: postgres://u:p@127.0.0.1/db\n    tenant_quota_bytes: 1024\n";
 
@@ -1262,10 +1260,13 @@ mod tests {
             discover_store_refs_permissive(&roots, &chains),
         ] {
             assert_eq!(refs.len(), 1);
-            assert_eq!(refs[0].name.as_ref(), "files");
-            assert_eq!(refs[0].backend_id.as_ref(), "files");
-            assert_eq!(refs[0].config["catalog"]["backend"], "postgres");
-            assert_eq!(refs[0].config["catalog"]["files_table"], "openai_files");
+            assert_eq!(refs[0].name.as_ref(), FILE_CATALOG_NAME);
+            assert_eq!(
+                refs[0].backend_id.as_ref(),
+                praxis_ai_store::POSTGRES_FILE_CATALOG_BACKEND_ID
+            );
+            assert!(refs[0].config.get("backend").is_none());
+            assert_eq!(refs[0].config["files_table"], "openai_files");
         }
     }
 
@@ -1291,7 +1292,7 @@ mod tests {
         assert!(discover_store_refs_permissive(&roots, &chains).is_empty());
     }
 
-    /// Offline stand-in for the files combinator: namespace comes from the catalog.
+    /// Offline stand-in for the catalog factory: namespace comes from the config.
     #[cfg(feature = "openai-files")]
     struct FilesFactory;
 
@@ -1299,7 +1300,7 @@ mod tests {
     #[async_trait]
     impl StoreBackendFactory for FilesFactory {
         fn backend_id(&self) -> &str {
-            "files"
+            praxis_ai_store::POSTGRES_FILE_CATALOG_BACKEND_ID
         }
 
         fn effective_key(&self, config: &Value) -> Result<EffectiveConfigKey, BackendError> {
@@ -1307,11 +1308,11 @@ mod tests {
         }
 
         fn namespace_key(&self, config: &Value) -> Result<Option<BackendNamespaceKey>, BackendError> {
-            Ok(config["catalog"]["database_url"].as_str().map(BackendNamespaceKey::new))
+            Ok(config["database_url"].as_str().map(BackendNamespaceKey::new))
         }
 
         fn schema_objects(&self, config: &Value) -> Result<Option<Vec<SchemaObject>>, BackendError> {
-            Ok(config["catalog"]["files_table"].as_str().map(|t| {
+            Ok(config["files_table"].as_str().map(|t| {
                 vec![
                     SchemaObject::new("files_table", t),
                     SchemaObject::new("files schema-version table", format!("{t}_schema_version")),
@@ -1333,18 +1334,16 @@ mod tests {
     fn files_factories() -> HashMap<&'static str, &'static dyn StoreBackendFactory> {
         let files: &dyn StoreBackendFactory = &FilesFactory;
         let mut all = factories();
-        all.insert("files", files);
+        all.insert(praxis_ai_store::POSTGRES_FILE_CATALOG_BACKEND_ID, files);
         all
     }
 
     #[cfg(feature = "openai-files")]
     fn files_ref(url: &str, table: &str, quota: u64) -> StoreRef {
         StoreRef {
-            name: Arc::from("files"),
-            backend_id: Arc::from("files"),
-            config: json!({"catalog": {
-                "backend": "postgres", "database_url": url, "files_table": table, "tenant_quota_bytes": quota
-            }}),
+            name: Arc::from(FILE_CATALOG_NAME),
+            backend_id: Arc::from(praxis_ai_store::POSTGRES_FILE_CATALOG_BACKEND_ID),
+            config: json!({ "database_url": url, "files_table": table, "tenant_quota_bytes": quota }),
         }
     }
 

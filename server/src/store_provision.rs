@@ -27,8 +27,6 @@ use pingora_core::{
     server::ShutdownWatch,
     services::{ServiceReadyNotifier, background::BackgroundService},
 };
-#[cfg(feature = "openai-files")]
-use praxis_ai_apis::store::files_backend_factory;
 #[cfg(any(feature = "openai-conversations", feature = "openai-files"))]
 use praxis_ai_apis::store::plan::validate_cross_store_collisions;
 #[cfg(feature = "openai-files")]
@@ -756,22 +754,6 @@ pub type StoreWiring = (
     StoreReadinessHandle,
 );
 
-/// Every store backend factory compiled into this build, including the files
-/// combinator under `openai-files`.
-fn store_factories() -> Vec<Arc<dyn StoreBackendFactory>> {
-    store_backend_factories().into_iter().chain(files_factories()).collect()
-}
-
-/// The files combinator factory, present only under `openai-files`.
-fn files_factories() -> Vec<Arc<dyn StoreBackendFactory>> {
-    #[cfg(feature = "openai-files")]
-    {
-        vec![files_backend_factory()]
-    }
-    #[cfg(not(feature = "openai-files"))]
-    Vec::new()
-}
-
 /// Build the per-listener store registries to install into pipelines and, when
 /// any store is configured, the serving-runtime provisioner and its readiness
 /// handle.
@@ -787,7 +769,7 @@ fn files_factories() -> Vec<Arc<dyn StoreBackendFactory>> {
 /// or its configuration is rejected.
 pub fn build_store_wiring(config: &Config) -> Result<StoreWiring, ProvisionError> {
     let mut plans = build_listener_store_plans(config)?;
-    let factories = store_factories();
+    let factories = store_backend_factories();
     validate_and_deduplicate_refs(&mut plans, &factories, None, None)?;
     let registries = registries_map(&plans);
     let cache = Arc::new(BackendCache::new(factories.clone()));
@@ -1297,7 +1279,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
-    use praxis_ai_apis::store::{FILES_BACKEND_NAME, FilesBackendFactory};
+    use praxis_ai_apis::store::FILE_CATALOG_NAME;
     use praxis_ai_store::{
         BackendError, BackendHandle, BackendNamespaceKey, ConversationItemRecord, ConversationItemStore,
         ConversationRecord, EffectiveConfigKey, EventLogStatus, PendingApprovalRecord, ProvisionedBackend,
@@ -1306,8 +1288,8 @@ mod tests {
     };
     #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
     use praxis_ai_store::{
-        CatalogError, CleanupClaim, FileCatalog, FileCatalogFactory, FileCompletion, FileListQuery, FileRecord,
-        FileRecordPage, NewFile, ProvisionedFileCatalog, StoredFile,
+        CatalogError, CleanupClaim, FileCatalog, FileCompletion, FileListQuery, FileRecord, FileRecordPage, NewFile,
+        POSTGRES_FILE_CATALOG_BACKEND_ID, StoredFile,
     };
     use praxis_filter::FilterRegistry;
     use serde_json::json;
@@ -4582,8 +4564,7 @@ filter_chains:
         );
     }
 
-    // Files catalog provisioning through the real `FilesBackendFactory` over a
-    // fake catalog sub-factory, so no database is needed.
+    // Files catalog provisioning through a fake catalog factory, so no database is needed.
     #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
     /// Catalog stand-in; provisioning never calls it.
     struct NoCatalog;
@@ -4642,7 +4623,7 @@ filter_chains:
     }
 
     #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
-    /// Fake `postgres` catalog sub-factory keyed by table, URL and quota.
+    /// Fake catalog factory keyed by table, URL and quota.
     struct FakeCatalogFactory {
         builds: Arc<AtomicUsize>,
         retires: Arc<AtomicUsize>,
@@ -4650,9 +4631,9 @@ filter_chains:
 
     #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
     #[async_trait]
-    impl FileCatalogFactory for FakeCatalogFactory {
+    impl StoreBackendFactory for FakeCatalogFactory {
         fn backend_id(&self) -> &str {
-            "postgres"
+            POSTGRES_FILE_CATALOG_BACKEND_ID
         }
 
         fn effective_key(&self, config: &serde_json::Value) -> Result<EffectiveConfigKey, BackendError> {
@@ -4680,10 +4661,10 @@ filter_chains:
             Ok(())
         }
 
-        async fn build(&self, _config: &serde_json::Value) -> Result<ProvisionedFileCatalog, BackendError> {
+        async fn build(&self, _config: &serde_json::Value) -> Result<ProvisionedBackend, BackendError> {
             self.builds.fetch_add(1, Ordering::SeqCst);
-            Ok(ProvisionedFileCatalog {
-                catalog: Arc::new(NoCatalog),
+            Ok(ProvisionedBackend {
+                backend: BackendHandle::file_catalog(Arc::new(NoCatalog)),
                 retire: Arc::new(CountingRetire(Arc::clone(&self.retires))),
             })
         }
@@ -4728,12 +4709,10 @@ filter_chains:
         fn start(config: &Config) -> Self {
             let builds = Arc::new(AtomicUsize::new(0));
             let retires = Arc::new(AtomicUsize::new(0));
-            let catalog: Arc<dyn FileCatalogFactory> = Arc::new(FakeCatalogFactory {
+            let factories: Vec<Arc<dyn StoreBackendFactory>> = vec![Arc::new(FakeCatalogFactory {
                 builds: Arc::clone(&builds),
                 retires: Arc::clone(&retires),
-            });
-            let combinator: Arc<dyn StoreBackendFactory> = Arc::new(FilesBackendFactory::new([catalog]));
-            let factories = vec![combinator];
+            })];
             let mut plans = build_listener_store_plans(config).expect("listener store plans");
             validate_and_deduplicate_refs(&mut plans, &factories, None, None).expect("files plans");
             let registries = registries_map(&plans);
@@ -4804,9 +4783,8 @@ filter_chains:
     fn catalog_of(registries: &PreparedRegistries) -> Arc<dyn FileCatalog> {
         registries
             .get("web")
-            .and_then(|registry| registry.files(FILES_BACKEND_NAME))
-            .expect("files backend registered")
-            .catalog
+            .and_then(|registry| registry.file_catalog(FILE_CATALOG_NAME))
+            .expect("file catalog registered")
     }
 
     #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
@@ -4828,7 +4806,7 @@ filter_chains:
 
         let registry = harness.registries.get("web").expect("listener registry");
         assert!(registry.is_ready());
-        assert!(registry.files(FILES_BACKEND_NAME).is_some());
+        assert!(registry.file_catalog(FILE_CATALOG_NAME).is_some());
         assert_eq!(harness.builds.load(Ordering::SeqCst), 1);
 
         harness.stop().await;
@@ -4906,12 +4884,12 @@ filter_chains:
 
     #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
     #[test]
-    fn unknown_catalog_backend_is_rejected_at_wiring() {
-        // A build without a catalog sub-factory, such as one lacking `_store-postgres`.
-        let factories: Vec<Arc<dyn StoreBackendFactory>> = vec![Arc::new(FilesBackendFactory::new([]))];
+    fn missing_catalog_factory_is_rejected_at_wiring() {
+        // A build without a catalog factory, such as one lacking `_store-postgres`.
+        let factories: Vec<Arc<dyn StoreBackendFactory>> = Vec::new();
         let mut plans = build_listener_store_plans(&files_config("openai_files")).expect("listener store plans");
         let error = validate_and_deduplicate_refs(&mut plans, &factories, None, None)
-            .expect_err("no catalog backend is available");
-        assert!(error.to_string().contains("unknown catalog backend"), "{error}");
+            .expect_err("no catalog factory is available");
+        assert!(error.to_string().contains(POSTGRES_FILE_CATALOG_BACKEND_ID), "{error}");
     }
 }

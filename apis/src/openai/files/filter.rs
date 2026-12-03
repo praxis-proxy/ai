@@ -8,15 +8,15 @@
 //! so it works without `ai_operation`. Upload and content are not implemented
 //! locally yet and pass through unchanged.
 
-use std::borrow::Cow;
+use std::{borrow::Cow, sync::Arc};
 
 use async_trait::async_trait;
-use praxis_ai_store::FilesBackend;
+use praxis_ai_store::FileCatalog;
 use praxis_filter::{FilterAction, FilterError, HttpFilter, HttpFilterContext, TerminalResponse, parse_filter_config};
 use tracing::{debug, warn};
 
 use super::{
-    DefaultFileService, FILES_BACKEND_NAME, FileList, FileService, FileServiceError,
+    DefaultFileService, FILE_CATALOG_NAME, FileList, FileService, FileServiceError,
     config::{FILES_FILTER_NAME, FilesConfig, validate_config},
     contracts::{DeleteFileResponse, ListFilesResponse, OpenAiFile},
     handlers,
@@ -106,21 +106,21 @@ impl HttpFilter for OpenaiFilesFilter {
             Err(action) => return Ok(action),
         };
         let query = ctx.request.uri.query();
-        let Some(files) = provisioned_backend(ctx) else {
+        let Some(catalog) = provisioned_catalog(ctx) else {
             warn!(operation = ?operation, status = 503_u16, "files service unavailable");
             return terminal(handlers::unavailable_response());
         };
-        // Built per request, not cached: the backend is provisioned after the
+        // Built per request, not cached: the catalog is provisioned after the
         // filter is built and changes on reload. Costs `Arc` clones only.
-        serve(&DefaultFileService::new(files.catalog, None), owner, &route, query).await
+        serve(&DefaultFileService::new(catalog, None), owner, &route, query).await
     }
 }
 
-/// The files backend provisioned for this request's listener, if any.
-fn provisioned_backend(ctx: &HttpFilterContext<'_>) -> Option<FilesBackend> {
+/// The file catalog provisioned for this request's listener, if any.
+fn provisioned_catalog(ctx: &HttpFilterContext<'_>) -> Option<Arc<dyn FileCatalog>> {
     ctx.extensions
         .get::<ResponseStoreRegistry>()
-        .and_then(|registry| registry.files(FILES_BACKEND_NAME))
+        .and_then(|registry| registry.file_catalog(FILE_CATALOG_NAME))
 }
 
 // -----------------------------------------------------------------------------
@@ -268,7 +268,7 @@ mod tests {
     use http::Method;
     use praxis_ai_store::{
         BackendHandle, CatalogError, CleanupClaim, FileCatalog, FileCompletion, FileListQuery, FileRecord,
-        FileRecordPage, FilesBackend, NewFile, StoreRegistry, StoredFile, memory::InMemoryStore,
+        FileRecordPage, NewFile, StoreRegistry, StoredFile, memory::InMemoryStore,
     };
     use serde_json::{Value, json};
 
@@ -376,17 +376,13 @@ mod tests {
 
     fn register(handle: BackendHandle) -> StoreRegistry {
         let registry = StoreRegistry::new();
-        registry
-            .register_handle(&Arc::from(FILES_BACKEND_NAME), handle)
-            .unwrap();
+        registry.register_handle(&Arc::from(FILE_CATALOG_NAME), handle).unwrap();
         registry
     }
 
     /// A registry holding a files backend whose catalog answers per `outcome`.
     fn registry(outcome: Outcome) -> StoreRegistry {
-        register(BackendHandle::files(FilesBackend {
-            catalog: Arc::new(FakeCatalog(outcome)),
-        }))
+        register(BackendHandle::file_catalog(Arc::new(FakeCatalog(outcome))))
     }
 
     /// Run the filter against `registry`; `owned` installs a trusted owner first.
