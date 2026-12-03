@@ -250,8 +250,9 @@ impl McpCallLimits {
 pub(crate) struct TransportSignalState {
     /// Signal generation assigned to the active initialization or tool call.
     active: Mutex<Option<Arc<OnceLock<TransportSignal>>>>,
-    /// Limits of the call the session serves, or last served while idle.
-    limits: Mutex<McpCallLimits>,
+    /// Limits of the call the session serves, or last served while idle, and
+    /// a count of installs that identifies that call.
+    limits: Mutex<(McpCallLimits, u64)>,
 }
 
 impl TransportSignalState {
@@ -259,30 +260,32 @@ impl TransportSignalState {
     fn new(limits: McpCallLimits) -> Self {
         Self {
             active: Mutex::new(Some(Arc::new(OnceLock::new()))),
-            limits: Mutex::new(limits),
+            limits: Mutex::new((limits, 0)),
         }
     }
 
     /// The limits in force.
     fn limits(&self) -> McpCallLimits {
-        *self.limits.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.limits.lock().unwrap_or_else(std::sync::PoisonError::into_inner).0
     }
 
     /// Ceilings a GET stream applies under the limits in force: the
     /// tool-result wire cap per event, the cumulative backstop, and the
-    /// budgeted preparse ceiling.
+    /// budgeted preparse ceiling, counted from the start of the current call.
     pub(super) fn get_stream_caps(&self) -> crate::mcp_client::sse_adapter::SseCaps {
-        let limits = self.limits();
+        let (limits, epoch) = *self.limits.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         crate::mcp_client::sse_adapter::SseCaps::new(
             limits.tool_result_bytes,
             limits.stream_cumulative_cap,
             limits.budgeted.map(|budget| budget.parse_charge_limit),
         )
+        .for_epoch(epoch)
     }
 
     /// Apply `limits` to the session's next exchanges.
     pub(crate) fn install_limits(&self, limits: McpCallLimits) {
-        *self.limits.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = limits;
+        let mut guard = self.limits.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = (limits, guard.1.wrapping_add(1));
     }
 
     /// Return the active signal, or a detached slot for idle traffic.
@@ -3355,6 +3358,39 @@ mod tests {
             signal.get(),
             Some(TransportSignal::ResponseTooLarge { limit: 64 })
         ));
+    }
+
+    /// The cumulative GET-stream cap charges each call only for the bytes
+    /// delivered while it is current, so traffic from an earlier call cannot
+    /// exhaust a later call's smaller budget.
+    #[tokio::test]
+    async fn open_get_stream_counts_only_the_current_calls_bytes() {
+        let event = Bytes::from(format!("data: {{\"pad\":\"{}\"}}\n\n", "x".repeat(200)));
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let chunks = [event.clone(), event.clone(), event];
+        let body = Box::new(crate::mcp_client::sse_adapter::FakeStreamingBody::from_chunks(
+            chunks, cancelled,
+        ));
+        let (client, signal) = (client(), test_signal());
+        let response = sub_response(200, Some("text/event-stream"), b"");
+        let get = client.classify_get_stream_response(response, Some(body), Arc::clone(&signal).into());
+        let mut stream = get.await.unwrap();
+        for _ in 0..2 {
+            let earlier = futures::StreamExt::next(&mut stream).await.expect("event");
+            assert!(earlier.is_ok(), "the opening call's limits admit its events");
+        }
+
+        let budget = McpBudgetedCallLimits {
+            wire_limit: 300,
+            parse_charge_limit: 16_384,
+        };
+        client
+            .signal_state
+            .install_limits(McpCallLimits::for_tool(1024, Some(budget)));
+
+        let next = futures::StreamExt::next(&mut stream).await.expect("event");
+        assert!(next.is_ok(), "one event fits the later call's budget");
+        assert!(signal.get().is_none(), "no ceiling was recorded");
     }
 
     /// Streaming-POST twin: a tiny `max_sse_event_size` must not clamp the

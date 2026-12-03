@@ -61,10 +61,13 @@ impl From<Arc<OnceLock<TransportSignal>>> for SseSignalTarget {
 pub(super) struct SseCaps {
     /// Retained size of one SSE event.
     per_event: usize,
-    /// Cumulative raw bytes across the stream.
+    /// Cumulative raw bytes the stream may deliver within one call.
     operation: usize,
     /// Structural preparse ceiling for each event's data, if budgeted.
     parse_charge: Option<usize>,
+    /// Identifies the call whose limits these are. The cumulative count
+    /// restarts when it changes, so a call is charged only for its own bytes.
+    epoch: u64,
 }
 
 impl SseCaps {
@@ -74,7 +77,13 @@ impl SseCaps {
             per_event,
             operation,
             parse_charge,
+            epoch: 0,
         }
+    }
+
+    /// These ceilings, attributed to the call identified by `epoch`.
+    pub(super) fn for_epoch(self, epoch: u64) -> Self {
+        Self { epoch, ..self }
     }
 }
 
@@ -232,8 +241,10 @@ impl SseEventSizeLimiter {
 struct ByteState {
     /// The praxis streaming response body being adapted.
     body: Box<dyn StreamingResponseBody>,
-    /// Cumulative bytes emitted so far.
+    /// Bytes emitted since the call identified by `epoch` began.
     emitted: usize,
+    /// The call whose bytes `emitted` counts.
+    epoch: u64,
     /// Source of the ceilings applied to each chunk.
     limits: Arc<SseLimits>,
     /// Per-event size limiter.
@@ -293,10 +304,12 @@ pub(super) fn sse_stream_from_body_with_limits(
     let limits = Arc::new(limits);
     let parse_limits = Arc::clone(&limits);
     let parse_signal = signal.clone();
+    let opening = limits.current();
     let state = ByteState {
         body,
         emitted: 0,
-        per_event: SseEventSizeLimiter::new(limits.current().per_event),
+        epoch: opening.epoch,
+        per_event: SseEventSizeLimiter::new(opening.per_event),
         limits,
         signal,
     };
@@ -310,6 +323,12 @@ pub(super) fn sse_stream_from_body_with_limits(
                     // also covers an event already partly received.
                     let caps = st.limits.current();
                     st.per_event.max_size = caps.per_event;
+                    if caps.epoch != st.epoch {
+                        // Bytes delivered during an earlier call are not
+                        // charged to this one.
+                        st.epoch = caps.epoch;
+                        st.emitted = 0;
+                    }
                     // Reject before scanning the chunk for SSE lines. A single
                     // network chunk may contain several valid small events, so
                     // only the cumulative ceiling applies to its raw length.
