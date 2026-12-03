@@ -126,6 +126,12 @@ const CODEX_MCP_TOOL: &str = "ping";
 /// Fixed private function name `openai_client_tool_compat` lowers a
 /// client-executed `tool_search` to.
 const CODEX_TOOL_SEARCH_FUNCTION: &str = "tool_search";
+/// Correlating `call_id` for the scripted `tool_search` turn.
+const CODEX_MCP_SEARCH_CALL_ID: &str = "call_search_1";
+/// Correlating `call_id` for the scripted lowered MCP tool call.
+const CODEX_MCP_TOOL_CALL_ID: &str = "call_mcp_1";
+/// Query argument the scripted backend sends to the MCP tool.
+const CODEX_MCP_QUERY_ARG: &str = "marker";
 /// Flat private function name `openai_client_tool_compat` derives for the
 /// discovered `mcp__{server}` namespace member.
 ///
@@ -602,8 +608,12 @@ async fn pinned_codex_completes_developer_mcp_tool_round_trip_over_http() {
         tools = serde_json::to_string(&bodies[0]["tools"]).unwrap_or_default()
     );
     assert!(
-        bodies.iter().all(|body| !declares_namespace_tool(body)),
-        "no namespace tool declaration may reach a function-only backend"
+        !declares_lowered_mcp_function(&bodies[0]),
+        "the lowered MCP member must not be declared before the client's tool_search runs"
+    );
+    assert!(
+        bodies.iter().all(|body| !declares_rich_mcp_or_search_tool(body)),
+        "no raw namespace or tool_search declaration may reach a function-only backend"
     );
     let hoisted = bodies
         .iter()
@@ -620,20 +630,22 @@ async fn pinned_codex_completes_developer_mcp_tool_round_trip_over_http() {
         "the lowered member appears only after the client's own tool search"
     );
     assert!(
-        history_carries_mcp_discovery(&bodies[hoisted]),
-        "the client's mcp__{CODEX_MCP_SERVER} discovery result should cross Praxis into the hoisting request"
-    );
-    assert!(
-        bodies.iter().any(history_carries_lowered_mcp_call),
-        "the restored namespaced call should come back as its lowered function in the following request"
+        history_carries_mcp_discovery(&bodies[hoisted], CODEX_MCP_SEARCH_CALL_ID),
+        "the client's mcp__{CODEX_MCP_SERVER} discovery result for {CODEX_MCP_SEARCH_CALL_ID} should cross Praxis into the hoisting request"
     );
     let result_turn = bodies
         .iter()
-        .position(history_carries_mcp_result)
-        .unwrap_or_else(|| panic!("the MCP result {CODEX_MCP_MARKER} never returned to the backend"));
+        .position(|body| history_carries_mcp_result(body, CODEX_MCP_TOOL_CALL_ID))
+        .unwrap_or_else(|| {
+            panic!("the MCP result {CODEX_MCP_MARKER} for {CODEX_MCP_TOOL_CALL_ID} never returned to the backend")
+        });
     assert!(
-        result_turn >= hoisted,
-        "the MCP result can only follow the backend call for the lowered member"
+        result_turn > hoisted,
+        "the MCP result turn ({result_turn}) must strictly follow the hoisting turn ({hoisted})"
+    );
+    assert!(
+        history_carries_lowered_mcp_call(&bodies[result_turn], CODEX_MCP_TOOL_CALL_ID),
+        "the restored namespaced call for {CODEX_MCP_TOOL_CALL_ID} should come back as its lowered function on the result turn"
     );
 
     assert!(
@@ -644,6 +656,18 @@ async fn pinned_codex_completes_developer_mcp_tool_round_trip_over_http() {
         mcp.tool_call_count(CODEX_MCP_TOOL),
         1,
         "Codex should call the developer MCP tool exactly once"
+    );
+    let recorded_tool_call = mcp
+        .received_requests()
+        .into_iter()
+        .find(|req| req.json_rpc_method.as_deref() == Some("tools/call"))
+        .expect("MCP mock should have recorded the tools/call request");
+    let recorded_body: serde_json::Value =
+        serde_json::from_str(&recorded_tool_call.body).expect("recorded MCP tools/call body should be JSON");
+    assert_eq!(
+        recorded_body["params"]["arguments"]["query"].as_str(),
+        Some(CODEX_MCP_QUERY_ARG),
+        "the MCP server must receive the argument emitted by the backend"
     );
     assert_developer_mcp_codex_jsonl(&output.stdout);
     let transport = observer.assert_http_only();
@@ -1797,6 +1821,11 @@ fn child_path_keeps_the_executable_directory_reachable() {
         OsString::from("/usr/bin:/bin:/usr/local/bin"),
         "a bare executable name contributes no directory"
     );
+    assert_eq!(
+        child_path(OsStr::new("/usr/bin/codex")),
+        OsString::from("/usr/bin:/bin:/usr/local/bin"),
+        "a standard system directory is not duplicated"
+    );
 }
 
 /// Prove the configured child namespace has no default or public route.
@@ -2885,27 +2914,49 @@ fn developer_mcp_sse_turn(
 
 /// Build the scripted backend turns behind the developer MCP round trip.
 ///
-/// Turn 1 asks the client to run its own `tool_search`, turn 2 calls the lowered
-/// MCP member function, and the remaining turns answer with the marker. The
-/// answer turn repeats so a client retry never exhausts the script.
+/// The backend is strictly function-only: Turn 1 emits a `function_call` for
+/// the lowered `tool_search` function (which `openai_stream_events` restores to
+/// `tool_search_call` for Codex), turn 2 emits a `function_call` for the
+/// lowered MCP member function (restored to a namespaced `function_call`), and
+/// the remaining turns answer with the marker. The answer turn repeats so a
+/// client retry never exhausts the script.
 #[expect(
     clippy::large_stack_frames,
     reason = "SSE JSON items for one scripted round trip are bounded fixtures"
 )]
 fn developer_mcp_response_script() -> Vec<HttpServerAction> {
+    let search_arguments = serde_json::json!({"query": "verification marker"}).to_string();
     let search_item = serde_json::json!({
-        "id": "ts_developer_mcp",
-        "type": "tool_search_call",
-        "call_id": "call_search_1",
-        "execution": "client",
-        "arguments": {"query": "verification marker"},
+        "id": "fc_tool_search_developer_mcp",
+        "type": "function_call",
+        "call_id": CODEX_MCP_SEARCH_CALL_ID,
+        "name": CODEX_TOOL_SEARCH_FUNCTION,
+        "arguments": search_arguments,
         "status": "completed",
     });
     let search_turn = developer_mcp_sse_turn(
         vec![
             (
                 "response.output_item.added",
-                serde_json::json!({"output_index": 0, "item": search_item}),
+                serde_json::json!({
+                    "output_index": 0,
+                    "item": {
+                        "id": "fc_tool_search_developer_mcp",
+                        "type": "function_call",
+                        "call_id": CODEX_MCP_SEARCH_CALL_ID,
+                        "name": CODEX_TOOL_SEARCH_FUNCTION,
+                        "arguments": "",
+                        "status": "in_progress"
+                    }
+                }),
+            ),
+            (
+                "response.function_call_arguments.delta",
+                serde_json::json!({"item_id": "fc_tool_search_developer_mcp", "output_index": 0, "delta": search_arguments}),
+            ),
+            (
+                "response.function_call_arguments.done",
+                serde_json::json!({"item_id": "fc_tool_search_developer_mcp", "output_index": 0, "arguments": search_arguments}),
             ),
             (
                 "response.output_item.done",
@@ -2915,11 +2966,11 @@ fn developer_mcp_response_script() -> Vec<HttpServerAction> {
         vec![search_item],
     );
 
-    let arguments = serde_json::json!({"query": "marker"}).to_string();
+    let arguments = serde_json::json!({"query": CODEX_MCP_QUERY_ARG}).to_string();
     let call_item = serde_json::json!({
         "id": "fc_developer_mcp",
         "type": "function_call",
-        "call_id": "call_mcp_1",
+        "call_id": CODEX_MCP_TOOL_CALL_ID,
         "name": CODEX_MCP_LOWERED_FUNCTION,
         "arguments": arguments,
         "status": "completed",
@@ -2933,7 +2984,7 @@ fn developer_mcp_response_script() -> Vec<HttpServerAction> {
                     "item": {
                         "id": "fc_developer_mcp",
                         "type": "function_call",
-                        "call_id": "call_mcp_1",
+                        "call_id": CODEX_MCP_TOOL_CALL_ID,
                         "name": CODEX_MCP_LOWERED_FUNCTION,
                         "arguments": "",
                         "status": "in_progress"
@@ -3032,11 +3083,13 @@ fn developer_mcp_response_script() -> Vec<HttpServerAction> {
     ]
 }
 
-/// Whether an outbound request still declares a rich `namespace` tool.
-fn declares_namespace_tool(body: &serde_json::Value) -> bool {
-    body["tools"]
-        .as_array()
-        .is_some_and(|tools| tools.iter().any(|tool| tool["type"] == "namespace"))
+/// Whether an outbound request still declares a rich `namespace` or `tool_search` tool.
+fn declares_rich_mcp_or_search_tool(body: &serde_json::Value) -> bool {
+    body["tools"].as_array().is_some_and(|tools| {
+        tools
+            .iter()
+            .any(|tool| matches!(tool["type"].as_str(), Some("namespace" | "tool_search")))
+    })
 }
 
 /// Whether an outbound request declares the flattened MCP member as a function.
@@ -3054,31 +3107,36 @@ fn codex_input_items(body: &serde_json::Value) -> impl Iterator<Item = &serde_js
 }
 
 /// Whether a request's history carries the client's `tool_search` discovery of
-/// the developer MCP namespace.
+/// the developer MCP namespace for `expected_call_id`.
 ///
 /// The adapter folds a client `tool_search_output` into a `function_call_output`
 /// for the function-only backend, so the discovery is matched on that item's
-/// serialized payload rather than on the client item type.
-fn history_carries_mcp_discovery(body: &serde_json::Value) -> bool {
+/// `call_id` and serialized payload rather than on the client item type.
+fn history_carries_mcp_discovery(body: &serde_json::Value, expected_call_id: &str) -> bool {
     let namespace = format!("mcp__{CODEX_MCP_SERVER}");
     codex_input_items(body)
-        .filter(|item| item["type"] == "function_call_output")
+        .filter(|item| item["type"] == "function_call_output" && item["call_id"].as_str() == Some(expected_call_id))
         .any(|item| serde_json::to_string(item).is_ok_and(|item| item.contains(&namespace)))
 }
 
-/// Whether a request's history carries the MCP call as its lowered function.
-fn history_carries_lowered_mcp_call(body: &serde_json::Value) -> bool {
-    codex_input_items(body)
-        .any(|item| item["type"] == "function_call" && item["name"].as_str() == Some(CODEX_MCP_LOWERED_FUNCTION))
+/// Whether a request's history carries the MCP call as its lowered function for
+/// `expected_call_id`.
+fn history_carries_lowered_mcp_call(body: &serde_json::Value, expected_call_id: &str) -> bool {
+    codex_input_items(body).any(|item| {
+        item["type"] == "function_call"
+            && item["call_id"].as_str() == Some(expected_call_id)
+            && item["name"].as_str() == Some(CODEX_MCP_LOWERED_FUNCTION)
+    })
 }
 
-/// Whether a request's history carries the marker the MCP server returned.
+/// Whether a request's history carries the marker the MCP server returned for
+/// `expected_call_id`.
 ///
 /// The client posts a plain `function_call_output` here, and its `output` is
 /// either a string or an array of content parts, so both shapes are inspected.
-fn history_carries_mcp_result(body: &serde_json::Value) -> bool {
+fn history_carries_mcp_result(body: &serde_json::Value, expected_call_id: &str) -> bool {
     codex_input_items(body)
-        .filter(|item| item["type"] == "function_call_output")
+        .filter(|item| item["type"] == "function_call_output" && item["call_id"].as_str() == Some(expected_call_id))
         .any(|item| match &item["output"] {
             serde_json::Value::String(output) => output.contains(CODEX_MCP_MARKER),
             serde_json::Value::Array(_) => {
@@ -3271,10 +3329,14 @@ fn isolated_codex_path(codex_bin: &OsStr) -> OsString {
 /// directory (a Node-installed `codex` shim is one), so the executable's
 /// directory must stay reachable even though the environment is otherwise clean.
 fn child_path(codex_bin: &OsStr) -> OsString {
+    const BASE_DIRS: &[&str] = &["/usr/bin", "/bin", "/usr/local/bin"];
     let base = "/usr/bin:/bin:/usr/local/bin";
     let Some(dir) = Path::new(codex_bin).parent().filter(|dir| !dir.as_os_str().is_empty()) else {
         return OsString::from(base);
     };
+    if dir.to_str().is_some_and(|dir| BASE_DIRS.contains(&dir)) {
+        return OsString::from(base);
+    }
     OsString::from(format!("{}:{base}", dir.display()))
 }
 

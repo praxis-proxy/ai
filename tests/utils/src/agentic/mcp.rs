@@ -11,6 +11,7 @@
 //! [mcp]: https://spec.modelcontextprotocol.io/
 
 use std::{
+    borrow::Cow,
     collections::HashSet,
     io::Write as _,
     net::TcpStream,
@@ -849,30 +850,35 @@ fn handle_tools_call(
     if let Some(delay) = config.tool_call_delay {
         std::thread::sleep(delay);
     }
-    let result_text = tool_result_text(fixture, &name);
-
-    if fixture.is_none() {
+    let Some(fixture) = fixture else {
         write_unknown_tool_error(stream, id);
-    } else if config.failing_tools.iter().any(|t| t == &name) {
+        return;
+    };
+
+    if config.failing_tools.iter().any(|t| t == &name) {
         write_failing_tool_result(stream, id, &name);
-    } else if config.sse_tool_results {
-        write_known_tool_result_sse(
-            stream,
-            id,
-            &result_text,
-            config.oversized_sse_bytes,
-            config.structured_content.as_ref(),
-        );
     } else {
-        write_known_tool_result(stream, id, &result_text, config.structured_content.as_ref());
+        let result_text = tool_result_text(fixture, &name);
+        if config.sse_tool_results {
+            write_known_tool_result_sse(
+                stream,
+                id,
+                &result_text,
+                config.oversized_sse_bytes,
+                config.structured_content.as_ref(),
+            );
+        } else {
+            write_known_tool_result(stream, id, &result_text, config.structured_content.as_ref());
+        }
     }
 }
 
 /// The `tools/call` content text for a known tool.
-fn tool_result_text(fixture: Option<&McpToolFixture>, name: &str) -> String {
-    fixture
-        .and_then(|tool| tool.result_text.clone())
-        .unwrap_or_else(|| format!("mock result for {name}"))
+fn tool_result_text<'a>(fixture: &'a McpToolFixture, name: &str) -> Cow<'a, str> {
+    match fixture.result_text.as_deref() {
+        Some(text) => Cow::Borrowed(text),
+        None => Cow::Owned(format!("mock result for {name}")),
+    }
 }
 
 /// Empty result object per MCP spec.
