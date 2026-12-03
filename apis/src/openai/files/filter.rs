@@ -8,7 +8,7 @@
 //! so it works without `ai_operation`. Upload and content are not implemented
 //! locally yet and pass through unchanged.
 
-use std::{borrow::Cow, sync::Arc};
+use std::{borrow::Cow, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use praxis_ai_store::FileCatalog;
@@ -16,11 +16,12 @@ use praxis_filter::{FilterAction, FilterError, HttpFilter, HttpFilterContext, Te
 use tracing::{debug, warn};
 
 use super::{
-    DefaultFileService, FILE_CATALOG_NAME, FileList, FileService, FileServiceError,
+    DefaultFileService, FILE_CATALOG_NAME, FileList, FileService, FileServiceError, FileStore,
     config::{FILES_FILTER_NAME, FilesConfig, validate_config},
     contracts::{DeleteFileResponse, ListFilesResponse, OpenAiFile},
     handlers,
     routes::{FilesOperation, MatchedFilesRoute, match_route},
+    store::UnprovisionedStore,
 };
 use crate::{
     openai::query::decode_path_segment,
@@ -112,9 +113,15 @@ impl HttpFilter for OpenaiFilesFilter {
         };
         // Built per request, not cached: the catalog is provisioned after the
         // filter is built and changes on reload. Costs `Arc` clones only.
-        serve(&DefaultFileService::new(catalog, None), owner, &route, query).await
+        let store: Arc<dyn FileStore> = Arc::new(UnprovisionedStore);
+        let service = DefaultFileService::new(catalog, store, UPLOAD_TIMEOUT, Duration::ZERO, u64::MAX)
+            .map_err(|error| FilterError::from(format!("openai_files: invalid file service config: {error}")))?;
+        serve(&service, owner, &route, query).await
     }
 }
+
+/// Upload deadline for the placeholder service; uploads are not served yet.
+const UPLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The file catalog provisioned for this request's listener, if any.
 fn provisioned_catalog(ctx: &HttpFilterContext<'_>) -> Option<Arc<dyn FileCatalog>> {

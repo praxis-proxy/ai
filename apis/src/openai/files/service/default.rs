@@ -32,8 +32,8 @@ pub enum FileServiceConfigError {
 pub struct DefaultFileService {
     /// Metadata catalog.
     catalog: Arc<dyn FileCatalog>,
-    /// Byte store; `None` until it is provisioned.
-    store: Option<Arc<dyn FileStore>>,
+    /// Byte store.
+    store: Arc<dyn FileStore>,
     /// Time allowed for reservation, streaming, publication, and normal completion.
     upload_timeout: Duration,
     /// Time allowed for catalog completion recovery or failed upload cleanup.
@@ -58,12 +58,9 @@ impl DefaultFileService {
     ///
     /// Returns [`FileServiceConfigError`] if `upload_timeout` is zero or the
     /// combined timeouts cannot be added to the current monotonic clock reading.
-    ///
-    /// `store` is `None` only until byte-store provisioning lands; it then
-    /// becomes required. Retrieve, list and delete never use it.
     pub fn new(
         catalog: Arc<dyn FileCatalog>,
-        store: Option<Arc<dyn FileStore>>,
+        store: Arc<dyn FileStore>,
         upload_timeout: Duration,
         reconciliation_timeout: Duration,
         max_file_bytes: u64,
