@@ -207,9 +207,19 @@ fn owner_boundary(opt_in_storage: bool) -> Vec<serde_yaml::Value> {
 fn assert_rejected(operation: &str, status: u16, expected: u16, body: &Value, markers: &[&str]) {
     assert_eq!(status, expected, "foreign response {operation} should be rejected");
     assert!(body["error"].is_object(), "{operation} should return an error object");
-    let body = body.to_string();
     for marker in markers {
-        assert!(!body.contains(marker), "{operation} leaked stored content");
+        assert!(!json_contains_marker(body, marker), "{operation} leaked stored content");
+    }
+}
+
+fn json_contains_marker(value: &Value, marker: &str) -> bool {
+    match value {
+        Value::String(text) => text.contains(marker),
+        Value::Array(items) => items.iter().any(|item| json_contains_marker(item, marker)),
+        Value::Object(fields) => fields
+            .iter()
+            .any(|(key, value)| key.contains(marker) || json_contains_marker(value, marker)),
+        _ => false,
     }
 }
 
@@ -244,4 +254,12 @@ pub(crate) async fn assert_no_extra_inference(backend: &mut HttpBackendGuard) {
             .is_err(),
         "a local operation or extra inference turn reached the backend"
     );
+}
+
+#[test]
+#[should_panic(expected = "continue leaked stored content")]
+fn rejects_leaked_multiline_content() {
+    let marker = "First line\nSay \"hello\".";
+    let body = json!({"error": {"details": [{"message": format!("Stored turn: {marker}")}]}});
+    assert_rejected("continue", 400, 400, &body, &[marker]);
 }
