@@ -252,7 +252,7 @@ pub fn record_mcp_request(method: &str, protocol_version: &str) {
 /// `"error"` derived from the HTTP status code (>= 400 → error).
 /// This reflects **transport-level** success only; a JSON-RPC
 /// application error inside an HTTP 200 is recorded as `"ok"`.
-/// `duration_seconds` is wall-clock time from routing decision to
+/// `duration_seconds` is wall-clock time from request processing to
 /// response headers.
 pub fn record_tool_call_completed(tool: &str, cluster: &str, transport_status: &str, duration_seconds: f64) {
     ensure_described();
