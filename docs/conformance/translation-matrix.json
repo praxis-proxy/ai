@@ -606,10 +606,10 @@
         {
           "feature": "unsupported-operations",
           "label": "Unsupported operations on a supported path",
-          "status": "dropped",
-          "note": "The GET /v1/responses WebSocket upgrade is positively classified as Responses traffic, and POST /v1/responses/compact is too unless openai_responses_compact is in the chain to answer it locally. The translator passes anything that is not POST /v1/responses through untouched, so both reach a Chat-Completions-only backend verbatim. No guard says \"this Responses operation has no Chat Completions translation\". Accounts for 9 of the 10 templates the OpenResponses manifest marks inapplicable.",
-          "evidence": "apis/src/classifier/mod.rs:116-118; apis/src/openai/responses/responses_to_chat_completions/mod.rs:853-856; apis/src/openai/responses/routes/mod.rs:200-208; apis/src/openai/responses/routes/mod.rs:256-264; apis/src/openai/responses/compact/mod.rs:415-599",
-          "blocker": "https://github.com/praxis-proxy/ai/issues/2049"
+          "status": "rejected",
+          "note": "The translator rejects any Responses HTTP operation other than createResponse that reaches its body hook, returning a 400 with an OpenAI-shaped error naming the operation. The guard fires after upstream routing, so earlier filters may serve an operation before the translator sees it (openai_responses_store answers get/delete/input_items locally on translated routes that include it). WebSocket upgrades are blocked earlier by core's body mode guard (StreamBuffer rejects opaque upgrades with a generic 403). The route registry is matched directly, so the guard does not depend on ai_operation.",
+          "evidence": "apis/src/openai/responses/responses_to_chat_completions/mod.rs:916-919; apis/src/openai/responses/responses_to_chat_completions/mod.rs:1237-1262",
+          "blocker": null
         },
         {
           "feature": "error-envelope",
@@ -1341,10 +1341,10 @@
     }
   ],
   "status_totals": {
-    "dropped": 12,
+    "dropped": 11,
     "n-a": 10,
     "passthrough": 21,
-    "rejected": 20,
+    "rejected": 21,
     "translated": 41,
     "translated-lossy": 26
   }
