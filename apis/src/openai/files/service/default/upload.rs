@@ -33,8 +33,10 @@ pub(super) struct Upload {
     owner: StateOwner,
     /// Public identifier of the pending entry.
     id: String,
-    /// Writer, taken during a chunk write or when the upload closes.
+    /// Writer, taken when the upload closes.
     writer: Option<Box<dyn FileStoreWriter>>,
+    /// Whether a chunk write started without completing successfully.
+    write_incomplete: bool,
     /// Whether discarding the upload still needs to mark the catalog row failed.
     needs_catalog_cleanup: bool,
     /// Capacity requested from the catalog.
@@ -70,6 +72,7 @@ impl Upload {
             owner: pending.owner,
             id: pending.id,
             writer: Some(writer),
+            write_incomplete: false,
             needs_catalog_cleanup: true,
             ask,
             reserved,
@@ -107,7 +110,7 @@ impl Upload {
     }
 
     /// Validate a chunk before giving it to the writer.
-    async fn append(&mut self, writer: &mut dyn FileStoreWriter, chunk: Bytes) -> Result<(), FileServiceError> {
+    async fn append(&mut self, chunk: Bytes) -> Result<(), FileServiceError> {
         let written = u64::try_from(chunk.len())
             .ok()
             .and_then(|size| self.written.checked_add(size))
@@ -119,6 +122,7 @@ impl Upload {
                     FileServiceError::UploadTooLarge
                 }
             })?;
+        let writer = self.writer.as_deref_mut().ok_or_else(closed)?;
         before_deadline(self.deadline, writer.write_chunk(chunk)).await?;
         self.written = written;
         Ok(())
@@ -165,12 +169,19 @@ impl Upload {
 #[async_trait]
 impl FileUploadSession for Upload {
     async fn write_chunk(&mut self, chunk: Bytes) -> Result<(), FileServiceError> {
-        // A cancelled write drops the writer and closes the session. An
-        // explicit abort can still mark the pending entry failed.
-        let mut writer = self.writer.take().ok_or_else(closed)?;
-        let result = self.append(writer.as_mut(), chunk).await;
-        self.writer = Some(writer);
-        if result.is_err() {
+        if self.write_incomplete {
+            if self.writer.is_some() {
+                log_cleanup_result(&self.discard().await);
+            }
+            return Err(closed());
+        }
+        // Cancellation leaves the session closed for writes and the writer
+        // available for abort.
+        self.write_incomplete = true;
+        let result = self.append(chunk).await;
+        if result.is_ok() {
+            self.write_incomplete = false;
+        } else {
             log_cleanup_result(&self.discard().await);
         }
         result
@@ -185,6 +196,10 @@ impl FileUploadSession for Upload {
             },
         };
         if self.writer.is_none() {
+            return Err(closed());
+        }
+        if self.write_incomplete {
+            log_cleanup_result(&self.discard().await);
             return Err(closed());
         }
         let result = self.commit(metadata.purpose, expires_after).await;

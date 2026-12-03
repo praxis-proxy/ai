@@ -601,23 +601,49 @@ async fn deadline_prevents_resuming_a_pending_publication() {
     ));
 }
 
-#[tokio::test]
-async fn cancelling_a_write_closes_the_session() {
+#[tokio::test(start_paused = true)]
+async fn retry_after_a_cancelled_write_stops_the_writer_before_returning() {
     let (backend, service, owner) = Backend::setup(10, Fault::StalledWrite);
     let mut upload = service.begin_upload(&owner, "fixture".to_owned(), None).await.unwrap();
     {
         let mut write = pin!(upload.write_chunk(Bytes::from_static(b"abc")));
         assert!(futures::poll!(write.as_mut()).is_pending());
     }
-    assert!(upload.finish(metadata(None)).await.is_err());
+    assert!(matches!(
+        upload.write_chunk(Bytes::new()).await,
+        Err(FileServiceError::InvalidInput(_))
+    ));
     assert!(matches!(
         backend.take_calls().as_slice(),
-        [Call::Reserve(_), Call::Open(..), Call::Write(_)]
+        [Call::Reserve(file), Call::Open(..), Call::Write(_), Call::Abort, Call::Fail(id)] if id == &file.id
+    ));
+    assert!(matches!(
+        upload.write_chunk(Bytes::new()).await,
+        Err(FileServiceError::InvalidInput(_))
+    ));
+    assert!(backend.take_calls().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn finish_after_a_cancelled_write_rejects_publication_and_cleans_up() {
+    let (backend, service, owner) = Backend::setup(10, Fault::StalledWrite);
+    let mut upload = service.begin_upload(&owner, "fixture".to_owned(), None).await.unwrap();
+    {
+        let mut write = pin!(upload.write_chunk(Bytes::from_static(b"abc")));
+        assert!(futures::poll!(write.as_mut()).is_pending());
+    }
+    assert!(matches!(
+        upload.finish(metadata(None)).await,
+        Err(FileServiceError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        backend.take_calls().as_slice(),
+        [Call::Reserve(file), Call::Open(..), Call::Write(_), Call::Abort, Call::Fail(id)] if id == &file.id
     ));
 }
 
 #[tokio::test]
-async fn abort_after_a_cancelled_write_marks_the_upload_for_cleanup() {
+async fn abort_after_a_cancelled_write_stops_the_writer_before_marking_failed() {
     let (backend, service, owner) = Backend::setup(10, Fault::StalledWrite);
     let mut upload = service.begin_upload(&owner, "fixture".to_owned(), None).await.unwrap();
     {
@@ -627,7 +653,7 @@ async fn abort_after_a_cancelled_write_marks_the_upload_for_cleanup() {
     upload.abort().await.unwrap();
     assert!(matches!(
         backend.take_calls().as_slice(),
-        [Call::Reserve(file), Call::Open(..), Call::Write(_), Call::Fail(id)] if id == &file.id
+        [Call::Reserve(file), Call::Open(..), Call::Write(_), Call::Abort, Call::Fail(id)] if id == &file.id
     ));
 }
 
