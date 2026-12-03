@@ -51,13 +51,13 @@ use crate::{
     classifier::is_responses_create,
     json_body::MAX_JSON_BODY_BYTES,
     openai::{
-        responses::routes as responses_routes,
+        responses::routes::{self as responses_routes, ResponsesOperation},
         translation::{
             chat_completions::{ResponseContext, chat_response_to_response_resource, responses_state_to_chat_request},
             reasoning::{ReasoningOptions, validate_requested_reasoning},
         },
     },
-    operation_classifier::AiOperationMatch,
+    operation::Transport,
 };
 
 /// Conservative allowance for the owned Chat request tree and its serialized body.
@@ -789,6 +789,17 @@ impl HttpFilter for ResponsesToChatCompletionsFilter {
         true
     }
 
+    fn runs_request_head(&self) -> bool {
+        true
+    }
+
+    async fn on_request_head(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+        if let Some(rejection) = reject_websocket_upgrade(ctx) {
+            return Ok(rejection);
+        }
+        Ok(FilterAction::Continue)
+    }
+
     async fn on_request(&self, _ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
         Ok(FilterAction::Continue)
     }
@@ -1227,38 +1238,85 @@ fn non_ok_sse_rejection() -> FilterAction {
     ))
 }
 
-/// Reject a Responses operation that has no Chat Completions translation, or
-/// pass through a request that is not a Responses operation at all.
+/// Reject a Responses WebSocket upgrade before the body conflict guard.
 ///
-/// The translator only handles `CreateResponse`. Every other Responses
-/// operation (`CreateResponseWebSocket`, `CompactConversation`,
-/// `CountInputTokens`, and the resource endpoints) would reach the backend
-/// verbatim on a translated route. Rejecting here keeps the client informed
-/// instead of forwarding an operation the Chat Completions backend cannot
-/// satisfy.
+/// The translator declares `BodyMode::StreamBuffer`, so core refuses an
+/// opaque WebSocket upgrade before the body phase. Rejecting in the
+/// request-head phase returns an OpenAI-shaped 400 instead of core's
+/// generic 403. Only WebSocket is checked here; body-bearing operations
+/// are caught later in [`reject_untranslatable_operation`].
+fn reject_websocket_upgrade(ctx: &HttpFilterContext<'_>) -> Option<FilterAction> {
+    if request_transport(ctx) != Transport::WebSocket {
+        return None;
+    }
+    let matched = responses_routes::match_route(ctx.request.method.as_str(), ctx.request.uri.path(), Transport::WebSocket)?;
+    debug!(
+        operation_id = matched.spec.operation_id(),
+        "rejecting Responses WebSocket operation with no Chat Completions translation"
+    );
+    Some(FilterAction::Reject(untranslatable_rejection(
+        matched.spec.operation_id(),
+    )))
+}
+
+/// Reject a non-create Responses HTTP operation, or pass through traffic
+/// that is not a Responses operation at all.
 ///
-/// Non-Responses traffic (Chat Completions, Anthropic, or unmatched paths)
-/// passes through unchanged.
+/// Uses the route registry directly so the guard does not depend on
+/// `ai_operation` being in the pipeline. WebSocket upgrades are handled
+/// earlier in [`reject_websocket_upgrade`]; only HTTP operations reach
+/// this point.
 fn reject_untranslatable_operation(ctx: &HttpFilterContext<'_>) -> SelectedUpstreamBodyOutcome {
-    if let Some(matched) = ctx.extensions.get::<AiOperationMatch>() {
-        if matched.application_protocol == responses_routes::APPLICATION_PROTOCOL {
+    if let Some(matched) = responses_routes::match_route(ctx.request.method.as_str(), ctx.request.uri.path(), Transport::Http) {
+        if matched.spec.operation != ResponsesOperation::CreateResponse {
             debug!(
-                operation_id = matched.operation_id,
+                operation_id = matched.spec.operation_id(),
                 "rejecting Responses operation with no Chat Completions translation"
             );
-            return SelectedUpstreamBodyOutcome::Reject(responses_error_rejection(
-                400,
-                "invalid_request_error",
-                &format!(
-                    "The '{}' operation is not supported on a Chat Completions translation route. \
-                     Use a native Responses endpoint, or ask your administrator to enable the \
-                     corresponding filter for this operation.",
-                    matched.operation_id,
-                ),
+            return SelectedUpstreamBodyOutcome::Reject(untranslatable_rejection(
+                matched.spec.operation_id(),
             ));
         }
     }
     SelectedUpstreamBodyOutcome::Continue
+}
+
+/// Build the rejection for an untranslatable Responses operation.
+fn untranslatable_rejection(operation_id: &str) -> Rejection {
+    responses_error_rejection(
+        400,
+        "invalid_request_error",
+        &format!(
+            "The '{operation_id}' operation is not supported on a Chat Completions \
+             translation route. Use a native Responses endpoint for this operation.",
+        ),
+    )
+}
+
+/// Determine the transport from request headers.
+fn request_transport(ctx: &HttpFilterContext<'_>) -> Transport {
+    if ctx.request.method != http::Method::GET {
+        return Transport::Http;
+    }
+    let connection_upgrades = ctx
+        .request
+        .headers
+        .get_all(http::header::CONNECTION)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|token| token.trim().eq_ignore_ascii_case("upgrade"));
+    let mut upgrade_values = ctx.request.headers.get_all(http::header::UPGRADE).iter();
+    let upgrades_to_websocket = upgrade_values
+        .next()
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("websocket"))
+        && upgrade_values.next().is_none();
+    if connection_upgrades && upgrades_to_websocket {
+        Transport::WebSocket
+    } else {
+        Transport::Http
+    }
 }
 
 /// Build the fail-closed [`Rejection`] for missing classifier or validator state.
