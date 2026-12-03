@@ -9,6 +9,7 @@
 //! [`SubRequestClient`]: praxis_core::subrequest::SubRequestClient
 
 use std::{
+    future::Future,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -513,7 +514,7 @@ impl SearchClient {
             response_limit.min(MAX_SEARCH_RESPONSE_BYTES),
             self.timeout,
         );
-        let result = Self::dispatch_callout(executor, outbound, prepared.request(), extensions, deadline).await;
+        let result = Self::dispatch_callout(&executor, outbound, prepared.request(), extensions, deadline).await;
         self.map_callout_outcome(result, response_limit < MAX_SEARCH_RESPONSE_BYTES)
     }
 
@@ -653,18 +654,16 @@ impl SearchClient {
 
     /// Run the prepared callout through the outbound chain executor.
     ///
-    /// Kept as a dedicated leaf so the executor's large run future is boxed in a
-    /// minimal frame: the box keeps this future's state machine small (satisfies
-    /// `large_futures`) while the surrounding locals stay off the stack that
-    /// materializes the box (satisfies `large_stack_frames`).
-    async fn dispatch_callout(
-        executor: FilteredSubrequestExecutor,
-        outbound: &Arc<FilterPipeline>,
-        request: &SubRequest,
+    /// Borrow the executor and box its future in a synchronous frame so
+    /// constructing the box needs only the callout arguments and future.
+    fn dispatch_callout<'call>(
+        executor: &'call FilteredSubrequestExecutor,
+        outbound: &'call Arc<FilterPipeline>,
+        request: &'call SubRequest,
         extensions: RequestExtensions,
         deadline: Instant,
-    ) -> Result<CalloutOutcome, FilterError> {
-        Box::pin(executor.run_classified(outbound, request, extensions, deadline)).await
+    ) -> impl Future<Output = Result<CalloutOutcome, FilterError>> + 'call {
+        Box::pin(executor.run_classified(outbound, request, extensions, deadline))
     }
 
     /// Map the executor's classified callout outcome to a [`SearchOutcome`].
@@ -2380,7 +2379,7 @@ mod tests {
         );
         let prepared = target.bind(test_get_request());
         let _outcome =
-            SearchClient::dispatch_callout(executor, &test_outbound(), prepared.request(), extensions, deadline).await;
+            SearchClient::dispatch_callout(&executor, &test_outbound(), prepared.request(), extensions, deadline).await;
     }
 
     #[tokio::test]
