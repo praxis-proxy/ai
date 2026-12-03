@@ -724,9 +724,10 @@ fn call_result_to_output(result: &rmcp::model::CallToolResult, max_result_bytes:
 /// Serialize rmcp `ContentBlock` values into one lossless output string.
 ///
 /// Text-only results keep the simple newline-joined form for readability and
-/// backward compatibility. Any result carrying non-text content (image, audio,
-/// embedded resource, or resource link) is serialized as the compact JSON MCP
-/// content array so that no block is silently dropped.
+/// backward compatibility. Separators follow block emission order, so empty
+/// text blocks still keep a `\n` boundary. Any result carrying non-text content
+/// (image, audio, embedded resource, or resource link) is serialized as the
+/// compact JSON MCP content array so that no block is silently dropped.
 ///
 /// # Errors
 ///
@@ -742,11 +743,11 @@ pub(crate) fn content_blocks_to_output(
         .all(|block| matches!(block, rmcp::model::ContentBlock::Text(_)))
     {
         let mut output = String::new();
-        for block in blocks {
+        for (index, block) in blocks.iter().enumerate() {
             let rmcp::model::ContentBlock::Text(text) = block else {
                 unreachable!("text-only content was checked above")
             };
-            let separator_bytes = usize::from(!output.is_empty());
+            let separator_bytes = usize::from(index > 0);
             let next_bytes = output
                 .len()
                 .checked_add(separator_bytes)
