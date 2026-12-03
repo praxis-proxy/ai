@@ -3,7 +3,12 @@
 
 //! Default implementation of the Files service.
 
-use std::sync::Arc;
+mod upload;
+
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use async_trait::async_trait;
 use praxis_ai_store::{FileCatalog, StateOwner};
@@ -11,35 +16,89 @@ use praxis_ai_store::{FileCatalog, StateOwner};
 use super::{FileDownload, FileService, FileServiceError, FileUploadSession};
 use crate::openai::files::{FileInfo, FileList, FilePage, FileStore};
 
+/// Invalid configuration for the default Files service.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum FileServiceConfigError {
+    /// The main upload deadline must allow time for the upload to run.
+    #[error("upload_timeout must be greater than zero")]
+    ZeroUploadTimeout,
+    /// The combined timeouts cannot form a monotonic clock deadline.
+    #[error("upload_timeout plus reconciliation_timeout exceeds the supported deadline range")]
+    UploadDeadlineOutOfRange,
+}
+
 /// Default implementation of the Files service.
 pub struct DefaultFileService {
     /// Metadata catalog.
     catalog: Arc<dyn FileCatalog>,
     /// Byte store.
-    #[expect(dead_code, reason = "used by upload and content (#500, #501)")]
     store: Arc<dyn FileStore>,
+    /// Time allowed for reservation, streaming, publication, and normal completion.
+    upload_timeout: Duration,
+    /// Time allowed for catalog completion recovery or failed upload cleanup.
+    reconciliation_timeout: Duration,
+    /// Combined upload and reconciliation budget.
+    max_upload_duration: Duration,
+    /// Maximum size of one file in bytes.
+    max_file_bytes: u64,
 }
 
 impl DefaultFileService {
-    /// Create a service over a metadata catalog and a byte store.
-    pub fn new(catalog: Arc<dyn FileCatalog>, store: Arc<dyn FileStore>) -> Self {
-        Self { catalog, store }
+    /// Create a service with a catalog, a byte store, and per-upload limits.
+    ///
+    /// `upload_timeout` covers reservation through normal catalog completion.
+    /// `reconciliation_timeout` extends that deadline for retrying a timed-out
+    /// catalog completion. Cleanup has one reconciliation window from its
+    /// first attempt, capped at the extended upload deadline. A zero value
+    /// skips the retry and leaves cleanup to the reaper.
+    /// `max_file_bytes` caps each upload's quota request and bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FileServiceConfigError`] if `upload_timeout` is zero or the
+    /// combined timeouts cannot be added to the current monotonic clock reading.
+    pub fn new(
+        catalog: Arc<dyn FileCatalog>,
+        store: Arc<dyn FileStore>,
+        upload_timeout: Duration,
+        reconciliation_timeout: Duration,
+        max_file_bytes: u64,
+    ) -> Result<Self, FileServiceConfigError> {
+        if upload_timeout.is_zero() {
+            return Err(FileServiceConfigError::ZeroUploadTimeout);
+        }
+        let max_upload_duration = upload_timeout
+            .checked_add(reconciliation_timeout)
+            .filter(|&duration| Instant::now().checked_add(duration).is_some())
+            .ok_or(FileServiceConfigError::UploadDeadlineOutOfRange)?;
+        Ok(Self {
+            catalog,
+            store,
+            upload_timeout,
+            reconciliation_timeout,
+            max_upload_duration,
+            max_file_bytes,
+        })
+    }
+
+    /// Maximum active upload duration, including reconciliation.
+    /// The reaper's abandonment threshold must exceed this by a safety margin.
+    pub const fn max_upload_duration(&self) -> Duration {
+        self.max_upload_duration
     }
 }
 
-#[expect(
-    clippy::unimplemented,
-    reason = "upload and content are not implemented yet (#500, #501)"
-)]
 #[async_trait]
 impl FileService for DefaultFileService {
     async fn begin_upload(
         &self,
-        _owner: &StateOwner,
-        _filename: String,
-        _size_hint: Option<u64>,
+        owner: &StateOwner,
+        filename: String,
+        size_hint: Option<u64>,
     ) -> Result<Box<dyn FileUploadSession + 'static>, FileServiceError> {
-        unimplemented!()
+        let session = upload::Upload::begin(self, owner, filename, size_hint).await?;
+        Ok(Box::new(session))
     }
 
     async fn retrieve(&self, owner: &StateOwner, id: &str) -> Result<FileInfo, FileServiceError> {
@@ -56,6 +115,7 @@ impl FileService for DefaultFileService {
         Ok(FilePage::try_from(page)?)
     }
 
+    #[expect(clippy::unimplemented, reason = "content is tracked in #501")]
     async fn content(&self, _owner: &StateOwner, _id: &str) -> Result<FileDownload, FileServiceError> {
         unimplemented!()
     }
@@ -82,25 +142,25 @@ impl FileService for DefaultFileService {
     reason = "tests"
 )]
 mod tests {
-    //! `DefaultFileService::{retrieve, list, delete}` against a real `PostgreSQL`
-    //! catalog.
+    //! `DefaultFileService` against a real `PostgreSQL` catalog and an in-memory
+    //! object store.
     //!
     //! Every test needs a disposable `PostgreSQL` via `DATABASE_URL` and is
-    //! `#[ignore]`d (`make test-postgres-unit` runs them). Files are created
-    //! through the catalog because upload is not part of the service yet; the
-    //! assertions go through the service only.
+    //! `#[ignore]`d (`make test-postgres-unit` runs them).
 
     use std::{sync::Arc, time::Duration};
 
+    use bytes::Bytes;
+    use futures::TryStreamExt as _;
     use object_store::memory::InMemory;
-    use praxis_ai_store::{FileCatalog, FileCompletion, NewFile, SslMode, StateOwner};
+    use praxis_ai_store::{CleanupState, FileCatalog as _, FileCompletion, NewFile, SslMode, StateOwner};
     use praxis_ai_store_backends::{PgTlsConfig, PostgresFileCatalog};
     use sqlx::{AssertSqlSafe, PgPool};
 
     use super::DefaultFileService;
     use crate::openai::files::{
-        FileInfo, FileList, FileListOrder, FilePurpose, FileService as _, FileServiceError,
-        store::object_store_adapter::ObjectStoreFileStore,
+        FileInfo, FileList, FileListOrder, FilePurpose, FileService as _, FileServiceError, FileStore as _,
+        FileUploadMetadata, UploadPurpose, store::object_store_adapter::ObjectStoreFileStore,
     };
 
     /// Per-tenant quota, far above anything the tests store.
@@ -112,6 +172,8 @@ mod tests {
         catalog: Arc<PostgresFileCatalog>,
         /// Service under test.
         service: DefaultFileService,
+        /// Byte store used to verify publication and cleanup.
+        store: Arc<ObjectStoreFileStore>,
         /// Side connection for backdating rows.
         pool: PgPool,
         /// Catalog table name.
@@ -120,6 +182,10 @@ mod tests {
 
     impl Fixture {
         async fn new() -> Self {
+            Self::with_max_file_bytes(512 * 1024 * 1024).await
+        }
+
+        async fn with_max_file_bytes(max_file_bytes: u64) -> Self {
             let url = std::env::var("DATABASE_URL").expect("disposable test database");
             let nanos = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -132,11 +198,19 @@ mod tests {
             };
             let catalog = Arc::new(PostgresFileCatalog::new(&url, &table, &tls, None, LIMIT).await.unwrap());
             let pool = PgPool::connect(&url).await.unwrap();
-            let dyn_catalog: Arc<dyn FileCatalog> = Arc::<PostgresFileCatalog>::clone(&catalog);
-            let service = DefaultFileService::new(dyn_catalog, Arc::new(ObjectStoreFileStore::new(InMemory::new())));
+            let store = Arc::new(ObjectStoreFileStore::new(InMemory::new()));
+            let service = DefaultFileService::new(
+                Arc::<PostgresFileCatalog>::clone(&catalog),
+                Arc::<ObjectStoreFileStore>::clone(&store),
+                Duration::from_mins(15),
+                Duration::from_secs(10),
+                max_file_bytes,
+            )
+            .unwrap();
             Self {
                 catalog,
                 service,
+                store,
                 pool,
                 table,
             }
@@ -196,6 +270,106 @@ mod tests {
 
     fn ids(values: &[&str]) -> Vec<String> {
         values.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+    #[expect(clippy::too_many_lines, reason = "linear upload visibility and quota assertions")]
+    async fn upload_publishes_bytes_and_settles_quota() {
+        let f = Fixture::new().await;
+        let a = owner("a");
+        let filename = "../client-\u{00e9}.jsonl";
+        let mut upload = f.service.begin_upload(&a, filename.to_owned(), None).await.unwrap();
+        upload.write_chunk(Bytes::from_static(b"abc")).await.unwrap();
+        assert_eq!(f.list_ids(&a, &list(10, FileListOrder::Asc)).await, (vec![], false));
+        assert!(matches!(
+            f.service.begin_upload(&a, "another".to_owned(), Some(1)).await,
+            Err(FileServiceError::QuotaExceeded)
+        ));
+
+        upload.write_chunk(Bytes::from_static(b"def")).await.unwrap();
+        let info = upload
+            .finish(FileUploadMetadata {
+                purpose: UploadPurpose::Batch,
+                expires_after: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(info.filename, filename);
+        assert_eq!(info.bytes, 6);
+        assert_eq!(info.purpose, FilePurpose::Batch);
+        assert_eq!(info.expires_at, Some(info.created_at + 2_592_000));
+        assert_eq!(f.service.retrieve(&a, &info.id).await.unwrap(), info);
+        assert!(matches!(
+            f.service.retrieve(&owner("b"), &info.id).await,
+            Err(FileServiceError::NotFound)
+        ));
+
+        let stored = f.catalog.get_ready(&a, &info.id).await.unwrap().unwrap();
+        assert!(!stored.storage_key.contains("client"));
+        let chunks: Vec<Bytes> = f
+            .store
+            .read(&stored.storage_key)
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(chunks.concat(), b"abcdef");
+        f.service
+            .begin_upload(&a, filename.to_owned(), Some(1))
+            .await
+            .unwrap()
+            .abort()
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+    async fn upload_enforces_the_configured_file_size_limit() {
+        let f = Fixture::with_max_file_bytes(3).await;
+        let a = owner("a");
+        let mut upload = f.service.begin_upload(&a, "large".to_owned(), Some(100)).await.unwrap();
+        upload.write_chunk(Bytes::from_static(b"abc")).await.unwrap();
+        assert!(matches!(
+            upload.write_chunk(Bytes::from_static(b"d")).await,
+            Err(FileServiceError::UploadTooLarge)
+        ));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+    async fn quota_rejection_keeps_reservation_until_cleanup() {
+        let f = Fixture::new().await;
+        let a = owner("a");
+        f.ready(&a, "existing", LIMIT - 4, "assistants").await;
+        let mut upload = f.service.begin_upload(&a, "large".to_owned(), Some(6)).await.unwrap();
+        upload.write_chunk(Bytes::from_static(b"abc")).await.unwrap();
+        assert!(matches!(
+            upload.write_chunk(Bytes::from_static(b"defg")).await,
+            Err(FileServiceError::QuotaExceeded)
+        ));
+        assert!(matches!(
+            f.service.begin_upload(&a, "another".to_owned(), Some(1)).await,
+            Err(FileServiceError::QuotaExceeded)
+        ));
+
+        let claims = f.catalog.claim_cleanup(Duration::from_secs(60), 10).await.unwrap();
+        let [claim] = claims.as_slice() else {
+            panic!("expected exactly one failed upload");
+        };
+        assert_eq!(claim.state, CleanupState::Failed);
+        assert!(f.store.read(&claim.storage_key).await.is_err());
+        f.store.delete(&claim.storage_key).await.unwrap();
+        assert!(f.catalog.complete_cleanup(claim).await.unwrap());
+        f.service
+            .begin_upload(&a, "retry".to_owned(), Some(4))
+            .await
+            .unwrap()
+            .abort()
+            .await
+            .unwrap();
     }
 
     // ---- retrieve ----
