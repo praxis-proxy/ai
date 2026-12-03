@@ -11,10 +11,11 @@
 //!   codex_http::pinned_codex_completes_chat_backend_coding_workflow_over_http -- --exact
 //! ```
 //!
-//! Required Linux CI runs the passthrough and translated HTTP tests in a
-//! loopback-only network namespace. For the stored-response isolation test,
-//! enable `store-sqlite` and select
-//! `codex_http::pinned_codex_isolates_stored_responses_by_api_key`.
+//! Required Linux CI runs the passthrough, translated, and stored-response
+//! isolation HTTP tests in a loopback-only network namespace with
+//! `store-sqlite` enabled. The isolation test,
+//! `codex_http::pinned_codex_isolates_stored_responses_by_api_key`, compiles
+//! only with `store-sqlite`.
 //!
 //! The executable must report the version in [`CODEX_PINNED_VERSION`], which
 //! `tests/integration/fixtures/codex-cli/pin.toml` single-sources together
