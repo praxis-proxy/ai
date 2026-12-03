@@ -40,6 +40,15 @@ features:
     providers:
       synthetic:
         status: synthetic_only
+  - id: bedrock.converse.response.cached_usage
+    scopes:
+      - chat_completions_to_bedrock_converse
+    status: synthetic_only
+    scenarios:
+      - bedrock/cached-usage
+    providers:
+      synthetic:
+        status: synthetic_only
   - id: bedrock.converse.streaming.reasoning
     scopes:
       - chat_completions_to_bedrock_converse
@@ -166,6 +175,15 @@ features:
         status: live_covered
       vllm:
         status: live_covered
+  - id: messages.streaming.usage_first_chunk
+    scopes:
+      - messages_to_chat_completions
+    status: synthetic_only
+    scenarios:
+      - messages/first-chunk-usage-stream
+    providers:
+      synthetic:
+        status: synthetic_only
   - id: messages.error.upstream
     scopes:
       - messages_to_chat_completions

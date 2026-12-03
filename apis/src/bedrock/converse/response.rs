@@ -17,6 +17,10 @@
 //! output.message.content[].reasoningContent → choices[0].message.reasoning
 //! stopReason                     →  choices[0].finish_reason
 //! usage.inputTokens              →  usage.prompt_tokens
+//! usage.cacheReadInputTokens     →  usage.prompt_tokens (added)
+//!                                   usage.prompt_tokens_details.cached_tokens
+//! usage.cacheWriteInputTokens    →  usage.prompt_tokens (added)
+//!                                   usage.prompt_tokens_details.cache_write_tokens
 //! usage.outputTokens             →  usage.completion_tokens
 //! usage.totalTokens              →  usage.total_tokens
 //! ```
@@ -308,25 +312,40 @@ fn translate_tool_use_block(tool_use: &Value) -> Result<Value, String> {
 }
 
 /// Build the OpenAI `usage` object from Bedrock `usage` fields.
+///
+/// Bedrock reports cache reads and writes separately from `inputTokens`, so
+/// both are folded into `prompt_tokens`, matching the Anthropic translator
+/// and the `token_usage` filter. Chat Completions has no cache-write counter;
+/// cache writes use the `cache_write_tokens` detail that the Responses
+/// translator reads. The details object carries only the counters Bedrock
+/// reported.
 fn extract_usage(usage: Option<&Value>) -> Value {
-    let prompt = usage
-        .and_then(|u| u.get("inputTokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let completion = usage
-        .and_then(|u| u.get("outputTokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let total = usage
-        .and_then(|u| u.get("totalTokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(prompt + completion);
+    let counter = |key: &str| usage.and_then(|u| u.get(key)).and_then(Value::as_u64);
+    let cache_read = counter("cacheReadInputTokens");
+    let cache_write = counter("cacheWriteInputTokens");
+    let prompt = counter("inputTokens")
+        .unwrap_or(0)
+        .saturating_add(cache_read.unwrap_or(0))
+        .saturating_add(cache_write.unwrap_or(0));
+    let completion = counter("outputTokens").unwrap_or(0);
+    let total = counter("totalTokens").unwrap_or_else(|| prompt.saturating_add(completion));
 
-    serde_json::json!({
-        "prompt_tokens":     prompt,
-        "completion_tokens": completion,
-        "total_tokens":      total
-    })
+    let mut openai = serde_json::Map::from_iter([
+        ("prompt_tokens".to_owned(), Value::from(prompt)),
+        ("completion_tokens".to_owned(), Value::from(completion)),
+        ("total_tokens".to_owned(), Value::from(total)),
+    ]);
+    if cache_read.is_some() || cache_write.is_some() {
+        let mut details = serde_json::Map::new();
+        if let Some(read) = cache_read {
+            details.insert("cached_tokens".to_owned(), Value::from(read));
+        }
+        if let Some(write) = cache_write {
+            details.insert("cache_write_tokens".to_owned(), Value::from(write));
+        }
+        openai.insert("prompt_tokens_details".to_owned(), Value::Object(details));
+    }
+    Value::Object(openai)
 }
 
 /// Current Unix timestamp in seconds (falls back to 0 on error).
@@ -1166,6 +1185,62 @@ mod tests {
         assert!(transform_response(b"not json", MODEL, ID).is_err());
     }
 
+    fn cached_usage_response(usage: &str) -> Value {
+        let body = format!(
+            r#"{{"output":{{"message":{{"role":"assistant","content":[{{"text":"Hi"}}]}}}},"stopReason":"end_turn","usage":{usage}}}"#
+        );
+        serde_json::from_slice(&transform_response(body.as_bytes(), MODEL, ID).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn transform_response_maps_cache_counters() {
+        let result = cached_usage_response(
+            r#"{"inputTokens":10,"outputTokens":20,"cacheReadInputTokens":200,"cacheWriteInputTokens":100,"totalTokens":330}"#,
+        );
+
+        assert_eq!(
+            result["usage"]["prompt_tokens"], 310,
+            "uncached 10 + read 200 + write 100"
+        );
+        assert_eq!(result["usage"]["completion_tokens"], 20);
+        assert_eq!(result["usage"]["total_tokens"], 330);
+        assert_eq!(result["usage"]["prompt_tokens_details"]["cached_tokens"], 200);
+        assert_eq!(result["usage"]["prompt_tokens_details"]["cache_write_tokens"], 100);
+    }
+
+    #[test]
+    fn transform_response_carries_only_reported_cache_counters() {
+        let result = cached_usage_response(
+            r#"{"inputTokens":9,"outputTokens":214,"cacheReadInputTokens":1066,"totalTokens":1289}"#,
+        );
+
+        assert_eq!(result["usage"]["prompt_tokens"], 1075);
+        assert_eq!(
+            result["usage"]["prompt_tokens_details"],
+            serde_json::json!({"cached_tokens": 1066})
+        );
+
+        let result = cached_usage_response(r#"{"inputTokens":9,"outputTokens":1,"cacheWriteInputTokens":50}"#);
+
+        assert_eq!(result["usage"]["prompt_tokens"], 59);
+        assert_eq!(
+            result["usage"]["total_tokens"], 60,
+            "fallback total includes cache writes"
+        );
+        assert_eq!(
+            result["usage"]["prompt_tokens_details"],
+            serde_json::json!({"cache_write_tokens": 50})
+        );
+    }
+
+    #[test]
+    fn transform_response_without_cache_counters_omits_details() {
+        let result = cached_usage_response(r#"{"inputTokens":7,"outputTokens":2,"totalTokens":9}"#);
+
+        assert_eq!(result["usage"]["prompt_tokens"], 7);
+        assert!(result["usage"].get("prompt_tokens_details").is_none());
+    }
+
     // ── Streaming: messageStart ────────────────────────────────────────────
 
     #[test]
@@ -1279,6 +1354,21 @@ mod tests {
         assert_eq!(chunk["usage"]["completion_tokens"], 5);
         assert_eq!(chunk["usage"]["total_tokens"], 15);
         assert!(chunk["choices"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn stream_metadata_maps_cache_counters() {
+        let payload = br#"{"usage":{"inputTokens":10,"outputTokens":5,"cacheReadInputTokens":200,"cacheWriteInputTokens":100,"totalTokens":315},"metrics":{"latencyMs":200}}"#;
+        let msg = decoded_msg("metadata", payload);
+        let mut state = StreamState::default();
+        let bytes = transform_stream_event(&msg, MODEL, ID, &mut state).unwrap().unwrap();
+        let chunk: Value = serde_json::from_slice(&bytes).unwrap();
+
+        assert_eq!(chunk["usage"]["prompt_tokens"], 310);
+        assert_eq!(chunk["usage"]["completion_tokens"], 5);
+        assert_eq!(chunk["usage"]["total_tokens"], 315);
+        assert_eq!(chunk["usage"]["prompt_tokens_details"]["cached_tokens"], 200);
+        assert_eq!(chunk["usage"]["prompt_tokens_details"]["cache_write_tokens"], 100);
     }
 
     // ── Streaming: exception frame ────────────────────────────────────────

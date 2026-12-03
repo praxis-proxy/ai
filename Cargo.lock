@@ -4014,7 +4014,7 @@ dependencies = [
 [[package]]
 name = "praxis-proxy"
 version = "0.8.0"
-source = "git+https://github.com/praxis-proxy/praxis?branch=main#bc85e70fa3ed0795144ad6fe9de0c8828cebb8bc"
+source = "git+https://github.com/praxis-proxy/praxis?branch=main#7904923cf4ee79aa729a5e831e428e4fc28f9396"
 dependencies = [
  "cargo_metadata",
  "clap",
@@ -4035,7 +4035,7 @@ dependencies = [
 [[package]]
 name = "praxis-proxy-core"
 version = "0.8.0"
-source = "git+https://github.com/praxis-proxy/praxis?branch=main#bc85e70fa3ed0795144ad6fe9de0c8828cebb8bc"
+source = "git+https://github.com/praxis-proxy/praxis?branch=main#7904923cf4ee79aa729a5e831e428e4fc28f9396"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4062,7 +4062,7 @@ dependencies = [
 [[package]]
 name = "praxis-proxy-filter"
 version = "0.8.0"
-source = "git+https://github.com/praxis-proxy/praxis?branch=main#bc85e70fa3ed0795144ad6fe9de0c8828cebb8bc"
+source = "git+https://github.com/praxis-proxy/praxis?branch=main#7904923cf4ee79aa729a5e831e428e4fc28f9396"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -4096,7 +4096,7 @@ dependencies = [
 [[package]]
 name = "praxis-proxy-protocol"
 version = "0.8.0"
-source = "git+https://github.com/praxis-proxy/praxis?branch=main#bc85e70fa3ed0795144ad6fe9de0c8828cebb8bc"
+source = "git+https://github.com/praxis-proxy/praxis?branch=main#7904923cf4ee79aa729a5e831e428e4fc28f9396"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -4127,7 +4127,7 @@ dependencies = [
 [[package]]
 name = "praxis-proxy-tls"
 version = "0.8.0"
-source = "git+https://github.com/praxis-proxy/praxis?branch=main#bc85e70fa3ed0795144ad6fe9de0c8828cebb8bc"
+source = "git+https://github.com/praxis-proxy/praxis?branch=main#7904923cf4ee79aa729a5e831e428e4fc28f9396"
 dependencies = [
  "arc-swap",
  "notify 8.2.2",
