@@ -12384,10 +12384,6 @@ def _create_short_response(openai_client, **options):
     )
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="native Responses does not yet echo prompt_cache_key in streamed response objects",
-)
 @requires_vllm_compat
 def test_openai_response_with_prompt_cache_key_streaming(openai_client):
     """Verify the streaming prompt_cache_key response-shape scenario."""
@@ -12406,10 +12402,6 @@ def test_openai_response_with_prompt_cache_key_streaming(openai_client):
     assert terminal.prompt_cache_key == cache_key
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="native Responses does not yet echo prompt_cache_key in finite response objects",
-)
 @requires_vllm_compat
 def test_openai_response_with_prompt_cache_key_and_previous_response(openai_client):
     """Verify the prompt_cache_key plus previous_response_id scenario."""
