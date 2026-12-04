@@ -184,6 +184,57 @@ class SupportReportTest(unittest.TestCase):
         guide = SCRIPT.parents[2] / "docs/getting-started/choose-client-and-provider.md"
         self.assertIn("\n".join(support.codex_inventory()), guide.read_text())
 
+    def test_client_chooser_lists_the_claude_release_capabilities(self):
+        guide = SCRIPT.parents[2] / "docs/getting-started/choose-client-and-provider.md"
+        self.assertIn("\n".join(support.claude_inventory()), guide.read_text())
+
+    def test_claude_capabilities_match_the_harness_compatibility_rows(self):
+        page = (SCRIPT.parents[2] / "docs/conformance/coding-harness-compatibility.md").read_text()
+        section = page.split("\n## Claude Code\n", 1)[1].split("\n## ", 1)[0]
+        rows = {line.split(" | ")[0].removeprefix("| ") for line in section.splitlines()
+                if line.startswith("| ") and not line.startswith("| ---")}
+        for item in support.CLAUDE.capabilities:
+            self.assertIn(item.label, rows)
+
+    def test_claude_evidence_renders_per_route_with_provenance(self):
+        setup = {
+            "client_version": "2.1.332", "client_model": "qwen3-8b", "served_model": "qwen3-8b",
+            "checkpoint": "Qwen/Qwen3-8B", "tool_parser": "hermes", "reasoning_parser": "qwen3",
+            "permission_mode": "acceptEdits", "example": "anthropic/messages-native-vllm.yaml",
+            "gateway_filters": ["basic_auth", "router"], "image": "image:tag", "resolved_revision": None,
+        }
+        live = qualification()
+        live["suites"]["claude_acceptance"]["cases"] = [
+            {"id": "claude_native_edits", "status": "success",
+             "capabilities": {**setup, "outcomes": [["verified coding task", "passed"]]}},
+            {"id": "claude_translated_edits", "status": "failure",
+             "capabilities": {**setup, "outcomes": [["verified coding task", "passed"]]}},
+            {"id": "claude_native_auto", "status": "success",
+             "capabilities": {**setup, "gateway_filters": [], "outcomes": [["verified coding task", "passed"]]}},
+            {"id": "claude_compaction", "status": "success",
+             "capabilities": {**setup, "outcomes": [["client compaction observed", "passed"],
+                                                    ["post-compaction tool call", "unverified"],
+                                                    ["post-compaction task completion", "unverified"]]}},
+            {"id": "claude_web_search", "status": "success"},
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            write_fixtures(directory, qualification_value=live)
+            report, markdown = generate(arguments(directory, qualification=str(Path(directory) / "qualification.json")))
+        self.assertIn("### Claude Code capabilities", markdown)
+        self.assertIn("| Complete the coding task in acceptEdits mode | **Verified** | Unverified |", markdown)
+        self.assertIn("| Complete the coding task in auto mode | Unverified | Unverified |", markdown)
+        self.assertIn("| Trigger client self-compaction | **Verified** | Outside test scope |", markdown)
+        self.assertIn("| Make a tool call after compaction | Unverified | Outside test scope |", markdown)
+        self.assertIn("| Complete the task after compaction | Unverified | Outside test scope |", markdown)
+        self.assertIn("| Finish read-only planning | Unverified | Outside test scope |", markdown)
+        self.assertIn("| Resolve built-in WebSearch and deliver a usable final answer | Outside test scope | Unverified |",
+                      markdown)
+        self.assertIn("- **Native Messages · Complete the coding task in acceptEdits mode** · Claude Code 2.1.332, "
+                      "qwen3-8b → qwen3-8b (Qwen/Qwen3-8B), parsers `hermes`/`qwen3`, permission mode `acceptEdits`, "
+                      "example `anthropic/messages-native-vllm.yaml`, filters `basic_auth` → `router`", markdown)
+        cases = report["live_validation"]["suites"]["claude_acceptance"]["cases"]
+        self.assertEqual(cases[0]["capabilities"]["image"], "image:tag")
+
     def test_compaction_evidence_requires_success_and_valid_data(self):
         evidence = {
             "client_version": "0.170.0", "client_model": "qwen3-8b",
