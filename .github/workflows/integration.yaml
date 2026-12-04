@@ -665,7 +665,7 @@ jobs:
           PRAXIS_TEST_CODEX_BIN: ${{ runner.tool_cache }}/codex/${{ env.CODEX_VERSION }}/x86_64-unknown-linux-musl/${{ env.CODEX_BIN }}
         run: |
           test -x "$PRAXIS_TEST_CODEX_BIN"
-          # store-sqlite compiles the stored-response isolation case.
+          # store-sqlite compiles the stored-response isolation and developer-MCP cases.
           cargo test -p praxis-tests-integration --features openai-all,store-sqlite --test suite --no-run
           # Fail if feature gates or renamed selectors remove any acceptance case.
           cargo test -p praxis-tests-integration --features openai-all,store-sqlite --test suite \
@@ -677,6 +677,9 @@ jobs:
           cargo test -p praxis-tests-integration --features openai-all,store-sqlite --test suite \
             codex_http::pinned_codex_isolates_stored_responses_by_api_key -- --list --exact \
             | grep -Fx "codex_http::pinned_codex_isolates_stored_responses_by_api_key: test"
+          cargo test -p praxis-tests-integration --features openai-all,store-sqlite --test suite \
+            codex_http::pinned_codex_completes_developer_mcp_tool_round_trip_over_http -- --list --exact \
+            | grep -Fx "codex_http::pinned_codex_completes_developer_mcp_tool_round_trip_over_http: test"
 
       - name: Run pinned Codex HTTP acceptance test without external network access
         env:
@@ -730,6 +733,10 @@ jobs:
                     codex_http::pinned_codex_isolates_stored_responses_by_api_key -- --exact \
                     | tee target/codex-http-isolation.log
                   grep -F \"test result: ok. 1 passed; 0 failed; 0 ignored;\" target/codex-http-isolation.log
+                  cargo test --offline -p praxis-tests-integration --features openai-all,store-sqlite --test suite \
+                    codex_http::pinned_codex_completes_developer_mcp_tool_round_trip_over_http -- --exact \
+                    | tee target/codex-http-developer-mcp.log
+                  grep -F \"test result: ok. 1 passed; 0 failed; 0 ignored;\" target/codex-http-developer-mcp.log
                 "
           ' bash \
             "$runner_uid" \
