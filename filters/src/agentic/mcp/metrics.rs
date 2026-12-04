@@ -26,8 +26,8 @@
 //!   mix visibility.
 //! - `praxis_mcp_tool_calls_total{tool, cluster, transport_status}`: per-tool call counts with HTTP transport outcome —
 //!   error rate alerting, usage ranking. Note: reflects HTTP status, not JSON-RPC application-level success.
-//! - `praxis_mcp_tool_call_duration_seconds{tool, cluster}`: upstream round-trip time per tool — latency SLOs,
-//!   slow-tool detection.
+//! - `praxis_mcp_tool_call_duration_seconds{tool, cluster}`: time from request processing to response headers per tool
+//!   — latency SLOs, slow-tool detection.
 //! - `praxis_mcp_filter_rejections_total{method, reason}`: requests rejected by the MCP filter itself —
 //!   misconfiguration, attacks.
 
@@ -57,7 +57,7 @@ pub const METRIC_MCP_REQUESTS_TOTAL: &str = "praxis_mcp_requests_total";
 /// metric.
 pub const METRIC_MCP_TOOL_CALLS_TOTAL: &str = "praxis_mcp_tool_calls_total";
 
-/// Upstream round-trip time for tool calls (seconds), histogram.
+/// Time from request processing to response headers for tool calls (seconds), histogram.
 pub const METRIC_MCP_TOOL_CALL_DURATION: &str = "praxis_mcp_tool_call_duration_seconds";
 
 /// Requests rejected by the MCP filter (invalid params, header mismatch, etc.).
@@ -115,7 +115,7 @@ fn ensure_described() {
         describe_histogram!(
             METRIC_MCP_TOOL_CALL_DURATION,
             Unit::Seconds,
-            "upstream round-trip time for MCP tool calls"
+            "time from request processing to response headers for MCP tool calls"
         );
     });
 }
