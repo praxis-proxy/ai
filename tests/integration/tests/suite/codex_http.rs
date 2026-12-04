@@ -44,13 +44,15 @@ use nix::{
     unistd::Pid,
 };
 use praxis_test_utils::{
-    CapturedHttpRequest, HttpBackendEvent, HttpServerAction, McpMockConfig, McpToolFixture, build_pipeline,
-    example_config_path, free_port, http_send, parse_body, parse_status, patch_yaml, start_mcp_mock_server_with_config,
-    start_proxy, start_scripted_http_backend, start_scripted_http_backend_turns, start_uri_echo_backend,
+    CapturedHttpRequest, HttpBackendEvent, HttpServerAction, build_pipeline, example_config_path, free_port, http_send,
+    parse_body, parse_status, patch_yaml, start_proxy, start_scripted_http_backend, start_scripted_http_backend_turns,
+    start_uri_echo_backend,
 };
+#[cfg(feature = "store-sqlite")]
+use praxis_test_utils::{McpMockConfig, McpToolFixture, start_mcp_mock_server_with_config};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-use super::harness::{CODEX_PINNED_VERSION, CodexCompactionWorkspace, TempWorkspace};
+use super::harness::{CODEX_PINNED_VERSION, CodexCompactionWorkspace, TempWorkspace, child_path};
 
 // -----------------------------------------------------------------------------
 // Constants
@@ -106,10 +108,10 @@ const COMPACTION_XFAIL_MODEL: &str = "qwen3-8b";
 /// Codex 0.167.0 catalog entry that enables grammar-based `apply_patch`.
 /// The older gpt-5.4 entry was removed and falls back to metadata without it.
 /// The live test rewrites this client-facing slug to the configured vLLM model.
-pub(super) const CODEX_APPLY_PATCH_MODEL: &str = "gpt-5.5";
+const CODEX_APPLY_PATCH_MODEL: &str = "gpt-5.5";
 
 const CODEX_EDIT_SANDBOX: &str = "danger-full-access";
-pub(super) const CODEX_WEB_SEARCH: &str = "disabled";
+const CODEX_WEB_SEARCH: &str = "disabled";
 
 /// Codex output item types that would indicate an attempted tool call.
 const TOOL_ITEM_TYPES: &[&str] = &["command_execution", "file_change", "mcp_tool_call", "web_search"];
@@ -118,19 +120,26 @@ const TOOL_ITEM_TYPES: &[&str] = &["command_execution", "file_change", "mcp_tool
 ///
 /// Nothing else in the run can produce it, so finding it at the backend and in
 /// the client's final answer proves the MCP result traversed the whole loop.
+#[cfg(feature = "store-sqlite")]
 const CODEX_MCP_MARKER: &str = "CODEX_MCP_ROUNDTRIP_9f3c1a7e";
 /// Developer-configured MCP server name the pinned client declares.
+#[cfg(feature = "store-sqlite")]
 const CODEX_MCP_SERVER: &str = "praxis_probe";
 /// The tool the local mock MCP server advertises.
+#[cfg(feature = "store-sqlite")]
 const CODEX_MCP_TOOL: &str = "ping";
 /// Fixed private function name `openai_client_tool_compat` lowers a
 /// client-executed `tool_search` to.
+#[cfg(feature = "store-sqlite")]
 const CODEX_TOOL_SEARCH_FUNCTION: &str = "tool_search";
 /// Correlating `call_id` for the scripted `tool_search` turn.
+#[cfg(feature = "store-sqlite")]
 const CODEX_MCP_SEARCH_CALL_ID: &str = "call_search_1";
 /// Correlating `call_id` for the scripted lowered MCP tool call.
+#[cfg(feature = "store-sqlite")]
 const CODEX_MCP_TOOL_CALL_ID: &str = "call_mcp_1";
 /// Query argument the scripted backend sends to the MCP tool.
+#[cfg(feature = "store-sqlite")]
 const CODEX_MCP_QUERY_ARG: &str = "marker";
 /// Flat private function name `openai_client_tool_compat` derives for the
 /// discovered `mcp__{server}` namespace member.
@@ -138,6 +147,7 @@ const CODEX_MCP_QUERY_ARG: &str = "marker";
 /// The hashed branch is the documented outcome for a Codex MCP namespace: the
 /// namespace embeds the `__` flattening delimiter, so the verbatim name would
 /// re-split ambiguously.
+#[cfg(feature = "store-sqlite")]
 const CODEX_MCP_LOWERED_FUNCTION: &str = "agentic_ns__mcp__praxis_probe__ping___9f13413658d81e67";
 
 // -----------------------------------------------------------------------------
@@ -522,6 +532,7 @@ async fn pinned_codex_completes_chat_backend_coding_workflow_over_http() {
 /// The backend is scripted and the MCP server is local, so no model or external
 /// network is involved. Real OpenShell container execution is not covered here
 /// and is tracked separately.
+#[cfg(feature = "store-sqlite")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pinned_codex_completes_developer_mcp_tool_round_trip_over_http() {
     let Some(codex_bin) = std::env::var_os("PRAXIS_TEST_CODEX_BIN") else {
@@ -1809,25 +1820,6 @@ fn env_is_truthy(name: &str) -> bool {
         .unwrap_or(false)
 }
 
-#[test]
-fn child_path_keeps_the_executable_directory_reachable() {
-    assert_eq!(
-        child_path(OsStr::new("/home/tester/.nvm/versions/node/v24/bin/codex")),
-        OsString::from("/home/tester/.nvm/versions/node/v24/bin:/usr/bin:/bin:/usr/local/bin"),
-        "a launcher must find its interpreter beside itself"
-    );
-    assert_eq!(
-        child_path(OsStr::new("codex")),
-        OsString::from("/usr/bin:/bin:/usr/local/bin"),
-        "a bare executable name contributes no directory"
-    );
-    assert_eq!(
-        child_path(OsStr::new("/usr/bin/codex")),
-        OsString::from("/usr/bin:/bin:/usr/local/bin"),
-        "a standard system directory is not duplicated"
-    );
-}
-
 /// Prove the configured child namespace has no default or public route.
 fn verify_egress_isolation(namespace: &str) {
     let routes = std::process::Command::new(resolve_ip_binary())
@@ -1868,93 +1860,93 @@ fn resolve_ip_binary() -> PathBuf {
 // -----------------------------------------------------------------------------
 
 /// Captured child-process result with decoded output.
-pub(super) struct CodexOutput {
+struct CodexOutput {
     /// Exit status.
-    pub(super) status: std::process::ExitStatus,
+    status: std::process::ExitStatus,
     /// UTF-8-lossy standard error.
-    pub(super) stderr: String,
+    stderr: String,
     /// UTF-8-lossy standard output.
-    pub(super) stdout: String,
+    stdout: String,
     /// Whether the child exceeded its execution timeout and was killed.
     ///
     /// Non-`None` only when the caller opted into [`CodexRunOptions::tolerate_timeout`];
     /// otherwise `run_codex` panics on a timeout before returning.
-    pub(super) timed_out: bool,
+    timed_out: bool,
 }
 
 /// Inputs controlling one isolated Codex child process.
 #[derive(Clone, Copy)]
-pub(super) struct CodexRunOptions<'a> {
-    pub(super) web_search: &'a str,
+struct CodexRunOptions<'a> {
+    web_search: &'a str,
     /// Praxis base URL visible to the Codex child, without `/v1`.
-    pub(super) proxy_base_url: &'a str,
+    proxy_base_url: &'a str,
     /// Model name Codex sends through Praxis.
-    pub(super) model: &'a str,
+    model: &'a str,
     /// Coding workspace used as the child current directory.
-    pub(super) working_dir: &'a Path,
+    working_dir: &'a Path,
     /// User prompt for this acceptance turn.
-    pub(super) prompt: &'a str,
+    prompt: &'a str,
     /// Codex sandbox policy.
-    pub(super) sandbox: &'a str,
+    sandbox: &'a str,
     /// Maximum wall-clock time allowed for the child.
-    pub(super) execution_timeout: Duration,
+    execution_timeout: Duration,
     /// Addresses the child may reach without using the deliberately dead proxy.
-    pub(super) no_proxy: &'a str,
+    no_proxy: &'a str,
     /// Optional egress-blocked Linux network namespace.
-    pub(super) netns: Option<&'a str>,
+    netns: Option<&'a str>,
     /// Optional pinned-Codex reasoning effort for the native candidate test.
-    pub(super) reasoning_effort: Option<&'a str>,
+    reasoning_effort: Option<&'a str>,
     /// When `true`, a child that exceeds `execution_timeout` is reported via
     /// [`CodexOutput::timed_out`] instead of panicking. Only the compaction
     /// acceptance test opts in: on Qwen3-8B the model can loop past the deadline
     /// after it has already self-compacted, and that lane treats the unfinished
     /// downstream task as an expected (XFAIL) model limitation rather than a proxy
     /// failure. Every other run keeps the strict panic-on-timeout contract.
-    pub(super) tolerate_timeout: bool,
+    tolerate_timeout: bool,
     /// Optional advertised context window and auto-compaction token limit.
     ///
     /// When `Some`, both values are written as top-level `config.toml` keys so the
     /// pinned client crosses its own compaction threshold mid-task. `None` keeps
     /// the default (effectively unlimited) window used by the non-compaction runs.
-    pub(super) compaction_limits: Option<CodexCompactionLimits>,
+    compaction_limits: Option<CodexCompactionLimits>,
     /// Developer-configured local MCP servers declared for the child.
     ///
     /// Each entry is written into the child `config.toml` as a
     /// `[mcp_servers.<name>]` Streamable HTTP server. The pinned client
     /// discovers its tools at startup and offers them to the model through its
     /// client-executed `tool_search` tool.
-    pub(super) mcp_servers: &'a [CodexMcpServer<'a>],
+    mcp_servers: &'a [CodexMcpServer<'a>],
 }
 
 /// One developer-configured Streamable HTTP MCP server for the child.
 #[derive(Clone, Copy)]
-pub(super) struct CodexMcpServer<'a> {
+struct CodexMcpServer<'a> {
     /// Server name in `[mcp_servers.<name>]`, which also prefixes the tool
     /// namespace the client advertises (`mcp__<name>`).
-    pub(super) name: &'a str,
+    name: &'a str,
     /// Streamable HTTP endpoint the child connects to.
-    pub(super) url: &'a str,
+    url: &'a str,
 }
 
 /// Context-window knobs that force the pinned client to auto-compact.
 #[derive(Clone, Copy)]
-pub(super) struct CodexCompactionLimits {
+struct CodexCompactionLimits {
     /// Advertised `model_context_window` (`config.toml`).
-    pub(super) context_window: i64,
+    context_window: i64,
     /// Explicit `model_auto_compact_token_limit` (`config.toml`).
-    pub(super) auto_compact_token_limit: i64,
+    auto_compact_token_limit: i64,
 }
 
 /// Raw child-process output plus timeout state.
-pub(super) struct CapturedChildOutput {
+struct CapturedChildOutput {
     /// Child exit status.
-    pub(super) status: std::process::ExitStatus,
+    status: std::process::ExitStatus,
     /// Captured standard error.
-    pub(super) stderr: Vec<u8>,
+    stderr: Vec<u8>,
     /// Captured standard output.
-    pub(super) stdout: Vec<u8>,
+    stdout: Vec<u8>,
     /// Whether the child exceeded its execution timeout.
-    pub(super) timed_out: bool,
+    timed_out: bool,
 }
 
 /// Test-local TCP observer at the Codex-facing boundary.
@@ -2630,7 +2622,7 @@ const HTTP_REASONING_MARKER: &str = "scripted-reasoning-marker";
 const HTTP_RESPONSE_ID: &str = "resp_http_acceptance";
 
 /// Give passthrough acceptance several identical turns if Codex follows up.
-pub(super) fn http_response_script() -> Vec<HttpServerAction> {
+fn http_response_script() -> Vec<HttpServerAction> {
     vec![http_response_turn(); 8]
 }
 
@@ -2792,11 +2784,7 @@ fn http_response_turn() -> HttpServerAction {
 }
 
 /// Build a canonical OpenResponses resource snapshot for native SSE events.
-pub(super) fn http_response_resource(
-    status: &str,
-    output: Vec<serde_json::Value>,
-    usage: serde_json::Value,
-) -> serde_json::Value {
+fn http_response_resource(status: &str, output: Vec<serde_json::Value>, usage: serde_json::Value) -> serde_json::Value {
     let completed_at = if status == "completed" {
         serde_json::json!(2)
     } else {
@@ -2867,6 +2855,7 @@ fn assert_openresponses_response_resource(resource: &serde_json::Value) {
 /// Each supplied item event gets a generated `type` and `sequence_number`, the
 /// turn opens with `response.created`, and it closes with `response.completed`
 /// carrying `output`.
+#[cfg(feature = "store-sqlite")]
 fn developer_mcp_sse_turn(
     item_events: Vec<(&'static str, serde_json::Value)>,
     output: Vec<serde_json::Value>,
@@ -2920,6 +2909,7 @@ fn developer_mcp_sse_turn(
 /// lowered MCP member function (restored to a namespaced `function_call`), and
 /// the remaining turns answer with the marker. The answer turn repeats so a
 /// client retry never exhausts the script.
+#[cfg(feature = "store-sqlite")]
 #[expect(
     clippy::large_stack_frames,
     reason = "SSE JSON items for one scripted round trip are bounded fixtures"
@@ -3084,6 +3074,7 @@ fn developer_mcp_response_script() -> Vec<HttpServerAction> {
 }
 
 /// Whether an outbound request still declares a rich `namespace` or `tool_search` tool.
+#[cfg(feature = "store-sqlite")]
 fn declares_rich_mcp_or_search_tool(body: &serde_json::Value) -> bool {
     body["tools"].as_array().is_some_and(|tools| {
         tools
@@ -3093,6 +3084,7 @@ fn declares_rich_mcp_or_search_tool(body: &serde_json::Value) -> bool {
 }
 
 /// Whether an outbound request declares the flattened MCP member as a function.
+#[cfg(feature = "store-sqlite")]
 fn declares_lowered_mcp_function(body: &serde_json::Value) -> bool {
     body["tools"].as_array().is_some_and(|tools| {
         tools
@@ -3102,6 +3094,7 @@ fn declares_lowered_mcp_function(body: &serde_json::Value) -> bool {
 }
 
 /// The Responses input items a request carries.
+#[cfg(feature = "store-sqlite")]
 fn codex_input_items(body: &serde_json::Value) -> impl Iterator<Item = &serde_json::Value> {
     body["input"].as_array().into_iter().flatten()
 }
@@ -3112,6 +3105,7 @@ fn codex_input_items(body: &serde_json::Value) -> impl Iterator<Item = &serde_js
 /// The adapter folds a client `tool_search_output` into a `function_call_output`
 /// for the function-only backend, so the discovery is matched on that item's
 /// `call_id` and serialized payload rather than on the client item type.
+#[cfg(feature = "store-sqlite")]
 fn history_carries_mcp_discovery(body: &serde_json::Value, expected_call_id: &str) -> bool {
     let namespace = format!("mcp__{CODEX_MCP_SERVER}");
     codex_input_items(body)
@@ -3121,6 +3115,7 @@ fn history_carries_mcp_discovery(body: &serde_json::Value, expected_call_id: &st
 
 /// Whether a request's history carries the MCP call as its lowered function for
 /// `expected_call_id`.
+#[cfg(feature = "store-sqlite")]
 fn history_carries_lowered_mcp_call(body: &serde_json::Value, expected_call_id: &str) -> bool {
     codex_input_items(body).any(|item| {
         item["type"] == "function_call"
@@ -3134,6 +3129,7 @@ fn history_carries_lowered_mcp_call(body: &serde_json::Value, expected_call_id: 
 ///
 /// The client posts a plain `function_call_output` here, and its `output` is
 /// either a string or an array of content parts, so both shapes are inspected.
+#[cfg(feature = "store-sqlite")]
 fn history_carries_mcp_result(body: &serde_json::Value, expected_call_id: &str) -> bool {
     codex_input_items(body)
         .filter(|item| item["type"] == "function_call_output" && item["call_id"].as_str() == Some(expected_call_id))
@@ -3147,11 +3143,17 @@ fn history_carries_mcp_result(body: &serde_json::Value, expected_call_id: &str) 
 }
 
 /// Assert the client-visible developer MCP lifecycle from `codex exec --json`.
+#[cfg(feature = "store-sqlite")]
 fn assert_developer_mcp_codex_jsonl(stdout: &str) {
     let mut mcp_calls = Vec::new();
     let mut last_message = String::new();
-    for line in stdout.lines() {
+    let mut saw_completed_turn = false;
+    for line in stdout.lines().filter(|line| !line.trim().is_empty()) {
         let event: serde_json::Value = serde_json::from_str(line).expect("Codex --json output should be JSONL");
+        if event["type"] == "turn.completed" {
+            saw_completed_turn = true;
+            continue;
+        }
         if event["type"] != "item.completed" {
             continue;
         }
@@ -3166,6 +3168,7 @@ fn assert_developer_mcp_codex_jsonl(stdout: &str) {
             _ => {},
         }
     }
+    assert!(saw_completed_turn, "Codex should report a completed turn");
     assert_eq!(
         mcp_calls.len(),
         1,
@@ -3287,16 +3290,16 @@ fn chat_sse_data(payload: &serde_json::Value) -> String {
 }
 
 /// Render a single SSE event block from an `event:` name and a JSON payload.
-pub(super) fn sse_event(event: &str, payload: &serde_json::Value) -> String {
+fn sse_event(event: &str, payload: &serde_json::Value) -> String {
     format!("event: {event}\ndata: {payload}\n")
 }
 
 /// Confirm that the explicitly provided binary matches the fixture pin.
-pub(super) async fn assert_pinned_codex_version(codex_bin: &OsStr) {
+async fn assert_pinned_codex_version(codex_bin: &OsStr) {
     let output = tokio::process::Command::new(codex_bin)
         .arg("--version")
         .env_clear()
-        .env("PATH", isolated_codex_path(codex_bin))
+        .env("PATH", child_path(codex_bin))
         .output()
         .await
         .expect("PRAXIS_TEST_CODEX_BIN should execute");
@@ -3308,82 +3311,17 @@ pub(super) async fn assert_pinned_codex_version(codex_bin: &OsStr) {
     );
 }
 
-/// Keep the child PATH isolated while allowing an npm launcher to find a
-/// companion Node runtime next to the explicitly supplied Codex executable.
-fn isolated_codex_path(codex_bin: &OsStr) -> OsString {
-    let node_dir = Path::new(codex_bin)
-        .parent()
-        .filter(|path| path.is_absolute() && path.join("node").is_file());
-    std::env::join_paths(
-        node_dir
-            .into_iter()
-            .chain(["/usr/bin", "/bin", "/usr/local/bin"].map(Path::new)),
-    )
-    .expect("isolated Codex PATH should be valid")
-}
-
-/// Build the child `PATH`: the executable's own directory first, then the base
-/// system directories.
-///
-/// A packaged CLI can be a launcher that resolves its interpreter from the same
-/// directory (a Node-installed `codex` shim is one), so the executable's
-/// directory must stay reachable even though the environment is otherwise clean.
-fn child_path(codex_bin: &OsStr) -> OsString {
-    const BASE_DIRS: &[&str] = &["/usr/bin", "/bin", "/usr/local/bin"];
-    let base = "/usr/bin:/bin:/usr/local/bin";
-    let Some(dir) = Path::new(codex_bin).parent().filter(|dir| !dir.as_os_str().is_empty()) else {
-        return OsString::from(base);
-    };
-    if dir.to_str().is_some_and(|dir| BASE_DIRS.contains(&dir)) {
-        return OsString::from(base);
-    }
-    OsString::from(format!("{}:{base}", dir.display()))
-}
-
 /// Run Codex with isolated configuration, credentials, input, and workspace.
-pub(super) async fn run_codex(codex_bin: &OsStr, options: CodexRunOptions<'_>) -> CodexOutput {
+async fn run_codex(codex_bin: &OsStr, options: CodexRunOptions<'_>) -> CodexOutput {
     run_codex_with_client(codex_bin, options, None).await
 }
 
 /// Run the same isolated client with an optional synthetic owner value.
-pub(super) async fn run_codex_with_client(
+async fn run_codex_with_client(
     codex_bin: &OsStr,
     options: CodexRunOptions<'_>,
     client_value: Option<&str>,
 ) -> CodexOutput {
-    let execution_timeout = options.execution_timeout;
-    let tolerate_timeout = options.tolerate_timeout;
-    let SpawnedCodex {
-        child,
-        codex_home: _home,
-    } = spawn_codex(codex_bin, options, client_value);
-    let captured = capture_child_output(child, execution_timeout).await;
-
-    let output = CodexOutput {
-        status: captured.status,
-        stderr: String::from_utf8_lossy(&captured.stderr).into_owned(),
-        stdout: String::from_utf8_lossy(&captured.stdout).into_owned(),
-        timed_out: captured.timed_out,
-    };
-    assert!(
-        tolerate_timeout || !captured.timed_out,
-        "Codex process exceeded {execution_timeout:?} acceptance-test timeout\nstdout:\n{}\nstderr:\n{}",
-        output.stdout,
-        output.stderr
-    );
-    output
-}
-
-/// A started Codex child and the isolated `CODEX_HOME` it must outlive.
-pub(super) struct SpawnedCodex {
-    /// Running `codex exec` process with piped output.
-    pub(super) child: tokio::process::Child,
-    /// Temporary `CODEX_HOME`, removed when dropped.
-    pub(super) codex_home: tempfile::TempDir,
-}
-
-/// Start an isolated Codex process with an optional synthetic owner value.
-pub(super) fn spawn_codex(codex_bin: &OsStr, options: CodexRunOptions<'_>, client_value: Option<&str>) -> SpawnedCodex {
     let CodexRunOptions {
         web_search,
         proxy_base_url,
@@ -3391,11 +3329,11 @@ pub(super) fn spawn_codex(codex_bin: &OsStr, options: CodexRunOptions<'_>, clien
         working_dir,
         prompt,
         sandbox,
-        execution_timeout: _,
+        execution_timeout,
         no_proxy,
         netns,
         reasoning_effort,
-        tolerate_timeout: _,
+        tolerate_timeout,
         compaction_limits,
         mcp_servers,
     } = options;
@@ -3478,10 +3416,22 @@ env_key = "PRAXIS_TEST_API_KEY"
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     configure_isolated_process_group(&mut child);
-    SpawnedCodex {
-        child: child.spawn().expect("pinned Codex should start"),
-        codex_home,
-    }
+    let child = child.spawn().expect("pinned Codex should start");
+    let captured = capture_child_output(child, execution_timeout).await;
+
+    let output = CodexOutput {
+        status: captured.status,
+        stderr: String::from_utf8_lossy(&captured.stderr).into_owned(),
+        stdout: String::from_utf8_lossy(&captured.stdout).into_owned(),
+        timed_out: captured.timed_out,
+    };
+    assert!(
+        tolerate_timeout || !captured.timed_out,
+        "Codex process exceeded {execution_timeout:?} acceptance-test timeout\nstdout:\n{}\nstderr:\n{}",
+        output.stdout,
+        output.stderr
+    );
+    output
 }
 
 /// Whether an observed event is the `start_proxy` readiness probe.
@@ -4106,10 +4056,7 @@ fn configure_isolated_process_group(command: &mut tokio::process::Command) {
 fn configure_isolated_process_group(_command: &mut tokio::process::Command) {}
 
 /// Wait for a child, terminate its process group on timeout, and collect both pipes.
-pub(super) async fn capture_child_output(
-    mut child: tokio::process::Child,
-    execution_timeout: Duration,
-) -> CapturedChildOutput {
+async fn capture_child_output(mut child: tokio::process::Child, execution_timeout: Duration) -> CapturedChildOutput {
     let process_group_id = child.id();
     let mut stdout = child.stdout.take().expect("stdout should be piped");
     let mut stderr = child.stderr.take().expect("stderr should be piped");
@@ -4304,7 +4251,7 @@ async fn assert_no_unexpected_methods(backend: &mut praxis_test_utils::HttpBacke
 }
 
 /// Validate the completed output and ensure Codex attempted no tool.
-pub(super) fn assert_codex_jsonl(stdout: &str) {
+fn assert_codex_jsonl(stdout: &str) {
     let mut saw_reasoning = false;
     let mut saw_final_message = false;
     let mut saw_completed_turn = false;
