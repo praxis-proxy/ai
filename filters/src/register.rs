@@ -14,6 +14,8 @@ use crate::GcpAdcFilter;
 use crate::HttpCalloutFilter;
 #[cfg(feature = "inflight-tracker-filter")]
 use crate::InFlightTrackerFilter;
+#[cfg(feature = "model-catalog-filter")]
+use crate::ModelCatalogFilter;
 #[cfg(feature = "aws-sigv4-filter")]
 use crate::Sigv4SignFilter;
 #[cfg(feature = "token-ceiling-filter")]
@@ -52,6 +54,8 @@ pub fn register_ai_filters(registry: &mut FilterRegistry, subrequest_client: Opt
     #[cfg(feature = "gcp-adc-filter")]
     register_gcp_filters(registry, subrequest_client);
     register_general_ai_filters(registry);
+    #[cfg(feature = "model-catalog-filter")]
+    register_model_catalog(registry, subrequest_client);
     register_ai_guardrails(registry, subrequest_client);
     register_external_metering(registry, subrequest_client);
     register_anthropic_filters(registry, subrequest_client);
@@ -259,6 +263,24 @@ fn register_inference_filters(registry: &mut FilterRegistry) {
         @register registry,
         http "llmisvc_model_provider_resolver" => LlmisvcModelProviderResolverFilter::from_config
     );
+}
+
+/// Register `model_catalog` as a chain-binding filter so upstream model list
+/// requests are staged at top-level clusters and run through its
+/// `outbound_chain`. The shared sub-request client is captured when available.
+#[cfg(feature = "model-catalog-filter")]
+#[expect(clippy::panic, reason = "duplicate filter registration is a fatal configuration bug")]
+fn register_model_catalog(registry: &mut FilterRegistry, subrequest_client: Option<&SubRequestClient>) {
+    let shared = subrequest_client.cloned();
+    registry
+        .register_chain_binding(
+            "model_catalog",
+            std::sync::Arc::new(move |config: &serde_yaml::Value, ctx: &ChainBindingContext<'_>| {
+                let client = shared.clone().unwrap_or_else(|| crate::isolated_subrequest_client(4));
+                ModelCatalogFilter::from_config_with_binding(config, ctx, client)
+            }),
+        )
+        .unwrap_or_else(|_| panic!("duplicate filter name: 'model_catalog'"));
 }
 
 /// Register token counting/usage/rate-limiting filters.
@@ -941,6 +963,7 @@ provider:
         assert_experimental_registration(&names, "token_rate_limit", cfg!(feature = "token-rate-limit-filter"));
         assert_experimental_registration(&names, "token_ceiling", cfg!(feature = "token-ceiling-filter"));
         assert_experimental_registration(&names, "inflight_tracker", cfg!(feature = "inflight-tracker-filter"));
+        assert_experimental_registration(&names, "model_catalog", cfg!(feature = "model-catalog-filter"));
     }
 
     /// Every opt-in filter paired with whether its cargo feature is enabled.

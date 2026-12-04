@@ -428,6 +428,37 @@ jobs:
       - name: Verify Azure and Vertex gateway access controls
         run: uv run --script tests/integration/sdk/openai/test_cloud_gateway_access.py
 
+  models-sdk:
+    needs: [changes]
+    if: |
+      always() &&
+      (needs.changes.result == 'skipped' || needs.changes.outputs.relevant == 'true')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust
+        uses: praxis-proxy/conventions/.github/actions/setup-rust@4c5423e4197eadfe606d0397bed190e65ad86cf2 # v0.7.0
+        with:
+          cache-suffix: models-sdk-cargo
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: tests/integration/sdk/test_model_catalog.py
+
+      - name: Build Praxis
+        run: cargo build -p praxis-ai-proxy --features basic-auth-filter,model-catalog-filter
+
+      - name: Run model catalog OpenAI and Anthropic Python SDK tests
+        run: uv run tests/integration/sdk/test_model_catalog.py -s
+
   # ----------------------------------------------------------------------------
   # Decisions pass-through and Models classification (local SDK backends)
   # ----------------------------------------------------------------------------

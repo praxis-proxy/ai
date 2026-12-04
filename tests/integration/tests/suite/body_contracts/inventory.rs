@@ -82,6 +82,10 @@ const NON_REQUEST_MUTATORS: &[(&str, &str)] = &[
         "serves a local resource API rather than forwarding a mutated request",
     ),
     (
+        "model_catalog",
+        "serves a local Models API; does not rewrite the forwarded request body",
+    ),
+    (
         "mcp_broker_backend",
         "selects the staged cluster for broker handshake subrequests",
     ),

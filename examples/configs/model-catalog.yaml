@@ -1,0 +1,116 @@
+# Principal-aware model catalog
+#
+# Serve GET /v1/models from the proxy in the OpenAI or Anthropic format,
+# built from what the upstream clusters serve and filtered by the caller.
+#
+# ai_operation classifies each request as openai_models or anthropic_models
+# from the anthropic-version header, and model_catalog answers in that
+# client's format, including Anthropic pagination and errors.
+#
+# Each upstream names a top-level cluster. model_catalog stages its model list
+# request at that cluster and runs it through outbound_chain, so the
+# model_discovery chain's credential_injection supplies the openai cluster's
+# key; the catalog holds no credentials of its own. Shared lists are fetched
+# on first use and refreshed every refresh_interval_secs in the background;
+# an upstream that fails keeps its last known list. OpenAI-shaped (openai,
+# vllm) and Anthropic-shaped (anthropic) model lists are both accepted.
+#
+# Models are never hand-listed: the models entries below only overlay
+# client-facing IDs, aliases, and visibility onto discovered models, and an
+# entry no upstream reports is not listed. Upstream models without an entry
+# (gpt-4o-mini, claude-sonnet-4-5) are listed as-is; set
+# unconfigured_models: hide to list only entries. Model metadata is never
+# configured: created/created_at, owned_by, display_name, and the Anthropic
+# capabilities/max_input_tokens/max_tokens fields come from the upstream.
+# Anthropic lists are newest first.
+#
+# basic_auth publishes the verified subject, and model_catalog lists only the
+# models that subject may see. A hidden model returns the same 404 as an
+# unknown one. Catalog IDs match the public IDs that model_to_provider routes,
+# aliases included; llama-70b maps to the upstream's own ID via upstream_id.
+# The catalog controls discovery only; enforcing model access on inference
+# requests is a separate policy concern.
+#
+# Use env_var instead of value for real credentials, and add
+# user_credential to an upstream whose model list depends on the caller.
+#
+# Usage:
+#   cargo run -p praxis-ai-proxy --features basic-auth-filter,model-catalog-filter -- -c examples/configs/model-catalog.yaml
+#   curl -u viewer:example-password http://localhost:8080/v1/models
+#   curl -u ml-engineer:example-password http://localhost:8080/v1/models/llama-70b
+#   curl -u viewer:example-password -H 'anthropic-version: 2023-06-01' 'http://localhost:8080/v1/models?limit=2'
+
+listeners:
+  - name: default
+    address: "127.0.0.1:8080"
+    filter_chains:
+      - main
+
+clusters:
+  - name: openai
+    endpoints:
+      - "127.0.0.1:3000"
+  - name: vllm
+    endpoints:
+      - "127.0.0.1:3001"
+  - name: anthropic
+    endpoints:
+      - "127.0.0.1:3002"
+
+filter_chains:
+  - name: model_discovery
+    filters:
+      - filter: credential_injection
+        clusters:
+          - name: openai
+            header: Authorization
+            header_prefix: "Bearer "
+            value: example-openai-key
+
+  - name: main
+    filters:
+      - filter: basic_auth
+        strip_authorization: true
+        credentials:
+          - username: viewer
+            password: "example-password"
+          - username: ml-engineer
+            password: "example-password"
+
+      - filter: ai_operation
+
+      - filter: model_catalog
+        refresh_interval_secs: 60
+        outbound_chain: model_discovery
+        upstreams:
+          - cluster: openai
+          - cluster: vllm
+          - cluster: anthropic
+        models:
+          - id: gpt-4o
+            aliases: [gpt4o]
+          - id: llama-70b
+            upstream_id: meta-llama/Llama-3.1-70B-Instruct
+            visible_to:
+              subjects: [ml-engineer]
+
+      - filter: model_to_provider
+        fallback_upstream: openai
+        models:
+          - model: gpt4o
+            upstream: openai
+            target_model: gpt-4o
+            paths: [/v1/chat/completions, /v1/responses]
+          - model: llama-70b
+            upstream: vllm
+            target_model: meta-llama/Llama-3.1-70B-Instruct
+            paths: [/v1/chat/completions]
+
+      - filter: load_balancer
+        clusters:
+          - name: openai
+          - name: vllm
+          - name: anthropic
+
+insecure_options:
+  allow_private_endpoints: true

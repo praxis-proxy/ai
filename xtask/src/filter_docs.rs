@@ -1920,7 +1920,7 @@ fn doc_category(entry: &FilterEntry) -> &'static str {
     match (entry.crate_kind.as_str(), entry.category.as_str()) {
         ("apis", "anthropic" | "openai") => "apis",
         ("apis", "azure" | "vertex") | ("filters", "aws" | "azure" | "gcp") => "providers",
-        ("filters", "inference" | "routing") => "routing",
+        ("filters", "catalog" | "inference" | "routing") => "routing",
         ("filters", "guardrails" | "identity_guard" | "inflight" | "metering" | "token_rate_limit") => "control",
         ("filters", "agentic") => "agents",
         ("filters", "time_to_first_token" | "token_usage") => "observability",
