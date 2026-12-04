@@ -3,6 +3,8 @@
 
 //! Configuration for the `openai_files` filter.
 
+use std::time::Duration;
+
 use praxis_ai_store::{POSTGRES_FILE_CATALOG_BACKEND_ID, PoolConfig, SslMode, validate_table_identifier};
 #[cfg(feature = "_store-postgres")]
 use praxis_ai_store_backends::{PgTlsConfig, postgres_url};
@@ -39,6 +41,35 @@ pub(crate) struct FilesConfig {
 
     /// Byte store settings.
     pub store: StoreConfig,
+
+    /// Maximum size of one file in bytes. Defaults to 512 MiB.
+    #[serde(default = "default_max_file_bytes")]
+    pub max_file_bytes: u64,
+
+    /// Time allowed for one upload, from quota reservation through catalog
+    /// completion (humantime, for example `15m`). Defaults to 5 minutes.
+    #[serde(default = "default_upload_timeout", with = "humantime_serde")]
+    pub upload_timeout: Duration,
+
+    /// Extra time to recover a timed-out catalog completion or to clean up a
+    /// failed upload; `0s` leaves cleanup to the reaper. Defaults to 10 seconds.
+    #[serde(default = "default_reconciliation_timeout", with = "humantime_serde")]
+    pub reconciliation_timeout: Duration,
+}
+
+/// Serde default for [`FilesConfig::max_file_bytes`]: the OpenAI file size limit.
+const fn default_max_file_bytes() -> u64 {
+    512 * 1024 * 1024
+}
+
+/// Serde default for [`FilesConfig::upload_timeout`].
+const fn default_upload_timeout() -> Duration {
+    Duration::from_mins(5)
+}
+
+/// Serde default for [`FilesConfig::reconciliation_timeout`].
+const fn default_reconciliation_timeout() -> Duration {
+    Duration::from_secs(10)
 }
 
 // -----------------------------------------------------------------------------
@@ -93,7 +124,7 @@ pub(crate) struct StoreConfig {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(
-    not(any(test, feature = "openai-files-s3")),
+    not(feature = "openai-files-s3"),
     expect(dead_code, reason = "resolved when the store is built")
 )]
 pub(crate) struct S3Credentials {
@@ -292,9 +323,21 @@ fn validate_postgres(catalog: &PostgresCatalogConfig) -> Result<(), FilterError>
     if let Some(pool) = &catalog.pool {
         pool.validate().map_err(|e| format!("{FILES_FILTER_NAME}: {e}"))?;
     }
+    Ok(())
+}
+
+/// Validate the parsed configuration.
+pub(crate) fn validate_config(cfg: &FilesConfig) -> Result<(), FilterError> {
+    if cfg.max_file_bytes == 0 {
+        return Err(format!("{FILES_FILTER_NAME}: 'max_file_bytes' must be greater than zero").into());
+    }
+    let catalog = &cfg.catalog;
+    validate_backend_available(catalog.backend)?;
+    validate_catalog_fields(catalog)?;
     validate_store(&cfg.store)?;
     #[cfg(feature = "_store-postgres")]
     {
+        let database_url = catalog.database_url.expose_secret();
         postgres_url::validate_postgres_database_url(
             FILES_FILTER_NAME,
             database_url,
@@ -502,6 +545,34 @@ mod tests {
         cfg.catalog.allow_private_database_url = true;
         assert_eq!(validate_config(&cfg).is_ok(), cfg!(feature = "_store-postgres"));
         validate_store(&cfg.store).expect("store");
+    }
+
+    #[test]
+    fn service_limits_default_and_can_be_overridden() {
+        let cfg = parse(&minimal()).expect("parse");
+        assert_eq!(cfg.max_file_bytes, 512 * 1024 * 1024);
+        assert_eq!(cfg.upload_timeout, Duration::from_mins(15));
+        assert_eq!(cfg.reconciliation_timeout, Duration::from_secs(10));
+
+        let text = format!(
+            "{}max_file_bytes: 1000\nupload_timeout: 2m\nreconciliation_timeout: 0s\n",
+            minimal()
+        );
+        let cfg = parse(&text).expect("parse");
+        assert_eq!(cfg.max_file_bytes, 1000);
+        assert_eq!(cfg.upload_timeout, Duration::from_mins(2));
+        assert_eq!(cfg.reconciliation_timeout, Duration::ZERO);
+        // The limits belong to the filter, not the catalog backend's key.
+        let config = store_ref_config(&yaml(&text)).expect("config");
+        assert!(config.get("max_file_bytes").is_none());
+        assert!(parse(&format!("{}upload_timeout: soon\n", minimal())).is_err());
+    }
+
+    #[test]
+    fn zero_max_file_bytes_is_rejected() {
+        let cfg = parse(&format!("{}max_file_bytes: 0\n", minimal())).expect("parse");
+        let error = validate_config(&cfg).expect_err("zero limit").to_string();
+        assert!(error.contains("max_file_bytes"), "{error}");
     }
 
     #[test]

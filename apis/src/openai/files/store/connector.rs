@@ -17,7 +17,7 @@
     not(test),
     expect(
         dead_code,
-        reason = "wired in when the filter builds its store; the transport is pending Praxis core changes"
+        reason = "the service holds its client and cluster for a transport that is pending Praxis core changes"
     )
 )]
 

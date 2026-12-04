@@ -4,8 +4,6 @@
 //! The shared constructor for the S3 file store described by the filter's
 //! `store:` config. The reaper reuses it.
 
-#![cfg_attr(not(test), expect(dead_code, reason = "called when the filter builds its store"))]
-
 use std::sync::Arc;
 
 use object_store::{aws::AmazonS3Builder, client::HttpConnector};

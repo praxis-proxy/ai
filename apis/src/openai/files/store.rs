@@ -9,11 +9,9 @@ use bytes::Bytes;
 use super::FileStream;
 
 #[cfg(feature = "openai-files-s3")]
-pub(crate) mod object_store_adapter;
-mod unprovisioned;
-pub(crate) use unprovisioned::UnprovisionedStore;
-#[cfg(feature = "openai-files-s3")]
 pub(crate) mod connector;
+#[cfg(feature = "openai-files-s3")]
+pub(crate) mod object_store_adapter;
 #[cfg(feature = "openai-files-s3")]
 pub(crate) mod s3;
 #[cfg(feature = "openai-files-s3")]
