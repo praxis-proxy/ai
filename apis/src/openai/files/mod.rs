@@ -44,10 +44,10 @@ pub use praxis_ai_store::{CatalogError, FileCatalog};
 pub use service::{
     DefaultFileService, FileDownload, FileService, FileServiceConfigError, FileServiceError, FileUploadSession,
 };
-#[cfg(feature = "openai-files-s3")]
-pub use store::S3FileStore;
 #[cfg(feature = "openai-files")]
 pub use store::{FileStore, FileStoreError, FileStoreWriter};
+#[cfg(feature = "openai-files-s3")]
+pub use store::{S3FileStore, SubRequestHttpConnector};
 
 #[cfg(test)]
 #[cfg(feature = "openai-files")]
