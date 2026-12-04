@@ -771,7 +771,10 @@ fn reject_untranslatable_choice(state: &mut StreamState, choice: &Value, output:
         has_refusal,
         was_content_filtered, "untranslatable upstream streaming outcome"
     );
-    emit_upstream_transform_error(output);
+    emit_api_error_event(
+        output,
+        "upstream response could not be transformed. Ask your platform administrator to check whether the Chat Completions backend returns valid streaming choices and tool calls.",
+    );
     mark_stream_failed(state);
     true
 }
@@ -925,7 +928,10 @@ fn transform_reasoning_delta(state: &mut StreamState, delta: &Value, output: &mu
             emit_thinking_delta(state, reasoning, output);
         },
         ReasoningDelta::Malformed => {
-            emit_upstream_transform_error(output);
+            emit_api_error_event(
+                output,
+                "upstream response could not be transformed: malformed reasoning content. Ask your platform administrator to check whether the Chat Completions backend returns valid reasoning output.",
+            );
             mark_stream_failed(state);
         },
     }
@@ -1029,7 +1035,10 @@ fn extract_or_fail_tool_call<'a>(
         Ok(fields) => Some(fields),
         Err(error) => {
             debug!(%error, "invalid upstream streaming tool call");
-            emit_upstream_transform_error(output);
+            emit_api_error_event(
+                output,
+                "upstream response could not be transformed. Ask your platform administrator to check whether the Chat Completions backend returns valid streaming choices and tool calls.",
+            );
             mark_stream_failed(state);
             None
         },
@@ -1431,15 +1440,6 @@ fn emit_api_error_event(output: &mut Vec<u8>, message: &str) {
     output.extend_from_slice(b"event: error\ndata: ");
     output.extend_from_slice(&body);
     output.extend_from_slice(b"\n\n");
-}
-
-/// Emit a client-safe terminal error for an upstream outcome that cannot be
-/// represented in Anthropic's streaming schema.
-fn emit_upstream_transform_error(output: &mut Vec<u8>) {
-    emit_api_error_event(
-        output,
-        "upstream response could not be transformed. Ask your platform administrator to verify that the upstream model is compatible with the Anthropic Messages format",
-    );
 }
 
 /// Emit a terminal error when the upstream stream closes without a `[DONE]`
