@@ -38,12 +38,12 @@ pub use factory::{
     BackendError, BackendHandle, BackendNamespaceKey, EffectiveConfigKey, ProvisionedBackend, RetireBackend,
     StoreBackendFactory,
 };
+#[cfg(feature = "test-support")]
+pub use files::StubCatalog;
 pub use files::{
     CatalogError, CleanupClaim, CleanupState, FileCatalog, FileCompletion, FileListQuery, FileRecord, FileRecordPage,
     NewFile, POSTGRES_FILE_CATALOG_BACKEND_ID, SortDirection, StoredFile,
 };
-#[cfg(feature = "test-support")]
-pub use files::StubCatalog;
 pub use owner::{StateOwner, StateOwnerError, validate_component};
 pub use reaper_config::{DEFAULT_SWEEP_BATCH_SIZE, DEFAULT_SWEEP_INTERVAL_SECS, ReaperConfig, ReaperPolicy};
 pub use registry::{OwnerScopedStore, StoreRegistry};

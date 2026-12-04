@@ -1287,9 +1287,7 @@ mod tests {
         StoreBackendFactory, StoreError, SweepStats, memory::InMemoryStore,
     };
     #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
-    use praxis_ai_store::{
-        FileCatalog, POSTGRES_FILE_CATALOG_BACKEND_ID, StubCatalog,
-    };
+    use praxis_ai_store::{FileCatalog, POSTGRES_FILE_CATALOG_BACKEND_ID, StubCatalog};
     use praxis_filter::FilterRegistry;
     use serde_json::json;
     use tokio::sync::Notify;
