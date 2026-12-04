@@ -22,17 +22,17 @@ Unknown fields are rejected so a misspelled setting fails at pipeline constructi
 | Field | Type | Required | Description |
 |-------|------|---------|-------------|
 | `catalog` | object | yes | Metadata catalog settings. |
-| `catalog.backend` | `postgres` | yes | Catalog backend. |
-| `catalog.database_url` | string (secret) | yes | Database connection URL. Wrapped in [`SecretString`] to prevent accidental logging of credentials. |
-| `catalog.files_table` | string | no | Table name for file records. Defaults to `openai_files`. |
-| `catalog.tenant_quota_bytes` | integer | yes | Per-tenant byte quota across live and reserved files. |
-| `catalog.pool` | PoolConfig | no | Connection pool tuning options. |
-| `catalog.ssl_mode` | SslMode | no | TLS mode for `PostgreSQL` connections. |
-| `catalog.ssl_root_cert` | string (secret) | no | Path to a PEM-encoded root CA certificate. |
-| `catalog.ssl_client_cert` | string (secret) | no | Path to a PEM-encoded client certificate for mutual TLS. |
-| `catalog.ssl_client_key` | string (secret) | no | Path to the PEM-encoded PKCS#8 private key for `ssl_client_cert`. |
-| `catalog.require_certificate_authentication` | bool | no | Enforce the certificate-authentication compliance profile. |
-| `catalog.allow_private_database_url` | bool | no | Allow `PostgreSQL` URLs that target local-sensitive addresses (local development and tests only). |
+| `catalog.postgres` | object | yes | `PostgreSQL` catalog. Requires `store-postgres`. |
+| `catalog.postgres.database_url` | string (secret) | yes | Database connection URL. Wrapped in [`SecretString`] to prevent accidental logging of credentials. |
+| `catalog.postgres.files_table` | string | no | Table name for file records. Defaults to `openai_files`. |
+| `catalog.postgres.tenant_quota_bytes` | integer | yes | Per-tenant byte quota across live and reserved files. |
+| `catalog.postgres.pool` | PoolConfig | no | Connection pool tuning options. |
+| `catalog.postgres.ssl_mode` | SslMode | no | TLS mode for `PostgreSQL` connections. |
+| `catalog.postgres.ssl_root_cert` | string (secret) | no | Path to a PEM-encoded root CA certificate. |
+| `catalog.postgres.ssl_client_cert` | string (secret) | no | Path to a PEM-encoded client certificate for mutual TLS. |
+| `catalog.postgres.ssl_client_key` | string (secret) | no | Path to the PEM-encoded PKCS#8 private key for `ssl_client_cert`. |
+| `catalog.postgres.require_certificate_authentication` | bool | no | Enforce the certificate-authentication compliance profile. |
+| `catalog.postgres.allow_private_database_url` | bool | no | Allow `PostgreSQL` URLs that target local-sensitive addresses (local development and tests only). |
 
 ## Example
 
@@ -42,10 +42,10 @@ Unknown fields are rejected so a misspelled setting fails at pipeline constructi
   tenant_id: development
 - filter: openai_files
   catalog:
-    backend: postgres
-    database_url: "${DATABASE_URL}"
-    files_table: openai_files # optional, default openai_files
-    tenant_quota_bytes: 10737418240
-    # optional: pool, ssl_mode, ssl_root_cert, ssl_client_cert, ssl_client_key,
-    #           require_certificate_authentication, allow_private_database_url
+    postgres:
+      database_url: "${DATABASE_URL}"
+      files_table: openai_files # optional, default openai_files
+      tenant_quota_bytes: 10737418240
+      # optional: pool, ssl_mode, ssl_root_cert, ssl_client_cert, ssl_client_key,
+      #           require_certificate_authentication, allow_private_database_url
 ```
