@@ -360,10 +360,16 @@ async fn initialize_schema(pool: &sqlx::PgPool, tables: &TableNames, ddl: &[Stri
 pub(crate) async fn begin_initialization(
     pool: &sqlx::PgPool,
 ) -> Result<sqlx::Transaction<'_, sqlx::Postgres>, StoreError> {
-    // Failing to open the transaction is a connectivity failure, not a schema one.
-    let mut initialization = Box::pin(pool.begin())
+    let initialization = Box::pin(pool.begin())
         .await
-        .map_err(|e| StoreError::Unavailable(e.to_string()))?;
+        .map_err(|e| StoreError::Database(e.to_string()))?;
+    lock_initialization(initialization).await
+}
+
+/// Take the shared schema lock on an open initialization transaction.
+pub(crate) async fn lock_initialization(
+    mut initialization: sqlx::Transaction<'_, sqlx::Postgres>,
+) -> Result<sqlx::Transaction<'_, sqlx::Postgres>, StoreError> {
     sqlx::query("SET LOCAL lock_timeout = '30s'")
         .execute(&mut *initialization)
         .await
