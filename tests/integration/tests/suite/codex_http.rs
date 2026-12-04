@@ -45,6 +45,8 @@ use praxis_test_utils::{
     parse_body, parse_status, patch_yaml, start_proxy, start_scripted_http_backend, start_scripted_http_backend_turns,
     start_uri_echo_backend,
 };
+#[cfg(all(feature = "store-sqlite", unix))]
+use tokio::io::AsyncBufReadExt as _;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use super::harness::{CODEX_PINNED_VERSION, CodexCompactionWorkspace, TempWorkspace};
@@ -3292,10 +3294,28 @@ pub(super) async fn capture_child_output(
     mut child: tokio::process::Child,
     execution_timeout: Duration,
 ) -> CapturedChildOutput {
+    let stdout = child.stdout.take().expect("stdout should be piped");
+    capture_child_output_with_stdout(child, stdout, Vec::new(), execution_timeout).await
+}
+
+/// Capture a child whose stdout has already been partly read.
+///
+/// `stdout` continues where `retained` stops: pass the output of
+/// `read_stdout_until_event` and the same buffered reader it advanced, so the
+/// captured stdout still contains the events read before the caller signalled
+/// the child.
+pub(super) async fn capture_child_output_with_stdout<R>(
+    mut child: tokio::process::Child,
+    mut stdout: R,
+    retained: Vec<u8>,
+    execution_timeout: Duration,
+) -> CapturedChildOutput
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
     let process_group_id = child.id();
-    let mut stdout = child.stdout.take().expect("stdout should be piped");
     let mut stderr = child.stderr.take().expect("stderr should be piped");
-    let mut stdout_task = tokio::spawn(async move { read_bounded_pipe(&mut stdout).await });
+    let mut stdout_task = tokio::spawn(async move { read_bounded_pipe_into(retained, &mut stdout).await });
     let mut stderr_task = tokio::spawn(async move { read_bounded_pipe(&mut stderr).await });
 
     let (status, timed_out) = if let Ok(result) = tokio::time::timeout(execution_timeout, child.wait()).await {
@@ -3319,12 +3339,56 @@ pub(super) async fn capture_child_output(
     }
 }
 
+/// Read a child's stdout until it emits the JSONL event `kind`.
+///
+/// Returns every byte read, including the matching event, so the caller can
+/// retain them through `capture_child_output_with_stdout`. Reads through a
+/// buffered reader so bytes prefetched past the event are not lost.
+#[cfg(all(feature = "store-sqlite", unix))]
+pub(super) async fn read_stdout_until_event<R>(reader: &mut R, kind: &str, timeout: Duration) -> Vec<u8>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut retained = Vec::new();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let read = tokio::time::timeout(remaining, reader.read_until(b'\n', &mut line))
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "Codex should emit {kind} within {timeout:?}; stdout so far:\n{}",
+                    String::from_utf8_lossy(&retained)
+                )
+            })
+            .expect("Codex stdout should be readable");
+        assert!(
+            read != 0,
+            "Codex exited before emitting {kind}; stdout:\n{}",
+            String::from_utf8_lossy(&retained)
+        );
+        retained.extend_from_slice(&line);
+        if serde_json::from_slice::<serde_json::Value>(&line).is_ok_and(|event| event["type"] == kind) {
+            return retained;
+        }
+    }
+}
+
 /// Drain a child pipe while retaining only a bounded diagnostic prefix.
 async fn read_bounded_pipe<R>(reader: &mut R) -> Vec<u8>
 where
     R: tokio::io::AsyncRead + Unpin,
 {
-    let mut retained = Vec::with_capacity(MAX_CHILD_OUTPUT_BYTES);
+    read_bounded_pipe_into(Vec::with_capacity(MAX_CHILD_OUTPUT_BYTES), reader).await
+}
+
+/// Append a child pipe to `retained`, keeping at most [`MAX_CHILD_OUTPUT_BYTES`].
+async fn read_bounded_pipe_into<R>(mut retained: Vec<u8>, reader: &mut R) -> Vec<u8>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
     let mut chunk = [0_u8; 1024];
     loop {
         let read = reader

@@ -18,7 +18,7 @@
 //! ```console
 //! PRAXIS_TEST_CODEX_BIN=/absolute/path/to/codex \
 //!   cargo test -p praxis-tests-integration --features openai-all,store-sqlite --test suite \
-//!   codex_faults:: -- --test-threads=1
+//!   codex_faults::
 //! ```
 
 use std::{collections::HashMap, ffi::OsStr, time::Duration};
@@ -32,8 +32,8 @@ use praxis_test_utils::{
 
 use super::codex_http::{
     CODEX_APPLY_PATCH_MODEL, CODEX_WEB_SEARCH, CodexOutput, CodexRunOptions, SpawnedCodex, assert_codex_jsonl,
-    assert_pinned_codex_version, capture_child_output, http_response_resource, http_response_script, run_codex,
-    spawn_codex, sse_event,
+    assert_pinned_codex_version, capture_child_output_with_stdout, http_response_resource, http_response_script,
+    read_stdout_until_event, run_codex, spawn_codex, sse_event,
 };
 
 // -----------------------------------------------------------------------------
@@ -282,7 +282,7 @@ async fn pinned_codex_interrupted_turn_exits_promptly_without_metering() {
     let workspace = tempfile::tempdir().expect("temporary working directory should be created");
     let base_url = fixture.base_url();
     let SpawnedCodex {
-        child,
+        mut child,
         codex_home: _home,
     } = spawn_codex(&codex_bin, codex_options(&base_url, workspace.path()));
     assert_eq!(
@@ -290,11 +290,14 @@ async fn pinned_codex_interrupted_turn_exits_promptly_without_metering() {
         1,
         "Codex should open one streaming request before the interrupt"
     );
-    // Let `response.created` cross Praxis before interrupting.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // Wait for the client to accept `response.created` instead of sleeping for
+    // a fixed time, so the turn has started under any CI load.
+    let stdout = child.stdout.take().expect("stdout should be piped");
+    let mut stdout = tokio::io::BufReader::new(stdout);
+    let retained = read_stdout_until_event(&mut stdout, "turn.started", INTERRUPT_EXIT_BOUND).await;
     interrupt(&child);
     let interrupted_at = std::time::Instant::now();
-    let captured = capture_child_output(child, INTERRUPT_EXIT_BOUND).await;
+    let captured = capture_child_output_with_stdout(child, stdout, retained, INTERRUPT_EXIT_BOUND).await;
     let output = CodexOutput {
         status: captured.status,
         stderr: String::from_utf8_lossy(&captured.stderr).into_owned(),
@@ -322,6 +325,12 @@ async fn pinned_codex_interrupted_turn_exits_promptly_without_metering() {
         "the turn should have started before the interrupt\n{}",
         describe(&output)
     );
+    // Shutdown must not restart the abandoned turn.
+    match tokio::time::timeout(Duration::from_millis(500), fixture.backend.next_event()).await {
+        Err(_) => {},
+        Ok(Some(event)) => panic!("interrupted turn emitted another backend event: {event:?}"),
+        Ok(None) => panic!("backend event channel should remain open"),
+    }
     fixture.assert_nothing_metered("interrupted").await;
 }
 
@@ -597,40 +606,50 @@ fn turn_usage(stdout: &str) -> Option<(u64, u64, u64)> {
         })
 }
 
-/// Token counters for one tenant, keyed by `kind`.
+/// Token counters for one tenant and model, keyed by `kind`.
 fn parse_token_samples(metrics: &str, tenant: &str) -> HashMap<&'static str, u64> {
+    const KINDS: [&str; 3] = ["input", "output", "total"];
     let tenant_label = format!("tenant=\"{tenant}\"");
-    metrics
-        .lines()
-        .filter(|line| line.starts_with(&format!("{TOKENS_METRIC}{{")) && line.contains(&tenant_label))
-        .filter_map(|line| {
-            let kind = ["input", "output", "total"]
-                .into_iter()
-                .find(|kind| line.contains(&format!("kind=\"{kind}\"")))?;
-            let value = line.rsplit_once(' ')?.1.parse::<f64>().ok()?;
-            #[expect(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                reason = "Prometheus renders integral counters as floats"
-            )]
-            Some((kind, value as u64))
-        })
-        .collect()
+    let model_label = format!("model=\"{CODEX_APPLY_PATCH_MODEL}\"");
+    let mut samples = HashMap::new();
+    for line in metrics.lines().filter(|line| {
+        line.starts_with(&format!("{TOKENS_METRIC}{{")) && line.contains(&tenant_label) && line.contains(&model_label)
+    }) {
+        let Some(kind) = KINDS
+            .into_iter()
+            .find(|kind| line.contains(&format!("kind=\"{kind}\"")))
+        else {
+            continue;
+        };
+        let value = line
+            .rsplit_once(' ')
+            .unwrap_or_else(|| panic!("token sample line should end with a value: {line}"))
+            .1
+            .parse::<f64>()
+            .unwrap_or_else(|error| panic!("token sample value should be a float: {error}"));
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "Prometheus renders integral counters as floats"
+        )]
+        let value = value as u64;
+        assert!(
+            samples.insert(kind, value).is_none(),
+            "duplicate {kind} token sample for tenant {tenant} and model {CODEX_APPLY_PATCH_MODEL}"
+        );
+    }
+    samples
 }
 
-/// Send SIGINT to the Codex process, as a terminal Ctrl-C would.
-#[cfg(unix)]
+/// Send SIGINT to the Codex process group, as a terminal Ctrl-C would.
 fn interrupt(child: &tokio::process::Child) {
     let pid = child.id().expect("Codex should still be running");
     #[expect(clippy::cast_possible_wrap, reason = "process IDs fit in pid_t")]
-    nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as i32), nix::sys::signal::Signal::SIGINT)
+    let pid = pid as i32;
+    // `spawn_codex` puts the child in its own process group, so the negative
+    // PID reaches the whole group, including any process Codex started.
+    nix::sys::signal::kill(nix::unistd::Pid::from_raw(-pid), nix::sys::signal::Signal::SIGINT)
         .expect("SIGINT should reach Codex");
-}
-
-/// Interrupting a child is only implemented on Unix.
-#[cfg(not(unix))]
-fn interrupt(_child: &tokio::process::Child) {
-    panic!("the interrupted-turn scenario requires Unix signals");
 }
 
 /// Render Codex output for assertion messages.
@@ -648,6 +667,7 @@ fn token_samples_select_one_tenant_by_kind() {
     let metrics = "\
 praxis_ai_tokens_total{tenant=\"codex-fault-quota\",model=\"gpt-5.5\",kind=\"input\"} 3
 praxis_ai_tokens_total{tenant=\"codex-fault-completed\",model=\"gpt-5.5\",kind=\"input\"} 16
+praxis_ai_tokens_total{tenant=\"codex-fault-completed\",model=\"unknown\",kind=\"input\"} 5
 praxis_ai_tokens_total{tenant=\"codex-fault-completed\",model=\"gpt-5.5\",kind=\"output\"} 8
 praxis_ai_tokens_total{tenant=\"codex-fault-completed\",model=\"gpt-5.5\",kind=\"total\"} 24
 praxis_ai_prompt_tokens_total{tenant=\"codex-fault-completed\"} 99
@@ -657,4 +677,14 @@ praxis_ai_prompt_tokens_total{tenant=\"codex-fault-completed\"} 99
         HashMap::from([("input", 16), ("output", 8), ("total", 24)])
     );
     assert!(parse_token_samples(metrics, "codex-fault-interrupted").is_empty());
+}
+
+#[test]
+#[should_panic(expected = "duplicate input token sample")]
+fn token_samples_reject_duplicate_kinds() {
+    let metrics = "\
+praxis_ai_tokens_total{tenant=\"codex-fault-completed\",model=\"gpt-5.5\",kind=\"input\"} 16
+praxis_ai_tokens_total{tenant=\"codex-fault-completed\",model=\"gpt-5.5\",kind=\"input\"} 16
+";
+    parse_token_samples(metrics, "codex-fault-completed");
 }

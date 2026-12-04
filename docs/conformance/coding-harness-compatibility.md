@@ -46,11 +46,11 @@ Can a developer edit a file through Praxis on a self-hosted model? The November 
 
 ## Faults, accounting and deployment
 
-A deterministic fault test can supplement a qualified configuration when it uses the same pinned CLI and gateway build and observes the client-visible outcome.
+A deterministic fault test can supplement a qualified configuration when it uses a pinned CLI, names the gateway build it ran against, and observes the client-visible outcome.
 
 ### Codex turn termination, provider errors and accounting
 
-The pinned Codex CLI ran against a scripted provider through the [native configuration][codex-native], with `token_count` and `token_usage_metrics` added. Accounting is the per-tenant `praxis_ai_tokens_total` counter. The `codex-http` CI job runs these scenarios on every change in [`codex_faults.rs`](../../tests/integration/tests/suite/codex_faults.rs).
+The fixture-pinned Codex CLI 0.172.0 runs against a scripted provider through the [native configuration][codex-native] as it exists in the current commit, with `token_count` and `token_usage_metrics` added. That CLI and gateway build differ from the 0.170.0 GPU baseline above. Accounting is the per-tenant `praxis_ai_tokens_total` counter. The `codex-http` CI job runs these scenarios on every change in [`codex_faults.rs`](../../tests/integration/tests/suite/codex_faults.rs).
 
 | Turn | Native Responses: what Codex shows | Gateway-metered usage |
 | --- | --- | --- |
