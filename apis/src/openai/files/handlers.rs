@@ -1,17 +1,26 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Praxis Contributors
 
-//! Query parsing and error rendering for the local Files handlers.
+//! Query parsing and response rendering for the local Files handlers.
 //!
 //! The DTO-to-wire conversions live in `mapping.rs`.
 
-use http::{HeaderMap, HeaderValue, header::CONTENT_TYPE};
-use praxis_filter::{FilterError, TerminalResponse};
+use async_trait::async_trait;
+use bytes::Bytes;
+use futures::StreamExt as _;
+use http::{
+    HeaderMap, HeaderValue,
+    header::{CACHE_CONTROL, CONTENT_TYPE},
+};
+use praxis_filter::{FilterError, StreamingResponseBody, StreamingTerminalResponse, TerminalResponse};
 use serde::{Deserialize as _, Serialize};
 use serde_json::{Map, Value};
 
-use super::{FileServiceError, contracts::ListFilesQuery};
+use super::{FileDownload, FileServiceError, FileStream, contracts::ListFilesQuery, routes::BINARY_CONTENT_TYPE};
 use crate::openai::{error::ErrorResponse, query::decode_query_component_strict};
+
+/// Prevent caches from storing tenant-scoped file downloads and download errors.
+const DOWNLOAD_CACHE_CONTROL: &str = "no-store";
 
 /// A rejected query parameter.
 #[derive(Debug, Eq, PartialEq)]
@@ -94,8 +103,7 @@ pub(super) fn invalid_query_response(invalid: &InvalidQuery) -> Result<TerminalR
     )
 }
 
-/// Render a service failure. `file_id` names the requested file for retrieve
-/// and delete.
+/// Render a service failure. `file_id` names the requested file on single-file operations.
 pub(super) fn error_response(error: &FileServiceError, file_id: Option<&str>) -> Result<TerminalResponse, FilterError> {
     let (status, message, kind, param) = match error {
         FileServiceError::NotFound => (
@@ -116,8 +124,7 @@ pub(super) fn error_response(error: &FileServiceError, file_id: Option<&str>) ->
             Some("after"),
         ),
         FileServiceError::InvalidInput(message) => (400, message.clone(), "invalid_request_error", None),
-        // Upload, quota and stream failures cannot occur for list, retrieve or
-        // delete; fail closed rather than invent a client status for them.
+        // Upload-specific failures have no client status on these operations.
         FileServiceError::Catalog(_)
         | FileServiceError::Store(_)
         | FileServiceError::IdGeneration(_)
@@ -146,17 +153,133 @@ pub(super) fn json_response<T: Serialize>(status: u16, body: &T) -> Result<Termi
     Ok(TerminalResponse::new(status).with_headers(headers).with_body(bytes))
 }
 
+/// Stream raw bytes from the store and keep the tenant's file out of shared caches.
+pub(super) fn content_response(download: FileDownload) -> StreamingTerminalResponse {
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static(BINARY_CONTENT_TYPE));
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static(DOWNLOAD_CACHE_CONTROL));
+    let body = DownloadBody {
+        content: Some(download.content),
+        remaining: download.info.bytes,
+    };
+    StreamingTerminalResponse::new(200, Box::new(body)).with_headers(headers)
+}
+
+/// Render a download failure and prevent caches from reusing a tenant-scoped 404.
+pub(super) fn content_error_response(error: &FileServiceError, file_id: &str) -> Result<TerminalResponse, FilterError> {
+    let mut response = error_response(error, Some(file_id))?;
+    response
+        .headers
+        .insert(CACHE_CONTROL, HeaderValue::from_static(DOWNLOAD_CACHE_CONTROL));
+    Ok(response)
+}
+
+/// Pull download chunks directly from the store. Core streams without a
+/// `Content-Length`, so check the catalog size before reporting clean EOF.
+struct DownloadBody {
+    /// The source, released on completion, failure, or cancellation.
+    content: Option<FileStream<FileServiceError>>,
+    /// Bytes still expected according to the ready catalog entry.
+    remaining: u64,
+}
+
+#[async_trait]
+impl StreamingResponseBody for DownloadBody {
+    async fn next_chunk(&mut self) -> Result<Option<Bytes>, FilterError> {
+        let Some(content) = self.content.as_mut() else {
+            return Ok(None);
+        };
+        let result = loop {
+            match content.next().await {
+                Some(Ok(chunk)) if chunk.is_empty() => (),
+                Some(Ok(chunk)) => {
+                    if let Some(remaining) = self.remaining.checked_sub(chunk.len() as u64) {
+                        self.remaining = remaining;
+                        return Ok(Some(chunk));
+                    }
+                    break Err("openai_files: download exceeded the catalog size".into());
+                },
+                // Core logs this error after response headers have been sent.
+                Some(Err(_)) => break Err("openai_files: download stream failed".into()),
+                None if self.remaining == 0 => break Ok(None),
+                None => break Err("openai_files: download ended before the catalog size".into()),
+            }
+        };
+        self.content = None;
+        result
+    }
+
+    async fn suppress(&mut self) -> Result<(), FilterError> {
+        self.cancel().await;
+        Ok(())
+    }
+
+    async fn cancel(&mut self) {
+        self.content = None;
+    }
+}
+
 #[cfg(test)]
 #[expect(clippy::allow_attributes, reason = "blanket test suppressions")]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing, reason = "tests")]
 mod tests {
+    use futures::stream;
     use serde_json::json;
 
     use super::*;
-    use crate::openai::files::{FileList, FileListOrder};
+    use crate::openai::files::{FileList, FileListOrder, FileStoreError};
 
     fn body(response: &TerminalResponse) -> Value {
         serde_json::from_slice(response.body.as_ref().unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn download_reports_late_store_failure_without_backend_details() {
+        let first = Bytes::from_static(b"first");
+        let error = FileStoreError::Backend("secret-object-key".into());
+        let mut body = DownloadBody {
+            content: Some(Box::pin(stream::iter([Ok(first), Err(error.into())]))),
+            remaining: 10,
+        };
+        assert_eq!(body.next_chunk().await.unwrap().unwrap(), b"first"[..]);
+        assert_eq!(
+            body.next_chunk().await.unwrap_err().to_string(),
+            "openai_files: download stream failed"
+        );
+        assert!(body.content.is_none());
+    }
+
+    #[tokio::test]
+    async fn download_checks_catalog_size_at_eof_and_before_forwarding() {
+        for remaining in [1, 3] {
+            let mut body = DownloadBody {
+                content: Some(Box::pin(stream::iter([Ok(Bytes::from_static(b"ab"))]))),
+                remaining,
+            };
+            if remaining == 3 {
+                assert_eq!(body.next_chunk().await.unwrap().unwrap(), b"ab"[..]);
+            }
+            assert!(body.next_chunk().await.is_err());
+            assert!(body.content.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn download_completes_empty_files_and_releases_the_source_on_cancellation() {
+        let mut empty = DownloadBody {
+            content: Some(Box::pin(stream::iter([Ok(Bytes::new())]))),
+            remaining: 0,
+        };
+        assert!(empty.next_chunk().await.unwrap().is_none());
+        assert!(empty.content.is_none());
+
+        let mut pending = DownloadBody {
+            content: Some(Box::pin(stream::pending())),
+            remaining: 1,
+        };
+        pending.cancel().await;
+        pending.cancel().await;
+        assert!(pending.content.is_none());
     }
 
     #[test]
@@ -238,7 +361,7 @@ mod tests {
         let secret = "postgres-secret";
         let internal = [
             FileServiceError::Catalog(praxis_ai_store::CatalogError::Backend(secret.into())),
-            FileServiceError::Store(super::super::FileStoreError::Backend(secret.into())),
+            FileServiceError::Store(FileStoreError::Backend(secret.into())),
             FileServiceError::QuotaExceeded,
         ];
         for error in &internal {
