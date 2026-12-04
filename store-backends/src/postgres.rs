@@ -360,9 +360,10 @@ async fn initialize_schema(pool: &sqlx::PgPool, tables: &TableNames, ddl: &[Stri
 pub(crate) async fn begin_initialization(
     pool: &sqlx::PgPool,
 ) -> Result<sqlx::Transaction<'_, sqlx::Postgres>, StoreError> {
+    // Failing to open the transaction is a connectivity failure, not a schema one.
     let mut initialization = Box::pin(pool.begin())
         .await
-        .map_err(|e| StoreError::Database(e.to_string()))?;
+        .map_err(|e| StoreError::Unavailable(e.to_string()))?;
     sqlx::query("SET LOCAL lock_timeout = '30s'")
         .execute(&mut *initialization)
         .await
