@@ -1,9 +1,13 @@
 # llm-d ext_proc routing example.
 #
-# A real llm-d EPP or test processor returns the trusted
-# x-gateway-destination-endpoint header. The endpoint_selector filter
-# consumes that trusted header, strips it, and routes to the selected
-# backend endpoint.
+# A real llm-d EPP or test processor returns the selected endpoint in the
+# trusted x-gateway-destination-endpoint header and envoy.lb metadata. The
+# filter verifies that both values match before endpoint_selector routes to
+# that backend. The same EPP exchange receives response headers and each
+# response body chunk in a bounded request/reply lifecycle.
+# The response-body bridge requires Tokio's multi-thread runtime.
+runtime:
+  work_stealing: true
 
 listeners:
   - name: llmd-ext-proc
@@ -25,12 +29,14 @@ filter_chains:
       - filter: ext_proc
         target: "http://127.0.0.1:3001"
         defer_request_processing: true
+        endpoint_picker_protocol: true
         message_timeout_ms: 5000
         lifecycle_timeout_ms: 10000
         status_on_error: 503
         processing_mode:
           request_body_mode: full_duplex_streamed
-          response_header_mode: skip
+          response_header_mode: send
+          response_body_mode: full_duplex_streamed
       - filter: endpoint_selector
         source_header: x-gateway-destination-endpoint
         required: true
