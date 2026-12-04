@@ -125,8 +125,71 @@ fn postgres_namespace_key(url: &str) -> Result<praxis_ai_store::BackendNamespace
     Ok(praxis_ai_store::BackendNamespaceKey::new(format!(
         "postgres\u{1f}{endpoint}\u{1f}{}\u{1f}{database}\u{1f}{}",
         options.get_port(),
-        options.get_options().unwrap_or_default()
+        search_path_options(options.get_options().unwrap_or_default())
     )))
+}
+
+/// Split a libpq `options` string into arguments.
+///
+/// libpq separates arguments on unescaped whitespace, and a backslash makes the
+/// next character literal (so `\ ` is a space inside an argument).
+/// See <https://www.postgresql.org/docs/current/libpq-connect.html#LIBPQ-CONNECT-OPTIONS>.
+#[cfg(feature = "_postgres")]
+fn split_libpq_options(options: &str) -> Vec<String> {
+    let mut arguments = Vec::new();
+    let mut current = String::new();
+    let mut in_argument = false;
+    let mut chars = options.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                // A trailing lone backslash is kept literally.
+                current.push(chars.next().unwrap_or('\\'));
+                in_argument = true;
+            },
+            c if c.is_whitespace() => {
+                if in_argument {
+                    arguments.push(std::mem::take(&mut current));
+                    in_argument = false;
+                }
+            },
+            c => {
+                current.push(c);
+                in_argument = true;
+            },
+        }
+    }
+    if in_argument {
+        arguments.push(current);
+    }
+    arguments
+}
+
+/// The effective `search_path` of a libpq `options` string, as a canonical
+/// `search_path=<value>` setting; empty when none is set.
+///
+/// Only `search_path` changes which schema a table name resolves to. Other
+/// runtime settings (for example `statement_timeout`) must not split the
+/// namespace, or they would hide quota and schema collisions. A setting
+/// is written `-c name=value`, `-cname=value` or `--name=value`; the last
+/// `search_path` wins, as it does on the server.
+#[cfg(feature = "_postgres")]
+fn search_path_options(options: &str) -> String {
+    let arguments = split_libpq_options(options);
+    let mut arguments = arguments.iter().map(String::as_str);
+    let mut search_path = None;
+    while let Some(argument) = arguments.next() {
+        let setting = match argument {
+            "-c" => arguments.next(),
+            _ => argument.strip_prefix("-c").or_else(|| argument.strip_prefix("--")),
+        };
+        if let Some((name, value)) = setting.and_then(|setting| setting.split_once('='))
+            && name.replace('-', "_").eq_ignore_ascii_case("search_path")
+        {
+            search_path = Some(format!("search_path={value}"));
+        }
+    }
+    search_path.unwrap_or_default()
 }
 
 /// SQLite-backed store-backend factory.
@@ -700,7 +763,7 @@ mod postgres_files_factory {
                 )),
             )
             .await
-            .map_err(|_elapsed| permanent(url, "backend initialization timed out after 30 seconds"))?
+            .map_err(|_elapsed| transient(url, "backend initialization timed out after 30 seconds"))?
             .map_err(|error| classify_initialization_error(url, &error))?;
             let catalog = Arc::new(catalog);
             Ok(ProvisionedBackend {
@@ -1083,6 +1146,64 @@ mod tests {
             expected,
             "credentials cannot hide collisions in the same explicit database"
         );
+    }
+
+    #[cfg(feature = "_postgres")]
+    #[test]
+    fn postgres_namespace_key_ignores_runtime_options_but_keeps_search_path() {
+        let factory = PostgresBackendFactory;
+        let key = |query: &str| {
+            factory
+                .namespace_key(&json!({
+                    "database_url": format!("postgresql://u@db.example.com/store{query}"),
+                    "responses_table": "responses",
+                    "conversations_table": "conversations",
+                }))
+                .expect("namespace key")
+        };
+        let plain = key("");
+        assert_eq!(
+            plain,
+            key("?options=-cstatement_timeout%3D30000"),
+            "runtime-only options do not change the namespace"
+        );
+        let first = key("?options=-csearch_path%3Da");
+        assert_ne!(plain, first, "search_path selects a schema");
+        assert_ne!(first, key("?options=-csearch_path%3Db"));
+        assert_eq!(first, key("?options[search_path]=a&options[statement_timeout]=1"));
+    }
+
+    #[cfg(feature = "_postgres")]
+    #[test]
+    fn search_path_options_reads_every_libpq_form() {
+        for options in [
+            "-c search_path=a",
+            "-csearch_path=a",
+            "--search_path=a",
+            "--search-path=a",
+            "-c statement_timeout=1 -c search_path=a",
+            "  -c   search_path=a  ",
+            "-c search_path=b -c search_path=a",
+        ] {
+            assert_eq!(super::search_path_options(options), "search_path=a", "{options}");
+        }
+        for options in ["", "-c statement_timeout=1", "-d 5 -S 64", "--", "-c", "-c search_path"] {
+            assert_eq!(super::search_path_options(options), "", "{options}");
+        }
+    }
+
+    #[cfg(feature = "_postgres")]
+    #[test]
+    fn search_path_options_honors_backslash_escapes() {
+        let parse = super::search_path_options;
+        // `\ ` is a literal space inside one argument.
+        assert_eq!(parse(r"-c search_path=a\ b"), "search_path=a b");
+        // `\\` is a literal backslash.
+        assert_eq!(parse(r"-c search_path=a\\b"), r"search_path=a\b");
+        // An escaped space does not end the argument, so the rest is part of the value.
+        assert_eq!(parse(r"-csearch_path=a\ -cb=c"), "search_path=a -cb=c");
+        // sqlx writes `options[search_path]=a b` in this escaped form.
+        assert_eq!(parse(r"-c search_path=a\ b"), parse(r"-csearch_path=a\ b"));
     }
 
     #[cfg(feature = "_postgres")]

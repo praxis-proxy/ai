@@ -35,16 +35,47 @@ mod schema {
     fn schema_objects_match_generated_ddl() {
         let mut inventory: Vec<String> = schema_objects("f1").into_iter().map(|object| object.name).collect();
         inventory.sort();
+        // Every created relation: named tables and indexes, and the explicitly
+        // named `CONSTRAINT`s that back the primary and unique keys.
+        let name_after = |text: &str, marker: &str| -> Vec<String> {
+            text.split(marker)
+                .skip(1)
+                .filter_map(|rest| Some(rest.split([' ', '(', ',', '\n']).next()?.to_owned()))
+                .collect()
+        };
         let mut created: Vec<String> = generate_files_ddl("f1")
             .unwrap()
             .iter()
-            .filter_map(|statement| {
-                let (_, rest) = statement.split_once("IF NOT EXISTS ")?;
-                Some(rest.split([' ', '(']).next()?.to_owned())
+            .flat_map(|statement| {
+                let mut names = name_after(statement, "IF NOT EXISTS ");
+                names.extend(name_after(statement, "CONSTRAINT "));
+                names
             })
             .collect();
+        // The inventory lists constraints by name only, so they must not be unnamed.
+        assert!(
+            generate_files_ddl("f1")
+                .unwrap()
+                .iter()
+                .all(
+                    |statement| statement.matches("PRIMARY KEY").count() + statement.matches(" UNIQUE").count()
+                        == statement.matches("CONSTRAINT ").count()
+                ),
+            "every key constraint is named"
+        );
         created.sort();
         assert_eq!(inventory, created);
+    }
+
+    #[test]
+    fn constraint_names_fit_the_identifier_limit_and_collide_with_tables() {
+        let longest = "a".repeat(MAX_FILES_TABLE_LEN);
+        for object in schema_objects(&longest) {
+            assert!(object.name.len() <= POSTGRES_MAX_IDENTIFIER_LEN, "{}", object.name);
+        }
+        // A catalog named after another's primary-key index is a collision.
+        let first: Vec<String> = schema_objects("f1").into_iter().map(|object| object.name).collect();
+        assert!(first.contains(&"f1_pkey".to_owned()));
     }
 
     #[test]
@@ -55,7 +86,7 @@ mod schema {
             panic!("unexpected statement count");
         };
         assert!(table.starts_with("CREATE TABLE IF NOT EXISTS f1 ("));
-        assert!(table.contains("storage_key   TEXT   NOT NULL UNIQUE"));
+        assert!(table.contains("storage_key   TEXT   NOT NULL CONSTRAINT f1_storage_uq UNIQUE"));
         assert!(table.contains("extract(epoch FROM now())::bigint"));
         assert!(table.contains("claim_token   TEXT\n"));
         assert_eq!(
@@ -67,10 +98,12 @@ mod schema {
         assert!(lease.contains("f1_lease_idx ON f1 (lease_until) WHERE state IN ('failed', 'deletion_pending')"));
         assert_eq!(
             versions,
-            "CREATE TABLE IF NOT EXISTS f1_schema_version (version BIGINT PRIMARY KEY)"
+            "CREATE TABLE IF NOT EXISTS f1_schema_version (version BIGINT CONSTRAINT f1_ver_pkey PRIMARY KEY)"
         );
         assert!(binding.starts_with("CREATE TABLE IF NOT EXISTS f1_store_binding ("));
-        assert!(binding.contains("singleton TEXT        PRIMARY KEY DEFAULT 'binding' CHECK (singleton = 'binding')"));
+        assert!(binding.contains(
+            "singleton TEXT        CONSTRAINT f1_bind_pkey PRIMARY KEY DEFAULT 'binding' CHECK (singleton = 'binding')"
+        ));
         assert!(binding.contains("store_id  TEXT        NOT NULL"));
         assert!(binding.contains("bound_at  TIMESTAMPTZ NOT NULL DEFAULT now()"));
     }
