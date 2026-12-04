@@ -289,7 +289,7 @@ async fn pinned_codex_isolates_stored_responses_by_api_key() {
 
     let working_dir = tempfile::tempdir().expect("temporary Codex workspace");
     let proxy_base_url = format!("http://127.0.0.1:{}", observer.port());
-    let output = run_codex_with_api_key(
+    let output = run_codex_with_client(
         &codex_bin,
         CodexRunOptions {
             web_search: CODEX_WEB_SEARCH,
@@ -305,7 +305,7 @@ async fn pinned_codex_isolates_stored_responses_by_api_key() {
             tolerate_timeout: false,
             compaction_limits: None,
         },
-        TestOwner::A.api_key(),
+        Some(TestOwner::A.fixture_value()),
     )
     .await;
     assert!(
@@ -2739,11 +2739,15 @@ fn isolated_codex_path(codex_bin: &OsStr) -> OsString {
 
 /// Run Codex with isolated configuration, credentials, input, and workspace.
 async fn run_codex(codex_bin: &OsStr, options: CodexRunOptions<'_>) -> CodexOutput {
-    run_codex_with_api_key(codex_bin, options, TEST_API_KEY).await
+    run_codex_with_client(codex_bin, options, None).await
 }
 
-/// Run the same isolated client with the credential for a particular owner.
-async fn run_codex_with_api_key(codex_bin: &OsStr, options: CodexRunOptions<'_>, api_key: &str) -> CodexOutput {
+/// Run the same isolated client with an optional synthetic owner value.
+async fn run_codex_with_client(
+    codex_bin: &OsStr,
+    options: CodexRunOptions<'_>,
+    client_value: Option<&str>,
+) -> CodexOutput {
     let CodexRunOptions {
         web_search,
         proxy_base_url,
@@ -2814,7 +2818,7 @@ env_key = "PRAXIS_TEST_API_KEY"
         .env("CODEX_HOME", codex_home.path())
         .env("HOME", codex_home.path())
         .env("PATH", isolated_codex_path(codex_bin))
-        .env("PRAXIS_TEST_API_KEY", api_key)
+        .env("PRAXIS_TEST_API_KEY", client_value.unwrap_or(TEST_API_KEY))
         .env("RUST_LOG", "error")
         .env("HTTP_PROXY", "http://127.0.0.1:1")
         .env("HTTPS_PROXY", "http://127.0.0.1:1")

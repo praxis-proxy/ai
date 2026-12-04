@@ -27,7 +27,7 @@ pub(crate) enum TestOwner {
 }
 
 impl TestOwner {
-    pub(crate) fn api_key(self) -> &'static str {
+    pub(crate) fn fixture_value(self) -> &'static str {
         match self {
             Self::A => "synthetic-responses-key-a",
             Self::B => "synthetic-responses-key-b",
@@ -100,6 +100,12 @@ impl StoredResponses {
     pub(crate) fn assert_foreign_response_hidden(&self, owner: TestOwner, model: &str, id: &str, markers: &[&str]) {
         let (retrieve_status, retrieve_body) = self.get(owner, id);
         assert_rejected("retrieve", retrieve_status, 404, &retrieve_body, markers);
+        let (items_status, items_body) =
+            self.request(owner, "GET", &format!("{RESPONSES_PATH}/{id}/input_items"), None);
+        assert_rejected("input_items", items_status, 404, &items_body, markers);
+        let (replay_status, replay_body) =
+            self.request(owner, "GET", &format!("{RESPONSES_PATH}/{id}?stream=true"), None);
+        assert_rejected("replay", replay_status, 404, &replay_body, markers);
         let (continue_status, continue_body) = self.create(
             owner,
             &json!({"model": model, "input": "Continue the response", "previous_response_id": id}),
@@ -110,18 +116,27 @@ impl StoredResponses {
     }
 
     fn request(&self, owner: TestOwner, method: &str, path: &str, body: Option<&Value>) -> (u16, Value) {
-        let bear = owner.api_key();
-        let body = body.map_or_else(String::new, Value::to_string);
-        let raw = http_send(
-            self.addr(),
-            &format!(
+        let bear = owner.fixture_value();
+        let raw_request = match body {
+            Some(payload) => {
+                let encoded = payload.to_string();
+                format!(
+                    "{method} {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {bear}\r\n\
+                     Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{encoded}",
+                    encoded.len(),
+                )
+            },
+            None => format!(
                 "{method} {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {bear}\r\n\
-                 Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len(),
+                 Connection: close\r\n\r\n",
             ),
-        );
+        };
+        let raw = http_send(self.addr(), &raw_request);
         let status = parse_status(&raw);
-        let parsed = serde_json::from_str(&parse_body(&raw)).expect("Responses lifecycle probe should return JSON");
+        let body_text = parse_body(&raw);
+        let parsed = serde_json::from_str(&body_text).unwrap_or_else(|err| {
+            panic!("Responses lifecycle probe {method} {path} returned non-JSON (status {status}): {err}\n{body_text}")
+        });
         (status, parsed)
     }
 }
@@ -156,7 +171,7 @@ impl HttpFilter for TestOwnerBoundary {
         if credentials.next().is_none()
             && let Some(owner) = [TestOwner::A, TestOwner::B]
                 .into_iter()
-                .find(|owner| key == Some(owner.api_key()))
+                .find(|owner| key == Some(owner.fixture_value()))
         {
             let value = HeaderValue::from_str(&owner.assertion()).expect("synthetic owner assertion should be ASCII");
             ctx.request_headers_to_set.push((assertion_header, value));
