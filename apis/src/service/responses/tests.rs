@@ -453,6 +453,80 @@ fn list_input_items_paginates_stored_input() {
     assert!(page.has_more, "more items remain beyond the first page");
 }
 
+#[test]
+fn list_input_items_default_projection_keeps_required_fields() {
+    use crate::openai::include::{IncludeField, IncludeFields};
+
+    let alice = owner("alice");
+    let record = ResponseRecord {
+        input: json!([
+            {
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{
+                    "type": "output_text",
+                    "text": "hello",
+                    "annotations": [],
+                    "logprobs": [{"token": "hello", "logprob": -0.1, "top_logprobs": []}]
+                }]
+            },
+            {
+                "id": "ci_1",
+                "type": "code_interpreter_call",
+                "status": "completed",
+                "container_id": "cntr_1",
+                "code": null,
+                "outputs": [{"type": "logs", "logs": "done"}]
+            }
+        ]),
+        ..sample_record(&alice, "resp_projection")
+    };
+
+    let params = ListParams {
+        cursor: None,
+        limit: 10,
+        order: Order::Ascending,
+    };
+    let default_page = list_input_items(&record, &params, IncludeFields::default()).expect("default list");
+    let message = default_page
+        .data
+        .iter()
+        .find(|item| item.get("type") == Some(&json!("message")))
+        .expect("assistant message");
+    let code = default_page
+        .data
+        .iter()
+        .find(|item| item.get("type") == Some(&json!("code_interpreter_call")))
+        .expect("code interpreter call");
+    assert_eq!(message.pointer("/content/0/logprobs"), Some(&json!([])));
+    assert_eq!(code.get("outputs"), Some(&json!(null)));
+
+    let mut includes = IncludeFields::default();
+    includes.insert(IncludeField::MessageOutputTextLogprobs);
+    includes.insert(IncludeField::CodeInterpreterCallOutputs);
+    let included = list_input_items(&record, &params, includes).expect("include list");
+    let included_message = included
+        .data
+        .iter()
+        .find(|item| item.get("type") == Some(&json!("message")))
+        .expect("assistant message");
+    let included_code = included
+        .data
+        .iter()
+        .find(|item| item.get("type") == Some(&json!("code_interpreter_call")))
+        .expect("code interpreter call");
+    assert_eq!(
+        included_message.pointer("/content/0/logprobs"),
+        Some(&json!([{"token": "hello", "logprob": -0.1, "top_logprobs": []}]))
+    );
+    assert_eq!(
+        included_code.get("outputs"),
+        Some(&json!([{"type": "logs", "logs": "done"}]))
+    );
+}
+
 fn types(items: &[Value]) -> Vec<&str> {
     items
         .iter()

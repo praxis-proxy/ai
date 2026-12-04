@@ -1957,6 +1957,114 @@ async fn create_and_delete_item_endpoints_are_local() {
 }
 
 #[tokio::test]
+async fn item_endpoints_keep_required_fields_on_default_projection() {
+    use super::item_schema::validate_output_item;
+
+    let (filter, store) = harness();
+    let conv_id = create_test_conversation(filter.as_ref(), &store, serde_json::json!({})).await;
+
+    let req = make_request(Method::POST, &format!("/v1/conversations/{conv_id}/items"));
+    let mut ctx = conv_ctx(&store, &req);
+    drop(filter.on_request(&mut ctx).await.unwrap());
+    let body_json = serde_json::json!({
+        "items": [
+            {"type": "message", "role": "assistant", "content": "hello"},
+            {
+                "type": "code_interpreter_call",
+                "id": "ci_fixture",
+                "code": null,
+                "status": "completed",
+                "container_id": "cntr_fixture",
+                "outputs": [{"type": "logs", "logs": "done"}]
+            }
+        ]
+    });
+    let mut body = Some(Bytes::from(serde_json::to_vec(&body_json).unwrap()));
+    let action = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap();
+    let FilterAction::Reject(rejection) = action else {
+        panic!("expected Reject from create items");
+    };
+    assert_eq!(rejection.status, 200);
+    let created = rejection_body(&rejection);
+
+    let req = make_request(Method::GET, &format!("/v1/conversations/{conv_id}/items"));
+    let mut ctx = conv_ctx(&store, &req);
+    let action = filter.on_request(&mut ctx).await.unwrap();
+    let FilterAction::Reject(rejection) = action else {
+        panic!("expected Reject from list items");
+    };
+    let listed = rejection_body(&rejection);
+
+    for row in created["data"].as_array().unwrap() {
+        let id = row["id"].as_str().unwrap();
+        let listed_row = listed["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == id)
+            .expect("listed item");
+
+        let req = make_request(Method::GET, &format!("/v1/conversations/{conv_id}/items/{id}"));
+        let mut ctx = conv_ctx(&store, &req);
+        let action = filter.on_request(&mut ctx).await.unwrap();
+        let FilterAction::Reject(rejection) = action else {
+            panic!("expected Reject from retrieve item");
+        };
+        let retrieved = rejection_body(&rejection);
+
+        let include_selector = if row["type"] == "message" {
+            "message.output_text.logprobs"
+        } else {
+            "code_interpreter_call.outputs"
+        };
+        let req = make_request(
+            Method::GET,
+            &format!("/v1/conversations/{conv_id}/items/{id}?include={include_selector}"),
+        );
+        let mut ctx = conv_ctx(&store, &req);
+        let action = filter.on_request(&mut ctx).await.unwrap();
+        let FilterAction::Reject(rejection) = action else {
+            panic!("expected Reject from retrieve with include");
+        };
+        let included = rejection_body(&rejection);
+
+        for (endpoint, value) in [("create", row), ("list", listed_row), ("retrieve", &retrieved)] {
+            if row["type"] == "message" {
+                assert_eq!(
+                    value["content"][0]["logprobs"],
+                    serde_json::json!([]),
+                    "{endpoint} default message must keep empty logprobs"
+                );
+            } else {
+                assert_eq!(
+                    value["outputs"],
+                    Value::Null,
+                    "{endpoint} default code interpreter call must redact outputs to null"
+                );
+            }
+            validate_output_item(value)
+                .unwrap_or_else(|err| panic!("{endpoint} default {} must validate: {err}", row["type"]));
+        }
+
+        if row["type"] == "message" {
+            assert_eq!(
+                included["content"][0]["logprobs"],
+                serde_json::json!([]),
+                "stored assistant message had empty logprobs"
+            );
+        } else {
+            assert_eq!(
+                included["outputs"],
+                serde_json::json!([{"type": "logs", "logs": "done"}]),
+                "include must reveal stored code interpreter outputs"
+            );
+        }
+        validate_output_item(&included)
+            .unwrap_or_else(|err| panic!("include control for {} must validate: {err}", row["type"]));
+    }
+}
+
+#[tokio::test]
 async fn item_endpoints_apply_include_projection_without_changing_stored_items() {
     let (filter, store) = harness();
     let conv_id = create_test_conversation(filter.as_ref(), &store, serde_json::json!({})).await;

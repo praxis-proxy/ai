@@ -1876,6 +1876,80 @@ class TestOpenAIConversations:
                 conversation_id=conversation.id,
             )
 
+    def test_default_item_projection_keeps_required_keys(self, openai_client):
+        conversation = openai_client.conversations.create()
+        try:
+            created = openai_client.conversations.items.create(
+                conversation.id,
+                items=[
+                    {"type": "message", "role": "assistant", "content": "hello"},
+                    {
+                        "type": "code_interpreter_call",
+                        "id": "ci_fixture",
+                        "code": None,
+                        "status": "completed",
+                        "container_id": "cntr_fixture",
+                        "outputs": [{"type": "logs", "logs": "done"}],
+                    },
+                ],
+            )
+            listed = openai_client.conversations.items.list(conversation.id)
+
+            for source_name, rows in (
+                ("create", created.data),
+                ("list", listed.data),
+            ):
+                message = next(row for row in rows if row.type == "message")
+                code = next(row for row in rows if row.type == "code_interpreter_call")
+                # exclude_unset keeps SDK defaults out so omitted wire keys fail.
+                message_json = message.model_dump(mode="json", exclude_unset=True)
+                code_json = code.model_dump(mode="json", exclude_unset=True)
+                assert "logprobs" in message_json["content"][0], (
+                    f"{source_name} must keep the required logprobs key on the wire"
+                )
+                assert message_json["content"][0]["logprobs"] == [], (
+                    f"{source_name} must keep required empty logprobs"
+                )
+                assert "outputs" in code_json, (
+                    f"{source_name} must keep the required outputs key on the wire"
+                )
+                assert code_json["outputs"] is None, (
+                    f"{source_name} must keep required outputs as null when withheld"
+                )
+
+                retrieved_message = openai_client.conversations.items.retrieve(
+                    message.id,
+                    conversation_id=conversation.id,
+                )
+                retrieved_code = openai_client.conversations.items.retrieve(
+                    code.id,
+                    conversation_id=conversation.id,
+                )
+                retrieved_message_json = retrieved_message.model_dump(
+                    mode="json", exclude_unset=True
+                )
+                retrieved_code_json = retrieved_code.model_dump(
+                    mode="json", exclude_unset=True
+                )
+                assert "logprobs" in retrieved_message_json["content"][0]
+                assert retrieved_message_json["content"][0]["logprobs"] == []
+                assert "outputs" in retrieved_code_json
+                assert retrieved_code_json["outputs"] is None
+
+                included_code = openai_client.conversations.items.retrieve(
+                    code.id,
+                    conversation_id=conversation.id,
+                    include=["code_interpreter_call.outputs"],
+                )
+                included_code_json = included_code.model_dump(
+                    mode="json", exclude_unset=True
+                )
+                assert included_code_json["outputs"] == [
+                    {"type": "logs", "logs": "done"}
+                ]
+        finally:
+            openai_client.conversations.delete(conversation.id)
+
     @pytest.mark.parametrize("initial_items", [True, False], ids=["create", "append"])
     @pytest.mark.parametrize("call_id", ["omitted", None, "call_preserved"])
     @pytest.mark.parametrize(
