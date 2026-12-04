@@ -24,14 +24,17 @@ on:
       - "apis/src/mcp_client/**"
       - "apis/src/openai/translation/**"
       - "apis/src/openai/conversations/**"
+      - "apis/src/openai/files/**"
       - "apis/src/openai/sse/**"
       - "apis/src/store/**"
       - "apis/src/service/**"
       - "server/**"
       - "tests/integration/sdk/openai/**"
       - "tests/utils/examples/conversations_tenant_proxy.rs"
+      - "tests/utils/examples/files_download_proxy.rs"
       - "tests/integration/ogx-constraints.txt"
       - "examples/configs/openai/responses/**"
+      - "examples/configs/openai/files/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - "Makefile"
@@ -269,14 +272,17 @@ jobs:
             'apis/src/mcp_client/' \
             'apis/src/openai/translation/' \
             'apis/src/openai/conversations/' \
+            'apis/src/openai/files/' \
             'apis/src/openai/sse/' \
             'apis/src/store/' \
             'apis/src/service/' \
             'server/' \
             'tests/integration/sdk/openai/' \
             'tests/utils/examples/conversations_tenant_proxy.rs' \
+            'tests/utils/examples/files_download_proxy.rs' \
             'tests/integration/ogx-constraints.txt' \
             'examples/configs/openai/responses/' \
+            'examples/configs/openai/files/' \
             'Cargo.toml' \
             'Cargo.lock' \
             'Makefile' \
@@ -380,7 +386,7 @@ jobs:
       - name: Build Praxis
         run: |
           cargo build -p praxis-ai-proxy --no-default-features --features standard,openai-all,store-sqlite
-          cargo build -p praxis-test-utils --example conversations_tenant_proxy --no-default-features --features standard,openai-all,store-sqlite
+          cargo build -p praxis-test-utils --example conversations_tenant_proxy --example files_download_proxy --no-default-features --features standard,openai-all,store-sqlite
 
       - name: Wait for inference simulator readiness
         run: |
@@ -3660,7 +3666,7 @@ jobs:
       - name: Build Praxis
         run: |
           cargo build -p praxis-ai-proxy --features full,openai-all,store-postgres
-          cargo build -p praxis-test-utils --example conversations_tenant_proxy --features full,openai-all,store-postgres
+          cargo build -p praxis-test-utils --example conversations_tenant_proxy --example files_download_proxy --features full,openai-all,store-postgres
 
       - name: Wait for inference simulator readiness
         run: |

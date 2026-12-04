@@ -12,11 +12,9 @@
 //! Each operation declares its owned contract (parameters, request body,
 //! success response, and pinned error responses) once, and the runtime
 //! request-body shape is derived from that same declaration so the two cannot
-//! diverge. Every operation is `Passthrough` while no production pipeline can
-//! select the `openai_files` filter. `listFiles`, `retrieveFile` and
-//! `deleteFile` already declare their contracts, and switch to `Local` once
-//! the filter is registered and provisioned (#504). Generation and
-//! conformance comparison follow the declared contract, not the handling mode.
+//! diverge. Every operation is `Passthrough` until the `openai_files` filter
+//! is registered and provisioned (#504). The specification generator and
+//! conformance checks use the declared contracts.
 //! Operation IDs are the official ones from the pinned OpenAI specification,
 //! reproduced verbatim including
 //! upstream's casing.
@@ -82,7 +80,7 @@ const MULTIPART_CONTENT_TYPE: &str = "multipart/form-data";
 
 /// Binary media type of the download response.
 #[cfg(feature = "openai-files")]
-const BINARY_CONTENT_TYPE: &str = "application/octet-stream";
+pub(super) const BINARY_CONTENT_TYPE: &str = "application/octet-stream";
 
 /// Convert a registry request declaration into an optional schema binding.
 #[cfg(feature = "openai-files")]

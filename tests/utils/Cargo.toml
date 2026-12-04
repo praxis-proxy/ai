@@ -26,9 +26,10 @@ store-postgres-cert-auth = ["store", "_store-backend", "praxis-ai-proxy/store-po
 store-sqlite = ["store", "_store-backend", "praxis-ai-proxy/store-sqlite", "praxis-ai-apis/store-sqlite"]
 store-all = ["store-postgres", "store-sqlite"]
 openai-conversations = ["store", "praxis-ai-proxy/openai-conversations"]
+openai-files = ["praxis-ai-apis/openai-files"]
 openai-compact = ["store", "praxis-ai-proxy/openai-compact"]
 openai-mcp-tools = ["store", "praxis-ai-proxy/openai-mcp-tools"]
-openai-all = ["openai-agentic-loop", "openai-file-resolve-filter", "openai-conversations", "openai-compact", "openai-mcp-tools"]
+openai-all = ["openai-agentic-loop", "openai-file-resolve-filter", "openai-conversations", "openai-files", "openai-compact", "openai-mcp-tools"]
 full = ["standard"]
 # Passive marker; experimental capabilities remain individually selected.
 experimental = ["praxis-ai-proxy/experimental"]
@@ -95,3 +96,7 @@ metrics = { workspace = true }
 [[example]]
 name = "conversations_tenant_proxy"
 required-features = ["openai-conversations"]
+
+[[example]]
+name = "files_download_proxy"
+required-features = ["openai-files"]
