@@ -50,10 +50,14 @@ use crate::{
     RecordAiMetadata as _,
     classifier::is_responses_create,
     json_body::MAX_JSON_BODY_BYTES,
-    openai::translation::{
-        chat_completions::{ResponseContext, chat_response_to_response_resource, responses_state_to_chat_request},
-        reasoning::{ReasoningOptions, validate_requested_reasoning},
+    openai::{
+        responses::routes::{self as responses_routes, ResponsesOperation},
+        translation::{
+            chat_completions::{ResponseContext, chat_response_to_response_resource, responses_state_to_chat_request},
+            reasoning::{ReasoningOptions, validate_requested_reasoning},
+        },
     },
+    operation::Transport,
 };
 
 /// Conservative allowance for the owned Chat request tree and its serialized body.
@@ -911,7 +915,7 @@ fn select_terminal_response_mode(ctx: &mut HttpFilterContext<'_>, stream: bool) 
 /// untouched, or fail closed.
 fn request_disposition(ctx: &HttpFilterContext<'_>) -> Option<SelectedUpstreamBodyOutcome> {
     if !is_responses_create(&ctx.request.method, ctx.request.uri.path()) {
-        return Some(SelectedUpstreamBodyOutcome::Continue);
+        return Some(reject_untranslatable_operation(ctx));
     }
     match ctx.filter_metadata.get("openai_responses_request.format") {
         Some("openai_responses") => None,
@@ -1221,6 +1225,53 @@ fn non_ok_sse_rejection() -> FilterAction {
         "server_error",
         "upstream provider returned an error event stream. Ask your platform administrator to check why the backend returned an SSE response for an HTTP error.",
     ))
+}
+
+/// Reject a non-create Responses HTTP operation, or pass through traffic
+/// that is not a Responses operation at all.
+///
+/// Uses the route registry directly so the guard does not depend on
+/// `ai_operation` being in the pipeline. WebSocket upgrades never reach
+/// this point: the translator's `StreamBuffer` body mode causes core to
+/// reject opaque upgrades before the body phase.
+fn reject_untranslatable_operation(ctx: &HttpFilterContext<'_>) -> SelectedUpstreamBodyOutcome {
+    if let Some(matched) =
+        responses_routes::match_route(ctx.request.method.as_str(), ctx.request.uri.path(), Transport::Http)
+        && matched.spec.operation != ResponsesOperation::CreateResponse
+    {
+        debug!(
+            operation_id = matched.spec.operation_id(),
+            "rejecting Responses operation with no Chat Completions translation"
+        );
+        return SelectedUpstreamBodyOutcome::Reject(untranslatable_rejection(matched.spec.operation));
+    }
+    SelectedUpstreamBodyOutcome::Continue
+}
+
+/// Client-facing label for a rejected Responses operation.
+fn client_facing_operation_label(operation: ResponsesOperation) -> &'static str {
+    match operation {
+        ResponsesOperation::CompactConversation => "compact",
+        ResponsesOperation::CountInputTokens => "count input tokens",
+        ResponsesOperation::CancelResponse => "cancel",
+        ResponsesOperation::GetResponse => "get response",
+        ResponsesOperation::DeleteResponse => "delete response",
+        ResponsesOperation::ListInputItems => "list input items",
+        ResponsesOperation::CreateResponse | ResponsesOperation::CreateResponseWebSocket => "create response",
+    }
+}
+
+/// Build the rejection for an untranslatable Responses operation.
+fn untranslatable_rejection(operation: ResponsesOperation) -> Rejection {
+    let label = client_facing_operation_label(operation);
+    responses_error_rejection(
+        400,
+        "invalid_request_error",
+        &format!(
+            "The '{label}' operation is not supported on a Chat Completions \
+             translation route. Use a native Responses endpoint for this operation.",
+        ),
+    )
 }
 
 /// Build the fail-closed [`Rejection`] for missing classifier or validator state.
