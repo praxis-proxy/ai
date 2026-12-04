@@ -344,9 +344,8 @@ test-postgres-integration:
 		openai_responses_store_postgres_mtls \
 		openai_conversations_postgres_mtls $(if $(V),--nocapture)
 
-# The API unit tests use an in-memory store but compile only with the S3 gate.
-# The live lane supplies HTTP transport and crypto only in this explicit test
-# command; the production openai-files-s3 feature remains aws-base only.
+# The API unit tests use an in-memory store. The RustFS lane exercises the S3
+# adapter with the production transport and signing providers.
 test-s3-file-store: test-s3-file-store-unit test-s3-file-store-e2e
 
 test-s3-file-store-unit:
@@ -445,8 +444,6 @@ lint-clippy: setup-lint-toolchains
 		-- -D warnings
 	$(LINT_CARGO) clippy -p praxis-ai-apis --all-targets --no-default-features \
 		--features openai-files-s3 -- -D warnings
-	$(LINT_CARGO) clippy -p praxis-ai-apis --test s3_file_store --no-default-features \
-		--features openai-files-s3,object_store/aws -- -D warnings
 	$(MAKE) lint-lean
 	$(MAKE) check-dep-budget
 	$(LINT_FMT_CARGO) fmt --all -- --check
