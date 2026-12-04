@@ -27,7 +27,7 @@ mod tests;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use praxis_ai_apis::json_body::MAX_JSON_BODY_BYTES;
+use praxis_ai_apis::{json_body::MAX_JSON_BODY_BYTES, operation_classifier::AiOperationMatch};
 use praxis_filter::{
     BodyAccess, BodyMode, FilterAction, FilterError, HttpFilter, HttpFilterContext,
     builtins::http::payload_processing::config_validation::validate_max_body_bytes, parse_filter_config,
@@ -117,6 +117,16 @@ enum ProviderKind {
     BedrockInvokeModel,
     /// Azure OpenAI, which uses the OpenAI response schema.
     Azure,
+    /// Select the parser per request from the endpoint path.
+    ///
+    /// Routes that mix API dialects on one base URL (an Anthropic-dialect
+    /// route that also serves OpenAI Responses calls, for example) cannot
+    /// meter every dialect with a statically configured provider: usage
+    /// lives at different JSON paths per dialect, and the other dialects'
+    /// responses — streaming ones especially — silently meter as zero.
+    /// `auto` picks the parser for each request from the endpoint the
+    /// request targets instead.
+    Auto,
 }
 
 impl ProviderKind {
@@ -127,7 +137,10 @@ impl ProviderKind {
             Self::Anthropic => parse_anthropic(body),
             Self::Google => parse_google(body),
             Self::Bedrock => parse_bedrock(body),
-            Self::BedrockInvokeModel => None,
+            // `Auto` and `BedrockInvokeModel` reach no body parser:
+            // `Auto` resolves to a concrete provider per request before
+            // extraction, and `BedrockInvokeModel` meters from headers.
+            Self::BedrockInvokeModel | Self::Auto => None,
         }
     }
 
@@ -136,7 +149,49 @@ impl ProviderKind {
         match self {
             Self::Anthropic => streaming::parse_anthropic_event(event_data),
             Self::Bedrock => streaming::parse_bedrock_event(event_data),
-            Self::OpenAi | Self::Azure | Self::Google | Self::BedrockInvokeModel => StreamingTokens::default(),
+            Self::OpenAi | Self::Azure | Self::Google | Self::BedrockInvokeModel | Self::Auto => {
+                StreamingTokens::default()
+            },
+        }
+    }
+
+    /// Resolve the parser for a request that `ai_operation` classified.
+    ///
+    /// Classification belongs to `ai_operation`; this decides how to extract
+    /// usage from the classified operation. `None` means the operation carries
+    /// no meterable usage format and extraction is skipped entirely:
+    ///
+    /// - Token-counting operations (`count_tokens`, `countTokens`) return a tokenizer estimate for a request that never
+    ///   ran; metering them would double-count against the real call.
+    /// - The AWS `EventStream` operations stream frames none of the body parsers can read, so selecting a parser for
+    ///   them would meter nothing while pretending to be metered.
+    /// - Conversations, Files and Vector Stores operations carry no usage object in their responses.
+    ///
+    /// An operation the classifier does not register is likewise unmetered:
+    /// auto mode only meters classified traffic.
+    fn for_classified_operation(matched: &AiOperationMatch) -> Option<Self> {
+        let protocol = matched.application_protocol.as_str();
+        match (protocol, matched.operation_id) {
+            ("openai_responses" | "openai_chat_completions", _) => Some(Self::OpenAi),
+            ("anthropic_messages", "messages_post") => Some(Self::Anthropic),
+            ("google_gemini", "generateContent" | "streamGenerateContent") => Some(Self::Google),
+            ("amazon_bedrock", "Converse") => Some(Self::Bedrock),
+            ("amazon_bedrock", "InvokeModel") => Some(Self::BedrockInvokeModel),
+            _ => None,
+        }
+    }
+
+    /// Resolve the concrete provider for a request: `Auto` reads the
+    /// operation `ai_operation` classified, every static provider is itself.
+    /// `None` means the request targets no meterable usage format and
+    /// extraction is skipped.
+    fn resolve_for_request(self, ctx: &HttpFilterContext<'_>) -> Option<Self> {
+        match self {
+            Self::Auto => ctx
+                .extensions
+                .get::<AiOperationMatch>()
+                .and_then(Self::for_classified_operation),
+            other => Some(other),
         }
     }
 }
@@ -224,11 +279,16 @@ fn take_json_capture(ctx: &mut HttpFilterContext<'_>) -> Vec<u8> {
 /// five providers (OpenAI, Anthropic, Google, Bedrock Converse, Azure), plus
 /// a header-only extraction path for Bedrock `InvokeModel`.
 ///
+/// `provider: auto` selects the dialect per request from the endpoint path,
+/// for routes that serve several API formats behind one base URL. Paths with
+/// no usage format (health checks, `/v1/models`, `count_tokens`) are skipped
+/// and remain unmetered.
+///
 /// # YAML
 ///
 /// ```yaml
 /// filter: token_count
-/// provider: openai   # openai | anthropic | google | bedrock | bedrock_invoke_model | azure
+/// provider: openai   # openai | anthropic | google | bedrock | bedrock_invoke_model | azure | auto
 /// max_body_bytes: 1048576    # optional, JSON capture limit
 /// max_scratch_bytes: 1048576 # optional, SSE per-event capture limit; must fit
 ///                            # the largest usage event (Responses-API
@@ -301,10 +361,12 @@ impl HttpFilter for TokenCountFilter {
     }
 
     /// Skips extraction entirely for non-success statuses, for every
-    /// provider. For `bedrock_invoke_model`, reads token counts directly
-    /// from response headers since that provider has no body format to
-    /// parse. For all other providers, detects the content-type to select
-    /// the body extraction strategy used by `on_response_body`.
+    /// provider. Resolves the parser first for `provider: auto`, from the
+    /// request path, and remembers it for `on_response_body`. For
+    /// `bedrock_invoke_model`, reads token counts directly from response
+    /// headers since that provider has no body format to parse. For all
+    /// other providers, detects the content-type to select the body
+    /// extraction strategy used by `on_response_body`.
     async fn on_response(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
         let is_success = ctx.response_header.as_ref().is_some_and(|r| r.status.is_success());
 
@@ -314,32 +376,29 @@ impl HttpFilter for TokenCountFilter {
             return Ok(FilterAction::Continue);
         }
 
-        if self.provider == ProviderKind::BedrockInvokeModel {
+        let Some(provider) = self.provider.resolve_for_request(ctx) else {
+            trace!(
+                path = ctx.request.uri.path(),
+                "classified operation has no meterable usage format, skipping token extraction"
+            );
+            return Ok(FilterAction::Continue);
+        };
+
+        if provider == ProviderKind::BedrockInvokeModel {
             extract_bedrock_headers(ctx);
             publish_quota_policy_context(ctx);
             return Ok(FilterAction::Continue);
         }
 
-        let content_type = ctx
-            .response_header
-            .as_ref()
-            .and_then(|r| r.headers.get("content-type"))
-            .and_then(|v| v.to_str().ok());
-
-        let Some(ct) = content_type else {
+        if !start_body_capture(ctx) {
             return Ok(FilterAction::Continue);
-        };
-
-        if is_event_stream_content_type(ct) {
-            ctx.insert_filter_state(CaptureState::Sse {
-                scanner: sse::SseScanState::default(),
-                counts: StreamCounts::default(),
-            });
-            trace!("content-type is SSE, will extract tokens from stream events");
-        } else if is_json_content_type(ct) {
-            ctx.insert_filter_state(CaptureState::Json { body: Vec::new() });
-            trace!("content-type is JSON, will extract tokens from full body");
         }
+
+        debug!(
+            path = ctx.request.uri.path(),
+            provider = ?provider,
+            "token_count: selected parser for the classified operation"
+        );
 
         Ok(FilterAction::Continue)
     }
@@ -350,16 +409,23 @@ impl HttpFilter for TokenCountFilter {
         body: &mut Option<Bytes>,
         end_of_stream: bool,
     ) -> Result<FilterAction, FilterError> {
-        if self.provider == ProviderKind::BedrockInvokeModel {
+        // `on_response` already skipped responses with no meterable
+        // operation (unclassified, unmeterable, non-success, or unparseable
+        // content), so a `None` here means that skip happened.
+        let Some(provider) = self.provider.resolve_for_request(ctx) else {
+            return Ok(FilterAction::Continue);
+        };
+
+        if provider == ProviderKind::BedrockInvokeModel {
             return Ok(FilterAction::Continue);
         }
 
         match ctx.get_filter_state::<CaptureState>() {
             Some(CaptureState::Sse { .. }) => {
-                handle_sse_body(ctx, body, end_of_stream, self.provider, self.max_scratch_bytes);
+                handle_sse_body(ctx, body, end_of_stream, provider, self.max_scratch_bytes);
             },
             Some(CaptureState::Json { .. }) => {
-                handle_json_body(ctx, body, end_of_stream, self.provider, self.max_body_bytes);
+                handle_json_body(ctx, body, end_of_stream, provider, self.max_body_bytes);
             },
             None => {},
         }
@@ -754,6 +820,37 @@ fn publish_accumulated_streaming_usage(ctx: &mut HttpFilterContext<'_>, counts: 
 // -----------------------------------------------------------------------------
 // Content-Type Helpers
 // -----------------------------------------------------------------------------
+
+/// Starts the body capture implied by the response content-type, storing the
+/// matching [`CaptureState`] for `on_response_body`. Returns `false` when the
+/// content-type is absent or matches neither `text/event-stream` nor
+/// `application/json`, in which case there is nothing to extract.
+fn start_body_capture(ctx: &mut HttpFilterContext<'_>) -> bool {
+    let ct = ctx
+        .response_header
+        .as_ref()
+        .and_then(|r| r.headers.get("content-type"))
+        .and_then(|v| v.to_str().ok());
+
+    let Some(ct) = ct else {
+        return false;
+    };
+
+    if is_event_stream_content_type(ct) {
+        ctx.insert_filter_state(CaptureState::Sse {
+            scanner: sse::SseScanState::default(),
+            counts: StreamCounts::default(),
+        });
+        trace!("content-type is SSE, will extract tokens from stream events");
+        true
+    } else if is_json_content_type(ct) {
+        ctx.insert_filter_state(CaptureState::Json { body: Vec::new() });
+        trace!("content-type is JSON, will extract tokens from full body");
+        true
+    } else {
+        false
+    }
+}
 
 /// Whether a content-type header value indicates `text/event-stream`.
 fn is_event_stream_content_type(ct: &str) -> bool {
