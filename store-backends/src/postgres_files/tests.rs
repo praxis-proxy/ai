@@ -157,7 +157,9 @@ mod schema {
         // Every column present, but no primary key: schema validation must catch it.
         let ddl = generate_files_ddl(&files).unwrap();
         let table = ddl.first().unwrap();
-        exec(&pool, &table.replace("TEXT   PRIMARY KEY", "TEXT")).await;
+        let without_key = table.replace(&format!(" CONSTRAINT {} PRIMARY KEY", primary_key(&files)), "");
+        assert_ne!(&without_key, table, "the DDL must contain the named primary key");
+        exec(&pool, &without_key).await;
         let err = initialize_files_schema(&pool, &files).await.unwrap_err();
         assert!(err.to_string().contains("primary key"), "unexpected error: {err}");
         pool.close().await;
