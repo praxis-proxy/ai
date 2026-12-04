@@ -673,6 +673,11 @@ jobs:
           cargo test -p praxis-tests-integration --features openai-all --test suite \
             codex_http::pinned_codex_uses_responses_http_through_full_flow -- --list --exact \
             | grep -Fx "codex_http::pinned_codex_uses_responses_http_through_full_flow: test"
+          # Turn termination, provider errors and usage accounting run through
+          # the native example, whose response store needs sqlite.
+          cargo test -p praxis-tests-integration --features openai-all,store-sqlite --test suite --no-run
+          test "$(cargo test -p praxis-tests-integration --features openai-all,store-sqlite --test suite \
+            codex_faults::pinned_codex_ -- --list | grep -c ': test$')" -eq 6
 
       - name: Run pinned Codex HTTP acceptance test without external network access
         env:
@@ -722,6 +727,10 @@ jobs:
                     codex_http::pinned_codex_uses_responses_http_through_full_flow -- --exact \
                     | tee target/codex-http-responses.log
                   grep -F \"test result: ok. 1 passed; 0 failed; 0 ignored;\" target/codex-http-responses.log
+                  cargo test --offline -p praxis-tests-integration --features openai-all,store-sqlite --test suite \
+                    codex_faults::pinned_codex_ \
+                    | tee target/codex-http-faults.log
+                  grep -F \"test result: ok. 6 passed; 0 failed; 0 ignored;\" target/codex-http-faults.log
                 "
           ' bash \
             "$runner_uid" \

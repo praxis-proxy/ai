@@ -45,6 +45,8 @@ use praxis_test_utils::{
     parse_body, parse_status, patch_yaml, start_proxy, start_scripted_http_backend, start_scripted_http_backend_turns,
     start_uri_echo_backend,
 };
+#[cfg(all(feature = "store-sqlite", unix))]
+use tokio::io::AsyncBufReadExt as _;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use super::harness::{CODEX_PINNED_VERSION, CodexCompactionWorkspace, TempWorkspace};
@@ -103,10 +105,10 @@ const COMPACTION_XFAIL_MODEL: &str = "qwen3-8b";
 /// Codex 0.167.0 catalog entry that enables grammar-based `apply_patch`.
 /// The older gpt-5.4 entry was removed and falls back to metadata without it.
 /// The live test rewrites this client-facing slug to the configured vLLM model.
-const CODEX_APPLY_PATCH_MODEL: &str = "gpt-5.5";
+pub(super) const CODEX_APPLY_PATCH_MODEL: &str = "gpt-5.5";
 
 const CODEX_EDIT_SANDBOX: &str = "danger-full-access";
-const CODEX_WEB_SEARCH: &str = "disabled";
+pub(super) const CODEX_WEB_SEARCH: &str = "disabled";
 
 /// Codex output item types that would indicate an attempted tool call.
 const TOOL_ITEM_TYPES: &[&str] = &["command_execution", "file_change", "mcp_tool_call", "web_search"];
@@ -1454,76 +1456,76 @@ fn resolve_ip_binary() -> PathBuf {
 // -----------------------------------------------------------------------------
 
 /// Captured child-process result with decoded output.
-struct CodexOutput {
+pub(super) struct CodexOutput {
     /// Exit status.
-    status: std::process::ExitStatus,
+    pub(super) status: std::process::ExitStatus,
     /// UTF-8-lossy standard error.
-    stderr: String,
+    pub(super) stderr: String,
     /// UTF-8-lossy standard output.
-    stdout: String,
+    pub(super) stdout: String,
     /// Whether the child exceeded its execution timeout and was killed.
     ///
     /// Non-`None` only when the caller opted into [`CodexRunOptions::tolerate_timeout`];
     /// otherwise `run_codex` panics on a timeout before returning.
-    timed_out: bool,
+    pub(super) timed_out: bool,
 }
 
 /// Inputs controlling one isolated Codex child process.
 #[derive(Clone, Copy)]
-struct CodexRunOptions<'a> {
-    web_search: &'a str,
+pub(super) struct CodexRunOptions<'a> {
+    pub(super) web_search: &'a str,
     /// Praxis base URL visible to the Codex child, without `/v1`.
-    proxy_base_url: &'a str,
+    pub(super) proxy_base_url: &'a str,
     /// Model name Codex sends through Praxis.
-    model: &'a str,
+    pub(super) model: &'a str,
     /// Coding workspace used as the child current directory.
-    working_dir: &'a Path,
+    pub(super) working_dir: &'a Path,
     /// User prompt for this acceptance turn.
-    prompt: &'a str,
+    pub(super) prompt: &'a str,
     /// Codex sandbox policy.
-    sandbox: &'a str,
+    pub(super) sandbox: &'a str,
     /// Maximum wall-clock time allowed for the child.
-    execution_timeout: Duration,
+    pub(super) execution_timeout: Duration,
     /// Addresses the child may reach without using the deliberately dead proxy.
-    no_proxy: &'a str,
+    pub(super) no_proxy: &'a str,
     /// Optional egress-blocked Linux network namespace.
-    netns: Option<&'a str>,
+    pub(super) netns: Option<&'a str>,
     /// Optional pinned-Codex reasoning effort for the native candidate test.
-    reasoning_effort: Option<&'a str>,
+    pub(super) reasoning_effort: Option<&'a str>,
     /// When `true`, a child that exceeds `execution_timeout` is reported via
     /// [`CodexOutput::timed_out`] instead of panicking. Only the compaction
     /// acceptance test opts in: on Qwen3-8B the model can loop past the deadline
     /// after it has already self-compacted, and that lane treats the unfinished
     /// downstream task as an expected (XFAIL) model limitation rather than a proxy
     /// failure. Every other run keeps the strict panic-on-timeout contract.
-    tolerate_timeout: bool,
+    pub(super) tolerate_timeout: bool,
     /// Optional advertised context window and auto-compaction token limit.
     ///
     /// When `Some`, both values are written as top-level `config.toml` keys so the
     /// pinned client crosses its own compaction threshold mid-task. `None` keeps
     /// the default (effectively unlimited) window used by the non-compaction runs.
-    compaction_limits: Option<CodexCompactionLimits>,
+    pub(super) compaction_limits: Option<CodexCompactionLimits>,
 }
 
 /// Context-window knobs that force the pinned client to auto-compact.
 #[derive(Clone, Copy)]
-struct CodexCompactionLimits {
+pub(super) struct CodexCompactionLimits {
     /// Advertised `model_context_window` (`config.toml`).
-    context_window: i64,
+    pub(super) context_window: i64,
     /// Explicit `model_auto_compact_token_limit` (`config.toml`).
-    auto_compact_token_limit: i64,
+    pub(super) auto_compact_token_limit: i64,
 }
 
 /// Raw child-process output plus timeout state.
-struct CapturedChildOutput {
+pub(super) struct CapturedChildOutput {
     /// Child exit status.
-    status: std::process::ExitStatus,
+    pub(super) status: std::process::ExitStatus,
     /// Captured standard error.
-    stderr: Vec<u8>,
+    pub(super) stderr: Vec<u8>,
     /// Captured standard output.
-    stdout: Vec<u8>,
+    pub(super) stdout: Vec<u8>,
     /// Whether the child exceeded its execution timeout.
-    timed_out: bool,
+    pub(super) timed_out: bool,
 }
 
 /// Test-local TCP observer at the Codex-facing boundary.
@@ -2202,7 +2204,7 @@ const HTTP_REASONING_MARKER: &str = "scripted-reasoning-marker";
 /// for every turn so the assertion is deterministic regardless of how
 /// many times Codex polls the endpoint.
 #[expect(clippy::large_stack_frames, reason = "scripted turns are test fixtures")]
-fn http_response_script() -> Vec<HttpServerAction> {
+pub(super) fn http_response_script() -> Vec<HttpServerAction> {
     let reasoning = serde_json::json!({
         "id": "rs_http_acceptance",
         "type": "reasoning",
@@ -2367,7 +2369,11 @@ fn http_response_script() -> Vec<HttpServerAction> {
 }
 
 /// Build a canonical OpenResponses resource snapshot for native SSE events.
-fn http_response_resource(status: &str, output: Vec<serde_json::Value>, usage: serde_json::Value) -> serde_json::Value {
+pub(super) fn http_response_resource(
+    status: &str,
+    output: Vec<serde_json::Value>,
+    usage: serde_json::Value,
+) -> serde_json::Value {
     let completed_at = if status == "completed" {
         serde_json::json!(2)
     } else {
@@ -2521,12 +2527,12 @@ fn chat_sse_data(payload: &serde_json::Value) -> String {
 }
 
 /// Render a single SSE event block from an `event:` name and a JSON payload.
-fn sse_event(event: &str, payload: &serde_json::Value) -> String {
+pub(super) fn sse_event(event: &str, payload: &serde_json::Value) -> String {
     format!("event: {event}\ndata: {payload}\n")
 }
 
 /// Confirm that the explicitly provided binary matches the fixture pin.
-async fn assert_pinned_codex_version(codex_bin: &OsStr) {
+pub(super) async fn assert_pinned_codex_version(codex_bin: &OsStr) {
     let output = tokio::process::Command::new(codex_bin)
         .arg("--version")
         .output()
@@ -2541,7 +2547,40 @@ async fn assert_pinned_codex_version(codex_bin: &OsStr) {
 }
 
 /// Run Codex with isolated configuration, credentials, input, and workspace.
-async fn run_codex(codex_bin: &OsStr, options: CodexRunOptions<'_>) -> CodexOutput {
+pub(super) async fn run_codex(codex_bin: &OsStr, options: CodexRunOptions<'_>) -> CodexOutput {
+    let execution_timeout = options.execution_timeout;
+    let tolerate_timeout = options.tolerate_timeout;
+    let SpawnedCodex {
+        child,
+        codex_home: _home,
+    } = spawn_codex(codex_bin, options);
+    let captured = capture_child_output(child, execution_timeout).await;
+
+    let output = CodexOutput {
+        status: captured.status,
+        stderr: String::from_utf8_lossy(&captured.stderr).into_owned(),
+        stdout: String::from_utf8_lossy(&captured.stdout).into_owned(),
+        timed_out: captured.timed_out,
+    };
+    assert!(
+        tolerate_timeout || !captured.timed_out,
+        "Codex process exceeded {execution_timeout:?} acceptance-test timeout\nstdout:\n{}\nstderr:\n{}",
+        output.stdout,
+        output.stderr
+    );
+    output
+}
+
+/// A started Codex child and the isolated `CODEX_HOME` it must outlive.
+pub(super) struct SpawnedCodex {
+    /// Running `codex exec` process with piped output.
+    pub(super) child: tokio::process::Child,
+    /// Temporary `CODEX_HOME`, removed when dropped.
+    pub(super) codex_home: tempfile::TempDir,
+}
+
+/// Start Codex with isolated configuration, credentials, input, and workspace.
+pub(super) fn spawn_codex(codex_bin: &OsStr, options: CodexRunOptions<'_>) -> SpawnedCodex {
     let CodexRunOptions {
         web_search,
         proxy_base_url,
@@ -2549,11 +2588,11 @@ async fn run_codex(codex_bin: &OsStr, options: CodexRunOptions<'_>) -> CodexOutp
         working_dir,
         prompt,
         sandbox,
-        execution_timeout,
+        execution_timeout: _,
         no_proxy,
         netns,
         reasoning_effort,
-        tolerate_timeout,
+        tolerate_timeout: _,
         compaction_limits,
     } = options;
     let codex_home = tempfile::tempdir().expect("temporary CODEX_HOME should be created");
@@ -2623,22 +2662,10 @@ env_key = "PRAXIS_TEST_API_KEY"
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     configure_isolated_process_group(&mut child);
-    let child = child.spawn().expect("pinned Codex should start");
-    let captured = capture_child_output(child, execution_timeout).await;
-
-    let output = CodexOutput {
-        status: captured.status,
-        stderr: String::from_utf8_lossy(&captured.stderr).into_owned(),
-        stdout: String::from_utf8_lossy(&captured.stdout).into_owned(),
-        timed_out: captured.timed_out,
-    };
-    assert!(
-        tolerate_timeout || !captured.timed_out,
-        "Codex process exceeded {execution_timeout:?} acceptance-test timeout\nstdout:\n{}\nstderr:\n{}",
-        output.stdout,
-        output.stderr
-    );
-    output
+    SpawnedCodex {
+        child: child.spawn().expect("pinned Codex should start"),
+        codex_home,
+    }
 }
 
 /// Whether an observed event is the `start_proxy` readiness probe.
@@ -3263,11 +3290,32 @@ fn configure_isolated_process_group(command: &mut tokio::process::Command) {
 fn configure_isolated_process_group(_command: &mut tokio::process::Command) {}
 
 /// Wait for a child, terminate its process group on timeout, and collect both pipes.
-async fn capture_child_output(mut child: tokio::process::Child, execution_timeout: Duration) -> CapturedChildOutput {
+pub(super) async fn capture_child_output(
+    mut child: tokio::process::Child,
+    execution_timeout: Duration,
+) -> CapturedChildOutput {
+    let stdout = child.stdout.take().expect("stdout should be piped");
+    capture_child_output_with_stdout(child, stdout, Vec::new(), execution_timeout).await
+}
+
+/// Capture a child whose stdout has already been partly read.
+///
+/// `stdout` continues where `retained` stops: pass the output of
+/// `read_stdout_until_event` and the same buffered reader it advanced, so the
+/// captured stdout still contains the events read before the caller signalled
+/// the child.
+pub(super) async fn capture_child_output_with_stdout<R>(
+    mut child: tokio::process::Child,
+    mut stdout: R,
+    retained: Vec<u8>,
+    execution_timeout: Duration,
+) -> CapturedChildOutput
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
     let process_group_id = child.id();
-    let mut stdout = child.stdout.take().expect("stdout should be piped");
     let mut stderr = child.stderr.take().expect("stderr should be piped");
-    let mut stdout_task = tokio::spawn(async move { read_bounded_pipe(&mut stdout).await });
+    let mut stdout_task = tokio::spawn(async move { read_bounded_pipe_into(retained, &mut stdout).await });
     let mut stderr_task = tokio::spawn(async move { read_bounded_pipe(&mut stderr).await });
 
     let (status, timed_out) = if let Ok(result) = tokio::time::timeout(execution_timeout, child.wait()).await {
@@ -3291,12 +3339,56 @@ async fn capture_child_output(mut child: tokio::process::Child, execution_timeou
     }
 }
 
+/// Read a child's stdout until it emits the JSONL event `kind`.
+///
+/// Returns every byte read, including the matching event, so the caller can
+/// retain them through `capture_child_output_with_stdout`. Reads through a
+/// buffered reader so bytes prefetched past the event are not lost.
+#[cfg(all(feature = "store-sqlite", unix))]
+pub(super) async fn read_stdout_until_event<R>(reader: &mut R, kind: &str, timeout: Duration) -> Vec<u8>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut retained = Vec::new();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let read = tokio::time::timeout(remaining, reader.read_until(b'\n', &mut line))
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "Codex should emit {kind} within {timeout:?}; stdout so far:\n{}",
+                    String::from_utf8_lossy(&retained)
+                )
+            })
+            .expect("Codex stdout should be readable");
+        assert!(
+            read != 0,
+            "Codex exited before emitting {kind}; stdout:\n{}",
+            String::from_utf8_lossy(&retained)
+        );
+        retained.extend_from_slice(&line);
+        if serde_json::from_slice::<serde_json::Value>(&line).is_ok_and(|event| event["type"] == kind) {
+            return retained;
+        }
+    }
+}
+
 /// Drain a child pipe while retaining only a bounded diagnostic prefix.
 async fn read_bounded_pipe<R>(reader: &mut R) -> Vec<u8>
 where
     R: tokio::io::AsyncRead + Unpin,
 {
-    let mut retained = Vec::with_capacity(MAX_CHILD_OUTPUT_BYTES);
+    read_bounded_pipe_into(Vec::with_capacity(MAX_CHILD_OUTPUT_BYTES), reader).await
+}
+
+/// Append a child pipe to `retained`, keeping at most [`MAX_CHILD_OUTPUT_BYTES`].
+async fn read_bounded_pipe_into<R>(mut retained: Vec<u8>, reader: &mut R) -> Vec<u8>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
     let mut chunk = [0_u8; 1024];
     loop {
         let read = reader
@@ -3458,7 +3550,7 @@ async fn assert_no_unexpected_methods(backend: &mut praxis_test_utils::HttpBacke
 }
 
 /// Validate the completed output and ensure Codex attempted no tool.
-fn assert_codex_jsonl(stdout: &str) {
+pub(super) fn assert_codex_jsonl(stdout: &str) {
     let mut saw_reasoning = false;
     let mut saw_final_message = false;
     let mut saw_completed_turn = false;
