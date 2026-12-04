@@ -58,7 +58,10 @@ pub(crate) enum StoreBackend {
 /// Unknown fields are rejected, as in the rest of the filter config.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-#[cfg_attr(not(test), expect(dead_code, reason = "read when the store is built"))]
+#[cfg_attr(
+    not(any(test, feature = "openai-files-s3")),
+    expect(dead_code, reason = "read when the store is built")
+)]
 pub(crate) struct StoreConfig {
     /// Store backend.
     pub backend: StoreBackend,
@@ -89,7 +92,10 @@ pub(crate) struct StoreConfig {
 /// The `store.credentials:` mapping: static S3 keys.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-#[expect(dead_code, reason = "resolved when the store is built")]
+#[cfg_attr(
+    not(any(test, feature = "openai-files-s3")),
+    expect(dead_code, reason = "resolved when the store is built")
+)]
 pub(crate) struct S3Credentials {
     /// Access key id.
     pub access_key_id: CredentialSource,

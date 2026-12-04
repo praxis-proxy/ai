@@ -13,7 +13,9 @@ pub(crate) mod object_store_adapter;
 mod unprovisioned;
 pub(crate) use unprovisioned::UnprovisionedStore;
 #[cfg(feature = "openai-files-s3")]
-mod s3;
+pub(crate) mod connector;
+#[cfg(feature = "openai-files-s3")]
+pub(crate) mod s3;
 #[cfg(feature = "openai-files-s3")]
 pub use s3::S3FileStore;
 
