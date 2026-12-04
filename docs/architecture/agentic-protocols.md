@@ -194,11 +194,11 @@ A `404` from a backend that issued no session is answered the same way, with
 
 #### Handshake
 
-The handshake runs as a filtered subrequest through a generated outbound chain:
-the `mcp_broker_backend` selector, any `outbound_filters`, and a
-`load_balancer` that references each server cluster by name. Server clusters
-must therefore be declared in top-level `clusters:`. Each exchange goes through
-the MCP client the hosted MCP paths use (`praxis_ai_apis::mcp_session`): `rmcp`
+The handshake runs as a filtered subrequest staged at the server's cluster,
+through an outbound chain of any `outbound_filters`. Server clusters must therefore be declared in top-level
+`clusters:`. The cluster's strategy picks the endpoint for `initialize`; every
+later exchange on the session is pinned to that endpoint. Each exchange goes
+through the MCP client the hosted MCP paths use (`praxis_ai_apis::mcp_session`): `rmcp`
 builds and decodes the JSON-RPC messages. No `rmcp` service is kept between
 exchanges, so an idle backend session holds no task and no standalone `GET`
 stream. Each reply is bounded by `max_response_bytes`: a decoded body over the

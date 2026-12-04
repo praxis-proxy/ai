@@ -35,8 +35,9 @@ use praxis_core::{
 };
 use praxis_filter::{
     CalloutOutcome, CalloutResponse, FilterEntry, FilterPipeline, FilterRegistry, FilteredSubrequestExecutor,
-    HttpFilterContext, IterationState, OutboundHttpClient, RequestExtensions, StagedUpstream, StagedUpstreamFallback,
-    StreamingResponseBody, SubRequest, SubRequestResponseMode, SubResponse, SubrequestRuntime, TraceContext,
+    HttpFilterContext, IterationState, OutboundHttpClient, RequestExtensions, StagedResponseMode, StagedUpstream,
+    StagedUpstreamFallback, StreamingResponseBody, SubRequest, SubRequestResponseMode, SubResponse, SubrequestRuntime,
+    TraceContext,
 };
 use rmcp::{
     model::{ClientJsonRpcMessage, ClientRequest, JsonRpcMessage, ServerJsonRpcMessage},
@@ -1015,9 +1016,7 @@ impl McpSubrequestClient {
                 pipeline,
                 depth,
             } => {
-                if mode == SubRequestResponseMode::Streaming {
-                    extensions.insert(McpStreamingRequested);
-                }
+                stage_pipeline_mode(pipeline, mode, &mut extensions);
                 let executor = FilteredSubrequestExecutor::for_callout(
                     client.clone(),
                     downstream.clone(),
@@ -1732,6 +1731,31 @@ fn classify_buffered_post_response(
             }
         },
         other => Err(StreamableHttpError::UnexpectedContentType(other.map(str::to_owned))),
+    }
+}
+
+/// Stage the response mode for one exchange through a bound pipeline.
+///
+/// Core applies the staged mode, so the chain needs no selector. A chain that
+/// buffers response bodies reads every reply whole, since core fails a
+/// streaming callout on such a chain.
+fn stage_pipeline_mode(
+    pipeline: &FilterPipeline,
+    requested: SubRequestResponseMode,
+    extensions: &mut RequestExtensions,
+) {
+    let buffers = matches!(
+        pipeline.body_capabilities().response_body_mode,
+        praxis_filter::BodyMode::StreamBuffer { .. }
+    );
+    let mode = if buffers {
+        SubRequestResponseMode::Buffered
+    } else {
+        requested
+    };
+    extensions.insert(StagedResponseMode(mode));
+    if mode == SubRequestResponseMode::Streaming {
+        extensions.insert(McpStreamingRequested);
     }
 }
 
