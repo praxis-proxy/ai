@@ -38,7 +38,6 @@ use std::{
 
 use arc_swap::ArcSwap;
 use metrics::{Unit, counter, describe_histogram, histogram};
-use praxis_ai_apis::promotion::contains_control_chars;
 
 // -----------------------------------------------------------------------------
 // Metric names
@@ -165,7 +164,7 @@ fn admit_tool(tool: &str) -> &str {
 /// Resolve a tool label, applying control-char rejection, length truncation,
 /// and cardinality bound.
 fn tool_label(tool: &str) -> String {
-    if tool.is_empty() || contains_control_chars(tool) {
+    if tool.is_empty() || tool.chars().any(char::is_control) {
         return "unknown".to_owned();
     }
     // Truncate to MAX_TOOL_NAME_LEN characters, respecting UTF-8 boundaries.
@@ -208,26 +207,22 @@ const KNOWN_METHODS: &[&str] = &[
 ];
 
 /// Map an MCP method to a bounded label value.
-fn sanitize_method(method: &str) -> &str {
-    if KNOWN_METHODS.contains(&method) {
-        method
-    } else {
-        "other"
-    }
+fn sanitize_method(method: &str) -> &'static str {
+    KNOWN_METHODS.iter().find(|&&m| m == method).copied().unwrap_or("other")
 }
 
 /// Recognized MCP specification versions. When a new spec is published,
 /// add one entry here — no regex or pattern matching needed.
-const KNOWN_PROTOCOL_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18"];
+const KNOWN_PROTOCOL_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
 
 /// Map a protocol version to a bounded label value.
 /// Accepts recognized version strings; everything else becomes `"unknown"`.
-fn sanitize_protocol_version(pv: &str) -> &str {
-    if KNOWN_PROTOCOL_VERSIONS.contains(&pv) {
-        pv
-    } else {
-        "unknown"
-    }
+fn sanitize_protocol_version(pv: &str) -> &'static str {
+    KNOWN_PROTOCOL_VERSIONS
+        .iter()
+        .find(|&&v| v == pv)
+        .copied()
+        .unwrap_or("unknown")
 }
 
 /// Record one MCP request by method and protocol version.
@@ -240,8 +235,8 @@ pub fn record_mcp_request(method: &str, protocol_version: &str) {
     let protocol_version = sanitize_protocol_version(protocol_version);
     counter!(
         METRIC_MCP_REQUESTS_TOTAL,
-        "method" => method.to_owned(),
-        "protocol_version" => protocol_version.to_owned()
+        "method" => method,
+        "protocol_version" => protocol_version
     )
     .increment(1);
 }
@@ -291,15 +286,15 @@ const KNOWN_REJECTION_REASONS: &[&str] = &[
 /// explosion.
 pub fn record_filter_rejection(method: &str, reason: &str) {
     let method = sanitize_method(method);
-    let reason = if KNOWN_REJECTION_REASONS.contains(&reason) {
-        reason
-    } else {
-        "other"
-    };
+    let reason: &'static str = KNOWN_REJECTION_REASONS
+        .iter()
+        .find(|&&r| r == reason)
+        .copied()
+        .unwrap_or("other");
     counter!(
         METRIC_MCP_FILTER_REJECTIONS_TOTAL,
-        "method" => method.to_owned(),
-        "reason" => reason.to_owned()
+        "method" => method,
+        "reason" => reason
     )
     .increment(1);
 }
@@ -487,7 +482,8 @@ mod tests {
         assert_eq!(sanitize_protocol_version("evil"), "unknown");
         assert_eq!(sanitize_protocol_version(""), "unknown");
         assert_eq!(sanitize_protocol_version("99999-99-99"), "unknown");
-        assert_eq!(sanitize_protocol_version("2025-11-25"), "unknown");
+        assert_eq!(sanitize_protocol_version("2025-11-25"), "2025-11-25");
+        assert_eq!(sanitize_protocol_version("2099-01-01"), "unknown");
     }
 
     #[test]
