@@ -700,80 +700,11 @@ impl Default for StoreRegistry {
 mod tests {
     #![expect(clippy::expect_used, reason = "test fixtures")]
 
-    use std::time::Duration;
-
-    use async_trait::async_trait;
-
     use super::*;
-    use crate::{
-        files::{
-            CatalogError, CleanupClaim, FileCatalog, FileCompletion, FileListQuery, FileRecord, FileRecordPage,
-            NewFile, StoredFile,
-        },
-        memory::InMemoryStore,
-    };
-
-    /// Catalog whose every operation fails; the tests only compare handles.
-    struct StubCatalog;
-
-    fn stub_err<T>() -> Result<T, CatalogError> {
-        Err(CatalogError::Conflict)
-    }
-
-    #[async_trait]
-    impl FileCatalog for StubCatalog {
-        async fn create_pending(&self, _file: &NewFile) -> Result<u64, CatalogError> {
-            stub_err()
-        }
-
-        async fn complete_upload(
-            &self,
-            _owner: &StateOwner,
-            _id: &str,
-            _completion: FileCompletion,
-        ) -> Result<FileRecord, CatalogError> {
-            stub_err()
-        }
-
-        async fn fail_upload(&self, _owner: &StateOwner, _id: &str) -> Result<(), CatalogError> {
-            stub_err()
-        }
-
-        async fn get_ready(&self, _owner: &StateOwner, _id: &str) -> Result<Option<StoredFile>, CatalogError> {
-            stub_err()
-        }
-
-        async fn list_ready(
-            &self,
-            _owner: &StateOwner,
-            _query: &FileListQuery,
-        ) -> Result<FileRecordPage, CatalogError> {
-            stub_err()
-        }
-
-        async fn mark_for_deletion(&self, _owner: &StateOwner, _id: &str) -> Result<bool, CatalogError> {
-            stub_err()
-        }
-
-        async fn mark_expired_for_deletion(&self, _limit: u32) -> Result<u32, CatalogError> {
-            stub_err()
-        }
-
-        async fn fail_abandoned_uploads(&self, _abandon_after: Duration, _limit: u32) -> Result<u32, CatalogError> {
-            stub_err()
-        }
-
-        async fn claim_cleanup(&self, _lease: Duration, _limit: u32) -> Result<Vec<CleanupClaim>, CatalogError> {
-            stub_err()
-        }
-
-        async fn complete_cleanup(&self, _claim: &CleanupClaim) -> Result<bool, CatalogError> {
-            stub_err()
-        }
-    }
+    use crate::{files::StubCatalog, memory::InMemoryStore};
 
     fn files_handle() -> BackendHandle {
-        BackendHandle::file_catalog(Arc::new(StubCatalog))
+        BackendHandle::file_catalog(Arc::new(StubCatalog::failing()))
     }
 
     fn persisted_handle() -> BackendHandle {
