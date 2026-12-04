@@ -22,6 +22,7 @@ use std::sync::{Arc, LazyLock};
 use async_trait::async_trait;
 use bytes::Bytes;
 use metrics::counter;
+use praxis_core::config::InputModality;
 use praxis_filter::{
     BodyAccess, BodyMode, FilterAction, FilterError, HttpFilter, HttpFilterContext, Rejection,
     SelectedUpstreamBodyOutcome, SubRequestResponseMode, parse_filter_config,
@@ -106,6 +107,11 @@ const DEGRADED_FEATURES_KEY: &str = "anthropic_messages_to_chat_completions.degr
 /// the client.
 const DEGRADED_FEATURES_HEADER: &str = "x-degraded-features";
 
+/// Client-facing message when the selected backend is not configured for images.
+const IMAGE_INPUT_REJECTION: &str = "Image content is not supported by the selected backend. Remove the image \
+                                     blocks from your request, or contact your platform administrator to enable \
+                                     image input for this backend.";
+
 // -----------------------------------------------------------------------------
 // AnthropicMessagesToChatCompletionsFilter
 // -----------------------------------------------------------------------------
@@ -154,6 +160,11 @@ const DEGRADED_FEATURES_HEADER: &str = "x-degraded-features";
 /// in-array `system` messages itself: it preserves them in their original
 /// positions (Chat Completions represents them directly) and the backend
 /// decides whether to accept that ordering.
+///
+/// Message `image` blocks are translated only when the selected cluster
+/// declares `image`, and images nested in `tool_result` content are always
+/// rejected; see
+/// [image input and cluster profiles](../../anthropic-messages.md#image-input-and-cluster-profiles).
 ///
 /// Translation ends the Anthropic wire contract, so the filter removes
 /// `anthropic-version` and both Anthropic credential forms (`x-api-key` from
@@ -350,6 +361,14 @@ impl HttpFilter for AnthropicMessagesToChatCompletionsFilter {
         let transformed = match serde_json::from_slice::<serde_json::Value>(bytes) {
             Ok(value) => {
                 extract_request_metadata(ctx, Some(&value));
+                let image_declared = ctx.selected_input_modality_declared(InputModality::Image);
+                if request::contains_message_image(&value) && !image_declared {
+                    debug!(
+                        cluster = ctx.cluster.as_deref(),
+                        "selected cluster does not declare image input"
+                    );
+                    return Ok(transform_request_body(body, Err(IMAGE_INPUT_REJECTION.to_owned())));
+                }
                 match request::transform_request_degrading(value, allow) {
                     Ok(output) => {
                         record_degraded_features(ctx, output.degraded);
@@ -1314,6 +1333,174 @@ mod tests {
         assert_eq!(parsed["error"]["type"], "invalid_request_error");
         assert!(parsed.get("request_id").is_some());
         assert!(parsed["request_id"].is_null());
+    }
+
+    // --- selected-cluster image policy ---
+
+    /// Message image blocks for both supported Anthropic source types.
+    const MESSAGE_IMAGE_BODIES: [(&str, &str); 2] = [
+        (
+            "base64 message image",
+            r#"{"model":"m","max_tokens":8,"messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo"}},{"type":"text","text":"What is this?"}]}]}"#,
+        ),
+        (
+            "url message image",
+            r#"{"model":"m","max_tokens":8,"messages":[{"role":"user","content":[{"type":"image","source":{"type":"url","url":"https://images.example.test/cat.png"}},{"type":"text","text":"What is this?"}]}]}"#,
+        ),
+    ];
+
+    /// `tool_result` blocks nesting images of both supported source types.
+    const TOOL_RESULT_IMAGE_BODIES: [(&str, &str); 2] = [
+        (
+            "base64 tool_result image",
+            r#"{"model":"m","max_tokens":8,"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"call_1","name":"render","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":[{"type":"text","text":"chart"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo"}}]}]}]}"#,
+        ),
+        (
+            "url tool_result image",
+            r#"{"model":"m","max_tokens":8,"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"call_1","name":"render","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":[{"type":"text","text":"chart"},{"type":"image","source":{"type":"url","url":"https://images.example.test/chart.png"}}]}]}]}"#,
+        ),
+    ];
+
+    /// Selected-cluster `http` blocks that do not declare `image`.
+    const IMAGE_UNDECLARED_CLUSTERS: [&str; 4] = [
+        "",
+        "{application_provider: vllm}",
+        "{application_provider: vllm, input_modalities: []}",
+        "{application_provider: vllm, input_modalities: [text]}",
+    ];
+
+    /// A selected-cluster `http` block that declares `image`.
+    const IMAGE_DECLARED_CLUSTER: &str = "{application_provider: vllm, input_modalities: [text, image]}";
+
+    #[test]
+    fn image_policy_rejects_message_images_when_selected_cluster_does_not_declare_image() {
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        for http in IMAGE_UNDECLARED_CLUSTERS {
+            for (case, raw) in MESSAGE_IMAGE_BODIES {
+                let (outcome, body) = runtime.block_on(run_image_policy(http, raw));
+                let SelectedUpstreamBodyOutcome::Reject(rejection) = outcome else {
+                    panic!("{case} must be rejected for cluster http {http:?}");
+                };
+                assert_eq!(rejection.status, 400, "{case}");
+                let error: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().unwrap()).unwrap();
+                assert_eq!(error["type"], "error", "{case}");
+                assert_eq!(error["error"]["type"], "invalid_request_error", "{case}");
+                assert_eq!(error["error"]["message"], IMAGE_INPUT_REJECTION, "{case}");
+                assert_eq!(
+                    body.as_deref(),
+                    Some(raw.as_bytes()),
+                    "{case}: a rejected request must not be translated"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn image_policy_rejects_tool_result_images_for_every_cluster() {
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        for http in IMAGE_UNDECLARED_CLUSTERS.into_iter().chain([IMAGE_DECLARED_CLUSTER]) {
+            for (case, raw) in TOOL_RESULT_IMAGE_BODIES {
+                let (outcome, body) = runtime.block_on(run_image_policy(http, raw));
+                let SelectedUpstreamBodyOutcome::Reject(rejection) = outcome else {
+                    panic!("{case} must be rejected for cluster http {http:?}");
+                };
+                assert_eq!(rejection.status, 400, "{case}");
+                let error: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().unwrap()).unwrap();
+                assert_eq!(error["error"]["type"], "invalid_request_error", "{case}");
+                let message = error["error"]["message"].as_str().unwrap();
+                assert!(message.contains("tool_result"), "{case}: {message}");
+                assert!(message.contains("image"), "{case}: {message}");
+                assert_ne!(message, IMAGE_INPUT_REJECTION, "{case}");
+                assert_eq!(
+                    body.as_deref(),
+                    Some(raw.as_bytes()),
+                    "{case}: a rejected request must not be translated"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn image_policy_translates_message_images_when_selected_cluster_declares_image() {
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        for ((case, raw), expected_url) in MESSAGE_IMAGE_BODIES.iter().zip([
+            "data:image/png;base64,iVBORw0KGgo",
+            "https://images.example.test/cat.png",
+        ]) {
+            let (outcome, body) = runtime.block_on(run_image_policy(IMAGE_DECLARED_CLUSTER, raw));
+            assert!(
+                matches!(outcome, SelectedUpstreamBodyOutcome::Continue),
+                "{case} must be translated for an image-declaring cluster"
+            );
+            let chat: serde_json::Value = serde_json::from_slice(body.as_deref().unwrap()).unwrap();
+            let part = &chat["messages"][0]["content"][0];
+            assert_eq!(part["type"], "image_url", "{case}");
+            assert_eq!(part["image_url"]["url"], expected_url, "{case}");
+        }
+    }
+
+    #[test]
+    fn image_policy_ignores_text_only_requests_without_declared_modalities() {
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let raw = r#"{"model":"m","max_tokens":8,"messages":[{"role":"user","content":"Describe an image."}]}"#;
+        for http in IMAGE_UNDECLARED_CLUSTERS {
+            let (outcome, body) = runtime.block_on(run_image_policy(http, raw));
+            assert!(
+                matches!(outcome, SelectedUpstreamBodyOutcome::Continue),
+                "text must not depend on declared modalities: {http:?}"
+            );
+            let chat: serde_json::Value = serde_json::from_slice(body.as_deref().unwrap()).unwrap();
+            assert_eq!(chat["messages"][0]["content"], "Describe an image.");
+        }
+    }
+
+    #[test]
+    fn image_policy_rejection_logs_no_image_content() {
+        let marker = "https://marker-7f3a.example.test/secret.png";
+        let raw = format!(
+            r#"{{"model":"m","max_tokens":8,"messages":[{{"role":"user","content":[{{"type":"image","source":{{"type":"url","url":"{marker}"}}}}]}}]}}"#
+        );
+        let logs = crate::test_utils::capture_log_output(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+            let (outcome, _) = runtime.block_on(run_image_policy("{input_modalities: [text]}", &raw));
+            assert!(matches!(outcome, SelectedUpstreamBodyOutcome::Reject(_)));
+        });
+        assert!(
+            logs.contains(r#"cluster="target""#),
+            "rejection should log the bounded cluster name: {logs}"
+        );
+        assert!(
+            !logs.contains("marker-7f3a"),
+            "image content must not be logged: {logs}"
+        );
+    }
+
+    /// Run the selected-upstream body phase after a real load balancer selects
+    /// a cluster with the given inline `http` block (empty for none).
+    async fn run_image_policy(http: &str, raw: &str) -> (SelectedUpstreamBodyOutcome, Option<Bytes>) {
+        let yaml: serde_yaml::Value = serde_yaml::from_str("{}").unwrap();
+        let filter = AnthropicMessagesToChatCompletionsFilter::from_config(&yaml).unwrap();
+        let request = make_request(Method::POST, "/v1/messages");
+        let mut ctx = make_filter_context(&request);
+        let http = if http.is_empty() {
+            String::new()
+        } else {
+            format!("\n    http: {http}")
+        };
+        let balancer_config = serde_yaml::from_str(&format!(
+            "clusters:\n  - name: target{http}\n    endpoints: [127.0.0.1:3000]"
+        ))
+        .unwrap();
+        let balancer = praxis_filter::LoadBalancerFilter::from_config(&balancer_config).unwrap();
+        ctx.cluster = Some("target".into());
+        drop(balancer.on_request(&mut ctx).await.unwrap());
+
+        let mut body = Some(Bytes::from(raw.to_owned()));
+        let outcome = filter
+            .on_selected_upstream_request_body(&mut ctx, &mut body)
+            .await
+            .unwrap();
+        (outcome, body)
     }
 
     // --- should_transform_response ---
