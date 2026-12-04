@@ -118,6 +118,14 @@ pub(crate) mod tests {
         }
     }
 
+    /// The top-level cluster `s3` the tests resolve.
+    pub(crate) fn test_cluster() -> Cluster {
+        serde_yaml::from_str(
+            "name: s3\nendpoints: [\"s3.example.com:443\"]\nhttp: { authority: s3.example.com }\ntls: {}\n",
+        )
+        .unwrap()
+    }
+
     /// Resolve the cluster `s3` through a real pipeline build.
     pub(crate) fn cluster_ref() -> ClusterRef {
         let captured = Arc::new(Mutex::new(None));
@@ -136,21 +144,16 @@ pub(crate) mod tests {
                 ),
             )
             .unwrap();
-        let cluster: Cluster = serde_yaml::from_str(
-            "name: s3\nendpoints: [\"s3.example.com:443\"]\nhttp: { authority: s3.example.com }\ntls: {}\n",
-        )
-        .unwrap();
         let mut entries: Vec<FilterEntry> = vec![serde_yaml::from_str("filter: capture_cluster").unwrap()];
         FilterPipeline::build_with_chains(
             &mut entries,
             &registry,
             &std::collections::HashMap::new(),
             &InsecureOptions::default(),
-            &[cluster],
+            &[test_cluster()],
         )
         .unwrap();
-        let cluster = captured.lock().unwrap().take().unwrap();
-        cluster
+        captured.lock().unwrap().take().unwrap()
     }
 
     /// A placeholder connector over a test cluster.

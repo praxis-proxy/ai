@@ -56,24 +56,8 @@ pub(crate) fn build_s3_file_store(
         .as_ref()
         .map(|source| resolve(source, "session_token"))
         .transpose()?;
-
-    let mut builder = AmazonS3Builder::new()
-        .with_bucket_name(&cfg.bucket)
-        .with_region(&cfg.region)
-        .with_access_key_id(access_key_id.as_str())
-        .with_secret_access_key(secret_access_key.as_str())
-        .with_virtual_hosted_style_request(false)
-        .with_http_connector(connector);
-    if let Some(token) = &session_token {
-        builder = builder.with_token(token.as_str());
-    }
-    if let Some(endpoint) = endpoint {
-        // The caller builds the endpoint, so the scheme is deliberate.
-        builder = builder
-            .with_endpoint(endpoint)
-            .with_allow_http(endpoint.starts_with("http://"));
-    }
-
+    let builder = configure(cfg, &access_key_id, &secret_access_key, connector);
+    let builder = with_optional(builder, session_token.as_ref().map(|token| token.as_str()), endpoint);
     let store = if cfg.prefix.is_empty() {
         S3FileStore::new(builder)
     } else {
@@ -83,6 +67,36 @@ pub(crate) fn build_s3_file_store(
         format!("{FILES_FILTER_NAME}: cannot build the S3 file store: {error}").into()
     })?;
     Ok(Arc::new(store))
+}
+
+/// Configure the S3 builder: explicit credentials and path-style requests.
+fn configure(
+    cfg: &StoreConfig,
+    access_key_id: &str,
+    secret_access_key: &str,
+    connector: impl HttpConnector,
+) -> AmazonS3Builder {
+    AmazonS3Builder::new()
+        .with_bucket_name(&cfg.bucket)
+        .with_region(&cfg.region)
+        .with_access_key_id(access_key_id)
+        .with_secret_access_key(secret_access_key)
+        .with_http_connector(connector)
+}
+
+/// Apply the session token and endpoint override when present.
+///
+/// Kept apart from [`build_s3_file_store`] because every by-value builder call is a
+/// 1.5 KB stack temporary, and one function holding them all exceeds clippy's
+/// stack-frame limit.
+fn with_optional(mut builder: AmazonS3Builder, token: Option<&str>, endpoint: Option<&str>) -> AmazonS3Builder {
+    if let Some(token) = token {
+        builder = builder.with_token(token);
+    }
+    if let Some(endpoint) = endpoint {
+        builder = builder.with_endpoint(endpoint);
+    }
+    builder
 }
 
 #[cfg(test)]
@@ -102,10 +116,10 @@ mod tests {
     }
 
     fn error_of(cfg: &StoreConfig) -> String {
-        match build_s3_file_store(cfg, None, pending_connector()) {
-            Ok(_) => panic!("expected an error"),
-            Err(error) => error.to_string(),
-        }
+        build_s3_file_store(cfg, None, pending_connector())
+            .map(|_| ())
+            .unwrap_err()
+            .to_string()
     }
 
     #[test]
@@ -131,17 +145,20 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("secret");
         std::fs::write(&path, &secret).unwrap();
-        let mut errors = Vec::new();
+        let mut errors: [String; 2] = Default::default();
         let logs = crate::test_utils::capture_log_output(|| {
             let by_value = config(&format!("{{ value: {secret} }}"), "{ value: s }", "");
             let by_file = config("{ value: k }", &format!("{{ file: {} }}", path.display()), "");
-            errors = vec![error_of(&by_value), error_of(&by_file)];
+            errors = [error_of(&by_value), error_of(&by_file)];
         });
-        assert!(errors[0].contains("store.credentials.access_key_id"), "{}", errors[0]);
+        let [by_value_error, by_file_error] = &errors;
         assert!(
-            errors[1].contains("store.credentials.secret_access_key"),
-            "{}",
-            errors[1]
+            by_value_error.contains("store.credentials.access_key_id"),
+            "{by_value_error}"
+        );
+        assert!(
+            by_file_error.contains("store.credentials.secret_access_key"),
+            "{by_file_error}"
         );
         for text in errors.iter().chain([&logs]) {
             assert!(!text.contains("marker-secret"), "{text}");

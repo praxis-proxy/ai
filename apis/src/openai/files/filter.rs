@@ -651,6 +651,7 @@ mod tests {
     }
 
     /// Config for the filter with the given `store:` cluster and credentials.
+    #[cfg(feature = "_store-postgres")]
     fn filter_yaml(cluster: &str, access_key: &str) -> String {
         format!(
             "filter: openai_files\ncatalog:\n  backend: postgres\n  database_url: postgres://u:p@127.0.0.1/db\n  \
@@ -663,6 +664,7 @@ mod tests {
 
     /// Build a pipeline with `openai_files` registered the way the server will,
     /// over a top-level cluster named `s3`.
+    #[cfg(feature = "_store-postgres")]
     fn build_pipeline(yaml: &str) -> Result<FilterPipeline, FilterError> {
         let mut registry = FilterRegistry::with_builtins();
         registry
@@ -673,17 +675,13 @@ mod tests {
                 }),
             )
             .unwrap();
-        let cluster: praxis_core::config::Cluster = serde_yaml::from_str(
-            "name: s3\nendpoints: [\"s3.example.com:443\"]\nhttp: { authority: s3.example.com }\ntls: {}\n",
-        )
-        .unwrap();
         let mut entries = vec![serde_yaml::from_str(yaml).unwrap()];
         FilterPipeline::build_with_chains(
             &mut entries,
             &registry,
             &std::collections::HashMap::new(),
             &praxis_core::config::InsecureOptions::default(),
-            &[cluster],
+            &[crate::openai::files::store::connector::tests::test_cluster()],
         )
     }
 
