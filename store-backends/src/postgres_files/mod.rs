@@ -24,7 +24,7 @@ mod tests;
 
 use std::time::Duration;
 
-use praxis_ai_store::{CatalogError, PoolConfig, StoreError};
+use praxis_ai_store::{CatalogError, PoolConfig};
 use praxis_core::id::IdGenerator;
 
 use crate::{
@@ -89,7 +89,7 @@ impl PostgresFileCatalog {
     ///
     /// Returns [`CatalogError::Backend`] if the connection fails (classified
     /// unavailable) or schema initialization fails (classified
-    /// non-retryable unless the connection was lost before the DDL ran), with the connection URL redacted.
+    /// non-retryable), with the connection URL redacted.
     pub async fn new(
         database_url: &str,
         files_table: &str,
@@ -111,14 +111,7 @@ impl PostgresFileCatalog {
 
         Box::pin(schema::initialize_files_schema(&pool, files_table))
             .await
-            .map_err(|e| match e {
-                // Connectivity lost before the DDL ran: the idempotent init can be retried.
-                StoreError::Unavailable(_) => CatalogError::Backend(Box::new(PgBackendError::new(
-                    PgFailure::Unavailable,
-                    super::redact_connection_error(database_url, &e.to_string()),
-                ))),
-                _ => non_retryable(database_url, &e),
-            })?;
+            .map_err(|e| non_retryable(database_url, &e))?;
 
         tracing::info!(files = files_table, "postgres file catalog initialized");
         Ok(Self {

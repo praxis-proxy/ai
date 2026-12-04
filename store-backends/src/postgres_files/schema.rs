@@ -10,7 +10,7 @@
 use praxis_ai_store::{SchemaObject, StoreError, validate_table_identifier};
 
 use crate::{
-    postgres::{check_schema_version, lock_initialization, run_ddl, validate_expected_tables},
+    postgres::{begin_initialization, check_schema_version, run_ddl, validate_expected_tables},
     schemas::{ExpectedTable, validate_postgres_identifier_case, validate_postgres_identifier_len},
 };
 
@@ -290,11 +290,7 @@ pub(super) fn generate_files_ddl(files: &str) -> Result<Vec<String>, StoreError>
 /// database failure, an incompatible existing table, or a version mismatch.
 pub(crate) async fn initialize_files_schema(pool: &sqlx::PgPool, files: &str) -> Result<(), StoreError> {
     let ddl = generate_files_ddl(files)?;
-    // Failing to open the transaction is a connectivity failure, not a schema one.
-    let initialization = Box::pin(pool.begin())
-        .await
-        .map_err(|e| StoreError::Unavailable(e.to_string()))?;
-    let mut initialization = lock_initialization(initialization).await?;
+    let mut initialization = begin_initialization(pool).await?;
     run_ddl(&mut initialization, &ddl).await?;
     validate_expected_tables(
         &mut initialization,
