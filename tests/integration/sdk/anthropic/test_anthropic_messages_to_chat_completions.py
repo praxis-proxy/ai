@@ -120,6 +120,8 @@ class RecordingBackend(BaseHTTPRequestHandler):
     cleared_cache_stream_once = False
     plain_stream_once = False
     error_response_once = False
+    empty_stream_response_once = False
+    eof_without_done_stream_once = False
     named_tool_finish_gate = threading.Event()
 
     def do_POST(self):
@@ -143,6 +145,34 @@ class RecordingBackend(BaseHTTPRequestHandler):
             self.send_header("content-length", str(len(reply)))
             self.end_headers()
             self.wfile.write(reply)
+            return
+        if body.get("stream") and RecordingBackend.empty_stream_response_once:
+            RecordingBackend.empty_stream_response_once = False
+            self.send_response(200)
+            self.send_header("content-type", "text/event-stream")
+            self.send_header("content-length", "0")
+            self.end_headers()
+            return
+        if body.get("stream") and RecordingBackend.eof_without_done_stream_once:
+            RecordingBackend.eof_without_done_stream_once = False
+            chunk = {
+                "id": "chatcmpl-stub",
+                "object": "chat.completion.chunk",
+                "created": 1_700_000_000,
+                "model": MODEL,
+                "choices": [{
+                    "index": 0,
+                    "delta": {"role": "assistant", "content": "partial"},
+                    "finish_reason": None,
+                }],
+            }
+            wire = f"data: {json.dumps(chunk)}\n\n".encode()
+            self.send_response(200)
+            self.send_header("content-type", "text/event-stream")
+            self.send_header("content-length", str(len(wire)))
+            self.end_headers()
+            self.wfile.write(wire)
+            self.wfile.flush()
             return
         if body.get("stream") and RecordingBackend.fragmented_stream_once:
             RecordingBackend.fragmented_stream_once = False
@@ -1956,10 +1986,10 @@ class TestStreamingResponseValidation:
         error = excinfo.value
         assert error.body.get("type") == "error", "error envelope type must be error"
         assert error.body.get("error", {}).get("type") == "api_error", "error envelope error type must be api_error"
-        assert (
-            error.body.get("error", {}).get("message")
-            == "upstream response could not be transformed. Ask your platform administrator to check "
-            "whether the Chat Completions backend returns valid streaming choices and tool calls."
+        assert error.body.get("error", {}).get("message") == (
+            "upstream response could not be transformed. Ask your platform"
+            " administrator to check whether the Chat Completions backend"
+            " returns valid streaming choices and tool calls."
         ), "error message must report the failed transformation"
         assert not any(event.type == "message_stop" for event in events), "aborted stream must not emit message_stop"
         assert not any(
@@ -2000,6 +2030,74 @@ class TestStreamingResponseValidation:
         assert upstream["stream"] is True, (
             f"{kind} must be exercised through a forwarded streaming request"
         )
+
+
+    def test_empty_stream_response_emits_error(self, anthropic_client):
+        RecordingBackend.bodies.clear()
+        RecordingBackend.empty_stream_response_once = True
+        try:
+            with pytest.raises(APIStatusError) as excinfo:
+                anthropic_client.messages.create(
+                    model=MODEL,
+                    max_tokens=64,
+                    stream=True,
+                    messages=[{"role": "user", "content": "Hi"}],
+                )
+        finally:
+            RecordingBackend.empty_stream_response_once = False
+
+        error = excinfo.value
+        assert error.status_code == 502, (
+            "empty stream response should produce a 502"
+        )
+        assert error.body.get("type") == "error", (
+            "empty stream response must use the Anthropic error envelope"
+        )
+        assert "upstream stream ended before delivering any content" in (
+            error.body.get("error", {}).get("message", "")
+        ), "error message should describe the empty response"
+
+    def test_eof_without_done_after_content_emits_terminal_error(
+        self, anthropic_client, proxy_process
+    ):
+        RecordingBackend.bodies.clear()
+        RecordingBackend.eof_without_done_stream_once = True
+        events = []
+        try:
+            with pytest.raises(APIStatusError) as excinfo:
+                with anthropic_client.messages.stream(
+                    model=MODEL,
+                    max_tokens=64,
+                    messages=[{"role": "user", "content": "Hi"}],
+                ) as stream:
+                    events.extend(stream)
+        finally:
+            RecordingBackend.eof_without_done_stream_once = False
+
+        error = excinfo.value
+        assert error.body.get("type") == "error", (
+            "error envelope type must be 'error'"
+        )
+        assert error.body.get("error", {}).get("type") == "api_error", (
+            "error type must be 'api_error'"
+        )
+        assert "upstream stream ended without a terminal event" in (
+            error.body.get("error", {}).get("message", "")
+        ), "error message should indicate the missing terminal event"
+
+        # The stream delivered partial content before the truncation error.
+        assert any(
+            getattr(e, "type", None) == "content_block_delta"
+            for e in events
+        ), "stream must deliver a content delta before the terminal error"
+        # The messages/eof-without-done-stream fixture pins the exact
+        # ordered frame list, including exactly one error event.
+
+        proxy = proxy_process.get("proxy")
+        if proxy is not None:
+            assert proxy.poll() is None, (
+                "proxy must stay up after a truncated upstream stream"
+            )
 
 
 DEGRADED_HEADER = "x-degraded-features"

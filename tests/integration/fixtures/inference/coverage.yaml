@@ -175,6 +175,24 @@ features:
         status: live_covered
       vllm:
         status: live_covered
+  - id: messages.streaming.terminal_empty_response
+    scopes:
+      - messages_to_chat_completions
+    status: synthetic_only
+    scenarios:
+      - messages/empty-stream-response
+    providers:
+      synthetic:
+        status: synthetic_only
+  - id: messages.streaming.terminal_eof_without_done
+    scopes:
+      - messages_to_chat_completions
+    status: synthetic_only
+    scenarios:
+      - messages/eof-without-done-stream
+    providers:
+      synthetic:
+        status: synthetic_only
   - id: messages.streaming.usage_first_chunk
     scopes:
       - messages_to_chat_completions

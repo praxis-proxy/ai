@@ -298,14 +298,21 @@ surfaces:
           false. stream_options without stream:true is rejected 400.
         evidence: apis/src/anthropic/messages_to_chat_completions/request.rs:1319-1337; apis/src/anthropic/messages_to_chat_completions/request.rs:508-517
       streaming-terminal-events:
-        status: dropped
+        status: translated-lossy
         note: >-
-          Terminal events are emitted only from the [DONE] branch. If the
-          upstream stream ends without the sentinel, no message_delta and no
-          message_stop are sent — a truncated response reported as success.
-          Anthropic's documented `ping` keep-alive is never emitted either.
-        blocker: https://github.com/praxis-proxy/ai/issues/2044
-        evidence: apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:539-541; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:965-982; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:344-372
+          A stream that ends with the [DONE] sentinel emits the normal
+          content_block_stop / message_delta / message_stop terminal
+          sequence, provided no prior terminal error was emitted and
+          the stream has not already been marked failed. Any open
+          content blocks are closed before the terminal events. A
+          stream that closes without [DONE] emits a terminal Anthropic
+          error event. An upstream Content-Length: 0 response is
+          rejected 502 in on_response before the body phase. Lossy:
+          Anthropic's documented ping keep-alive is not emitted because
+          the filter is a synchronous chunk-by-chunk transform with no
+          independent timer, and the upstream Chat Completions protocol
+          has no ping concept to forward.
+        evidence: apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:153-159; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:248-261; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1124-1145; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1445-1457
       upstream-error-midstream:
         status: dropped
         note: >-
@@ -314,7 +321,7 @@ surfaces:
           client sees a short clean completion for a failed generation. Only
           non-JSON and non-object data fails the stream.
         blocker: https://github.com/praxis-proxy/ai/issues/2045
-        evidence: apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:559-575; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:583-645
+        evidence: apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:687-704; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:711-752
       content-filter-signal:
         status: translated-lossy
         note: >-
@@ -323,7 +330,7 @@ surfaces:
           streaming emits a terminal Anthropic error and suppresses subsequent
           deltas and message_stop. It does not silently map the outcome to
           end_turn.
-        evidence: apis/src/anthropic/messages_to_chat_completions/response.rs:123-126; apis/src/anthropic/messages_to_chat_completions/mod.rs:408-419; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:624-645; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1323-1365
+        evidence: apis/src/anthropic/messages_to_chat_completions/response.rs:123-126; apis/src/anthropic/messages_to_chat_completions/mod.rs:408-419; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:755-777
       usage-accounting:
         status: translated-lossy
         note: >-
@@ -337,27 +344,33 @@ surfaces:
           on every chunk including the first), message_start reports 0
           because the pinned Anthropic schema requires non-nullable integer
           token counts.
-        evidence: apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:679-689; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:746-764; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1166-1172
+        evidence: apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:779-798; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1189-1206; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1208-1224
       cache-accounting:
         status: translated-lossy
         note: >-
           cache_read_input_tokens maps correctly; cache_creation_input_tokens
           is hardcoded null because Chat Completions has no cache-write
           counter, so cache-write billing is invisible.
-        evidence: apis/src/anthropic/wire.rs:200-214; apis/src/anthropic/messages_to_chat_completions/response.rs:285-309; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1022-1042
+        evidence: apis/src/anthropic/wire.rs:200-214; apis/src/anthropic/messages_to_chat_completions/response.rs:285-309; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1185-1196
       reasoning-content:
         status: translated-lossy
         note: >-
           Upstream message reasoning (the vLLM `reasoning` field, falling back
           to the deprecated `reasoning_content` alias) is surfaced as a leading
           Anthropic thinking block on both the finite and the streaming path,
-          so billed reasoning output stays visible. The translated block has an
-          empty signature, which the native Anthropic API rejects. On a translated
-          route, replay maps unsigned assistant thinking to Chat `reasoning`
-          without requiring an opt-in. The finite path rejects
-          non-string reasoning and non-null `refusal` fields with a 500. A non-null
-          streaming `delta.refusal` emits a terminal Anthropic error.
-        evidence: apis/src/anthropic/messages_to_chat_completions/request.rs:991-995; apis/src/anthropic/messages_to_chat_completions/request.rs:1526-1548; apis/src/anthropic/messages_to_chat_completions/request.rs:1674-1702; apis/src/anthropic/messages_to_chat_completions/response.rs:110-121; apis/src/anthropic/messages_to_chat_completions/response.rs:186-209; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:806-830; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1160-1240
+          so billed reasoning output no longer vanishes. Lossy because the
+          Chat Completions protocol carries no Anthropic signature: the
+          translated block's signature is empty and cannot be replayed to a
+          native Anthropic API. However, inbound assistant turns containing
+          unsigned thinking blocks (empty signature) are accepted by the
+          request translator and converted back to Chat Completions reasoning
+          without requiring extended_thinking opt-in, preserving multi-turn
+          reasoning continuity through the proxy. A non-string reasoning
+          field is rejected on the finite path. A non-null finite `refusal`
+          is read and refused (the upstream success is rejected with 500); a
+          non-null streaming delta.refusal emits a terminal Anthropic error
+          instead of being silently dropped.
+        evidence: apis/src/anthropic/messages_to_chat_completions/response.rs:110-121; apis/src/anthropic/messages_to_chat_completions/response.rs:186-209; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:914-927; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1299-1357
       request-reasoning-cache-controls:
         status: rejected
         note: >-
@@ -375,7 +388,7 @@ surfaces:
           A genuine stop-sequence stop is reported as end_turn with
           stop_sequence null whenever the backend does not surface the matched
           string (vLLM's choice.stop_reason is consulted on both paths).
-        evidence: apis/src/anthropic/messages_to_chat_completions/response.rs:247-272; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:609-615
+        evidence: apis/src/anthropic/messages_to_chat_completions/response.rs:247-272; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:735-747
       sampling-params:
         status: translated-lossy
         note: >-
