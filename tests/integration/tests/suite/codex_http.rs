@@ -41,13 +41,15 @@ use nix::{
     unistd::Pid,
 };
 use praxis_test_utils::{
-    CapturedHttpRequest, HttpBackendEvent, HttpServerAction, McpMockConfig, McpToolFixture, build_pipeline,
-    example_config_path, free_port, http_send, parse_body, parse_status, patch_yaml, start_mcp_mock_server_with_config,
-    start_proxy, start_scripted_http_backend, start_scripted_http_backend_turns, start_uri_echo_backend,
+    CapturedHttpRequest, HttpBackendEvent, HttpServerAction, build_pipeline, example_config_path, free_port, http_send,
+    parse_body, parse_status, patch_yaml, start_proxy, start_scripted_http_backend, start_scripted_http_backend_turns,
+    start_uri_echo_backend,
 };
+#[cfg(feature = "store-sqlite")]
+use praxis_test_utils::{McpMockConfig, McpToolFixture, start_mcp_mock_server_with_config};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-use super::harness::{CODEX_PINNED_VERSION, CodexCompactionWorkspace, TempWorkspace};
+use super::harness::{CODEX_PINNED_VERSION, CodexCompactionWorkspace, TempWorkspace, child_path};
 
 // -----------------------------------------------------------------------------
 // Constants
@@ -115,19 +117,26 @@ const TOOL_ITEM_TYPES: &[&str] = &["command_execution", "file_change", "mcp_tool
 ///
 /// Nothing else in the run can produce it, so finding it at the backend and in
 /// the client's final answer proves the MCP result traversed the whole loop.
+#[cfg(feature = "store-sqlite")]
 const CODEX_MCP_MARKER: &str = "CODEX_MCP_ROUNDTRIP_9f3c1a7e";
 /// Developer-configured MCP server name the pinned client declares.
+#[cfg(feature = "store-sqlite")]
 const CODEX_MCP_SERVER: &str = "praxis_probe";
 /// The tool the local mock MCP server advertises.
+#[cfg(feature = "store-sqlite")]
 const CODEX_MCP_TOOL: &str = "ping";
 /// Fixed private function name `openai_client_tool_compat` lowers a
 /// client-executed `tool_search` to.
+#[cfg(feature = "store-sqlite")]
 const CODEX_TOOL_SEARCH_FUNCTION: &str = "tool_search";
 /// Correlating `call_id` for the scripted `tool_search` turn.
+#[cfg(feature = "store-sqlite")]
 const CODEX_MCP_SEARCH_CALL_ID: &str = "call_search_1";
 /// Correlating `call_id` for the scripted lowered MCP tool call.
+#[cfg(feature = "store-sqlite")]
 const CODEX_MCP_TOOL_CALL_ID: &str = "call_mcp_1";
 /// Query argument the scripted backend sends to the MCP tool.
+#[cfg(feature = "store-sqlite")]
 const CODEX_MCP_QUERY_ARG: &str = "marker";
 /// Flat private function name `openai_client_tool_compat` derives for the
 /// discovered `mcp__{server}` namespace member.
@@ -135,6 +144,7 @@ const CODEX_MCP_QUERY_ARG: &str = "marker";
 /// The hashed branch is the documented outcome for a Codex MCP namespace: the
 /// namespace embeds the `__` flattening delimiter, so the verbatim name would
 /// re-split ambiguously.
+#[cfg(feature = "store-sqlite")]
 const CODEX_MCP_LOWERED_FUNCTION: &str = "agentic_ns__mcp__praxis_probe__ping___9f13413658d81e67";
 
 // -----------------------------------------------------------------------------
@@ -334,6 +344,7 @@ async fn pinned_codex_completes_chat_backend_coding_workflow_over_http() {
 /// The backend is scripted and the MCP server is local, so no model or external
 /// network is involved. Real OpenShell container execution is not covered here
 /// and is tracked separately.
+#[cfg(feature = "store-sqlite")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pinned_codex_completes_developer_mcp_tool_round_trip_over_http() {
     let Some(codex_bin) = std::env::var_os("PRAXIS_TEST_CODEX_BIN") else {
@@ -1621,25 +1632,6 @@ fn env_is_truthy(name: &str) -> bool {
         .unwrap_or(false)
 }
 
-#[test]
-fn child_path_keeps_the_executable_directory_reachable() {
-    assert_eq!(
-        child_path(OsStr::new("/home/tester/.nvm/versions/node/v24/bin/codex")),
-        OsString::from("/home/tester/.nvm/versions/node/v24/bin:/usr/bin:/bin:/usr/local/bin"),
-        "a launcher must find its interpreter beside itself"
-    );
-    assert_eq!(
-        child_path(OsStr::new("codex")),
-        OsString::from("/usr/bin:/bin:/usr/local/bin"),
-        "a bare executable name contributes no directory"
-    );
-    assert_eq!(
-        child_path(OsStr::new("/usr/bin/codex")),
-        OsString::from("/usr/bin:/bin:/usr/local/bin"),
-        "a standard system directory is not duplicated"
-    );
-}
-
 /// Prove the configured child namespace has no default or public route.
 fn verify_egress_isolation(namespace: &str) {
     let routes = std::process::Command::new(resolve_ip_binary())
@@ -2681,6 +2673,7 @@ fn assert_openresponses_response_resource(resource: &serde_json::Value) {
 /// Each supplied item event gets a generated `type` and `sequence_number`, the
 /// turn opens with `response.created`, and it closes with `response.completed`
 /// carrying `output`.
+#[cfg(feature = "store-sqlite")]
 fn developer_mcp_sse_turn(
     item_events: Vec<(&'static str, serde_json::Value)>,
     output: Vec<serde_json::Value>,
@@ -2734,6 +2727,7 @@ fn developer_mcp_sse_turn(
 /// lowered MCP member function (restored to a namespaced `function_call`), and
 /// the remaining turns answer with the marker. The answer turn repeats so a
 /// client retry never exhausts the script.
+#[cfg(feature = "store-sqlite")]
 #[expect(
     clippy::large_stack_frames,
     reason = "SSE JSON items for one scripted round trip are bounded fixtures"
@@ -2898,6 +2892,7 @@ fn developer_mcp_response_script() -> Vec<HttpServerAction> {
 }
 
 /// Whether an outbound request still declares a rich `namespace` or `tool_search` tool.
+#[cfg(feature = "store-sqlite")]
 fn declares_rich_mcp_or_search_tool(body: &serde_json::Value) -> bool {
     body["tools"].as_array().is_some_and(|tools| {
         tools
@@ -2907,6 +2902,7 @@ fn declares_rich_mcp_or_search_tool(body: &serde_json::Value) -> bool {
 }
 
 /// Whether an outbound request declares the flattened MCP member as a function.
+#[cfg(feature = "store-sqlite")]
 fn declares_lowered_mcp_function(body: &serde_json::Value) -> bool {
     body["tools"].as_array().is_some_and(|tools| {
         tools
@@ -2916,6 +2912,7 @@ fn declares_lowered_mcp_function(body: &serde_json::Value) -> bool {
 }
 
 /// The Responses input items a request carries.
+#[cfg(feature = "store-sqlite")]
 fn codex_input_items(body: &serde_json::Value) -> impl Iterator<Item = &serde_json::Value> {
     body["input"].as_array().into_iter().flatten()
 }
@@ -2926,6 +2923,7 @@ fn codex_input_items(body: &serde_json::Value) -> impl Iterator<Item = &serde_js
 /// The adapter folds a client `tool_search_output` into a `function_call_output`
 /// for the function-only backend, so the discovery is matched on that item's
 /// `call_id` and serialized payload rather than on the client item type.
+#[cfg(feature = "store-sqlite")]
 fn history_carries_mcp_discovery(body: &serde_json::Value, expected_call_id: &str) -> bool {
     let namespace = format!("mcp__{CODEX_MCP_SERVER}");
     codex_input_items(body)
@@ -2935,6 +2933,7 @@ fn history_carries_mcp_discovery(body: &serde_json::Value, expected_call_id: &st
 
 /// Whether a request's history carries the MCP call as its lowered function for
 /// `expected_call_id`.
+#[cfg(feature = "store-sqlite")]
 fn history_carries_lowered_mcp_call(body: &serde_json::Value, expected_call_id: &str) -> bool {
     codex_input_items(body).any(|item| {
         item["type"] == "function_call"
@@ -2948,6 +2947,7 @@ fn history_carries_lowered_mcp_call(body: &serde_json::Value, expected_call_id: 
 ///
 /// The client posts a plain `function_call_output` here, and its `output` is
 /// either a string or an array of content parts, so both shapes are inspected.
+#[cfg(feature = "store-sqlite")]
 fn history_carries_mcp_result(body: &serde_json::Value, expected_call_id: &str) -> bool {
     codex_input_items(body)
         .filter(|item| item["type"] == "function_call_output" && item["call_id"].as_str() == Some(expected_call_id))
@@ -2961,11 +2961,17 @@ fn history_carries_mcp_result(body: &serde_json::Value, expected_call_id: &str) 
 }
 
 /// Assert the client-visible developer MCP lifecycle from `codex exec --json`.
+#[cfg(feature = "store-sqlite")]
 fn assert_developer_mcp_codex_jsonl(stdout: &str) {
     let mut mcp_calls = Vec::new();
     let mut last_message = String::new();
-    for line in stdout.lines() {
+    let mut saw_completed_turn = false;
+    for line in stdout.lines().filter(|line| !line.trim().is_empty()) {
         let event: serde_json::Value = serde_json::from_str(line).expect("Codex --json output should be JSONL");
+        if event["type"] == "turn.completed" {
+            saw_completed_turn = true;
+            continue;
+        }
         if event["type"] != "item.completed" {
             continue;
         }
@@ -2980,6 +2986,7 @@ fn assert_developer_mcp_codex_jsonl(stdout: &str) {
             _ => {},
         }
     }
+    assert!(saw_completed_turn, "Codex should report a completed turn");
     assert_eq!(
         mcp_calls.len(),
         1,
@@ -3118,24 +3125,6 @@ async fn assert_pinned_codex_version(codex_bin: &OsStr) {
         format!("codex-cli {CODEX_PINNED_VERSION}"),
         "acceptance fixture and executable pin must match"
     );
-}
-
-/// Build the child `PATH`: the executable's own directory first, then the base
-/// system directories.
-///
-/// A packaged CLI can be a launcher that resolves its interpreter from the same
-/// directory (a Node-installed `codex` shim is one), so the executable's
-/// directory must stay reachable even though the environment is otherwise clean.
-fn child_path(codex_bin: &OsStr) -> OsString {
-    const BASE_DIRS: &[&str] = &["/usr/bin", "/bin", "/usr/local/bin"];
-    let base = "/usr/bin:/bin:/usr/local/bin";
-    let Some(dir) = Path::new(codex_bin).parent().filter(|dir| !dir.as_os_str().is_empty()) else {
-        return OsString::from(base);
-    };
-    if dir.to_str().is_some_and(|dir| BASE_DIRS.contains(&dir)) {
-        return OsString::from(base);
-    }
-    OsString::from(format!("{}:{base}", dir.display()))
 }
 
 /// Run Codex with isolated configuration, credentials, input, and workspace.

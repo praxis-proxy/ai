@@ -665,14 +665,17 @@ jobs:
           PRAXIS_TEST_CODEX_BIN: ${{ runner.tool_cache }}/codex/${{ env.CODEX_VERSION }}/x86_64-unknown-linux-musl/${{ env.CODEX_BIN }}
         run: |
           test -x "$PRAXIS_TEST_CODEX_BIN"
-          cargo test -p praxis-tests-integration --features openai-all --test suite --no-run
-          # Fail if feature gates or renamed selectors remove either acceptance case.
-          cargo test -p praxis-tests-integration --features openai-all --test suite \
+          cargo test -p praxis-tests-integration --features openai-all,store-sqlite --test suite --no-run
+          # Fail if feature gates or renamed selectors remove any acceptance case.
+          cargo test -p praxis-tests-integration --features openai-all,store-sqlite --test suite \
             codex_http::pinned_codex_completes_chat_backend_coding_workflow_over_http -- --list --exact \
             | grep -Fx "codex_http::pinned_codex_completes_chat_backend_coding_workflow_over_http: test"
-          cargo test -p praxis-tests-integration --features openai-all --test suite \
+          cargo test -p praxis-tests-integration --features openai-all,store-sqlite --test suite \
             codex_http::pinned_codex_uses_responses_http_through_full_flow -- --list --exact \
             | grep -Fx "codex_http::pinned_codex_uses_responses_http_through_full_flow: test"
+          cargo test -p praxis-tests-integration --features openai-all,store-sqlite --test suite \
+            codex_http::pinned_codex_completes_developer_mcp_tool_round_trip_over_http -- --list --exact \
+            | grep -Fx "codex_http::pinned_codex_completes_developer_mcp_tool_round_trip_over_http: test"
 
       - name: Run pinned Codex HTTP acceptance test without external network access
         env:
@@ -714,14 +717,18 @@ jobs:
                 PATH="$runner_path" \
                 PRAXIS_TEST_CODEX_BIN="$codex_bin" \
                 bash -ceuo pipefail "
-                  cargo test --offline -p praxis-tests-integration --features openai-all --test suite \
+                  cargo test --offline -p praxis-tests-integration --features openai-all,store-sqlite --test suite \
                     codex_http::pinned_codex_completes_chat_backend_coding_workflow_over_http -- --exact \
                     | tee target/codex-http-chat.log
                   grep -F \"test result: ok. 1 passed; 0 failed; 0 ignored;\" target/codex-http-chat.log
-                  cargo test --offline -p praxis-tests-integration --features openai-all --test suite \
+                  cargo test --offline -p praxis-tests-integration --features openai-all,store-sqlite --test suite \
                     codex_http::pinned_codex_uses_responses_http_through_full_flow -- --exact \
                     | tee target/codex-http-responses.log
                   grep -F \"test result: ok. 1 passed; 0 failed; 0 ignored;\" target/codex-http-responses.log
+                  cargo test --offline -p praxis-tests-integration --features openai-all,store-sqlite --test suite \
+                    codex_http::pinned_codex_completes_developer_mcp_tool_round_trip_over_http -- --exact \
+                    | tee target/codex-http-developer-mcp.log
+                  grep -F \"test result: ok. 1 passed; 0 failed; 0 ignored;\" target/codex-http-developer-mcp.log
                 "
           ' bash \
             "$runner_uid" \
