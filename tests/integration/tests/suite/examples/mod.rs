@@ -86,6 +86,7 @@ mod llmisvc_model_provider_resolver;
 mod mcp_broker;
 #[cfg(all(feature = "openai-agentic-loop", feature = "openai-mcp-tools"))]
 mod mcp_kuadrant_gateway;
+pub(super) mod model_selection;
 mod model_to_header;
 mod model_to_header_body_limits;
 mod model_to_header_trust_existing;

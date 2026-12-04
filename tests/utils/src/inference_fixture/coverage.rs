@@ -1211,6 +1211,7 @@ mod tests {
         assert_eq!(
             manifest.scope,
             vec![
+                "model_selection",
                 "chat_completions_to_bedrock_converse",
                 "messages_to_chat_completions",
                 "messages_native_passthrough",
@@ -1232,6 +1233,7 @@ mod tests {
                 .map(|feature| feature.scopes.iter().map(String::as_str).collect::<Vec<_>>())
                 .collect::<Vec<_>>(),
             vec![
+                vec!["model_selection"],
                 vec!["chat_completions_to_bedrock_converse"],
                 vec!["chat_completions_to_bedrock_converse"],
                 vec!["chat_completions_to_bedrock_converse"],
@@ -1357,6 +1359,7 @@ mod tests {
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
                 CoverageStatus::LiveCovered,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
@@ -1465,9 +1468,9 @@ mod tests {
                 CoverageStatus::SyntheticOnly,
             ]
         );
-        assert_eq!(report.features_total, 111, "manifest feature inventory count");
-        assert_eq!(report.scenarios_total, 85, "manifest scenario inventory count");
-        assert_eq!(report.recordings_total, 90, "manifest recording inventory count");
+        assert_eq!(report.features_total, 112, "manifest feature inventory count");
+        assert_eq!(report.scenarios_total, 86, "manifest scenario inventory count");
+        assert_eq!(report.recordings_total, 91, "manifest recording inventory count");
         assert_eq!(
             scenarios.keys().collect::<Vec<_>>(),
             vec![
@@ -1550,6 +1553,7 @@ mod tests {
                 "responses/native-tool-call",
                 "responses/object-document-input",
                 "responses/responses-to-chat-completions-reasoning-agentic",
+                "routing/respect-client",
                 "vertex/anthropic-wire-translation",
                 "vertex/bounded-stream-limits",
                 "vertex/cached-usage",
@@ -1558,7 +1562,7 @@ mod tests {
                 "vertex/thought-usage",
             ]
         );
-        assert_eq!(manifest.features.len(), 111, "manifest must declare every feature");
+        assert_eq!(manifest.features.len(), 112, "manifest must declare every feature");
         assert_eq!(manifest.version, 1);
         assert_eq!(
             manifest
@@ -1567,6 +1571,10 @@ mod tests {
                 .map(|feature| (&feature.id, &feature.scenarios))
                 .collect::<Vec<_>>(),
             vec![
+                (
+                    &"model_selection.respect_client".to_owned(),
+                    &vec!["routing/respect-client".to_owned()]
+                ),
                 (
                     &"bedrock.converse.request.text".to_owned(),
                     &vec!["bedrock/basic-nonstream".to_owned()]

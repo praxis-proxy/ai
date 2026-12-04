@@ -1,5 +1,6 @@
 version: 1
 scope:
+  - model_selection
   - chat_completions_to_bedrock_converse
   - messages_to_chat_completions
   - messages_native_passthrough
@@ -13,6 +14,15 @@ scope:
   - anthropic_messages_to_vertexai_anthropic
   - openai_chat_completions_to_anthropic_messages
 features:
+  - id: model_selection.respect_client
+    scopes:
+      - model_selection
+    status: synthetic_only
+    scenarios:
+      - routing/respect-client
+    providers:
+      synthetic:
+        status: synthetic_only
   - id: bedrock.converse.request.text
     scopes:
       - chat_completions_to_bedrock_converse

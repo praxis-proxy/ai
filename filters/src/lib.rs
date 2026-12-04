@@ -49,7 +49,10 @@ pub use callout::HttpCalloutFilter;
 pub use gcp::GcpAdcFilter;
 pub use guardrails::AiGuardrailsFilter;
 pub use identity_guard::IdentityHeaderGuardFilter;
-pub use inference::{LlmisvcModelProviderResolverFilter, ModelToHeaderFilter, ModelToProviderFilter};
+pub use inference::{
+    LlmisvcModelProviderResolverFilter, ModelSelectionFilter, ModelToHeaderFilter, ModelToProviderFilter,
+    SemanticModelSelector,
+};
 pub use inflight::InFlightRegistry;
 #[cfg(feature = "inflight-tracker-filter")]
 pub use inflight::InFlightTrackerFilter;
@@ -123,6 +126,8 @@ pub(crate) mod test_utils {
             branch_iterations: std::collections::HashMap::new(),
             grpc_completion: None,
             client_addr: None,
+            client_socket_addr: None,
+            local_socket_addr: None,
             cluster: None,
             current_filter_id: None,
             downstream_tls: false,

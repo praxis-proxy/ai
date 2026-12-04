@@ -2496,6 +2496,8 @@ fn make_ctx(req: &praxis_filter::Request) -> HttpFilterContext<'_> {
         branch_iterations: HashMap::new(),
         grpc_completion: None,
         client_addr: None,
+        client_socket_addr: None,
+        local_socket_addr: None,
         cluster: None,
         current_filter_id: None,
         downstream_tls: false,
