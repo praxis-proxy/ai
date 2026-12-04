@@ -61,12 +61,12 @@ use crate::{
 ///   tenant_id: development
 /// - filter: openai_files
 ///   catalog:
-///     backend: postgres
-///     database_url: "${DATABASE_URL}"
-///     files_table: openai_files # optional, default openai_files
-///     tenant_quota_bytes: 10737418240
-///     # optional: pool, ssl_mode, ssl_root_cert, ssl_client_cert, ssl_client_key,
-///     #           require_certificate_authentication, allow_private_database_url
+///     postgres:
+///       database_url: "${DATABASE_URL}"
+///       files_table: openai_files # optional, default openai_files
+///       tenant_quota_bytes: 10737418240
+///       # optional: pool, ssl_mode, ssl_root_cert, ssl_client_cert, ssl_client_key,
+///       #           require_certificate_authentication, allow_private_database_url
 /// ```
 #[derive(Default)]
 pub struct OpenaiFilesFilter;

@@ -428,7 +428,7 @@ fn conversations_store_ref(filter_config: &serde_yaml::Value) -> Result<StoreRef
     })
 }
 
-/// Build the file catalog ref; `catalog.backend` selects the factory id.
+/// Build the file catalog ref; the `catalog` backend key selects the factory id.
 #[cfg(feature = "openai-files")]
 fn files_store_ref(filter_config: &serde_yaml::Value) -> Result<StoreRef, FilterError> {
     Ok(StoreRef {
@@ -1242,7 +1242,7 @@ mod tests {
     }
 
     #[cfg(feature = "openai-files")]
-    const FILES_FILTER: &str = "- filter: openai_files\n  catalog:\n    backend: postgres\n    database_url: postgres://u:p@127.0.0.1/db\n    tenant_quota_bytes: 1024\n";
+    const FILES_FILTER: &str = "- filter: openai_files\n  catalog:\n    postgres:\n      database_url: postgres://u:p@127.0.0.1/db\n      tenant_quota_bytes: 1024\n";
 
     #[cfg(feature = "openai-files")]
     fn chain(yaml: &str) -> Vec<FilterEntry> {
@@ -1274,7 +1274,7 @@ mod tests {
     #[test]
     fn discovers_files_filter_in_nested_branch_chain() {
         let main = chain(
-            "- filter: iterative_request_router\n  steps:\n    - filters:\n        - filter: openai_files\n          catalog:\n            backend: postgres\n            database_url: postgres://u:p@127.0.0.1/db\n            tenant_quota_bytes: 1\n",
+            "- filter: iterative_request_router\n  steps:\n    - filters:\n        - filter: openai_files\n          catalog:\n            postgres:\n              database_url: postgres://u:p@127.0.0.1/db\n              tenant_quota_bytes: 1\n",
         );
         let named = chain(FILES_FILTER);
         let chains = HashMap::from([("main", main.as_slice()), ("named", named.as_slice())]);
@@ -1285,7 +1285,7 @@ mod tests {
     #[cfg(feature = "openai-files")]
     #[test]
     fn invalid_files_config_is_strict_error_and_permissive_skip() {
-        let filters = chain("- filter: openai_files\n  catalog:\n    backend: postgres\n    bogus: 1\n");
+        let filters = chain("- filter: openai_files\n  catalog:\n    postgres:\n      bogus: 1\n");
         let chains = HashMap::from([("main", filters.as_slice())]);
         let roots = ["main".to_owned()];
         assert!(discover_store_refs(&roots, &chains).is_err());
