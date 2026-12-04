@@ -4579,10 +4579,11 @@ filter_chains:
         fn effective_key(&self, config: &serde_json::Value) -> Result<EffectiveConfigKey, BackendError> {
             let field = |name| config.get(name).map_or_else(String::new, serde_json::Value::to_string);
             Ok(EffectiveConfigKey::new(format!(
-                "{}|{}|{}",
+                "{}|{}|{}|{}",
                 field("database_url"),
                 field("files_table"),
                 field("tenant_quota_bytes"),
+                field("store_id"),
             )))
         }
 
@@ -4627,6 +4628,15 @@ filter_chains:
             database_url: "postgresql://user:password@8.8.8.8/store"
             files_table: {table}
             tenant_quota_bytes: 1000
+        store:
+          backend: s3
+          cluster: s3
+          bucket: praxis-files
+          region: us-east-1
+          multipart_lifecycle_configured: true
+          credentials:
+            access_key_id: {{ value: AKIA }}
+            secret_access_key: {{ value: SECRET }}
 "#
         ))
         .expect("files config")
@@ -4812,6 +4822,15 @@ filter_chains:
             database_url: "postgresql://user:password@8.8.8.8/store"
             files_table: responses
             tenant_quota_bytes: 1000
+        store:
+          backend: s3
+          cluster: s3
+          bucket: praxis-files
+          region: us-east-1
+          multipart_lifecycle_configured: true
+          credentials:
+            access_key_id: { value: AKIA }
+            secret_access_key: { value: SECRET }
 "#,
         )
         .expect("colliding config");

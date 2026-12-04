@@ -597,7 +597,7 @@ mod postgres_files_factory {
 
     use super::{BACKEND_INITIALIZATION_TIMEOUT, BackendError, permanent, transient};
     use crate::{
-        PgTlsConfig, PostgresFileCatalog,
+        PgTlsConfig, PostgresFileCatalog, StoreBindingMismatch,
         postgres_files::{
             retry::{PgBackendError, PgFailure},
             schema,
@@ -614,6 +614,9 @@ mod postgres_files_factory {
         files_table: String,
         /// Per-tenant byte quota.
         tenant_quota_bytes: u64,
+        /// Identity of the byte store (bucket and prefix) this catalog serves,
+        /// bound in the catalog on first build.
+        store_id: String,
         /// Optional connection-pool overrides.
         #[serde(default)]
         pool: Option<PoolConfig>,
@@ -658,6 +661,9 @@ mod postgres_files_factory {
                 &self.tls_config(),
             )?;
             schema::validate_files_table(&self.files_table).map_err(|e| BackendError::Config(e.to_string()))?;
+            if self.store_id.is_empty() {
+                return Err(BackendError::Config("store_id must not be empty".to_owned()));
+            }
             if i64::try_from(self.tenant_quota_bytes).is_err() {
                 return Err(BackendError::Config(format!(
                     "tenant_quota_bytes {} exceeds the supported maximum {}",
@@ -698,6 +704,17 @@ mod postgres_files_factory {
         }
     }
 
+    /// A store binding mismatch is a configuration error, not a backend
+    /// failure: retrying cannot help. Names only bucket and prefix identities.
+    fn binding_mismatch(error: &CatalogError) -> Option<BackendError> {
+        match error {
+            CatalogError::Backend(source) => source
+                .downcast_ref::<StoreBindingMismatch>()
+                .map(|mismatch| BackendError::Config(mismatch.to_string())),
+            _ => None,
+        }
+    }
+
     /// Provisions Postgres-backed file catalogs.
     pub(crate) struct PostgresFileCatalogFactory;
 
@@ -717,12 +734,14 @@ mod postgres_files_factory {
         fn effective_key(&self, config: &Value) -> Result<EffectiveConfigKey, BackendError> {
             let cfg = Self::parse(config)?;
             // The quota is held per catalog instance, so a different quota needs
-            // a different instance.
+            // a different instance. The store identity is bound at build, so a
+            // different store needs a fresh build that checks it.
             let key = format!(
-                "postgres_files\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{:?}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}",
+                "postgres_files\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{:?}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}",
                 cfg.database_url.expose_secret(),
                 cfg.files_table,
                 cfg.tenant_quota_bytes,
+                cfg.store_id,
                 cfg.ssl_mode.unwrap_or_default(),
                 cfg.ssl_root_cert.as_ref().map_or("", |s| s.expose_secret()),
                 cfg.ssl_client_cert.as_ref().map_or("", |s| s.expose_secret()),
@@ -760,11 +779,12 @@ mod postgres_files_factory {
                     &tls,
                     cfg.pool.as_ref(),
                     cfg.tenant_quota_bytes,
+                    &cfg.store_id,
                 )),
             )
             .await
             .map_err(|_elapsed| transient(url, "backend initialization timed out after 30 seconds"))?
-            .map_err(|error| classify_initialization_error(url, &error))?;
+            .map_err(|error| binding_mismatch(&error).unwrap_or_else(|| classify_initialization_error(url, &error)))?;
             let catalog = Arc::new(catalog);
             Ok(ProvisionedBackend {
                 retire: Arc::new(CatalogRetire {
@@ -1453,6 +1473,7 @@ mod postgres_tests {
             "database_url": "postgres://svc@93.184.216.34:5432/app",
             "files_table": "openai_files",
             "tenant_quota_bytes": 1024,
+            "store_id": "s3:bucket/files/",
         })
     }
 
@@ -1469,6 +1490,7 @@ mod postgres_tests {
         for (field, value) in [
             ("files_table", json!("other_files")),
             ("tenant_quota_bytes", json!(2048)),
+            ("store_id", json!("s3:other/files/")),
             ("ssl_mode", json!("require")),
             ("ssl_root_cert", json!("/etc/pki/ca.pem")),
             ("require_certificate_authentication", json!(true)),
@@ -1503,6 +1525,16 @@ mod postgres_tests {
     }
 
     #[test]
+    fn files_config_requires_store_id() {
+        let mut config = catalog_config();
+        config.as_object_mut().expect("object").remove("store_id");
+        assert!(matches!(
+            PostgresFileCatalogFactory.validate_config(&config),
+            Err(BackendError::Config(message)) if message.contains("store_id")
+        ));
+    }
+
+    #[test]
     fn files_validate_accepts_a_valid_config() {
         PostgresFileCatalogFactory
             .validate_config(&catalog_config())
@@ -1526,6 +1558,7 @@ mod postgres_tests {
                 "tenant_quota_bytes",
             ),
             (with(catalog_config(), "surprise", json!(1)), "surprise"),
+            (with(catalog_config(), "store_id", json!("")), "store_id"),
         ];
         for (config, needle) in cases {
             match PostgresFileCatalogFactory.validate_config(&config) {
@@ -1599,6 +1632,7 @@ mod postgres_tests {
             "database_url": std::env::var("DATABASE_URL").expect("DATABASE_URL"),
             "files_table": format!("factory_{nanos}"),
             "tenant_quota_bytes": 1024,
+            "store_id": "s3:bucket/files/",
             "ssl_mode": "disable",
             "allow_private_database_url": true,
         });

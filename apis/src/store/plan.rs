@@ -774,10 +774,12 @@ pub fn validate_cross_store_collisions<P: AsRef<[StoreRef]>>(
 }
 
 /// Reject files catalogs that share a table in one namespace but disagree on
-/// the tenant quota.
+/// the tenant quota or the byte store.
 ///
 /// The quota is held per catalog instance, so two instances over one table
-/// with different limits would each enforce their own. This runs across all
+/// with different limits would each enforce their own. One table also serves
+/// one bucket and prefix: the database binding row enforces that at build, and
+/// this check reports it at config time with both listeners in view. This runs across all
 /// plans because [`deduplicate_refs`] only collapses refs inside one listener.
 ///
 /// # Errors
@@ -798,21 +800,35 @@ pub fn validate_files_catalog_conflicts<P: AsRef<[StoreRef]>>(
             continue;
         };
         for second in refs.iter().skip(index + 1) {
-            let same_table = catalog_field(first, "files_table") == catalog_field(second, "files_table");
-            if same_table
-                && catalog_field(first, "tenant_quota_bytes") != catalog_field(second, "tenant_quota_bytes")
+            if catalog_field(first, "files_table") != catalog_field(second, "files_table") {
+                continue;
+            }
+            let conflict = catalog_conflict(first, second);
+            if let Some(what) = conflict
                 && namespace_key(second, factory_for(second, factories)?)?.as_ref() == Some(&namespace)
             {
                 return Err(backend_error(
                     &first.name,
-                    BackendError::Config(
-                        "files catalogs share one files_table but configure different tenant_quota_bytes".to_owned(),
-                    ),
+                    BackendError::Config(format!(
+                        "files catalogs share one files_table but configure a different {what}"
+                    )),
                 ));
             }
         }
     }
     Ok(())
+}
+
+/// Names the first setting two refs to the same files table disagree on, or `None` if they match.
+#[cfg(feature = "openai-files")]
+fn catalog_conflict(first: &StoreRef, second: &StoreRef) -> Option<&'static str> {
+    [
+        ("tenant_quota_bytes", "tenant_quota_bytes"),
+        ("store_id", "store bucket or prefix"),
+    ]
+    .into_iter()
+    .find(|(field, _)| catalog_field(first, field) != catalog_field(second, field))
+    .map(|(_, what)| what)
 }
 
 /// One field of a files ref's config.
@@ -1242,7 +1258,7 @@ mod tests {
     }
 
     #[cfg(feature = "openai-files")]
-    const FILES_FILTER: &str = "- filter: openai_files\n  catalog:\n    postgres:\n      database_url: postgres://u:p@127.0.0.1/db\n      tenant_quota_bytes: 1024\n";
+    const FILES_FILTER: &str = "- filter: openai_files\n  catalog:\n    postgres:\n      database_url: postgres://u:p@127.0.0.1/db\n      tenant_quota_bytes: 1024\n  store:\n    backend: s3\n    cluster: s3\n    bucket: praxis-files\n    prefix: files/\n    region: us-east-1\n    multipart_lifecycle_configured: true\n    credentials:\n      access_key_id: { value: AKIA }\n      secret_access_key: { value: SECRET }\n";
 
     #[cfg(feature = "openai-files")]
     fn chain(yaml: &str) -> Vec<FilterEntry> {
@@ -1274,7 +1290,7 @@ mod tests {
     #[test]
     fn discovers_files_filter_in_nested_branch_chain() {
         let main = chain(
-            "- filter: iterative_request_router\n  steps:\n    - filters:\n        - filter: openai_files\n          catalog:\n            postgres:\n              database_url: postgres://u:p@127.0.0.1/db\n              tenant_quota_bytes: 1\n",
+            "- filter: iterative_request_router\n  steps:\n    - filters:\n        - filter: openai_files\n          catalog:\n            postgres:\n              database_url: postgres://u:p@127.0.0.1/db\n              tenant_quota_bytes: 1\n          store:\n            backend: s3\n            cluster: s3\n            bucket: praxis-files\n            region: us-east-1\n            multipart_lifecycle_configured: true\n            credentials:\n              access_key_id: { value: AKIA }\n              secret_access_key: { value: SECRET }\n",
         );
         let named = chain(FILES_FILTER);
         let chains = HashMap::from([("main", main.as_slice()), ("named", named.as_slice())]);
@@ -1343,7 +1359,12 @@ mod tests {
         StoreRef {
             name: Arc::from(FILE_CATALOG_NAME),
             backend_id: Arc::from(praxis_ai_store::POSTGRES_FILE_CATALOG_BACKEND_ID),
-            config: json!({ "database_url": url, "files_table": table, "tenant_quota_bytes": quota }),
+            config: json!({
+                "database_url": url,
+                "files_table": table,
+                "tenant_quota_bytes": quota,
+                "store_id": "s3:praxis-files/files/",
+            }),
         }
     }
 
@@ -1418,5 +1439,24 @@ mod tests {
             let plans = vec![vec![files_ref("a", "f", 1)], vec![other]];
             validate_files_catalog_conflicts(&plans, &factories).expect("compatible");
         }
+    }
+
+    #[cfg(feature = "openai-files")]
+    #[test]
+    fn files_store_conflict_across_plans_is_rejected() {
+        let factories = files_factories();
+        let mut other = files_ref("a", "f", 1);
+        other.config["store_id"] = json!("s3:other-bucket/files/");
+        let plans = vec![vec![files_ref("a", "f", 1)], vec![other.clone()]];
+        let error = validate_files_catalog_conflicts(&plans, &factories).expect_err("store conflict");
+        assert!(error.to_string().contains("store bucket or prefix"), "{error}");
+        // A different table or database is a different catalog, so its binding is its own.
+        other.config["files_table"] = json!("g");
+        let plans = vec![vec![files_ref("a", "f", 1)], vec![other.clone()]];
+        validate_files_catalog_conflicts(&plans, &factories).expect("other table");
+        other.config["files_table"] = json!("f");
+        other.config["database_url"] = json!("b");
+        let plans = vec![vec![files_ref("a", "f", 1)], vec![other]];
+        validate_files_catalog_conflicts(&plans, &factories).expect("other database");
     }
 }

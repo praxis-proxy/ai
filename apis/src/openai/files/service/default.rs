@@ -201,7 +201,11 @@ mod tests {
                 ssl_mode: Some(SslMode::Disable),
                 ..PgTlsConfig::default()
             };
-            let catalog = Arc::new(PostgresFileCatalog::new(&url, &table, &tls, None, LIMIT).await.unwrap());
+            let catalog = Arc::new(
+                PostgresFileCatalog::new(&url, &table, &tls, None, LIMIT, "s3:b/")
+                    .await
+                    .unwrap(),
+            );
             let pool = PgPool::connect(&url).await.unwrap();
             let store = Arc::new(ObjectStoreFileStore::new(InMemory::new()));
             let service = DefaultFileService::new(

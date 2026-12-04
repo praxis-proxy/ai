@@ -13,6 +13,8 @@ mod schema {
 
     use crate::postgres_files::schema::*;
 
+    const STORE: &str = "s3:bucket/files/";
+
     // ---- unit tests (no database) ----
 
     #[test]
@@ -136,7 +138,7 @@ mod schema {
     async fn concurrent_initialization_succeeds() {
         let pool = pool().await;
         let files = unique_name("files_conc");
-        let results = futures::future::join_all((0..8).map(|_| initialize_files_schema(&pool, &files))).await;
+        let results = futures::future::join_all((0..8).map(|_| initialize_files_schema(&pool, &files, STORE))).await;
         for result in results {
             result.unwrap();
         }
@@ -160,23 +162,23 @@ mod schema {
         let without_key = table.replace(&format!(" CONSTRAINT {} PRIMARY KEY", primary_key(&files)), "");
         assert_ne!(&without_key, table, "the DDL must contain the named primary key");
         exec(&pool, &without_key).await;
-        let err = initialize_files_schema(&pool, &files).await.unwrap_err();
+        let err = initialize_files_schema(&pool, &files, STORE).await.unwrap_err();
         assert!(err.to_string().contains("primary key"), "unexpected error: {err}");
         pool.close().await;
     }
 
     #[tokio::test]
     #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
-    async fn binding_table_is_created_empty_and_initialization_is_idempotent() {
+    async fn first_build_binds_one_row_and_initialization_is_idempotent() {
         let pool = pool().await;
         let files = unique_name("files_bind");
-        initialize_files_schema(&pool, &files).await.unwrap();
-        initialize_files_schema(&pool, &files).await.unwrap();
+        initialize_files_schema(&pool, &files, STORE).await.unwrap();
+        initialize_files_schema(&pool, &files, STORE).await.unwrap();
         let rows: i64 = sqlx::query_scalar(AssertSqlSafe(format!("SELECT count(*) FROM {}", binding_table(&files))))
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert_eq!(rows, 0);
+        assert_eq!(rows, 1);
         pool.close().await;
     }
 
@@ -185,9 +187,9 @@ mod schema {
     async fn existing_v1_schema_gains_binding_table() {
         let pool = pool().await;
         let files = unique_name("files_upgrade");
-        initialize_files_schema(&pool, &files).await.unwrap();
+        initialize_files_schema(&pool, &files, STORE).await.unwrap();
         exec(&pool, &format!("DROP TABLE {}", binding_table(&files))).await;
-        initialize_files_schema(&pool, &files).await.unwrap();
+        initialize_files_schema(&pool, &files, STORE).await.unwrap();
         let rows: i64 = sqlx::query_scalar(AssertSqlSafe(format!("SELECT count(*) FROM {}", binding_table(&files))))
             .fetch_one(&pool)
             .await
@@ -198,17 +200,58 @@ mod schema {
 
     #[tokio::test]
     #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+    async fn different_store_id_is_rejected_and_keeps_the_binding() {
+        let pool = pool().await;
+        let files = unique_name("files_mismatch");
+        initialize_files_schema(&pool, &files, STORE).await.unwrap();
+        let err = initialize_files_schema(&pool, &files, "s3:other/").await.unwrap_err();
+        match err {
+            InitializationError::Binding(m) => {
+                assert_eq!(m.bound, STORE);
+                assert_eq!(m.configured, "s3:other/");
+            },
+            InitializationError::Store(e) => panic!("expected a binding mismatch, got {e}"),
+        }
+        let bound: String =
+            sqlx::query_scalar(AssertSqlSafe(format!("SELECT store_id FROM {}", binding_table(&files))))
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(bound, STORE);
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+    async fn concurrent_first_builds_with_different_ids_have_one_winner() {
+        let pool = pool().await;
+        let files = unique_name("files_race");
+        let ids: Vec<String> = (0..8).map(|i| format!("s3:bucket-{}/", i % 2)).collect();
+        let results = futures::future::join_all(ids.iter().map(|id| initialize_files_schema(&pool, &files, id))).await;
+        let bound: String =
+            sqlx::query_scalar(AssertSqlSafe(format!("SELECT store_id FROM {}", binding_table(&files))))
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        for (id, result) in ids.iter().zip(results) {
+            assert_eq!(result.is_ok(), *id == bound, "{id} vs bound {bound}");
+        }
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
     async fn incompatible_binding_table_is_rejected() {
         let pool = pool().await;
         let files = unique_name("files_badbind");
-        initialize_files_schema(&pool, &files).await.unwrap();
+        initialize_files_schema(&pool, &files, STORE).await.unwrap();
         exec(&pool, &format!("DROP TABLE {}", binding_table(&files))).await;
         exec(
             &pool,
             &format!("CREATE TABLE {} (singleton TEXT, store_id TEXT)", binding_table(&files)),
         )
         .await;
-        let err = initialize_files_schema(&pool, &files).await.unwrap_err();
+        let err = initialize_files_schema(&pool, &files, STORE).await.unwrap_err();
         assert!(
             err.to_string().contains(&binding_table(&files)),
             "unexpected error: {err}"
@@ -221,9 +264,9 @@ mod schema {
     async fn version_mismatch_is_rejected() {
         let pool = pool().await;
         let files = unique_name("files_ver");
-        initialize_files_schema(&pool, &files).await.unwrap();
+        initialize_files_schema(&pool, &files, STORE).await.unwrap();
         exec(&pool, &format!("UPDATE {} SET version = 99", version_table(&files))).await;
-        let err = initialize_files_schema(&pool, &files).await.unwrap_err();
+        let err = initialize_files_schema(&pool, &files, STORE).await.unwrap_err();
         assert!(
             err.to_string().contains("schema version mismatch"),
             "unexpected error: {err}"
@@ -247,9 +290,9 @@ mod schema {
         let store = PostgresResponseStore::new(&url, &responses, &conversations, None, &tls, None, None)
             .await
             .unwrap();
-        initialize_files_schema(&pool, &files).await.unwrap();
+        initialize_files_schema(&pool, &files, STORE).await.unwrap();
         // Re-initializing either side still succeeds.
-        initialize_files_schema(&pool, &files).await.unwrap();
+        initialize_files_schema(&pool, &files, STORE).await.unwrap();
         let again = PostgresResponseStore::new(&url, &responses, &conversations, None, &tls, None, None)
             .await
             .unwrap();
@@ -392,7 +435,7 @@ mod constructor {
     async fn constructor_rejects_limit_above_bigint_without_connecting() {
         // The check precedes the connect, so the unreachable URL is never used.
         let too_big = u64::try_from(i64::MAX).unwrap() + 1;
-        let err = PostgresFileCatalog::new("postgres://unused.invalid/db", "files", &tls(), None, too_big)
+        let err = PostgresFileCatalog::new("postgres://unused.invalid/db", "files", &tls(), None, too_big, "s3:b/")
             .await
             .map(|_| ())
             .unwrap_err();
@@ -412,17 +455,40 @@ mod constructor {
     async fn constructor_creates_schema_and_is_idempotent() {
         let url = std::env::var("DATABASE_URL").unwrap();
         let files = unique_name("catalog_new");
-        let catalog = PostgresFileCatalog::new(&url, &files, &tls(), None, 1024)
+        let catalog = PostgresFileCatalog::new(&url, &files, &tls(), None, 1024, "s3:b/")
             .await
             .unwrap();
         assert_eq!(catalog.files, files);
         assert_eq!(catalog.tenant_limit_bytes, 1024);
         // A second connect over the same table validates instead of creating.
-        let again = PostgresFileCatalog::new(&url, &files, &tls(), None, 1024)
+        let again = PostgresFileCatalog::new(&url, &files, &tls(), None, 1024, "s3:b/")
             .await
             .unwrap();
         catalog.close().await;
         again.close().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+    async fn constructor_reports_a_store_binding_mismatch_as_a_typed_error() {
+        let url = std::env::var("DATABASE_URL").unwrap();
+        let files = unique_name("catalog_bind");
+        PostgresFileCatalog::new(&url, &files, &tls(), None, 1024, "s3:b/")
+            .await
+            .unwrap()
+            .close()
+            .await;
+        let err = PostgresFileCatalog::new(&url, &files, &tls(), None, 1024, "s3:other/")
+            .await
+            .unwrap_err();
+        let CatalogError::Backend(source) = &err else {
+            panic!("expected a backend error, got {err}");
+        };
+        let mismatch = source.downcast_ref::<StoreBindingMismatch>().unwrap();
+        assert_eq!(
+            (mismatch.bound.as_str(), mismatch.configured.as_str()),
+            ("s3:b/", "s3:other/")
+        );
     }
 }
 
@@ -468,7 +534,7 @@ mod operations {
             ssl_mode: Some(SslMode::Disable),
             ..PgTlsConfig::default()
         };
-        PostgresFileCatalog::new(&database_url(), &unique_name("ops"), &tls, None, limit)
+        PostgresFileCatalog::new(&database_url(), &unique_name("ops"), &tls, None, limit, "s3:b/")
             .await
             .unwrap()
     }

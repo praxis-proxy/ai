@@ -33,6 +33,16 @@ Unknown fields are rejected so a misspelled setting fails at pipeline constructi
 | `catalog.postgres.ssl_client_key` | string (secret) | no | Path to the PEM-encoded PKCS#8 private key for `ssl_client_cert`. |
 | `catalog.postgres.require_certificate_authentication` | bool | no | Enforce the certificate-authentication compliance profile. |
 | `catalog.postgres.allow_private_database_url` | bool | no | Allow `PostgreSQL` URLs that target local-sensitive addresses (local development and tests only). |
+| `store` | `s3` | yes | Byte store settings. |
+| `store.cluster` | string | yes | Name of the top-level cluster that carries the S3 endpoint. |
+| `store.bucket` | string | yes | Bucket name. Part of the store identity. |
+| `store.prefix` | string | no | Optional key prefix inside the bucket. Part of the store identity. |
+| `store.region` | string | yes | AWS region used for request signing. |
+| `store.multipart_lifecycle_configured` | bool | no | Operator attestation that the bucket aborts incomplete multipart uploads. Must be `true`. |
+| `store.credentials` | object | yes | Static credentials, each from a shared credential source. |
+| `store.credentials.access_key_id` | CredentialSource | yes | Access key id. |
+| `store.credentials.secret_access_key` | CredentialSource | yes | Secret access key. |
+| `store.credentials.session_token` | CredentialSource | no | Optional session token for temporary credentials. |
 
 ## Example
 
@@ -48,4 +58,15 @@ Unknown fields are rejected so a misspelled setting fails at pipeline constructi
       tenant_quota_bytes: 10737418240
       # optional: pool, ssl_mode, ssl_root_cert, ssl_client_cert, ssl_client_key,
       #           require_certificate_authentication, allow_private_database_url
+  store:
+    backend: s3
+    cluster: s3 # a top-level `clusters:` entry
+    bucket: praxis-files
+    prefix: files/ # optional; with the bucket, identifies the store
+    region: us-east-1
+    multipart_lifecycle_configured: true # required attestation
+    credentials: # each: value | env_var | file
+      access_key_id: { env_var: S3_ACCESS_KEY_ID }
+      secret_access_key: { file: /run/secrets/s3/secret_access_key }
+      session_token: { env_var: S3_SESSION_TOKEN } # optional
 ```

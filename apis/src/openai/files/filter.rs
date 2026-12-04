@@ -67,7 +67,24 @@ use crate::{
 ///       tenant_quota_bytes: 10737418240
 ///       # optional: pool, ssl_mode, ssl_root_cert, ssl_client_cert, ssl_client_key,
 ///       #           require_certificate_authentication, allow_private_database_url
+///   store:
+///     backend: s3
+///     cluster: s3 # a top-level `clusters:` entry
+///     bucket: praxis-files
+///     prefix: files/ # optional; with the bucket, identifies the store
+///     region: us-east-1
+///     multipart_lifecycle_configured: true # required attestation
+///     credentials: # each: value | env_var | file
+///       access_key_id: { env_var: S3_ACCESS_KEY_ID }
+///       secret_access_key: { file: /run/secrets/s3/secret_access_key }
+///       session_token: { env_var: S3_SESSION_TOKEN } # optional
 /// ```
+///
+/// The `store` identity is `s3:{bucket}/{prefix}`. The catalog binds to it on
+/// first start, and a start or reload with a different bucket or prefix against
+/// the same `files_table` fails. The bucket must be unversioned and have a
+/// lifecycle rule that aborts incomplete multipart uploads. The store is not
+/// used yet: uploads and downloads through the proxy are not available.
 #[derive(Default)]
 pub struct OpenaiFilesFilter;
 
