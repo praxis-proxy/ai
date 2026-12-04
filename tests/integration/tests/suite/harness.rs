@@ -13,6 +13,9 @@ use std::{
 
 use tempfile::TempDir;
 
+#[cfg(all(feature = "openai-agentic-loop", feature = "store-sqlite"))]
+pub(crate) mod response_isolation;
+
 /// Pinned version of the Claude Code CLI executable used for E2E acceptance tests.
 ///
 /// Both lanes share it: the CPU lane installs this version from npm and the GPU
