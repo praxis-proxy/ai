@@ -270,12 +270,11 @@ const fn client_error_code(error: &FileServiceError) -> Option<&'static str> {
     reason = "tests"
 )]
 mod tests {
-    use std::{sync::Arc, time::Duration};
+    use std::sync::Arc;
 
     use http::Method;
     use praxis_ai_store::{
-        BackendHandle, CatalogError, CleanupClaim, FileCatalog, FileCompletion, FileListQuery, FileRecord,
-        FileRecordPage, NewFile, StoreRegistry, StoredFile, memory::InMemoryStore,
+        BackendHandle, CatalogError, FileRecord, StoreRegistry, StoredFile, StubCatalog, memory::InMemoryStore,
     };
     use serde_json::{Value, json};
 
@@ -291,9 +290,6 @@ mod tests {
         CatalogDown,
     }
 
-    /// A catalog that answers retrieve, list and delete per [`Outcome`].
-    struct FakeCatalog(Outcome);
-
     fn record() -> FileRecord {
         FileRecord {
             id: "file_1".to_owned(),
@@ -305,79 +301,16 @@ mod tests {
         }
     }
 
-    impl FakeCatalog {
-        /// The catalog failure this outcome stands for, if any.
-        fn failure(&self) -> Result<(), CatalogError> {
-            match self.0 {
-                Outcome::Found | Outcome::Missing => Ok(()),
-                Outcome::InvalidCursor => Err(CatalogError::InvalidCursor),
-                Outcome::CatalogDown => Err(CatalogError::Backend("secret-dsn".into())),
-            }
-        }
-    }
-
-    #[async_trait]
-    impl FileCatalog for FakeCatalog {
-        async fn create_pending(&self, _file: &NewFile) -> Result<u64, CatalogError> {
-            unimplemented!()
-        }
-
-        async fn complete_upload(
-            &self,
-            _owner: &StateOwner,
-            _id: &str,
-            _completion: FileCompletion,
-        ) -> Result<FileRecord, CatalogError> {
-            unimplemented!()
-        }
-
-        async fn fail_upload(&self, _owner: &StateOwner, _id: &str) -> Result<(), CatalogError> {
-            unimplemented!()
-        }
-
-        async fn get_ready(&self, _owner: &StateOwner, _id: &str) -> Result<Option<StoredFile>, CatalogError> {
-            self.failure()?;
-            Ok(matches!(self.0, Outcome::Found).then(|| StoredFile {
+    /// A catalog that answers retrieve, list and delete per [`Outcome`].
+    fn catalog(outcome: Outcome) -> StubCatalog {
+        match outcome {
+            Outcome::Found => StubCatalog::found(StoredFile {
                 record: record(),
                 storage_key: "key".to_owned(),
-            }))
-        }
-
-        async fn list_ready(
-            &self,
-            _owner: &StateOwner,
-            _query: &FileListQuery,
-        ) -> Result<FileRecordPage, CatalogError> {
-            self.failure()?;
-            Ok(FileRecordPage {
-                data: if matches!(self.0, Outcome::Found) {
-                    vec![record()]
-                } else {
-                    Vec::new()
-                },
-                has_more: false,
-            })
-        }
-
-        async fn mark_for_deletion(&self, _owner: &StateOwner, _id: &str) -> Result<bool, CatalogError> {
-            self.failure()?;
-            Ok(matches!(self.0, Outcome::Found))
-        }
-
-        async fn mark_expired_for_deletion(&self, _limit: u32) -> Result<u32, CatalogError> {
-            unimplemented!()
-        }
-
-        async fn fail_abandoned_uploads(&self, _after: Duration, _limit: u32) -> Result<u32, CatalogError> {
-            unimplemented!()
-        }
-
-        async fn claim_cleanup(&self, _lease: Duration, _limit: u32) -> Result<Vec<CleanupClaim>, CatalogError> {
-            unimplemented!()
-        }
-
-        async fn complete_cleanup(&self, _claim: &CleanupClaim) -> Result<bool, CatalogError> {
-            unimplemented!()
+            }),
+            Outcome::Missing => StubCatalog::missing(),
+            Outcome::InvalidCursor => StubCatalog::failing_with(|| CatalogError::InvalidCursor),
+            Outcome::CatalogDown => StubCatalog::failing_with(|| CatalogError::Backend("secret-dsn".into())),
         }
     }
 
@@ -389,7 +322,7 @@ mod tests {
 
     /// A registry holding a files backend whose catalog answers per `outcome`.
     fn registry(outcome: Outcome) -> StoreRegistry {
-        register(BackendHandle::file_catalog(Arc::new(FakeCatalog(outcome))))
+        register(BackendHandle::file_catalog(Arc::new(catalog(outcome))))
     }
 
     /// Run the filter against `registry`; `owned` installs a trusted owner first.
