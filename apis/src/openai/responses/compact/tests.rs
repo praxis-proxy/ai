@@ -2112,7 +2112,7 @@ fn compaction_item_round_trips_through_canonical_replay() {
 }
 
 #[test]
-fn client_owned_custom_tool_items_round_trip_through_canonical_replay() {
+fn client_owned_typed_tool_items_round_trip_through_canonical_replay() {
     // Client-owned typed tool items are preserved for a downstream
     // client-tool-compat adapter to lower, while hosted items stay excluded
     // (#1764, #2048).
@@ -2122,16 +2122,15 @@ fn client_owned_custom_tool_items_round_trip_through_canonical_replay() {
     assert_eq!(canonical_openresponses_replay_item(&call).as_ref(), Some(&call));
     assert_eq!(canonical_openresponses_replay_item(&output).as_ref(), Some(&output));
 
-    let shell =
-        json!({"type": "shell_call", "call_id": "call_sh", "command": ["ls"], "environment": {"type": "local"}});
-    let shell_out = json!({"type": "shell_call_output", "call_id": "call_sh", "output": "file.txt"});
+    let shell = json!({"type": "shell_call", "call_id": "call_sh", "action": {"commands": ["ls"]}, "environment": {"type": "local"}, "id": "sh_1", "status": "completed"});
+    let shell_out = json!({"type": "shell_call_output", "call_id": "call_sh", "output": [{"stdout": "file.txt", "stderr": "", "outcome": {"type": "exit", "exit_code": 0}}]});
     assert_eq!(canonical_openresponses_replay_item(&shell).as_ref(), Some(&shell));
     assert_eq!(
         canonical_openresponses_replay_item(&shell_out).as_ref(),
         Some(&shell_out)
     );
 
-    let search = json!({"type": "tool_search_call", "call_id": "call_ts", "query": "weather", "execution": "client"});
+    let search = json!({"type": "tool_search_call", "call_id": "call_ts", "arguments": {"query": "weather"}, "execution": "client", "id": "tsc_1"});
     let search_out = json!({"type": "tool_search_output", "call_id": "call_ts", "tools": []});
     assert_eq!(canonical_openresponses_replay_item(&search).as_ref(), Some(&search));
     assert_eq!(

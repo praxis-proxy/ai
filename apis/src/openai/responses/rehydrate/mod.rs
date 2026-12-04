@@ -1600,23 +1600,35 @@ pub(super) fn replay_messages_from_stored(stored: &MessageHistory) -> MessageHis
             if is_known_hosted_tool_type(item_type) {
                 trace!(r#type = item_type, "replay: excluding hosted-tool item");
             } else {
-                debug!(r#type = item_type, "replay: excluding unrecognized stored item type");
+                warn!(r#type = item_type, "replay: excluding unrecognized stored item type");
             }
         }
     }
     replay
 }
 
-/// Whether the item type is a hosted-tool output that backends cannot accept as input.
+/// Whether the item type is intentionally excluded from replay because it
+/// cannot appear in request `input` to a Responses backend or is not yet
+/// lowered by the client-tool-compatibility adapter.
+///
+/// See [`super::state::is_client_executed_tool_call`] for the orthogonal
+/// execution-ownership axis. Types not listed here and not in
+/// [`super::is_canonical_openresponses_replay_type`] are treated as
+/// unrecognized and logged at `warn!`.
 fn is_known_hosted_tool_type(item_type: &str) -> bool {
     matches!(
         item_type,
         "web_search_call"
             | "file_search_call"
             | "computer_call"
+            | "computer_call_output"
             | "code_interpreter_call"
             | "image_generation_call"
             | "multi_agent_call"
+            | "local_shell_call"
+            | "local_shell_call_output"
+            | "apply_patch_call"
+            | "apply_patch_call_output"
             | "mcp_call"
             | "mcp_approval_request"
             | "mcp_list_tools"

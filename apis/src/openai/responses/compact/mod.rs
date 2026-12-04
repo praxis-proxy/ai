@@ -1278,7 +1278,7 @@ async fn fetch_response(
             }
             Ok(r)
         },
-        Ok(None) => Err(reject_compact(404, "not_found_error", "response not found")),
+        Ok(None) => Err(reject_compact(404, "invalid_request_error", "response not found")),
         Err(StoreError::PayloadTooLarge) if budget.is_some() => Err(reject_compaction_budget()),
         Err(e) => {
             warn!(error = %e, "failed to fetch response for compact");

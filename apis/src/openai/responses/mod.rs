@@ -699,10 +699,12 @@ fn promote_boolean_results(
 /// `shell_call`/`shell_call_output`, `tool_search_call`/`tool_search_output`)
 /// are preserved even though a function-only `OpenResponses` backend does not
 /// accept them raw: when a client-tool-compatibility adapter is configured it
-/// lowers them to `function_call`/`function_call_output` before they reach the
-/// backend, and dropping them during replay would silently lose prior client-tool
-/// execution context on stored continuations (#1764, #2048). Only items the
-/// configured adapter can lower are kept.
+/// lowers client-executed variants to `function_call`/`function_call_output`
+/// before they reach the backend, and dropping them during replay would silently
+/// lose prior client-tool execution context on stored continuations (#1764,
+/// #2048). Server-owned variants (container `shell_call`, server-executed
+/// `tool_search_call`) pass through unchanged — the backend produced them, so
+/// it accepts them back.
 ///
 /// This is the single source of truth for both replay paths: the rehydrate
 /// shared fast path ([`rehydrate::replay_messages_from_stored`]) and the owning

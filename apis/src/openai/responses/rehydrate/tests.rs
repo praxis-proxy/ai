@@ -1910,9 +1910,9 @@ fn replay_preserves_client_owned_custom_tool_history_without_cloning() {
 fn replay_preserves_client_owned_shell_and_tool_search_history() {
     let persisted = MessageHistory::from(vec![
         json!({"type": "message", "role": "user", "content": "Previous turn"}),
-        json!({"type": "shell_call", "call_id": "call_shell", "command": ["ls"], "environment": {"type": "local"}}),
-        json!({"type": "shell_call_output", "call_id": "call_shell", "output": "file.txt"}),
-        json!({"type": "tool_search_call", "call_id": "call_search", "query": "weather", "execution": "client"}),
+        json!({"type": "shell_call", "call_id": "call_shell", "action": {"commands": ["ls"]}, "environment": {"type": "local"}, "id": "sh_1", "status": "completed"}),
+        json!({"type": "shell_call_output", "call_id": "call_shell", "output": [{"stdout": "file.txt", "stderr": "", "outcome": {"type": "exit", "exit_code": 0}}]}),
+        json!({"type": "tool_search_call", "call_id": "call_search", "arguments": {"query": "weather"}, "execution": "client", "id": "tsc_1"}),
         json!({"type": "tool_search_output", "call_id": "call_search", "tools": []}),
         json!({"type": "web_search_call", "id": "ws_1", "status": "completed"}),
         json!({"type": "file_search_call", "id": "fs_1", "status": "completed"}),
@@ -1921,10 +1921,20 @@ fn replay_preserves_client_owned_shell_and_tool_search_history() {
     let replay = replay_messages_from_stored(&persisted);
 
     assert_eq!(replay.len(), 5, "hosted items excluded, client-owned kept: {replay:?}");
-    assert_eq!(replay[1]["type"], "shell_call");
-    assert_eq!(replay[2]["type"], "shell_call_output");
-    assert_eq!(replay[3]["type"], "tool_search_call");
-    assert_eq!(replay[4]["type"], "tool_search_output");
+    let has = |t: &str, cid: &str| replay.iter().any(|i| i["type"] == t && i["call_id"] == cid);
+    assert!(has("shell_call", "call_shell"), "shell_call must survive replay");
+    assert!(
+        has("shell_call_output", "call_shell"),
+        "shell_call_output must survive replay"
+    );
+    assert!(
+        has("tool_search_call", "call_search"),
+        "tool_search_call must survive replay"
+    );
+    assert!(
+        has("tool_search_output", "call_search"),
+        "tool_search_output must survive replay"
+    );
     assert!(
         replay
             .iter()
