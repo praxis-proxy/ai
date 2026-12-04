@@ -858,11 +858,10 @@ async fn compact_explicit_endpoint_inline_input() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn compact_explicit_endpoint_unknown_previous_response_id() {
     // Referencing a response that was never stored must fail before any
-    // summarization callout, with a not-found error. In the recommended
+    // summarization callout, with a 404 not-found error. In the recommended
     // pipeline `rehydrate` runs ahead of compact and rejects the unknown
-    // `previous_response_id` with a 400 "not found", so that is what the
-    // client sees end-to-end (compact's own 404 arm is only reachable when
-    // rehydrate is absent from the chain).
+    // `previous_response_id` with 404, so that is what the client sees
+    // end-to-end.
     let backend = Backend::fixed(CHAT_COMPLETIONS_RESPONSE)
         .header("content-type", "application/json")
         .start_with_shutdown();
@@ -882,11 +881,11 @@ async fn compact_explicit_endpoint_unknown_previous_response_id() {
 
     assert_eq!(
         parse_status(&raw),
-        400,
-        "unknown previous_response_id should return 400"
+        404,
+        "unknown previous_response_id should return 404"
     );
     assert!(
-        raw.contains("not found"),
+        raw.contains("No response found"),
         "response should explain the id was not found: {raw}"
     );
     drop(proxy);

@@ -734,7 +734,7 @@ fn delete_not_found_rejection(id: &str) -> Rejection {
     responses_error_rejection(
         404,
         "invalid_request_error",
-        &format!("No response found with id: '{id}'."),
+        &format!("No response found with id '{id}'."),
     )
 }
 
