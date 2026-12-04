@@ -9,7 +9,7 @@ import os
 import sys
 
 import pytest
-from openai import NotFoundError, OpenAI
+from openai import BadRequestError, NotFoundError, OpenAI
 
 
 @pytest.fixture(scope="module")
@@ -56,6 +56,16 @@ def test_embedding_batch(client):
         )
     assert batch.usage.prompt_tokens > 0
     assert batch.usage.total_tokens == batch.usage.prompt_tokens
+
+
+def test_embedding_batch_rejects_input_over_model_limit(client):
+    model = os.environ["EMBEDDING_MODEL"]
+    # The qualification server sets max_model_len=512. Token IDs keep the
+    # oversized input independent of tokenization and fit in a small request.
+    with pytest.raises(BadRequestError) as error:
+        client.embeddings.create(model=model, input=[[100], [100] * 513])
+    assert error.value.status_code == 400
+    assert "512" in str(error.value)
 
 
 def test_unknown_embedding_model(client):

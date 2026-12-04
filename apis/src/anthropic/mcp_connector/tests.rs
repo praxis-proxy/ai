@@ -197,12 +197,35 @@ fn config_rejects_invalid_limits_and_headers() {
     }
 }
 
+/// Build a pipeline holding one `anthropic_mcp_connector` entry, so Core
+/// binds its `outbound_chain` as in production.
+fn build_connector_pipeline(entry: &str) -> Result<FilterPipeline, FilterError> {
+    let mut registry = praxis_filter::FilterRegistry::with_builtins();
+    registry
+        .register(
+            FILTER_NAME,
+            praxis_filter::FilterFactory::Http(Arc::new(AnthropicMcpConnectorFilter::from_config)),
+        )
+        .unwrap();
+    let mut entries: Vec<praxis_filter::FilterEntry> = serde_yaml::from_str(entry).unwrap();
+    FilterPipeline::build(&mut entries, &registry)
+}
+
 #[test]
-fn plain_builtin_rejects_outbound_chain() {
+fn core_binds_the_outbound_chain() {
+    let built = build_connector_pipeline(
+        "- filter: anthropic_mcp_connector\n  outbound_chain:\n    name: mcp-egress\n    filters:\n      \
+         - filter: headers\n        request_set:\n          - name: x-probe\n            value: v\n",
+    );
+    assert!(built.is_ok(), "Core binds the chain: {:?}", built.err());
+}
+
+#[test]
+fn filter_alone_rejects_outbound_chain() {
     let Err(error) = AnthropicMcpConnectorFilter::from_config(&yaml("outbound_chain: mcp_out")) else {
-        panic!("outbound_chain needs chain binding");
+        panic!("only Core reads outbound_chain");
     };
-    assert!(error.to_string().contains("chain-binding"), "{error}");
+    assert!(error.to_string().contains("unknown field `outbound_chain`"), "{error}");
 }
 
 #[test]

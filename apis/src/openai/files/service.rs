@@ -7,7 +7,7 @@ mod default;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-pub use default::DefaultFileService;
+pub use default::{DefaultFileService, FileServiceConfigError};
 use praxis_ai_store::{CatalogError, StateOwner};
 
 use super::{FileInfo, FileList, FilePage, FileStream, FileUploadMetadata, store::FileStoreError};
@@ -32,6 +32,12 @@ pub enum FileServiceError {
     /// upload crossed a reservation smaller than the per-file limit.
     #[error("project file storage limit exceeded")]
     QuotaExceeded,
+    /// The upload or its cleanup exceeded its deadline.
+    #[error("file upload timed out")]
+    UploadTimedOut,
+    /// Randomness for the file identifier or byte-store key was unavailable.
+    #[error("could not generate file identifier")]
+    IdGeneration(#[source] openssl::error::ErrorStack),
     /// Reading the incoming HTTP upload body failed.
     #[error("file upload body failed")]
     Stream(#[source] Box<dyn std::error::Error + Send + Sync>),
@@ -89,10 +95,11 @@ pub trait FileUploadSession: Send {
     /// # Errors
     ///
     /// Returns the bound-specific error described above or
-    /// [`FileServiceError::Store`] for a byte-store failure. Body-read failures
-    /// remain [`FileServiceError::Stream`] at the handler boundary. On failure,
-    /// stop the writer and arrange byte deletion while retaining the catalog
-    /// reservation until cleanup is confirmed.
+    /// [`FileServiceError::Store`] for a byte-store failure, or
+    /// [`FileServiceError::UploadTimedOut`] when the upload expires. Body-read
+    /// failures remain [`FileServiceError::Stream`] at the handler boundary.
+    /// On failure, stop the writer and arrange byte deletion while retaining
+    /// the catalog reservation until cleanup is confirmed.
     async fn write_chunk(&mut self, chunk: Bytes) -> Result<(), FileServiceError>;
 
     /// Validate the complete form, finish the byte write, then commit the
@@ -107,9 +114,11 @@ pub trait FileUploadSession: Send {
     /// Returns [`FileServiceError`] for invalid metadata or a failed byte or
     /// catalog operation. On failure, stop the writer where possible and
     /// arrange byte deletion. Retain the reservation until cleanup is
-    /// confirmed. Ambiguous catalog completion must be reconciled before
-    /// marking the pending file failed; a successful retry returns the ready
-    /// file when all completion fields match.
+    /// confirmed. Reconcile an ambiguous catalog completion before marking
+    /// the pending file failed. A successful retry returns the ready file
+    /// when all completion fields match. A timed-out catalog completion gets
+    /// one bounded retry. If it fails, the reaper can reclaim a still-pending
+    /// entry.
     async fn finish(self: Box<Self>, metadata: FileUploadMetadata) -> Result<FileInfo, FileServiceError>;
 
     /// Abandon an upload after a malformed form or body-read error. Stop the
@@ -120,6 +129,8 @@ pub trait FileUploadSession: Send {
     /// # Errors
     ///
     /// Returns [`FileServiceError`] if cleanup cannot be recorded or started.
+    /// The default service returns [`FileServiceError::UploadTimedOut`] when
+    /// pending cleanup reaches its deadline. The reaper can reclaim the entry.
     async fn abort(self: Box<Self>) -> Result<(), FileServiceError>;
 }
 
@@ -157,10 +168,11 @@ pub trait FileService: Send + Sync {
     ///
     /// Returns [`FileServiceError::QuotaExceeded`] if no capacity can be
     /// reserved, or another [`FileServiceError`] for invalid input or a
-    /// catalog or store failure. If opening the store writer fails after the
-    /// pending entry is inserted, mark that entry failed and arrange byte
-    /// deletion; retain its reservation until cleanup is confirmed. The
-    /// returned session owns its state across body callbacks.
+    /// catalog or store failure. If the reservation's outcome is unknown or
+    /// opening the writer fails, attempt to mark the pending entry failed
+    /// within the cleanup deadline. A failed entry retains its reservation
+    /// until cleanup is confirmed. The returned session owns its state across
+    /// body callbacks.
     async fn begin_upload(
         &self,
         owner: &StateOwner,

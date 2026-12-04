@@ -27,10 +27,10 @@ Results with `structuredContent` use a compact JSON object containing both `cont
 | `discovery_timeout_ms` | integer | no | Per-server timeout in milliseconds for `tools/list` calls (default: 5000). Inside an iterative request router, initialize and listing exchanges are capped by the router's remaining deadline. |
 | `max_servers` | integer | no | Maximum number of distinct MCP servers per request. |
 | `max_tools` | integer | no | Maximum number of tools returned by a single MCP server. |
-| `outbound_chain` | string \| object | no | Outbound filter chain shared by eager discovery, deferred discovery, and execution. Accepts an inline chain or a reference to a top-level `filter_chains` entry. A named chain must start with an unconditional `openai_mcp_streaming_selector`. The connector supplies the selector for inline or omitted chains. The transport stages and validates the destination before the exchange. Private upstreams are governed by the global insecure options. |
 | `connectors` | object[] | no | Named connectors mapping connector IDs to server URLs. |
 | `connectors[].id` | string | yes | Connector identifier referenced in requests. |
-| `connectors[].server_url` | string | yes | MCP server URL for this connector. |
+| `connectors[].server_url` | string | no | MCP server URL for this connector. Required unless `broker_path` is set. |
+| `connectors[].broker_path` | string | no | Path of the `mcp` broker in the filter's `outbound_chain` that serves this connector, in place of `server_url`; the broker selects the MCP server. When one connector sets it, every connector must, and the filter must set `require_connector: true`. |
 | `connectors[].tool_policy` | `deny` \| `allow_all` \| `read_only` | no | Operator policy for tools from this connector. Defaults to `deny` and is enforced in protected mode: `allow_all` admits every tool, while `read_only` admits only tools the service affirmatively classifies as read-only. This classification does not itself prevent side effects; enforce write restrictions at the service or with scoped credentials. |
 | `tool_admission` | object | no | Operator metadata-admission policy. Defaults to advisory (unchanged behavior), so existing non-protected deployments are not affected. |
 | `tool_admission.mode` | `advisory` \| `protected` | no | Admission mode (`advisory` default, or `protected`). |
