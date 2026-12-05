@@ -1986,29 +1986,12 @@ mod tests {
         let mut ctx = crate::test_utils::make_filter_context(&parent);
         ctx.client_socket_addr = Some(([192, 0, 2, 1], 51000).into());
         ctx.local_socket_addr = Some(([127, 0, 0, 1], 8080).into());
-        let outcome = client
-            .execute_search(
-                &outbound,
-                CalloutContext::from_filter_context(&ctx),
-                &url,
-                test_get_request(),
-                &shared_key_identity(),
-            )
-            .await;
-        assert!(
-            matches!(outcome, SearchOutcome::Failed),
-            "an outbound filter rejecting the callout must map to Failed: {outcome:?}"
-        );
+        let identity = shared_key_identity();
+        let search = |context| client.execute_search(&outbound, context, &url, test_get_request(), &identity);
+        let outcome = search(CalloutContext::from_filter_context(&ctx)).await;
+        assert!(matches!(outcome, SearchOutcome::Failed));
 
-        let addressless = client
-            .execute_search(
-                &outbound,
-                CalloutContext::for_test(),
-                &url,
-                test_get_request(),
-                &shared_key_identity(),
-            )
-            .await;
+        let addressless = search(CalloutContext::for_test()).await;
         assert!(matches!(addressless, SearchOutcome::Results(hits) if hits.len() == 1));
     }
 
