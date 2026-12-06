@@ -4623,10 +4623,10 @@ filter_chains:
     filters:
       - filter: openai_files
         catalog:
-          backend: postgres
-          database_url: "postgresql://user:password@8.8.8.8/store"
-          files_table: {table}
-          tenant_quota_bytes: 1000
+          postgres:
+            database_url: "postgresql://user:password@8.8.8.8/store"
+            files_table: {table}
+            tenant_quota_bytes: 1000
 "#
         ))
         .expect("files config")
@@ -4808,10 +4808,10 @@ filter_chains:
         conversations_table: conversations
       - filter: openai_files
         catalog:
-          backend: postgres
-          database_url: "postgresql://user:password@8.8.8.8/store"
-          files_table: responses
-          tenant_quota_bytes: 1000
+          postgres:
+            database_url: "postgresql://user:password@8.8.8.8/store"
+            files_table: responses
+            tenant_quota_bytes: 1000
 "#,
         )
         .expect("colliding config");

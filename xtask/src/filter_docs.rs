@@ -2483,6 +2483,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "fixture source and its row assertions stay together"
+    )]
     fn keyed_wrapper_enum_documents_variant_key_and_nested_fields() {
         let source = r#"
             #[derive(Deserialize)]
@@ -2567,7 +2571,7 @@ mod tests {
         let strategy: syn::Type = syn::parse_str("LoadBalancerStrategy").unwrap();
         assert_eq!(
             render_type(&strategy, &items.enums),
-            "`round_robin` \\| `least_connections` \\| `p2c` \\| `consistent_hash`"
+            "`round_robin` \\| `least_connections` \\| `p2c` \\| object"
         );
         let endpoints: syn::Type = syn::parse_str("Vec<Endpoint>").unwrap();
         assert_eq!(render_type(&endpoints, &items.enums), "(string \\| object)[]");
