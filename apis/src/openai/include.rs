@@ -214,14 +214,23 @@ fn remove_unless_included(object: &mut Map<String, Value>, field: &str, included
 /// Keep a required array field present, but empty, unless it was requested.
 fn redact_array_unless_included(object: &mut Map<String, Value>, field: &str, included: bool) {
     if !included {
-        object.insert(field.to_owned(), Value::Array(Vec::new()));
+        overwrite_or_insert(object, field, Value::Array(Vec::new()));
     }
 }
 
 /// Keep a required nullable field present as JSON null unless it was requested.
 fn redact_null_unless_included(object: &mut Map<String, Value>, field: &str, included: bool) {
     if !included {
-        object.insert(field.to_owned(), Value::Null);
+        overwrite_or_insert(object, field, Value::Null);
+    }
+}
+
+/// Overwrite an existing key in place, or insert when the key is missing.
+fn overwrite_or_insert(object: &mut Map<String, Value>, field: &str, value: Value) {
+    if let Some(slot) = object.get_mut(field) {
+        *slot = value;
+    } else {
+        object.insert(field.to_owned(), value);
     }
 }
 

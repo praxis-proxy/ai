@@ -1966,9 +1966,26 @@ async fn item_endpoints_keep_required_fields_on_default_projection() {
     let req = make_request(Method::POST, &format!("/v1/conversations/{conv_id}/items"));
     let mut ctx = conv_ctx(&store, &req);
     drop(filter.on_request(&mut ctx).await.unwrap());
+    let sample_logprob = serde_json::json!({
+        "token": "hello",
+        "logprob": -0.1,
+        "bytes": [104, 101, 108, 108, 111],
+        "top_logprobs": []
+    });
     let body_json = serde_json::json!({
         "items": [
-            {"type": "message", "role": "assistant", "content": "hello"},
+            {
+                "type": "message",
+                "id": "msg_fixture",
+                "status": "completed",
+                "role": "assistant",
+                "content": [{
+                    "type": "output_text",
+                    "text": "hello",
+                    "annotations": [],
+                    "logprobs": [sample_logprob]
+                }]
+            },
             {
                 "type": "code_interpreter_call",
                 "id": "ci_fixture",
@@ -2033,7 +2050,7 @@ async fn item_endpoints_keep_required_fields_on_default_projection() {
                 assert_eq!(
                     value["content"][0]["logprobs"],
                     serde_json::json!([]),
-                    "{endpoint} default message must keep empty logprobs"
+                    "{endpoint} default message must redact logprobs to []"
                 );
             } else {
                 assert_eq!(
@@ -2049,8 +2066,13 @@ async fn item_endpoints_keep_required_fields_on_default_projection() {
         if row["type"] == "message" {
             assert_eq!(
                 included["content"][0]["logprobs"],
-                serde_json::json!([]),
-                "stored assistant message had empty logprobs"
+                serde_json::json!([{
+                    "token": "hello",
+                    "logprob": -0.1,
+                    "bytes": [104, 101, 108, 108, 111],
+                    "top_logprobs": []
+                }]),
+                "include must reveal stored non-empty logprobs"
             );
         } else {
             assert_eq!(
