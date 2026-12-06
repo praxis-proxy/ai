@@ -226,6 +226,8 @@ fn build_listener_pipelines(
         validate_shared_token_quota_pipeline(&entries, &chains, &listener.name)?;
         #[cfg(feature = "llmd-ext-proc")]
         validate_endpoint_picker_runtime(&entries, &chains, &listener.name, config.runtime.work_stealing)?;
+        #[cfg(feature = "llmd-ext-proc")]
+        validate_endpoint_picker_response_order(&entries, &registry, &listener.name)?;
         let mut pipeline = FilterPipeline::build_with_chains(
             &mut entries,
             &registry,
@@ -286,6 +288,41 @@ fn validate_endpoint_picker_runtime(
         .into());
     }
 
+    Ok(())
+}
+
+/// Require Endpoint Picker Protocol `ext_proc` to observe the worker's response.
+///
+/// Response-body hooks run in reverse declaration order, so a filter listed
+/// after `ext_proc` handles each chunk first. EPP accounts for the bytes the
+/// worker sent; one that can rewrite them, such as a protocol translator, must
+/// be listed before `ext_proc`. Branch filters never run body hooks, so only
+/// top-level entries matter.
+#[cfg(feature = "llmd-ext-proc")]
+fn validate_endpoint_picker_response_order(
+    entries: &[FilterEntry],
+    registry: &FilterRegistry,
+    listener_name: &str,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let Some(picker) = entries
+        .iter()
+        .position(|entry| entry.filter_type == "ext_proc" && config_bool(entry, "endpoint_picker_protocol"))
+    else {
+        return Ok(());
+    };
+    for entry in entries.iter().skip(picker + 1) {
+        let praxis_filter::AnyFilter::Http(filter) = registry.create(&entry.filter_type, &entry.config)? else {
+            continue;
+        };
+        if matches!(filter.response_body_access(), praxis_filter::BodyAccess::ReadWrite(_)) {
+            return Err(format!(
+                "listener '{listener_name}': filter '{}' rewrites response bodies and must be listed before \
+                 ext_proc with endpoint_picker_protocol, so EPP observes the worker's response",
+                entry.filter_type
+            )
+            .into());
+        }
+    }
     Ok(())
 }
 
@@ -1024,6 +1061,47 @@ filter_chains:
                 .contains("endpoint_picker_protocol requires runtime.work_stealing: true"),
             "unexpected error: {error}"
         );
+    }
+
+    #[cfg(feature = "llmd-ext-proc")]
+    #[test]
+    fn endpoint_picker_rejects_a_response_rewriter_listed_after_it() {
+        let picker = r#"
+- filter: ext_proc
+  target: "http://127.0.0.1:50051"
+  endpoint_picker_protocol: true
+  processing_mode:
+    request_body_mode: full_duplex_streamed
+    response_header_mode: send
+    response_body_mode: full_duplex_streamed
+"#;
+        let translator = "
+- filter: anthropic_messages_to_chat_completions_stream
+";
+        let selector = "
+- filter: endpoint_selector
+  source_header: x-gateway-destination-endpoint
+";
+        let client = test_client();
+        let registry = crate::build_full_registry(&client);
+        for (order, rejected) in [
+            ([translator, picker, selector], false),
+            ([picker, selector, translator], true),
+            ([picker, translator, selector], true),
+        ] {
+            let entries: Vec<FilterEntry> = serde_yaml::from_str(&order.concat()).expect("entries should parse");
+            let result = validate_endpoint_picker_response_order(&entries, &registry, "inference");
+            assert_eq!(result.is_err(), rejected, "order {order:?}: {result:?}");
+            if let Err(error) = result {
+                assert!(
+                    error.to_string().contains(
+                        "filter 'anthropic_messages_to_chat_completions_stream' rewrites response bodies and must be \
+                         listed before ext_proc"
+                    ),
+                    "unexpected error: {error}"
+                );
+            }
+        }
     }
 
     #[cfg(feature = "token-rate-limit-filter")]

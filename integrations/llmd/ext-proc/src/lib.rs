@@ -211,6 +211,11 @@ struct ExtProcConfig {
     /// Requires `runtime.work_stealing: true`: the response-body reporting
     /// bridge runs asynchronous gRPC work from a synchronous hook and needs
     /// Tokio's multi-thread runtime.
+    ///
+    /// EPP accounts for the response the worker sent. Response-body hooks run
+    /// in reverse filter order, so list any filter that rewrites the response
+    /// body, such as a protocol translator, before `ext_proc`. Praxis AI
+    /// rejects a pipeline that lists one after it.
     #[serde(default)]
     endpoint_picker_protocol: bool,
 

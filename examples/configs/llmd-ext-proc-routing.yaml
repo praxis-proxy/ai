@@ -6,6 +6,11 @@
 # that backend. The same EPP exchange receives response headers and each
 # response body chunk in a bounded request/reply lifecycle.
 # The response-body bridge requires Tokio's multi-thread runtime.
+#
+# EPP must see the response the worker sent. Response-body hooks run in
+# reverse filter order, so a filter that rewrites the response body, such as
+# anthropic_messages_to_chat_completions, goes before ext_proc. Praxis AI
+# rejects a pipeline that lists one after it.
 runtime:
   work_stealing: true
 

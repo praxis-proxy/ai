@@ -244,13 +244,9 @@ fn llmd_ext_proc_routing_example_reports_the_worker_body_when_a_translator_rewri
         free_port(),
         HashMap::from([("127.0.0.1:3001", processor.port())]),
     );
-    // Listed after ext_proc, the translator's response hook runs first: it
-    // buffers the worker's error and replaces it before ext_proc sees the end
-    // of the stream.
-    config.filter_chains[0].filters.insert(
-        3,
-        serde_yaml::from_str("filter: anthropic_messages_to_chat_completions\nmax_body_bytes: 1048576\n")?,
-    );
+    // The buffered translator rewrites the worker's error after ext_proc has
+    // reported it.
+    insert_anthropic_translators(&mut config)?;
     let proxy = start_proxy(&config);
 
     let raw = http_send(
@@ -277,6 +273,206 @@ fn llmd_ext_proc_routing_example_reports_the_worker_body_when_a_translator_rewri
         reported.iter().filter(|(_body, end_of_stream)| *end_of_stream).count(),
         1,
         "EPP should receive one terminal response-body event"
+    );
+    Ok(())
+}
+
+
+/// Insert the Anthropic-to-chat translators where the EPP contract requires
+/// them: before `ext_proc`, so its response hook runs first and EPP sees the
+/// worker's bytes.
+fn insert_anthropic_translators(config: &mut praxis_core::config::Config) -> Result<(), serde_yaml::Error> {
+    let ext_proc = config.filter_chains[0]
+        .filters
+        .iter()
+        .position(|entry| entry.filter_type == "ext_proc")
+        .expect("the example should contain ext_proc");
+    config.filter_chains[0].filters.insert(
+        ext_proc,
+        serde_yaml::from_str(
+            "
+filter: anthropic_messages_to_chat_completions_stream
+response_conditions:
+  - when:
+      headers:
+        content-type: text/event-stream
+",
+        )?,
+    );
+    config.filter_chains[0].filters.insert(
+        ext_proc,
+        serde_yaml::from_str("filter: anthropic_messages_to_chat_completions\nmax_body_bytes: 1048576\n")?,
+    );
+    Ok(())
+}
+
+#[test]
+fn llmd_ext_proc_routing_example_reports_worker_sse_while_the_client_gets_anthropic_events()
+-> Result<(), Box<dyn Error>> {
+    let first_event = concat!(
+        r#"data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"llmd-demo","#,
+        r#""choices":[{"index":0,"delta":{"role":"assistant","content":"Hel"},"finish_reason":null}]}"#,
+        "\n\n"
+    );
+    let rest = concat!(
+        r#"data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"llmd-demo","#,
+        r#""choices":[{"index":0,"delta":{"content":"lo"},"finish_reason":"stop"}]}"#,
+        "\n\n",
+        "data: [DONE]\n\n"
+    );
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    listener.set_nonblocking(true)?;
+    let processor = start_mock_endpoint_picker_processor(&listener.local_addr()?.to_string());
+    let mut config = super::load_example_config(
+        "llmd-ext-proc-routing.yaml",
+        free_port(),
+        HashMap::from([("127.0.0.1:3001", processor.port())]),
+    );
+    insert_anthropic_translators(&mut config)?;
+    let proxy = start_proxy(&config);
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    let raw = runtime.block_on(async {
+        let listener = tokio::net::TcpListener::from_std(listener)?;
+        let (release_worker, wait_for_client) = tokio::sync::oneshot::channel();
+        let worker = async {
+            let (stream, _) = listener.accept().await?;
+            let mut stream = BufReader::new(stream);
+            let mut head = String::new();
+            loop {
+                let mut line = String::new();
+                if stream.read_line(&mut line).await? == 0 {
+                    return Err(io::Error::other("worker request ended before its headers").into());
+                }
+                head.push_str(&line);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let length = parse_header(&head, "content-length")
+                .ok_or_else(|| io::Error::other("worker should receive Content-Length"))?
+                .parse::<usize>()?;
+            let mut request_body = vec![0; length];
+            stream.read_exact(&mut request_body).await?;
+
+            let stream = stream.get_mut();
+            let opening = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\
+                 Connection: close\r\n\r\n{:x}\r\n{first_event}\r\n",
+                first_event.len(),
+            );
+            stream.write_all(opening.as_bytes()).await?;
+            stream.flush().await?;
+            wait_for_client.await?;
+            let closing = format!("{:x}\r\n{rest}\r\n0\r\n\r\n", rest.len());
+            stream.write_all(closing.as_bytes()).await?;
+            stream.shutdown().await?;
+            Ok::<(), Box<dyn Error>>(())
+        };
+
+        let client = async {
+            let request = json_post(
+                "/v1/messages",
+                r#"{"model":"llmd-demo","max_tokens":16,"stream":true,"messages":[{"role":"user","content":"hello"}]}"#,
+            );
+            let mut stream = tokio::net::TcpStream::connect(proxy.addr()).await?;
+            stream.write_all(request.as_bytes()).await?;
+            let mut response = Vec::new();
+            let mut buffer = [0; 1024];
+            while !String::from_utf8_lossy(&response).contains(r#""text":"Hel""#) {
+                let count = stream.read(&mut buffer).await?;
+                assert_ne!(count, 0, "the proxy closed before translating the first worker event");
+                response.extend_from_slice(&buffer[..count]);
+            }
+            let translated_first = String::from_utf8_lossy(&response).into_owned();
+            assert!(
+                translated_first.contains("event: content_block_delta")
+                    && !translated_first.contains("chat.completion.chunk"),
+                "the client should get the first worker event as Anthropic SSE while the worker is paused"
+            );
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while concat_bodies(&processor.response_body_messages()) != first_event.as_bytes() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .map_err(|_elapsed| {
+                io::Error::other(format!(
+                    "EPP must receive the first worker event while the worker is paused, got {:?}",
+                    String::from_utf8_lossy(&concat_bodies(&processor.response_body_messages()))
+                ))
+            })?;
+            release_worker
+                .send(())
+                .map_err(|()| io::Error::other("the worker should wait for the first observations"))?;
+            stream.read_to_end(&mut response).await?;
+            Ok::<String, Box<dyn Error>>(String::from_utf8(response)?)
+        };
+
+        Ok::<String, Box<dyn Error>>(
+            tokio::time::timeout(Duration::from_secs(8), async { tokio::try_join!(worker, client) })
+                .await
+                .map_err(|_elapsed| io::Error::other("the streamed exchange did not finish"))??
+                .1,
+        )
+    })?;
+
+    assert_eq!(parse_status(&raw), 200, "the worker status should pass through");
+    let body = parse_body(&raw);
+    assert!(
+        body.contains("event: message_stop") && !body.contains("[DONE]"),
+        "the client should get a complete Anthropic stream, not worker events"
+    );
+    let reported = processor.response_body_messages();
+    assert_eq!(
+        String::from_utf8_lossy(&concat_bodies(&reported)),
+        format!("{first_event}{rest}"),
+        "EPP must see the worker's SSE byte for byte, including [DONE]"
+    );
+    assert_eq!(
+        reported.iter().filter(|(_body, end_of_stream)| *end_of_stream).count(),
+        1,
+        "EPP should receive one terminal response-body event"
+    );
+    assert_eq!(
+        processor.protocol_error(),
+        None,
+        "the EPP fixture should accept the lifecycle"
+    );
+    Ok(())
+}
+#[test]
+fn llmd_ext_proc_routing_example_rejects_a_response_translator_listed_after_ext_proc() -> Result<(), Box<dyn Error>> {
+    let mut config = super::load_example_config(
+        "llmd-ext-proc-routing.yaml",
+        free_port(),
+        HashMap::from([("127.0.0.1:3001", free_port())]),
+    );
+    let after_ext_proc = config.filter_chains[0]
+        .filters
+        .iter()
+        .position(|entry| entry.filter_type == "ext_proc")
+        .ok_or("the example should contain ext_proc")?
+        + 1;
+    config.filter_chains[0].filters.insert(
+        after_ext_proc,
+        serde_yaml::from_str("filter: anthropic_messages_to_chat_completions_stream\n")?,
+    );
+    let client = praxis_test_utils::test_subrequest_client();
+    let error = praxis_ai::resolve_pipelines(
+        &config,
+        &praxis_ai::build_full_registry(&client),
+        &std::sync::Arc::new(HashMap::new()),
+        &praxis_core::kv::KvStoreRegistry::new(),
+        &praxis_ai::InFlightRegistry::new(),
+        &client,
+    )
+    .err()
+    .ok_or("a translator that would rewrite the worker stream before EPP sees it must be rejected")?;
+    assert!(
+        error
+            .to_string()
+            .contains("must be listed before ext_proc with endpoint_picker_protocol"),
+        "unexpected error: {error}"
     );
     Ok(())
 }
