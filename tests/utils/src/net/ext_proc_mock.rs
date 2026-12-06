@@ -379,6 +379,12 @@ impl EndpointPickerProcessorGuard {
         self.state.bodies.lock().expect("body lock").clone()
     }
 
+    /// The `end_of_stream` flag of the response headers Praxis reported.
+    #[must_use]
+    pub fn response_headers_end_of_stream(&self) -> Option<bool> {
+        *self.state.headers_eos.lock().expect("headers lock")
+    }
+
     /// First protocol mismatch observed by the fixture.
     #[must_use]
     pub fn protocol_error(&self) -> Option<String> {
@@ -391,6 +397,7 @@ struct State {
     streams: Arc<AtomicU32>,
     served: Arc<Mutex<Option<String>>>,
     bodies: Arc<Mutex<Vec<(Vec<u8>, bool)>>>,
+    headers_eos: Arc<Mutex<Option<bool>>>,
     error: Arc<Mutex<Option<String>>>,
 }
 
@@ -400,6 +407,7 @@ impl State {
             streams: Arc::new(AtomicU32::new(0)),
             served: Arc::new(Mutex::new(None)),
             bodies: Arc::new(Mutex::new(Vec::new())),
+            headers_eos: Arc::new(Mutex::new(None)),
             error: Arc::new(Mutex::new(None)),
         }
     }
@@ -460,16 +468,17 @@ impl ExternalProcessor for EndpointPickerProcessor {
             let Some(headers) = next(&mut stream, &state, "response headers").await else {
                 return;
             };
-            if !matches!(headers.request, Some(processing_request::Request::ResponseHeaders(_))) {
+            let Some(processing_request::Request::ResponseHeaders(response_headers)) = &headers.request else {
                 state.fail("expected ResponseHeaders after request processing");
                 return;
-            }
+            };
             let Some(served) = served_endpoint(&headers.metadata_context) else {
                 state.fail("ResponseHeaders did not report the served endpoint in envoy.lb metadata");
                 return;
             };
             *state.served.lock().expect("served lock") = Some(served);
-            if tx.send(Ok(response_headers_continue())).await.is_err() {
+            *state.headers_eos.lock().expect("headers lock") = Some(response_headers.end_of_stream);
+            if tx.send(Ok(response_headers_reply(response_headers))).await.is_err() || response_headers.end_of_stream {
                 return;
             }
             loop {
@@ -717,6 +726,34 @@ fn response_headers_continue() -> ProcessingResponse {
     ProcessingResponse {
         response: Some(processing_response::Response::ResponseHeaders(HeadersResponse {
             response: None,
+        })),
+        ..Default::default()
+    }
+}
+
+/// Mirror llm-d-router, which adds a debug header and echoes every header the
+/// worker sent, all with the default append action.
+fn response_headers_reply(received: &HttpHeaders) -> ProcessingResponse {
+    let echoed = received
+        .headers
+        .iter()
+        .flat_map(|map| &map.headers)
+        .filter(|header| !header.key.starts_with(':'))
+        .map(|header| HeaderValueOption {
+            header: Some(header.clone()),
+            ..Default::default()
+        });
+    ProcessingResponse {
+        response: Some(processing_response::Response::ResponseHeaders(HeadersResponse {
+            response: Some(CommonResponse {
+                header_mutation: Some(HeaderMutation {
+                    set_headers: std::iter::once(header_mutation("x-went-into-resp-headers", "true"))
+                        .chain(echoed)
+                        .collect(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
         })),
         ..Default::default()
     }

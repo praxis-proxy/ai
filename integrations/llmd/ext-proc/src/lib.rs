@@ -910,6 +910,7 @@ impl ExtProcFilter {
             headers_sent: true,
             request_phase_complete: false,
             body_replacement: None,
+            response_bytes_reported: 0,
         })
     }
 
@@ -977,6 +978,7 @@ impl ExtProcFilter {
             headers_sent: false,
             request_phase_complete: false,
             body_replacement: None,
+            response_bytes_reported: 0,
         };
         tokio::time::timeout(self.message_timeout, state.exchange_mut()?.send(headers_request))
             .await
@@ -1226,8 +1228,13 @@ impl ExtProcFilter {
             .remove_filter_state::<ExtProcState>()
             .ok_or_else(|| -> FilterError { "ext_proc: missing exchange state during response headers".into() })?;
 
-        let result = self.process_response_headers_inner(&mut state, ctx).await;
-        if matches!(result, Ok(FilterAction::Continue)) && self.response_body_mode.is_full_duplex() {
+        // No body hook follows such a response, so the headers are the last
+        // event the processor will get and must say so.
+        let end_of_stream = response_has_no_body(ctx);
+        let result = self
+            .process_response_headers_inner(&mut state, ctx, end_of_stream)
+            .await;
+        if matches!(result, Ok(FilterAction::Continue)) && self.response_body_mode.is_full_duplex() && !end_of_stream {
             if !state.is_released() {
                 state = state.into_response_body_session(self.message_timeout)?;
             }
@@ -1235,6 +1242,12 @@ impl ExtProcFilter {
         } else if result.is_ok() {
             if let Ok(exchange) = state.exchange_mut() {
                 self.bounded_cleanup(exchange).await;
+            }
+            if end_of_stream {
+                // Reporting ended at the headers; a body hook that still runs
+                // must pass through.
+                state.release_exchange();
+                ctx.insert_filter_state(state);
             }
         } else if let Ok(exchange) = state.exchange_mut() {
             exchange.finish_sending();
@@ -1252,12 +1265,16 @@ impl ExtProcFilter {
         &self,
         state: &mut ExtProcState,
         ctx: &mut HttpFilterContext<'_>,
+        end_of_stream: bool,
     ) -> Result<FilterAction, FilterError> {
         if !state.request_phase_complete {
             return Err("ext_proc: response headers reached before request phase completed".into());
         }
 
-        let headers = mutations::response_to_proto_headers(ctx);
+        let headers = HttpHeaders {
+            end_of_stream,
+            ..mutations::response_to_proto_headers(ctx)
+        };
         let metadata_context = self
             .endpoint_picker_protocol
             .then(|| served_endpoint_metadata(ctx))
@@ -1346,8 +1363,12 @@ impl ExtProcFilter {
         let mut state = ctx
             .remove_filter_state::<ExtProcState>()
             .ok_or_else(|| -> FilterError { "ext_proc: missing exchange state during response body".into() })?;
+        // A buffering filter elsewhere in the pipeline makes the terminal
+        // event carry the whole accumulated body, after its chunks were
+        // already delivered one by one.
+        let replays_buffer = end_of_stream && matches!(ctx.response_body_mode, BodyMode::StreamBuffer { .. });
         let event = HttpBody {
-            body: body.clone().unwrap_or_default(),
+            body: state.unreported_response_bytes(body.clone().unwrap_or_default(), replays_buffer),
             end_of_stream,
         };
         let outcome = state
@@ -1361,6 +1382,29 @@ impl ExtProcFilter {
 
         finish_response_body(state, ctx, result, end_of_stream)
     }
+}
+
+/// Whether the upstream sent an interim head ahead of its final response.
+///
+/// The response hook runs for every head, so `103 Early Hints` arrives before
+/// the response the processor is waiting to see. `101` is final: it ends the
+/// HTTP exchange.
+fn is_interim_response(ctx: &HttpFilterContext<'_>) -> bool {
+    ctx.response_header.as_ref().is_some_and(|response| {
+        response.status.is_informational() && response.status != http::StatusCode::SWITCHING_PROTOCOLS
+    })
+}
+
+/// Whether the response is delivered without a body phase.
+///
+/// That covers the statuses and methods that never carry a body and a
+/// response that declares an empty one.
+fn response_has_no_body(ctx: &HttpFilterContext<'_>) -> bool {
+    ctx.response_header.as_ref().is_some_and(|response| {
+        praxis_filter::bodyless_response(response.status, &ctx.request.method)
+            || (!response.headers.contains_key(http::header::TRANSFER_ENCODING)
+                && response.headers.get(CONTENT_LENGTH).is_some_and(|length| length == "0"))
+    })
 }
 
 /// Convert a completed response-body session outcome into a filter action.
@@ -1710,6 +1754,9 @@ struct ExtProcState {
     request_phase_complete: bool,
     /// Replacement returned by EPP. An empty buffer means remove the body.
     body_replacement: Option<Bytes>,
+
+    /// Response-body bytes already reported to EPP.
+    response_bytes_reported: usize,
 }
 
 impl ExtProcState {
@@ -1750,6 +1797,21 @@ impl ExtProcState {
         };
         self.exchange_owner = ExchangeOwner::ResponseBody(ResponseBodySession::start(exchange, message_timeout));
         Ok(self)
+    }
+
+    /// Return the part of a response-body event that EPP has not seen yet.
+    ///
+    /// `replays_buffer` marks an event holding the whole response body, whose
+    /// leading bytes were reported as they arrived. Sending it as is would
+    /// count them twice.
+    fn unreported_response_bytes(&mut self, body: Bytes, replays_buffer: bool) -> Bytes {
+        let body = if replays_buffer {
+            body.slice(self.response_bytes_reported.min(body.len())..)
+        } else {
+            body
+        };
+        self.response_bytes_reported = self.response_bytes_reported.saturating_add(body.len());
+        body
     }
 
     /// Move an EPP replacement into the body that will be forwarded.
@@ -2130,7 +2192,7 @@ impl HttpFilter for ExtProcFilter {
     }
 
     async fn on_response(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
-        if self.response_header_mode == HeaderSendMode::Skip {
+        if self.response_header_mode == HeaderSendMode::Skip || is_interim_response(ctx) {
             return Ok(FilterAction::Continue);
         }
 

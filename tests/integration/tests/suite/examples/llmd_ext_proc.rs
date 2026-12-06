@@ -3,7 +3,13 @@
 
 //! Tests for the llm-d ext_proc routing example configuration.
 
-use std::{collections::HashMap, error::Error, io, net::TcpListener, time::Duration};
+use std::{
+    collections::HashMap,
+    error::Error,
+    io::{self, Read as _, Write as _},
+    net::TcpListener,
+    time::Duration,
+};
 
 use praxis_test_utils::{
     Backend, HttpReadOutcome, StatefulCapturingBackend, free_port, http_post, http_send, http_send_with_outcome,
@@ -12,7 +18,7 @@ use praxis_test_utils::{
         start_mock_processor_without_destination, start_mock_routing_processor_with_body_replacement,
         start_mock_routing_processor_with_reply_header,
     },
-    parse_body, parse_header, parse_status, start_backend_with_shutdown, start_capturing_backend,
+    parse_body, parse_header, parse_header_all, parse_status, start_backend_with_shutdown, start_capturing_backend,
     start_header_echo_backend, start_mock_endpoint_picker_processor,
     start_mock_endpoint_picker_processor_rejecting_response_body,
     start_mock_endpoint_picker_processor_replying_after_response_eos,
@@ -20,6 +26,17 @@ use praxis_test_utils::{
     start_mock_endpoint_picker_processor_with_metadata, start_mock_routing_processor, start_proxy,
 };
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+
+/// A chat completion request that the example pipeline routes through EPP.
+const CHAT_REQUEST: &str = r#"{"model":"llmd-demo","messages":[{"role":"user","content":"hello"}]}"#;
+
+/// Join reported response-body events into the bytes EPP accounted for.
+fn concat_bodies(messages: &[(Vec<u8>, bool)]) -> Vec<u8> {
+    messages
+        .iter()
+        .flat_map(|(body, _end_of_stream)| body.iter().copied())
+        .collect()
+}
 
 // -----------------------------------------------------------------------------
 // Tests
@@ -81,6 +98,152 @@ fn llmd_ext_proc_routing_example_runs_the_endpoint_picker_response_lifecycle() {
         None,
         "the Endpoint Picker Protocol fixture should observe the expected lifecycle"
     );
+}
+
+#[test]
+fn llmd_ext_proc_routing_example_delivers_each_worker_header_once_when_epp_echoes_them() {
+    let backend = Backend::fixed("ok")
+        .header("Content-Type", "application/json")
+        .header("X-Worker", "one")
+        .start_with_shutdown();
+    let processor = start_mock_endpoint_picker_processor(&format!("127.0.0.1:{}", backend.port()));
+    let proxy = start_proxy(&super::load_example_config(
+        "llmd-ext-proc-routing.yaml",
+        free_port(),
+        HashMap::from([("127.0.0.1:3001", processor.port())]),
+    ));
+
+    let raw = http_send(proxy.addr(), &json_post("/v1/chat/completions", CHAT_REQUEST));
+
+    assert_eq!(parse_status(&raw), 200, "the worker response should pass through");
+    for name in ["content-type", "x-worker"] {
+        assert_eq!(
+            parse_header_all(&raw, name).len(),
+            1,
+            "an echoed {name} must replace the worker's value, not repeat it"
+        );
+    }
+    assert_eq!(
+        parse_header(&raw, "x-went-into-resp-headers").as_deref(),
+        Some("true"),
+        "a header EPP adds must still reach the client"
+    );
+}
+
+#[test]
+fn llmd_ext_proc_routing_example_ends_the_epp_stream_at_the_headers_of_a_bodyless_response() {
+    for (status, case) in [(204, "a 204"), (200, "an empty 200")] {
+        let backend = Backend::status(status, "").start_with_shutdown();
+        let processor = start_mock_endpoint_picker_processor(&format!("127.0.0.1:{}", backend.port()));
+        let proxy = start_proxy(&super::load_example_config(
+            "llmd-ext-proc-routing.yaml",
+            free_port(),
+            HashMap::from([("127.0.0.1:3001", processor.port())]),
+        ));
+
+        let raw = http_send(proxy.addr(), &json_post("/v1/chat/completions", CHAT_REQUEST));
+
+        assert_eq!(parse_status(&raw), status, "{case} should pass through");
+        assert_eq!(
+            processor.response_headers_end_of_stream(),
+            Some(true),
+            "no body event follows {case}, so its headers must carry end_of_stream"
+        );
+        assert!(
+            processor.response_body_messages().is_empty(),
+            "{case} has no body event to report"
+        );
+    }
+}
+
+#[test]
+fn llmd_ext_proc_routing_example_reports_the_final_response_after_early_hints() -> io::Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let processor = start_mock_endpoint_picker_processor(&listener.local_addr()?.to_string());
+    let proxy = start_proxy(&super::load_example_config(
+        "llmd-ext-proc-routing.yaml",
+        free_port(),
+        HashMap::from([("127.0.0.1:3001", processor.port())]),
+    ));
+    let worker = std::thread::spawn(move || -> io::Result<()> {
+        let (mut stream, _) = listener.accept()?;
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let mut request = Vec::new();
+        let mut buffer = [0; 1024];
+        while !request.ends_with(CHAT_REQUEST.as_bytes()) {
+            let count = stream.read(&mut buffer)?;
+            if count == 0 {
+                return Err(io::Error::other("worker request ended before its body"));
+            }
+            request.extend_from_slice(&buffer[..count]);
+        }
+        stream.write_all(
+            b"HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\n\
+              HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nfinal",
+        )
+    });
+
+    let raw = http_send(proxy.addr(), &json_post("/v1/chat/completions", CHAT_REQUEST));
+
+    worker.join().expect("worker thread should not panic")?;
+    assert!(
+        raw.contains("HTTP/1.1 200 OK") && raw.ends_with("final"),
+        "the final response must follow the interim one, got: {raw}"
+    );
+    assert_eq!(
+        concat_bodies(&processor.response_body_messages()),
+        b"final",
+        "EPP should account for the final response body"
+    );
+    assert_eq!(
+        processor.protocol_error(),
+        None,
+        "EPP should see one ResponseHeaders message, for the final response"
+    );
+    Ok(())
+}
+
+#[test]
+fn llmd_ext_proc_routing_example_reports_a_buffered_response_body_to_epp_once() -> Result<(), serde_yaml::Error> {
+    let chunks = vec![r#"{"id":"#.to_owned(), r#""chatcmpl-1"}"#.to_owned()];
+    let backend = Backend::chunked(chunks.clone())
+        .header("Content-Type", "application/json")
+        .chunk_delay(Duration::from_millis(20))
+        .start_with_shutdown();
+    let processor = start_mock_endpoint_picker_processor(&format!("127.0.0.1:{}", backend.port()));
+    let mut config = super::load_example_config(
+        "llmd-ext-proc-routing.yaml",
+        free_port(),
+        HashMap::from([("127.0.0.1:3001", processor.port())]),
+    );
+    // A response extraction makes the pipeline buffer the response body.
+    config.filter_chains[0].filters.insert(
+        2,
+        serde_yaml::from_str(
+            "
+filter: json_body
+response_extract:
+  - pointer: /id
+    metadata: response.id
+",
+        )?,
+    );
+    let proxy = start_proxy(&config);
+
+    let raw = http_send(proxy.addr(), &json_post("/v1/chat/completions", CHAT_REQUEST));
+
+    assert_eq!(parse_status(&raw), 200, "the buffered response should pass through");
+    assert_eq!(
+        parse_body(&raw),
+        chunks.concat(),
+        "the client should get the whole body"
+    );
+    assert_eq!(
+        concat_bodies(&processor.response_body_messages()),
+        chunks.concat().as_bytes(),
+        "EPP must see each response byte once, not the chunks and then the buffered body"
+    );
+    Ok(())
 }
 
 #[test]

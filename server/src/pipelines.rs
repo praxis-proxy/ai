@@ -289,6 +289,35 @@ fn validate_endpoint_picker_runtime(
     Ok(())
 }
 
+/// Check a reloaded configuration against the runtime the process started with.
+///
+/// `runtime.work_stealing` is read once at startup. A reload that sets it keeps
+/// the old runtime, so the candidate's own value cannot vouch for the Endpoint
+/// Picker Protocol bridge.
+///
+/// # Errors
+///
+/// Returns an error when a listener enables the profile and the process
+/// started with `work_stealing: false`.
+#[cfg(feature = "llmd-ext-proc")]
+pub(crate) fn validate_endpoint_picker_startup_runtime(
+    config: &Config,
+    startup_work_stealing: bool,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    if startup_work_stealing {
+        return Ok(());
+    }
+
+    let expanded_chains = ExpandedFilterChains::new(&config.filter_chains);
+    let chains = expanded_chains.as_slices();
+    for listener in &config.listeners {
+        let entries = expanded_chains.for_listener(listener)?;
+        validate_endpoint_picker_runtime(&entries, &chains, &listener.name, false)
+            .map_err(|error| format!("{error} at startup; restart the process to change it"))?;
+    }
+    Ok(())
+}
+
 /// Validate the single-source response chain used by shared quota enforcement.
 ///
 /// Request filters are declared in `token_rate_limit -> policy ->
