@@ -476,6 +476,13 @@ fn dispatch_response_header(
             true
         },
         HeaderAppendAction::OverwriteIfExistsOrAdd => {
+            // llm-d keeps one value per header name and echoes it back, so a
+            // field the worker repeated, such as `Set-Cookie`, returns as its
+            // last value only. Overwriting would drop the others, and a value
+            // already on the response asks for no change.
+            if resp.headers.get_all(&name).iter().any(|existing| existing == val) {
+                return false;
+            }
             resp.headers.insert(name, val);
             true
         },

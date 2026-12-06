@@ -379,10 +379,11 @@ impl EndpointPickerProcessorGuard {
         self.state.bodies.lock().expect("body lock").clone()
     }
 
-    /// The `end_of_stream` flag of the response headers Praxis reported.
+    /// Normal completions recorded the way llm-d records them for a chat
+    /// request: once per terminal response-body event.
     #[must_use]
-    pub fn response_headers_end_of_stream(&self) -> Option<bool> {
-        *self.state.headers_eos.lock().expect("headers lock")
+    pub fn completions(&self) -> u32 {
+        self.state.completions.load(Ordering::SeqCst)
     }
 
     /// First protocol mismatch observed by the fixture.
@@ -397,7 +398,7 @@ struct State {
     streams: Arc<AtomicU32>,
     served: Arc<Mutex<Option<String>>>,
     bodies: Arc<Mutex<Vec<(Vec<u8>, bool)>>>,
-    headers_eos: Arc<Mutex<Option<bool>>>,
+    completions: Arc<AtomicU32>,
     error: Arc<Mutex<Option<String>>>,
 }
 
@@ -407,7 +408,7 @@ impl State {
             streams: Arc::new(AtomicU32::new(0)),
             served: Arc::new(Mutex::new(None)),
             bodies: Arc::new(Mutex::new(Vec::new())),
-            headers_eos: Arc::new(Mutex::new(None)),
+            completions: Arc::new(AtomicU32::new(0)),
             error: Arc::new(Mutex::new(None)),
         }
     }
@@ -477,7 +478,8 @@ impl ExternalProcessor for EndpointPickerProcessor {
                 return;
             };
             *state.served.lock().expect("served lock") = Some(served);
-            *state.headers_eos.lock().expect("headers lock") = Some(response_headers.end_of_stream);
+            // llm-d completes a chat request on a terminal body event. End of
+            // stream on the headers leaves it to the abnormal cleanup path.
             if tx.send(Ok(response_headers_reply(response_headers))).await.is_err() || response_headers.end_of_stream {
                 return;
             }
@@ -491,6 +493,9 @@ impl ExternalProcessor for EndpointPickerProcessor {
                 };
                 let eos = body.end_of_stream;
                 let empty = body.body.is_empty();
+                if eos {
+                    state.completions.fetch_add(1, Ordering::SeqCst);
+                }
                 if !matches!(behavior, BodyBehavior::Reject(_)) || !empty || eos {
                     state.bodies.lock().expect("body lock").push((body.body.to_vec(), eos));
                 }
@@ -731,18 +736,24 @@ fn response_headers_continue() -> ProcessingResponse {
     }
 }
 
-/// Mirror llm-d-router, which adds a debug header and echoes every header the
-/// worker sent, all with the default append action.
+/// Mirror llm-d-router, which adds a debug header and echoes the worker's
+/// headers with the default append action. It collects them in a map keyed by
+/// name, so a repeated field comes back once, with its last value.
 fn response_headers_reply(received: &HttpHeaders) -> ProcessingResponse {
-    let echoed = received
-        .headers
-        .iter()
-        .flat_map(|map| &map.headers)
-        .filter(|header| !header.key.starts_with(':'))
-        .map(|header| HeaderValueOption {
-            header: Some(header.clone()),
-            ..Default::default()
-        });
+    let mut last_values: Vec<&HeaderValue> = Vec::new();
+    for header in received.headers.iter().flat_map(|map| &map.headers) {
+        if header.key.starts_with(':') {
+            continue;
+        }
+        match last_values.iter_mut().find(|seen| seen.key == header.key) {
+            Some(seen) => *seen = header,
+            None => last_values.push(header),
+        }
+    }
+    let echoed = last_values.into_iter().map(|header| HeaderValueOption {
+        header: Some(header.clone()),
+        ..Default::default()
+    });
     ProcessingResponse {
         response: Some(processing_response::Response::ResponseHeaders(HeadersResponse {
             response: Some(CommonResponse {

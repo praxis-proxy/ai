@@ -10350,3 +10350,129 @@ fn host_protection_does_not_block_ordinary_headers() {
         "only the non-Host mutation should be in pre_read"
     );
 }
+
+// -----------------------------------------------------------------------------
+// Response headers: repeated fields echoed by llm-d
+// -----------------------------------------------------------------------------
+
+/// Apply `mutation` to a response carrying two distinct cookies and return
+/// the cookies left on it.
+fn cookies_after(mutation: &HeaderMutation) -> Vec<String> {
+    let req = make_request(Method::GET, "/");
+    let mut resp = make_response();
+    resp.headers.append("set-cookie", "first=one".parse().unwrap());
+    resp.headers.append("set-cookie", "second=two".parse().unwrap());
+    let mut ctx = make_ctx(&req);
+    ctx.response_header = Some(&mut resp);
+
+    mutations::apply_response_header_mutation(mutation, &mut ctx);
+
+    let resp = ctx.response_header.unwrap();
+    resp.headers
+        .get_all("set-cookie")
+        .iter()
+        .map(|value| value.to_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn response_header_echo_of_a_present_value_keeps_repeated_fields() {
+    let echo = HeaderMutation {
+        set_headers: vec![make_hvo("set-cookie", "second=two")],
+        remove_headers: vec![],
+    };
+    assert_eq!(
+        cookies_after(&echo),
+        ["first=one", "second=two"],
+        "echoing one of the worker's cookies must not drop the other"
+    );
+}
+
+#[test]
+fn response_header_overwrite_with_a_new_value_replaces_repeated_fields() {
+    let overwrite = HeaderMutation {
+        set_headers: vec![make_hvo("set-cookie", "third=three")],
+        remove_headers: vec![],
+    };
+    assert_eq!(
+        cookies_after(&overwrite),
+        ["third=three"],
+        "a value the worker did not send is an intentional replacement"
+    );
+}
+
+#[test]
+fn response_header_removal_drops_repeated_fields() {
+    let removal = HeaderMutation {
+        set_headers: vec![],
+        remove_headers: vec!["set-cookie".to_owned()],
+    };
+    assert!(
+        cookies_after(&removal).is_empty(),
+        "a removal must still drop every value"
+    );
+}
+
+// -----------------------------------------------------------------------------
+// Response body: bodyless framing and buffered reporting
+// -----------------------------------------------------------------------------
+
+#[test]
+fn content_length_zero_in_any_valid_spelling_declares_an_empty_body() {
+    for (value, empty) in [("0", true), ("00", true), ("0, 0", true), ("10", false), ("", false)] {
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_LENGTH, value.parse().unwrap());
+        assert_eq!(
+            declares_empty_body(&headers),
+            empty,
+            "Content-Length {value:?} misjudged"
+        );
+    }
+    assert!(
+        !declares_empty_body(&HeaderMap::new()),
+        "a response with no Content-Length does not declare its length"
+    );
+}
+
+/// Build a state that already reported `reported` response bytes to EPP.
+fn state_with_reported_bytes(reported: usize) -> ExtProcState {
+    ExtProcState {
+        exchange_owner: ExchangeOwner::Released,
+        headers_sent: true,
+        request_phase_complete: true,
+        body_replacement: None,
+        response_bytes_reported: reported,
+    }
+}
+
+#[test]
+fn buffered_response_end_reports_only_worker_bytes_not_yet_seen() {
+    let worker = Bytes::from_static(b"first second");
+
+    assert_eq!(
+        state_with_reported_bytes(6).unreported_worker_bytes(&worker, 12),
+        "second",
+        "bytes that arrived with end of stream are still owed"
+    );
+    assert_eq!(
+        state_with_reported_bytes(12).unreported_worker_bytes(&worker, 12),
+        "",
+        "a fully reported body owes nothing"
+    );
+}
+
+#[test]
+fn buffered_response_end_never_reports_a_rewritten_buffer() {
+    let rewritten = Bytes::from_static(b"a longer translated body");
+
+    assert_eq!(
+        state_with_reported_bytes(12).unreported_worker_bytes(&rewritten, 12),
+        "",
+        "a rewrite after full reporting must add nothing"
+    );
+    assert_eq!(
+        state_with_reported_bytes(6).unreported_worker_bytes(&rewritten, 12),
+        "",
+        "a rewritten buffer no longer holds the worker's remaining bytes"
+    );
+}

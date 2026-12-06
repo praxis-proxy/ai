@@ -1228,29 +1228,56 @@ impl ExtProcFilter {
             .remove_filter_state::<ExtProcState>()
             .ok_or_else(|| -> FilterError { "ext_proc: missing exchange state during response headers".into() })?;
 
-        // No body hook follows such a response, so the headers are the last
-        // event the processor will get and must say so.
-        let end_of_stream = response_has_no_body(ctx);
+        // No body hook follows such a response. A full-duplex processor is
+        // told through the body event it is waiting for; any other mode has
+        // only the headers to carry the end of the stream.
+        let bodyless = response_has_no_body(ctx);
+        let full_duplex = self.response_body_mode.is_full_duplex();
         let result = self
-            .process_response_headers_inner(&mut state, ctx, end_of_stream)
+            .process_response_headers_inner(&mut state, ctx, bodyless && !full_duplex)
             .await;
-        if matches!(result, Ok(FilterAction::Continue)) && self.response_body_mode.is_full_duplex() && !end_of_stream {
+        if matches!(result, Ok(FilterAction::Continue)) && full_duplex {
             if !state.is_released() {
                 state = state.into_response_body_session(self.message_timeout)?;
+                if bodyless {
+                    return self.finish_bodyless_response(state, ctx).await;
+                }
             }
             ctx.insert_filter_state(state);
         } else if result.is_ok() {
             if let Ok(exchange) = state.exchange_mut() {
                 self.bounded_cleanup(exchange).await;
             }
-            if end_of_stream {
-                // Reporting ended at the headers; a body hook that still runs
-                // must pass through.
-                state.release_exchange();
-                ctx.insert_filter_state(state);
-            }
         } else if let Ok(exchange) = state.exchange_mut() {
             exchange.finish_sending();
+        }
+        result
+    }
+
+    /// Complete response reporting for a response that has no body phase.
+    ///
+    /// llm-d records a normal completion for a chat request only on a
+    /// terminal body event, so send the empty one the body hook would have
+    /// sent. It is the sequence a processor sees when a response ends with an
+    /// empty final frame.
+    async fn finish_bodyless_response(
+        &self,
+        mut state: ExtProcState,
+        ctx: &mut HttpFilterContext<'_>,
+    ) -> Result<FilterAction, FilterError> {
+        let terminal = HttpBody {
+            body: Bytes::new(),
+            end_of_stream: true,
+        };
+        let outcome = state
+            .response_session_mut()?
+            .report(terminal, true, self.message_timeout)
+            .await?;
+        // Reporting is over; a body hook that still runs must pass through.
+        state.release_exchange();
+        let result = response_body_outcome_action(outcome, ctx);
+        if matches!(result, Ok(FilterAction::Continue)) {
+            ctx.insert_filter_state(state);
         }
         result
     }
@@ -1363,12 +1390,14 @@ impl ExtProcFilter {
         let mut state = ctx
             .remove_filter_state::<ExtProcState>()
             .ok_or_else(|| -> FilterError { "ext_proc: missing exchange state during response body".into() })?;
-        // A buffering filter elsewhere in the pipeline makes the terminal
-        // event carry the whole accumulated body, after its chunks were
-        // already delivered one by one.
-        let replays_buffer = end_of_stream && matches!(ctx.response_body_mode, BodyMode::StreamBuffer { .. });
+        let chunk = body.clone().unwrap_or_default();
         let event = HttpBody {
-            body: state.unreported_response_bytes(body.clone().unwrap_or_default(), replays_buffer),
+            body: if end_of_stream && matches!(ctx.response_body_mode, BodyMode::StreamBuffer { .. }) {
+                state.unreported_worker_bytes(&chunk, ctx.response_body_bytes)
+            } else {
+                state.response_bytes_reported = state.response_bytes_reported.saturating_add(chunk.len());
+                chunk
+            },
             end_of_stream,
         };
         let outcome = state
@@ -1403,8 +1432,23 @@ fn response_has_no_body(ctx: &HttpFilterContext<'_>) -> bool {
     ctx.response_header.as_ref().is_some_and(|response| {
         praxis_filter::bodyless_response(response.status, &ctx.request.method)
             || (!response.headers.contains_key(http::header::TRANSFER_ENCODING)
-                && response.headers.get(CONTENT_LENGTH).is_some_and(|length| length == "0"))
+                && declares_empty_body(&response.headers))
     })
+}
+
+/// Whether `Content-Length` declares a zero-length body.
+///
+/// The value is `1*DIGIT`, and a repeated or comma-joined field is valid when
+/// every member is the same number (RFC 9110 section 8.6), so `00` and `0, 0`
+/// declare an empty body just as `0` does.
+fn declares_empty_body(headers: &http::HeaderMap) -> bool {
+    let mut lengths = headers
+        .get_all(CONTENT_LENGTH)
+        .iter()
+        .flat_map(|value| value.as_bytes().split(|byte| *byte == b','))
+        .map(<[u8]>::trim_ascii)
+        .peekable();
+    lengths.peek().is_some() && lengths.all(|length| !length.is_empty() && length.iter().all(|digit| *digit == b'0'))
 }
 
 /// Convert a completed response-body session outcome into a filter action.
@@ -1799,19 +1843,32 @@ impl ExtProcState {
         Ok(self)
     }
 
-    /// Return the part of a response-body event that EPP has not seen yet.
+    /// Return the worker bytes EPP has not seen when a buffered response ends.
     ///
-    /// `replays_buffer` marks an event holding the whole response body, whose
-    /// leading bytes were reported as they arrived. Sending it as is would
-    /// count them twice.
-    fn unreported_response_bytes(&mut self, body: Bytes, replays_buffer: bool) -> Bytes {
-        let body = if replays_buffer {
-            body.slice(self.response_bytes_reported.min(body.len())..)
-        } else {
-            body
-        };
-        self.response_bytes_reported = self.response_bytes_reported.saturating_add(body.len());
-        body
+    /// While another filter buffers the response, each chunk is shown as the
+    /// worker sent it and reported then. The terminal event instead carries
+    /// the whole buffer, which filters that ran earlier in the response path
+    /// may have rewritten, so its contents cannot be assumed to start with the
+    /// reported bytes. `worker_bytes` is the pipeline's count of what the
+    /// worker sent, taken before any filter ran.
+    ///
+    /// Only bytes that arrived together with end of stream are still owed.
+    /// They can be recovered only from a buffer that kept the worker's length;
+    /// a rewritten one no longer holds them.
+    fn unreported_worker_bytes(&self, buffer: &Bytes, worker_bytes: u64) -> Bytes {
+        let reported = self.response_bytes_reported;
+        let worker_bytes = usize::try_from(worker_bytes).unwrap_or(usize::MAX);
+        if worker_bytes <= reported {
+            return Bytes::new();
+        }
+        if buffer.len() == worker_bytes {
+            return buffer.slice(reported..);
+        }
+        tracing::warn!(
+            unreported_bytes = worker_bytes - reported,
+            "ext_proc: a filter rewrote the buffered response before its last worker bytes reached EPP"
+        );
+        Bytes::new()
     }
 
     /// Move an EPP replacement into the body that will be forwarded.
