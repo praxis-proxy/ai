@@ -1363,7 +1363,7 @@ fn apply_request_header_mutation_adds_to_extra_headers() {
     let mut ctx = make_ctx(&req);
 
     let mutation = HeaderMutation {
-        set_headers: vec![make_hvo("x-custom", "value1")],
+        set_headers: vec![make_appending_hvo("x-custom", "value1")],
         remove_headers: vec![],
     };
 
@@ -1381,9 +1381,9 @@ fn apply_request_header_mutation_skips_pseudo_headers() {
 
     let mutation = HeaderMutation {
         set_headers: vec![
-            make_hvo(":method", "POST"),
-            make_hvo(":path", "/new"),
-            make_hvo("x-real", "kept"),
+            make_appending_hvo(":method", "POST"),
+            make_appending_hvo(":path", "/new"),
+            make_appending_hvo("x-real", "kept"),
         ],
         remove_headers: vec![],
     };
@@ -1585,7 +1585,7 @@ fn apply_request_header_mutation_records_ordered_pre_read_mutations() {
     let header_name = http::HeaderName::from_static("x-dest");
 
     let append_mutation = HeaderMutation {
-        set_headers: vec![make_hvo("x-dest", "initial")],
+        set_headers: vec![make_appending_hvo("x-dest", "initial")],
         remove_headers: vec![],
     };
     mutations::apply_request_header_mutation(&append_mutation, &mut ctx);
@@ -1646,7 +1646,7 @@ fn ordered_ext_proc_mutations_preserve_earlier_grouped_mutations() {
         .push((std::borrow::Cow::Borrowed("x-classified"), "yes".to_owned()));
 
     let mutation = HeaderMutation {
-        set_headers: vec![make_hvo("x-ext-proc", "applied")],
+        set_headers: vec![make_appending_hvo("x-ext-proc", "applied")],
         remove_headers: vec![],
     };
     mutations::apply_request_header_mutation(&mutation, &mut ctx);
@@ -1681,7 +1681,7 @@ fn apply_response_header_mutation_modifies_response() {
     ctx.response_header = Some(&mut resp);
 
     let mutation = HeaderMutation {
-        set_headers: vec![make_hvo("x-added", "new-value")],
+        set_headers: vec![make_appending_hvo("x-added", "new-value")],
         remove_headers: vec![],
     };
 
@@ -1775,7 +1775,7 @@ fn apply_response_header_mutation_skips_pseudo_headers() {
     ctx.response_header = Some(&mut resp);
 
     let mutation = HeaderMutation {
-        set_headers: vec![make_hvo(":status", "404")],
+        set_headers: vec![make_appending_hvo(":status", "404")],
         remove_headers: vec![":status".to_owned()],
     };
 
@@ -1793,7 +1793,7 @@ fn apply_response_header_mutation_noop_when_no_response() {
     let mut ctx = make_ctx(&req);
 
     let mutation = HeaderMutation {
-        set_headers: vec![make_hvo("x-added", "value")],
+        set_headers: vec![make_appending_hvo("x-added", "value")],
         remove_headers: vec![],
     };
 
@@ -1808,39 +1808,6 @@ fn apply_response_header_mutation_noop_when_no_response() {
 // -----------------------------------------------------------------------------
 // Mutation: HeaderAppendAction (via set_response_headers)
 // -----------------------------------------------------------------------------
-
-#[test]
-fn response_header_default_action_appends() {
-    use crate::proto::envoy::service::common::v3::header_value_option::HeaderAppendAction;
-
-    let req = make_request(Method::GET, "/");
-    let mut resp = make_response();
-    resp.headers.insert("x-existing", "original".parse().unwrap());
-    let mut ctx = make_ctx(&req);
-    ctx.response_header = Some(&mut resp);
-
-    let hvo = make_hvo_with_append(
-        "x-existing",
-        "appended",
-        HeaderAppendAction::AppendIfExistsOrAdd as i32,
-        None,
-    );
-    let mutation = HeaderMutation {
-        set_headers: vec![hvo],
-        remove_headers: vec![],
-    };
-
-    mutations::apply_response_header_mutation(&mutation, &mut ctx);
-
-    let resp = ctx.response_header.unwrap();
-    let values: Vec<&str> = resp
-        .headers
-        .get_all("x-existing")
-        .iter()
-        .map(|v| v.to_str().unwrap_or_default())
-        .collect();
-    assert_eq!(values, vec!["original", "appended"], "default action should append");
-}
 
 #[test]
 fn response_header_overwrite_action_replaces() {
@@ -1926,7 +1893,7 @@ fn response_header_zero_action_with_append_false_overwrites() {
 }
 
 #[test]
-fn response_header_both_unset_defaults_to_append() {
+fn response_header_both_unset_overwrites() {
     let req = make_request(Method::GET, "/");
     let mut resp = make_response();
     resp.headers.insert("x-existing", "original".parse().unwrap());
@@ -1934,7 +1901,7 @@ fn response_header_both_unset_defaults_to_append() {
     ctx.response_header = Some(&mut resp);
 
     let mutation = HeaderMutation {
-        set_headers: vec![make_hvo("x-existing", "appended")],
+        set_headers: vec![make_hvo("x-existing", "replaced")],
         remove_headers: vec![],
     };
 
@@ -1949,8 +1916,8 @@ fn response_header_both_unset_defaults_to_append() {
         .collect();
     assert_eq!(
         values,
-        vec!["original", "appended"],
-        "both fields unset should default to append per proto3 spec"
+        vec!["replaced"],
+        "both fields unset must overwrite, as Envoy's ext_proc filter does"
     );
 }
 
@@ -2079,7 +2046,7 @@ fn immediate_to_rejection_maps_status_body_headers() {
     let imm = ImmediateResponse {
         status: Some(HttpStatus { code: 403 }),
         headers: Some(HeaderMutation {
-            set_headers: vec![make_hvo("x-reason", "blocked")],
+            set_headers: vec![make_appending_hvo("x-reason", "blocked")],
             remove_headers: vec![],
         }),
         body: "forbidden".to_owned(),
@@ -2206,7 +2173,7 @@ fn apply_headers_response_delegates_to_request_phase() {
         response: Some(CommonResponse {
             status: 0,
             header_mutation: Some(HeaderMutation {
-                set_headers: vec![make_hvo("x-from-proc", "req")],
+                set_headers: vec![make_appending_hvo("x-from-proc", "req")],
                 remove_headers: vec![],
             }),
             body_mutation: None,
@@ -2239,7 +2206,7 @@ fn apply_headers_response_delegates_to_response_phase() {
         response: Some(CommonResponse {
             status: 0,
             header_mutation: Some(HeaderMutation {
-                set_headers: vec![make_hvo("x-from-proc", "resp")],
+                set_headers: vec![make_appending_hvo("x-from-proc", "resp")],
                 remove_headers: vec![],
             }),
             body_mutation: None,
@@ -2356,7 +2323,7 @@ async fn filter_sends_response_headers_on_existing_exchange() {
                     response: Some(processing_response::Response::RequestHeaders(HeadersResponse {
                         response: Some(CommonResponse {
                             header_mutation: Some(HeaderMutation {
-                                set_headers: vec![make_hvo("x-request-phase", "seen")],
+                                set_headers: vec![make_appending_hvo("x-request-phase", "seen")],
                                 remove_headers: vec![],
                             }),
                             ..Default::default()
@@ -2375,7 +2342,7 @@ async fn filter_sends_response_headers_on_existing_exchange() {
                     response: Some(processing_response::Response::ResponseHeaders(HeadersResponse {
                         response: Some(CommonResponse {
                             header_mutation: Some(HeaderMutation {
-                                set_headers: vec![make_hvo("x-response-phase", "mutated")],
+                                set_headers: vec![make_appending_hvo("x-response-phase", "mutated")],
                                 remove_headers: vec![],
                             }),
                             ..Default::default()
@@ -2888,7 +2855,12 @@ fn make_ctx(req: &praxis_filter::Request) -> HttpFilterContext<'_> {
     }
 }
 
-/// Build a [`HeaderValueOption`] with the given key and value.
+/// Build a [`HeaderValueOption`] that appends to any existing value.
+fn make_appending_hvo(key: &str, value: &str) -> HeaderValueOption {
+    make_hvo_with_append(key, value, 0, Some(true))
+}
+
+/// Build a [`HeaderValueOption`] with neither append field set, as llm-d sends it.
 fn make_hvo(key: &str, value: &str) -> HeaderValueOption {
     HeaderValueOption {
         header: Some(HeaderValue {
@@ -3072,7 +3044,7 @@ fn build_noop_response(req: &ProcessingRequest) -> ProcessingResponse {
 /// Build a response that adds a single header via [`HeaderMutation`].
 fn build_add_header_response(req: &ProcessingRequest, name: &str, value: &str) -> ProcessingResponse {
     let mutation = Some(HeaderMutation {
-        set_headers: vec![make_hvo(name, value)],
+        set_headers: vec![make_appending_hvo(name, value)],
         remove_headers: vec![],
     });
     let common = Some(CommonResponse {
@@ -3414,7 +3386,10 @@ impl ExternalProcessor for DuplexMockProcessor {
                                 response: Some(processing_response::Response::ResponseHeaders(HeadersResponse {
                                     response: Some(CommonResponse {
                                         header_mutation: Some(HeaderMutation {
-                                            set_headers: vec![make_hvo(&resp_header_name, &resp_header_value)],
+                                            set_headers: vec![make_appending_hvo(
+                                                &resp_header_name,
+                                                &resp_header_value,
+                                            )],
                                             remove_headers: vec![],
                                         }),
                                         ..Default::default()
@@ -8155,7 +8130,7 @@ processing_mode:
         "original body must be preserved when processor sends no body mutation"
     );
     assert!(
-        ctx.extra_request_headers
+        ctx.request_headers_to_set
             .iter()
             .any(|(name, value)| name == "x-injected" && value == "from-processor"),
         "header mutation from the body response must be queued alongside the preserved body"
@@ -9712,7 +9687,7 @@ async fn header_only_request_trailing_drain_does_not_hang() {
                     response: Some(processing_response::Response::RequestHeaders(HeadersResponse {
                         response: Some(CommonResponse {
                             header_mutation: Some(HeaderMutation {
-                                set_headers: vec![make_hvo("x-trailing-drain", "applied")],
+                                set_headers: vec![make_appending_hvo("x-trailing-drain", "applied")],
                                 remove_headers: vec![],
                             }),
                             ..Default::default()
@@ -9806,7 +9781,7 @@ async fn response_header_continue_trailing_drain_does_not_hang() {
                     response: Some(processing_response::Response::ResponseHeaders(HeadersResponse {
                         response: Some(CommonResponse {
                             header_mutation: Some(HeaderMutation {
-                                set_headers: vec![make_hvo("x-resp-drain", "applied")],
+                                set_headers: vec![make_appending_hvo("x-resp-drain", "applied")],
                                 remove_headers: vec![],
                             }),
                             ..Default::default()
@@ -10044,7 +10019,7 @@ async fn response_header_override_timeout_respected() {
                     response: Some(processing_response::Response::ResponseHeaders(HeadersResponse {
                         response: Some(CommonResponse {
                             header_mutation: Some(HeaderMutation {
-                                set_headers: vec![make_hvo("x-override-worked", "yes")],
+                                set_headers: vec![make_appending_hvo("x-override-worked", "yes")],
                                 remove_headers: vec![],
                             }),
                             ..Default::default()
@@ -10360,16 +10335,14 @@ fn host_protection_does_not_block_ordinary_headers() {
     mutations::apply_request_header_mutation(&mutation, &mut ctx);
 
     assert!(
-        ctx.extra_request_headers
+        ctx.request_headers_to_set
             .iter()
-            .any(|(n, _)| n.eq_ignore_ascii_case("x-gateway-destination-endpoint")),
+            .any(|(n, _)| n == "x-gateway-destination-endpoint"),
         "ordinary header must still be applied"
     );
     assert!(
-        !ctx.extra_request_headers
-            .iter()
-            .any(|(n, _)| n.eq_ignore_ascii_case("host")),
-        "Host must not appear in extras"
+        !ctx.request_headers_to_set.iter().any(|(n, _)| n == "host"),
+        "Host must not be set by the processor"
     );
     assert_eq!(
         ctx.pre_read_mutations.len(),

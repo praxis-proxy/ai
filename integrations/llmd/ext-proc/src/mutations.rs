@@ -197,8 +197,8 @@ pub(crate) fn apply_headers_response(hr: &HeadersResponse, ctx: &mut HttpFilterC
 /// Maps each [`HeaderAppendAction`] variant to the appropriate
 /// context queue:
 ///
-/// - `AppendIfExistsOrAdd` (default) -> [`extra_request_headers`]
-/// - `OverwriteIfExistsOrAdd` -> [`request_headers_to_set`]
+/// - `AppendIfExistsOrAdd` -> [`extra_request_headers`]
+/// - `OverwriteIfExistsOrAdd` (default) -> [`request_headers_to_set`]
 /// - `OverwriteIfExists` -> [`request_headers_to_set`] (only if present)
 /// - `AddIfAbsent` -> [`extra_request_headers`] (only if absent)
 ///
@@ -598,23 +598,20 @@ fn proto_header_value(key: &str, value: &http::HeaderValue) -> HeaderValue {
 
 /// Resolve the [`HeaderAppendAction`] for a [`HeaderValueOption`].
 ///
-/// Uses `append_action` when set (non-zero). Falls back to the
-/// deprecated `append` field, mapping `true` / default to
-/// [`AppendIfExistsOrAdd`] and `false` to
-/// [`OverwriteIfExistsOrAdd`], matching proto3 default semantics.
+/// An explicit `append_action` or deprecated `append` wins. With neither set
+/// the value replaces any existing one: Envoy's `ext_proc` filter reads an
+/// unset `append` as `false` ([`mutation_utils.cc`]), and llm-d relies on
+/// that when it echoes every header it received back in its reply.
+/// Appending would hand the client or worker each echoed header twice.
 ///
 /// [`HeaderAppendAction`]: crate::proto::envoy::service::common::v3::header_value_option::HeaderAppendAction
-/// [`AppendIfExistsOrAdd`]: crate::proto::envoy::service::common::v3::header_value_option::HeaderAppendAction::AppendIfExistsOrAdd
-/// [`OverwriteIfExistsOrAdd`]: crate::proto::envoy::service::common::v3::header_value_option::HeaderAppendAction::OverwriteIfExistsOrAdd
+/// [`mutation_utils.cc`]: https://github.com/envoyproxy/envoy/blob/main/source/extensions/filters/http/ext_proc/mutation_utils.cc
 pub(crate) fn resolve_append_action(hvo: &HeaderValueOption) -> HeaderAppendAction {
     if hvo.append_action != 0 {
-        return HeaderAppendAction::try_from(hvo.append_action).unwrap_or(HeaderAppendAction::AppendIfExistsOrAdd);
+        return HeaderAppendAction::try_from(hvo.append_action).unwrap_or(HeaderAppendAction::OverwriteIfExistsOrAdd);
     }
 
-    // proto3 default for append_action is 0 (APPEND_IF_EXISTS_OR_ADD).
-    // Fall back to deprecated `append`; default to true (append)
-    // when neither field is explicitly set.
-    if hvo.append.unwrap_or(true) {
+    if hvo.append.unwrap_or(false) {
         HeaderAppendAction::AppendIfExistsOrAdd
     } else {
         HeaderAppendAction::OverwriteIfExistsOrAdd
@@ -699,7 +696,7 @@ mod tests {
     // -------------------------------------------------------------------------
 
     #[test]
-    fn resolve_append_action_default_is_append() {
+    fn resolve_append_action_default_is_overwrite() {
         let hvo = HeaderValueOption {
             header: None,
             append: None,
@@ -708,8 +705,8 @@ mod tests {
         let action = resolve_append_action(&hvo);
         assert_eq!(
             action,
-            HeaderAppendAction::AppendIfExistsOrAdd,
-            "default should be AppendIfExistsOrAdd"
+            HeaderAppendAction::OverwriteIfExistsOrAdd,
+            "neither field set should overwrite, as Envoy's ext_proc filter does"
         );
     }
 
