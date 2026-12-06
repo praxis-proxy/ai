@@ -120,6 +120,8 @@ pub(super) fn error_response(error: &FileServiceError, file_id: Option<&str>) ->
         // delete; fail closed rather than invent a client status for them.
         FileServiceError::Catalog(_)
         | FileServiceError::Store(_)
+        | FileServiceError::IdGeneration(_)
+        | FileServiceError::UploadTimedOut
         | FileServiceError::UploadTooLarge
         | FileServiceError::QuotaExceeded
         | FileServiceError::Stream(_) => (500, "Internal server error.".to_owned(), "server_error", None),

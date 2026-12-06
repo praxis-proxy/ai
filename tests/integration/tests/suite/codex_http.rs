@@ -11,8 +11,11 @@
 //!   codex_http::pinned_codex_completes_chat_backend_coding_workflow_over_http -- --exact
 //! ```
 //!
-//! Required Linux CI wraps both pinned HTTP tests in a network namespace with
-//! only loopback enabled, so the client cannot reach an external provider.
+//! Required Linux CI runs the passthrough, translated, and stored-response
+//! isolation HTTP tests in a loopback-only network namespace with
+//! `store-sqlite` enabled. The isolation test,
+//! `codex_http::pinned_codex_isolates_stored_responses_by_api_key`, compiles
+//! only with `store-sqlite`.
 //!
 //! The executable must report the version in [`CODEX_PINNED_VERSION`], which
 //! `tests/integration/fixtures/codex-cli/pin.toml` single-sources together
@@ -232,6 +235,190 @@ async fn pinned_codex_uses_responses_http_through_full_flow() {
     assert_no_websocket_upgrades(&mut backend).await;
     assert_no_unexpected_methods(&mut backend).await;
     observer.assert_http_only();
+}
+
+/// A streamed Codex turn is stored for its authenticated owner, not for other keys.
+#[cfg(feature = "store-sqlite")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pinned_codex_isolates_stored_responses_by_api_key() {
+    use serde_json::{Value, json};
+
+    use super::harness::response_isolation::{
+        ORIGINAL_STORE_HEADER, RESPONSES_PATH, StoredResponses, TestOwner, assert_no_extra_inference, next_inference,
+    };
+
+    let Some(codex_bin) = std::env::var_os("PRAXIS_TEST_CODEX_BIN") else {
+        eprintln!("skipping pinned Codex response isolation test; PRAXIS_TEST_CODEX_BIN is unset");
+        return;
+    };
+    assert_pinned_codex_version(&codex_bin).await;
+
+    const CONTINUATION_ID: &str = "resp_owner_a_continued";
+    const CONTINUATION_INPUT: &str = "Continue owner A's prior turn.";
+    const OWNER_B_ID: &str = "resp_owner_b";
+    const OWNER_B_INPUT: &str = "Start owner B's independent turn.";
+    let reply = |id, text| {
+        let output = json!({
+            "type": "message", "id": "msg_stored", "role": "assistant", "status": "completed",
+            "content": [{"type": "output_text", "text": text, "annotations": []}]
+        });
+        let mut response = http_response_resource("completed", vec![output], Value::Null);
+        response["id"] = json!(id);
+        HttpServerAction::Json {
+            status: 200,
+            body: response.to_string(),
+        }
+    };
+    let mut backend = start_scripted_http_backend_turns(
+        "POST",
+        RESPONSES_PATH,
+        vec![
+            http_response_turn(),
+            reply(CONTINUATION_ID, "Owner A continued."),
+            reply(OWNER_B_ID, "Owner B only."),
+        ],
+    )
+    .await;
+    let owned = StoredResponses::start(backend.port(), true);
+    let port = owned
+        .addr()
+        .parse::<std::net::SocketAddr>()
+        .expect("proxy listen address")
+        .port();
+    let observer = HttpTransportObserver::start(port).await;
+
+    let working_dir = tempfile::tempdir().expect("temporary Codex workspace");
+    let proxy_base_url = format!("http://127.0.0.1:{}", observer.port());
+    let output = run_codex_with_client(
+        &codex_bin,
+        CodexRunOptions {
+            web_search: CODEX_WEB_SEARCH,
+            proxy_base_url: &proxy_base_url,
+            model: CODEX_APPLY_PATCH_MODEL,
+            working_dir: working_dir.path(),
+            prompt: PROMPT,
+            sandbox: "read-only",
+            execution_timeout: Duration::from_secs(30),
+            no_proxy: "127.0.0.1,localhost",
+            netns: None,
+            reasoning_effort: Some("medium"),
+            tolerate_timeout: false,
+            compaction_limits: None,
+        },
+        Some(TestOwner::A.fixture_value()),
+    )
+    .await;
+    assert!(
+        output.status.success(),
+        "Codex failed: {status:?}\n{stdout}\n{stderr}",
+        status = output.status,
+        stdout = output.stdout,
+        stderr = output.stderr,
+    );
+    assert_codex_jsonl(&output.stdout);
+    observer.assert_http_only();
+
+    let initial = next_inference(&mut backend).await;
+    let initial_body: Value = serde_json::from_slice(&initial.body).expect("Codex request should be JSON");
+    assert_eq!(initial_body["stream"], true, "Codex should request a stream");
+    assert_eq!(
+        initial_body["store"], true,
+        "the fixture should opt the turn into storage"
+    );
+    // The pin opts out on the wire; only the local fixture opts back in.
+    assert_eq!(
+        initial
+            .headers
+            .get(ORIGINAL_STORE_HEADER)
+            .and_then(|header| header.to_str().ok()),
+        Some("false"),
+        "the pinned client must send store:false before the fixture rewrite"
+    );
+
+    // Codex exec drives the initial turn, but does not expose the resource
+    // lifecycle methods or accept an arbitrary previous_response_id. Exercise
+    // those APIs as the two clients on the same authenticated listener.
+    tokio::task::block_in_place(|| {
+        let (status, stored_a) = owned.get(TestOwner::A, HTTP_RESPONSE_ID);
+        assert_eq!(status, 200, "A should retrieve the stored Codex response: {stored_a}");
+        assert_eq!(stored_a["id"], HTTP_RESPONSE_ID);
+        assert_eq!(
+            stored_a.pointer("/output/1/content/0/text").and_then(Value::as_str),
+            Some("PONG")
+        );
+
+        let (status, continued) = owned.create(
+            TestOwner::A,
+            &json!({
+                "model": CODEX_APPLY_PATCH_MODEL,
+                "input": CONTINUATION_INPUT,
+                "store": true,
+                "previous_response_id": HTTP_RESPONSE_ID
+            }),
+        );
+        assert_eq!(
+            status, 200,
+            "A should be able to continue its own response: {continued}"
+        );
+        assert_eq!(continued["id"], CONTINUATION_ID);
+        assert_eq!(continued["previous_response_id"], HTTP_RESPONSE_ID);
+
+        let (status, created_b) = owned.create(
+            TestOwner::B,
+            &json!({"model": CODEX_APPLY_PATCH_MODEL, "input": OWNER_B_INPUT, "store": true}),
+        );
+        assert_eq!(status, 200, "B should be authenticated for its own turn: {created_b}");
+        let (status, stored_b) = owned.get(TestOwner::B, OWNER_B_ID);
+        assert_eq!(status, 200, "B should retrieve its own response: {stored_b}");
+        assert_eq!(stored_b["id"], OWNER_B_ID);
+        assert_eq!(
+            stored_b.pointer("/output/0/content/0/text").and_then(Value::as_str),
+            Some("Owner B only.")
+        );
+
+        owned.assert_foreign_response_hidden(
+            TestOwner::B,
+            CODEX_APPLY_PATCH_MODEL,
+            HTTP_RESPONSE_ID,
+            &[PROMPT, HTTP_REASONING_MARKER, "PONG"],
+        );
+        assert_eq!(owned.get(TestOwner::A, HTTP_RESPONSE_ID), (200, stored_a));
+    });
+
+    let continued = next_inference(&mut backend).await;
+    let independent = next_inference(&mut backend).await;
+    assert_no_extra_inference(&mut backend).await;
+    let continued: Value = serde_json::from_slice(&continued.body).expect("continuation request should be JSON");
+    assert!(
+        continued.get("previous_response_id").is_none(),
+        "Praxis should resolve the ID locally"
+    );
+    let history = continued["input"]
+        .as_array()
+        .expect("rehydrated input should be an array");
+    // The rehydrated Codex turns use text parts, while the new input stays a string.
+    let position = |role: &str, text: &str| {
+        history
+            .iter()
+            .position(|item| {
+                let content = &item["content"];
+                item["role"] == role
+                    && (content.as_str() == Some(text)
+                        || content
+                            .as_array()
+                            .is_some_and(|parts| parts.iter().any(|part| part["text"] == text)))
+            })
+            .unwrap_or_else(|| panic!("inference should see the {role} turn with {text:?}"))
+    };
+    let user = position("user", PROMPT);
+    let assistant = position("assistant", "PONG");
+    let follow_up = position("user", CONTINUATION_INPUT);
+    assert!(
+        user < assistant && assistant < follow_up,
+        "inference should receive the Codex prompt, answer, and new input in order"
+    );
+    let independent: Value = serde_json::from_slice(&independent.body).expect("B's request should be JSON");
+    assert_eq!(independent["input"], OWNER_B_INPUT);
 }
 
 /// Prove the pinned client completes a translated, multi-turn coding workflow.
@@ -2196,19 +2383,22 @@ async fn read_first_translated_delta(proxy_port: u16) {
 
 /// Distinguishes streamed reasoning from the user-visible reply.
 const HTTP_REASONING_MARKER: &str = "scripted-reasoning-marker";
+const HTTP_RESPONSE_ID: &str = "resp_http_acceptance";
 
-/// The scripted backend delivers a `PONG` text response in SSE form for
-/// each request Codex sends. The test backend delivers the same response
-/// for every turn so the assertion is deterministic regardless of how
-/// many times Codex polls the endpoint.
-#[expect(clippy::large_stack_frames, reason = "scripted turns are test fixtures")]
+/// Give passthrough acceptance several identical turns if Codex follows up.
 fn http_response_script() -> Vec<HttpServerAction> {
+    vec![http_response_turn(); 8]
+}
+
+/// A single checked-in Responses SSE turn.
+#[expect(clippy::large_stack_frames, reason = "scripted turns are test fixtures")]
+fn http_response_turn() -> HttpServerAction {
     let reasoning = serde_json::json!({
         "id": "rs_http_acceptance",
         "type": "reasoning",
         "summary": [{"type": "summary_text", "text": HTTP_REASONING_MARKER}]
     });
-    let turn = HttpServerAction::StreamSse {
+    HttpServerAction::StreamSse {
         events: vec![
             sse_event(
                 "response.created",
@@ -2354,16 +2544,7 @@ fn http_response_script() -> Vec<HttpServerAction> {
             ),
         ],
         inter_event_delay: Duration::ZERO,
-    };
-    // A handful of follow-up turns is enough to let Codex finish the
-    // multi-step task. The test asserts at least one request so any
-    // additional follow-up turns simply keep the script running until
-    // Codex decides the turn is complete.
-    let mut turns = vec![turn.clone(), turn];
-    for _ in 0..6 {
-        turns.push(turns[0].clone());
     }
-    turns
 }
 
 /// Build a canonical OpenResponses resource snapshot for native SSE events.
@@ -2374,7 +2555,7 @@ fn http_response_resource(status: &str, output: Vec<serde_json::Value>, usage: s
         serde_json::Value::Null
     };
     let mut response = serde_json::json!({
-        "id": "resp_http_acceptance",
+        "id": HTTP_RESPONSE_ID,
         "object": "response",
         "created_at": 1,
         "completed_at": completed_at,
@@ -2529,6 +2710,8 @@ fn sse_event(event: &str, payload: &serde_json::Value) -> String {
 async fn assert_pinned_codex_version(codex_bin: &OsStr) {
     let output = tokio::process::Command::new(codex_bin)
         .arg("--version")
+        .env_clear()
+        .env("PATH", isolated_codex_path(codex_bin))
         .output()
         .await
         .expect("PRAXIS_TEST_CODEX_BIN should execute");
@@ -2540,8 +2723,31 @@ async fn assert_pinned_codex_version(codex_bin: &OsStr) {
     );
 }
 
+/// Keep the child PATH isolated while allowing an npm launcher to find a
+/// companion Node runtime next to the explicitly supplied Codex executable.
+fn isolated_codex_path(codex_bin: &OsStr) -> OsString {
+    let node_dir = Path::new(codex_bin)
+        .parent()
+        .filter(|path| path.is_absolute() && path.join("node").is_file());
+    std::env::join_paths(
+        node_dir
+            .into_iter()
+            .chain(["/usr/bin", "/bin", "/usr/local/bin"].map(Path::new)),
+    )
+    .expect("isolated Codex PATH should be valid")
+}
+
 /// Run Codex with isolated configuration, credentials, input, and workspace.
 async fn run_codex(codex_bin: &OsStr, options: CodexRunOptions<'_>) -> CodexOutput {
+    run_codex_with_client(codex_bin, options, None).await
+}
+
+/// Run the same isolated client with an optional synthetic owner value.
+async fn run_codex_with_client(
+    codex_bin: &OsStr,
+    options: CodexRunOptions<'_>,
+    client_value: Option<&str>,
+) -> CodexOutput {
     let CodexRunOptions {
         web_search,
         proxy_base_url,
@@ -2611,8 +2817,8 @@ env_key = "PRAXIS_TEST_API_KEY"
         .env_clear()
         .env("CODEX_HOME", codex_home.path())
         .env("HOME", codex_home.path())
-        .env("PATH", "/usr/bin:/bin:/usr/local/bin")
-        .env("PRAXIS_TEST_API_KEY", TEST_API_KEY)
+        .env("PATH", isolated_codex_path(codex_bin))
+        .env("PRAXIS_TEST_API_KEY", client_value.unwrap_or(TEST_API_KEY))
         .env("RUST_LOG", "error")
         .env("HTTP_PROXY", "http://127.0.0.1:1")
         .env("HTTPS_PROXY", "http://127.0.0.1:1")
