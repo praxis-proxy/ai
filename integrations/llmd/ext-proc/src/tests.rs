@@ -589,23 +589,51 @@ fn endpoint_picker_response_requires_matching_metadata() {
 }
 
 #[test]
-fn endpoint_picker_response_rejects_destination_without_add_semantics() {
+fn endpoint_picker_response_accepts_only_unconditional_destination_actions() {
     use crate::proto::envoy::service::common::v3::header_value_option::HeaderAppendAction;
 
-    let mut response = endpoint_picker_headers_response("10.0.0.8:8000");
-    response
-        .response
-        .as_mut()
-        .and_then(|common| common.header_mutation.as_mut())
-        .and_then(|mutation| mutation.set_headers.first_mut())
-        .expect("endpoint-picker fixture has one destination header")
-        .append_action = HeaderAppendAction::OverwriteIfExists as i32;
     let metadata = endpoint_picker_metadata("10.0.0.8:8000");
+    let response_with = |action: HeaderAppendAction| {
+        let mut response = endpoint_picker_headers_response("10.0.0.8:8000");
+        response
+            .response
+            .as_mut()
+            .and_then(|common| common.header_mutation.as_mut())
+            .and_then(|mutation| mutation.set_headers.first_mut())
+            .expect("endpoint-picker fixture has one destination header")
+            .append_action = action as i32;
+        response
+    };
+
+    // llm-d-router sets only the key and raw value, which is the proto
+    // default `AppendIfExistsOrAdd` (pkg/epp/handlers/request.go).
+    for action in [
+        HeaderAppendAction::AppendIfExistsOrAdd,
+        HeaderAppendAction::OverwriteIfExistsOrAdd,
+    ] {
+        assert!(
+            validate_endpoint_picker_response(&response_with(action), Some(&metadata)).is_ok(),
+            "{action:?} always publishes the pick and must be accepted"
+        );
+    }
+    for action in [HeaderAppendAction::OverwriteIfExists, HeaderAppendAction::AddIfAbsent] {
+        let error = validate_endpoint_picker_response(&response_with(action), Some(&metadata)).unwrap_err();
+        assert!(
+            error.to_string().contains("set unconditionally"),
+            "{action:?} may never publish the pick and must fail closed: {error}"
+        );
+    }
+}
+
+#[test]
+fn endpoint_picker_response_rejects_destination_that_is_not_a_header_value() {
+    let response = endpoint_picker_headers_response("10.0.0.8:8000\n");
+    let metadata = endpoint_picker_metadata("10.0.0.8:8000\n");
 
     let error = validate_endpoint_picker_response(&response, Some(&metadata)).unwrap_err();
     assert!(
-        error.to_string().contains("OverwriteIfExistsOrAdd"),
-        "a destination mutation that cannot add the absent header must fail closed: {error}"
+        error.to_string().contains("not a valid header value"),
+        "a destination that cannot be installed must fail before its metadata is published: {error}"
     );
 }
 
@@ -659,17 +687,10 @@ fn endpoint_picker_reports_the_upstream_that_served_the_response() {
 
 /// Build an EPP response which picks one destination through a header mutation.
 fn endpoint_picker_headers_response(endpoint: &str) -> HeadersResponse {
-    use crate::proto::envoy::service::common::v3::header_value_option::HeaderAppendAction;
-
     HeadersResponse {
         response: Some(CommonResponse {
             header_mutation: Some(HeaderMutation {
-                set_headers: vec![make_hvo_with_append(
-                    DESTINATION_ENDPOINT_HEADER,
-                    endpoint,
-                    HeaderAppendAction::OverwriteIfExistsOrAdd as i32,
-                    None,
-                )],
+                set_headers: vec![make_hvo(DESTINATION_ENDPOINT_HEADER, endpoint)],
                 remove_headers: Vec::new(),
             }),
             ..Default::default()
@@ -754,6 +775,25 @@ fn endpoint_picker_request_body_response_allows_unrelated_edits() {
     );
 }
 
+/// Build a filter whose only use is logging a processor error.
+fn error_logging_filter() -> ExtProcFilter {
+    ExtProcFilter {
+        defer_request_processing: false,
+        endpoint: Endpoint::from_static("http://127.0.0.1:50051"),
+        lazy_channel: std::sync::OnceLock::new(),
+        message_timeout: Duration::from_millis(DEFAULT_MESSAGE_TIMEOUT_MS),
+        max_message_timeout: None,
+        deferred_close_timeout: Duration::from_millis(DEFAULT_DEFERRED_CLOSE_TIMEOUT_MS),
+        endpoint_picker_protocol: false,
+        lifecycle_timeout: Duration::from_millis(DEFAULT_LIFECYCLE_TIMEOUT_MS),
+        request_body_mode: BodySendMode::None,
+        response_body_mode: BodySendMode::None,
+        response_header_mode: HeaderSendMode::Send,
+        status_on_error: DEFAULT_STATUS_ON_ERROR,
+        target: "http://127.0.0.1:50051".to_owned(),
+    }
+}
+
 #[test]
 fn unexpected_processor_event_logs_its_kind_without_payload() {
     const SECRET_MARKER: &str = "response-content-must-not-reach-logs";
@@ -773,21 +813,7 @@ fn unexpected_processor_event_logs_its_kind_without_payload() {
     let Some(ResponseBodyOutcome::Error(error)) = response_body_event_outcome(Ok(event), false) else {
         panic!("an unexpected event must produce a response-body error");
     };
-    let filter = ExtProcFilter {
-        defer_request_processing: false,
-        endpoint: Endpoint::from_static("http://127.0.0.1:50051"),
-        lazy_channel: std::sync::OnceLock::new(),
-        message_timeout: Duration::from_millis(DEFAULT_MESSAGE_TIMEOUT_MS),
-        max_message_timeout: None,
-        deferred_close_timeout: Duration::from_millis(DEFAULT_DEFERRED_CLOSE_TIMEOUT_MS),
-        endpoint_picker_protocol: false,
-        lifecycle_timeout: Duration::from_millis(DEFAULT_LIFECYCLE_TIMEOUT_MS),
-        request_body_mode: BodySendMode::None,
-        response_body_mode: BodySendMode::None,
-        response_header_mode: HeaderSendMode::Send,
-        status_on_error: DEFAULT_STATUS_ON_ERROR,
-        target: "http://127.0.0.1:50051".to_owned(),
-    };
+    let filter = error_logging_filter();
 
     let (_action, logs) = capture_log_output(|| filter.call_or_reject(Err(error.into())));
 
@@ -798,6 +824,27 @@ fn unexpected_processor_event_logs_its_kind_without_payload() {
     assert!(
         !logs.contains(SECRET_MARKER),
         "processor payload must not reach logs: {logs}"
+    );
+}
+
+#[test]
+fn grpc_status_logs_its_code_without_the_processor_message() {
+    const SECRET_MARKER: &str = "status-message-must-not-reach-logs";
+    let status = tonic::Status::internal(SECRET_MARKER);
+    let Some(ResponseBodyOutcome::Error(error)) = response_body_event_outcome(Err(ExchangeError::Grpc(status)), false)
+    else {
+        panic!("a non-OK gRPC status must produce a response-body error");
+    };
+
+    let (_action, logs) = capture_log_output(|| error_logging_filter().call_or_reject(Err(error.into())));
+
+    assert!(
+        logs.contains("Internal"),
+        "the gRPC code should remain available for diagnosis: {logs}"
+    );
+    assert!(
+        !logs.contains(SECRET_MARKER),
+        "a processor status message can echo request content and must not reach logs: {logs}"
     );
 }
 
@@ -8615,31 +8662,39 @@ async fn response_body_session_prefers_epp_rejection_while_waiting_for_full_queu
         .expect("fixture should fill the bounded queue");
     let (sender, outcome) = TokioOneshot::channel();
     let expected_metadata = endpoint_picker_metadata("10.128.0.8:8000");
-    drop(sender.send(ResponseBodyOutcome::Immediate {
+    let rejection = ResponseBodyOutcome::Immediate {
         response: Box::new(ImmediateResponse {
             status: Some(HttpStatus { code: 429 }),
             body: "rate limited".to_owned(),
             ..Default::default()
         }),
         metadata: Some(expected_metadata.clone()),
-    }));
+    };
     let mut session = ResponseBodySession {
         chunks,
         outcome: Some(outcome),
     };
+    // Publish only after the capacity wait has started, and require the wait
+    // to end well before its own deadline.
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(sender.send(rejection));
+    });
 
-    let outcome = session
-        .enqueue(
-            HttpBody {
-                body: Bytes::from_static(b"next chunk"),
-                end_of_stream: false,
-            },
-            Duration::from_secs(1),
-            "test queue timeout",
-        )
+    let queue_deadline = Duration::from_secs(30);
+    let enqueue = session.enqueue(
+        HttpBody {
+            body: Bytes::from_static(b"next chunk"),
+            end_of_stream: false,
+        },
+        queue_deadline,
+        "test queue timeout",
+    );
+    let outcome = tokio::time::timeout(Duration::from_secs(1), enqueue)
         .await
-        .expect("a ready EPP rejection should win over full-queue backpressure")
-        .expect("a ready EPP rejection should complete the session");
+        .expect("an EPP rejection must wake the capacity wait before the queue deadline")
+        .expect("an EPP rejection should win over full-queue backpressure")
+        .expect("an EPP rejection should complete the session");
     match outcome {
         ResponseBodyOutcome::Immediate { response, metadata } => {
             assert!(response.status.as_ref().is_some_and(|status| status.code == 429));
@@ -9060,6 +9115,18 @@ processing_mode:
         first_response_chunk,
         Some(Bytes::from_static(b"first token")),
         "response reporting must preserve the source chunk"
+    );
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while response_body_chunks.lock().await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("EPP must receive the first chunk before Praxis reports EOS");
+    assert_eq!(
+        *response_body_chunks.lock().await,
+        vec![(b"first token".to_vec(), false)],
+        "the first chunk must be reported on its own, not held until EOS"
     );
     let mut response_eos = Some(Bytes::from_static(b"second token"));
     let action = filter.on_response_body(&mut ctx, &mut response_eos, true).unwrap();

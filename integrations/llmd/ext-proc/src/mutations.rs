@@ -606,7 +606,7 @@ fn proto_header_value(key: &str, value: &http::HeaderValue) -> HeaderValue {
 /// [`HeaderAppendAction`]: crate::proto::envoy::service::common::v3::header_value_option::HeaderAppendAction
 /// [`AppendIfExistsOrAdd`]: crate::proto::envoy::service::common::v3::header_value_option::HeaderAppendAction::AppendIfExistsOrAdd
 /// [`OverwriteIfExistsOrAdd`]: crate::proto::envoy::service::common::v3::header_value_option::HeaderAppendAction::OverwriteIfExistsOrAdd
-fn resolve_append_action(hvo: &HeaderValueOption) -> HeaderAppendAction {
+pub(crate) fn resolve_append_action(hvo: &HeaderValueOption) -> HeaderAppendAction {
     if hvo.append_action != 0 {
         return HeaderAppendAction::try_from(hvo.append_action).unwrap_or(HeaderAppendAction::AppendIfExistsOrAdd);
     }

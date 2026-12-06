@@ -97,7 +97,10 @@ pub(crate) struct ExchangeConfig {
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ExchangeError {
     /// gRPC transport or protocol error.
-    #[error("ext_proc gRPC error: {0}")]
+    ///
+    /// Displays the status code only: processors can echo request or
+    /// response content in the status message, which must stay out of logs.
+    #[error("ext_proc gRPC error: {:?}", .0.code())]
     Grpc(#[from] tonic::Status),
 
     /// A processing-state deadline expired.

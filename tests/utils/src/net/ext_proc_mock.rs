@@ -757,6 +757,8 @@ fn immediate(status: i32) -> ProcessingResponse {
         ..Default::default()
     }
 }
+/// Mirror llm-d-router, which sets only the key and raw value and so sends
+/// the default append action.
 fn header_mutation(name: &str, value: &str) -> HeaderValueOption {
     HeaderValueOption {
         header: Some(HeaderValue {
@@ -764,7 +766,6 @@ fn header_mutation(name: &str, value: &str) -> HeaderValueOption {
             raw_value: value.as_bytes().to_vec(),
             ..Default::default()
         }),
-        append_action: HeaderAppendAction::OverwriteIfExistsOrAdd.into(),
         ..Default::default()
     }
 }

@@ -81,7 +81,7 @@ use tonic::transport::{Channel, Endpoint};
 use crate::{
     duplex::{ExchangeConfig, ExchangeError, ExchangeEvent, ExtProcExchange},
     proto::envoy::service::{
-        common::v3::{Metadata, header_value_option::HeaderAppendAction},
+        common::v3::{HeaderValue, Metadata, header_value_option::HeaderAppendAction},
         ext_proc::v3::{
             BodyResponse, HeaderMutation, HeadersResponse, HttpBody, HttpHeaders, ImmediateResponse, body_mutation,
             processing_request,
@@ -1837,20 +1837,7 @@ fn endpoint_from_header_mutation(response: &HeadersResponse) -> Result<&str, Fil
         .as_ref()
         .and_then(|common| common.header_mutation.as_ref())
         .ok_or_else(|| -> FilterError { "ext_proc: endpoint picker response is missing destination header".into() })?;
-    let mut destinations = mutation
-        .set_headers
-        .iter()
-        .filter_map(|option| option.header.as_ref().map(|header| (option, header)))
-        .filter(|(_option, header)| header.key.eq_ignore_ascii_case(DESTINATION_ENDPOINT_HEADER));
-    let Some((destination, header)) = destinations.next() else {
-        return Err("ext_proc: endpoint picker response must set exactly one destination header".into());
-    };
-    if destinations.next().is_some() {
-        return Err("ext_proc: endpoint picker response must set exactly one destination header".into());
-    }
-    if destination.append_action != HeaderAppendAction::OverwriteIfExistsOrAdd as i32 {
-        return Err("ext_proc: endpoint picker destination header must use OverwriteIfExistsOrAdd".into());
-    }
+    let header = sole_destination_header(mutation)?;
     let value = if header.raw_value.is_empty() {
         header.value.as_str()
     } else {
@@ -1861,7 +1848,33 @@ fn endpoint_from_header_mutation(response: &HeadersResponse) -> Result<&str, Fil
     if value.is_empty() {
         return Err("ext_proc: endpoint picker destination header is empty".into());
     }
+    // A value that cannot be installed as a header would be dropped after its
+    // metadata was already published.
+    if http::HeaderValue::from_str(value).is_err() {
+        return Err("ext_proc: endpoint picker destination is not a valid header value".into());
+    }
     Ok(value)
+}
+
+/// Find the one destination header that an EPP reply sets unconditionally.
+fn sole_destination_header(mutation: &HeaderMutation) -> Result<&HeaderValue, FilterError> {
+    let mut destinations = mutation
+        .set_headers
+        .iter()
+        .filter_map(|option| option.header.as_ref().map(|header| (option, header)))
+        .filter(|(_option, header)| header.key.eq_ignore_ascii_case(DESTINATION_ENDPOINT_HEADER));
+    let (Some((option, header)), None) = (destinations.next(), destinations.next()) else {
+        return Err("ext_proc: endpoint picker response must set exactly one destination header".into());
+    };
+    // Conditional actions depend on headers already present, so the validated
+    // pick might never be published. llm-d sends the default (append) action.
+    if matches!(
+        mutations::resolve_append_action(option),
+        HeaderAppendAction::OverwriteIfExists | HeaderAppendAction::AddIfAbsent
+    ) {
+        return Err("ext_proc: endpoint picker destination header must be set unconditionally".into());
+    }
+    Ok(header)
 }
 
 /// Extract the destination endpoint from Endpoint Picker dynamic metadata.
