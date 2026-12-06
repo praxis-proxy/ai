@@ -434,6 +434,8 @@ struct EndpointPickerProcessor {
     request_body_response: ProcessingResponse,
     state: State,
     behavior: BodyBehavior,
+    /// A response-header edit sent after llm-d's echo.
+    response_header: Option<HeaderValueOption>,
 }
 
 #[async_trait]
@@ -445,12 +447,13 @@ impl ExternalProcessor for EndpointPickerProcessor {
         request: tonic::Request<tonic::Streaming<ProcessingRequest>>,
     ) -> Result<tonic::Response<Self::ProcessStream>, tonic::Status> {
         self.state.streams.fetch_add(1, Ordering::SeqCst);
-        let (destination, metadata, request_body_response, state, behavior) = (
+        let (destination, metadata, request_body_response, state, behavior, response_header) = (
             self.destination.clone(),
             self.metadata.clone(),
             self.request_body_response.clone(),
             self.state.clone(),
             self.behavior,
+            self.response_header.clone(),
         );
         let mut stream = request.into_inner();
         let (tx, rx) = tokio::sync::mpsc::channel(8);
@@ -480,7 +483,12 @@ impl ExternalProcessor for EndpointPickerProcessor {
             *state.served.lock().expect("served lock") = Some(served);
             // llm-d completes a chat request on a terminal body event. End of
             // stream on the headers leaves it to the abnormal cleanup path.
-            if tx.send(Ok(response_headers_reply(response_headers))).await.is_err() || response_headers.end_of_stream {
+            if tx
+                .send(Ok(response_headers_reply(response_headers, response_header)))
+                .await
+                .is_err()
+                || response_headers.end_of_stream
+            {
                 return;
             }
             loop {
@@ -583,6 +591,38 @@ pub fn start_mock_endpoint_picker_processor_rewriting_request_destination(
     )
 }
 
+/// How an explicit EPP response-header edit states its action on the wire.
+#[derive(Clone, Copy, Debug)]
+pub enum ExplicitOverwrite {
+    /// `append_action: OVERWRITE_IF_EXISTS_OR_ADD`.
+    AppendAction,
+    /// The deprecated `append: false`.
+    DeprecatedAppendFalse,
+}
+
+/// Start EPP that follows llm-d's response-header echo with an explicit
+/// overwrite of `key`.
+#[must_use]
+pub fn start_mock_endpoint_picker_processor_overwriting_response_header(
+    destination: &str,
+    key: &str,
+    value: &str,
+    action: ExplicitOverwrite,
+) -> EndpointPickerProcessorGuard {
+    let mut header = reply_header(key, value, HeaderAppendAction::OverwriteIfExistsOrAdd);
+    if matches!(action, ExplicitOverwrite::DeprecatedAppendFalse) {
+        header.append_action = 0;
+        header.append = Some(false);
+    }
+    start_epp_with(
+        destination,
+        destination,
+        BodyBehavior::Continue,
+        body_continue(),
+        Some(header),
+    )
+}
+
 fn start_epp(destination: &str, metadata: &str, behavior: BodyBehavior) -> EndpointPickerProcessorGuard {
     start_epp_with_request_body_response(destination, metadata, behavior, body_continue())
 }
@@ -593,6 +633,16 @@ fn start_epp_with_request_body_response(
     behavior: BodyBehavior,
     request_body_response: ProcessingResponse,
 ) -> EndpointPickerProcessorGuard {
+    start_epp_with(destination, metadata, behavior, request_body_response, None)
+}
+
+fn start_epp_with(
+    destination: &str,
+    metadata: &str,
+    behavior: BodyBehavior,
+    request_body_response: ProcessingResponse,
+    response_header: Option<HeaderValueOption>,
+) -> EndpointPickerProcessorGuard {
     let state = State::new();
     let processor = EndpointPickerProcessor {
         destination: destination.to_owned(),
@@ -600,6 +650,7 @@ fn start_epp_with_request_body_response(
         request_body_response,
         state: state.clone(),
         behavior,
+        response_header,
     };
     let (addr, shutdown) = serve(processor);
     EndpointPickerProcessorGuard {
@@ -739,7 +790,7 @@ fn response_headers_continue() -> ProcessingResponse {
 /// Mirror llm-d-router, which adds a debug header and echoes the worker's
 /// headers with the default append action. It collects them in a map keyed by
 /// name, so a repeated field comes back once, with its last value.
-fn response_headers_reply(received: &HttpHeaders) -> ProcessingResponse {
+fn response_headers_reply(received: &HttpHeaders, extra: Option<HeaderValueOption>) -> ProcessingResponse {
     let mut last_values: Vec<&HeaderValue> = Vec::new();
     for header in received.headers.iter().flat_map(|map| &map.headers) {
         if header.key.starts_with(':') {
@@ -760,6 +811,7 @@ fn response_headers_reply(received: &HttpHeaders) -> ProcessingResponse {
                 header_mutation: Some(HeaderMutation {
                     set_headers: std::iter::once(header_mutation("x-went-into-resp-headers", "true"))
                         .chain(echoed)
+                        .chain(extra)
                         .collect(),
                     ..Default::default()
                 }),

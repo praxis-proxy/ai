@@ -179,6 +179,34 @@ pub(crate) fn response_to_proto_headers(ctx: &HttpFilterContext<'_>) -> HttpHead
 /// Delegates to request or response mutation based on the
 /// current processing [`Phase`].
 pub(crate) fn apply_headers_response(hr: &HeadersResponse, ctx: &mut HttpFilterContext<'_>, phase: Phase) {
+    apply_headers_response_for(hr, ctx, phase, ResponseEcho::Overwrite);
+}
+
+/// Apply a [`HeadersResponse`] from an Endpoint Picker.
+///
+/// Same as [`apply_headers_response`], except that an implicit overwrite
+/// echoing a repeated response field's last value leaves the field alone.
+pub(crate) fn apply_endpoint_picker_headers_response(
+    hr: &HeadersResponse,
+    ctx: &mut HttpFilterContext<'_>,
+    phase: Phase,
+) {
+    apply_headers_response_for(hr, ctx, phase, ResponseEcho::KeepRepeatedField);
+}
+
+/// How an implicit overwrite treats the last value of a repeated response field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ResponseEcho {
+    /// Envoy semantics: the value replaces every existing one.
+    Overwrite,
+    /// llm-d keeps one value per header name and echoes it back without an
+    /// action, so a field the worker repeated, such as `Set-Cookie`, returns
+    /// as its last value only. Leave the field as the worker sent it.
+    KeepRepeatedField,
+}
+
+/// Apply a [`HeadersResponse`] with the given echo handling.
+fn apply_headers_response_for(hr: &HeadersResponse, ctx: &mut HttpFilterContext<'_>, phase: Phase, echo: ResponseEcho) {
     let Some(common) = &hr.response else {
         return;
     };
@@ -188,7 +216,7 @@ pub(crate) fn apply_headers_response(hr: &HeadersResponse, ctx: &mut HttpFilterC
 
     match phase {
         Phase::Request => apply_request_header_mutation(mutation, ctx),
-        Phase::Response => apply_response_header_mutation(mutation, ctx),
+        Phase::Response => apply_response_header_mutation(mutation, ctx, echo),
     }
 }
 
@@ -425,13 +453,17 @@ pub(crate) fn begin_ordered_pre_read_mutations(ctx: &mut HttpFilterContext<'_>) 
 /// Modifies [`HttpFilterContext::response_header`] directly and
 /// sets [`HttpFilterContext::response_headers_modified`] when
 /// any mutation is applied. Pseudo-headers are skipped.
-pub(crate) fn apply_response_header_mutation(mutation: &HeaderMutation, ctx: &mut HttpFilterContext<'_>) {
+pub(crate) fn apply_response_header_mutation(
+    mutation: &HeaderMutation,
+    ctx: &mut HttpFilterContext<'_>,
+    echo: ResponseEcho,
+) {
     let Some(resp) = ctx.response_header.as_mut() else {
         return;
     };
 
     let removes = remove_response_headers(&mutation.remove_headers, resp);
-    let sets = set_response_headers(&mutation.set_headers, resp);
+    let sets = set_response_headers(&mutation.set_headers, resp, echo);
 
     if sets || removes {
         ctx.response_headers_modified = true;
@@ -439,7 +471,7 @@ pub(crate) fn apply_response_header_mutation(mutation: &HeaderMutation, ctx: &mu
 }
 
 /// Apply set-header mutations to a response, returning whether any were applied.
-fn set_response_headers(headers: &[HeaderValueOption], resp: &mut praxis_filter::Response) -> bool {
+fn set_response_headers(headers: &[HeaderValueOption], resp: &mut praxis_filter::Response, echo: ResponseEcho) -> bool {
     let mut modified = false;
     for hvo in headers {
         let Some(hv) = &hvo.header else { continue };
@@ -454,7 +486,7 @@ fn set_response_headers(headers: &[HeaderValueOption], resp: &mut praxis_filter:
             continue;
         };
 
-        if dispatch_response_header(hvo, name, val, resp) {
+        if dispatch_response_header(hvo, name, val, resp, echo) {
             modified = true;
         }
     }
@@ -467,6 +499,7 @@ fn dispatch_response_header(
     name: http::HeaderName,
     val: http::HeaderValue,
     resp: &mut praxis_filter::Response,
+    echo: ResponseEcho,
 ) -> bool {
     use crate::proto::envoy::service::common::v3::header_value_option::HeaderAppendAction;
 
@@ -476,11 +509,7 @@ fn dispatch_response_header(
             true
         },
         HeaderAppendAction::OverwriteIfExistsOrAdd => {
-            // llm-d keeps one value per header name and echoes it back, so a
-            // field the worker repeated, such as `Set-Cookie`, returns as its
-            // last value only. Overwriting would drop the others, and a value
-            // already on the response asks for no change.
-            if resp.headers.get_all(&name).iter().any(|existing| existing == val) {
+            if is_implicit_last_value_echo(hvo, &name, &val, resp, echo) {
                 return false;
             }
             resp.headers.insert(name, val);
@@ -601,6 +630,28 @@ fn proto_header_value(key: &str, value: &http::HeaderValue) -> HeaderValue {
             raw_value: value.as_bytes().to_vec(),
         },
     }
+}
+
+/// Whether an Endpoint Picker reply only echoes a repeated field's last value.
+fn is_implicit_last_value_echo(
+    hvo: &HeaderValueOption,
+    name: &http::HeaderName,
+    val: &http::HeaderValue,
+    resp: &praxis_filter::Response,
+    echo: ResponseEcho,
+) -> bool {
+    echo == ResponseEcho::KeepRepeatedField
+        && !has_explicit_append_action(hvo)
+        && resp.headers.get_all(name).iter().next_back() == Some(val)
+}
+
+/// Whether the processor chose an action rather than leaving it unset.
+///
+/// `append_action` is a proto3 enum without presence, so its zero value
+/// cannot be told apart from an unset field; the deprecated `append` wrapper
+/// is present only when sent.
+fn has_explicit_append_action(hvo: &HeaderValueOption) -> bool {
+    hvo.append_action != 0 || hvo.append.is_some()
 }
 
 /// Resolve the [`HeaderAppendAction`] for a [`HeaderValueOption`].

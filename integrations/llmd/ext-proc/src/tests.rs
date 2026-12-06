@@ -1685,7 +1685,7 @@ fn apply_response_header_mutation_modifies_response() {
         remove_headers: vec![],
     };
 
-    mutations::apply_response_header_mutation(&mutation, &mut ctx);
+    mutations::apply_response_header_mutation(&mutation, &mut ctx, mutations::ResponseEcho::Overwrite);
 
     assert!(ctx.response_headers_modified, "should set response_headers_modified");
     let resp = ctx.response_header.unwrap();
@@ -1709,7 +1709,7 @@ fn apply_response_header_mutation_removes_header() {
         remove_headers: vec!["x-remove-me".to_owned()],
     };
 
-    mutations::apply_response_header_mutation(&mutation, &mut ctx);
+    mutations::apply_response_header_mutation(&mutation, &mut ctx, mutations::ResponseEcho::Overwrite);
 
     assert!(ctx.response_headers_modified, "should set response_headers_modified");
     let resp = ctx.response_header.unwrap();
@@ -1736,7 +1736,7 @@ fn apply_response_header_mutation_removes_before_sets() {
         remove_headers: vec!["x-target".to_owned()],
     };
 
-    mutations::apply_response_header_mutation(&mutation, &mut ctx);
+    mutations::apply_response_header_mutation(&mutation, &mut ctx, mutations::ResponseEcho::Overwrite);
 
     assert!(ctx.response_headers_modified, "should set response_headers_modified");
     let resp = ctx.response_header.unwrap();
@@ -1759,7 +1759,7 @@ fn apply_response_header_mutation_remove_absent_does_not_mark_modified() {
         remove_headers: vec!["x-nonexistent".to_owned()],
     };
 
-    mutations::apply_response_header_mutation(&mutation, &mut ctx);
+    mutations::apply_response_header_mutation(&mutation, &mut ctx, mutations::ResponseEcho::Overwrite);
 
     assert!(
         !ctx.response_headers_modified,
@@ -1779,7 +1779,7 @@ fn apply_response_header_mutation_skips_pseudo_headers() {
         remove_headers: vec![":status".to_owned()],
     };
 
-    mutations::apply_response_header_mutation(&mutation, &mut ctx);
+    mutations::apply_response_header_mutation(&mutation, &mut ctx, mutations::ResponseEcho::Overwrite);
 
     assert!(
         !ctx.response_headers_modified,
@@ -1797,7 +1797,7 @@ fn apply_response_header_mutation_noop_when_no_response() {
         remove_headers: vec![],
     };
 
-    mutations::apply_response_header_mutation(&mutation, &mut ctx);
+    mutations::apply_response_header_mutation(&mutation, &mut ctx, mutations::ResponseEcho::Overwrite);
 
     assert!(
         !ctx.response_headers_modified,
@@ -1830,7 +1830,7 @@ fn response_header_overwrite_action_replaces() {
         remove_headers: vec![],
     };
 
-    mutations::apply_response_header_mutation(&mutation, &mut ctx);
+    mutations::apply_response_header_mutation(&mutation, &mut ctx, mutations::ResponseEcho::Overwrite);
 
     let resp = ctx.response_header.unwrap();
     assert_eq!(
@@ -1853,7 +1853,7 @@ fn response_header_zero_action_with_append_true_appends() {
         remove_headers: vec![],
     };
 
-    mutations::apply_response_header_mutation(&mutation, &mut ctx);
+    mutations::apply_response_header_mutation(&mutation, &mut ctx, mutations::ResponseEcho::Overwrite);
 
     let resp = ctx.response_header.unwrap();
     let values: Vec<&str> = resp
@@ -1882,7 +1882,7 @@ fn response_header_zero_action_with_append_false_overwrites() {
         remove_headers: vec![],
     };
 
-    mutations::apply_response_header_mutation(&mutation, &mut ctx);
+    mutations::apply_response_header_mutation(&mutation, &mut ctx, mutations::ResponseEcho::Overwrite);
 
     let resp = ctx.response_header.unwrap();
     assert_eq!(
@@ -1905,7 +1905,7 @@ fn response_header_both_unset_overwrites() {
         remove_headers: vec![],
     };
 
-    mutations::apply_response_header_mutation(&mutation, &mut ctx);
+    mutations::apply_response_header_mutation(&mutation, &mut ctx, mutations::ResponseEcho::Overwrite);
 
     let resp = ctx.response_header.unwrap();
     let values: Vec<&str> = resp
@@ -1942,7 +1942,7 @@ fn response_header_overwrite_if_exists_replaces_present() {
         remove_headers: vec![],
     };
 
-    mutations::apply_response_header_mutation(&mutation, &mut ctx);
+    mutations::apply_response_header_mutation(&mutation, &mut ctx, mutations::ResponseEcho::Overwrite);
 
     assert!(ctx.response_headers_modified, "should mark as modified");
     let resp = ctx.response_header.unwrap();
@@ -1968,7 +1968,7 @@ fn response_header_overwrite_if_exists_skips_absent() {
         remove_headers: vec![],
     };
 
-    mutations::apply_response_header_mutation(&mutation, &mut ctx);
+    mutations::apply_response_header_mutation(&mutation, &mut ctx, mutations::ResponseEcho::Overwrite);
 
     assert!(
         !ctx.response_headers_modified,
@@ -1996,7 +1996,7 @@ fn response_header_add_if_absent_adds_missing() {
         remove_headers: vec![],
     };
 
-    mutations::apply_response_header_mutation(&mutation, &mut ctx);
+    mutations::apply_response_header_mutation(&mutation, &mut ctx, mutations::ResponseEcho::Overwrite);
 
     assert!(ctx.response_headers_modified, "should mark as modified");
     let resp = ctx.response_header.unwrap();
@@ -2023,7 +2023,7 @@ fn response_header_add_if_absent_skips_existing() {
         remove_headers: vec![],
     };
 
-    mutations::apply_response_header_mutation(&mutation, &mut ctx);
+    mutations::apply_response_header_mutation(&mutation, &mut ctx, mutations::ResponseEcho::Overwrite);
 
     assert!(
         !ctx.response_headers_modified,
@@ -10356,61 +10356,117 @@ fn host_protection_does_not_block_ordinary_headers() {
 // -----------------------------------------------------------------------------
 
 /// Apply `mutation` to a response carrying two distinct cookies and return
-/// the cookies left on it.
-fn cookies_after(mutation: &HeaderMutation) -> Vec<String> {
+/// the `Set-Cookie` and `X-Picker` fields left on it, in order.
+fn cookie_fields_after(mutation: &HeaderMutation, echo: mutations::ResponseEcho) -> Vec<String> {
     let req = make_request(Method::GET, "/");
     let mut resp = make_response();
-    resp.headers.append("set-cookie", "first=one".parse().unwrap());
-    resp.headers.append("set-cookie", "second=two".parse().unwrap());
+    resp.headers.append("set-cookie", "first=one; Path=/".parse().unwrap());
+    resp.headers.append("set-cookie", "second=two; Path=/".parse().unwrap());
     let mut ctx = make_ctx(&req);
     ctx.response_header = Some(&mut resp);
 
-    mutations::apply_response_header_mutation(mutation, &mut ctx);
+    mutations::apply_response_header_mutation(mutation, &mut ctx, echo);
 
     let resp = ctx.response_header.unwrap();
-    resp.headers
-        .get_all("set-cookie")
-        .iter()
-        .map(|value| value.to_str().unwrap().to_owned())
+    ["set-cookie", "x-picker"]
+        .into_iter()
+        .flat_map(|name| {
+            resp.headers
+                .get_all(name)
+                .iter()
+                .map(move |value| format!("{name}: {}", value.to_str().unwrap()))
+        })
         .collect()
 }
 
 #[test]
-fn response_header_echo_of_a_present_value_keeps_repeated_fields() {
-    let echo = HeaderMutation {
-        set_headers: vec![make_hvo("set-cookie", "second=two")],
+fn response_header_mutations_keep_only_the_implicit_endpoint_picker_echo() {
+    use mutations::ResponseEcho::{KeepRepeatedField, Overwrite};
+
+    use crate::proto::envoy::service::common::v3::header_value_option::HeaderAppendAction;
+
+    const FIRST: &str = "first=one; Path=/";
+    const SECOND: &str = "second=two; Path=/";
+    let overwrite = HeaderAppendAction::OverwriteIfExistsOrAdd as i32;
+    let set = |hvo| HeaderMutation {
+        set_headers: vec![hvo],
         remove_headers: vec![],
     };
-    assert_eq!(
-        cookies_after(&echo),
-        ["first=one", "second=two"],
-        "echoing one of the worker's cookies must not drop the other"
-    );
-}
-
-#[test]
-fn response_header_overwrite_with_a_new_value_replaces_repeated_fields() {
-    let overwrite = HeaderMutation {
-        set_headers: vec![make_hvo("set-cookie", "third=three")],
-        remove_headers: vec![],
-    };
-    assert_eq!(
-        cookies_after(&overwrite),
-        ["third=three"],
-        "a value the worker did not send is an intentional replacement"
-    );
-}
-
-#[test]
-fn response_header_removal_drops_repeated_fields() {
-    let removal = HeaderMutation {
-        set_headers: vec![],
-        remove_headers: vec!["set-cookie".to_owned()],
-    };
-    assert!(
-        cookies_after(&removal).is_empty(),
-        "a removal must still drop every value"
-    );
+    let cookie = |value: &str| format!("set-cookie: {value}");
+    let cases = [
+        (
+            "implicit echo of the last value",
+            KeepRepeatedField,
+            set(make_hvo("set-cookie", SECOND)),
+            vec![cookie(FIRST), cookie(SECOND)],
+        ),
+        (
+            "explicit OVERWRITE_IF_EXISTS_OR_ADD",
+            KeepRepeatedField,
+            set(make_hvo_with_append("set-cookie", FIRST, overwrite, None)),
+            vec![cookie(FIRST)],
+        ),
+        (
+            "explicit overwrite with the last value",
+            KeepRepeatedField,
+            set(make_hvo_with_append("set-cookie", SECOND, overwrite, None)),
+            vec![cookie(SECOND)],
+        ),
+        (
+            "deprecated append: false",
+            KeepRepeatedField,
+            set(make_hvo_with_append("set-cookie", FIRST, 0, Some(false))),
+            vec![cookie(FIRST)],
+        ),
+        (
+            "implicit value that is not the last",
+            KeepRepeatedField,
+            set(make_hvo("set-cookie", FIRST)),
+            vec![cookie(FIRST)],
+        ),
+        (
+            "explicit append",
+            KeepRepeatedField,
+            set(make_hvo_with_append("set-cookie", "third=three", 0, Some(true))),
+            vec![cookie(FIRST), cookie(SECOND), cookie("third=three")],
+        ),
+        (
+            "implicit overwrite with a new value",
+            KeepRepeatedField,
+            set(make_hvo("set-cookie", "third=three")),
+            vec![cookie("third=three")],
+        ),
+        (
+            "removal",
+            KeepRepeatedField,
+            HeaderMutation {
+                set_headers: vec![],
+                remove_headers: vec!["set-cookie".to_owned()],
+            },
+            vec![],
+        ),
+        (
+            "new picker-plugin header",
+            KeepRepeatedField,
+            set(make_hvo("x-picker", "scored")),
+            vec![cookie(FIRST), cookie(SECOND), "x-picker: scored".to_owned()],
+        ),
+        (
+            "general ext_proc implicit overwrite",
+            Overwrite,
+            set(make_hvo("set-cookie", SECOND)),
+            vec![cookie(SECOND)],
+        ),
+        (
+            "general ext_proc explicit overwrite",
+            Overwrite,
+            set(make_hvo_with_append("set-cookie", FIRST, overwrite, None)),
+            vec![cookie(FIRST)],
+        ),
+    ];
+    for (name, echo, mutation, expected) in cases {
+        assert_eq!(cookie_fields_after(&mutation, echo), expected, "{name}");
+    }
 }
 
 // -----------------------------------------------------------------------------

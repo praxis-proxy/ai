@@ -15,6 +15,7 @@ use praxis_test_utils::{
     Backend, HttpReadOutcome, StatefulCapturingBackend, free_port, http_post, http_send, http_send_with_outcome,
     json_post, json_post_with_header,
     net::ext_proc_mock::{
+        ExplicitOverwrite, start_mock_endpoint_picker_processor_overwriting_response_header,
         start_mock_processor_without_destination, start_mock_routing_processor_with_body_replacement,
         start_mock_routing_processor_with_reply_header,
     },
@@ -502,6 +503,43 @@ fn llmd_ext_proc_routing_example_keeps_repeated_worker_headers_when_epp_echoes_o
         Some("true"),
         "a header EPP adds must still reach the client"
     );
+}
+
+#[test]
+fn llmd_ext_proc_routing_example_applies_an_explicit_epp_cookie_overwrite() {
+    for action in [
+        ExplicitOverwrite::AppendAction,
+        ExplicitOverwrite::DeprecatedAppendFalse,
+    ] {
+        let backend = Backend::fixed("ok")
+            .header("Set-Cookie", "first=one; Path=/")
+            .header("Set-Cookie", "second=two; Path=/")
+            .start_with_shutdown();
+        let processor = start_mock_endpoint_picker_processor_overwriting_response_header(
+            &format!("127.0.0.1:{}", backend.port()),
+            "set-cookie",
+            "first=one; Path=/",
+            action,
+        );
+        let proxy = start_proxy(&super::load_example_config(
+            "llmd-ext-proc-routing.yaml",
+            free_port(),
+            HashMap::from([("127.0.0.1:3001", processor.port())]),
+        ));
+
+        let raw = http_send(proxy.addr(), &json_post("/v1/chat/completions", CHAT_REQUEST));
+
+        assert_eq!(
+            parse_status(&raw),
+            200,
+            "{action:?}: the worker status should pass through"
+        );
+        assert_eq!(
+            parse_header_all(&raw, "set-cookie"),
+            ["first=one; Path=/"],
+            "{action:?}: an explicit overwrite after llm-d's echo must leave only the chosen cookie"
+        );
+    }
 }
 
 #[test]

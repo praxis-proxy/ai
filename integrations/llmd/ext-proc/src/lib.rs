@@ -1363,7 +1363,11 @@ impl ExtProcFilter {
         match event {
             ExchangeEvent::ResponseHeaders { response, metadata } => {
                 apply_dynamic_metadata(metadata, ctx);
-                mutations::apply_headers_response(&response, ctx, Phase::Response);
+                if self.endpoint_picker_protocol {
+                    mutations::apply_endpoint_picker_headers_response(&response, ctx, Phase::Response);
+                } else {
+                    mutations::apply_headers_response(&response, ctx, Phase::Response);
+                }
                 Ok(FilterAction::Continue)
             },
             ExchangeEvent::Immediate { response, metadata } => {
