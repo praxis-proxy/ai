@@ -32,9 +32,6 @@ const DEFAULT_FILES_TABLE: &str = "openai_files";
 #[serde(deny_unknown_fields)]
 pub(crate) struct FilesConfig {
     /// Metadata catalog settings.
-    ///
-    /// `singleton_map` lets the YAML `Value` the filter receives select the
-    /// backend by key, which its default enum handling reserves for `!tags`.
     #[serde(with = "serde_yaml::with::singleton_map")]
     pub catalog: CatalogConfig,
 }
