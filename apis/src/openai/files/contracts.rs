@@ -40,6 +40,18 @@ pub(crate) const MIN_EXPIRATION_SECONDS: u32 = 3_600;
 /// Highest accepted `expires_after.seconds` (thirty days).
 pub(crate) const MAX_EXPIRATION_SECONDS: u32 = 2_592_000;
 
+/// Validate an expiration interval from file creation.
+pub(super) fn validate_expiration_seconds(seconds: u32) -> Result<(), InvalidField> {
+    if (MIN_EXPIRATION_SECONDS..=MAX_EXPIRATION_SECONDS).contains(&seconds) {
+        Ok(())
+    } else {
+        Err(InvalidField::new(
+            "expires_after[seconds]",
+            format!("must be between {MIN_EXPIRATION_SECONDS} and {MAX_EXPIRATION_SECONDS}"),
+        ))
+    }
+}
+
 /// Lowest accepted list `limit`.
 pub(crate) const MIN_LIST_LIMIT: u32 = 1;
 
@@ -429,14 +441,8 @@ impl FileExpirationAfter {
     ///
     /// Returns [`InvalidField`] when `seconds` is outside 3600..=2592000.
     pub(crate) fn validate(self) -> Result<Self, InvalidField> {
-        if (MIN_EXPIRATION_SECONDS..=MAX_EXPIRATION_SECONDS).contains(&self.seconds) {
-            Ok(self)
-        } else {
-            Err(InvalidField::new(
-                "expires_after[seconds]",
-                format!("must be between {MIN_EXPIRATION_SECONDS} and {MAX_EXPIRATION_SECONDS}"),
-            ))
-        }
+        validate_expiration_seconds(self.seconds)?;
+        Ok(self)
     }
 
     /// Build from the multipart form fields `expires_after[anchor]` and

@@ -5,10 +5,10 @@
 //!
 //! With `openai-files`, this module also exposes the service, metadata
 //! catalog, and byte-store contracts for a local implementation. The default
-//! service implements `retrieve`, `list` and `delete`; upload and content are
-//! still placeholders. The `openai_files` filter serves list, retrieve and
-//! delete from the catalog and passes the other operations through. The filter
-//! is not registered yet, so no pipeline can select it (#504).
+//! service implements upload, retrieve, list and delete. The `openai_files`
+//! filter serves list, retrieve and delete from the catalog and passes upload
+//! and download through. Filter registration and provisioning are tracked in
+//! #504.
 
 #[cfg(feature = "openai-files")]
 mod config;
@@ -41,7 +41,9 @@ pub use openapi::implementation_openapi_json;
 #[cfg(feature = "openai-files")]
 pub use praxis_ai_store::{CatalogError, FileCatalog};
 #[cfg(feature = "openai-files")]
-pub use service::{DefaultFileService, FileDownload, FileService, FileServiceError, FileUploadSession};
+pub use service::{
+    DefaultFileService, FileDownload, FileService, FileServiceConfigError, FileServiceError, FileUploadSession,
+};
 #[cfg(feature = "openai-files-s3")]
 pub use store::S3FileStore;
 #[cfg(feature = "openai-files")]

@@ -223,8 +223,8 @@
           "feature": "multimodal-image",
           "label": "Image input",
           "status": "translated",
-          "note": "User messages only. An image in an assistant message, or in any message that also carries tool_use, is rejected 400.",
-          "evidence": "apis/src/anthropic/messages_to_chat_completions/request.rs:627-641; apis/src/anthropic/messages_to_chat_completions/request.rs:688",
+          "note": "Message images translate only when the selected cluster declares image in http.input_modalities; otherwise they are rejected 400 before the backend call. An image nested in tool_result content is rejected 400 whatever the cluster declares, because a Chat Completions tool message cannot carry it. An image in an assistant message, or in any message that also carries tool_use, is rejected 400.",
+          "evidence": "apis/src/anthropic/messages_to_chat_completions/mod.rs:364-370; apis/src/anthropic/messages_to_chat_completions/request.rs:983-990; apis/src/anthropic/messages_to_chat_completions/request.rs:1108-1121",
           "blocker": null
         },
         {
@@ -1180,7 +1180,7 @@
           "label": "Streaming",
           "status": "translated",
           "note": null,
-          "evidence": "apis/src/bedrock/converse/response.rs:369-401; apis/src/bedrock/converse/response.rs:404-620",
+          "evidence": "apis/src/bedrock/converse/response.rs:388-421; apis/src/bedrock/converse/response.rs:426-640",
           "blocker": null
         },
         {
@@ -1196,7 +1196,7 @@
           "label": "Mid-stream upstream failure is surfaced",
           "status": "translated",
           "note": "Exception and truncated frames become an in-band SSE error frame with a typed code and no [DONE].",
-          "evidence": "apis/src/bedrock/converse/mod.rs:414-438; apis/src/bedrock/converse/mod.rs:461-519; apis/src/bedrock/converse/response.rs:622-661",
+          "evidence": "apis/src/bedrock/converse/mod.rs:414-438; apis/src/bedrock/converse/mod.rs:461-519; apis/src/bedrock/converse/response.rs:642-685",
           "blocker": null
         },
         {
@@ -1204,7 +1204,7 @@
           "label": "Content-filter / safety signal reaches the client",
           "status": "translated",
           "note": "content_filtered and guardrail_intervened both map to content_filter. An unknown stopReason fails the response instead of defaulting to stop.",
-          "evidence": "apis/src/bedrock/converse/response.rs:67-104; apis/src/bedrock/converse/response.rs:134-140",
+          "evidence": "apis/src/bedrock/converse/response.rs:71-91; apis/src/bedrock/converse/response.rs:139-144",
           "blocker": null
         },
         {
@@ -1212,23 +1212,23 @@
           "label": "Token usage accounting",
           "status": "translated-lossy",
           "note": "Missing token fields default to 0 rather than erroring.",
-          "evidence": "apis/src/bedrock/converse/response.rs:310-330",
+          "evidence": "apis/src/bedrock/converse/response.rs:314-350",
           "blocker": null
         },
         {
           "feature": "cache-accounting",
           "label": "Prompt-cache token accounting",
-          "status": "dropped",
-          "note": "cacheReadInputTokens and cacheWriteInputTokens are discarded.",
-          "evidence": "apis/src/bedrock/converse/response.rs:310-330",
-          "blocker": "https://github.com/praxis-proxy/ai/issues/2054"
+          "status": "translated",
+          "note": "cacheReadInputTokens and cacheWriteInputTokens are added to prompt_tokens and carried as prompt_tokens_details.cached_tokens and cache_write_tokens on finite responses and on the trailing include_usage chunk. The details object carries only the counters Bedrock reported.",
+          "evidence": "apis/src/bedrock/converse/response.rs:314-350; apis/src/bedrock/converse/response.rs:148; apis/src/bedrock/converse/response.rs:621-625",
+          "blocker": null
         },
         {
           "feature": "reasoning-content",
           "label": "Reasoning / thinking content",
           "status": "translated-lossy",
           "note": "Reasoning text is surfaced in the vLLM `reasoning` field on both the finite message and streaming deltas. Lossy because reasoning signatures and redactedContent have no Chat Completions field and are omitted, so extended-thinking tool loops cannot be replayed to Bedrock. Malformed or unknown reasoningContent variants are rejected. Citation, toolResult and image content is rejected on both paths. A finite rejection returns HTTP 500 only when it fails before the upstream success headers reach the client; otherwise the proxy aborts the body and the client sees a connection error or an incomplete HTTP 200. A streaming rejection ends with an in-band error frame, and no later frame or [DONE] follows it.",
-          "evidence": "apis/src/bedrock/converse/response.rs:150-158; apis/src/bedrock/converse/response.rs:177-283; apis/src/bedrock/converse/response.rs:473-562; apis/src/bedrock/converse/mod.rs:401-422; apis/src/bedrock/converse/mod.rs:377-398",
+          "evidence": "apis/src/bedrock/converse/response.rs:153-158; apis/src/bedrock/converse/response.rs:181-287; apis/src/bedrock/converse/response.rs:493-582; apis/src/bedrock/converse/mod.rs:401-422; apis/src/bedrock/converse/mod.rs:377-398",
           "blocker": null
         },
         {
@@ -1305,7 +1305,7 @@
         "anthropic-messages-to-chat-completions",
         "chat-completions-to-bedrock-converse"
       ],
-      "summary": "Both translations surface reasoning text, but neither carries a replayable reasoning signature, so extended-thinking tool loops cannot continue against the native provider API. Bedrock drops both cache-token counters, and Anthropic maps cache reads while omitting the cache-write counter.",
+      "summary": "Both translations surface reasoning text, but neither carries a replayable reasoning signature, so extended-thinking tool loops cannot continue against the native provider API. Anthropic also maps cache reads while omitting the cache-write counter.",
       "blocker": "https://github.com/praxis-proxy/ai/issues/2058"
     },
     {
@@ -1341,11 +1341,11 @@
     }
   ],
   "status_totals": {
-    "dropped": 13,
+    "dropped": 12,
     "n-a": 10,
     "passthrough": 21,
     "rejected": 20,
-    "translated": 40,
+    "translated": 41,
     "translated-lossy": 26
   }
 }

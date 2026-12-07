@@ -34,15 +34,17 @@ loopback test stubs) only after its authority has been independently restricted.
 | `ai_guardrails` with NeMo | Configured `endpoint` | Global `allow_private_upstreams` | No-follow | Configured `outbound_chain`; no downstream headers by default |
 | `http_callout` | Configured `target.url` | `allow_private_addresses` | No-follow | Configured static headers plus allowed `forward_headers` |
 | `external_metering` balance check and usage report | Configured `metering_url` via `SubRequestClient` | `allow_private_endpoint` | No-follow | Anonymous; no downstream headers |
-| MCP client | Request-derived server URL or configured connector | `allow_loopback` for loopback only | No-follow | Sanitized request-provided MCP authorization/headers |
+| MCP client, URL-dialed | Request-derived server URL or a configured connector's `server_url`, run through the filter's `outbound_chain` | Global `insecure_options.allow_private_upstreams` | No-follow | Sanitized request-provided MCP authorization/headers plus `outbound_chain` mutations |
+| MCP client, broker-selected (`openai_mcp_connector` connector with `broker_path`) | Operator-configured server `cluster`, chosen by the `mcp` broker in the filter's `outbound_chain` and dialed by its `load_balancer` | Same as the `mcp` broker `backend_sessions` row | No-follow | The tool entry's `authorization`, forwarded by the broker to the selected server, plus `outbound_chain` mutations |
 | `mcp` broker `backend_sessions` handshake (`initialize` and answers to server requests on its stream, `notifications/initialized`, session `DELETE`) | Operator-configured server `cluster`, declared in top-level `clusters:` and dialed through the generated outbound chain's `load_balancer` | Literal private endpoints need global `allow_private_endpoints`; hostnames that resolve to private ranges need `allow_private_upstreams` or the cluster's `trusted_private_endpoints` | No-follow | Client headers named by `backend_sessions.forward_headers` (default `authorization`) plus `outbound_filters` mutations |
 | `azure_ad` token fetch | Configured authority plus tenant via `SubRequestClient` | `allow_private_authority` | No-follow | Client secret in the token POST body |
 | `gcp_adc` metadata fetch | Protocol-owned metadata endpoint via `SubRequestClient` | Intrinsic to metadata mode | No-follow | `Metadata-Flavor` protocol header; returned token is not forwarded back to metadata |
 | `gcp_adc` key-file token exchange | Key file `token_uri`, which must be exactly `https://oauth2.googleapis.com/token`, via `SubRequestClient` | None (public-only) | No-follow | Signed `RS256` assertion in the token POST body |
 
-The request-derived `file_url` and MCP transports keep stricter policies:
-they resolve once per attempt, validate every address against `AddressPolicy`,
-and allow private access only through their narrow origin or loopback controls.
+The request-derived `file_url` and URL-dialed MCP transports keep stricter
+policies: they resolve once per attempt and validate every address against
+`AddressPolicy`. `file_url` allows private access only through its exact origin
+allowlist, and MCP only under the global `allow_private_upstreams`.
 GCP metadata allows only Google's two protocol-owned metadata addresses via
 `AddressPolicy::AllowGoogleMetadata`.
 

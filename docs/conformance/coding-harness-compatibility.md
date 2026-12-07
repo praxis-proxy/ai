@@ -50,7 +50,7 @@ A deterministic fault test can supplement a qualified configuration when it uses
 
 ### Codex turn termination, provider errors and accounting
 
-The fixture-pinned Codex CLI 0.172.0 runs against a scripted provider through the [native configuration][codex-native] as it exists in the current commit, with `token_count` and `token_usage_metrics` added. That CLI and gateway build differ from the 0.170.0 GPU baseline above. Accounting is the per-tenant `praxis_ai_tokens_total` counter. The `codex-http` CI job runs these scenarios on every change in [`codex_faults.rs`](../../tests/integration/tests/suite/codex_faults.rs).
+The fixture-pinned Codex CLI 0.172.0 runs against a scripted provider through the [current native configuration][codex-native-current], with `token_count` and `token_usage_metrics` added. That CLI and gateway build differ from the 0.170.0 GPU baseline above. Accounting is the per-tenant `praxis_ai_tokens_total` counter. The `codex-http` CI job runs these scenarios on every change in [`codex_faults.rs`](../../tests/integration/tests/suite/codex_faults.rs).
 
 | Turn | Native Responses: what Codex shows | Gateway-metered usage |
 | --- | --- | --- |
@@ -84,6 +84,7 @@ The [upstream run][run] publishes qualification.json. Inspect the individual cas
 [build]: https://github.com/praxis-proxy/ai/tree/55e32bae0ed0f6e4b7e1a8cf38a8ad033be9ac19
 [claude-pin]: https://github.com/praxis-proxy/ai/blob/55e32bae0ed0f6e4b7e1a8cf38a8ad033be9ac19/tests/integration/fixtures/claude-code-cli/pin.toml
 [codex-native]: https://github.com/praxis-proxy/ai/blob/55e32bae0ed0f6e4b7e1a8cf38a8ad033be9ac19/examples/configs/openai/responses/client-tool-compat.yaml
+[codex-native-current]: https://github.com/praxis-proxy/ai/blob/main/examples/configs/openai/responses/client-tool-compat.yaml
 [codex-chat]: https://github.com/praxis-proxy/ai/blob/55e32bae0ed0f6e4b7e1a8cf38a8ad033be9ac19/examples/configs/openai/responses/client-tool-compat-chat-completions.yaml
 [claude-native]: https://github.com/praxis-proxy/ai/blob/55e32bae0ed0f6e4b7e1a8cf38a8ad033be9ac19/examples/configs/anthropic/messages-native-vllm.yaml
 [claude-chat]: https://github.com/praxis-proxy/ai/blob/55e32bae0ed0f6e4b7e1a8cf38a8ad033be9ac19/examples/configs/anthropic/messages-to-openai-vllm.yaml

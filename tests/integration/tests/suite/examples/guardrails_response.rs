@@ -146,6 +146,11 @@ fn response_guardrails_handles_gzip_capable_upstreams() {
     ] {
         for force_gzip in [false, true] {
             let (listener, port) = praxis_test_utils::bind_unique_port();
+            let nemo = start_capturing_backend(r#"{"status":"passed","content":"safe"}"#);
+            let proxy_port = free_port();
+            let config = load_response_config(proxy_port, port, nemo.port());
+            let proxy = start_proxy(&config);
+            // Start the upstream accept deadline after proxy readiness.
             let upstream = upstream.to_owned();
             let backend = std::thread::spawn(move || {
                 let mut stream = accept_gzip_upstream(&listener, Duration::from_secs(5))
@@ -168,10 +173,6 @@ fn response_guardrails_handles_gzip_capable_upstreams() {
                 let _sent = stream.write_all(body);
                 identity
             });
-            let nemo = start_capturing_backend(r#"{"status":"passed","content":"safe"}"#);
-            let proxy_port = free_port();
-            let config = load_response_config(proxy_port, port, nemo.port());
-            let proxy = start_proxy(&config);
             let raw = http_send(
                 proxy.addr(),
                 &format!(

@@ -147,6 +147,9 @@ COPY --chown=root:root --chmod=0444 integrations/llmd/ext-proc/NOTICE \
 COPY --from=builder --chown=root:root --chmod=0555 \
     /usr/local/bin/praxis-ai /usr/local/bin/praxis-ai
 
+# Alias so tooling that invokes `praxis` can run this image.
+RUN ln -s praxis-ai /usr/local/bin/praxis
+
 USER praxis:praxis
 
 WORKDIR /etc/praxis

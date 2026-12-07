@@ -1,19 +1,20 @@
 {
   "version": 1,
-  "scenario_id": "messages/tool-result-image-promotion",
+  "scenario_id": "messages/tool-result-trailing-content",
   "protocol": "anthropic_messages",
   "provenance": {
     "kind": "synthetic",
     "provider": "synthetic",
-    "model": "synthetic-tool-result-image-model",
-    "source_id": "controlled-anthropic-tool-result-image-promotion"
+    "model": "synthetic-tool-result-content-model",
+    "source_id": "controlled-anthropic-tool-result-trailing-content"
   },
   "normalization": {
     "version": 1,
     "linked_ids": {
       "call_chart": "call_recorded_0001",
-      "chatcmpl-tool-result-image-promotion": "chatcmpl-recorded-0003",
-      "msg_chatcmpl-tool-result-image-promotion": "msg_recorded_0002"
+      "call_ready": "call_recorded_0002",
+      "msg_chatcmpl-recorded-0004": "msg_recorded_0003",
+      "chatcmpl-recorded-0004": "chatcmpl-recorded-0004"
     }
   },
   "turns": [
@@ -34,11 +35,21 @@
               "max_tokens": 64,
               "messages": [
                 {
+                  "content": "Call lookup",
+                  "role": "user"
+                },
+                {
                   "content": [
                     {
                       "id": "call_recorded_0001",
                       "input": {},
                       "name": "render_chart",
+                      "type": "tool_use"
+                    },
+                    {
+                      "id": "call_recorded_0002",
+                      "input": {},
+                      "name": "get_status",
                       "type": "tool_use"
                     }
                   ],
@@ -51,13 +62,6 @@
                         {
                           "text": "chart",
                           "type": "text"
-                        },
-                        {
-                          "source": {
-                            "type": "url",
-                            "url": "https://example.com/a.png"
-                          },
-                          "type": "image"
                         }
                       ],
                       "tool_use_id": "call_recorded_0001",
@@ -66,19 +70,22 @@
                     {
                       "text": "meanwhile",
                       "type": "text"
-                    },
+                    }
+                  ],
+                  "role": "user"
+                },
+                {
+                  "content": [
                     {
-                      "source": {
-                        "type": "url",
-                        "url": "https://example.com/b.png"
-                      },
-                      "type": "image"
+                      "content": "ready",
+                      "tool_use_id": "call_recorded_0002",
+                      "type": "tool_result"
                     }
                   ],
                   "role": "user"
                 }
               ],
-              "model": "synthetic-tool-result-image-model",
+              "model": "synthetic-tool-result-content-model",
               "stream": false
             }
           }
@@ -101,8 +108,8 @@
                   "type": "text"
                 }
               ],
-              "id": "msg_recorded_0002",
-              "model": "synthetic-tool-result-image-model",
+              "id": "msg_recorded_0003",
+              "model": "synthetic-tool-result-content-model",
               "role": "assistant",
               "stop_details": null,
               "stop_reason": "end_turn",
@@ -138,6 +145,10 @@
               "max_completion_tokens": 64,
               "messages": [
                 {
+                  "content": "Call lookup",
+                  "role": "user"
+                },
+                {
                   "role": "assistant",
                   "tool_calls": [
                     {
@@ -146,6 +157,14 @@
                         "name": "render_chart"
                       },
                       "id": "call_recorded_0001",
+                      "type": "function"
+                    },
+                    {
+                      "function": {
+                        "arguments": "{}",
+                        "name": "get_status"
+                      },
+                      "id": "call_recorded_0002",
                       "type": "function"
                     }
                   ]
@@ -156,28 +175,21 @@
                   "tool_call_id": "call_recorded_0001"
                 },
                 {
+                  "content": "ready",
+                  "role": "tool",
+                  "tool_call_id": "call_recorded_0002"
+                },
+                {
                   "content": [
-                    {
-                      "image_url": {
-                        "url": "https://example.com/a.png"
-                      },
-                      "type": "image_url"
-                    },
                     {
                       "text": "meanwhile",
                       "type": "text"
-                    },
-                    {
-                      "image_url": {
-                        "url": "https://example.com/b.png"
-                      },
-                      "type": "image_url"
                     }
                   ],
                   "role": "user"
                 }
               ],
-              "model": "synthetic-tool-result-image-model",
+              "model": "synthetic-tool-result-content-model",
               "stream": false
             }
           }
@@ -203,8 +215,8 @@
                 }
               ],
               "created": 0,
-              "id": "chatcmpl-recorded-0003",
-              "model": "synthetic-tool-result-image-model",
+              "id": "chatcmpl-recorded-0004",
+              "model": "synthetic-tool-result-content-model",
               "object": "chat.completion",
               "usage": {
                 "completion_tokens": 1,

@@ -1236,6 +1236,7 @@ mod tests {
                 vec!["chat_completions_to_bedrock_converse"],
                 vec!["chat_completions_to_bedrock_converse"],
                 vec!["chat_completions_to_bedrock_converse"],
+                vec!["chat_completions_to_bedrock_converse"],
                 vec!["messages_to_chat_completions"],
                 vec!["messages_to_chat_completions"],
                 vec!["messages_to_chat_completions"],
@@ -1342,6 +1343,9 @@ mod tests {
                 vec!["responses_agentic_loop"],
                 vec!["messages_to_chat_completions"],
                 vec!["responses_native_passthrough"],
+                vec!["messages_to_chat_completions"],
+                vec!["messages_to_chat_completions"],
+                vec!["messages_to_chat_completions"],
             ]
         );
         assert_eq!(
@@ -1355,34 +1359,18 @@ mod tests {
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
-                CoverageStatus::LiveCovered,
-                CoverageStatus::SyntheticOnly,
-                CoverageStatus::SyntheticOnly,
-                CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::LiveCovered,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
-                CoverageStatus::SyntheticOnly,
                 CoverageStatus::LiveCovered,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
-                CoverageStatus::SyntheticOnly,
-                CoverageStatus::SyntheticOnly,
-                CoverageStatus::SyntheticOnly,
-                CoverageStatus::SyntheticOnly,
-                CoverageStatus::LiveCovered,
-                CoverageStatus::LiveCovered,
-                CoverageStatus::LiveCovered,
-                CoverageStatus::SyntheticOnly,
-                CoverageStatus::SyntheticOnly,
-                CoverageStatus::LiveCovered,
-                CoverageStatus::LiveCovered,
                 CoverageStatus::LiveCovered,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
@@ -1393,12 +1381,12 @@ mod tests {
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
+                CoverageStatus::LiveCovered,
+                CoverageStatus::LiveCovered,
+                CoverageStatus::LiveCovered,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
-                CoverageStatus::SyntheticOnly,
-                CoverageStatus::SyntheticOnly,
-                CoverageStatus::SyntheticOnly,
-                CoverageStatus::SyntheticOnly,
+                CoverageStatus::LiveCovered,
                 CoverageStatus::LiveCovered,
                 CoverageStatus::LiveCovered,
                 CoverageStatus::SyntheticOnly,
@@ -1416,11 +1404,31 @@ mod tests {
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
+                CoverageStatus::LiveCovered,
+                CoverageStatus::LiveCovered,
+                CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::LiveCovered,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::LiveCovered,
+                CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
@@ -1463,9 +1471,9 @@ mod tests {
                 CoverageStatus::SyntheticOnly,
             ]
         );
-        assert_eq!(report.features_total, 110, "manifest feature inventory count");
-        assert_eq!(report.scenarios_total, 84, "manifest scenario inventory count");
-        assert_eq!(report.recordings_total, 89, "manifest recording inventory count");
+        assert_eq!(report.features_total, 114, "manifest feature inventory count");
+        assert_eq!(report.scenarios_total, 88, "manifest scenario inventory count");
+        assert_eq!(report.recordings_total, 93, "manifest recording inventory count");
         assert_eq!(
             scenarios.keys().collect::<Vec<_>>(),
             vec![
@@ -1473,11 +1481,14 @@ mod tests {
                 "azure/error-status-event-stream",
                 "azure/request-preservation",
                 "bedrock/basic-nonstream",
+                "bedrock/cached-usage",
                 "messages/basic-nonstream",
                 "messages/basic-stream",
                 "messages/degrade-features",
                 "messages/empty-string-tool-arguments",
                 "messages/first-chunk-usage-stream",
+                "messages/image-input",
+                "messages/image-text-only",
                 "messages/invalid-tool-id",
                 "messages/malformed-success",
                 "messages/malformed-tool-arguments",
@@ -1494,7 +1505,8 @@ mod tests {
                 "messages/stop-sequence-stream",
                 "messages/tool-input-presence",
                 "messages/tool-result-error",
-                "messages/tool-result-image-promotion",
+                "messages/tool-result-image",
+                "messages/tool-result-trailing-content",
                 "messages/typed-server-tools",
                 "messages/unrepresentable-parameters",
                 "messages/upstream-error",
@@ -1555,7 +1567,7 @@ mod tests {
                 "vertex/thought-usage",
             ]
         );
-        assert_eq!(manifest.features.len(), 110, "manifest must declare every feature");
+        assert_eq!(manifest.features.len(), 114, "manifest must declare every feature");
         assert_eq!(manifest.version, 1);
         assert_eq!(
             manifest
@@ -1575,6 +1587,10 @@ mod tests {
                 (
                     &"bedrock.converse.response.reasoning".to_owned(),
                     &vec!["bedrock/basic-nonstream".to_owned()]
+                ),
+                (
+                    &"bedrock.converse.response.cached_usage".to_owned(),
+                    &vec!["bedrock/cached-usage".to_owned()]
                 ),
                 (
                     &"bedrock.converse.streaming.reasoning".to_owned(),
@@ -1600,8 +1616,8 @@ mod tests {
                     &vec!["messages/tool-result-error".to_owned()]
                 ),
                 (
-                    &"messages.request.tool_result_image_promotion".to_owned(),
-                    &vec!["messages/tool-result-image-promotion".to_owned()]
+                    &"messages.request.tool_result_content_ordering".to_owned(),
+                    &vec!["messages/tool-result-trailing-content".to_owned()]
                 ),
                 (
                     &"messages.response.text".to_owned(),
@@ -2051,6 +2067,18 @@ mod tests {
                 (
                     &"responses.native.mcp_structured_result_projection".to_owned(),
                     &vec!["responses/mcp-structured-result-projection".to_owned()]
+                ),
+                (
+                    &"messages.request.image_input".to_owned(),
+                    &vec!["messages/image-input".to_owned()]
+                ),
+                (
+                    &"messages.request.image_text_only_rejection".to_owned(),
+                    &vec!["messages/image-text-only".to_owned()]
+                ),
+                (
+                    &"messages.request.tool_result_image_rejection".to_owned(),
+                    &vec!["messages/tool-result-image".to_owned()]
                 ),
             ]
         );

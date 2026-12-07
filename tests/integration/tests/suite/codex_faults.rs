@@ -21,7 +21,7 @@
 //!   codex_faults::
 //! ```
 
-use std::{collections::HashMap, ffi::OsStr, time::Duration};
+use std::{collections::HashMap, ffi::OsStr, net::Ipv4Addr, time::Duration};
 
 use async_trait::async_trait;
 use praxis_filter::{FilterAction, FilterError, HttpFilter, HttpFilterContext};
@@ -29,11 +29,15 @@ use praxis_test_utils::{
     HttpBackendEvent, HttpServerAction, example_config_path, free_port, http_get, patch_yaml, registry_with,
     start_proxy_with_registry, start_scripted_http_backend_turns, wait_for_http,
 };
+use tokio::{
+    io::{AsyncReadExt as _, AsyncWriteExt as _},
+    net::{TcpListener, TcpStream},
+};
 
 use super::codex_http::{
     CODEX_APPLY_PATCH_MODEL, CODEX_WEB_SEARCH, CodexOutput, CodexRunOptions, SpawnedCodex, assert_codex_jsonl,
-    assert_pinned_codex_version, capture_child_output_with_stdout, http_response_resource, http_response_script,
-    read_stdout_until_event, run_codex, spawn_codex, sse_event,
+    assert_pinned_codex_version, capture_child_output, http_response_resource, http_response_script, run_codex,
+    spawn_codex, sse_event,
 };
 
 // -----------------------------------------------------------------------------
@@ -278,11 +282,12 @@ async fn pinned_codex_interrupted_turn_exits_promptly_without_metering() {
     }];
     let (mut fixture, _proxy) =
         FaultFixture::start(script, registry_with(TENANT_FILTER, || tenant("interrupted"))).await;
+    let mut observer = StreamingObserver::start(fixture.port()).await;
 
     let workspace = tempfile::tempdir().expect("temporary working directory should be created");
-    let base_url = fixture.base_url();
+    let base_url = observer.base_url();
     let SpawnedCodex {
-        mut child,
+        child,
         codex_home: _home,
     } = spawn_codex(&codex_bin, codex_options(&base_url, workspace.path()));
     assert_eq!(
@@ -290,14 +295,13 @@ async fn pinned_codex_interrupted_turn_exits_promptly_without_metering() {
         1,
         "Codex should open one streaming request before the interrupt"
     );
-    // Wait for the client to accept `response.created` instead of sleeping for
-    // a fixed time, so the turn has started under any CI load.
-    let stdout = child.stdout.take().expect("stdout should be piped");
-    let mut stdout = tokio::io::BufReader::new(stdout);
-    let retained = read_stdout_until_event(&mut stdout, "turn.started", INTERRUPT_EXIT_BOUND).await;
+    // Codex emits `turn.started` before it sends the model request, so that
+    // event alone does not prove the stream began. Wait until the provider's
+    // `response.created` reaches Codex, so SIGINT lands mid-stream.
+    observer.wait_for_response_created().await;
     interrupt(&child);
     let interrupted_at = std::time::Instant::now();
-    let captured = capture_child_output_with_stdout(child, stdout, retained, INTERRUPT_EXIT_BOUND).await;
+    let captured = capture_child_output(child, INTERRUPT_EXIT_BOUND).await;
     let output = CodexOutput {
         status: captured.status,
         stderr: String::from_utf8_lossy(&captured.stderr).into_owned(),
@@ -422,6 +426,11 @@ impl FaultFixture {
         format!("http://127.0.0.1:{}", self.proxy_port)
     }
 
+    /// Proxy listener port.
+    fn port(&self) -> u16 {
+        self.proxy_port
+    }
+
     /// Run Codex to completion against this fixture.
     async fn run(&self, codex_bin: &OsStr) -> CodexOutput {
         let workspace = tempfile::tempdir().expect("temporary working directory should be created");
@@ -477,6 +486,140 @@ impl FaultFixture {
         assert_eq!(status, 200, "admin /metrics should be served\n{body}");
         parse_token_samples(&body, tenant_label(label))
     }
+}
+
+/// Front-door observer that forwards Codex traffic to Praxis and signals when
+/// the provider's `response.created` reaches the client.
+///
+/// Codex emits `turn.started` before it sends the model request, so it cannot
+/// prove the stream began. These tests see that boundary on the wire instead.
+struct StreamingObserver {
+    /// Port exposed to Codex.
+    port: u16,
+    /// Listener shutdown signal.
+    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+    /// Set once `response.created` crosses the upstream-to-client direction.
+    response_created: tokio::sync::watch::Receiver<bool>,
+}
+
+impl StreamingObserver {
+    /// Bind a front door that forwards all connections to Praxis.
+    async fn start(upstream_port: u16) -> Self {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("streaming observer should bind");
+        let port = listener
+            .local_addr()
+            .expect("streaming observer should have an address")
+            .port();
+        let (created_tx, created_rx) = tokio::sync::watch::channel(false);
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut shutdown_rx => break,
+                    accepted = listener.accept() => {
+                        let Ok((client, _peer)) = accepted else {
+                            break;
+                        };
+                        tokio::spawn(forward_until_response_created(
+                            client,
+                            upstream_port,
+                            created_tx.clone(),
+                        ));
+                    },
+                }
+            }
+        });
+        Self {
+            port,
+            shutdown: Some(shutdown_tx),
+            response_created: created_rx,
+        }
+    }
+
+    /// Base URL Codex uses, without `/v1`.
+    fn base_url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    /// Wait until `response.created` has been written to the Codex connection.
+    async fn wait_for_response_created(&mut self) {
+        let wait = async {
+            loop {
+                if *self.response_created.borrow_and_update() {
+                    return;
+                }
+                self.response_created
+                    .changed()
+                    .await
+                    .expect("streaming observer should stay alive until the response starts");
+            }
+        };
+        tokio::time::timeout(INTERRUPT_EXIT_BOUND, wait)
+            .await
+            .expect("Codex should receive response.created before the interrupt");
+    }
+}
+
+impl Drop for StreamingObserver {
+    fn drop(&mut self) {
+        if let Some(shutdown) = self.shutdown.take() {
+            let _ = shutdown.send(());
+        }
+    }
+}
+
+/// Marker the provider writes before any other stream event.
+const RESPONSE_CREATED_EVENT: &[u8] = b"response.created";
+
+/// Forward one Codex connection to Praxis, flagging the first upstream
+/// `response.created`.
+async fn forward_until_response_created(
+    client: TcpStream,
+    upstream_port: u16,
+    created: tokio::sync::watch::Sender<bool>,
+) {
+    let upstream = TcpStream::connect((Ipv4Addr::LOCALHOST, upstream_port))
+        .await
+        .expect("streaming observer should connect to Praxis");
+    let (mut client_rd, mut client_wr) = client.into_split();
+    let (mut upstream_rd, mut upstream_wr) = upstream.into_split();
+
+    let client_to_upstream = async {
+        let _copy = tokio::io::copy(&mut client_rd, &mut upstream_wr).await;
+        let _shutdown = upstream_wr.shutdown().await;
+    };
+    let upstream_to_client = async {
+        let mut carry = Vec::new();
+        let mut chunk = vec![0_u8; 8192];
+        loop {
+            let read = match upstream_rd.read(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(read) => read,
+            };
+            if !*created.borrow() {
+                // Keep the tail so a marker split across reads is still seen.
+                let mut window = std::mem::take(&mut carry);
+                window.extend_from_slice(&chunk[..read]);
+                if window
+                    .windows(RESPONSE_CREATED_EVENT.len())
+                    .any(|candidate| candidate == RESPONSE_CREATED_EVENT)
+                {
+                    let _ = created.send(true);
+                }
+                let keep = window
+                    .len()
+                    .saturating_sub(RESPONSE_CREATED_EVENT.len().saturating_sub(1));
+                carry = window[keep..].to_vec();
+            }
+            if client_wr.write_all(&chunk[..read]).await.is_err() {
+                break;
+            }
+        }
+        let _shutdown = client_wr.shutdown().await;
+    };
+    tokio::join!(client_to_upstream, upstream_to_client);
 }
 
 /// Insert tenant metadata, token counting, and per-tenant metrics into the
