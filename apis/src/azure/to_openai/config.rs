@@ -32,6 +32,12 @@ pub(crate) struct ChatCompletionsToAzureaiChatCompletionsConfig {
     /// Maximum body size in bytes for `StreamBuffer` mode.
     #[serde(default = "default_max_body_bytes")]
     pub max_body_bytes: usize,
+
+    /// Forward Azure content-filter metadata (`prompt_filter_results`,
+    /// `content_filter_results`, `content_filter_offsets`,
+    /// `content_filter_raw`) to the client instead of stripping it.
+    #[serde(default)]
+    pub preserve_content_filter_metadata: bool,
 }
 
 /// Serde default for [`ChatCompletionsToAzureaiChatCompletionsConfig::api_version`].

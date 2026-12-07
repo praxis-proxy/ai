@@ -11,7 +11,9 @@
 Boots Praxis with the azure/chat-completions-to-openai example in front of
 a local fake Azure backend. Asserts the rewritten deployment path,
 api-version, stripped request body, and that the official OpenAI Python
-SDK can complete non-streaming, streaming, and error calls.
+SDK can complete non-streaming, streaming, and error calls. A second proxy
+runs the azure/chat-completions-preserve-content-filter example and asserts
+that Azure content-filter metadata reaches SDK clients.
 
 Usage:
     cargo build -p praxis-ai-proxy
@@ -30,6 +32,8 @@ import tempfile
 import threading
 import time
 from collections import deque
+from collections.abc import Iterator
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -40,6 +44,7 @@ from openai import NotFoundError, OpenAI
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 CONFIG_PATH = REPO_ROOT / "examples/configs/azure/chat-completions-to-openai.yaml"
+PRESERVE_CONFIG_PATH = REPO_ROOT / "examples/configs/azure/chat-completions-preserve-content-filter.yaml"
 
 NON_STREAM_RESPONSE = {
     "id": "chatcmpl-abc",
@@ -164,15 +169,15 @@ class _Handler(BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
 
-def _patched_config(listener_port: int, backend_port: int) -> str:
-    text = CONFIG_PATH.read_text()
+def _patched_config(config: Path, listener_port: int, backend_port: int) -> str:
+    text = config.read_text()
     text = text.replace("127.0.0.1:8080", f"127.0.0.1:{listener_port}")
     text = text.replace("my-resource.openai.azure.com:443", f"127.0.0.1:{backend_port}")
     return text
 
 
-@pytest.fixture(scope="session")
-def praxis_proxy():
+@contextmanager
+def _run_proxy(config: Path) -> Iterator[int]:
     backend_port = _free_port()
     listener_port = _free_port()
     server = ThreadingHTTPServer(("127.0.0.1", backend_port), _Handler)
@@ -181,7 +186,7 @@ def praxis_proxy():
 
     fd, config_path = tempfile.mkstemp(suffix=".yaml")
     with os.fdopen(fd, "w") as handle:
-        handle.write(_patched_config(listener_port, backend_port))
+        handle.write(_patched_config(config, listener_port, backend_port))
 
     proc = subprocess.Popen(
         [_find_binary(), "-c", config_path],
@@ -202,14 +207,30 @@ def praxis_proxy():
         os.unlink(config_path)
 
 
-@pytest.fixture(scope="session")
-def openai_client(praxis_proxy: int) -> OpenAI:
+def _client(port: int) -> OpenAI:
     return OpenAI(
         api_key="not-needed",
-        base_url=f"http://127.0.0.1:{praxis_proxy}/v1",
+        base_url=f"http://127.0.0.1:{port}/v1",
         max_retries=0,
         timeout=10.0,
     )
+
+
+@pytest.fixture(scope="session")
+def praxis_proxy() -> Iterator[int]:
+    with _run_proxy(CONFIG_PATH) as port:
+        yield port
+
+
+@pytest.fixture(scope="session")
+def openai_client(praxis_proxy: int) -> OpenAI:
+    return _client(praxis_proxy)
+
+
+@pytest.fixture(scope="session")
+def preserving_client() -> Iterator[OpenAI]:
+    with _run_proxy(PRESERVE_CONFIG_PATH) as port:
+        yield _client(port)
 
 
 @pytest.fixture(autouse=True)
@@ -385,6 +406,58 @@ class TestAzureChatCompletionsSdk:
         assert "does not exist" in str(exc_info.value), "upstream deployment-not-found text must reach the client"
         path, body = _last_post()
         _assert_azure_upstream(path, body, messages=messages)
+
+
+class TestAzureContentFilterMetadataSdk:
+    def test_non_streaming_exposes_content_filter_metadata(self, preserving_client: OpenAI) -> None:
+        _STATE.script(200, "application/json", json.dumps(NON_STREAM_RESPONSE))
+
+        completion = preserving_client.chat.completions.create(
+            model="gpt-4o",
+            messages=[{"role": "user", "content": "What is the capital of France?"}],
+        )
+
+        assert completion.choices[0].message.content == "Paris"
+        assert completion.model_extra["prompt_filter_results"] == NON_STREAM_RESPONSE["prompt_filter_results"]
+        assert completion.choices[0].model_extra["content_filter_results"] == {
+            "hate": {"filtered": False, "severity": "safe"}
+        }
+
+    def test_streaming_exposes_annotation_only_chunks(self, preserving_client: OpenAI) -> None:
+        _STATE.script(200, "text/event-stream", STREAM_BODY)
+
+        chunks = list(
+            preserving_client.chat.completions.create(
+                model="gpt-4o",
+                messages=[{"role": "user", "content": "hi"}],
+                stream=True,
+            )
+        )
+
+        assert len(chunks) == 3, "the annotation-only chunk must reach the client"
+        assert chunks[0].choices[0].delta.content == "Hi"
+        assert chunks[0].choices[0].model_extra["content_filter_results"] == {}
+        annotation = chunks[1].choices[0]
+        assert annotation.delta.content is None
+        assert annotation.finish_reason is None
+        assert annotation.model_extra["content_filter_results"] == {"hate": {"filtered": False}}
+        assert annotation.model_extra["content_filter_offsets"] == {
+            "check_offset": 2,
+            "start_offset": 0,
+            "end_offset": 2,
+        }
+        assert chunks[2].choices[0].finish_reason == "stop"
+
+        _STATE.script(200, "text/event-stream", STREAM_BODY)
+        with preserving_client.chat.completions.stream(
+            model="gpt-4o",
+            messages=[{"role": "user", "content": "hi"}],
+        ) as stream:
+            list(stream)
+            completion = stream.get_final_completion()
+
+        assert completion.choices[0].message.content == "Hi"
+        assert completion.choices[0].finish_reason == "stop"
 
 
 if __name__ == "__main__":

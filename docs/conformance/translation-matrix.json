@@ -958,7 +958,7 @@
           "label": "Streaming",
           "status": "passthrough",
           "note": "The request `stream` flag is never read; response mode is chosen from the upstream Content-Type.",
-          "evidence": "apis/src/azure/to_openai/mod.rs:269-286",
+          "evidence": "apis/src/azure/to_openai/mod.rs:49-66",
           "blocker": null
         },
         {
@@ -966,7 +966,7 @@
           "label": "Streaming terminates correctly",
           "status": "passthrough",
           "note": null,
-          "evidence": "apis/src/azure/to_openai/mod.rs:328-364",
+          "evidence": "apis/src/azure/to_openai/mod.rs:346-375",
           "blocker": null
         },
         {
@@ -974,23 +974,23 @@
           "label": "Mid-stream upstream failure is surfaced",
           "status": "passthrough",
           "note": null,
-          "evidence": "apis/src/azure/to_openai/mod.rs:337-354",
+          "evidence": "apis/src/azure/to_openai/mod.rs:350-369",
           "blocker": null
         },
         {
           "feature": "content-filter-signal",
           "label": "Content-filter / safety signal reaches the client",
-          "status": "dropped",
-          "note": "Azure's per-choice content_filter_results, content_filter_offsets, content_filter_raw and top-level prompt_filter_results are stripped from every response with no replacement. A streaming frame carrying only annotations is dropped whole unless it also carries usage or other top-level metadata, in which case it is forwarded with empty choices. Customers relying on Azure safety metadata lose it entirely.",
-          "evidence": "apis/src/azure/to_openai/response.rs:22; apis/src/azure/to_openai/response.rs:25; apis/src/azure/to_openai/response.rs:44-67; apis/src/azure/to_openai/response.rs:114-139; apis/src/azure/to_openai/mod.rs:379-389",
-          "blocker": "https://github.com/praxis-proxy/ai/issues/2052"
+          "status": "translated-lossy",
+          "note": "By default, Azure's per-choice content_filter_results, content_filter_offsets, content_filter_raw and top-level prompt_filter_results are stripped. A streaming frame carrying only annotations is dropped whole unless it also carries usage or other top-level metadata, in which case it is forwarded with empty choices. With preserve_content_filter_metadata enabled, these fields reach the client unchanged and annotation-only frames are forwarded with an empty delta.",
+          "evidence": "apis/src/azure/to_openai/response.rs:24-27; apis/src/azure/to_openai/response.rs:46-99; apis/src/azure/to_openai/response.rs:146-171; apis/src/azure/to_openai/mod.rs:187-190; apis/src/azure/to_openai/mod.rs:391-422",
+          "blocker": null
         },
         {
           "feature": "usage-accounting",
           "label": "Token usage accounting",
           "status": "passthrough",
           "note": null,
-          "evidence": "apis/src/azure/to_openai/response.rs:52-57",
+          "evidence": "apis/src/azure/to_openai/response.rs:54-59",
           "blocker": null
         },
         {
@@ -1341,11 +1341,11 @@
     }
   ],
   "status_totals": {
-    "dropped": 12,
+    "dropped": 11,
     "n-a": 10,
     "passthrough": 21,
     "rejected": 20,
     "translated": 41,
-    "translated-lossy": 26
+    "translated-lossy": 27
   }
 }

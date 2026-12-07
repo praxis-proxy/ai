@@ -755,21 +755,22 @@ surfaces:
         note: >-
           The request `stream` flag is never read; response mode is chosen from
           the upstream Content-Type.
-        evidence: apis/src/azure/to_openai/mod.rs:269-286
-      streaming-terminal-events: {status: passthrough, evidence: "apis/src/azure/to_openai/mod.rs:328-364"}
-      upstream-error-midstream: {status: passthrough, evidence: "apis/src/azure/to_openai/mod.rs:337-354"}
+        evidence: apis/src/azure/to_openai/mod.rs:49-66
+      streaming-terminal-events: {status: passthrough, evidence: "apis/src/azure/to_openai/mod.rs:346-375"}
+      upstream-error-midstream: {status: passthrough, evidence: "apis/src/azure/to_openai/mod.rs:350-369"}
       content-filter-signal:
-        status: dropped
+        status: translated-lossy
         note: >-
-          Azure's per-choice content_filter_results, content_filter_offsets,
-          content_filter_raw and top-level prompt_filter_results are stripped
-          from every response with no replacement. A streaming frame carrying
-          only annotations is dropped whole unless it also carries usage or
-          other top-level metadata, in which case it is forwarded with empty
-          choices. Customers relying on Azure safety metadata lose it entirely.
-        blocker: https://github.com/praxis-proxy/ai/issues/2052
-        evidence: apis/src/azure/to_openai/response.rs:22; apis/src/azure/to_openai/response.rs:25; apis/src/azure/to_openai/response.rs:44-67; apis/src/azure/to_openai/response.rs:114-139; apis/src/azure/to_openai/mod.rs:379-389
-      usage-accounting: {status: passthrough, evidence: "apis/src/azure/to_openai/response.rs:52-57"}
+          By default, Azure's per-choice content_filter_results,
+          content_filter_offsets, content_filter_raw and top-level
+          prompt_filter_results are stripped. A streaming frame carrying only
+          annotations is dropped whole unless it also carries usage or other
+          top-level metadata, in which case it is forwarded with empty choices.
+          With preserve_content_filter_metadata enabled, these fields reach the
+          client unchanged and annotation-only frames are forwarded with an
+          empty delta.
+        evidence: apis/src/azure/to_openai/response.rs:24-27; apis/src/azure/to_openai/response.rs:46-99; apis/src/azure/to_openai/response.rs:146-171; apis/src/azure/to_openai/mod.rs:187-190; apis/src/azure/to_openai/mod.rs:391-422
+      usage-accounting: {status: passthrough, evidence: "apis/src/azure/to_openai/response.rs:54-59"}
       cache-accounting: {status: passthrough, evidence: "apis/src/azure/to_openai/request.rs:19-26"}
       reasoning-content: {status: passthrough, evidence: "apis/src/azure/to_openai/request.rs:19-26"}
       request-reasoning-cache-controls: {status: passthrough, evidence: "apis/src/azure/to_openai/request.rs:19-26"}

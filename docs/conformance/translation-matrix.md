@@ -61,7 +61,7 @@ surface section. These facts change what a cell means in a given deployment.
 | Streaming | `lossy` | `translated` | `translated` | `passthrough` | `translated` |
 | Streaming terminates correctly | [`gap`](#known-gaps) | `translated` | `translated` | `passthrough` | `translated` |
 | Mid-stream upstream failure is surfaced | [`gap`](#known-gaps) | `lossy` | `translated` | `passthrough` | `translated` |
-| Content-filter / safety signal reaches the client | `lossy` | `translated` | `translated` | [`gap`](#known-gaps) | `translated` |
+| Content-filter / safety signal reaches the client | `lossy` | `translated` | `translated` | `lossy` | `translated` |
 | Token usage accounting | `lossy` | `lossy` | `translated` | `passthrough` | `lossy` |
 | Prompt-cache token accounting | `lossy` | `translated` | `translated` | `passthrough` | `translated` |
 | Reasoning / thinking content | `lossy` | `rejected` | `rejected` | `passthrough` | `lossy` |
@@ -106,7 +106,6 @@ defects, not support levels.
 | Responses -> CC | Oversized request body | See the shared oversized-body gap below. | https://github.com/praxis-proxy/praxis/issues/1564 |
 | CC -> Gemini | Structured output / JSON schema | Maps json_schema.schema to responseSchema. Requests with json_schema.strict set to true are rejected with HTTP 400 because the translator cannot preserve strictness. The administrator can opt in with allow_lossy_features: [strict_json_schema]. Malformed strict values are rejected even with the opt-in. The cell is dropped because name and description are silently omitted. Some JSON Schema shapes, such as nullable type unions, are incompatible with Vertex responseSchema. | https://github.com/praxis-proxy/ai/issues/1754 |
 | CC -> Gemini | Oversized request body | See the shared oversized-body gap below. | https://github.com/praxis-proxy/praxis/issues/1564 |
-| CC -> Azure | Content-filter / safety signal reaches the client | Azure's per-choice content_filter_results, content_filter_offsets, content_filter_raw and top-level prompt_filter_results are stripped from every response with no replacement. A streaming frame carrying only annotations is dropped whole unless it also carries usage or other top-level metadata, in which case it is forwarded with empty choices. Customers relying on Azure safety metadata lose it entirely. | https://github.com/praxis-proxy/ai/issues/2052 |
 | CC -> Azure | Oversized request body | See the shared oversized-body gap below. | https://github.com/praxis-proxy/praxis/issues/1564 |
 | CC -> Bedrock | Multi-turn history | Roles and tool results translate correctly and client tool_call ids round-trip. But with no per-message allowlist, messages[].name, refusal, annotations and the deprecated function_call are never read and silently discarded, and a non-"function" tool_call type is accepted and emitted as a toolUse. An assistant turn with no content gets a synthetic empty-string block. | https://github.com/praxis-proxy/ai/issues/2053 |
 | CC -> Bedrock | Oversized request body | See the shared oversized-body gap below. | https://github.com/praxis-proxy/praxis/issues/1564 |
@@ -237,11 +236,11 @@ defects, not support levels.
 | Parallel tool calls | `passthrough` |  | `apis/src/azure/to_openai/request.rs:19-26` |
 | Provider-hosted tools (web search, file search, MCP, code interpreter) | `passthrough` |  | `apis/src/azure/to_openai/request.rs:19-26` |
 | Structured output / JSON schema | `passthrough` | Support depends entirely on the configured api_version, not on Praxis. | `apis/src/azure/to_openai/request.rs:19-26` |
-| Streaming | `passthrough` | The request `stream` flag is never read; response mode is chosen from the upstream Content-Type. | `apis/src/azure/to_openai/mod.rs:269-286` |
-| Streaming terminates correctly | `passthrough` |  | `apis/src/azure/to_openai/mod.rs:328-364` |
-| Mid-stream upstream failure is surfaced | `passthrough` |  | `apis/src/azure/to_openai/mod.rs:337-354` |
-| Content-filter / safety signal reaches the client | `gap` | Azure's per-choice content_filter_results, content_filter_offsets, content_filter_raw and top-level prompt_filter_results are stripped from every response with no replacement. A streaming frame carrying only annotations is dropped whole unless it also carries usage or other top-level metadata, in which case it is forwarded with empty choices. Customers relying on Azure safety metadata lose it entirely. | `apis/src/azure/to_openai/response.rs:22; apis/src/azure/to_openai/response.rs:25; apis/src/azure/to_openai/response.rs:44-67; apis/src/azure/to_openai/response.rs:114-139; apis/src/azure/to_openai/mod.rs:379-389` |
-| Token usage accounting | `passthrough` |  | `apis/src/azure/to_openai/response.rs:52-57` |
+| Streaming | `passthrough` | The request `stream` flag is never read; response mode is chosen from the upstream Content-Type. | `apis/src/azure/to_openai/mod.rs:49-66` |
+| Streaming terminates correctly | `passthrough` |  | `apis/src/azure/to_openai/mod.rs:346-375` |
+| Mid-stream upstream failure is surfaced | `passthrough` |  | `apis/src/azure/to_openai/mod.rs:350-369` |
+| Content-filter / safety signal reaches the client | `lossy` | By default, Azure's per-choice content_filter_results, content_filter_offsets, content_filter_raw and top-level prompt_filter_results are stripped. A streaming frame carrying only annotations is dropped whole unless it also carries usage or other top-level metadata, in which case it is forwarded with empty choices. With preserve_content_filter_metadata enabled, these fields reach the client unchanged and annotation-only frames are forwarded with an empty delta. | `apis/src/azure/to_openai/response.rs:24-27; apis/src/azure/to_openai/response.rs:46-99; apis/src/azure/to_openai/response.rs:146-171; apis/src/azure/to_openai/mod.rs:187-190; apis/src/azure/to_openai/mod.rs:391-422` |
+| Token usage accounting | `passthrough` |  | `apis/src/azure/to_openai/response.rs:54-59` |
 | Prompt-cache token accounting | `passthrough` |  | `apis/src/azure/to_openai/request.rs:19-26` |
 | Reasoning / thinking content | `passthrough` |  | `apis/src/azure/to_openai/request.rs:19-26` |
 | Request-side thinking / prompt-cache controls | `passthrough` |  | `apis/src/azure/to_openai/request.rs:19-26` |
