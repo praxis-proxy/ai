@@ -82,10 +82,6 @@ const NON_REQUEST_MUTATORS: &[(&str, &str)] = &[
         "serves a local resource API rather than forwarding a mutated request",
     ),
     (
-        "openai_mcp_streaming_selector",
-        "selects response transport from canonical state",
-    ),
-    (
         "mcp_broker_backend",
         "selects the staged cluster for broker handshake subrequests",
     ),
