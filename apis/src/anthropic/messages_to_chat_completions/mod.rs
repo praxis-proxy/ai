@@ -763,7 +763,7 @@ fn transform_non_streaming_body(
     reason = "tests"
 )]
 mod tests {
-    use std::sync::{Arc, Mutex, OnceLock};
+    use std::sync::Arc;
 
     use bytes::Bytes;
     use http::{Method, StatusCode};
@@ -2145,95 +2145,14 @@ mod tests {
     /// A captured WARN event: its rendered message and its `degraded_features`
     /// field value, if present.
     type CapturedWarn = (String, Option<String>);
-    /// Thread-shared sink the capture layer appends each WARN event to.
-    type WarnSink = Arc<Mutex<Vec<CapturedWarn>>>;
-
-    thread_local! {
-        /// The active WARN capture for this test thread.
-        static ACTIVE_WARN_CAPTURE: std::cell::RefCell<Option<WarnSink>> = const {
-            std::cell::RefCell::new(None)
-        };
-    }
-
-    /// Restores a prior test-thread capture, including while unwinding.
-    struct WarnCaptureGuard {
-        previous: Option<WarnSink>,
-    }
-
-    impl Drop for WarnCaptureGuard {
-        fn drop(&mut self) {
-            ACTIVE_WARN_CAPTURE.with(|active| {
-                drop(active.replace(self.previous.take()));
-            });
-        }
-    }
 
     /// Capture every WARN event emitted on the current thread while `f` runs,
     /// returning each event's message and its `degraded_features` field value.
-    ///
-    /// Tracing caches callsite interest process-wide. A scoped subscriber can race
-    /// another test and leave this callsite disabled, so install one
-    /// always-interested capture layer and route events through thread-local state.
     fn capture_warn_events<F: FnOnce()>(f: F) -> Vec<CapturedWarn> {
-        install_warn_capture();
-
-        let events: WarnSink = Arc::new(Mutex::new(Vec::new()));
-        let _guard = ACTIVE_WARN_CAPTURE.with(|active| WarnCaptureGuard {
-            previous: active.replace(Some(Arc::clone(&events))),
-        });
-        f();
-        std::mem::take(&mut events.lock().unwrap())
-    }
-
-    fn install_warn_capture() {
-        use tracing_subscriber::layer::SubscriberExt as _;
-
-        static INSTALLED: OnceLock<()> = OnceLock::new();
-        INSTALLED.get_or_init(|| {
-            assert!(
-                tracing::subscriber::set_global_default(tracing_subscriber::registry().with(WarnEventCapture)).is_ok(),
-                "Anthropic WARN capture must own the test subscriber"
-            );
-        });
-    }
-
-    struct WarnEventCapture;
-
-    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for WarnEventCapture {
-        fn register_callsite(&self, _metadata: &'static tracing::Metadata<'static>) -> tracing::subscriber::Interest {
-            tracing::subscriber::Interest::always()
-        }
-
-        fn on_event(&self, event: &tracing::Event<'_>, _ctx: tracing_subscriber::layer::Context<'_, S>) {
-            if *event.metadata().level() == tracing::Level::WARN {
-                let sink = ACTIVE_WARN_CAPTURE.with(|active| active.borrow().clone());
-                let Some(sink) = sink else {
-                    return;
-                };
-                let mut visitor = WarnFieldVisitor::default();
-                event.record(&mut visitor);
-                sink.lock().unwrap().push((visitor.message, visitor.degraded_features));
-            }
-        }
-    }
-
-    #[derive(Default)]
-    struct WarnFieldVisitor {
-        degraded_features: Option<String>,
-        message: String,
-    }
-
-    impl tracing::field::Visit for WarnFieldVisitor {
-        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-            if field.name() == "message" {
-                self.message = format!("{value:?}");
-            }
-        }
-
-        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
-            if field.name() == "degraded_features" {
-                self.degraded_features = Some(value.to_owned());
-            }
-        }
+        crate::test_utils::capture_events(f)
+            .into_iter()
+            .filter(|event| event.level == tracing::Level::WARN)
+            .map(|event| (event.message, event.fields.get("degraded_features").cloned()))
+            .collect()
     }
 }
