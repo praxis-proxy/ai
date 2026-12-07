@@ -120,50 +120,83 @@ fn ensure_described() {
     });
 }
 
-/// Immutable snapshot of admitted tool labels.
-static ADMITTED_TOOLS: OnceLock<ArcSwap<HashSet<String>>> = OnceLock::new();
-
-/// Serializes first-time admission.
-static TOOL_ADMISSION_LOCK: Mutex<()> = Mutex::new(());
-
-/// Admit `tool` against the process-wide [`MAX_TOOL_LABELS`] bound.
+/// Bounded first-come tool-name admission.
 ///
-/// Fast path (already-admitted) is a lock-free snapshot load.
-/// First-time admissions serialize on [`TOOL_ADMISSION_LOCK`].
-fn admit_tool(tool: &str) -> &str {
-    let cell = ADMITTED_TOOLS.get_or_init(|| ArcSwap::from_pointee(HashSet::new()));
+/// Wraps a lock-free snapshot set with a serialized slow path so that
+/// at most `cap` distinct tool names are admitted per instance. Values
+/// arriving after the cap are mapped to [`OTHER_TOOL_LABEL`].
+///
+/// Production uses the single shared [`TOOL_ADMISSION`] instance.
+/// Tests create isolated instances with small caps to avoid
+/// order-dependent pollution of the process-wide set.
+pub(crate) struct ToolAdmission {
+    /// Lock-free snapshot of admitted names.
+    tools: ArcSwap<HashSet<String>>,
+    /// Serializes first-time admissions.
+    lock: Mutex<()>,
+    /// Maximum distinct names before overflow.
+    cap: usize,
+}
 
-    // Fast path: lock-free membership check.
-    {
-        let snapshot = cell.load();
-        if snapshot.contains(tool) {
-            return tool;
+impl ToolAdmission {
+    /// Create a new admission set with the given capacity.
+    pub(crate) fn new(cap: usize) -> Self {
+        Self {
+            tools: ArcSwap::from_pointee(HashSet::new()),
+            lock: Mutex::new(()),
+            cap,
         }
     }
 
-    // Slow path: first-time admission.
-    let _lock = TOOL_ADMISSION_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut updated = {
-        let snapshot = cell.load_full();
+    /// Admit `tool` against this instance's bound.
+    ///
+    /// Fast path (already-admitted) is a lock-free snapshot load.
+    /// First-time admissions serialize on the internal lock.
+    pub(crate) fn admit<'a>(&self, tool: &'a str) -> &'a str {
+        // Fast path: lock-free membership check.
+        {
+            let snapshot = self.tools.load();
+            if snapshot.contains(tool) {
+                return tool;
+            }
+        }
+
+        // Slow path: first-time admission.
+        let _lock = self.lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let snapshot = self.tools.load_full();
         let current: &HashSet<String> = &snapshot;
         if current.contains(tool) {
             return tool;
         }
-        if current.len() >= MAX_TOOL_LABELS {
+        if current.len() >= self.cap {
             return OTHER_TOOL_LABEL;
         }
-        current.clone()
-    };
-    updated.insert(tool.to_owned());
-    cell.store(Arc::new(updated));
-    tool
+        let mut updated = current.clone();
+        updated.insert(tool.to_owned());
+        self.tools.store(Arc::new(updated));
+        tool
+    }
+}
+
+/// Process-wide tool-name admission set for production use.
+static TOOL_ADMISSION: OnceLock<ToolAdmission> = OnceLock::new();
+
+/// Get or initialize the shared production admission instance.
+fn shared_admission() -> &'static ToolAdmission {
+    TOOL_ADMISSION.get_or_init(|| ToolAdmission::new(MAX_TOOL_LABELS))
 }
 
 /// Resolve a tool label, applying control-char rejection, length truncation,
-/// and cardinality bound.
+/// and cardinality bound using the shared production admission set.
 fn tool_label(tool: &str) -> String {
+    tool_label_with(tool, shared_admission())
+}
+
+/// Resolve a tool label against a caller-supplied [`ToolAdmission`] instance.
+///
+/// Separated from [`tool_label`] so that tests can pass isolated instances
+/// without polluting or depending on the process-wide set.
+fn tool_label_with(tool: &str, admission: &ToolAdmission) -> String {
     if tool.is_empty() || tool.chars().any(char::is_control) {
         return "unknown".to_owned();
     }
@@ -178,7 +211,7 @@ fn tool_label(tool: &str) -> String {
     } else {
         tool
     };
-    admit_tool(truncated).to_owned()
+    admission.admit(truncated).to_owned()
 }
 
 // -----------------------------------------------------------------------------
@@ -418,30 +451,27 @@ mod tests {
 
     #[test]
     fn tool_label_bounds_cardinality() {
-        // Verify that empty tool names map to "unknown"
-        assert_eq!(tool_label(""), "unknown");
+        let admission = ToolAdmission::new(4);
 
-        // Verify that normal tool names pass through
-        let name = format!("test_tool_{}", line!());
-        assert_eq!(tool_label(&name), name);
+        // Empty tool names map to "unknown"
+        assert_eq!(tool_label_with("", &admission), "unknown");
+
+        // Normal tool names pass through
+        assert_eq!(tool_label_with("weather", &admission), "weather");
+        assert_eq!(tool_label_with("calculator", &admission), "calculator");
     }
 
     #[test]
     fn tool_label_truncates_long_names() {
+        let admission = ToolAdmission::new(4);
         let long_name = "a".repeat(100);
-        let label = tool_label(&long_name);
-        // The label is either the truncated name (if admitted) or the
-        // overflow sentinel (if the global set was filled by another
-        // test running in parallel). Either way it must be bounded.
+        let label = tool_label_with(&long_name, &admission);
         assert!(
             label.len() <= MAX_TOOL_NAME_LEN,
             "label length {} exceeds MAX_TOOL_NAME_LEN {MAX_TOOL_NAME_LEN}",
             label.len()
         );
-        assert!(
-            label == "a".repeat(MAX_TOOL_NAME_LEN) || label == OTHER_TOOL_LABEL,
-            "unexpected label: {label}"
-        );
+        assert_eq!(label, "a".repeat(MAX_TOOL_NAME_LEN));
     }
 
     #[test]
@@ -488,33 +518,20 @@ mod tests {
 
     #[test]
     fn tool_label_overflow_returns_other() {
-        // Fill the global admission set to MAX_TOOL_LABELS with unique names.
-        // Any name admitted after the cap must return "other".
-        let cell = ADMITTED_TOOLS.get_or_init(|| ArcSwap::from_pointee(HashSet::new()));
-        let already_admitted = cell.load().len();
-        let remaining = MAX_TOOL_LABELS.saturating_sub(already_admitted);
+        let admission = ToolAdmission::new(4);
 
-        // Admit enough names to fill the set.
-        for i in 0..remaining {
-            let name = format!("overflow_fill_{i}");
-            let label = tool_label(&name);
-            assert!(
-                label == name || label == OTHER_TOOL_LABEL,
-                "unexpected label during fill: {label}"
-            );
-        }
+        // Fill the admission set to capacity.
+        assert_eq!(tool_label_with("tool_a", &admission), "tool_a");
+        assert_eq!(tool_label_with("tool_b", &admission), "tool_b");
+        assert_eq!(tool_label_with("tool_c", &admission), "tool_c");
+        assert_eq!(tool_label_with("tool_d", &admission), "tool_d");
 
-        // Now the set should be at capacity. New names must overflow.
-        let overflow_name = "this_should_overflow_to_other";
-        let label = tool_label(overflow_name);
-        assert_eq!(
-            label, OTHER_TOOL_LABEL,
-            "expected overflow label after filling {MAX_TOOL_LABELS} slots, got: {label}"
-        );
+        // Now at capacity. New names must overflow.
+        assert_eq!(tool_label_with("tool_e", &admission), OTHER_TOOL_LABEL);
+        assert_eq!(tool_label_with("tool_f", &admission), OTHER_TOOL_LABEL);
 
-        // A second overflow name also returns "other".
-        let label2 = tool_label("also_overflow");
-        assert_eq!(label2, OTHER_TOOL_LABEL);
+        // Already-admitted names still pass through.
+        assert_eq!(tool_label_with("tool_a", &admission), "tool_a");
     }
 
     #[test]
@@ -523,16 +540,20 @@ mod tests {
 
         const THREADS: usize = 4;
         const PER_THREAD: usize = 8;
+
+        // Isolated instance with cap of 4 — threads will race to fill it.
+        let admission = Arc::new(ToolAdmission::new(4));
         let barrier = Arc::new(Barrier::new(THREADS + 1));
         let mut handles = Vec::new();
 
         for t in 0..THREADS {
             let barrier = Arc::clone(&barrier);
+            let admission = Arc::clone(&admission);
             handles.push(std::thread::spawn(move || {
                 barrier.wait();
                 for i in 0..PER_THREAD {
-                    let name = format!("concurrent_mcp_t{t}_m{i}");
-                    let label = tool_label(&name);
+                    let name = format!("concurrent_t{t}_m{i}");
+                    let label = tool_label_with(&name, &admission);
                     // Must be either the original name or "other" (if cap hit)
                     assert!(label == name || label == OTHER_TOOL_LABEL, "unexpected label: {label}");
                 }
