@@ -52,6 +52,10 @@ inputs:
       authenticate.
     required: false
     default: ""
+  env-args:
+    description: Additional container environment flags (`-e NAME=VALUE`), word-split by the shell. Use for diagnostics such as `-e PYTHONFAULTHANDLER=1` that must reach the vLLM server and its worker processes.
+    required: false
+    default: ""
   extra-args:
     description: Additional `vllm serve` flags, word-split by the shell.
     required: false
@@ -73,6 +77,7 @@ runs:
         VLLM_TOOL_CALL_PARSER: ${{ inputs.tool-call-parser }}
         VLLM_REASONING_PARSER: ${{ inputs.reasoning-parser }}
         VLLM_SERVE_API_KEY: ${{ inputs.api-key }}
+        VLLM_ENV_ARGS: ${{ inputs.env-args }}
         VLLM_EXTRA_ARGS: ${{ inputs.extra-args }}
       run: |
         # Pull the (multi-GB, model-baked) image and start the container in the
@@ -83,9 +88,10 @@ runs:
         # background start); its pid and log let wait-vllm tell "still pulling"
         # apart from a real pull/start failure.
         #
-        # $VLLM_DEVICE_ARGS and $VLLM_EXTRA_ARGS are deliberately unquoted inside
-        # the launcher: each carries one or more separate flags (e.g.
-        # "--gpus all") that must be word-split into distinct argv entries.
+        # $VLLM_DEVICE_ARGS, $VLLM_ENV_ARGS, and $VLLM_EXTRA_ARGS are
+        # deliberately unquoted inside the launcher: each carries one or more
+        # separate flags (e.g. "--gpus all" or "-e FOO=1 -e BAR=2") that must be
+        # word-split into distinct argv entries.
         nohup bash -c '
           set -euo pipefail
           pull_args=()
@@ -117,6 +123,7 @@ runs:
             "${pull_args[@]}" \
             -p 8000:8000 \
             $VLLM_DEVICE_ARGS \
+            $VLLM_ENV_ARGS \
             "$VLLM_IMAGE" \
             "${serve_args[@]}"
         ' > /tmp/vllm-start.log 2>&1 &
