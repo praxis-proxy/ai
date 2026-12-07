@@ -386,7 +386,7 @@ enum McpDispatch {
         /// Shared parent sub-request transport (connection pool included).
         client: SubRequestClient,
         /// Downstream attributes captured from the owning request context.
-        downstream: SubrequestRuntime,
+        downstream: Arc<SubrequestRuntime>,
         /// Pipeline run around each exchange.
         pipeline: Arc<FilterPipeline>,
         /// Sub-request nesting depth for callouts issued from this context.
@@ -449,12 +449,7 @@ impl McpCallout {
         } else {
             McpDispatch::Pipeline {
                 client,
-                downstream: SubrequestRuntime::new(
-                    ctx.client_addr,
-                    ctx.downstream_tls,
-                    ctx.peer_identity.clone(),
-                    ctx.request_start,
-                ),
+                downstream: Arc::new(SubrequestRuntime::from_context(ctx)),
                 pipeline,
                 depth: resolve_callout_depth(iteration_state.map(IterationState::depth), &ctx.request.headers),
             }
@@ -487,7 +482,7 @@ impl McpCallout {
         Self {
             dispatch: McpDispatch::Pipeline {
                 client,
-                downstream,
+                downstream: Arc::new(downstream),
                 pipeline,
                 depth,
             },
@@ -1020,7 +1015,7 @@ impl McpSubrequestClient {
                 }
                 let executor = FilteredSubrequestExecutor::for_callout(
                     client.clone(),
-                    downstream.clone(),
+                    downstream.as_ref().clone(),
                     *depth,
                     max_response_bytes,
                     self.step_timeout,

@@ -109,12 +109,7 @@ impl CalloutContext {
     /// lifetime; the clone only bumps a refcount.
     pub(crate) fn from_filter_context(ctx: &HttpFilterContext<'_>) -> Self {
         Self {
-            runtime: SubrequestRuntime::new(
-                ctx.client_addr,
-                ctx.downstream_tls,
-                ctx.peer_identity.clone(),
-                ctx.request_start,
-            ),
+            runtime: SubrequestRuntime::from_context(ctx),
             depth: current_outbound_depth(ctx),
         }
     }
@@ -1928,48 +1923,50 @@ mod tests {
         );
     }
 
-    /// Outbound filter that rejects every request, standing in for a security or
-    /// policy filter that denies the callout before it can reach the provider.
+    /// Outbound filter that rejects a request with the expected downstream socket addresses, standing in for a security
+    /// or policy filter that denies the callout before it can reach the provider.
     struct RejectingFilter;
 
     #[async_trait::async_trait]
     impl praxis_filter::HttpFilter for RejectingFilter {
         fn name(&self) -> &'static str {
-            "reject_all"
+            "reject_by_socket"
         }
 
         async fn on_request(
             &self,
-            _ctx: &mut HttpFilterContext<'_>,
+            ctx: &mut HttpFilterContext<'_>,
         ) -> Result<praxis_filter::FilterAction, FilterError> {
+            if ctx.client_socket_addr != Some(([192, 0, 2, 1], 51000).into())
+                || ctx.local_socket_addr != Some(([127, 0, 0, 1], 8080).into())
+            {
+                return Ok(praxis_filter::FilterAction::Continue);
+            }
             Ok(praxis_filter::FilterAction::Reject(praxis_filter::Rejection::status(
                 403,
             )))
         }
     }
 
-    /// Build a bound outbound chain whose sole filter rejects every callout, so
+    /// Build a bound outbound chain whose sole filter checks the parent sockets, so
     /// the executor short-circuits before dialing the provider.
     fn rejecting_outbound() -> Arc<FilterPipeline> {
         let mut registry = praxis_filter::FilterRegistry::with_builtins();
         registry
             .register(
-                "reject_all",
+                "reject_by_socket",
                 praxis_filter::FilterFactory::Http(Arc::new(|_config| Ok(Box::new(RejectingFilter)))),
             )
             .unwrap();
-        let mut entries: Vec<praxis_filter::FilterEntry> = serde_yaml::from_str("- filter: reject_all\n").unwrap();
+        let mut entries: Vec<praxis_filter::FilterEntry> =
+            serde_yaml::from_str("- filter: reject_by_socket\n").unwrap();
         let mut pipeline = FilterPipeline::build(&mut entries, &registry).unwrap();
         pipeline.set_allow_private_upstreams(true);
         Arc::new(pipeline)
     }
 
     #[tokio::test]
-    async fn search_reject_from_outbound_chain_returns_failed() {
-        // Positive control: `search_2xx_with_valid_json_returns_results` proves
-        // this same server and request return results through a non-rejecting
-        // chain. An outbound filter returning `FilterAction::Reject` must
-        // short-circuit that callout to a failed outcome instead.
+    async fn search_outbound_chain_can_reject_by_parent_socket_addresses() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         spawn_http_server(
@@ -1983,21 +1980,19 @@ mod tests {
 
         let client = test_search_client();
         let url = format!("http://{addr}/res/v1/web/search?q=test&count=5");
-        let request = test_get_request();
+        let outbound = rejecting_outbound();
 
-        let outcome = client
-            .execute_search(
-                &rejecting_outbound(),
-                CalloutContext::for_test(),
-                &url,
-                request,
-                &shared_key_identity(),
-            )
-            .await;
-        assert!(
-            matches!(outcome, SearchOutcome::Failed),
-            "an outbound filter rejecting the callout must map to Failed: {outcome:?}"
-        );
+        let parent = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
+        let mut ctx = crate::test_utils::make_filter_context(&parent);
+        ctx.client_socket_addr = Some(([192, 0, 2, 1], 51000).into());
+        ctx.local_socket_addr = Some(([127, 0, 0, 1], 8080).into());
+        let identity = shared_key_identity();
+        let search = |context| client.execute_search(&outbound, context, &url, test_get_request(), &identity);
+        let outcome = search(CalloutContext::from_filter_context(&ctx)).await;
+        assert!(matches!(outcome, SearchOutcome::Failed));
+
+        let addressless = search(CalloutContext::for_test()).await;
+        assert!(matches!(addressless, SearchOutcome::Results(hits) if hits.len() == 1));
     }
 
     /// Spawn a one-shot HTTP server that records the raw request bytes it
