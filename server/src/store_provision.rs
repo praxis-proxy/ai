@@ -4563,63 +4563,6 @@ filter_chains:
 
     // Files catalog provisioning through a fake catalog factory, so no database is needed.
     #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
-    /// Catalog stand-in; provisioning never calls it.
-    struct NoCatalog;
-
-    #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
-    #[async_trait]
-    impl FileCatalog for NoCatalog {
-        async fn create_pending(&self, _file: &NewFile) -> Result<u64, CatalogError> {
-            unimplemented!()
-        }
-
-        async fn complete_upload(
-            &self,
-            _owner: &StateOwner,
-            _id: &str,
-            _completion: FileCompletion,
-        ) -> Result<FileRecord, CatalogError> {
-            unimplemented!()
-        }
-
-        async fn fail_upload(&self, _owner: &StateOwner, _id: &str) -> Result<(), CatalogError> {
-            unimplemented!()
-        }
-
-        async fn get_ready(&self, _owner: &StateOwner, _id: &str) -> Result<Option<StoredFile>, CatalogError> {
-            unimplemented!()
-        }
-
-        async fn list_ready(
-            &self,
-            _owner: &StateOwner,
-            _query: &FileListQuery,
-        ) -> Result<FileRecordPage, CatalogError> {
-            unimplemented!()
-        }
-
-        async fn mark_for_deletion(&self, _owner: &StateOwner, _id: &str) -> Result<bool, CatalogError> {
-            unimplemented!()
-        }
-
-        async fn mark_expired_for_deletion(&self, _limit: u32) -> Result<u32, CatalogError> {
-            unimplemented!()
-        }
-
-        async fn fail_abandoned_uploads(&self, _after: Duration, _limit: u32) -> Result<u32, CatalogError> {
-            unimplemented!()
-        }
-
-        async fn claim_cleanup(&self, _lease: Duration, _limit: u32) -> Result<Vec<CleanupClaim>, CatalogError> {
-            unimplemented!()
-        }
-
-        async fn complete_cleanup(&self, _claim: &CleanupClaim) -> Result<bool, CatalogError> {
-            unimplemented!()
-        }
-    }
-
-    #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
     /// Fake catalog factory keyed by table, URL and quota.
     struct FakeCatalogFactory {
         builds: Arc<AtomicUsize>,

@@ -297,13 +297,6 @@ fn validate_postgres_available() -> Result<(), FilterError> {
     Ok(())
 }
 
-/// Validate the parsed configuration.
-pub(crate) fn validate_config(cfg: &FilesConfig) -> Result<(), FilterError> {
-    match &cfg.catalog {
-        CatalogConfig::Postgres(catalog) => validate_postgres(catalog),
-    }
-}
-
 /// Validate the `catalog.postgres:` settings.
 fn validate_postgres(catalog: &PostgresCatalogConfig) -> Result<(), FilterError> {
     validate_postgres_available()?;
@@ -323,6 +316,15 @@ fn validate_postgres(catalog: &PostgresCatalogConfig) -> Result<(), FilterError>
     if let Some(pool) = &catalog.pool {
         pool.validate().map_err(|e| format!("{FILES_FILTER_NAME}: {e}"))?;
     }
+    #[cfg(feature = "_store-postgres")]
+    {
+        postgres_url::validate_postgres_database_url(
+            FILES_FILTER_NAME,
+            database_url,
+            catalog.allow_private_database_url,
+        )?;
+        catalog.tls_config().validate(FILES_FILTER_NAME, database_url)?;
+    }
     Ok(())
 }
 
@@ -331,20 +333,10 @@ pub(crate) fn validate_config(cfg: &FilesConfig) -> Result<(), FilterError> {
     if cfg.max_file_bytes == 0 {
         return Err(format!("{FILES_FILTER_NAME}: 'max_file_bytes' must be greater than zero").into());
     }
-    let catalog = &cfg.catalog;
-    validate_backend_available(catalog.backend)?;
-    validate_catalog_fields(catalog)?;
-    validate_store(&cfg.store)?;
-    #[cfg(feature = "_store-postgres")]
-    {
-        let database_url = catalog.database_url.expose_secret();
-        postgres_url::validate_postgres_database_url(
-            FILES_FILTER_NAME,
-            database_url,
-            catalog.allow_private_database_url,
-        )?;
-        catalog.tls_config().validate(FILES_FILTER_NAME, database_url)?;
+    match &cfg.catalog {
+        CatalogConfig::Postgres(catalog) => validate_postgres(catalog)?,
     }
+    validate_store(&cfg.store)?;
     Ok(())
 }
 
@@ -408,7 +400,7 @@ mod tests {
         serde_yaml::from_str(text).expect("test yaml")
     }
 
-    const MINIMAL: &str =
+    const CATALOG: &str =
         "catalog:\n  postgres:\n    database_url: postgres://u:p@127.0.0.1/db\n    tenant_quota_bytes: 1024\n";
 
     const STORE: &str = "store:\n  backend: s3\n  cluster: s3\n  bucket: praxis-files\n  prefix: files/\n  region: \
@@ -435,7 +427,7 @@ mod tests {
 
     #[test]
     fn store_ref_config_applies_defaults_and_unwraps_backend_key() {
-        let config = store_ref_config(&yaml(MINIMAL)).expect("config");
+        let config = store_ref_config(&yaml(&minimal())).expect("config");
         assert_eq!(
             config,
             json!({
@@ -453,8 +445,9 @@ mod tests {
 
     #[test]
     fn store_ref_config_keeps_configured_table_and_passthrough_fields() {
-        let text =
-            format!("{MINIMAL}    files_table: my_files\n    ssl_mode: require\n    pool:\n      max_connections: 3\n");
+        let text = format!(
+            "{CATALOG}    files_table: my_files\n    ssl_mode: require\n    pool:\n      max_connections: 3\n{STORE}"
+        );
         let config = store_ref_config(&yaml(&text)).expect("config");
         assert_eq!(config["files_table"], "my_files");
         assert_eq!(config["ssl_mode"], "require");
@@ -465,7 +458,7 @@ mod tests {
     fn unknown_fields_are_rejected() {
         let top = format!("{}other: 1\n", minimal());
         assert!(store_ref_config(&yaml(&top)).is_err());
-        let nested = format!("{MINIMAL}    bogus: 1\n");
+        let nested = format!("{CATALOG}    bogus: 1\n{STORE}");
         assert!(store_ref_config(&yaml(&nested)).is_err());
         assert!(
             store_ref_config(&yaml(&store_with(
@@ -495,7 +488,7 @@ mod tests {
             .is_err()
         );
         assert!(store_ref_config(&yaml("catalog: {}\n")).is_err());
-        let two = format!("{MINIMAL}  sqlite:\n    database_url: x\n");
+        let two = format!("{CATALOG}  sqlite:\n    database_url: x\n{STORE}");
         assert!(store_ref_config(&yaml(&two)).is_err());
     }
 
@@ -503,7 +496,7 @@ mod tests {
     fn validation_rejects_bad_catalog_settings() {
         let parse =
             |text: &str| -> Result<FilesConfig, FilterError> { parse_filter_config(FILES_FILTER_NAME, &yaml(text)) };
-        let mut cfg = parse(MINIMAL).expect("parse");
+        let mut cfg = parse(&minimal()).expect("parse");
         let CatalogConfig::Postgres(catalog) = &mut cfg.catalog;
         catalog.allow_private_database_url = true;
         assert_eq!(validate_config(&cfg).is_ok(), cfg!(feature = "_store-postgres"));
@@ -542,7 +535,8 @@ mod tests {
     #[test]
     fn valid_store_passes_validation() {
         let mut cfg = parse(&minimal()).expect("parse");
-        cfg.catalog.allow_private_database_url = true;
+        let CatalogConfig::Postgres(catalog) = &mut cfg.catalog;
+        catalog.allow_private_database_url = true;
         assert_eq!(validate_config(&cfg).is_ok(), cfg!(feature = "_store-postgres"));
         validate_store(&cfg.store).expect("store");
     }
@@ -551,7 +545,7 @@ mod tests {
     fn service_limits_default_and_can_be_overridden() {
         let cfg = parse(&minimal()).expect("parse");
         assert_eq!(cfg.max_file_bytes, 512 * 1024 * 1024);
-        assert_eq!(cfg.upload_timeout, Duration::from_mins(15));
+        assert_eq!(cfg.upload_timeout, Duration::from_mins(5));
         assert_eq!(cfg.reconciliation_timeout, Duration::from_secs(10));
 
         let text = format!(
