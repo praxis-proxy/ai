@@ -125,6 +125,25 @@ def test_embeddings_rejects_invalid_dimensions(client):
     assert "dimensions" in error.value.message
 
 
+def test_embeddings_batch_count_boundary(client):
+    if os.getenv("PRAXIS_EMBEDDINGS_BATCH_BOUNDARY") != "1":
+        pytest.skip("Enable the on-demand embeddings batch boundary check")
+    limit = 2048
+    inputs = ["test"] * limit
+    response = client.embeddings.create(
+        model=EMBEDDING_MODEL, input=inputs, dimensions=8, encoding_format="float",
+    )
+    assert [item.index for item in response.data] == list(range(limit))
+    assert all(len(item.embedding) == 8 for item in response.data)
+    assert response.usage.prompt_tokens >= limit
+    with pytest.raises(BadRequestError) as error:
+        client.embeddings.create(
+            model=EMBEDDING_MODEL, input=[*inputs, "test"], dimensions=8, encoding_format="float",
+        )
+    assert error.value.status_code == 400
+    assert "2048" in error.value.message.replace(",", "")
+
+
 def test_responses_reports_text_and_usage(client):
     response = client.responses.create(
         model=MODEL, input="Reply with OK.", max_output_tokens=32, store=False,

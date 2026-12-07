@@ -6,6 +6,11 @@ on:
     - cron: "43 5 * * *"
     - cron: "43 5 * * 1"
   workflow_dispatch:
+    inputs:
+      embeddings_batch_boundary:
+        description: Run the OpenAI embeddings batch-count boundary check
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -49,6 +54,7 @@ jobs:
       - name: Qualify OpenAI passthrough
         env:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          PRAXIS_EMBEDDINGS_BATCH_BOUNDARY: ${{ inputs.embeddings_batch_boundary && '1' || '0' }}
           PRAXIS_LIVE_OPENAI_BASE_URL: http://127.0.0.1:8080/v1
         run: |
           log="$RUNNER_TEMP/hosted-openai-praxis.log"
