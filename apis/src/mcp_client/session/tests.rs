@@ -260,11 +260,15 @@ async fn initialize_with(
     initialize_via(session_client(max_response_bytes), reply, timeout).await
 }
 
-/// A client over a chain that never selects streaming, as when an operator
-/// filter buffers response bodies.
-/// A session whose chain has no filter that selects streamed replies.
+/// A client over a chain whose operator filter buffers response bodies, so
+/// every reply is read whole.
 fn buffering_client(max_response_bytes: usize) -> McpSessionClient {
-    let mut entries: Vec<praxis_filter::FilterEntry> = Vec::new();
+    // `json_body` with a response operation buffers whole response bodies; the
+    // content type keeps it from touching SSE replies.
+    let mut entries: Vec<praxis_filter::FilterEntry> = serde_yaml::from_str(
+        "- filter: json_body\n  content_types: [application/json]\n  response_remove: [/unused]\n",
+    )
+    .unwrap();
     let mut pipeline = FilterPipeline::build(&mut entries, &praxis_filter::FilterRegistry::with_builtins()).unwrap();
     pipeline.set_allow_private_upstreams(true);
     McpSessionClient::new(Arc::new(pipeline), max_response_bytes, Duration::from_secs(5))

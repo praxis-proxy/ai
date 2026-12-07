@@ -26,9 +26,8 @@
 # get_weather; an override never adds a tool the server does
 # not list. The calendar server keeps a static catalog.
 #
-# The handshake runs as a filtered subrequest through a
-# generated outbound chain whose load_balancer references
-# each server cluster by name, so declare the clusters in
+# The handshake runs as a filtered subrequest staged on each
+# server's cluster by name, so declare the clusters in
 # top-level `clusters:`. The main chain's load_balancer
 # references the same declarations.
 #

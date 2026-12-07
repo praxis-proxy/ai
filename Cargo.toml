@@ -75,7 +75,7 @@ schemars = "1.2.2"
 secrecy = { version = "0.10.3", features = ["serde"] }
 serde = { version = "1.0.229", features = ["derive", "rc"] }
 serde_json_canonicalizer = "0.4.1"
-serde_json = { version = "1.0.151", features = ["preserve_order", "raw_value"] }
+serde_json = { version = "1.0.157", features = ["preserve_order", "raw_value"] }
 serde_json_path = "0.7.2"
 sha2 = "0.11.0"
 sse-stream = "0.2.6"

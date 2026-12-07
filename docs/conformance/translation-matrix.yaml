@@ -253,9 +253,14 @@ surfaces:
       multimodal-image:
         status: translated
         note: >-
-          User messages only. An image in an assistant message, or in any
-          message that also carries tool_use, is rejected 400.
-        evidence: apis/src/anthropic/messages_to_chat_completions/request.rs:627-641; apis/src/anthropic/messages_to_chat_completions/request.rs:688
+          Message images translate only when the selected cluster declares
+          image in http.input_modalities; otherwise they are rejected 400
+          before the backend call. An image nested in tool_result content is
+          rejected 400 whatever the cluster declares, because a Chat
+          Completions tool message cannot carry it. An image in an assistant
+          message, or in any message that also carries tool_use, is rejected
+          400.
+        evidence: apis/src/anthropic/messages_to_chat_completions/mod.rs:364-370; apis/src/anthropic/messages_to_chat_completions/request.rs:983-990; apis/src/anthropic/messages_to_chat_completions/request.rs:1108-1121
       multimodal-audio:
         status: n-a
       documents-files:

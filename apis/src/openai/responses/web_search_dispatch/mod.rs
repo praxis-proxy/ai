@@ -839,22 +839,21 @@ impl HttpFilter for WebSearchDispatchFilter {
             "executing pending web search calls"
         );
 
-        let tool_limit_exceeded = self
-            .execute_pending_searches(
-                ctx,
-                PendingSearchBatch {
-                    calls: prepared,
-                    admissions: admissions.as_deref(),
-                    call_budget,
-                    query_budget: MAX_WEB_SEARCH_QUERIES_PER_CONTINUATION,
-                    context_size,
-                    scope: SearchScope {
-                        country: country.as_deref(),
-                        domain_filters: &domain_filters,
-                    },
+        let tool_limit_exceeded = Box::pin(self.execute_pending_searches(
+            ctx,
+            PendingSearchBatch {
+                calls: prepared,
+                admissions: admissions.as_deref(),
+                call_budget,
+                query_budget: MAX_WEB_SEARCH_QUERIES_PER_CONTINUATION,
+                context_size,
+                scope: SearchScope {
+                    country: country.as_deref(),
+                    domain_filters: &domain_filters,
                 },
-            )
-            .await;
+            },
+        ))
+        .await;
         drop(calls);
         if let Some(state) = ctx.extensions.get_mut::<ResponsesState>()
             && let Some(budget) = state.simple_budget.as_mut()
