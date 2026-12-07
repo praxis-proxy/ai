@@ -1392,6 +1392,10 @@ mod tests {
     // ── Per-message fields ────────────────────────────────────────────────
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one table of every rejected per-message field and role"
+    )]
     fn unsupported_message_fields_are_rejected_by_name() {
         let cases = [
             (
