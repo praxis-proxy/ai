@@ -789,23 +789,36 @@ jobs:
 
       - name: Build test binary
         # Compiled outside the namespace, where the network still exists.
-        run: cargo test -p praxis-tests-integration --features openai-all,store-all --test suite --no-run
+        run: |
+          set -euo pipefail
+          suite_bin="$(
+            cargo test -p praxis-tests-integration --features openai-all,store-all \
+              --test suite --no-run --message-format=json-render-diagnostics \
+              | jq -ser '
+                  map(select(.reason == "compiler-artifact" and .target.name == "suite"
+                    and .profile.test == true and .executable != null) | .executable)
+                  | if length == 1 then .[0] else error("expected one suite executable") end
+                '
+          )"
+          test -x "$suite_bin"
+          echo "PRAXIS_OPENCODE_SUITE_BIN=$suite_bin" >> "$GITHUB_ENV"
 
       - name: OpenCode acceptance (network namespace)
+        # Match the working directory Cargo uses for suite tests.
+        working-directory: tests/integration
         run: |
           runner_uid="$(id -u)"
           runner_gid="$(id -g)"
           runner_home="$HOME"
-          runner_cargo_home="$CARGO_HOME"
           runner_path="$PATH"
 
           sudo unshare --net -- bash -ceu '
             runner_uid="$1"
             runner_gid="$2"
             runner_home="$3"
-            runner_cargo_home="$4"
-            runner_path="$5"
-            opencode_bin="$6"
+            runner_path="$4"
+            opencode_bin="$5"
+            suite_bin="$6"
 
             ip link set lo up
             if ip route show default | grep -q .; then
@@ -823,21 +836,17 @@ jobs:
               --clear-groups \
               -- env \
                 HOME="$runner_home" \
-                CARGO_HOME="$runner_cargo_home" \
-                CARGO_INCREMENTAL=0 \
                 PATH="$runner_path" \
                 PRAXIS_TEST_OPENCODE_BIN="$opencode_bin" \
-                bash -ceu "
-                  cargo test --offline -p praxis-tests-integration --features openai-all,store-all --test suite \
-                    opencode:: -- --nocapture
-                "
+                CARGO_PKG_NAME=praxis-tests-integration \
+                "$suite_bin" opencode:: --nocapture
           ' bash \
             "$runner_uid" \
             "$runner_gid" \
             "$runner_home" \
-            "$runner_cargo_home" \
             "$runner_path" \
-            "$PRAXIS_TEST_OPENCODE_BIN"
+            "$PRAXIS_TEST_OPENCODE_BIN" \
+            "$PRAXIS_OPENCODE_SUITE_BIN"
 
   # ----------------------------------------------------------------------------
   # Pinned OpenCode 2.x CLI acceptance
@@ -913,23 +922,36 @@ jobs:
 
       - name: Build test binary
         # Compiled outside the namespace, where the network still exists.
-        run: cargo test -p praxis-tests-integration --features openai-all,store-all --test suite --no-run
+        run: |
+          set -euo pipefail
+          suite_bin="$(
+            cargo test -p praxis-tests-integration --features openai-all,store-all \
+              --test suite --no-run --message-format=json-render-diagnostics \
+              | jq -ser '
+                  map(select(.reason == "compiler-artifact" and .target.name == "suite"
+                    and .profile.test == true and .executable != null) | .executable)
+                  | if length == 1 then .[0] else error("expected one suite executable") end
+                '
+          )"
+          test -x "$suite_bin"
+          echo "PRAXIS_OPENCODE_V2_SUITE_BIN=$suite_bin" >> "$GITHUB_ENV"
 
       - name: OpenCode 2.x acceptance (network namespace)
+        # Match the working directory Cargo uses for suite tests.
+        working-directory: tests/integration
         run: |
           runner_uid="$(id -u)"
           runner_gid="$(id -g)"
           runner_home="$HOME"
-          runner_cargo_home="$CARGO_HOME"
           runner_path="$PATH"
 
           sudo unshare --net -- bash -ceu '
             runner_uid="$1"
             runner_gid="$2"
             runner_home="$3"
-            runner_cargo_home="$4"
-            runner_path="$5"
-            opencode_bin="$6"
+            runner_path="$4"
+            opencode_bin="$5"
+            suite_bin="$6"
 
             ip link set lo up
             if ip route show default | grep -q .; then
@@ -947,21 +969,17 @@ jobs:
               --clear-groups \
               -- env \
                 HOME="$runner_home" \
-                CARGO_HOME="$runner_cargo_home" \
-                CARGO_INCREMENTAL=0 \
                 PATH="$runner_path" \
                 PRAXIS_TEST_OPENCODE_V2_BIN="$opencode_bin" \
-                bash -ceu "
-                  cargo test --offline -p praxis-tests-integration --features openai-all,store-all --test suite \
-                    opencode_v2:: -- --nocapture
-                "
+                CARGO_PKG_NAME=praxis-tests-integration \
+                "$suite_bin" opencode_v2:: --nocapture
           ' bash \
             "$runner_uid" \
             "$runner_gid" \
             "$runner_home" \
-            "$runner_cargo_home" \
             "$runner_path" \
-            "$PRAXIS_TEST_OPENCODE_V2_BIN"
+            "$PRAXIS_TEST_OPENCODE_V2_BIN" \
+            "$PRAXIS_OPENCODE_V2_SUITE_BIN"
 
   # ----------------------------------------------------------------------------
   # Pinned pi coding agent acceptance
