@@ -48,15 +48,22 @@ const ANTHROPIC_MAX_LIMIT: usize = 1000;
 /// requests it classified as `openai_models` or `anthropic_models`, and uses
 /// that protocol for the response body, Anthropic pagination
 /// (`after_id`, `before_id`, `limit`), and errors. Other requests pass through
-/// untouched.
+/// untouched. An Anthropic cursor that names no model this principal can list
+/// gets `400 invalid_request_error`, so an `after_id` a refresh or a
+/// visibility rule removed is never answered as the end of the list.
 ///
 /// With `upstreams` configured, the models those clusters report decide what
 /// exists. Each model list request is staged at the named top-level cluster
 /// and runs through `outbound_chain`, so credentials come from filters such as
 /// `credential_injection` rather than from catalog config. Both OpenAI- and
-/// Anthropic-shaped upstream lists are accepted. Shared lists are fetched on
-/// first use and refreshed every `refresh_interval_secs` in the background; a
-/// failing upstream keeps its last known list. An upstream with a
+/// Anthropic-shaped upstream lists are accepted. Discovery sends no headers of
+/// its own: an upstream that speaks the native Claude API needs its
+/// `anthropic-version` header, and its key, added by `outbound_chain`; the
+/// downstream client's headers are never forwarded. Shared lists are fetched
+/// on first use, and `refresh_interval_secs` is how long a snapshot is served
+/// before it is eligible for refresh: the first catalog request after that
+/// starts one background refresh and is still answered from the previous
+/// snapshot. A failing upstream keeps its last known list. An upstream with a
 /// `user_credential` is fetched on every request with the caller's
 /// `callout_credentials` secret and never cached; a caller without that
 /// secret gets `401` and no upstream is contacted.
@@ -138,7 +145,14 @@ impl ModelCatalogFilter {
     ) -> TerminalResponse {
         match &route.kind {
             RouteKind::List(None) => json_response(200, catalog.list_body(&self.overlay, principal)),
-            RouteKind::List(Some(page)) => json_response(200, catalog.anthropic_page(&self.overlay, principal, page)),
+            RouteKind::List(Some(page)) => match catalog.anthropic_page(&self.overlay, principal, page) {
+                Ok(body) => json_response(200, body),
+                Err(cursor) => error_response(
+                    Format::Anthropic,
+                    ErrorKind::InvalidRequest,
+                    &format!("{}: no model in this list has this ID", cursor.param()),
+                ),
+            },
             RouteKind::Retrieve(raw_id) => self.retrieve(catalog, route.format, raw_id, principal),
         }
     }

@@ -30,7 +30,7 @@ use wiremock::{
 use super::{
     CatalogSource, ModelCatalogFilter,
     config::{DefaultVisibility, ModelCatalogConfig, validate_config},
-    discovery::Discovery,
+    discovery::{Discovery, MAX_PAGES},
     listing::{Catalog, Format},
     visibility::{PrincipalView, Visibility},
 };
@@ -345,11 +345,24 @@ async fn hidden_and_unknown_models_return_identical_404() {
     let hidden = body_json(&hidden);
     let unknown = body_json(&unknown);
     assert_eq!(hidden["error"]["code"], "model_not_found");
-    assert_eq!(hidden["error"]["type"], unknown["error"]["type"]);
     assert_eq!(
         hidden["error"]["message"],
         "The model 'claude-sonnet-4-5' does not exist"
     );
+    assert_eq!(
+        unknown["error"]["message"], "The model 'no-such-model' does not exist",
+        "each 404 echoes the ID the caller asked for"
+    );
+    assert_eq!(
+        without_id(&hidden, "claude-sonnet-4-5"),
+        without_id(&unknown, "no-such-model"),
+        "hidden and unknown models differ only in the echoed ID"
+    );
+}
+
+/// `body` with every occurrence of `id` replaced by one placeholder.
+fn without_id(body: &Value, id: &str) -> Value {
+    serde_json::from_str(&body.to_string().replace(id, "<id>")).expect("json body")
 }
 
 #[test]
@@ -447,6 +460,34 @@ async fn anthropic_invalid_pagination_is_rejected() {
         assert_eq!(response.status, 400, "{uri}");
         assert_eq!(body_json(&response)["error"]["type"], "invalid_request_error", "{uri}");
     }
+}
+
+#[tokio::test]
+async fn anthropic_pagination_rejects_cursors_that_are_not_listed() {
+    let filter = build(CATALOG);
+    for (uri, param) in [
+        ("/v1/models?after_id=no-such-model", "after_id"),
+        ("/v1/models?after_id=claude-sonnet-4-5", "after_id"),
+        ("/v1/models?before_id=no-such-model", "before_id"),
+        ("/v1/models?before_id=claude-sonnet-4-5", "before_id"),
+    ] {
+        let response = respond(&filter, Client::Anthropic, uri).await;
+        assert_eq!(response.status, 400, "{uri}");
+        let body = body_json(&response);
+        assert_eq!(body["error"]["type"], "invalid_request_error", "{uri}");
+        assert_eq!(
+            body["error"]["message"],
+            format!("{param}: no model in this list has this ID"),
+            "{uri}"
+        );
+    }
+
+    let unknown = body_json(&respond(&filter, Client::Anthropic, "/v1/models?after_id=no-such-model").await);
+    let hidden = body_json(&respond(&filter, Client::Anthropic, "/v1/models?after_id=claude-sonnet-4-5").await);
+    assert_eq!(
+        hidden, unknown,
+        "a cursor for a hidden model is indistinguishable from an unknown one"
+    );
 }
 
 #[tokio::test]
@@ -561,10 +602,6 @@ fn validation_rejects_invalid_catalogs() {
 fn validation_rejects_invalid_upstreams() {
     for (yaml, expected) in [
         (
-            "upstreams: [{cluster: a}]\nrefresh_interval_secs: 0",
-            "refresh_interval_secs must be between 1 and 86400",
-        ),
-        (
             "upstreams: [{cluster: a}]\nunconfigured_models: hide",
             "requires at least one models entry",
         ),
@@ -574,6 +611,10 @@ fn validation_rejects_invalid_upstreams() {
         ),
         ("upstreams: [{cluster: ''}]", "cluster names must not be empty"),
         ("upstreams: [{cluster: a, path: v1/models}]", "must start with '/'"),
+        (
+            "upstreams: [{cluster: a, path: '/v1/model list'}]",
+            "path for upstream 'a' is invalid",
+        ),
         (
             "upstreams: [{cluster: a}]\nmodels: [{id: m, upstream_id: x}, {id: n, upstream_id: x}]",
             "upstream id 'x' is claimed by more than one entry",
@@ -585,20 +626,24 @@ fn validation_rejects_invalid_upstreams() {
 }
 
 #[test]
-fn validation_rejects_unschedulable_intervals_and_unparsable_paths() {
-    for (yaml, expected) in [
-        (
-            "upstreams: [{cluster: a}]\nrefresh_interval_secs: 18446744073709551615",
-            "refresh_interval_secs must be between 1 and 86400",
-        ),
-        (
-            "upstreams: [{cluster: a, path: '/v1/model list'}]",
-            "path for upstream 'a' is invalid",
-        ),
+fn refresh_interval_is_rejected_at_parse_time_when_upstreams_are_configured() {
+    for yaml in [
+        "upstreams: [{cluster: a}]\nrefresh_interval_secs: 0",
+        "upstreams: [{cluster: a}]\nrefresh_interval_secs: 86401",
+        "upstreams: [{cluster: a}]\nrefresh_interval_secs: 18446744073709551615",
     ] {
-        let error = validation_error(yaml);
-        assert!(error.contains(expected), "{yaml}: expected '{expected}' in '{error}'");
+        let error = serde_yaml::from_str::<ModelCatalogConfig>(yaml)
+            .expect_err("an unusable refresh interval should be rejected")
+            .to_string();
+        assert!(
+            error.contains("refresh_interval_secs must be between 1 and 86400"),
+            "{yaml}: {error}"
+        );
     }
+    assert!(
+        serde_yaml::from_str::<ModelCatalogConfig>("models: [{id: m}]\nrefresh_interval_secs: 0").is_ok(),
+        "a static catalog never refreshes, so any interval stays accepted"
+    );
 }
 
 #[test]
@@ -837,37 +882,49 @@ async fn anthropic_capabilities_and_token_limits_are_preserved_or_null() {
     }
 }
 
-#[tokio::test]
-async fn anthropic_lists_are_newest_first() {
-    let old = upstream(openai_list(&json!([
+/// An OpenAI-shaped and an Anthropic-shaped upstream whose models overlap in
+/// age and include unknown and Unix-epoch timestamps.
+async fn timestamp_fixture() -> (MockServer, MockServer, Arc<ModelCatalogFilter>) {
+    let openai = upstream(openai_list(&json!([
         {"id": "unknown"},
         {"id": "old", "created": 1_600_000_000},
         {"id": "tie-a", "created": 1_700_000_000},
         {"id": "tie-b", "created": 1_700_000_000},
+        {"id": "epoch", "created": 0},
     ])))
     .await;
-    let new = upstream(json!({
+    let anthropic = upstream(json!({
         "data": [{"id": "new", "type": "model", "created_at": "2025-01-01T00:00:00Z"}],
         "has_more": false,
     }))
     .await;
     let filter = build_with(
-        "upstreams: [{cluster: old}, {cluster: new}]",
-        &clusters(&[("old", &old), ("new", &new)]),
+        "upstreams: [{cluster: openai}, {cluster: anthropic}]",
+        &clusters(&[("openai", &openai), ("anthropic", &anthropic)]),
         "{}",
     );
+    (openai, anthropic, filter)
+}
+
+#[tokio::test]
+async fn openai_lists_keep_upstream_order() {
+    let (_openai, _anthropic, filter) = timestamp_fixture().await;
     assert_eq!(
         list_ids(&filter).await,
-        ["unknown", "old", "tie-a", "tie-b", "new"],
-        "OpenAI lists keep upstream order"
+        ["unknown", "old", "tie-a", "tie-b", "epoch", "new"]
     );
+}
+
+#[tokio::test]
+async fn anthropic_lists_are_newest_first() {
+    let (_openai, _anthropic, filter) = timestamp_fixture().await;
     let first = body_json(&respond(&filter, Client::Anthropic, "/v1/models?limit=1").await);
     assert_eq!(first["first_id"], "new", "the newest model leads the first page");
     let all = listed_ids(&respond(&filter, Client::Anthropic, "/v1/models").await);
     assert_eq!(
         all,
-        ["new", "tie-a", "tie-b", "old", "unknown"],
-        "ties keep listing order and unknown times sort last"
+        ["new", "tie-a", "tie-b", "old", "epoch", "unknown"],
+        "ties keep listing order, and a model that reports no time sorts after one that reports the Unix epoch"
     );
 }
 
@@ -963,6 +1020,11 @@ async fn lists_longer_than_the_page_cap_are_not_served_truncated() {
     let filter = build_with("upstreams: [{cluster: u}]", &clusters(&[("u", &server)]), "{}");
     let response = respond(&filter, Client::OpenAi, "/v1/models").await;
     assert_eq!(response.status, 503, "an incomplete list is a failed fetch");
+    assert_eq!(
+        server.received_requests().await.expect("recorded").len(),
+        MAX_PAGES,
+        "discovery follows the repeated cursor until the page cap and then fails"
+    );
 }
 
 #[tokio::test]

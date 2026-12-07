@@ -9,7 +9,8 @@ Boots Praxis with the model-catalog example. Each upstream cluster points at a
 small local server that only answers GET /v1/models, so the catalog is built
 from discovered model lists and any forwarded catalog request would fail. The
 openai server rejects a model list request without the key the example's
-model_discovery chain injects.
+model_discovery chain injects, and the anthropic server rejects one without the
+`anthropic-version` header that chain adds.
 
 Usage:
     cargo build -p praxis-ai-proxy --features basic-auth-filter,model-catalog-filter
@@ -91,16 +92,17 @@ ANTHROPIC_MODELS = {
 }
 
 
-def model_list_server(stack, listing, authorization=None):
-    """Serve ``listing`` from GET /v1/models, optionally requiring ``authorization``."""
+def model_list_server(stack, listing, required_headers=None):
+    """Serve ``listing`` from GET /v1/models, requiring ``required_headers``."""
     body = json.dumps(listing).encode()
+    required = required_headers or {}
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             if self.path != "/v1/models":
                 self.send_error(404)
                 return
-            if authorization is not None and self.headers.get("Authorization") != authorization:
+            if any(self.headers.get(name) != value for name, value in required.items()):
                 self.send_error(401)
                 return
             self.send_response(200)
@@ -120,11 +122,14 @@ def model_list_server(stack, listing, authorization=None):
     return f"127.0.0.1:{server.server_port}"
 
 
-def discovery_authorization(config):
-    """The header value the example's model_discovery chain injects for openai."""
+def discovery_headers(config, cluster):
+    """Headers the example's model_discovery chain injects for ``cluster``."""
     chain = next(c for c in config["filter_chains"] if c["name"] == "model_discovery")
-    rule = chain["filters"][0]["clusters"][0]
-    return f"{rule['header_prefix']}{rule['value']}"
+    return {
+        rule["header"]: f"{rule.get('header_prefix', '')}{rule['value']}"
+        for rule in chain["filters"][0]["clusters"]
+        if rule["name"] == cluster
+    }
 
 
 @pytest.fixture(scope="module")
@@ -133,9 +138,9 @@ def gateway(tmp_path_factory):
     config["shutdown_timeout_secs"] = 5
     with ExitStack() as stack:
         endpoints = {
-            "openai": model_list_server(stack, OPENAI_MODELS, discovery_authorization(config)),
+            "openai": model_list_server(stack, OPENAI_MODELS, discovery_headers(config, "openai")),
             "vllm": model_list_server(stack, VLLM_MODELS),
-            "anthropic": model_list_server(stack, ANTHROPIC_MODELS),
+            "anthropic": model_list_server(stack, ANTHROPIC_MODELS, discovery_headers(config, "anthropic")),
         }
         for cluster in config["clusters"]:
             cluster["endpoints"] = [endpoints[cluster["name"]]]
@@ -245,6 +250,16 @@ class TestAnthropicClient:
             assert everything[-1] == "gpt4o", "auto-pagination follows after_id"
         with anthropic_client("viewer") as client:
             assert "llama-70b" not in [m.id for m in client.models.list()]
+
+    def test_unknown_cursor_is_rejected(self, anthropic_client):
+        with anthropic_client("viewer") as client:
+            with pytest.raises(anthropic.BadRequestError) as unknown:
+                client.models.list(limit=1, after_id="no-such-model")
+            with pytest.raises(anthropic.BadRequestError) as hidden:
+                client.models.list(limit=1, after_id="llama-70b")
+        assert unknown.value.status_code == hidden.value.status_code == 400
+        assert str(unknown.value) == str(hidden.value), "a hidden cursor looks unknown"
+        assert "after_id: no model in this list has this ID" in str(unknown.value)
 
     def test_retrieve_maps_upstream_metadata(self, anthropic_client):
         with anthropic_client("viewer") as client:

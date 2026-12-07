@@ -380,4 +380,16 @@ fn example_config_model_catalog_discovery_uses_the_outbound_chain_credential() {
             "the openai key never reaches {name}, and the caller's Basic credential is not forwarded"
         );
     }
+
+    let anthropic_fetch = harness
+        .anthropic
+        .requests()
+        .into_iter()
+        .find(|request| request.uri == "/v1/models")
+        .expect("the anthropic cluster receives the model list fetch");
+    assert_eq!(
+        captured_header(&anthropic_fetch.headers, "anthropic-version"),
+        Some("2023-06-01"),
+        "the native Claude API needs a version header, and discovery sends none of its own"
+    );
 }

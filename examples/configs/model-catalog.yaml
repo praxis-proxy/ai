@@ -10,10 +10,13 @@
 # Each upstream names a top-level cluster. model_catalog stages its model list
 # request at that cluster and runs it through outbound_chain, so the
 # model_discovery chain's credential_injection supplies the openai cluster's
-# key; the catalog holds no credentials of its own. Shared lists are fetched
-# on first use and refreshed every refresh_interval_secs in the background;
-# an upstream that fails keeps its last known list. OpenAI-shaped (openai,
-# vllm) and Anthropic-shaped (anthropic) model lists are both accepted.
+# key and the anthropic cluster's anthropic-version header; the catalog holds
+# no credentials of its own. Discovery sends nothing from the client request.
+# refresh_interval_secs is how long a list is served before it is eligible for
+# refresh: the first catalog request after it starts one background refresh
+# and still receives the previous list; an upstream that fails keeps its last
+# known list. OpenAI-shaped (openai, vllm) and Anthropic-shaped (anthropic)
+# model lists are both accepted.
 #
 # Models are never hand-listed: the models entries below only overlay
 # client-facing IDs, aliases, and visibility onto discovered models, and an
@@ -26,8 +29,10 @@
 #
 # basic_auth publishes the verified subject, and model_catalog lists only the
 # models that subject may see. A hidden model returns the same 404 as an
-# unknown one. Catalog IDs match the public IDs that model_to_provider routes,
-# aliases included; llama-70b maps to the upstream's own ID via upstream_id.
+# unknown one. Configured entries use the public IDs that model_to_provider
+# routes, aliases included; llama-70b maps to the upstream's own ID via
+# upstream_id. Upstream models without an entry have no explicit
+# model_to_provider mapping and fall back to the filter's fallback_upstream.
 # The catalog controls discovery only; enforcing model access on inference
 # requests is a separate policy concern.
 #
@@ -66,6 +71,11 @@ filter_chains:
             header: Authorization
             header_prefix: "Bearer "
             value: example-openai-key
+          # The native Claude API rejects requests without a version header, and
+          # discovery never forwards the client's.
+          - name: anthropic
+            header: anthropic-version
+            value: "2023-06-01"
 
   - name: main
     filters:

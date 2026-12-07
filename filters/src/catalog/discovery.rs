@@ -52,7 +52,7 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_LIST_BYTES: usize = 4 * 1024 * 1024;
 
 /// Most pages followed for one paginated upstream list.
-const MAX_PAGES: usize = 20;
+pub(super) const MAX_PAGES: usize = 20;
 
 /// Page size requested from paginated (Anthropic-shaped) upstreams.
 const PAGE_LIMIT: u32 = 1000;

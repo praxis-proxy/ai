@@ -44,8 +44,11 @@ const MAX_REFRESH_INTERVAL_SECS: u64 = 86_400;
 ///       roles: [ml-eng]
 ///       teams: [research]
 /// ```
+// `deny_unknown_fields` is inert next to `try_from`, which parses the raw
+// shape instead; it stays because the generated filter docs find the config
+// struct by it.
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, try_from = "RawModelCatalogConfig")]
 pub(super) struct ModelCatalogConfig {
     /// Who may see entries that have no `visible_to` rule.
     #[serde(default)]
@@ -61,8 +64,10 @@ pub(super) struct ModelCatalogConfig {
     #[serde(default = "default_outbound_chain")]
     pub outbound_chain: ChainRef,
 
-    /// Seconds a shared upstream model list is served before it is refreshed,
-    /// from 1 to 86400.
+    /// Seconds a shared upstream model list is served before it is eligible
+    /// for refresh, from 1 to 86400. The first catalog request after the
+    /// interval starts one background refresh and is still answered from the
+    /// previous snapshot.
     #[serde(default = "default_refresh_interval_secs")]
     pub refresh_interval_secs: u64,
 
@@ -74,6 +79,67 @@ pub(super) struct ModelCatalogConfig {
     /// inference routing accepts. Required when `upstreams` is empty.
     #[serde(default)]
     pub models: Vec<ModelEntryConfig>,
+}
+
+/// Raw YAML shape, converted after checking the refresh interval invariant.
+///
+/// `refresh_interval_secs: 0` is accepted here and rejected in
+/// [`ModelCatalogConfig::try_from`] only when a discovered catalog would be
+/// created from it.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawModelCatalogConfig {
+    /// Who may see entries that have no `visible_to` rule.
+    #[serde(default)]
+    default_visibility: DefaultVisibility,
+
+    /// Top-level clusters whose model lists decide which models exist. When
+    /// set, `models` entries only overlay IDs, aliases, and visibility.
+    #[serde(default)]
+    upstreams: Vec<UpstreamConfig>,
+
+    /// Filter chain every model list request runs through, for example
+    /// `credential_injection` keyed by cluster. Defaults to an empty chain.
+    #[serde(default = "default_outbound_chain")]
+    outbound_chain: ChainRef,
+
+    /// Seconds a shared upstream model list is served before it is eligible
+    /// for refresh, from 1 to 86400. The first catalog request after the
+    /// interval starts one background refresh and is still answered from the
+    /// previous snapshot.
+    #[serde(default = "default_refresh_interval_secs")]
+    refresh_interval_secs: u64,
+
+    /// Whether upstream models without a `models` entry are listed.
+    #[serde(default)]
+    unconfigured_models: UnconfiguredModels,
+
+    /// Catalog entries. IDs should be the client-facing model IDs that
+    /// inference routing accepts. Required when `upstreams` is empty.
+    #[serde(default)]
+    models: Vec<ModelEntryConfig>,
+}
+
+impl TryFrom<RawModelCatalogConfig> for ModelCatalogConfig {
+    type Error = String;
+
+    fn try_from(raw: RawModelCatalogConfig) -> Result<Self, Self::Error> {
+        // No upstream means nothing ever refreshes, so a static catalog keeps
+        // accepting any value; discovery needs an interval it can schedule.
+        if !raw.upstreams.is_empty() && !(1..=MAX_REFRESH_INTERVAL_SECS).contains(&raw.refresh_interval_secs) {
+            return Err(format!(
+                "refresh_interval_secs must be between 1 and {MAX_REFRESH_INTERVAL_SECS} when upstreams are configured"
+            ));
+        }
+        Ok(Self {
+            default_visibility: raw.default_visibility,
+            upstreams: raw.upstreams,
+            outbound_chain: raw.outbound_chain,
+            refresh_interval_secs: raw.refresh_interval_secs,
+            unconfigured_models: raw.unconfigured_models,
+            models: raw.models,
+        })
+    }
 }
 
 /// One top-level cluster that serves an OpenAI- or Anthropic-shaped model list.
@@ -221,11 +287,6 @@ fn validate_entries(entries: &[ModelEntryConfig]) -> Result<(), FilterError> {
 
 /// Validate discovery settings and each upstream endpoint.
 fn validate_upstreams(cfg: &ModelCatalogConfig) -> Result<(), FilterError> {
-    if !(1..=MAX_REFRESH_INTERVAL_SECS).contains(&cfg.refresh_interval_secs) {
-        return Err(
-            format!("model_catalog: refresh_interval_secs must be between 1 and {MAX_REFRESH_INTERVAL_SECS}").into(),
-        );
-    }
     if cfg.unconfigured_models == UnconfiguredModels::Hide && cfg.models.is_empty() {
         return Err("model_catalog: unconfigured_models: hide requires at least one models entry".into());
     }

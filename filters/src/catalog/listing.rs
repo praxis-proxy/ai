@@ -160,8 +160,8 @@ pub(super) struct CatalogObject {
     visibility: usize,
     /// Model ID, used as the Anthropic pagination cursor.
     pub id: String,
-    /// Unix creation time, `0` when unknown.
-    created: u64,
+    /// Unix creation time, `None` when unknown.
+    created: Option<u64>,
     /// Serialized OpenAI model object.
     pub openai: Bytes,
     /// Serialized Anthropic model object.
@@ -198,27 +198,48 @@ pub(super) struct Page<'q> {
     pub limit: usize,
 }
 
+/// Pagination parameter naming a model this principal cannot page from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Cursor {
+    /// `after_id` names no listed model.
+    After,
+    /// `before_id` names no listed model.
+    Before,
+}
+
+impl Cursor {
+    /// The parameter the client sent.
+    pub(super) fn param(self) -> &'static str {
+        match self {
+            Self::After => "after_id",
+            Self::Before => "before_id",
+        }
+    }
+}
+
 impl Page<'_> {
     /// The `start..end` slice of `visible` this page covers, and whether more
     /// objects lie beyond it in the paging direction.
-    fn range(&self, visible: &[&CatalogObject]) -> (usize, usize, bool) {
+    ///
+    /// A cursor that names no model visible to this principal is rejected
+    /// rather than treated as the end of the list, so a page a refresh or a
+    /// visibility rule shortened is never reported as the final one. Hidden
+    /// and unknown cursors fail alike.
+    fn range(&self, visible: &[&CatalogObject]) -> Result<(usize, usize, bool), Cursor> {
         match (self.after_id.as_deref(), self.before_id.as_deref()) {
             (Some(after), _) => {
-                let start = visible
-                    .iter()
-                    .position(|o| o.id == after)
-                    .map_or(visible.len(), |i| i + 1);
+                let start = visible.iter().position(|o| o.id == after).ok_or(Cursor::After)? + 1;
                 let end = start.saturating_add(self.limit).min(visible.len());
-                (start, end, end < visible.len())
+                Ok((start, end, end < visible.len()))
             },
             (None, Some(before)) => {
-                let end = visible.iter().position(|o| o.id == before).unwrap_or(0);
+                let end = visible.iter().position(|o| o.id == before).ok_or(Cursor::Before)?;
                 let start = end.saturating_sub(self.limit);
-                (start, end, start > 0)
+                Ok((start, end, start > 0))
             },
             (None, None) => {
                 let end = self.limit.min(visible.len());
-                (0, end, end < visible.len())
+                Ok((0, end, end < visible.len()))
             },
         }
     }
@@ -274,10 +295,11 @@ impl Catalog {
     }
 
     /// Record the Anthropic order once every object is pushed. The sort is
-    /// stable, so equal and unknown times keep listing order.
+    /// stable, so equal and unknown times keep listing order, and an unknown
+    /// time sorts after every reported one, the Unix epoch included.
     fn finish(mut self) -> Self {
         let mut order: Vec<usize> = (0..self.objects.len()).collect();
-        order.sort_by_key(|&index| Reverse(self.objects.get(index).map_or(UNKNOWN_CREATED, |o| o.created)));
+        order.sort_by_key(|&index| Reverse(self.objects.get(index).and_then(|o| o.created)));
         self.newest_first = order;
         self
     }
@@ -326,7 +348,7 @@ impl Catalog {
         let object = CatalogObject {
             visibility,
             id: id.to_owned(),
-            created: identity.created.unwrap_or(UNKNOWN_CREATED),
+            created: identity.created,
             openai: serialize_openai(id, identity, meta)?,
             anthropic: serialize_anthropic(id, identity, meta)?,
         };
@@ -351,20 +373,21 @@ impl Catalog {
     }
 
     /// Assemble one Anthropic list page from the objects visible to
-    /// `principal`, newest first. An unknown cursor yields an empty page.
+    /// `principal`, newest first. A cursor that names no visible model is
+    /// rejected.
     pub(super) fn anthropic_page(
         &self,
         overlay: &Overlay,
         principal: Option<PrincipalView<'_>>,
         page: &Page<'_>,
-    ) -> Bytes {
+    ) -> Result<Bytes, Cursor> {
         let visible: Vec<&CatalogObject> = self
             .newest_first
             .iter()
             .filter_map(|&index| self.objects.get(index))
             .filter(|object| overlay.visible(object, principal))
             .collect();
-        let (start, end, has_more) = page.range(&visible);
+        let (start, end, has_more) = page.range(&visible)?;
         let objects = visible.get(start..end).unwrap_or_default();
         let suffix = serde_json::json!({
             "first_id": objects.first().map(|o| o.id.as_str()),
@@ -374,7 +397,12 @@ impl Catalog {
         .to_string();
         // Splice the pre-serialized objects in front of the pagination fields.
         let suffix = format!("],{}", suffix.strip_prefix('{').unwrap_or(&suffix));
-        join_objects(br#"{"data":["#, objects, Format::Anthropic, suffix.as_bytes())
+        Ok(join_objects(
+            br#"{"data":["#,
+            objects,
+            Format::Anthropic,
+            suffix.as_bytes(),
+        ))
     }
 }
 
