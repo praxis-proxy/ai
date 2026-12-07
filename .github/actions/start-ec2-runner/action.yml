@@ -58,6 +58,7 @@ runs:
         role-session-name: ${{ inputs.role-session-name }}
 
     - name: Validate EC2 runner configuration
+      id: validate
       shell: bash
       env:
         AWS_REGION: ${{ inputs.aws-region }}
@@ -77,7 +78,9 @@ runs:
         done
 
         # Parse and deduplicate primary and fallback subnets across all
-        # whitespace (spaces, tabs, newlines, CRLF) before dry-run.
+        # whitespace (spaces, tabs, newlines, CRLF) before dry-run. This step is
+        # the only place the raw repository variables are parsed; the
+        # normalized values are published below for every later step.
         parsed_subnets="$(python3 - <<'PY'
         import os
         import re
@@ -86,13 +89,19 @@ runs:
         fallback = os.environ.get("FALLBACK_SUBNET_IDS", "").split()
         subnets = list(dict.fromkeys([primary, *fallback]))
         subnet_id = re.compile(r"subnet-(?:[0-9a-f]{8}|[0-9a-f]{17})")
-        if len(subnets) > 3 or not all(map(subnet_id.fullmatch, subnets)):
-            raise SystemExit("Expected at most three valid EC2 subnet IDs")
+        if len(subnets) > 3:
+            raise SystemExit(
+                f"Expected at most three EC2 subnet IDs, got {len(subnets)}: "
+                + " ".join(subnets)
+            )
         for subnet in subnets:
-            print(subnet)
+            if not subnet_id.fullmatch(subnet):
+                raise SystemExit(f"Malformed EC2 subnet ID: {subnet!r}")
+        print("\n".join(subnets))
         PY
         )"
         mapfile -t subnets <<< "$parsed_subnets"
+        primary="${subnets[0]}"
         fallback_count=$(( ${#subnets[@]} - 1 ))
 
         # Fail fast with a clear message when the AMI/subnet/SG are wrong,
@@ -121,27 +130,28 @@ runs:
             "configured), and SG for $INSTANCE_TYPE in $AWS_REGION"
         fi
 
+        # Publish the normalized, deduplicated, dry-run-validated values so
+        # later steps never re-parse the raw repository variables.
+        {
+          echo "primary=$primary"
+          echo "subnets=${subnets[*]}"
+        } >> "${GITHUB_OUTPUT:-/dev/null}"
+
     - name: Build EC2 subnet fallback
       id: subnets
       if: inputs.fallback-subnet-ids != ''
       shell: bash
       env:
         AWS_GPU_AMI_ID: ${{ inputs.ami-id }}
-        AWS_SUBNET_ID: ${{ inputs.subnet-id }}
         AWS_SECURITY_GROUP_ID: ${{ inputs.security-group-id }}
-        FALLBACK_SUBNET_IDS: ${{ inputs.fallback-subnet-ids }}
+        SUBNET_IDS: ${{ steps.validate.outputs.subnets }}
       run: |
         python3 - <<'PY'
         import json
         import os
-        import re
 
-        primary = os.environ["AWS_SUBNET_ID"]
-        fallback = os.environ["FALLBACK_SUBNET_IDS"].split()
-        subnets = list(dict.fromkeys([primary, *fallback]))
-        subnet_id = re.compile(r"subnet-(?:[0-9a-f]{8}|[0-9a-f]{17})")
-        if len(subnets) > 3 or not all(map(subnet_id.fullmatch, subnets)):
-            raise SystemExit("Expected at most three valid EC2 subnet IDs")
+        # Already normalized, deduplicated, and validated by the validate step.
+        subnets = os.environ["SUBNET_IDS"].split()
         configs = [
             {"imageId": os.environ["AWS_GPU_AMI_ID"], "subnetId": subnet,
              "securityGroupId": os.environ["AWS_SECURITY_GROUP_ID"]}
@@ -159,6 +169,6 @@ runs:
         github-token: ${{ inputs.github-token }}
         ec2-image-id: ${{ inputs.ami-id }}
         ec2-instance-type: ${{ inputs.instance-type }}
-        subnet-id: ${{ inputs.subnet-id }}
+        subnet-id: ${{ steps.validate.outputs.primary }}
         security-group-id: ${{ inputs.security-group-id }}
         availability-zones-config: ${{ steps.subnets.outputs.config }}
