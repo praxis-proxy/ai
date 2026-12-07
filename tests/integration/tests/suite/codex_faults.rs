@@ -565,7 +565,7 @@ impl StreamingObserver {
 impl Drop for StreamingObserver {
     fn drop(&mut self) {
         if let Some(shutdown) = self.shutdown.take() {
-            let _ = shutdown.send(());
+            let _stopped = shutdown.send(());
         }
     }
 }
@@ -606,7 +606,7 @@ async fn forward_until_response_created(
                     .windows(RESPONSE_CREATED_EVENT.len())
                     .any(|candidate| candidate == RESPONSE_CREATED_EVENT)
                 {
-                    let _ = created.send(true);
+                    let _flagged = created.send(true);
                 }
                 let keep = window
                     .len()
