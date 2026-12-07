@@ -19,7 +19,8 @@
 //! adapter.
 
 use std::{
-    collections::HashMap,
+    borrow::Cow,
+    collections::{HashMap, HashSet},
     net::SocketAddr,
     sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
@@ -29,14 +30,13 @@ use bytes::Bytes;
 use futures::stream::BoxStream;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use praxis_core::{
-    config::ChainRef,
     connectivity::{UrlResolutionPolicy, UrlTargetError, prepare_url_target_with_policy},
     subrequest::{DEPTH_HEADER, SubRequestClient},
 };
 use praxis_filter::{
-    BodyMode, CalloutOutcome, CalloutResponse, ChainBindingContext, FilterEntry, FilterError, FilterPipeline,
-    FilterRegistry, FilteredSubrequestExecutor, HttpFilterContext, IterationState, RequestExtensions, StagedUpstream,
-    StagedUpstreamFallback, StreamingResponseBody, SubRequest, SubResponse, SubrequestRuntime, TraceContext,
+    CalloutOutcome, CalloutResponse, FilterEntry, FilterPipeline, FilterRegistry, FilteredSubrequestExecutor,
+    HttpFilterContext, IterationState, OutboundHttpClient, RequestExtensions, StagedUpstream, StagedUpstreamFallback,
+    StreamingResponseBody, SubRequest, SubRequestResponseMode, SubResponse, SubrequestRuntime, TraceContext,
 };
 use rmcp::{
     model::{ClientJsonRpcMessage, ClientRequest, JsonRpcMessage, ServerJsonRpcMessage},
@@ -108,13 +108,13 @@ fn session_id_header() -> HeaderName {
 
 /// Request-extension marker that arms the streaming subrequest path.
 ///
-/// The MCP client inserts it into the callout's [`RequestExtensions`] only on
-/// its streaming exchanges (streaming POSTs and the GET stream). The first
-/// filter of the outbound chain, such as the auto-injected
-/// [`McpStreamingSelectorFilter`](super::McpStreamingSelectorFilter), reads it
-/// during `on_request` and, when present, sets the subrequest response mode to
-/// streaming. Its absence keeps every other callout (buffered
-/// `initialize`/`tools/list`/`tools/call`, DELETE) on the unchanged buffered ladder.
+/// For a pipeline the executor runs directly (not a Core-bound
+/// `outbound_chain`), the MCP client inserts it into the callout's
+/// [`RequestExtensions`] only on its streaming exchanges (streaming POSTs and
+/// the GET stream). A selector filter in that pipeline reads it during
+/// `on_request` and sets the subrequest response mode to streaming. Its
+/// absence keeps every other callout (buffered
+/// `initialize`/`tools/list`/`tools/call`, DELETE) on the buffered ladder.
 #[derive(Debug, Clone, Copy)]
 pub struct McpStreamingRequested;
 
@@ -201,7 +201,47 @@ pub(crate) enum TransportSignal {
     TargetRejected,
 }
 
-/// Replaceable transport-error slot for a reusable rmcp session.
+/// Response limits one `tools/call` applies to its session's exchanges.
+///
+/// A reusable session installs the limits of each call it serves, so a session
+/// opened under one round's limits never applies them to a later call.
+#[derive(Clone, Copy)]
+pub(crate) struct McpCallLimits {
+    /// Wire byte ceiling for a `tools/call` response and each GET SSE event.
+    tool_result_bytes: usize,
+    /// Cumulative wire-byte ceiling for a server-initiated GET SSE stream.
+    stream_cumulative_cap: usize,
+    /// Wire and preparse ceilings reserved by the Responses budget, if any.
+    budgeted: Option<McpBudgetedCallLimits>,
+}
+
+impl McpCallLimits {
+    /// Limits for a call whose result may retain `max_result_bytes`, narrowed
+    /// to `budgeted` when the Responses owner reserved one.
+    ///
+    /// The `tools/call` ceiling is expanded for worst-case JSON string escaping.
+    pub(crate) fn for_tool(max_result_bytes: usize, budgeted: Option<McpBudgetedCallLimits>) -> Self {
+        let wire = tool_result_wire_cap(max_result_bytes);
+        Self::with_caps(wire, wire.saturating_add(MAX_CONTROL_RESPONSE_BYTES), budgeted)
+    }
+
+    /// Limits from explicit ceilings, each narrowed to `budgeted`.
+    fn with_caps(
+        tool_result_bytes: usize,
+        stream_cumulative_cap: usize,
+        budgeted: Option<McpBudgetedCallLimits>,
+    ) -> Self {
+        let narrow = |cap: usize| budgeted.map_or(cap, |limits| cap.min(limits.wire_limit));
+        Self {
+            tool_result_bytes: narrow(tool_result_bytes),
+            stream_cumulative_cap: narrow(stream_cumulative_cap),
+            budgeted,
+        }
+    }
+}
+
+/// Per-call transport state shared by every clone of a reusable session's
+/// transport: the active call's error slot and response limits.
 ///
 /// Each exclusive `tools/call` installs a fresh `OnceLock` before sending. The
 /// transport clones read the current generation when starting a POST, while the
@@ -210,14 +250,42 @@ pub(crate) enum TransportSignal {
 pub(crate) struct TransportSignalState {
     /// Signal generation assigned to the active initialization or tool call.
     active: Mutex<Option<Arc<OnceLock<TransportSignal>>>>,
+    /// Limits of the call the session serves, or last served while idle, and
+    /// a count of installs that identifies that call.
+    limits: Mutex<(McpCallLimits, u64)>,
 }
 
 impl TransportSignalState {
     /// Create state with a pristine initialization-generation signal.
-    fn new() -> Self {
+    fn new(limits: McpCallLimits) -> Self {
         Self {
             active: Mutex::new(Some(Arc::new(OnceLock::new()))),
+            limits: Mutex::new((limits, 0)),
         }
+    }
+
+    /// The limits in force.
+    fn limits(&self) -> McpCallLimits {
+        self.limits.lock().unwrap_or_else(std::sync::PoisonError::into_inner).0
+    }
+
+    /// Ceilings a GET stream applies under the limits in force: the
+    /// tool-result wire cap per event, the cumulative backstop, and the
+    /// budgeted preparse ceiling, counted from the start of the current call.
+    pub(super) fn get_stream_caps(&self) -> crate::mcp_client::sse_adapter::SseCaps {
+        let (limits, epoch) = *self.limits.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::mcp_client::sse_adapter::SseCaps::new(
+            limits.tool_result_bytes,
+            limits.stream_cumulative_cap,
+            limits.budgeted.map(|budget| budget.parse_charge_limit),
+        )
+        .for_epoch(epoch)
+    }
+
+    /// Apply `limits` to the session's next exchanges.
+    pub(crate) fn install_limits(&self, limits: McpCallLimits) {
+        let mut guard = self.limits.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = (limits, guard.1.wrapping_add(1));
     }
 
     /// Return the active signal, or a detached slot for idle traffic.
@@ -255,9 +323,9 @@ impl TransportSignalState {
 // Outbound chain construction
 // -----------------------------------------------------------------------------
 
-/// Build the auto-injected selector chain entry by deserializing through
-/// [`FilterEntry`]'s own path (the exact path operator configs use), so the
-/// entry is always structurally valid and free of conditions.
+/// Build the selector chain entry through [`FilterEntry`]'s own parser, the
+/// path operator configs use, so the entry is structurally valid and has no
+/// conditions.
 #[expect(clippy::expect_used, reason = "static streaming-selector entry YAML is always valid")]
 fn streaming_selector_entry() -> FilterEntry {
     serde_yaml::from_str(&format!(
@@ -267,115 +335,35 @@ fn streaming_selector_entry() -> FilterEntry {
     .expect("static streaming-selector entry YAML is always valid")
 }
 
-/// Return the outbound chain with the streaming selector guaranteed first.
+/// Build the pipeline for a filter instance configured without an
+/// `outbound_chain`.
 ///
-/// `None` and inline chains are rewritten with the selector prepended. A named
-/// chain is returned untouched (we cannot mutate a shared named chain); its
-/// structural requirement — the selector must be its first, unconditional
-/// filter — is validated after binding in [`bind_mcp_outbound_chain`].
-fn selector_injected_chain(outbound_chain: Option<ChainRef>, chain_name: &str) -> ChainRef {
-    match outbound_chain {
-        None => ChainRef::Inline {
-            name: chain_name.to_owned(),
-            filters: vec![streaming_selector_entry()],
-        },
-        Some(ChainRef::Inline { name, mut filters }) => {
-            filters.insert(0, streaming_selector_entry());
-            ChainRef::Inline { name, filters }
-        },
-        Some(named @ ChainRef::Named(_)) => named,
-    }
-}
-
-/// Resolve a chain-binding MCP filter's configured `outbound_chain` into a bound
-/// outbound [`FilterPipeline`].
+/// Core gives such an instance no outbound client, so the executor runs this
+/// pipeline directly. Its only filter is the streaming selector, which lets an
+/// exchange receive a streamed SSE reply. Every callout stages its own
+/// destination ([`StagedUpstream`]), so no filter selects an upstream. This is
+/// migration debt; see [`super::streaming_selector`].
 ///
-/// No upstream-selecting filter is needed: [`McpSubrequestClient::execute`]
-/// stages a [`StagedUpstream`] (and a [`StagedUpstreamFallback`]) in the
-/// per-request extensions, and the executor seeds the nested context's upstream
-/// from it before the request phase. The bound chain therefore carries only the
-/// operator's cross-cutting filters (observability, security, credentials),
-/// which observe and may act on the outbound MCP request while the callout keeps
-/// full control of the validated destination.
-///
-/// Both reference shapes are honored, because this runs at top-level build time
-/// with a live [`ChainBindingContext`]: an inline chain is bound directly, and a
-/// [`ChainRef::Named`] reference resolves against the top-level `filter_chains`.
-/// When `outbound_chain` is [`None`] the bound chain is an empty inline chain
-/// named `chain_name`, so the callout dials the staged upstream with no extra
-/// filters.
+/// `allow_private` mirrors the operator's global private-upstream posture: the
+/// executor's peer builder consults [`FilterPipeline::allow_private_upstreams`]
+/// and refuses private dial targets unless it is set, so the pipeline must
+/// carry the same policy [`ssrf_validate`] enforces. Pipeline finalization
+/// overwrites it with the operator's global insecure options.
 ///
 /// # Errors
 ///
-/// Returns [`FilterError`] if [`ChainBindingContext::bind_chain`] rejects the
-/// chain (an unknown named reference, a cycle, excessive nesting, a terminal
-/// filter, or an ordering violation).
-pub(crate) fn bind_mcp_outbound_chain(
-    outbound_chain: Option<ChainRef>,
-    ctx: &ChainBindingContext<'_>,
-    chain_name: &str,
-) -> Result<Arc<FilterPipeline>, FilterError> {
-    let is_named = matches!(outbound_chain, Some(ChainRef::Named(_)));
-    let chain_ref = selector_injected_chain(outbound_chain, chain_name);
-    let pipeline = ctx.bind_chain(&chain_ref)?;
-
-    // A named chain is bound verbatim; require the selector to be its first,
-    // unconditional filter. Match on the resolved filter *type* name (not a
-    // user-assigned label) and reject conditions that could skip it.
-    if is_named {
-        let snapshot = pipeline.introspection();
-        let ok = snapshot
-            .first()
-            .is_some_and(|f| f.filter == super::McpStreamingSelectorFilter::NAME && f.conditions.is_empty());
-        if !ok {
-            return Err(FilterError::from(format!(
-                "openai_mcp_streaming_selector: named outbound_chain '{chain_name}' must list \
-                 '{name}' as its first, unconditional filter to support SSE streaming",
-                name = super::McpStreamingSelectorFilter::NAME
-            )));
-        }
-    }
-
-    // A response-body-buffering filter anywhere in the chain defeats streaming.
-    // Reject at bind time; this is immune to `skip_pipeline_validation`.
-    if matches!(
-        pipeline.body_capabilities().response_body_mode,
-        BodyMode::StreamBuffer { .. }
-    ) {
-        return Err(FilterError::from(format!(
-            "openai_mcp_streaming_selector: outbound_chain '{chain_name}' contains a filter that \
-             buffers the response body (StreamBuffer), which is incompatible with SSE streaming"
-        )));
-    }
-
-    Ok(Arc::new(pipeline))
-}
-
-/// Build the bare, empty outbound pipeline used when no operator `outbound_chain`
-/// is bound.
-///
-/// No upstream-selecting filter is needed: [`McpSubrequestClient::execute`]
-/// stages a [`StagedUpstream`] the executor seeds the dial target from before the
-/// request phase, so a zero-filter pipeline dials the validated destination
-/// directly. `allow_private` mirrors the operator's global private-upstream
-/// posture: the executor's peer builder consults
-/// [`FilterPipeline::allow_private_upstreams`] and refuses private/reserved dial
-/// targets unless it is set, so the pipeline must carry the same policy the
-/// [`ssrf_validate`] hook enforces. Plain-builtin filter registration
-/// (`from_config`) builds this with the safe default posture (private denied) and
-/// lets pipeline finalization propagate the operator's global insecure options.
-/// Unit tests that construct a callout without a live pipeline build
-/// (`McpCallout::fabricated`) bake the posture directly.
-///
-/// # Errors
-///
-/// Returns [`McpClientError::Connection`] if the empty pipeline cannot be built.
+/// Returns [`McpClientError::Connection`] if the pipeline cannot be built.
 pub(crate) fn build_bare_outbound_pipeline(allow_private: bool) -> Result<Arc<FilterPipeline>, McpClientError> {
-    let registry = FilterRegistry::with_builtins();
-    let mut entries: Vec<FilterEntry> = Vec::new();
-    let mut pipeline = FilterPipeline::build(&mut entries, &registry).map_err(|_error| McpClientError::Connection {
+    let mut registry = FilterRegistry::with_builtins();
+    let selector = praxis_filter::FilterFactory::Http(Arc::new(super::McpStreamingSelectorFilter::from_config));
+    let connection_error = |_error| McpClientError::Connection {
         url: McpDisplayUrl::invalid(),
-    })?;
+    };
+    registry
+        .register(super::McpStreamingSelectorFilter::NAME, selector)
+        .map_err(connection_error)?;
+    let mut entries = vec![streaming_selector_entry()];
+    let mut pipeline = FilterPipeline::build(&mut entries, &registry).map_err(connection_error)?;
     pipeline.set_allow_private_upstreams(allow_private);
     Ok(Arc::new(pipeline))
 }
@@ -384,77 +372,95 @@ pub(crate) fn build_bare_outbound_pipeline(allow_private: bool) -> Result<Arc<Fi
 // McpCallout
 // -----------------------------------------------------------------------------
 
+/// How an MCP callout runs each exchange.
+#[derive(Clone)]
+enum McpDispatch {
+    /// The filter instance's `outbound_chain`, bound by Core. The chain runs
+    /// once per exchange; an exchange that stages no destination is dialed
+    /// wherever the chain selects.
+    Bound(Arc<OutboundHttpClient>),
+    /// A pipeline the executor runs directly: the selector-only pipeline of a
+    /// filter instance without an `outbound_chain`, or a chain a caller binds
+    /// itself (the `mcp` broker's backend sessions).
+    Pipeline {
+        /// Shared parent sub-request transport (connection pool included).
+        client: SubRequestClient,
+        /// Downstream attributes captured from the owning request context.
+        downstream: Arc<SubrequestRuntime>,
+        /// Pipeline run around each exchange.
+        pipeline: Arc<FilterPipeline>,
+        /// Sub-request nesting depth for callouts issued from this context.
+        depth: u8,
+    },
+}
+
 /// The request-scoped resources an MCP callout dials through.
 ///
-/// This bundles the *real* parent subrequest transport and downstream
-/// attributes read off the owning [`HttpFilterContext`] together with the bound
-/// outbound [`FilterPipeline`] the chain-binding MCP filter resolved at build
-/// time. Both `openai_mcp_connector` and `openai_mcp_connector` construct one
-/// of these per request via [`from_context`](Self::from_context) and thread it
-/// down to
+/// Both MCP connector filters construct one per request via
+/// [`from_context`](Self::from_context) and thread it down to
 /// [`list_tools_with_forwarded_headers`](super::list_tools_with_forwarded_headers)/
 /// [`call_tool_with_forwarded_headers`](super::call_tool_with_forwarded_headers), which build an
 /// [`McpSubrequestClient`] from it.
 ///
-/// It deliberately does *not* fabricate a fresh connector or a default runtime:
-/// the callout must share the server's connection pool and carry the originating
-/// client's address, TLS posture, peer identity, and request start so the nested
-/// pipeline sees the same downstream context the top-level request does.
+/// It never fabricates a connector or a default runtime: the callout shares
+/// the server's connection pool and carries the originating client's address,
+/// TLS posture, peer identity, and request start, so the outbound chain sees
+/// the same downstream context the top-level request does.
 #[derive(Clone)]
 pub(crate) struct McpCallout {
-    /// Shared parent sub-request transport (connection pool included).
-    client: SubRequestClient,
-    /// Downstream attributes captured from the owning request context.
-    downstream: SubrequestRuntime,
-    /// Operator-configured (or empty) outbound pipeline for the callout; the
-    /// dial target is staged separately via [`StagedUpstream`], not selected by
-    /// a pipeline filter.
-    pipeline: Arc<FilterPipeline>,
-    /// Sub-request nesting depth for callouts issued from this context.
-    depth: u8,
+    /// How each exchange is sent.
+    dispatch: McpDispatch,
     /// Approved request correlation projected into every MCP exchange.
     trace_context: Option<TraceContext>,
     /// Absolute enclosing IRR deadline shared by initialize/list/call exchanges.
     parent_deadline: Option<Instant>,
     /// Whether private/loopback MCP destinations are permitted, taken from the
-    /// bound pipeline's finalized posture (never a per-filter opt-in).
+    /// finalized pipeline posture (never a per-filter opt-in).
     allow_private: bool,
+    /// Whether the outbound chain selects the destination of every exchange,
+    /// set for a connector served by the `mcp` broker in that chain.
+    chain_selects: bool,
+    /// Configured connectors served by the `mcp` broker in the bound chain.
+    broker_connectors: Option<Arc<HashSet<String>>>,
 }
 
 impl McpCallout {
-    /// Capture the parent transport and downstream attributes from `ctx`,
-    /// pairing them with the already-bound outbound `pipeline`.
+    /// Capture the outbound client for the active filter invocation.
     ///
-    /// Returns [`None`] when the pipeline exposes no shared sub-request client
+    /// With an `outbound_chain` configured, exchanges go through Core's client
+    /// for that chain. Without one, they run `pipeline` (the filter's
+    /// selector-only pipeline) through the executor.
+    ///
+    /// Returns [`None`] when the request has no shared sub-request client
     /// (for example a pipeline built without a server runtime): an MCP callout
-    /// cannot proceed without the parent transport, so the caller fails closed.
+    /// cannot proceed without it, so the caller fails closed.
     ///
-    /// `allow_private` is read from the bound pipeline
-    /// ([`FilterPipeline::allow_private_upstreams`]), which pipeline
-    /// finalization sets from the operator's global insecure posture — the same
-    /// value the executor's peer builder enforces — so the SSRF hook here and the
-    /// executor agree without a per-filter flag.
+    /// `allow_private` is read from `pipeline`, which pipeline finalization
+    /// sets from the operator's global insecure posture, the same value the
+    /// executor's peer builder enforces.
     pub(crate) fn from_context(ctx: &HttpFilterContext<'_>, pipeline: Arc<FilterPipeline>) -> Option<Self> {
         let client = ctx.subrequest_client?.clone();
-        let downstream = SubrequestRuntime::new(
-            ctx.client_addr,
-            ctx.downstream_tls,
-            ctx.peer_identity.clone(),
-            ctx.request_start,
-        );
         let allow_private = pipeline.allow_private_upstreams();
         let iteration_state = ctx.extensions.get::<IterationState>();
-        let depth = resolve_callout_depth(iteration_state.map(IterationState::depth), &ctx.request.headers);
         let parent_deadline = iteration_state.map(IterationState::deadline);
         let trace_context = ctx.extensions.get::<TraceContext>().cloned();
+        let dispatch = if let Some(bound) = ctx.outbound_http() {
+            McpDispatch::Bound(Arc::new(bound))
+        } else {
+            McpDispatch::Pipeline {
+                client,
+                downstream: Arc::new(SubrequestRuntime::from_context(ctx)),
+                pipeline,
+                depth: resolve_callout_depth(iteration_state.map(IterationState::depth), &ctx.request.headers),
+            }
+        };
         Some(Self {
-            client,
-            downstream,
-            pipeline,
-            depth,
+            dispatch,
             trace_context,
             parent_deadline,
             allow_private,
+            chain_selects: false,
+            broker_connectors: None,
         })
     }
 
@@ -474,13 +480,49 @@ impl McpCallout {
     ) -> Self {
         let allow_private = pipeline.allow_private_upstreams();
         Self {
-            client,
-            downstream,
-            pipeline,
-            depth,
+            dispatch: McpDispatch::Pipeline {
+                client,
+                downstream: Arc::new(downstream),
+                pipeline,
+                depth,
+            },
             trace_context,
             parent_deadline: Some(deadline),
             allow_private,
+            chain_selects: false,
+            broker_connectors: None,
+        }
+    }
+
+    /// Name the configured connectors whose exchanges the bound chain dials.
+    pub(crate) fn with_broker_connectors(mut self, connectors: Arc<HashSet<String>>) -> Self {
+        if !connectors.is_empty() {
+            self.broker_connectors = Some(connectors);
+        }
+        self
+    }
+
+    /// The callout for one MCP tool entry.
+    ///
+    /// An entry of a connector served by the `mcp` broker in the bound chain
+    /// is dialed by that chain instead of by URL: the broker answers or routes
+    /// each exchange, and the chain's `load_balancer` dials the cluster the
+    /// broker selects. The entry's `connector_id` is trusted because the
+    /// connector filter writes it only for a configured connector.
+    pub(crate) fn for_entry(&self, entry: &serde_json::Value) -> Cow<'_, Self> {
+        let served_by_broker = self.broker_connectors.as_ref().is_some_and(|connectors| {
+            entry
+                .get("connector_id")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|id| connectors.contains(id))
+        });
+        if served_by_broker {
+            Cow::Owned(Self {
+                chain_selects: true,
+                ..self.clone()
+            })
+        } else {
+            Cow::Borrowed(self)
         }
     }
 
@@ -506,15 +548,22 @@ impl McpCallout {
     #[cfg(test)]
     pub(crate) fn fabricated(allow_private: bool) -> Result<Self, McpClientError> {
         let pipeline = build_bare_outbound_pipeline(allow_private)?;
-        Ok(Self {
-            client: crate::subrequest::isolated_client(1),
-            downstream: SubrequestRuntime::new(None, false, None, Instant::now()),
+        Ok(Self::from_parts(
+            crate::subrequest::isolated_client(1),
+            SubrequestRuntime::new(None, false, None, Instant::now()),
             pipeline,
-            depth: 0,
-            trace_context: None,
-            parent_deadline: None,
-            allow_private,
-        })
+            0,
+            None,
+            Instant::now(),
+        )
+        .without_parent_deadline())
+    }
+
+    /// Drop the parent deadline of a fabricated test callout.
+    #[cfg(test)]
+    fn without_parent_deadline(mut self) -> Self {
+        self.parent_deadline = None;
+        self
     }
 
     /// Attach an explicit parent deadline to a fabricated test callout.
@@ -527,7 +576,9 @@ impl McpCallout {
     /// Replace the bare test pipeline with an observable one.
     #[cfg(test)]
     pub(crate) fn with_pipeline_for_test(mut self, pipeline: Arc<FilterPipeline>) -> Self {
-        self.pipeline = pipeline;
+        if let McpDispatch::Pipeline { pipeline: current, .. } = &mut self.dispatch {
+            *current = pipeline;
+        }
         self
     }
 }
@@ -593,7 +644,11 @@ enum DialTarget {
     /// connector, [`UrlResolutionPolicy::ClientPerCall`] for a client-selected
     /// `server_url` so a client cannot prime or probe the shared DNS cache.
     Url(UrlResolutionPolicy),
-    /// Let the bound chain select the destination from the staged facts.
+    /// Stage nothing: the filter's `outbound_chain` selects the destination
+    /// (the `mcp` broker answers the exchange or names the cluster for the
+    /// chain's `load_balancer`).
+    ChainSelects,
+    /// Let a caller-bound chain select the destination from the staged facts.
     Chain(Arc<dyn McpExchangeStage>),
 }
 
@@ -607,21 +662,6 @@ enum DialTarget {
 pub(crate) struct McpSubrequestClient {
     /// Request-scoped transport, downstream attributes, and bound pipeline.
     callout: McpCallout,
-    /// Wire byte ceiling applied to a `tools/call` response on this client.
-    ///
-    /// Control-plane exchanges (`initialize`, `tools/list`, ...) are always
-    /// bounded to [`MAX_CONTROL_RESPONSE_BYTES`]; only `tools/call` responses use
-    /// this configured, JSON-expansion-adjusted ceiling (see [`Self::response_limit`]).
-    tool_result_bytes: usize,
-    /// Optional per-call wire and preparse ceilings from the Responses owner.
-    budgeted_limits: Option<McpBudgetedCallLimits>,
-    /// Cumulative wire-byte ceiling for a server-initiated GET SSE stream.
-    ///
-    /// An intentionally coarse raw-wire `DoS` backstop, not decoded parity: for a
-    /// control client it is `MAX_LISTING_RESPONSE_BYTES + MAX_CONTROL_RESPONSE_BYTES`
-    /// (5 MiB); `paginate_tools` remains the authoritative decoded gate. Read
-    /// only by the GET-stream path.
-    stream_cumulative_cap: usize,
     /// Per-exchange duration ceiling.
     step_timeout: Duration,
     /// Wire byte ceiling for control-plane replies and session `DELETE`.
@@ -630,8 +670,14 @@ pub(crate) struct McpSubrequestClient {
     target: DialTarget,
     /// Trusted owner projected only for configured connector exchanges.
     owner: Option<StateOwner>,
-    /// Replaceable out-of-band record of a typed classification observed on a
-    /// control or tool POST.
+    /// Response limits and the replaceable out-of-band record of a typed
+    /// classification observed on a control or tool POST.
+    ///
+    /// The limits bound `tools/call` responses (JSON-expansion adjusted; see
+    /// [`Self::response_limit`]), GET SSE events, and the GET stream's coarse
+    /// cumulative raw-wire `DoS` backstop; `paginate_tools` remains the
+    /// authoritative decoded listing gate. A pooled session installs each
+    /// call's limits before sending it.
     ///
     /// `rmcp` discards the typed [`McpTransportError`] on failure, so a
     /// [`CalloutOutcome::ResponseTooLarge`] classification or an SSRF address
@@ -656,13 +702,22 @@ impl McpSubrequestClient {
         resolution_policy: UrlResolutionPolicy,
         owner: Option<StateOwner>,
     ) -> Self {
-        Self::with_wire_cap(
+        Self::with_limits(
             callout,
             step_timeout,
-            MAX_CONTROL_RESPONSE_BYTES,
-            crate::mcp_client::MAX_LISTING_RESPONSE_BYTES.saturating_add(MAX_CONTROL_RESPONSE_BYTES),
+            Self::control_limits(None),
             resolution_policy,
             owner,
+        )
+    }
+
+    /// Control-session limits: `tools/call` never flows, so every reply uses
+    /// the control ceiling and the GET stream the listing backstop.
+    fn control_limits(budgeted: Option<McpBudgetedCallLimits>) -> McpCallLimits {
+        McpCallLimits::with_caps(
+            MAX_CONTROL_RESPONSE_BYTES,
+            crate::mcp_client::MAX_LISTING_RESPONSE_BYTES.saturating_add(MAX_CONTROL_RESPONSE_BYTES),
+            budgeted,
         )
     }
 
@@ -675,11 +730,13 @@ impl McpSubrequestClient {
         owner: Option<StateOwner>,
         limits: McpBudgetedCallLimits,
     ) -> Self {
-        let mut client = Self::control(callout, step_timeout, resolution_policy, owner);
-        client.tool_result_bytes = client.tool_result_bytes.min(limits.wire_limit);
-        client.stream_cumulative_cap = client.stream_cumulative_cap.min(limits.wire_limit);
-        client.budgeted_limits = Some(limits);
-        client
+        Self::with_limits(
+            callout,
+            step_timeout,
+            Self::control_limits(Some(limits)),
+            resolution_policy,
+            owner,
+        )
     }
 
     /// Build a client for
@@ -715,47 +772,36 @@ impl McpSubrequestClient {
         budgeted_limits: Option<McpBudgetedCallLimits>,
         owner: Option<StateOwner>,
     ) -> Self {
-        let wire = tool_result_wire_cap(max_result_bytes);
-        let mut client = Self::with_wire_cap(
+        Self::with_limits(
             callout,
             step_timeout,
-            wire,
-            wire.saturating_add(MAX_CONTROL_RESPONSE_BYTES),
+            McpCallLimits::for_tool(max_result_bytes, budgeted_limits),
             resolution_policy,
             owner,
-        );
-        if let Some(limits) = budgeted_limits {
-            client.tool_result_bytes = client.tool_result_bytes.min(limits.wire_limit);
-            client.stream_cumulative_cap = client.stream_cumulative_cap.min(limits.wire_limit);
-            client.budgeted_limits = Some(limits);
-        }
-        client
+        )
     }
 
-    /// Shared constructor: move in the callout and pin the `tools/call` wire
-    /// ceiling.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "constructor threads the callout, both byte ceilings, the target's resolution policy, and the optional state owner"
-    )]
-    fn with_wire_cap(
+    /// Shared constructor: move in the callout and install the first call's
+    /// limits.
+    fn with_limits(
         callout: McpCallout,
         step_timeout: Duration,
-        tool_result_bytes: usize,
-        stream_cumulative_cap: usize,
+        limits: McpCallLimits,
         resolution_policy: UrlResolutionPolicy,
         owner: Option<StateOwner>,
     ) -> Self {
+        let target = if callout.chain_selects {
+            DialTarget::ChainSelects
+        } else {
+            DialTarget::Url(resolution_policy)
+        };
         Self {
             callout,
-            tool_result_bytes,
-            budgeted_limits: None,
             step_timeout,
             control_bytes: MAX_CONTROL_RESPONSE_BYTES,
-            stream_cumulative_cap,
-            target: DialTarget::Url(resolution_policy),
+            target,
             owner,
-            signal_state: Arc::new(TransportSignalState::new()),
+            signal_state: Arc::new(TransportSignalState::new(limits)),
         }
     }
 
@@ -773,14 +819,15 @@ impl McpSubrequestClient {
     ) -> Self {
         Self {
             callout,
-            tool_result_bytes: max_response_bytes,
-            budgeted_limits: None,
             step_timeout,
             control_bytes: max_response_bytes,
-            stream_cumulative_cap: max_response_bytes,
             target: DialTarget::Chain(stage),
             owner: None,
-            signal_state: Arc::new(TransportSignalState::new()),
+            signal_state: Arc::new(TransportSignalState::new(McpCallLimits::with_caps(
+                max_response_bytes,
+                max_response_bytes,
+                None,
+            ))),
         }
     }
 
@@ -804,12 +851,17 @@ impl McpSubrequestClient {
 
     /// Per-event wire ceiling for a GET SSE stream (the tool-result wire cap).
     fn wire_cap(&self) -> usize {
-        self.tool_result_bytes
+        self.signal_state.limits().tool_result_bytes
     }
 
     /// Cumulative wire ceiling for a GET SSE stream.
     fn stream_cumulative_cap(&self) -> usize {
-        self.stream_cumulative_cap
+        self.signal_state.limits().stream_cumulative_cap
+    }
+
+    /// Wire and preparse ceilings reserved by the Responses budget, if any.
+    fn budgeted_limits(&self) -> Option<McpBudgetedCallLimits> {
+        self.signal_state.limits().budgeted
     }
 
     /// Select the wire byte ceiling for one outbound message.
@@ -821,7 +873,7 @@ impl McpSubrequestClient {
     fn response_limit(&self, message: &ClientJsonRpcMessage) -> usize {
         match message {
             ClientJsonRpcMessage::Request(request) if matches!(request.request, ClientRequest::CallToolRequest(_)) => {
-                self.tool_result_bytes
+                self.wire_cap()
             },
             _ => self.control_response_limit(),
         }
@@ -829,7 +881,7 @@ impl McpSubrequestClient {
 
     /// Shared control-plane bound for POST replies and session DELETE cleanup.
     pub(super) fn control_response_limit(&self) -> usize {
-        self.budgeted_limits
+        self.budgeted_limits()
             .map_or(self.control_bytes, |limits| self.control_bytes.min(limits.wire_limit))
     }
 
@@ -841,7 +893,7 @@ impl McpSubrequestClient {
     ) -> Result<(), StreamableHttpError<McpTransportError>> {
         admit_json_parse_charge(
             bytes,
-            self.budgeted_limits.map(|limits| limits.parse_charge_limit),
+            self.budgeted_limits().map(|limits| limits.parse_charge_limit),
             signal,
         )
     }
@@ -863,12 +915,8 @@ impl McpSubrequestClient {
         uri: &str,
         body: Bytes,
         headers: HeaderMap,
-        max_response_bytes: usize,
         signal: &Arc<OnceLock<TransportSignal>>,
-    ) -> Result<
-        (FilteredSubrequestExecutor, SubRequest, RequestExtensions, Instant),
-        StreamableHttpError<McpTransportError>,
-    > {
+    ) -> Result<(SubRequest, RequestExtensions, Instant), StreamableHttpError<McpTransportError>> {
         let deadline = self.callout.deadline(Instant::now(), self.step_timeout);
         let mut extensions = RequestExtensions::default();
         match &self.target {
@@ -903,8 +951,16 @@ impl McpSubrequestClient {
                 extensions.insert(staged);
                 extensions.insert(StagedUpstreamFallback::from_prepared_target(&target));
             },
-            // The bound chain selects the destination (cluster, endpoint pin,
-            // TLS, and private-address policy come from that cluster).
+            // The chain selects the destination (cluster, endpoint pin, TLS,
+            // and private-address policy come from that cluster).
+            DialTarget::ChainSelects => {
+                // Only a Core-bound `outbound_chain` can select the
+                // destination; the selector-only pipeline never does.
+                if matches!(self.callout.dispatch, McpDispatch::Pipeline { .. }) {
+                    tracing::warn!("mcp broker_path connector has no outbound_chain to select its destination");
+                    return Err(StreamableHttpError::Client(McpTransportError::Setup));
+                }
+            },
             DialTarget::Chain(stage) => stage.stage(&mut extensions),
         }
         let origin = origin_form(uri).map_err(StreamableHttpError::Client)?;
@@ -921,22 +977,59 @@ impl McpSubrequestClient {
         if let Some(trace_context) = self.callout.trace_context.as_ref() {
             extensions.insert(trace_context.clone());
         }
+        Ok((request, extensions, deadline))
+    }
 
-        let executor = FilteredSubrequestExecutor::for_callout(
-            self.callout.client.clone(),
-            self.callout.downstream.clone(),
-            self.callout.depth,
-            max_response_bytes,
-            self.step_timeout,
-        );
-        Ok((executor, request, extensions, deadline))
+    /// Prepare `uri` and run one exchange through the callout's chain.
+    #[expect(clippy::large_stack_frames, reason = "executor futures are inherently large")]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "method/uri/body/headers/limit/mode describe one dial call"
+    )]
+    async fn dispatch(
+        &self,
+        method: Method,
+        uri: &str,
+        body: Bytes,
+        headers: HeaderMap,
+        max_response_bytes: usize,
+        mode: SubRequestResponseMode,
+        signal: &Arc<OnceLock<TransportSignal>>,
+    ) -> Result<CalloutOutcome, StreamableHttpError<McpTransportError>> {
+        let (request, mut extensions, deadline) =
+            self.prepare_staged_request(method, uri, body, headers, signal).await?;
+        let outcome = match &self.callout.dispatch {
+            McpDispatch::Bound(client) => {
+                Box::pin(client.send(&request, extensions, Some(mode), max_response_bytes, deadline))
+                    .await
+                    .map(|sent| sent.outcome)
+            },
+            McpDispatch::Pipeline {
+                client,
+                downstream,
+                pipeline,
+                depth,
+            } => {
+                if mode == SubRequestResponseMode::Streaming {
+                    extensions.insert(McpStreamingRequested);
+                }
+                let executor = FilteredSubrequestExecutor::for_callout(
+                    client.clone(),
+                    downstream.as_ref().clone(),
+                    *depth,
+                    max_response_bytes,
+                    self.step_timeout,
+                );
+                Box::pin(executor.run_classified(pipeline, &request, extensions, deadline)).await
+            },
+        };
+        outcome.map_err(|_error| StreamableHttpError::Client(McpTransportError::Transport))
     }
 
     /// Prepare, validate, and dial `uri`, returning the buffered response.
     ///
     /// SSRF/DNS validation, TLS/SNI, Host binding, and the response-size ceiling
     /// are enforced by [`prepare_url_target_with_policy`] and the executor.
-    #[expect(clippy::large_stack_frames, reason = "rmcp/executor futures are inherently large")]
     #[expect(
         clippy::too_many_arguments,
         reason = "method/uri/body/headers/limit describe one dial call"
@@ -950,12 +1043,16 @@ impl McpSubrequestClient {
         max_response_bytes: usize,
         signal: &Arc<OnceLock<TransportSignal>>,
     ) -> Result<SubResponse, StreamableHttpError<McpTransportError>> {
-        let (executor, request, extensions, deadline) = self
-            .prepare_staged_request(method, uri, body, headers, max_response_bytes, signal)
-            .await?;
-        let outcome = Box::pin(executor.run_classified(&self.callout.pipeline, &request, extensions, deadline))
-            .await
-            .map_err(|_error| StreamableHttpError::Client(McpTransportError::Transport))?;
+        let outcome = Box::pin(self.dispatch(
+            method,
+            uri,
+            body,
+            headers,
+            max_response_bytes,
+            SubRequestResponseMode::Buffered,
+            signal,
+        ))
+        .await?;
         match outcome {
             CalloutOutcome::Response(CalloutResponse::Buffered(response)) => Ok(response),
             CalloutOutcome::ResponseTooLarge { actual, limit } => {
@@ -1041,7 +1138,6 @@ impl McpSubrequestClient {
         &self,
         response: SubResponse,
         body: Option<Box<dyn StreamingResponseBody>>,
-        max_sse_event_size: usize,
         signal: crate::mcp_client::sse_adapter::SseSignalTarget,
     ) -> Result<BoxStream<'static, Result<Sse, SseError>>, StreamableHttpError<McpTransportError>> {
         let status = StatusCode::from_u16(response.status)
@@ -1086,16 +1182,13 @@ impl McpSubrequestClient {
             return Err(StreamableHttpError::ServerDoesNotSupportSse);
         };
 
-        Ok(crate::mcp_client::sse_adapter::sse_stream_from_body_with_budget(
+        // The GET stream outlives the call that opened it, so it reads the
+        // session's current call limits (wire cap per event, cumulative
+        // backstop, preparse ceiling) for every chunk and event.
+        Ok(crate::mcp_client::sse_adapter::sse_stream_from_body_with_limits(
             body,
-            self.wire_cap(),
-            self.stream_cumulative_cap(),
-            // rmcp always passes its `config.max_sse_event_size` (16 MiB default),
-            // which is only an outer sanity backstop. Raise it to the wire cap so it
-            // can never clamp the authoritative per-event bound below `wire_cap()`.
-            max_sse_event_size.max(self.wire_cap()),
+            crate::mcp_client::sse_adapter::SseLimits::Session(Arc::clone(&self.signal_state)),
             signal,
-            self.budgeted_limits.map(|limits| limits.parse_charge_limit),
         ))
     }
 
@@ -1105,7 +1198,6 @@ impl McpSubrequestClient {
     /// Returns `(response, None)` when the callout was buffered anyway (Blocker 5:
     /// the full buffered body is preserved on `response.body`), and records a 413
     /// signal on [`CalloutOutcome::ResponseTooLarge`].
-    #[expect(clippy::large_stack_frames, reason = "rmcp/executor futures are inherently large")]
     #[expect(
         clippy::too_many_arguments,
         reason = "method/uri/body/headers/limit describe one dial call"
@@ -1119,13 +1211,16 @@ impl McpSubrequestClient {
         max_response_bytes: usize,
         signal: &Arc<OnceLock<TransportSignal>>,
     ) -> Result<(SubResponse, Option<Box<dyn StreamingResponseBody>>), StreamableHttpError<McpTransportError>> {
-        let (executor, request, mut extensions, deadline) = self
-            .prepare_staged_request(method, uri, body, headers, max_response_bytes, signal)
-            .await?;
-        extensions.insert(McpStreamingRequested);
-        let outcome = Box::pin(executor.run_classified(&self.callout.pipeline, &request, extensions, deadline))
-            .await
-            .map_err(|_error| StreamableHttpError::Client(McpTransportError::Transport))?;
+        let outcome = Box::pin(self.dispatch(
+            method,
+            uri,
+            body,
+            headers,
+            max_response_bytes,
+            SubRequestResponseMode::Streaming,
+            signal,
+        ))
+        .await?;
         match outcome {
             CalloutOutcome::Response(CalloutResponse::Streaming { response, body }) => Ok((response, Some(body))),
             CalloutOutcome::Response(CalloutResponse::Buffered(response)) => Ok((response, None)),
@@ -1210,7 +1305,7 @@ impl McpSubrequestClient {
                 if let Some(bytes) = collect_capped(&mut body, MAX_CONTROL_RESPONSE_BYTES.min(per_event_cap)).await
                     && error_body_fits_parse_charge(
                         &bytes,
-                        self.budgeted_limits.map(|limits| limits.parse_charge_limit),
+                        self.budgeted_limits().map(|limits| limits.parse_charge_limit),
                     )
                     && let Some(message) = parse_json_rpc_error(&String::from_utf8_lossy(&bytes))
                 {
@@ -1234,7 +1329,7 @@ impl McpSubrequestClient {
                     // the per-message cap so it never clamps the per-event bound below it.
                     max_sse_event_size.max(per_event_cap),
                     Arc::clone(&signal).into(),
-                    self.budgeted_limits.map(|limits| limits.parse_charge_limit),
+                    self.budgeted_limits().map(|limits| limits.parse_charge_limit),
                 );
                 Ok(StreamableHttpPostResponse::Sse(sse, session_id_out))
             },
@@ -1314,7 +1409,7 @@ impl McpSubrequestClient {
                 response,
                 message,
                 session_was_attached,
-                self.budgeted_limits.map(|limits| limits.parse_charge_limit),
+                self.budgeted_limits().map(|limits| limits.parse_charge_limit),
                 &signal,
             ),
             Some(streaming_body) => {
@@ -1363,7 +1458,7 @@ impl StreamableHttpClient for McpSubrequestClient {
             response,
             &message,
             session_was_attached,
-            self.budgeted_limits.map(|limits| limits.parse_charge_limit),
+            self.budgeted_limits().map(|limits| limits.parse_charge_limit),
             &signal,
         )
     }
@@ -1431,7 +1526,9 @@ impl StreamableHttpClient for McpSubrequestClient {
         last_event_id: Option<String>,
         auth_header: Option<String>,
         custom_headers: HashMap<HeaderName, HeaderValue>,
-        max_sse_event_size: usize,
+        // rmcp's outer backstop never binds: the session's tool-result wire
+        // cap is the authoritative per-event bound for the GET stream.
+        _max_sse_event_size: usize,
     ) -> Result<BoxStream<'static, Result<Sse, SseError>>, StreamableHttpError<McpTransportError>> {
         let headers = self.build_get_stream_headers(
             auth_header,
@@ -1456,13 +1553,11 @@ impl StreamableHttpClient for McpSubrequestClient {
         self.classify_get_stream_response(
             response,
             body,
-            max_sse_event_size,
             crate::mcp_client::sse_adapter::SseSignalTarget::Active(Arc::clone(&self.signal_state)),
         )
         .await
     }
 
-    #[expect(clippy::large_stack_frames, reason = "rmcp/executor futures are inherently large")]
     async fn post_message_with_max_sse_event_size(
         &self,
         uri: Arc<str>,
@@ -2040,6 +2135,63 @@ mod tests {
     }
 
     #[test]
+    fn only_broker_connector_entries_are_dialed_by_the_chain() {
+        let callout = McpCallout::fabricated(false)
+            .expect("fabricated callout")
+            .with_broker_connectors(Arc::new(HashSet::from(["tools".to_owned()])));
+        let dialed = |entry: serde_json::Value| {
+            let client = McpSubrequestClient::control(
+                callout.for_entry(&entry).into_owned(),
+                Duration::from_secs(1),
+                UrlResolutionPolicy::OperatorCached,
+                None,
+            );
+            matches!(client.target, DialTarget::ChainSelects)
+        };
+
+        assert!(dialed(serde_json::json!({"connector_id": "tools"})));
+        assert!(
+            !dialed(serde_json::json!({"connector_id": "drive"})),
+            "a URL connector dials by URL"
+        );
+        assert!(
+            !dialed(serde_json::json!({"server_url": "http://mcp-broker.invalid/mcp"})),
+            "a direct entry never selects chain dialing"
+        );
+    }
+
+    #[tokio::test]
+    async fn broker_connector_without_an_outbound_chain_fails_closed() {
+        let callout = McpCallout::fabricated(false)
+            .expect("fabricated callout")
+            .with_broker_connectors(Arc::new(HashSet::from(["tools".to_owned()])));
+        let client = McpSubrequestClient::control(
+            callout
+                .for_entry(&serde_json::json!({"connector_id": "tools"}))
+                .into_owned(),
+            Duration::from_secs(1),
+            UrlResolutionPolicy::OperatorCached,
+            None,
+        );
+        let signal = client.signal_handle();
+
+        let prepared = client
+            .prepare_staged_request(
+                Method::POST,
+                "http://mcp-broker.invalid/mcp",
+                Bytes::new(),
+                HeaderMap::new(),
+                &signal,
+            )
+            .await;
+
+        assert!(
+            matches!(prepared, Err(StreamableHttpError::Client(McpTransportError::Setup))),
+            "only a bound outbound_chain can select a broker connector's destination"
+        );
+    }
+
+    #[test]
     fn mcp_resolution_policy_follows_target_provenance() {
         assert!(
             matches!(mcp_resolution_policy(true), UrlResolutionPolicy::OperatorCached),
@@ -2053,7 +2205,7 @@ mod tests {
 
     #[test]
     fn reusable_session_starts_each_exchange_with_a_pristine_signal() {
-        let state = TransportSignalState::new();
+        let state = TransportSignalState::new(McpCallLimits::for_tool(1024, None));
         let prior = state.current();
         assert!(prior.set(TransportSignal::ResponseTooLarge { limit: 7 }).is_ok());
 
@@ -2416,13 +2568,12 @@ mod tests {
         );
         let signal = client.signal_handle();
 
-        let (_executor, _request, extensions, _deadline) = client
+        let (_request, extensions, _deadline) = client
             .prepare_staged_request(
                 Method::POST,
                 "http://127.0.0.1:8321/mcp",
                 Bytes::new(),
                 HeaderMap::new(),
-                MAX_CONTROL_RESPONSE_BYTES,
                 &signal,
             )
             .await
@@ -2569,48 +2720,15 @@ mod tests {
         assert!(parse_json_rpc_error("not json").is_none());
     }
 
-    // -- Streaming selector auto-injection -------------------------------------
+    // -- Chainless pipeline -----------------------------------------------------
 
     #[test]
-    fn selector_entry_names_the_selector_with_no_conditions() {
-        let entry = streaming_selector_entry();
-        assert_eq!(entry.filter_type, "openai_mcp_streaming_selector");
-        assert!(entry.conditions.is_empty());
-        assert!(entry.name.is_none());
-    }
-
-    #[test]
-    fn none_chain_becomes_inline_with_selector_first() {
-        let chain = selector_injected_chain(None, "mcp_outbound");
-        match chain {
-            ChainRef::Inline { name, filters } => {
-                assert_eq!(name, "mcp_outbound");
-                assert_eq!(filters.len(), 1);
-                assert_eq!(filters[0].filter_type, "openai_mcp_streaming_selector");
-            },
-            other @ ChainRef::Named(_) => panic!("expected inline chain, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn inline_chain_gets_selector_prepended() {
-        let inline: ChainRef = serde_yaml::from_str("name: my_chain\nfilters:\n  - filter: headers\n").unwrap();
-        let chain = selector_injected_chain(Some(inline), "unused");
-        match chain {
-            ChainRef::Inline { filters, .. } => {
-                assert_eq!(filters.len(), 2);
-                assert_eq!(filters[0].filter_type, "openai_mcp_streaming_selector");
-                assert_eq!(filters[1].filter_type, "headers");
-            },
-            other @ ChainRef::Named(_) => panic!("expected inline chain, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn named_chain_is_returned_unchanged() {
-        let named = ChainRef::Named("shared".to_owned());
-        let chain = selector_injected_chain(Some(named), "unused");
-        assert!(matches!(chain, ChainRef::Named(n) if n == "shared"));
+    fn chainless_pipeline_holds_only_the_unconditional_selector() {
+        let pipeline = build_bare_outbound_pipeline(false).expect("chainless pipeline");
+        let filters = pipeline.introspection();
+        assert_eq!(filters.len(), 1);
+        assert_eq!(filters[0].filter, "openai_mcp_streaming_selector");
+        assert!(filters[0].conditions.is_empty());
     }
 
     // -- Stream caps (cumulative GET backstop, Task 4 / F3) --------------------
@@ -3167,7 +3285,7 @@ mod tests {
             ));
         let response = sub_response(200, Some("text/event-stream"), b"");
         let stream = client()
-            .classify_get_stream_response(response, Some(body), 16 * 1024 * 1024, test_signal().into())
+            .classify_get_stream_response(response, Some(body), test_signal().into())
             .await
             .unwrap();
         let mut stream = stream;
@@ -3195,11 +3313,79 @@ mod tests {
             ));
         let response = sub_response(200, Some("text/event-stream"), b"");
         let mut stream = client()
-            .classify_get_stream_response(response, Some(body), 8, test_signal().into())
+            .classify_get_stream_response(response, Some(body), test_signal().into())
             .await
             .unwrap();
         let first = futures::StreamExt::next(&mut stream).await.expect("event").expect("ok");
         assert_eq!(first.data.as_deref(), Some("{\"jsonrpc\":\"2.0\"}"));
+    }
+
+    /// A pooled session's GET stream outlives the call that opened it. A later
+    /// call that installs a tighter budget must bound the stream's next event,
+    /// including one already open when the limits change.
+    #[tokio::test]
+    async fn open_get_stream_applies_the_current_call_limits() {
+        let event = Bytes::from(format!("data: {{\"pad\":\"{}\"}}\n\n", "x".repeat(200)));
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let chunks = [event.clone(), event];
+        let body = Box::new(crate::mcp_client::sse_adapter::FakeStreamingBody::from_chunks(
+            chunks, cancelled,
+        ));
+        let (client, signal) = (client(), test_signal());
+        let response = sub_response(200, Some("text/event-stream"), b"");
+        let get = client.classify_get_stream_response(response, Some(body), Arc::clone(&signal).into());
+        let mut stream = get.await.unwrap();
+        let first = futures::StreamExt::next(&mut stream).await.expect("event");
+        assert!(first.is_ok(), "the opening call's limits admit the first event");
+
+        let budget = McpBudgetedCallLimits {
+            wire_limit: 64,
+            parse_charge_limit: 64,
+        };
+        let limits = McpCallLimits::for_tool(1024, Some(budget));
+        client.signal_state.install_limits(limits);
+
+        assert!(
+            futures::StreamExt::next(&mut stream).await.expect("event").is_err(),
+            "the same event shape now exceeds the current call's budget"
+        );
+        assert!(matches!(
+            signal.get(),
+            Some(TransportSignal::ResponseTooLarge { limit: 64 })
+        ));
+    }
+
+    /// The cumulative GET-stream cap charges each call only for the bytes
+    /// delivered while it is current, so traffic from an earlier call cannot
+    /// exhaust a later call's smaller budget.
+    #[tokio::test]
+    async fn open_get_stream_counts_only_the_current_calls_bytes() {
+        let event = Bytes::from(format!("data: {{\"pad\":\"{}\"}}\n\n", "x".repeat(200)));
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let chunks = [event.clone(), event.clone(), event];
+        let body = Box::new(crate::mcp_client::sse_adapter::FakeStreamingBody::from_chunks(
+            chunks, cancelled,
+        ));
+        let (client, signal) = (client(), test_signal());
+        let response = sub_response(200, Some("text/event-stream"), b"");
+        let get = client.classify_get_stream_response(response, Some(body), Arc::clone(&signal).into());
+        let mut stream = get.await.unwrap();
+        for _ in 0..2 {
+            let earlier = futures::StreamExt::next(&mut stream).await.expect("event");
+            assert!(earlier.is_ok(), "the opening call's limits admit its events");
+        }
+
+        let budget = McpBudgetedCallLimits {
+            wire_limit: 300,
+            parse_charge_limit: 16_384,
+        };
+        client
+            .signal_state
+            .install_limits(McpCallLimits::for_tool(1024, Some(budget)));
+
+        let next = futures::StreamExt::next(&mut stream).await.expect("event");
+        assert!(next.is_ok(), "one event fits the later call's budget");
+        assert!(signal.get().is_none(), "no ceiling was recorded");
     }
 
     /// Streaming-POST twin: a tiny `max_sse_event_size` must not clamp the
@@ -3236,7 +3422,7 @@ mod tests {
         );
         let response = sub_response(405, None, b"");
         let result = client()
-            .classify_get_stream_response(response, Some(body), 16 * 1024 * 1024, test_signal().into())
+            .classify_get_stream_response(response, Some(body), test_signal().into())
             .await;
         assert!(matches!(result, Err(StreamableHttpError::ServerDoesNotSupportSse)));
         assert!(
@@ -3249,7 +3435,7 @@ mod tests {
     async fn classify_get_stream_none_body_is_server_does_not_support_sse() {
         let response = sub_response(200, Some("text/event-stream"), b"");
         let result = client()
-            .classify_get_stream_response(response, None, 16 * 1024 * 1024, test_signal().into())
+            .classify_get_stream_response(response, None, test_signal().into())
             .await;
         assert!(
             matches!(result, Err(StreamableHttpError::ServerDoesNotSupportSse)),
@@ -3298,7 +3484,7 @@ mod tests {
             HeaderValue::from_static("Bearer realm=\"mcp\""),
         );
         let result = client()
-            .classify_get_stream_response(response, Some(body), 16 * 1024 * 1024, test_signal().into())
+            .classify_get_stream_response(response, Some(body), test_signal().into())
             .await;
         assert!(
             matches!(result, Err(StreamableHttpError::AuthRequired(_))),
@@ -3322,7 +3508,7 @@ mod tests {
             HeaderValue::from_static("Bearer scope=\"admin\""),
         );
         let result = client()
-            .classify_get_stream_response(response, Some(body), 16 * 1024 * 1024, test_signal().into())
+            .classify_get_stream_response(response, Some(body), test_signal().into())
             .await;
         assert!(
             matches!(result, Err(StreamableHttpError::InsufficientScope(_))),
@@ -3342,7 +3528,7 @@ mod tests {
         );
         let response = sub_response(401, None, b"");
         let result = client()
-            .classify_get_stream_response(response, Some(body), 16 * 1024 * 1024, test_signal().into())
+            .classify_get_stream_response(response, Some(body), test_signal().into())
             .await;
         assert!(
             matches!(result, Err(StreamableHttpError::ServerDoesNotSupportSse)),
@@ -3362,7 +3548,7 @@ mod tests {
         );
         let response = sub_response(405, None, b"");
         let result = client()
-            .classify_get_stream_response(response, Some(body), 16 * 1024 * 1024, test_signal().into())
+            .classify_get_stream_response(response, Some(body), test_signal().into())
             .await;
         assert!(
             matches!(result, Err(StreamableHttpError::ServerDoesNotSupportSse)),

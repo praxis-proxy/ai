@@ -15,21 +15,10 @@
 #   SSE streams are classified as 413 per the configured max_result_bytes.
 #
 # Outbound chain requirements:
-#   The openai_mcp_streaming_selector filter is required in any MCP outbound
-#   chain to enable SSE transport negotiation. For an INLINE outbound_chain
-#   (name + filters), the selector is auto-injected as the first entry; you do
-#   NOT add it manually. For a NAMED outbound_chain (a top-level filter_chains
-#   reference), you MUST list `- filter: openai_mcp_streaming_selector` as the
-#   first, unconditional filter or the proxy refuses to start.
-#
-# StreamBuffer validation:
-#   A response-body-buffering (StreamBuffer) filter in the MCP outbound_chain
-#   is rejected at boot, since SSE streams must be consumed incrementally and
-#   cannot be buffered.
-#
-# This example uses an INLINE outbound_chain for openai_mcp_connector, so the
-# selector is auto-injected. Only the request-stamping headers filter is
-# explicitly listed.
+#   Praxis binds the connector's inline or named outbound_chain and requests
+#   streamed replies per exchange. At startup it rejects a chain containing a
+#   filter that buffers the response body (StreamBuffer), since SSE streams
+#   must be consumed incrementally.
 #
 # Example request:
 #

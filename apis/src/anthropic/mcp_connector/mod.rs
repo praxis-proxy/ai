@@ -36,8 +36,8 @@ use bytes::Bytes;
 use http::header::{ACCEPT_ENCODING, CONTENT_TYPE, HeaderName, HeaderValue};
 use praxis_core::config::InsecureOptions;
 use praxis_filter::{
-    BodyAccess, BodyMode, ChainBindingContext, FilterAction, FilterError, FilterPipeline, HttpFilter,
-    HttpFilterContext, IterationState, NextIterationBody, Rejection, SubRequestResponseMode, parse_filter_config,
+    BodyAccess, BodyMode, FilterAction, FilterError, FilterPipeline, HttpFilter, HttpFilterContext, IterationState,
+    NextIterationBody, Rejection, SubRequestResponseMode, parse_filter_config,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -155,6 +155,10 @@ struct StreamEnvelope {
 /// Executed calls produce `mcp_tool_result` blocks and the client receives
 /// one message lifecycle with usage summed across inference rounds.
 ///
+/// `outbound_chain` (an inline chain or a top-level `filter_chains` name) runs
+/// around every MCP exchange; Praxis binds it to this filter instance and
+/// rejects a chain that buffers response bodies.
+///
 /// # YAML
 ///
 /// ```yaml
@@ -196,37 +200,19 @@ pub struct AnthropicMcpConnectorFilter {
 }
 
 impl AnthropicMcpConnectorFilter {
-    /// Build from YAML as a plain builtin with an empty outbound chain.
+    /// Build from YAML.
+    ///
+    /// Core binds a configured `outbound_chain` to this instance (see
+    /// [`HttpFilter::outbound_http_requirements`]). The selector-only pipeline
+    /// built here serves an instance without one.
     ///
     /// # Errors
     ///
-    /// Returns [`FilterError`] for an invalid configuration or a configured
-    /// `outbound_chain`, which needs chain-binding registration.
+    /// Returns [`FilterError`] for an invalid configuration.
     pub fn from_config(config: &serde_yaml::Value) -> Result<Box<dyn HttpFilter>, FilterError> {
         let raw: AnthropicMcpConnectorConfig = parse_filter_config(FILTER_NAME, config)?;
-        if raw.outbound_chain.is_some() {
-            return Err(FilterError::from(format!(
-                "{FILTER_NAME}: outbound_chain requires chain-binding registration"
-            )));
-        }
         let outbound = mcp_client::build_bare_outbound_pipeline(false)
             .map_err(|error| FilterError::from(format!("{FILTER_NAME}: {error}")))?;
-        Self::assemble(raw, outbound)
-    }
-
-    /// Build from YAML, binding the configured `outbound_chain`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`FilterError`] for an invalid configuration or an outbound
-    /// chain that cannot be bound.
-    pub fn from_config_with_binding(
-        config: &serde_yaml::Value,
-        ctx: &ChainBindingContext<'_>,
-    ) -> Result<Box<dyn HttpFilter>, FilterError> {
-        let mut raw: AnthropicMcpConnectorConfig = parse_filter_config(FILTER_NAME, config)?;
-        let outbound_chain = raw.outbound_chain.take();
-        let outbound = mcp_client::bind_mcp_outbound_chain(outbound_chain, ctx, "anthropic_mcp_connector_outbound")?;
         Self::assemble(raw, outbound)
     }
 
@@ -795,6 +781,15 @@ enum Listing {
 impl HttpFilter for AnthropicMcpConnectorFilter {
     fn name(&self) -> &'static str {
         "anthropic_mcp_connector"
+    }
+
+    /// Opt into Core's per-instance `outbound_chain`. Every exchange stages
+    /// the connector's URL.
+    fn outbound_http_requirements(&self) -> Option<praxis_filter::OutboundHttpRequirements> {
+        Some(praxis_filter::OutboundHttpRequirements {
+            caller_stages_destination: true,
+            requires_streaming: true,
+        })
     }
 
     fn visit_nested_pipelines(&mut self, visitor: &mut dyn FnMut(&mut FilterPipeline)) {

@@ -1542,12 +1542,7 @@ fn request_callout(
         client,
         deadline,
         depth: callout_depth(iteration_state, &ctx.request.headers),
-        downstream: SubrequestRuntime::new(
-            ctx.client_addr,
-            ctx.downstream_tls,
-            ctx.peer_identity.clone(),
-            ctx.request_start,
-        ),
+        downstream: SubrequestRuntime::from_context(ctx),
         forwarded_headers: copy_forwarded_headers(forward_headers, &ctx.request.headers),
         trace_context: ctx.extensions.get::<TraceContext>().cloned(),
     })
@@ -2131,6 +2126,7 @@ fn initialize_response_body(envelope: &JsonRpcEnvelope, protocol_version: &str) 
             },
             "serverInfo": {
                 "name": SERVER_NAME,
+                "version": SERVER_VERSION,
             },
         },
     })

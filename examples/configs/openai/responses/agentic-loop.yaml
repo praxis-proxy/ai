@@ -281,10 +281,9 @@ filter_chains:
                 connectors:
                   - id: corp_drive
                     server_url: https://drive-mcp.internal:8443/mcp
-                # Discovery and execution share this outbound chain. A named
-                # alternative must start with an unconditional
-                # openai_mcp_streaming_selector. The transport stages and
-                # validates the destination before the exchange.
+                # Discovery and execution share this outbound chain. The
+                # transport stages and validates the destination before the
+                # exchange.
                 #
                 # Do NOT put static credentials in this chain: MCP destinations
                 # are client-selected (server_url), so a blanket credential header

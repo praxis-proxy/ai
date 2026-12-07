@@ -118,8 +118,8 @@ pub(super) struct AgenticLoopConfig {
     /// The listener also clamps its raw request body limit to at most one
     /// thirty-second of this ceiling and its buffered IRR response limit to
     /// at most one eighth. These reserves can reject a request well below the
-    /// configured ceiling. Budgeted MCP calls
-    /// use fresh sessions so each call applies its current transport limit.
+    /// configured ceiling. Each budgeted MCP call applies its current
+    /// transport limit, including on a session reused from an earlier round.
     /// Initial budget overflow returns HTTP 413; buffered provider overflow
     /// returns HTTP 502; a committed stream emits one SSE error on overflow.
     #[serde(default = "default_max_retained_bytes")]

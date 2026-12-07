@@ -5,7 +5,6 @@
 
 use std::{collections::HashMap, time::Duration};
 
-use praxis_core::config::ChainRef;
 use praxis_filter::FilterError;
 use serde::Deserialize;
 
@@ -13,7 +12,7 @@ use crate::{
     json_body::MAX_JSON_BODY_BYTES,
     mcp_core::{
         admission::{ConnectorToolPolicy, McpAdmissionPolicy},
-        connector::{ConnectorConfig, ToolAdmissionConfig, validate_connectors},
+        connector::{ToolAdmissionConfig, UrlConnectorConfig, validate_connectors},
         execute::MIN_RETAINED_RESULT_BYTES,
     },
 };
@@ -67,7 +66,7 @@ pub(super) struct AnthropicMcpConnectorConfig {
     /// `url` equals a connector's `server_url` is executed through that
     /// connector, with operator identity and tool policy.
     #[serde(default)]
-    pub connectors: Vec<ConnectorConfig>,
+    pub connectors: Vec<UrlConnectorConfig>,
 
     /// Whether client `mcp_servers` URLs that match no connector may be dialed
     /// directly. Off by default: unmatched servers are rejected with a 400.
@@ -89,10 +88,6 @@ pub(super) struct AnthropicMcpConnectorConfig {
     /// Callout-credential slot carrying an opaque authorization assertion.
     #[serde(default)]
     pub authorization_assertion: Option<String>,
-
-    /// Outbound filter chain every MCP callout runs through.
-    #[serde(default)]
-    pub outbound_chain: Option<ChainRef>,
 
     /// Timeout for one MCP `tools/list` or `tools/call`, in milliseconds.
     #[serde(default = "default_timeout_ms")]
