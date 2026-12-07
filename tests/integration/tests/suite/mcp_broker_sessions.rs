@@ -665,8 +665,7 @@ fn current_profile_discovery_runs_on_the_backend_session_endpoint() {
     let listings = owner.session_ids_for("tools/list");
     assert!(
         !listings.is_empty() && listings.iter().all(|id| id.as_deref() == Some("mock-mcp-session-1")),
-        "discovery must run in the session on its replica ({} listings)",
-        listings.len()
+        "discovery must run in the session on its replica"
     );
     assert_eq!(
         owner.tool_call_count("radar"),
