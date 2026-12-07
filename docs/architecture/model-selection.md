@@ -1,12 +1,13 @@
 # Client model intent
 
-Status: proposed ADR for review. Owner: Praxis AI inference filters. Related
-issue: [#2269](https://github.com/praxis-proxy/ai/issues/2269).
+Owner: Praxis AI inference filters. Related issue:
+[#2269](https://github.com/praxis-proxy/ai/issues/2269).
 
-This decision lets administrators opt into semantic routing while preserving
-explicit client choices by default.
+This design note describes the implemented model-intent boundary and the
+remaining semantic-routing integration work. Administrators can opt into
+semantic routing while preserving explicit client choices by default.
 
-## Decision
+## Routing modes
 
 `model_selection` has two administrative modes. Configure the incoming
 inference Gateway's filter chain; separate listeners can use different
@@ -32,6 +33,41 @@ an admin-enabled auto-route endpoint. The selector then applies classification
 and any configured session policy; switching models is possible, not
 guaranteed. The client must supply its API's required history.
 Provider-specific retained state is not migrated between models by this filter.
+
+## Choosing a model filter
+
+Use `model_to_header` for permissive body-field promotion in existing
+pipelines. It continues when `model` is missing and does not provide an
+effective-model response-header contract.
+
+Use `model_selection` when the incoming Chat Completions pipeline needs an
+explicit client-model requirement or an administrative switch to automatic
+selection. Switching modes keeps the configured routing header, effective-model
+metadata, and response reporting consistent. Validation of a supplied model is
+shared across its modes; a missing model is rejected in `respect_client` and
+passed to the selector in `auto_route`.
+
+Both filters promote the body model on the valid respect-client path, but they
+are not interchangeable: a request without `model` continues through
+`model_to_header` and receives 400 from `model_selection` in respect mode.
+Replace permissive promotion on the selection path rather than installing
+competing writers of the same routing header. `openai_responses_model_rewrite` owns
+static aliases/defaults; existing promotion and rewrite defaults are unchanged.
+
+Both filters use `model_field` for duplicate-aware inspection: `scan` serves
+promotion and respect-client inspection without building a JSON tree, while
+`parse_object` gives auto-route the owned object needed for semantic input.
+That selector boundary uses `serde_json::Value` and requires representable
+numbers; respect-client forwards unrelated numbers such as `1e400` unchanged.
+Auto-route uses the borrowed scanner
+to locate the original model value for byte-preserving replacement. Both also use
+`promotion::parse_dedicated_promotion_header` for header configuration validation.
+Runtime publication currently has separate paths: promotion delegates to Core's
+`JsonBodyFieldFilter`, while selection publishes the final effective model
+through Core's mutation mechanism. A shared publication helper must preserve
+the legacy promotion contract, remove client/earlier values consistently, and
+respect pre-read mutation ordering. Strict model-intent policy and response
+reporting remain selection responsibilities.
 
 ## Placement and ownership
 
@@ -76,9 +112,10 @@ The pinned Core adapters call `FilterPipeline::request_body_mode_for` before
 reading the body, excluding requirements ruled out by these method/path
 conditions. Without them, the filter's endpoint guard skips
 selection but its static `StreamBuffer` requirement still applies. Other
-applicable filters can require buffering. This behavior requires the condition
-planning in [Core PR #1733]. Additional protocols need an agreed extraction and
-policy contract; accepting any JSON body is unsafe.
+applicable filters can require buffering. The condition planner was merged into
+Core `main` in [Core PR #1733] and is included in the locked Core revision.
+Additional protocols need an agreed extraction and policy contract; accepting
+any JSON body is unsafe.
 
 Matching chat requests still wait for the complete JSON: a late duplicate model
 or malformed tail must be rejected before any request is sent to a pool.
@@ -88,24 +125,25 @@ not introduce one.
 
 [Core PR #1733]: https://github.com/praxis-proxy/praxis/pull/1733
 
-`model_to_header` remains permissive field promotion; `model_rewrite` remains
-static aliases/defaults. Changing their defaults would break existing
-standalone pipelines. This new filter owns the distinct semantic opt-in
-boundary and replaces permissive promotion on the semantic-routing path.
-
-The routing header defaults to `X-Gateway-Model-Name`. Client copies and
-earlier pending values are removed before publishing the effective value. Do
-not install a later writer of that header; align the router's model-header
-setting. An allowlisted router with **no catch-all backend** owns catalog
-membership and the required unknown-model 404. This filter validates only JSON
+The routing header defaults to `X-Gateway-Model-Name`. On processed chat requests,
+client copies and earlier pending values are removed before publishing the
+effective value. Bypassed requests retain client-supplied values of this header.
+On those requests, either remove or overwrite it in a separate step, or ensure
+the router's routes do not match it; otherwise a client can choose a route by
+sending the header. Do not install a later writer on the selection path; align
+the router's model-header setting. An allowlisted router with **no catch-all backend**
+owns catalog membership and the required unknown-model 404. This filter validates only JSON
 and model identity, not prompts, roles, tools, or backend-specific parameter
 ranges.
 
-For KServe publisher IDs, `llmisvc_model_provider_resolver` can follow
-selection with the same configured header: it translates only the backend body
-model and preserves the public routing identity. Pending trusted selection
-takes precedence over the original client header, including when both body
-hooks share a context.
+For KServe publisher IDs, [`llmisvc_model_provider_resolver`](../filters/routing/llmisvc_model_provider_resolver.md)
+can follow selection with the same configured header. When its whole-body
+`serde_json::Value` parse succeeds, it translates the backend body model and
+preserves the public routing identity. An unrelated `1e400` value passes
+respect-client inspection but prevents that resolver parse: the backend receives
+`publishers/ns/models/small` unchanged rather than `small`. The routing header
+still carries the public publisher ID. Pending trusted selection takes precedence
+over the original client header, including when both body hooks share a context.
 
 Proxy-owned `model_selection.mode`, `.original_model` (if supplied), and
 `.effective_model` metadata retain the decision. LLM metrics prefer the
@@ -133,7 +171,7 @@ selector to verify the handoff and real proxy routing; they do not prove live
 classifier interoperability. The degradation matrix is passed through, not
 reimplemented.
 
-The proposed integration has one final stamp writer: policy supplies its mapped
+The selector integration has one final stamp writer: policy supplies its mapped
 public model to this filter rather than separately stamping the header. Confirm
 that boundary with policy and pipeline owners before wiring production; do not
 install two competing writers. The epic's live auto-route acceptance test
@@ -142,22 +180,17 @@ degradation implementations.
 
 ## Validation and failures
 
-- Repeated top-level model fields: 400, zero semantic calls in either mode.
-- Missing model in respect mode: 400, zero semantic calls.
-- Missing model in auto mode: invoke the selector.
-- Supplied null, non-string, empty/whitespace-only, unsafe, or over-256-byte
-  model in either mode: 400, zero semantic calls. Missing differs from null.
-- Syntactically valid unknown model in respect mode: downstream BBR 404.
-- Syntactically valid unknown model in auto mode: ignore it for selection.
-- Missing selector or invalid selected identity: 503 without pool forwarding.
-- Selector rejection, including overload 429/unavailable 503: pass through
-  without rewriting the body or selecting a pool. This filter reserves no
-  quota.
+The [filter reference](../filters/routing/model_selection.md) owns the model
+validation rules and error statuses; rejected requests do not reach a serving
+pool, and this filter reserves no quota.
 
 Locally generated errors use the OpenAI JSON envelope even with `stream: true`;
-no SSE response has been committed. Content never enters logs. Requests are
-parsed once; respect mode does not serialize. Auto mode serializes once; core
-repairs Content-Length.
+no SSE response has been committed. Content never enters logs. Respect mode
+borrows the model and preserves the body bytes, leaving other values to the
+backend. Auto mode builds its selector's JSON tree once and locates the original
+model token with the shared borrowed scanner and replaces only that value, or
+appends the member when absent. Other bytes, including numeric tokens, remain
+unchanged. Core repairs Content-Length.
 
 ## Playground, Studio, and catalog
 
@@ -166,15 +199,17 @@ model. In auto mode label the picker automatic or disable it: a supplied model
 does not choose the pool. Omitting `model`, adding `auto_route: true`, or
 sending routing headers cannot enable auto-route.
 
-On upstream responses this filter replaces the configured model header with the
-effective public identity, including for streams, without changing/buffering
-the body. Studio should display that header as the effective model and may show
-the original choice separately. Provider `response.model` can be a deployment
+On upstream responses to chat requests that published an effective model, this
+filter replaces the configured model header with that identity, including for
+streams, without changing or buffering the body. Other responses retain the
+upstream header. Studio should treat the header as the effective selection only
+for requests that published one, and may show the original choice separately.
+Provider `response.model` can be a deployment
 name; it must not be confused with public catalog identity. Browser deployments
 must expose the header using their existing CORS policy. Catalog availability
 does not predict which model the next automatic request will select.
 
-No Studio/catalog UI repository is present here. This ADR specifies its
+No Studio/catalog UI repository is present here. This page describes its
 consumer contract; UI changes belong in its owner repository.
 
 ## Release note
@@ -184,11 +219,11 @@ enables auto-route. Adding `model_selection` without a mode uses respect-client
 behavior. Existing promotion, alias, and default-model configurations are
 unchanged.
 
-## Choices requiring agreement
+## Integration follow-up
 
-The ticket leaves missing/invalid-model behavior, exact config scope, endpoint
-coverage, selector API/stamp ownership, and UI identity carrier open. This
-implementation chooses the 400 rules above, per-Gateway pipeline config, Chat
-Completions scope, a typed shared selector with one final stamp writer, and an
-effective-model response header. Review these with the semantic-routing and UI
-owners before merging. This ADR is not marked accepted until reviewed.
+The modes, validation rules, per-Gateway scope, and initial endpoint coverage
+above describe the implemented filter. Production selector registration,
+classifier transport, label-to-pool mapping, degradation policy, and session
+affinity remain separate integration work. Coordinate final stamp ownership
+with the policy/pipeline owners and effective-model display with the UI owners
+before wiring those consumers.

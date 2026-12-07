@@ -80,6 +80,12 @@ fn default_header() -> String {
 /// guarantee only for `POST /v1/chat/completions`. Other paths require
 /// `model_to_header` or another documented validation owner.
 ///
+/// Translation requires the entire body to parse as `serde_json::Value`.
+/// Valid JSON with an out-of-range number such as an unrelated `1e400` is
+/// forwarded unchanged. In a respect-client pipeline, selection accepts that
+/// request, but the backend receives `publishers/ns/models/small` rather than
+/// `small`; the routing header retains the public publisher ID.
+///
 /// Does **not** resolve `ExternalModel` / `ExternalProvider` CRDs, perform
 /// weighted provider selection, rewrite `Host`, or inject credentials.
 ///

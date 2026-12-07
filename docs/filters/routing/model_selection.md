@@ -7,11 +7,27 @@ Enforces client-model intent before model-aware policy and pool routing.
 
 ## Configuration Notes
 
-Use on an incoming JSON inference chain, before API validation requiring a model, aliases/defaults, authorization/quota, guardrails, and routing. Body hooks must run in the main chain, not a conditional branch subchain. Pipeline body limits bound inspection; response bodies (including SSE) are untouched. The configured model header on responses exposes the effective public model. Only `POST /v1/chat/completions` is supported initially. All other operations bypass selection. Configure `conditions: [{when: {methods: [POST], path: /v1/chat/completions}}]` as in the example: the pinned Core revision excludes nonmatching method/path conditions before pre-reading. Without those conditions the endpoint guard still skips selection, but this filter retains its buffering requirement. Other applicable filters may require buffering. Matching chat requests wait for the complete JSON so late duplicate model members and malformed tails are rejected before forwarding. Additional protocols need their own agreed semantic contract.
+Use on an incoming JSON inference chain, before API validation requiring a model, aliases/defaults, authorization/quota, guardrails, and routing. Body hooks must run in the main chain, not a conditional branch subchain. Pipeline body limits bound inspection; response bodies (including SSE) are untouched. On responses to chat requests that published an effective model, the configured model header is replaced with that identity. Other responses retain the upstream header. Only `POST /v1/chat/completions` is supported initially. All other operations bypass selection. Configure `conditions: [{when: {methods: [POST], path: /v1/chat/completions}}]` as in the example: the pinned Core revision excludes nonmatching method/path conditions before pre-reading. Without those conditions the endpoint guard still skips selection, but this filter retains its buffering requirement. Other applicable filters may require buffering. Matching chat requests wait for the complete JSON so late duplicate model members and malformed tails are rejected before forwarding. Additional protocols need their own agreed semantic contract.
 
-Respect mode requires a nonempty, header-safe model and preserves body bytes. The subsequent fail-closed model router owns catalog validation (unknown = 404). Auto mode allows an omitted model, removes any supplied model from selector input, and writes its selected model into both body and routing header. A configured selector is required for auto mode; absence returns 503.
+Bypassed requests retain client-supplied routing-header values, including `X-Gateway-Model-Name` with the default configuration. On bypassed requests, either remove or overwrite the configured header in a separate step, or ensure the router's routes do not match it; otherwise clients can choose routes by supplying the header.
 
-Unlike `model_to_header` (permissive field promotion) and `model_rewrite` (static aliases/defaults), this filter owns the decision to invoke semantic selection. Do not run another writer of the same routing header after it.
+Respect mode preserves body bytes. The subsequent fail-closed model router owns catalog validation (unknown = 404). Auto mode allows an omitted model, removes any supplied model from selector input, and writes its selected model into both body and routing header. A configured selector is required for auto mode; absence returns 503. Its typed JSON input requires numbers representable by `serde_json::Value`. Respect mode borrows the model and leaves unrelated numeric values uninterpreted.
+
+Model identities must be strings of 1-256 ASCII bytes without control characters or surrounding whitespace. ASCII is required by downstream trusted-header readers. The validation contract is:
+
+- Repeated top-level `model` members return 400 before selection in either mode.
+
+- Missing `model` returns 400 in respect mode and invokes the selector in auto mode.
+
+- A supplied null, non-string, empty, non-ASCII, padded, control-containing, or over-256-byte model returns 400 before selection in either mode.
+
+- A valid unknown model reaches the fail-closed router's 404 in respect mode; auto mode ignores the client preference and selects independently.
+
+- A missing selector or invalid selected identity returns 503 before publication or forwarding. Invalid client identities use the `invalid_model` error code.
+
+- Selector rejections, including overload 429 or unavailable 503, retain their status, body, and headers without rewriting the request or selecting a pool.
+
+Unlike `model_to_header` (permissive field promotion) and `openai_responses_model_rewrite` (static aliases/defaults), this filter owns the decision to invoke semantic selection. Do not run another writer of the same routing header after it.
 
 ## Configuration
 

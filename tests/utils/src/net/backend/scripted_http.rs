@@ -749,7 +749,7 @@ mod tests {
 
     /// Capture payload bytes independently of chunk sizes, extensions, and trailers.
     #[tokio::test]
-    async fn scripted_http_backend_captures_chunked_request() {
+    async fn scripted_http_backend_captures_chunk_extensions_and_trailers() {
         let mut backend = start_scripted_http_backend(
             "POST",
             "/v1/responses",

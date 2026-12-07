@@ -30,7 +30,7 @@ const AUTO_BODY_FIELDS: &str = r#"
   {"role":"user","content":"Now prove a theorem"}
 ],
 "tools": [
-  {"type":"function","function":{"name":"zebra","parameters":{"type":"object","properties":{"z":{"type":"string"},"a":{"type":"number"}}}}},
+  {"type":"function","function":{"name":"zebra","parameters":{"type":"object","properties":{"z":{"type":"string"},"a":{"type":"number","enum":[18446744073709551617,1.23000]}}}}},
   {"type":"function","function":{"name":"alpha","parameters":{"type":"object","properties":{"second":{"type":"boolean"},"first":{"type":"string"}}}}}
 ],
 "extra": {"z":"caf\u00e9","a":[2,1]},
@@ -71,7 +71,7 @@ fn model_selection_respect_routes_explicit_small_and_rejects_unknown() {
     let backends = Backends::new();
     let config = backends.config();
     let proxy = praxis_test_utils::start_proxy(&config);
-    let body = r#"{"model":"small","messages":[{"role":"user","content":"Prove a difficult theorem"}]}"#;
+    let body = r#"{"model":"small","messages":[{"role":"user","content":"Prove a difficult theorem"}],"vendor_extension":1e400}"#;
     let raw = http_send(proxy.addr(), &post(body));
     assert_eq!(parse_status(&raw), 200, "{raw}");
     assert_eq!(parse_body(&raw), "small-response");
@@ -118,6 +118,11 @@ pub(crate) fn model_selection_auto_routes_missing_and_explicit_model_in_same_con
         expected["model"] = "reasoning-large".into();
         let requests = backends.large.requests();
         let request = requests.last().unwrap();
+        assert!(
+            request.body.contains("18446744073709551617,1.23000"),
+            "numeric tokens changed: {}",
+            request.body
+        );
         praxis_test_utils::body_contract::assert_json_changes_only(
             body.as_bytes(),
             request.body.as_bytes(),
@@ -173,6 +178,41 @@ fn model_selection_invalid_or_missing_body_fails_before_pool_forwarding() {
     }
     assert!(backends.small.requests().is_empty());
     assert!(backends.large.requests().is_empty());
+}
+
+#[test]
+fn model_selection_invalid_identities_fail_before_selection_and_pool_forwarding() {
+    for mode in ["respect_client", "auto_route"] {
+        let backends = Backends::new();
+        let config = praxis_core::config::Config::from_yaml(
+            &serde_yaml::to_string(&backends.config())
+                .unwrap()
+                .replace("respect_client", mode),
+        )
+        .unwrap();
+        let proxy = praxis_test_utils::start_proxy(&config);
+        for model in [
+            " small",
+            "small ",
+            " small ",
+            "\tsmall",
+            "small\t",
+            "\u{a0}small",
+            "small\u{a0}",
+            "publishers/ns/models/café",
+            "模型",
+            "model-🚀",
+        ] {
+            let body = serde_json::json!({"model":model,"messages":[]}).to_string();
+            let raw = http_send(proxy.addr(), &post(&body));
+            assert_eq!(parse_status(&raw), 400, "invalid model in {mode}: {raw}");
+            let envelope: Value = serde_json::from_str(&parse_body(&raw)).unwrap();
+            assert_eq!(envelope["error"]["code"], "invalid_model");
+            assert!(!raw.to_ascii_lowercase().contains("x-gateway-model-name:"));
+        }
+        assert!(backends.small.requests().is_empty());
+        assert!(backends.large.requests().is_empty());
+    }
 }
 
 #[test]

@@ -11,6 +11,8 @@ Reads the model name from the configured request header (default `X-Model`, typi
 
 If the header is absent/empty, or the body has no `"model"` field, this filter is a no-op (it does not invent a body `"model"`). It relies on an earlier validation owner to refuse repeated top-level `"model"` members, so it rewrites a single, unambiguous field. `model_selection` supplies this guarantee only for `POST /v1/chat/completions`. Other paths require `model_to_header` or another documented validation owner.
 
+Translation requires the entire body to parse as `serde_json::Value`. Valid JSON with an out-of-range number such as an unrelated `1e400` is forwarded unchanged. In a respect-client pipeline, selection accepts that request, but the backend receives `publishers/ns/models/small` rather than `small`; the routing header retains the public publisher ID.
+
 Does **not** resolve `ExternalModel` / `ExternalProvider` CRDs, perform weighted provider selection, rewrite `Host`, or inject credentials.
 
 Request buffering inherits the pipeline's `max_request_bytes` and `max_buffer_bytes`. Optional `max_body_bytes` is a hard processing limit: bodies larger than it return HTTP 413 before parsing, independently of other filters' buffer declarations. The limit applies to the body received by this filter, before its own rewriting or enrichment.

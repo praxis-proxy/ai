@@ -18,6 +18,7 @@ features:
     scopes:
       - model_selection
     status: synthetic_only
+    reason: This replay covers stock respect-client behavior. Controlled HTTP tests verify respect-client forwarding of unrepresentable numeric extensions and auto-route token preservation with an injected selector; parsed JSON fixture comparisons cannot establish these properties.
     scenarios:
       - routing/respect-client
     providers:

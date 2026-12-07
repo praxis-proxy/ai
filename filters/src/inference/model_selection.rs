@@ -3,14 +3,12 @@
 
 //! Admin-controlled client-model intent, before model-aware policy and pool routing.
 
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use http::HeaderName;
-use praxis_ai_apis::{
-    RecordAiMetadata as _, json_body::replace_json_body, model_field, promotion::is_promotable_value,
-};
+use praxis_ai_apis::{RecordAiMetadata as _, json_body::SerializedJson, model_field, promotion::is_promotable_value};
 use praxis_filter::{
     BodyAccess, BodyMode, BodyRequirement, FilterAction, FilterError, HttpFilter, HttpFilterContext, Rejection,
     TrustedHeaderMutation, parse_filter_config,
@@ -21,14 +19,12 @@ use serde_json::{Map, Value};
 /// Metadata containing the effective public model, before backend name translation.
 pub const EFFECTIVE_MODEL: &str = "model_selection.effective_model";
 
-/// Parsed body ownership split between semantic input and client intent.
+/// Auto-route body ownership split between semantic input and client intent.
 struct ModelRequest {
     /// Body object with its top-level model removed.
     request: Map<String, Value>,
     /// Validated original model, if the client supplied one.
     original: Option<String>,
-    /// Original model member index, or the insertion point at the object's end.
-    model_index: usize,
 }
 
 /// Administrator-selected model intent; never inferred from request contents.
@@ -65,6 +61,8 @@ fn default_header() -> String {
 /// any explicitly configured fallback, or a client-safe rejection from the degrade
 /// policy. They own timeouts/cancellation and must not log request content. The
 /// supplied JSON object has no `model` member, so client intent cannot bias selection.
+/// This auto-route boundary uses `serde_json::Value`: its input must fit that
+/// representation's numeric range. Respect-client does not impose this constraint.
 /// The context supplies correlation and trusted identity; implementations may
 /// publish classification/degradation metadata for downstream policy/observability.
 /// This filter owns the final body model and routing stamp.
@@ -84,7 +82,8 @@ pub trait SemanticModelSelector: Send + Sync {
 /// model, aliases/defaults, authorization/quota, guardrails, and routing. Body
 /// hooks must run in the main chain, not a conditional branch subchain. Pipeline
 /// body limits bound inspection; response bodies (including SSE) are untouched.
-/// The configured model header on responses exposes the effective public model.
+/// On responses to chat requests that published an effective model, the configured
+/// model header is replaced with that identity. Other responses retain the upstream header.
 /// Only `POST /v1/chat/completions` is supported initially. All other operations
 /// bypass selection. Configure `conditions: [{when: {methods: [POST], path:
 /// /v1/chat/completions}}]` as in the example: the pinned Core revision excludes
@@ -95,13 +94,41 @@ pub trait SemanticModelSelector: Send + Sync {
 /// members and malformed tails are rejected before forwarding. Additional
 /// protocols need their own agreed semantic contract.
 ///
-/// Respect mode requires a nonempty, header-safe model and preserves body bytes.
+/// Bypassed requests retain client-supplied routing-header values, including
+/// `X-Gateway-Model-Name` with the default configuration. On bypassed requests,
+/// either remove or overwrite the configured header in a separate step, or ensure
+/// the router's routes do not match it; otherwise clients can choose routes by
+/// supplying the header.
+///
+/// Respect mode preserves body bytes.
 /// The subsequent fail-closed model router owns catalog validation (unknown = 404).
 /// Auto mode allows an omitted model, removes any supplied model from selector
 /// input, and writes its selected model into both body and routing header.
 /// A configured selector is required for auto mode; absence returns 503.
+/// Its typed JSON input requires numbers representable by `serde_json::Value`.
+/// Respect mode borrows the model and leaves unrelated numeric values uninterpreted.
 ///
-/// Unlike `model_to_header` (permissive field promotion) and `model_rewrite`
+/// Model identities must be strings of 1-256 ASCII bytes without control characters
+/// or surrounding whitespace. ASCII is required by downstream trusted-header readers.
+/// The validation contract is:
+///
+/// - Repeated top-level `model` members return 400 before selection in either mode.
+///
+/// - Missing `model` returns 400 in respect mode and invokes the selector in auto mode.
+///
+/// - A supplied null, non-string, empty, non-ASCII, padded, control-containing, or over-256-byte model returns 400
+///   before selection in either mode.
+///
+/// - A valid unknown model reaches the fail-closed router's 404 in respect mode; auto mode ignores the client
+///   preference and selects independently.
+///
+/// - A missing selector or invalid selected identity returns 503 before publication or forwarding. Invalid client
+///   identities use the `invalid_model` error code.
+///
+/// - Selector rejections, including overload 429 or unavailable 503, retain their status, body, and headers without
+///   rewriting the request or selecting a pool.
+///
+/// Unlike `model_to_header` (permissive field promotion) and `openai_responses_model_rewrite`
 /// (static aliases/defaults), this filter owns the decision to invoke semantic
 /// selection. Do not run another writer of the same routing header after it.
 ///
@@ -190,19 +217,22 @@ impl ModelSelectionFilter {
         Ok(model)
     }
 
-    /// Resolve intent before committing any request-body or routing mutation.
-    async fn resolve(
-        &self,
-        ctx: &mut HttpFilterContext<'_>,
-        request: &Map<String, Value>,
-        original: Option<&str>,
-    ) -> Result<String, Rejection> {
-        if self.mode == SelectionMode::RespectClient {
-            return original
-                .map(str::to_owned)
-                .ok_or_else(|| error(400, "missing_model", "Model is required in respect-client mode."));
-        }
-        self.select(ctx, request).await
+    /// Inspect client intent without interpreting unrelated backend-owned values.
+    fn respect_client(&self, ctx: &mut HttpFilterContext<'_>, raw: &[u8]) -> Result<FilterAction, FilterError> {
+        let model = match client_model(raw) {
+            Ok(Some(model)) => model.into_owned(),
+            Ok(None) => {
+                return Ok(FilterAction::Reject(error(
+                    400,
+                    "missing_model",
+                    "Model is required in respect-client mode.",
+                )));
+            },
+            Err(rejection) => return Ok(FilterAction::Reject(rejection)),
+        };
+        // Metadata owns both the original and effective identities; the body remains borrowed.
+        self.publish(ctx, model.clone(), Some(model))?;
+        Ok(FilterAction::Continue)
     }
 
     /// Publish a single trusted model stamp and public identity for downstream readers.
@@ -291,23 +321,19 @@ impl HttpFilter for ModelSelectionFilter {
         if !end_of_stream || !is_chat_completion(ctx.request) {
             return Ok(FilterAction::Continue);
         }
-        let ModelRequest {
-            mut request,
-            original,
-            model_index,
-        } = match parse_request(body.as_deref().unwrap_or_default()) {
+        let raw = body.as_deref().unwrap_or_default();
+        if self.mode == SelectionMode::RespectClient {
+            return self.respect_client(ctx, raw);
+        }
+        let ModelRequest { request, original } = match parse_selector_request(raw) {
             Ok(parsed) => parsed,
             Err(rejection) => return Ok(FilterAction::Reject(rejection)),
         };
-        let model = match self.resolve(ctx, &request, original.as_deref()).await {
+        let model = match self.select(ctx, &request).await {
             Ok(model) => model,
             Err(rejection) => return Ok(FilterAction::Reject(rejection)),
         };
-        if self.mode == SelectionMode::AutoRoute {
-            // Only model was removed; the selector borrows the map, so this index remains valid.
-            request.shift_insert(model_index, "model".to_owned(), Value::String(model.clone()));
-            replace_json_body(body, &Value::Object(request), "model_selection", "model")?;
-        }
+        replace_model(body, &model, request.is_empty())?;
         self.publish(ctx, model, original)?;
         Ok(FilterAction::Continue)
     }
@@ -318,37 +344,91 @@ fn is_chat_completion(request: &praxis_filter::Request) -> bool {
     request.method == http::Method::POST && request.uri.path() == "/v1/chat/completions"
 }
 
-/// Parse once and separate client intent from semantic input, without copying messages.
-fn parse_request(raw: &[u8]) -> Result<ModelRequest, Rejection> {
+/// Validate JSON syntax and borrow only the model; unrelated values are backend-owned.
+fn client_model(raw: &[u8]) -> Result<Option<Cow<'_, str>>, Rejection> {
+    if std::str::from_utf8(raw).is_err() {
+        return Err(error(400, "invalid_request", "Expected a JSON object."));
+    }
+    let scan = model_field::scan(raw);
+    match &scan {
+        model_field::ModelScan::Invalid => Err(error(400, "invalid_request", "Expected a JSON object.")),
+        model_field::ModelScan::Duplicate => Err(error(400, "invalid_model", model_field::DUPLICATE_MODEL_MESSAGE)),
+        model_field::ModelScan::Absent => Ok(None),
+        model_field::ModelScan::One(_) => scan
+            .as_str()
+            .filter(|model| valid_model(model))
+            .map(Some)
+            .ok_or_else(invalid_model),
+    }
+}
+
+/// Materialize only auto-route's typed selector input; the forwarded body stays raw.
+fn parse_selector_request(raw: &[u8]) -> Result<ModelRequest, Rejection> {
     let mut request = model_field::parse_object(raw).map_err(|err| match err {
         model_field::ParseError::DuplicateModel => error(400, "invalid_model", model_field::DUPLICATE_MODEL_MESSAGE),
-        model_field::ParseError::Json(_) | model_field::ParseError::NotObject => {
-            error(400, "invalid_request", "Expected a JSON object.")
-        },
+        model_field::ParseError::Json(_) | model_field::ParseError::NotObject => error(
+            400,
+            "invalid_request",
+            "Expected a JSON object supported by automatic model selection.",
+        ),
     })?;
-    let model_index = request.keys().position(|key| key == "model").unwrap_or(request.len());
-    // Shifting retains the other members; auto-route restores model at its saved index.
+    // Remove client intent only from the selector's view; rewrite the original bytes later.
     let original = match request.shift_remove("model") {
         Some(Value::String(model)) if valid_model(&model) => Some(model),
         None => None,
-        Some(_) => {
-            return Err(error(
-                400,
-                "invalid_model",
-                "Model must be a nonempty, header-safe string of at most 256 bytes.",
-            ));
-        },
+        Some(_) => return Err(invalid_model()),
     };
-    Ok(ModelRequest {
-        request,
-        original,
-        model_index,
-    })
+    Ok(ModelRequest { request, original })
 }
 
-/// Reject unsafe header bytes and unbounded identity values before promotion.
+/// Consistent client-model rejection shared by borrowed and typed inspection.
+fn invalid_model() -> Rejection {
+    error(
+        400,
+        "invalid_model",
+        "Model must be a string of 1-256 ASCII bytes without control characters or surrounding whitespace.",
+    )
+}
+
+/// Replace only the model value, retaining every other input byte, including number tokens.
+/// The caller has already validated the complete object and rejected duplicate model members.
+fn replace_model(body: &mut Option<Bytes>, model: &str, object_is_empty: bool) -> Result<(), FilterError> {
+    let raw = body.as_deref().unwrap_or_default();
+    let (start, len, append) = match model_field::scan(raw) {
+        model_field::ModelScan::One(value) => {
+            // RawValue borrows this exact input; the span includes the value's quotes/escapes.
+            let start = value.get().as_ptr() as usize - raw.as_ptr() as usize;
+            (start, value.get().len(), false)
+        },
+        model_field::ModelScan::Absent => (raw.trim_ascii_end().len() - 1, 0, true),
+        model_field::ModelScan::Invalid | model_field::ModelScan::Duplicate => {
+            return Err("Validated model-selection body could not be located.".into());
+        },
+    };
+    let (prefix, remainder) = raw.split_at(start);
+    let (_, suffix) = remainder.split_at(len);
+    // A valid model can double in size when JSON quotes/backslashes are escaped.
+    let mut output = Vec::with_capacity(raw.len() + 2 * model.len() + 11);
+    output.extend_from_slice(prefix);
+    if append {
+        if !object_is_empty {
+            output.push(b',');
+        }
+        output.extend_from_slice(b"\"model\":");
+    }
+    serde_json::to_writer(&mut output, model)?;
+    output.extend_from_slice(suffix);
+    SerializedJson::from_bytes(output).commit(body, "model_selection", "model");
+    Ok(())
+}
+
+/// Keep published identities readable by Core's ASCII trusted-header consumers.
 fn valid_model(model: &str) -> bool {
-    !model.trim().is_empty() && is_promotable_value(model)
+    !model.is_empty()
+        && model.is_ascii()
+        && is_promotable_value(model)
+        && model.trim() == model
+        && !model.chars().any(char::is_control)
 }
 
 /// Client-safe pre-stream OpenAI error envelope; never includes request content.

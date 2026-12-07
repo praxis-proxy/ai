@@ -241,7 +241,7 @@ fn current_broker(backend: &Arc<ScriptedBackend>, yaml: &str) -> McpBrokerFilter
         .discovery
         .as_ref()
         .map(|settings| Discovery::new(settings, None, Some(crate::isolated_subrequest_client(1))));
-    McpBrokerFilter::build(&validated, catalog, &servers, Some(sessions), discovery)
+    *McpBrokerFilter::build(&validated, catalog, &servers, Some(sessions), discovery)
 }
 
 const STATELESS_YAML: &str = r#"
@@ -263,7 +263,7 @@ fn stateless_broker(backend: &Arc<ScriptedBackend>, yaml: &str) -> McpBrokerFilt
         Some(pages),
         Some(crate::isolated_subrequest_client(1)),
     );
-    McpBrokerFilter::build(&validated, catalog, &servers, None, Some(discovery))
+    *McpBrokerFilter::build(&validated, catalog, &servers, None, Some(discovery))
 }
 
 fn request(session: Option<&str>, auth: &str) -> praxis_filter::Request {

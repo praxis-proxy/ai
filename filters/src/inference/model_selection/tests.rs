@@ -61,7 +61,72 @@ async fn auto_route_preserves_model_member_position_during_active_mutation() {
     }
 }
 
+#[tokio::test]
+async fn auto_route_preserves_non_model_tokens_verbatim() {
+    let selector = selector("reasoning-large", None);
+    let filter = filter("mode: auto_route", &selector);
+    let request = make_request(http::Method::POST, "/v1/chat/completions");
+    for (raw, expected) in [
+        (
+            r#" { "m\u006fdel" : "small", "messages": [], "tools": [{"enum":[18446744073709551617,-18446744073709551617,1.23000,1e+30,-0]}], "x":"caf\u00e9", "x":"duplicate" } "#,
+            r#" { "m\u006fdel" : "reasoning-large", "messages": [], "tools": [{"enum":[18446744073709551617,-18446744073709551617,1.23000,1e+30,-0]}], "x":"caf\u00e9", "x":"duplicate" } "#,
+        ),
+        (
+            r#" { "messages": [], "enum": [18446744073709551617,1.23000] } "#,
+            r#" { "messages": [], "enum": [18446744073709551617,1.23000] ,"model":"reasoning-large"} "#,
+        ),
+    ] {
+        let mut ctx = make_filter_context(&request);
+        let mut body = Some(Bytes::from_static(raw.as_bytes()));
+        assert!(matches!(
+            filter.on_request_body(&mut ctx, &mut body, true).await.unwrap(),
+            FilterAction::Continue
+        ));
+        assert_eq!(body.as_deref().unwrap(), expected.as_bytes());
+    }
+}
+
+#[tokio::test]
+async fn non_chat_response_keeps_the_upstream_model_header() {
+    let selector = selector("reasoning-large", None);
+    let filter = filter("mode: auto_route", &selector);
+    let request = make_request(http::Method::GET, "/v1/models");
+    let mut ctx = make_filter_context(&request);
+    let mut body = None;
+    assert!(matches!(
+        filter.on_request_body(&mut ctx, &mut body, true).await.unwrap(),
+        FilterAction::Continue
+    ));
+    let mut response = crate::test_utils::make_response();
+    response
+        .headers
+        .insert("x-gateway-model-name", "upstream-model".parse().unwrap());
+    ctx.response_header = Some(&mut response);
+    assert!(matches!(
+        filter.on_response(&mut ctx).await.unwrap(),
+        FilterAction::Continue
+    ));
+    assert_eq!(
+        ctx.response_header.as_ref().unwrap().headers["x-gateway-model-name"],
+        "upstream-model"
+    );
+    assert!(!ctx.response_headers_modified);
+    assert_eq!(selector.calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn auto_route_inserts_an_escaped_model_into_an_empty_object() {
+    let mut body = Some(Bytes::from_static(b" { } \n"));
+    replace_model(&mut body, r#"large"quoted\model"#, true).unwrap();
+    assert_eq!(
+        body.as_deref().unwrap(),
+        b" { \"model\":\"large\\\"quoted\\\\model\"} \n"
+    );
+}
+
 /// Capture all tracing levels without a formatter's callsite filtering.
+/// Keep another dispatcher alive so parallel callsite registration consults
+/// the capture dispatcher instead of another test thread's default.
 fn capture_log_output(run: impl FnOnce()) -> String {
     use std::fmt::Write as _;
 
@@ -86,9 +151,11 @@ fn capture_log_output(run: impl FnOnce()) -> String {
         }
     }
 
+    let interest_guard = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     let output = Arc::new(std::sync::Mutex::new(String::new()));
     let subscriber = tracing_subscriber::registry().with(Capture(Arc::clone(&output)));
     tracing::subscriber::with_default(subscriber, run);
+    drop(interest_guard);
     std::mem::take(&mut *output.lock().unwrap())
 }
 
@@ -185,6 +252,64 @@ async fn default_preserves_explicit_small_even_for_reasoning_and_ignores_request
 }
 
 #[tokio::test]
+async fn respect_client_forwards_uninterpreted_numeric_extensions() {
+    let selector = selector("reasoning-large", None);
+    let filter = filter("{}", &selector);
+    let request = make_request(http::Method::POST, "/v1/chat/completions");
+    for raw in [
+        r#"{"model":"small","messages":[],"vendor_extension":1e400}"#,
+        r#"{"vendor_extension":[-1e400,18446744073709551617],"m\u006fdel":"small","messages":[]}"#,
+    ] {
+        let mut ctx = make_filter_context(&request);
+        let mut body = Some(Bytes::from_static(raw.as_bytes()));
+        assert!(matches!(
+            filter.on_request_body(&mut ctx, &mut body, true).await.unwrap(),
+            FilterAction::Continue
+        ));
+        assert_eq!(body.as_deref().unwrap(), raw.as_bytes());
+        assert_eq!(ctx.filter_metadata.get(EFFECTIVE_MODEL), Some("small"));
+    }
+    assert_eq!(selector.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn respect_client_rejects_invalid_utf8_in_unrelated_strings() {
+    let selector = selector("reasoning-large", None);
+    let filter = filter("{}", &selector);
+    let request = make_request(http::Method::POST, "/v1/chat/completions");
+    let mut ctx = make_filter_context(&request);
+    let mut body = Some(Bytes::from_static(b"{\"model\":\"small\",\"extension\":\"\xff\"}"));
+    let FilterAction::Reject(rejection) = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap() else {
+        panic!("accepted invalid UTF-8")
+    };
+    assert_eq!(rejection.status, 400);
+    assert_eq!(selector.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn auto_route_keeps_typed_selector_input_range_boundary() {
+    let selector = selector("reasoning-large", None);
+    let filter = filter("mode: auto_route", &selector);
+    let request = make_request(http::Method::POST, "/v1/chat/completions");
+    let mut ctx = make_filter_context(&request);
+    let raw = br#"{"model":"small","messages":[],"extension":1e400}"#;
+    let mut body = Some(Bytes::from_static(raw));
+    let FilterAction::Reject(rejection) = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap() else {
+        panic!("accepted unrepresentable selector input")
+    };
+    assert_eq!(rejection.status, 400);
+    let envelope: Value = serde_json::from_slice(rejection.body.as_deref().unwrap()).unwrap();
+    assert!(
+        envelope["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("automatic model selection")
+    );
+    assert_eq!(body.as_deref(), Some(raw.as_slice()));
+    assert_eq!(selector.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 #[expect(
     clippy::too_many_lines,
     reason = "one complete request per optional client-model variant"
@@ -252,7 +377,24 @@ async fn invalid_requests_fail_before_selection_in_both_modes() {
             r#"{"model":"small","\u006dodel":"large"}"#,
             r#"{"model":""}"#,
             r#"{"model":"   "}"#,
+            r#"{"model":" small"}"#,
+            r#"{"model":"small "}"#,
+            r#"{"model":" small "}"#,
+            r#"{"model":"\tsmall"}"#,
+            r#"{"model":"small\t"}"#,
+            r#"{"model":"\u00a0small"}"#,
+            r#"{"model":"small\u00a0"}"#,
             r#"{"model":"a\nb"}"#,
+            r#"{"model":"sm\tall"}"#,
+            r#"{"model":"sm\u0000all"}"#,
+            r#"{"model":"sm\u007fall"}"#,
+            r#"{"model":"sm\u0085all"}"#,
+            r#"{"model":"publishers/ns/models/café"}"#,
+            r#"{"model":"publishers/ns/models/caf\u00e9"}"#,
+            r#"{"model":"模型"}"#,
+            r#"{"model":"small","extension":1e}"#,
+            r#"{"model":"small","extension":1e400,"model":"small"}"#,
+            r#"{"model":"small","extension":"\q"}"#,
             too_long.as_str(),
         ] {
             let req = make_request(http::Method::POST, "/v1/chat/completions");
@@ -268,6 +410,8 @@ async fn invalid_requests_fail_before_selection_in_both_modes() {
             assert_eq!(envelope["error"]["type"], "invalid_request_error");
             assert_eq!(body, original);
             assert!(ctx.extra_request_headers.is_empty());
+            assert!(ctx.request_headers_to_set.is_empty());
+            assert!(ctx.pre_read_mutations.is_empty());
             assert!(ctx.filter_metadata.get(EFFECTIVE_MODEL).is_none());
         }
         assert_eq!(selector.calls.load(Ordering::SeqCst), 0);
@@ -390,19 +534,47 @@ async fn forwards_degrade_policy_rejection_without_reinterpretation() {
     }
 }
 
+/// Routing identities exclude padding, control characters, and non-ASCII characters.
+const UNSAFE_SELECTOR_MODELS: &[&str] = &[
+    "",
+    " ",
+    "bad\r\nheader",
+    "\0",
+    " small",
+    "small ",
+    " small ",
+    "\tsmall",
+    "small\t",
+    "\u{a0}small",
+    "small\u{a0}",
+    "sm\tall",
+    "sm\0all",
+    "sm\u{7f}all",
+    "sm\u{85}all",
+    "publishers/ns/models/café",
+    "模型",
+    "model-🚀",
+];
+
 #[tokio::test]
 async fn rejects_unsafe_selector_results() {
-    for selected in ["", " ", "bad\r\nheader", "\0"] {
+    for &selected in UNSAFE_SELECTOR_MODELS {
         let selector = selector(selected, None);
         let filter = filter("mode: auto_route", &selector);
         let req = make_request(http::Method::POST, "/v1/chat/completions");
         let mut ctx = make_filter_context(&req);
-        let mut body = Some(Bytes::from_static(br#"{"messages":[]}"#));
+        let raw = br#"{"messages":[]}"#;
+        let mut body = Some(Bytes::from_static(raw));
         let FilterAction::Reject(rejection) = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap() else {
             panic!("accepted unsafe selector result")
         };
         assert_eq!(rejection.status, 503);
+        assert_eq!(body.as_deref(), Some(raw.as_slice()));
+        assert_eq!(selector.calls.load(Ordering::SeqCst), 1);
         assert!(ctx.extra_request_headers.is_empty());
+        assert!(ctx.request_headers_to_set.is_empty());
+        assert!(ctx.pre_read_mutations.is_empty());
+        assert!(ctx.filter_metadata.get(EFFECTIVE_MODEL).is_none());
     }
 }
 
