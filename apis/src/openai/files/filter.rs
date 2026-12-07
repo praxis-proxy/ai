@@ -364,7 +364,7 @@ const fn client_error_code(error: &FileServiceError) -> Option<&'static str> {
     reason = "tests"
 )]
 mod tests {
-    use std::sync::Arc;
+    use std::{sync::Arc, time::Duration};
 
     use http::Method;
     use object_store::memory::InMemory;
