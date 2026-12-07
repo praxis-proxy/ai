@@ -49,7 +49,7 @@ use crate::{
     openai::{
         responses::{
             error::{responses_error_rejection, responses_error_sse_payload},
-            openai_client_tool_compat::{restore_snapshot, restore_snapshot_tools},
+            openai_client_tool_compat::{LossyRestore, restore_snapshot, restore_snapshot_tools},
             state::{ClientToolRestore, EmittedItem, ResponsesState},
         },
         sse::{SseFrame, SseFrameParser, SseParseError, SseParserConfig, responses::ResponsesEvent},
@@ -2930,12 +2930,12 @@ fn restore_terminal_client_tools(state: &mut ResponsesState) -> Result<(), SsePa
                 reason: "terminal response object unavailable for client-tool restore".to_owned(),
             });
         }
-        restore_snapshot(&mut state.response_object, &state.client_tool_lowering).map_err(|item_type| {
-            SseParseError::ClientToolRestore {
+        restore_snapshot(&mut state.response_object, &state.client_tool_lowering).map_err(
+            |failure: LossyRestore| SseParseError::ClientToolRestore {
                 key: "terminal".to_owned(),
-                reason: format!("lossy restore of {item_type}"),
-            }
-        })?;
+                reason: format!("lossy restore of {}", failure.item_type),
+            },
+        )?;
     }
     restore_snapshot_tools(&mut state.response_object, state.client_tool_echo.as_ref());
     Ok(())
