@@ -34,7 +34,7 @@ permissions: {}
 
 jobs:
   assign:
-    uses: praxis-proxy/conventions/.github/workflows/pr-assignees.yaml@4c5423e4197eadfe606d0397bed190e65ad86cf2 # v0.7.0
+    uses: praxis-proxy/conventions/.github/workflows/pr-assignees.yaml@d663aed511df545b9775ae371b1f49523db60ba6 # conventions PR #67
     with:
       auto-assign-maintainer: false
       max-open-prs: 3

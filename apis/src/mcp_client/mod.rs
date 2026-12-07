@@ -59,20 +59,19 @@ pub use self::{
     session::{
         McpInitializeError, McpListingScope, McpSessionCallout, McpSessionClient, McpSessionError, McpSessionInit,
     },
-    streaming_selector::McpStreamingSelectorFilter,
     subrequest_transport::{McpExchangeStage, McpStreamingRequested},
 };
-use self::{session_pool::PooledSession, subrequest_transport::MAX_CONTROL_RESPONSE_BYTES};
+use self::{
+    session_pool::PooledSession, streaming_selector::McpStreamingSelectorFilter,
+    subrequest_transport::MAX_CONTROL_RESPONSE_BYTES,
+};
 #[cfg_attr(
     not(feature = "mcp"),
     expect(unused_imports, reason = "the hosted MCP adapters import the rest of the client")
 )]
 pub(crate) use self::{
     session_pool::{McpPoolKey, McpPoolNamespace, McpSessionPool},
-    subrequest_transport::{
-        McpCallout, bind_mcp_outbound_chain, build_bare_outbound_pipeline, mcp_resolution_policy,
-        transport_signal_error,
-    },
+    subrequest_transport::{McpCallout, build_bare_outbound_pipeline, mcp_resolution_policy, transport_signal_error},
 };
 use crate::StateOwner;
 
@@ -108,8 +107,8 @@ pub(crate) struct McpConnectorContext<'a> {
 pub const MAX_LISTING_RESPONSE_BYTES: usize = 4 * MAX_CONTROL_RESPONSE_BYTES;
 
 /// Per-call ceilings reserved by the Responses request-wide budget before a
-/// budgeted MCP side effect. Budgeted calls use fresh sessions so an older
-/// pooled transport cannot retain a less restrictive response ceiling.
+/// budgeted MCP side effect. Each call installs them on the session it uses,
+/// including a pooled session's open GET stream.
 #[derive(Clone, Copy)]
 pub(crate) struct McpBudgetedCallLimits {
     /// Maximum raw bytes in one JSON-RPC response or SSE operation.
@@ -601,7 +600,7 @@ async fn open_tool_session(
         })
     })?;
     signal_state.finish_exchange(&signal);
-    Ok(PooledSession::new(service, signal_state, max_result_bytes))
+    Ok(PooledSession::new(service, signal_state))
 }
 
 /// Issue one `tools/call` on an already-initialized session without closing it.
@@ -688,10 +687,11 @@ pub(crate) async fn call_tool_with_forwarded_headers(
 }
 
 /// Execute a budgeted call with transport limits reserved by the Responses
-/// owner. The fresh session keeps a pooled transport's older, larger ceilings
-/// from bypassing this request's limit.
+/// owner. A pooled session applies this call's limits, never the ceilings of
+/// the call it was opened for.
 #[expect(clippy::too_many_arguments, reason = "mirrors the unbudgeted MCP call boundary")]
 pub(crate) async fn call_tool_with_forwarded_headers_budgeted(
+    pool: Option<(&McpSessionPool, &McpPoolKey)>,
     server_url: &str,
     headers: Option<&serde_json::Value>,
     authorization: Option<&str>,
@@ -706,7 +706,7 @@ pub(crate) async fn call_tool_with_forwarded_headers_budgeted(
     limits: McpBudgetedCallLimits,
 ) -> Result<rmcp::model::CallToolResult, McpClientError> {
     call_tool_with_limits(
-        None,
+        pool,
         server_url,
         headers,
         authorization,
@@ -724,7 +724,7 @@ pub(crate) async fn call_tool_with_forwarded_headers_budgeted(
 }
 
 /// Execute the common pooled or fresh MCP session path with optional budgeted
-/// transport bounds. Only unbudgeted callers can reuse the session pool.
+/// transport bounds, which each call installs on the session it uses.
 #[expect(
     clippy::too_many_arguments,
     reason = "shared budgeted and unbudgeted MCP call boundary"
@@ -754,16 +754,17 @@ async fn call_tool_with_limits(
 ) -> Result<rmcp::model::CallToolResult, McpClientError> {
     let display_url = parse_display_url(server_url);
     let deadline = tokio::time::Instant::now() + timeout;
+    let limits = subrequest_transport::McpCallLimits::for_tool(max_result_bytes, budgeted_limits);
     // 1. Reuse a warm session for this exact identity, if one exists. A reused session only ever existed after a prior
-    //    clean success. Checkout rejects closed, expired, or limit-mismatched sessions before any request is sent;
-    //    those sessions are explicitly closed in the background so their DELETE cannot consume this call's delivery
-    //    deadline, and a miss safely falls through to a fresh open. Each attempt installs a fresh transport signal so
-    //    an idle GET-stream failure cannot poison this call.
-    if let Some((pool, key)) = pool.filter(|_| budgeted_limits.is_none()) {
-        let checkout = pool.checkout(key, max_result_bytes);
+    //    clean success. Checkout rejects closed or expired sessions before any request is sent; those sessions are
+    //    explicitly closed in the background so their DELETE cannot consume this call's delivery deadline, and a miss
+    //    safely falls through to a fresh open. Each attempt installs a fresh transport signal so an idle GET-stream
+    //    failure cannot poison this call.
+    if let Some((pool, key)) = pool {
+        let checkout = pool.checkout(key);
         session_pool::close_sessions_in_background(checkout.rejected);
         if let Some(session) = checkout.session {
-            let signal = session.begin_call();
+            let signal = session.begin_call(limits);
             let outcome = tokio::time::timeout_at(
                 deadline,
                 invoke_tool(&session, &signal, tool_name, arguments, &display_url),
@@ -772,21 +773,20 @@ async fn call_tool_with_limits(
             session.finish_call(&signal);
             return match outcome {
                 Ok(Ok(result)) => {
-                    let rejected = pool.checkin(key.clone(), session);
-                    session_pool::close_sessions_in_background(rejected);
+                    check_in_session(pool, key, session, budgeted_limits).await;
                     Ok(result)
                 },
                 // A reused session's failure is evicted, never retried: rmcp already transparently reinitializes a 404
                 // `SessionExpired` session, so any error surfaced here is genuine and of unknown delivery — retrying a
                 // timeout or 5xx could execute a non-idempotent tool twice (at-most-once for the reused path).
                 Ok(Err(err)) => {
-                    session.close_before(deadline).await;
+                    close_fresh_session(session, deadline, budgeted_limits).await;
                     Err(err)
                 },
                 Err(_elapsed) => {
                     // Read the signal (an oversized/SSRF exchange surfaced only when the deadline fired) before
                     // closing.
-                    session.close_before(deadline).await;
+                    close_fresh_session(session, deadline, budgeted_limits).await;
                     Err(classify_deadline(&signal, &display_url, timeout))
                 },
             };
@@ -813,7 +813,7 @@ async fn call_tool_with_limits(
         )
         .await?;
         let opened = session.insert(opened);
-        let signal = opened.begin_call();
+        let signal = opened.begin_call(limits);
         call_signal = Some(Arc::clone(&signal));
         invoke_tool(opened, &signal, tool_name, arguments, &display_url).await
     })
@@ -825,11 +825,8 @@ async fn call_tool_with_limits(
 
     match outcome {
         Ok(Ok(result)) => {
-            match (pool.filter(|_| budgeted_limits.is_none()), session.take()) {
-                (Some((pool, key)), Some(session)) => {
-                    let rejected = pool.checkin(key.clone(), session);
-                    session_pool::close_sessions_in_background(rejected);
-                },
+            match (pool, session.take()) {
+                (Some((pool, key)), Some(session)) => check_in_session(pool, key, session, budgeted_limits).await,
                 (None, Some(session)) => close_fresh_session(session, deadline, budgeted_limits).await,
                 (_, None) => {},
             }
@@ -856,6 +853,24 @@ async fn call_tool_with_limits(
                 |signal| classify_deadline(&signal, &display_url, timeout),
             ))
         },
+    }
+}
+
+/// Return a successful call's session to the pool. The pool may turn a
+/// session away when its idle slots are full. A budgeted call's reservation
+/// covers that session's DELETE, so the call waits for the close before it
+/// returns; an unbudgeted call closes it in the background.
+async fn check_in_session(
+    pool: &McpSessionPool,
+    key: &McpPoolKey,
+    session: PooledSession,
+    budgeted_limits: Option<McpBudgetedCallLimits>,
+) {
+    let rejected = pool.checkin(key.clone(), session);
+    if budgeted_limits.is_some() {
+        futures::future::join_all(rejected.into_iter().map(PooledSession::close_budgeted)).await;
+    } else {
+        session_pool::close_sessions_in_background(rejected);
     }
 }
 

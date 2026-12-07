@@ -9,8 +9,8 @@
 
 use praxis_core::config::Config;
 use praxis_test_utils::{
-    Backend, Recording, free_port, http_send, json_post, parse_body, parse_header, parse_status,
-    start_backend_with_shutdown, start_proxy,
+    Backend, Recording, StatefulCapturingBackend, free_port, http_send, json_post, parse_body, parse_header,
+    parse_status, start_backend_with_shutdown, start_proxy,
 };
 
 /// A minimal streaming Anthropic Messages request body shared by the
@@ -591,6 +591,143 @@ fn content_block_array() {
 }
 
 // -----------------------------------------------------------------------------
+// Selected-Cluster Image Policy
+// -----------------------------------------------------------------------------
+
+#[test]
+fn same_provider_clusters_apply_declared_input_modalities() {
+    let chat_response = r#"{"id":"chatcmpl-1","object":"chat.completion","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#;
+    let responses = || vec![(200, chat_response.to_owned()); 4];
+    let vision = StatefulCapturingBackend::new(responses()).start_with_shutdown();
+    let text = StatefulCapturingBackend::new(responses()).start_with_shutdown();
+    let proxy_port = free_port();
+    let config = Config::from_yaml(&image_policy_yaml(proxy_port, vision.port(), text.port())).unwrap();
+    let proxy = start_proxy(&config);
+
+    let image_request = |source: &str| {
+        format!(
+            r#"{{"model":"m","max_tokens":8,"messages":[{{"role":"user","content":[{{"type":"image","source":{source}}},{{"type":"text","text":"Describe it."}}]}}]}}"#
+        )
+    };
+    let tool_result_request = |source: &str| {
+        format!(
+            r#"{{"model":"m","max_tokens":8,"messages":[{{"role":"user","content":"Plot it."}},{{"role":"assistant","content":[{{"type":"tool_use","id":"call_1","name":"plot","input":{{}}}}]}},{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"call_1","content":[{{"type":"image","source":{source}}}]}}]}}]}}"#
+        )
+    };
+    let sources = [
+        (
+            r#"{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo="}"#,
+            "data:image/png;base64,iVBORw0KGgo=",
+        ),
+        (
+            r#"{"type":"url","url":"https://images.example.test/chart.png"}"#,
+            "https://images.example.test/chart.png",
+        ),
+    ];
+
+    for (source, expected_url) in sources {
+        // Same message-image request to each cluster: only the one declaring
+        // `image` receives it.
+        let body = image_request(source);
+        let raw = http_send(
+            proxy.addr(),
+            &anthropic_post_with_header("/v1/messages", &body, "x-backend: vision"),
+        );
+        assert_eq!(parse_status(&raw), 200, "vision cluster should accept {body}");
+        let forwarded: serde_json::Value = serde_json::from_str(
+            &vision
+                .requests()
+                .iter()
+                .rev()
+                .find(|request| request.method == "POST")
+                .expect("vision backend should receive the image request")
+                .body,
+        )
+        .unwrap();
+        let urls: Vec<&str> = forwarded["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|message| message["content"].as_array())
+            .flatten()
+            .filter(|part| part["type"] == "image_url")
+            .filter_map(|part| part["image_url"]["url"].as_str())
+            .collect();
+        assert_eq!(
+            urls,
+            [expected_url],
+            "vision cluster should receive the translated image"
+        );
+
+        let raw = http_send(
+            proxy.addr(),
+            &anthropic_post_with_header("/v1/messages", &body, "x-backend: text"),
+        );
+        assert_eq!(parse_status(&raw), 400, "text cluster must reject {body}");
+        let error: serde_json::Value = serde_json::from_str(&parse_body(&raw)).unwrap();
+        assert_eq!(error["error"]["type"], "invalid_request_error");
+
+        // A tool_result image is rejected for both clusters: a Chat
+        // Completions tool message cannot carry it, so no cluster receives it.
+        let body = tool_result_request(source);
+        for backend in ["vision", "text"] {
+            let raw = http_send(
+                proxy.addr(),
+                &anthropic_post_with_header("/v1/messages", &body, &format!("x-backend: {backend}")),
+            );
+            assert_eq!(
+                parse_status(&raw),
+                400,
+                "{backend} cluster must reject a tool_result image"
+            );
+            let error: serde_json::Value = serde_json::from_str(&parse_body(&raw)).unwrap();
+            assert_eq!(error["error"]["type"], "invalid_request_error");
+            assert!(
+                error["error"]["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("tool_result")),
+                "rejection should name the tool_result part: {error}"
+            );
+        }
+    }
+
+    // Message images reached the vision cluster only; no image request of any
+    // kind reached the text cluster.
+    assert_eq!(
+        vision
+            .requests()
+            .iter()
+            .filter(|request| request.method == "POST")
+            .count(),
+        2,
+        "only the two message-image requests should reach the vision cluster"
+    );
+    assert!(
+        text.requests().iter().all(|request| request.method != "POST"),
+        "no image request may reach the text cluster"
+    );
+
+    // Text requests reach the text cluster through the same pipeline.
+    let raw = http_send(
+        proxy.addr(),
+        &anthropic_post_with_header(
+            "/v1/messages",
+            r#"{"model":"m","max_tokens":8,"messages":[{"role":"user","content":"Hello"}]}"#,
+            "x-backend: text",
+        ),
+    );
+    assert_eq!(parse_status(&raw), 200, "text request should reach the text cluster");
+    assert_eq!(
+        text.requests()
+            .iter()
+            .filter(|request| request.method == "POST")
+            .count(),
+        1,
+        "only the text request should reach the text cluster"
+    );
+}
+
+// -----------------------------------------------------------------------------
 // Error Formatter Integration Tests
 // -----------------------------------------------------------------------------
 
@@ -703,6 +840,53 @@ fn proxy_failure_does_not_format_anthropic_error_for_unclassified_request() {
 // -----------------------------------------------------------------------------
 // Test Utilities
 // -----------------------------------------------------------------------------
+
+/// One pipeline routing by header to two `vllm` clusters that differ only in
+/// their declared input modalities.
+fn image_policy_yaml(proxy_port: u16, vision_port: u16, text_port: u16) -> String {
+    format!(
+        r#"
+listeners:
+  - name: test
+    address: "127.0.0.1:{proxy_port}"
+    filter_chains: [transform]
+
+filter_chains:
+  - name: transform
+    filters:
+      - filter: anthropic_messages_request
+        on_invalid: continue
+      - filter: anthropic_messages_to_chat_completions
+      - filter: router
+        routes:
+          - path_prefix: "/"
+            headers:
+              x-backend: vision
+            cluster: vision
+          - path_prefix: "/"
+            cluster: text
+      - filter: load_balancer
+        clusters:
+          - name: vision
+            http:
+              application_protocol: openai_chat_completions
+              application_provider: vllm
+              input_modalities: [text, image]
+            endpoints:
+              - "127.0.0.1:{vision_port}"
+          - name: text
+            http:
+              application_protocol: openai_chat_completions
+              application_provider: vllm
+              input_modalities: [text]
+            endpoints:
+              - "127.0.0.1:{text_port}"
+
+insecure_options:
+  allow_private_endpoints: true
+"#
+    )
+}
 
 fn error_formatter_yaml(proxy_port: u16, backend_port: u16) -> String {
     format!(
@@ -821,6 +1005,20 @@ fn anthropic_post(path: &str, body: &str) -> String {
          Host: localhost\r\n\
          Content-Type: application/json\r\n\
          anthropic-version: 2023-06-01\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n\
+         {body}",
+        body.len()
+    )
+}
+
+fn anthropic_post_with_header(path: &str, body: &str, header: &str) -> String {
+    format!(
+        "POST {path} HTTP/1.1\r\n\
+         Host: localhost\r\n\
+         Content-Type: application/json\r\n\
+         anthropic-version: 2023-06-01\r\n\
+         {header}\r\n\
          Content-Length: {}\r\n\
          Connection: close\r\n\r\n\
          {body}",

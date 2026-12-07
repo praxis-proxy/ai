@@ -83,6 +83,3 @@ pub use responses::{RehydrateFilter, ResponseStoreFilter};
 pub use vector_stores::routes::{
     VectorStoresOperation, VectorStoresOperationSpec, operation_specs as vector_stores_operation_specs,
 };
-
-#[cfg(feature = "openai-mcp-tools")]
-pub use crate::mcp_client::McpStreamingSelectorFilter;

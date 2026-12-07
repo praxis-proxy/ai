@@ -196,16 +196,7 @@ async fn staged(url: &str) -> Arc<dyn McpExchangeStage> {
 /// An outbound chain whose first filter selects streamed replies, as the
 /// broker's backend selector does.
 fn streaming_pipeline() -> Arc<FilterPipeline> {
-    let mut registry = praxis_filter::FilterRegistry::with_builtins();
-    praxis_filter::register_filters!(
-        @register registry,
-        http "openai_mcp_streaming_selector" => crate::McpStreamingSelectorFilter::from_config
-    );
-    let mut entries: Vec<praxis_filter::FilterEntry> =
-        serde_yaml::from_str("- filter: openai_mcp_streaming_selector\n").unwrap();
-    let mut pipeline = FilterPipeline::build(&mut entries, &registry).unwrap();
-    pipeline.set_allow_private_upstreams(true);
-    Arc::new(pipeline)
+    build_bare_outbound_pipeline(true).unwrap()
 }
 
 fn session_client(max_response_bytes: usize) -> McpSessionClient {
@@ -269,14 +260,18 @@ async fn initialize_with(
     initialize_via(session_client(max_response_bytes), reply, timeout).await
 }
 
-/// A client over a chain that never selects streaming, as when an operator
-/// filter buffers response bodies.
+/// A client over a chain whose operator filter buffers response bodies, so
+/// every reply is read whole.
 fn buffering_client(max_response_bytes: usize) -> McpSessionClient {
-    McpSessionClient::new(
-        build_bare_outbound_pipeline(true).unwrap(),
-        max_response_bytes,
-        Duration::from_secs(5),
+    // `json_body` with a response operation buffers whole response bodies; the
+    // content type keeps it from touching SSE replies.
+    let mut entries: Vec<praxis_filter::FilterEntry> = serde_yaml::from_str(
+        "- filter: json_body\n  content_types: [application/json]\n  response_remove: [/unused]\n",
     )
+    .unwrap();
+    let mut pipeline = FilterPipeline::build(&mut entries, &praxis_filter::FilterRegistry::with_builtins()).unwrap();
+    pipeline.set_allow_private_upstreams(true);
+    McpSessionClient::new(Arc::new(pipeline), max_response_bytes, Duration::from_secs(5))
 }
 
 /// Run `initialize` with `client` against a backend answering with `reply`.
