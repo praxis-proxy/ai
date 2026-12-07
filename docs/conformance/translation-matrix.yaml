@@ -797,8 +797,8 @@ surfaces:
     filters: [openai_chat_completions_to_bedrock_converse]
     clean_rejection_requires: []
     unknown_field_policy: >-
-      Strict hand-written top-level allowlist plus a no-op-default escape
-      hatch. There is no per-message allowlist, unlike the Vertex filter.
+      Strict hand-written top-level allowlist plus a per-message allowlist and
+      the same no-op-default escape hatch at both levels.
     doc_gap: >-
       docs/filters/openai_chat_completions_to_bedrock_converse.md does not
       exist and the filter is absent from docs/filters/reference.md, despite
@@ -806,60 +806,58 @@ surfaces:
     cells:
       text-chat:
         status: translated
-        evidence: apis/src/bedrock/converse/request.rs:391-395
+        evidence: apis/src/bedrock/converse/request.rs:441-452
       system-prompt:
         status: translated
-        evidence: apis/src/bedrock/converse/request.rs:274-312
+        evidence: apis/src/bedrock/converse/request.rs:264-341
       multi-turn:
-        status: dropped
+        status: translated
         note: >-
-          Roles and tool results translate correctly and client tool_call ids
-          round-trip. But with no per-message allowlist, messages[].name,
-          refusal, annotations and the deprecated function_call are never read
-          and silently discarded, and a non-"function" tool_call type is
-          accepted and emitted as a toolUse. An assistant turn with no content
-          gets a synthetic empty-string block.
-        blocker: https://github.com/praxis-proxy/ai/issues/2053
-        evidence: apis/src/bedrock/converse/request.rs:274-325; apis/src/bedrock/converse/request.rs:440-518
+          Per-message fields outside the role allowlist are rejected 400 by
+          name instead of dropped, and a tool_calls[] entry must declare
+          type function. Roles, tool results and client tool_call ids
+          round-trip. An assistant turn with no content gets a synthetic
+          empty-string block, which Converse requires.
+        evidence: apis/src/bedrock/converse/request.rs:281-341; apis/src/bedrock/converse/request.rs:345-379; apis/src/bedrock/converse/request.rs:499-575
       multimodal-image:
         status: rejected
         note: >-
           Rejected 400 — a translator limitation, not a provider one. Bedrock
           Converse supports images natively.
-        evidence: apis/src/bedrock/converse/request.rs:411-413
+        evidence: apis/src/bedrock/converse/request.rs:468-470
       multimodal-audio:
         status: rejected
-        evidence: apis/src/bedrock/converse/request.rs:414-416
+        evidence: apis/src/bedrock/converse/request.rs:472-476
       documents-files:
         status: rejected
-        evidence: apis/src/bedrock/converse/request.rs:414-416
+        evidence: apis/src/bedrock/converse/request.rs:468-476
       function-tools:
         status: translated-lossy
         note: >-
           strict is forwarded as toolSpec.strict, a documented Converse
           ToolSpecification field. Whether the model behind the endpoint
           honours or rejects it is up to Bedrock; no test asserts either.
-        evidence: apis/src/bedrock/converse/request.rs:674-714
+        evidence: apis/src/bedrock/converse/request.rs:739-783
       tool-choice:
         status: translated-lossy
         note: >-
           "none" omits the entire toolConfig, which also drops every tools[]
           definition — the model loses all tool schema awareness instead of
           merely being told not to call.
-        evidence: apis/src/bedrock/converse/request.rs:639-641; apis/src/bedrock/converse/request.rs:747
+        evidence: apis/src/bedrock/converse/request.rs:707-710; apis/src/bedrock/converse/request.rs:811-833
       parallel-tool-calls:
         status: rejected
-        evidence: apis/src/bedrock/converse/request.rs:142-145; apis/src/bedrock/converse/request.rs:218
+        evidence: apis/src/bedrock/converse/request.rs:143-153; apis/src/bedrock/converse/request.rs:225
       hosted-tools:
         status: rejected
-        evidence: apis/src/bedrock/converse/request.rs:674-685
+        evidence: apis/src/bedrock/converse/request.rs:743-754
       structured-output:
         status: rejected
         note: >-
           response_format json_object and json_schema are rejected 400 — a
           translator limitation. Converse supports structured output through
           outputConfig.textFormat.
-        evidence: apis/src/bedrock/converse/request.rs:141-146; apis/src/bedrock/converse/request.rs:217
+        evidence: apis/src/bedrock/converse/request.rs:143-153; apis/src/bedrock/converse/request.rs:224
       streaming:
         status: translated
         evidence: apis/src/bedrock/converse/response.rs:388-421; apis/src/bedrock/converse/response.rs:426-640
@@ -915,19 +913,19 @@ surfaces:
         note: >-
           reasoning_effort (even at OpenAI's default "medium") and
           prompt_cache_key are outside the allowlist and rejected 400.
-        evidence: apis/src/bedrock/converse/request.rs:141-167
+        evidence: apis/src/bedrock/converse/request.rs:143-177
       stop-sequences:
         status: translated
-        evidence: apis/src/bedrock/converse/request.rs:611-625
+        evidence: apis/src/bedrock/converse/request.rs:680-694
       sampling-params:
         status: translated
         note: >-
           temperature, top_p and max_tokens translate with type validation.
           seed, user and top_logprobs are rejected 400.
-        evidence: apis/src/bedrock/converse/request.rs:141-167; apis/src/bedrock/converse/request.rs:211-224; apis/src/bedrock/converse/request.rs:585-609
+        evidence: apis/src/bedrock/converse/request.rs:143-177; apis/src/bedrock/converse/request.rs:218-225; apis/src/bedrock/converse/request.rs:655-678
       logprobs:
         status: rejected
-        evidence: apis/src/bedrock/converse/request.rs:215
+        evidence: apis/src/bedrock/converse/request.rs:222
       state-continuation:
         status: n-a
       unsupported-operations:

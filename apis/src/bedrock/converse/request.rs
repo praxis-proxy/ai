@@ -24,6 +24,11 @@
 //! | `stop`                 | `inferenceConfig.stopSequences`     |
 //! | `stream`               | removed; determines endpoint        |
 //! | `stream_options`       | controls streaming usage output     |
+//!
+//! Fields outside the mapping are rejected with an error naming them rather
+//! than dropped. Per message, that allowlist is `role` and `content`, plus
+//! `tool_calls` on an assistant turn and `tool_call_id` on a tool turn; each
+//! `tool_calls[].type` must be `function`.
 
 use std::sync::LazyLock;
 
@@ -290,6 +295,7 @@ fn translate_messages(obj: &mut Map<String, Value>) -> Result<(Vec<Value>, Vec<V
             continue;
         }
         let role = if is_developer { "developer" } else { "system" };
+        validate_message_fields(msg, role)?;
         let Some(content) = msg.get_mut("content") else {
             return Err(format!("{role} message is missing `content`"));
         };
@@ -300,6 +306,9 @@ fn translate_messages(obj: &mut Map<String, Value>) -> Result<(Vec<Value>, Vec<V
     let mut out = Vec::new();
     for msg in &mut messages {
         let role = msg.get("role").and_then(Value::as_str).unwrap_or_default();
+        if !matches!(role, "system" | "developer") {
+            validate_message_fields(msg, role)?;
+        }
 
         match role {
             "system" | "developer" => {
@@ -328,6 +337,46 @@ fn translate_messages(obj: &mut Map<String, Value>) -> Result<(Vec<Value>, Vec<V
     }
 
     Ok((system_parts, out))
+}
+
+/// Per-role allowlist of the message fields the translator reads.
+///
+/// `None` means the role is unknown; the role dispatch reports it.
+fn message_field_allowlist(role: &str) -> Option<&'static [&'static str]> {
+    match role {
+        "system" | "developer" | "user" => Some(&["role", "content"]),
+        "assistant" => Some(&["role", "content", "tool_calls"]),
+        "tool" => Some(&["role", "content", "tool_call_id"]),
+        _ => None,
+    }
+}
+
+/// Reject per-message fields that the role translation would drop, mirroring
+/// the top-level allowlist.
+///
+/// A `null` value and the empty `annotations` array carry no content, so they
+/// are accepted like the top-level no-op defaults.
+fn validate_message_fields(msg: &Value, role: &str) -> Result<(), String> {
+    let Some((fields, allowlist)) = msg.as_object().zip(message_field_allowlist(role)) else {
+        return Ok(());
+    };
+    if let Some((field, _)) = fields.iter().find(|(field, value)| {
+        !allowlist.contains(&field.as_str()) && !value.is_null() && !is_noop_message_field(field, value)
+    }) {
+        return Err(format!(
+            "`messages[].{field}` on a `{role}` message is not supported by the Bedrock Converse translator. Omit it from the request."
+        ));
+    }
+    Ok(())
+}
+
+/// Return whether an unsupported per-message field carries its documented
+/// no-op default.
+fn is_noop_message_field(field: &str, value: &Value) -> bool {
+    match field {
+        "annotations" => value.as_array().is_some_and(Vec::is_empty),
+        _ => false,
+    }
 }
 
 /// Preserve Bedrock's strict role alternation by combining adjacent messages
@@ -494,6 +543,12 @@ fn translate_assistant_content(msg: &mut Value) -> Result<Vec<Value>, String> {
             let Value::Object(mut tc) = tc else {
                 return Err("tool call is missing `id`".to_owned());
             };
+            if tc.remove("type").as_ref().and_then(Value::as_str) != Some("function") {
+                return Err(
+                    "`messages[].tool_calls[].type` must be `function`. Set it to `function` and remove any other tool-call types from the request."
+                        .to_owned(),
+                );
+            }
             let Some(Value::String(id)) = tc.remove("id") else {
                 return Err("tool call is missing `id`".to_owned());
             };
@@ -1333,6 +1388,123 @@ mod tests {
         .unwrap_err();
         assert!(error.contains("tool content part type"));
     }
+
+    // ── Per-message fields ────────────────────────────────────────────────
+
+    #[test]
+    fn unsupported_message_fields_are_rejected_by_name() {
+        let cases = [
+            (
+                serde_json::json!({"role": "user", "content": "hi", "name": "alice"}),
+                "name",
+            ),
+            (
+                serde_json::json!({"role": "system", "content": "hi", "name": "alice"}),
+                "name",
+            ),
+            (
+                serde_json::json!({"role": "user", "content": "hi", "annotations": [{"type": "url_citation"}]}),
+                "annotations",
+            ),
+            (
+                serde_json::json!({"role": "assistant", "content": "hi", "refusal": "no"}),
+                "refusal",
+            ),
+            (
+                serde_json::json!({"role": "assistant", "content": null,
+                    "function_call": {"name": "f", "arguments": "{}"}}),
+                "function_call",
+            ),
+            (
+                serde_json::json!({"role": "tool", "tool_call_id": "t1", "content": "x", "name": "f"}),
+                "name",
+            ),
+            (
+                serde_json::json!({"role": "user", "content": "hi", "audio": {"id": "a"}}),
+                "audio",
+            ),
+        ];
+
+        for (message, field) in cases {
+            let body = serde_json::json!({"model": "m", "messages": [message]});
+            let error = transform_request(body.to_string().as_bytes()).unwrap_err();
+            assert!(
+                error.contains(&format!("`messages[].{field}`")),
+                "rejection must name `{field}`: {error}"
+            );
+        }
+    }
+
+    #[test]
+    #[expect(clippy::indexing_slicing, reason = "tests index known fixture shapes")]
+    fn null_and_empty_message_defaults_are_accepted() {
+        let body = translate(
+            r#"{"model":"m","messages":[
+                {"role":"user","content":"hi","name":null},
+                {"role":"assistant","content":"hello","refusal":null,"annotations":[],"function_call":null}
+            ]}"#,
+        );
+        let msgs = body["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 2);
+    }
+
+    #[test]
+    fn non_function_tool_call_types_are_rejected() {
+        for tool_type in [Some("custom"), None] {
+            let mut call = serde_json::json!({
+                "id": "t1",
+                "function": {"name": "f", "arguments": "{}"}
+            });
+            if let Some(tool_type) = tool_type {
+                call.as_object_mut()
+                    .unwrap()
+                    .insert("type".to_owned(), serde_json::json!(tool_type));
+            }
+            let body = serde_json::json!({"model": "m", "messages": [
+                {"role": "assistant", "content": null, "tool_calls": [call]}
+            ]});
+            let error = transform_request(body.to_string().as_bytes()).unwrap_err();
+            assert!(
+                error.contains("tool_calls[].type"),
+                "rejection must name the field: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn multi_turn_tool_history_translates_unchanged() {
+        let body = translate(
+            r#"{"model":"m","messages":[
+                {"role":"system","content":"Be brief."},
+                {"role":"user","content":"What is the capital of France?"},
+                {"role":"assistant","content":"Let me check.","refusal":null,"tool_calls":[
+                    {"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{\"q\":\"capital\"}"}}
+                ]},
+                {"role":"tool","tool_call_id":"call_1","content":"Paris"},
+                {"role":"assistant","content":"Paris is the capital of France."}
+            ]}"#,
+        );
+
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "system": [{"text": "Be brief."}],
+                "messages": [
+                    {"role": "user", "content": [{"text": "What is the capital of France?"}]},
+                    {"role": "assistant", "content": [
+                        {"text": "Let me check."},
+                        {"toolUse": {"toolUseId": "call_1", "name": "lookup", "input": {"q": "capital"}}},
+                    ]},
+                    {"role": "user", "content": [
+                        {"toolResult": {"toolUseId": "call_1", "content": [{"text": "Paris"}]}},
+                    ]},
+                    {"role": "assistant", "content": [{"text": "Paris is the capital of France."}]},
+                ]
+            })
+        );
+    }
+
+    // ── Message shape and role merging ────────────────────────────────────
 
     #[test]
     fn malformed_content_and_tool_calls_are_rejected_before_translation() {

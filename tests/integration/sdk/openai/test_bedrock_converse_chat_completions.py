@@ -37,6 +37,33 @@ from openai import BadRequestError, OpenAI
 MODEL = "anthropic.claude-3-haiku-20240307-v1:0"
 CONFIG_PATH = "examples/configs/bedrock/chat-completions-to-converse.yaml"
 
+# Translated shape of the multi-turn tool history in
+# test_multi_turn_tool_history_reaches_bedrock. The backend rejects anything
+# else, so the assertion proves the request translation.
+MULTI_TURN_MESSAGES = [
+    {"role": "user", "content": [{"text": "Which city is the capital of France?"}]},
+    {
+        "role": "assistant",
+        "content": [
+            {"text": "Let me look that up."},
+            {
+                "toolUse": {
+                    "toolUseId": "call_1",
+                    "name": "lookup",
+                    "input": {"field": "capital", "country": "France"},
+                }
+            },
+        ],
+    },
+    {
+        "role": "user",
+        "content": [
+            {"toolResult": {"toolUseId": "call_1", "content": [{"text": "Paris"}]}}
+        ],
+    },
+    {"role": "assistant", "content": [{"text": "Paris is the capital of France."}]},
+]
+
 
 def _free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
@@ -197,7 +224,12 @@ class BedrockSimulatorHandler(BaseHTTPRequestHandler):
         assert self.headers.get("X-Amz-Date")
         assert self.headers.get("X-Amz-Content-Sha256")
         assert "model" not in request
-        assert request["messages"] == [
+        messages = request["messages"]
+        if len(messages) > 1:
+            assert messages == MULTI_TURN_MESSAGES, messages
+            assert request["toolConfig"]["tools"][0]["toolSpec"]["name"] == "lookup"
+            return
+        assert messages == [
             {
                 "role": "user",
                 "content": [{"text": "What is the capital of France?"}],
@@ -287,6 +319,82 @@ def test_image_rejection_explains_how_to_change_the_request(openai_client: OpenA
     assert error["code"] == "invalid_request"
     assert "Remove the image or replace it with a text description" in error["message"]
     assert "ask your platform administrator for an endpoint that supports it" in error["message"]
+
+
+def test_unsupported_message_field_is_rejected_by_name(openai_client: OpenAI) -> None:
+    with pytest.raises(BadRequestError) as raised:
+        openai_client.chat.completions.create(
+            model=MODEL,
+            messages=[{"role": "user", "content": "Hello", "name": "alice"}],
+        )
+
+    assert raised.value.status_code == 400
+    error = raised.value.response.json()["error"]
+    assert error["type"] == "invalid_request_error"
+    assert "`messages[].name`" in error["message"]
+
+
+def test_non_function_tool_call_type_is_rejected(openai_client: OpenAI) -> None:
+    with pytest.raises(BadRequestError) as raised:
+        openai_client.chat.completions.create(
+            model=MODEL,
+            messages=[
+                {"role": "user", "content": "Find a hotel."},
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "type": "custom",
+                            "function": {"name": "lookup", "arguments": "{}"},
+                        }
+                    ],
+                },
+            ],
+        )
+
+    assert raised.value.status_code == 400
+    error = raised.value.response.json()["error"]
+    assert error["type"] == "invalid_request_error"
+    assert "`messages[].tool_calls[].type`" in error["message"]
+
+
+def test_multi_turn_tool_history_reaches_bedrock(openai_client: OpenAI) -> None:
+    response = openai_client.chat.completions.create(
+        model=MODEL,
+        messages=[
+            {"role": "user", "content": "Which city is the capital of France?"},
+            {
+                "role": "assistant",
+                "content": "Let me look that up.",
+                "refusal": None,
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {
+                            "name": "lookup",
+                            "arguments": '{"field": "capital", "country": "France"}',
+                        },
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": "Paris"},
+            {"role": "assistant", "content": "Paris is the capital of France."},
+        ],
+        tools=[
+            {
+                "type": "function",
+                "function": {
+                    "name": "lookup",
+                    "parameters": {"type": "object"},
+                },
+            }
+        ],
+    )
+
+    assert response.choices[0].message.content == "Paris is the capital of France."
 
 
 def test_finite_chat_completion(openai_client: OpenAI) -> None:
