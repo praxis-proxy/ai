@@ -22,7 +22,7 @@ use serde_json::Value;
 use crate::openai::{
     responses::{
         openai_client_tool_compat::{
-            custom_input::CustomInputFormat, custom_public_item_id, decoded_input, restore_custom_like,
+            LossyRestore, custom_input::CustomInputFormat, custom_public_item_id, decoded_input, restore_custom_like,
             restore_shell_call, restore_snapshot, restore_snapshot_tools, restore_tool_search_call,
         },
         state::{ClientToolEcho, ClientToolRestore, LoweredClientTool},
@@ -206,10 +206,10 @@ fn plan_one_event(
     {
         let mut response = response_object.clone();
         restore_snapshot_tools(&mut response, echo);
-        restore_snapshot(&mut response, reverse).map_err(|item_type| {
+        restore_snapshot(&mut response, reverse).map_err(|failure: LossyRestore| {
             client_tool_restore_error(
                 "response-snapshot",
-                &format!("response snapshot contains a lossy lowered {item_type}"),
+                &format!("response snapshot contains a lossy lowered {}", failure.item_type),
             )
         })?;
         return Ok(ClientToolDisposition::RestoreSnapshot { response });
