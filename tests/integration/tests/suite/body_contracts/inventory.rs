@@ -86,10 +86,6 @@ const NON_REQUEST_MUTATORS: &[(&str, &str)] = &[
         "serves a local Models API; does not rewrite the forwarded request body",
     ),
     (
-        "mcp_broker_backend",
-        "selects the staged cluster for broker handshake subrequests",
-    ),
-    (
         "openai_responses_compact",
         "serves a local compaction API; does not rewrite the forwarded request body",
     ),

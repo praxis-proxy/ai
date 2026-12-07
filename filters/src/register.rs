@@ -127,10 +127,8 @@ pub fn build_ai_registry() -> FilterRegistry {
 
 /// Register agentic protocol filters (A2A, MCP).
 ///
-/// `mcp` is chain-binding so the static catalog broker can bind its
-/// `backend_sessions` handshake chain against top-level clusters. The
-/// generated chain starts with `mcp_broker_backend`, which is registered as a
-/// plain filter so the chain can instantiate it.
+/// `mcp` is chain-binding so the broker can resolve its servers' top-level
+/// clusters and bind the outbound chain its backend callouts run through.
 #[expect(clippy::panic, reason = "matches register_filters! macro convention")]
 fn register_agentic_filters(registry: &mut FilterRegistry, subrequest_client: Option<&SubRequestClient>) {
     praxis_filter::register_filters!(
@@ -146,10 +144,6 @@ fn register_agentic_filters(registry: &mut FilterRegistry, subrequest_client: Op
             }),
         )
         .unwrap_or_else(|_| panic!("duplicate filter name: 'mcp'"));
-    praxis_filter::register_filters!(
-        @register registry,
-        http "mcp_broker_backend" => crate::agentic::mcp::McpBrokerBackendSelectorFilter::from_config
-    );
 }
 
 /// Register AWS-specific filters.

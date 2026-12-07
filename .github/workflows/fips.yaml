@@ -36,6 +36,11 @@ on:
     # Weekly runtime proof on the default branch, Monday at 04:53 UTC.
     - cron: "53 4 * * 1"
   workflow_dispatch:
+    inputs:
+      postgres_proof_tag:
+        description: Also run certificate-only PostgreSQL tests against this release tag from main
+        type: string
+        required: false
 
 concurrency:
   # Main pushes can replace pending runs in their group. Give the weekly run its own.
@@ -221,6 +226,26 @@ jobs:
       - uses: ./.github/actions/fips-host
         with:
           run-suites: "true"
+
+      - name: Verify the PostgreSQL boundary at the requested release tag
+        if: github.event_name == 'workflow_dispatch' && inputs.postgres_proof_tag != ''
+        env:
+          RELEASE_TAG: ${{ inputs.postgres_proof_tag }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == refs/heads/main && "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          git fetch --no-tags origin "refs/tags/$RELEASE_TAG"
+          release_sha=$(git rev-parse --verify 'FETCH_HEAD^{commit}')
+          if [[ $(git rev-parse --is-shallow-repository) == true ]]; then
+            git fetch --unshallow --no-tags origin main
+          fi
+          git merge-base --is-ancestor "$release_sha" "$GITHUB_SHA"
+          checkout=$(mktemp -d "$RUNNER_TEMP/postgres-proof.XXXXXX")
+          git worktree add --detach "$checkout" "$release_sha"
+          trap 'git worktree remove --force "$checkout"' EXIT
+          echo "Running PostgreSQL mTLS tests for $RELEASE_TAG at $release_sha with the Makefile from $GITHUB_SHA"
+          make -C "$checkout" -f "$GITHUB_WORKSPACE/Makefile" test-postgres-fips-host \
+            FIPS_TARGET_DIR="$GITHUB_WORKSPACE/target/fips"
 
       - name: Remove the loaded image
         if: always()
