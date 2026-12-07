@@ -17,7 +17,7 @@ use praxis_filter::{
     BodyAccess, BodyMode, FilterAction, FilterError, HttpFilter, HttpFilterContext, parse_filter_config,
 };
 use serde_json::Value;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use self::config::{AnthropicMessagesToChatCompletionsStreamConfig, build_config};
 use crate::{
@@ -638,6 +638,10 @@ fn process_event_block(
 /// Parse a non-sentinel SSE data event as a Chat Completions chunk and
 /// transform it into Anthropic events.
 ///
+/// A chunk carrying a top-level `error` member ends the client-visible stream
+/// with a terminal Anthropic error event, because backends report a failed
+/// generation in-band instead of closing a 200 response.
+///
 /// # Errors
 ///
 /// Returns [`FilterError`] when `data` is not valid JSON, is not a JSON object,
@@ -660,6 +664,10 @@ fn transform_data_event(
         return Err(FilterError::from(
             "anthropic_messages_to_chat_completions_stream: upstream SSE data event is not a JSON object",
         ));
+    }
+    if let Some(error) = chunk.get("error").filter(|error| !error.is_null()) {
+        reject_upstream_error(state, error, output);
+        return Ok(());
     }
     transform_chunk(state, &chunk, output, max_tool_blocks)
 }
@@ -713,6 +721,50 @@ fn transform_chunk(
     }
 
     Ok(())
+}
+
+/// Terminate the stream with the error object the backend sent in place of a
+/// chunk.
+///
+/// The provider message reaches the client, as it does on the non-streaming
+/// path. Only the mapped category is logged, because provider messages echo
+/// request content.
+fn reject_upstream_error(state: &mut StreamState, error: &Value, output: &mut Vec<u8>) {
+    let error_type = upstream_error_type(error);
+    warn!(
+        error_type = error_type.as_str(),
+        "upstream Chat Completions stream sent an error object"
+    );
+    let message = error
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("upstream request failed");
+    let body = crate::anthropic::wire::error_body(error_type, message, None);
+    output.extend_from_slice(b"event: error\ndata: ");
+    output.extend_from_slice(&body);
+    output.extend_from_slice(b"\n\n");
+    mark_stream_failed(state);
+}
+
+/// Map an upstream error object to the nearest pinned Anthropic category.
+///
+/// Backends either name a category in `type` or report the HTTP status in
+/// `code`; anything unrecognized becomes `api_error`.
+fn upstream_error_type(error: &Value) -> crate::anthropic::wire::ErrorType {
+    use crate::anthropic::wire::ErrorType;
+
+    error
+        .get("type")
+        .and_then(Value::as_str)
+        .and_then(ErrorType::parse)
+        .or_else(|| {
+            error
+                .get("code")
+                .and_then(Value::as_u64)
+                .and_then(|code| u16::try_from(code).ok())
+                .map(ErrorType::from_status)
+        })
+        .unwrap_or(ErrorType::Api)
 }
 
 /// Terminate when a valid Chat chunk carries output Anthropic cannot represent.
@@ -1918,6 +1970,98 @@ mod tests {
                 "{description} must suppress events after the terminal error"
             );
         }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers every upstream error shape one stream passes through"
+    )]
+    #[expect(clippy::indexing_slicing, reason = "tests index known fixture shapes")]
+    fn mid_stream_error_object_emits_terminal_error() {
+        for (description, error, expected_type, expected_message) in [
+            (
+                "named anthropic category",
+                r#"{"message":"slow down","type":"rate_limit_error"}"#,
+                "rate_limit_error",
+                "slow down",
+            ),
+            (
+                "status code only",
+                r#"{"message":"bad request","type":"BadRequestError","code":400}"#,
+                "invalid_request_error",
+                "bad request",
+            ),
+            (
+                "unknown category",
+                r#"{"message":"future failure","type":"some_future_error"}"#,
+                "api_error",
+                "future failure",
+            ),
+            ("empty object", "{}", "api_error", "upstream request failed"),
+        ] {
+            let (filter, mut ctx) = make_filter_and_context();
+            let chunk = format!("data: {{\"error\":{error}}}\n\n");
+            let mut body = Some(Bytes::from(chunk));
+            drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+
+            let output = String::from_utf8(body.unwrap().to_vec()).unwrap();
+            let event = event_data(&output, "error");
+            assert_eq!(event["type"], "error", "{description}: {output}");
+            assert_eq!(event["error"]["type"], expected_type, "{description}: {output}");
+            assert_eq!(event["error"]["message"], expected_message, "{description}: {output}");
+            assert!(!output.contains("event: message_start"), "{description}: {output}");
+            assert!(!output.contains("event: message_stop"), "{description}: {output}");
+
+            let mut trailing = Some(Bytes::from_static(
+                b"data: {\"choices\":[{\"delta\":{\"content\":\"late\"}}]}\n\ndata: [DONE]\n\n",
+            ));
+            drop(filter.on_response_body(&mut ctx, &mut trailing, true).unwrap());
+            assert_eq!(
+                trailing,
+                Some(Bytes::new()),
+                "{description} must suppress events after the terminal error"
+            );
+        }
+    }
+
+    #[test]
+    fn mid_stream_error_message_is_not_logged() {
+        let marker = "marker-7f3a-secret-prompt";
+        let chunk = format!("data: {{\"error\":{{\"message\":\"{marker}\",\"type\":\"server_error\"}}}}\n\n");
+        let logs = crate::test_utils::capture_log_output(|| {
+            let (filter, mut ctx) = make_filter_and_context();
+            let mut body = Some(Bytes::from(chunk));
+            drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+            let output = String::from_utf8(body.unwrap().to_vec()).unwrap();
+            assert!(
+                output.contains(marker),
+                "the client still receives the upstream message"
+            );
+        });
+        assert!(
+            logs.contains(r#"error_type="api_error""#),
+            "the mapped category is logged: {logs}"
+        );
+        assert!(!logs.contains(marker), "provider error text must not be logged: {logs}");
+    }
+
+    #[test]
+    fn late_error_object_after_content_terminates_open_message() {
+        let (filter, mut ctx) = make_filter_and_context();
+
+        let content = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"content\":\"partial\"},\"index\":0}]}\n\n";
+        let mut body = Some(Bytes::from_static(content.as_bytes()));
+        drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+        let first = String::from_utf8(body.unwrap().to_vec()).unwrap();
+        assert!(first.contains("message_start"), "{first}");
+
+        let error = "data: {\"error\":{\"message\":\"connection reset\",\"type\":\"server_error\"}}\n\n";
+        let mut body = Some(Bytes::from_static(error.as_bytes()));
+        drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+        let second = String::from_utf8(body.unwrap().to_vec()).unwrap();
+        assert!(second.contains("event: error"), "{second}");
+        assert!(!second.contains("message_stop"), "{second}");
     }
 
     #[test]
