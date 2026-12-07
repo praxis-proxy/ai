@@ -660,10 +660,12 @@ fn current_profile_discovery_runs_on_the_backend_session_endpoint() {
         1,
         "notifications/initialized must reach the replica that minted the session"
     );
-    assert_eq!(
-        owner.session_ids_for("tools/list"),
-        vec![Some("mock-mcp-session-1".to_owned())],
-        "discovery must run in the session on its replica"
+    // `max_age_ms` may expire before the call and refresh discovery, so
+    // allow more than one listing as long as each runs in the session.
+    let listings = owner.session_ids_for("tools/list");
+    assert!(
+        !listings.is_empty() && listings.iter().all(|id| id.as_deref() == Some("mock-mcp-session-1")),
+        "discovery must run in the session on its replica: {listings:?}"
     );
     assert_eq!(
         owner.tool_call_count("radar"),

@@ -223,12 +223,15 @@ agent-loop deadline can shorten it. Each background session termination gets a
 fresh budget of the same length.
 
 A backend session exists only on the endpoint that issued it. The broker
-records the endpoint the handshake's `load_balancer` dialed and pins
-answers to server requests on the `initialize` stream,
-`notifications/initialized`, session `DELETE`, and every forwarded call to it
-through core's `pinned_endpoint_address`. The cluster's TLS and connection
-settings still apply, and on a multi-endpoint cluster each session stays on one
-replica. A `502` from the pinned endpoint drops the mapping and passes
+stages each handshake on the server's cluster with core's `StagedCluster`,
+records the endpoint core dialed, and pins answers to server requests on the
+`initialize` stream, `notifications/initialized`, discovery, and session
+`DELETE` to it. Forwarded calls reach the same endpoint through the main
+chain's `load_balancer` and core's `pinned_endpoint_address`. The cluster's
+TLS and connection settings still apply, and on a multi-endpoint cluster each
+session stays on one replica. Core picks the `initialize` endpoint before
+`outbound_filters` run, so a hash-based cluster can't key that pick on a header
+an outbound filter adds. A `502` from the pinned endpoint drops the mapping and passes
 through. So does a proxy `502` or `504` for a call that got no backend response
 at all (refused connection, reset, TLS failure, or timeout), so the next call
 initializes on a reachable replica. Sessionless backends are not pinned.
