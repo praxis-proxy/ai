@@ -1056,19 +1056,23 @@ fn header_lookup_is_case_insensitive_and_absent_safe() {
 
 #[test]
 fn opencode_lane_is_wired_in_ci() {
-    // A Rust test that early-returns reports as PASSED, so a lane whose gate
-    // variable is never set would be invisibly dead. Assert CI actually sets it.
     let workflow = repo_root().join(".github/workflows/integration.yaml");
     let yaml = std::fs::read_to_string(&workflow).expect("integration workflow should be readable");
-
-    assert!(
-        yaml.contains(OPENCODE_BIN_ENV),
-        "{} must set {OPENCODE_BIN_ENV}, or the OpenCode acceptance lane silently never runs",
-        workflow.display()
-    );
-    assert!(
-        yaml.contains(OPENCODE_PINNED_VERSION),
-        "{} must install the pinned OpenCode version {OPENCODE_PINNED_VERSION}",
-        workflow.display()
+    let job = workflow_job(&yaml, "opencode-cpu");
+    for needle in [
+        OPENCODE_BIN_ENV,
+        OPENCODE_PINNED_VERSION,
+        "--no-run --message-format=json-render-diagnostics",
+        "PRAXIS_OPENCODE_SUITE_BIN",
+        "working-directory: tests/integration",
+        "CARGO_PKG_NAME=praxis-tests-integration",
+        r#""$suite_bin" opencode:: --nocapture"#,
+    ] {
+        assert!(job.contains(needle), "OpenCode CPU job must contain {needle:?}");
+    }
+    assert_eq!(
+        job.matches("cargo test ").count(),
+        1,
+        "OpenCode CPU job must compile once and execute the suite without rebuilding"
     );
 }

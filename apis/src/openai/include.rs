@@ -137,7 +137,14 @@ pub(crate) fn parse_include(query: Option<&str>) -> Result<IncludeFields, String
     Ok(includes)
 }
 
-/// Remove optional fields that were not requested through `include`.
+/// Project `include`-gated fields for a returned item.
+///
+/// Truly optional fields are removed when unrequested. Fields that the
+/// published item schemas still mark required stay present: message
+/// `output_text.logprobs` redacts to an empty array, and code-interpreter
+/// `outputs` redacts to `null` (matching OpenAI's default when the include
+/// is omitted), so default projections stay schema-valid without disclosing
+/// extra content.
 pub(crate) fn project_item(item: &mut Value, includes: IncludeFields) {
     let Some(object) = item.as_object_mut() else {
         return;
@@ -154,7 +161,7 @@ pub(crate) fn project_item(item: &mut Value, includes: IncludeFields) {
             includes.contains(IncludeField::FileSearchCallResults),
         ),
         ProjectionKind::WebSearch => project_web_search_fields(object, includes),
-        ProjectionKind::CodeInterpreter => remove_unless_included(
+        ProjectionKind::CodeInterpreter => redact_null_unless_included(
             object,
             "outputs",
             includes.contains(IncludeField::CodeInterpreterCallOutputs),
@@ -174,7 +181,7 @@ enum ProjectionKind {
     FileSearch,
     /// Web-search call with optional results and sources.
     WebSearch,
-    /// Code-interpreter call with optional outputs.
+    /// Code-interpreter call with include-gated outputs.
     CodeInterpreter,
     /// Computer-call output with an optional image URL.
     ComputerOutput,
@@ -201,6 +208,29 @@ fn projection_kind(object: &Map<String, Value>) -> ProjectionKind {
 fn remove_unless_included(object: &mut Map<String, Value>, field: &str, included: bool) {
     if !included {
         object.remove(field);
+    }
+}
+
+/// Keep a required array field present, but empty, unless it was requested.
+fn redact_array_unless_included(object: &mut Map<String, Value>, field: &str, included: bool) {
+    if !included {
+        overwrite_or_insert(object, field, Value::Array(Vec::new()));
+    }
+}
+
+/// Keep a required nullable field present as JSON null unless it was requested.
+fn redact_null_unless_included(object: &mut Map<String, Value>, field: &str, included: bool) {
+    if !included {
+        overwrite_or_insert(object, field, Value::Null);
+    }
+}
+
+/// Overwrite an existing key in place, or insert when the key is missing.
+fn overwrite_or_insert(object: &mut Map<String, Value>, field: &str, value: Value) {
+    if let Some(slot) = object.get_mut(field) {
+        *slot = value;
+    } else {
+        object.insert(field.to_owned(), value);
     }
 }
 
@@ -236,10 +266,12 @@ fn project_message_fields(object: &mut Map<String, Value>, includes: IncludeFiel
             && !includes.contains(IncludeField::MessageInputImageImageUrl)
         {
             part.remove("image_url");
-        } else if part.get("type").and_then(Value::as_str) == Some("output_text")
-            && !includes.contains(IncludeField::MessageOutputTextLogprobs)
-        {
-            part.remove("logprobs");
+        } else if part.get("type").and_then(Value::as_str) == Some("output_text") {
+            redact_array_unless_included(
+                part,
+                "logprobs",
+                includes.contains(IncludeField::MessageOutputTextLogprobs),
+            );
         }
     }
 }
@@ -357,9 +389,10 @@ mod tests {
             items[2]["action"].get("sources").is_none(),
             "web-search action sources should be omitted"
         );
-        assert!(
-            items[3].get("outputs").is_none(),
-            "code-interpreter outputs should be omitted"
+        assert_eq!(
+            items[3]["outputs"],
+            Value::Null,
+            "code-interpreter outputs should redact to null when withheld"
         );
         assert!(
             items[4]["output"].get("image_url").is_none(),
@@ -369,11 +402,36 @@ mod tests {
             items[5]["content"][0].get("image_url").is_none(),
             "message input-image URLs should be omitted"
         );
-        assert!(
-            items[5]["content"][1].get("logprobs").is_none(),
-            "message output-text log probabilities should be omitted"
+        assert_eq!(
+            items[5]["content"][1]["logprobs"],
+            serde_json::json!([]),
+            "message output-text log probabilities should redact to an empty array"
         );
         assert_eq!(items[5]["content"][2]["text"], "keep me");
+    }
+
+    #[test]
+    fn projection_redacts_required_include_fields_without_removing_keys() {
+        let mut message = serde_json::json!({
+            "type": "message",
+            "content": [{
+                "type": "output_text",
+                "text": "answer",
+                "annotations": [],
+                "logprobs": [{"token": "x", "logprob": -0.1, "top_logprobs": []}]
+            }]
+        });
+        let mut code = serde_json::json!({
+            "type": "code_interpreter_call",
+            "outputs": [{"type": "logs", "logs": "done"}],
+            "status": "completed"
+        });
+
+        project_item(&mut message, IncludeFields::default());
+        project_item(&mut code, IncludeFields::default());
+
+        assert_eq!(message["content"][0]["logprobs"], serde_json::json!([]));
+        assert_eq!(code["outputs"], Value::Null);
     }
 
     #[test]

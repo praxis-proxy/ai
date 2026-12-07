@@ -317,15 +317,7 @@ fn current_profile_pins_backend_session_to_its_endpoint() {
     let replica_a = start_session_backend("get_weather");
     let replica_b = start_session_backend("get_weather");
     let calendar = start_session_backend("create_event");
-    let yaml = session_broker_yaml(&replica_a, &calendar, "").replacen(
-        &format!("endpoints: [\"{}\"]", replica_a.endpoint()),
-        &format!(
-            "endpoints: [\"{}\", \"{}\"]",
-            replica_a.endpoint(),
-            replica_b.endpoint()
-        ),
-        1,
-    );
+    let yaml = with_weather_replicas(&session_broker_yaml(&replica_a, &calendar, ""), &replica_a, &replica_b);
     let proxy = start_proxy(&Config::from_yaml(&yaml).unwrap());
     let gateway = initialize_gateway(proxy.addr());
 
@@ -371,15 +363,7 @@ fn current_profile_unreachable_pinned_replica_reinitializes_on_survivor() {
     let replica_a = start_session_backend("get_weather");
     let replica_b = start_session_backend("get_weather");
     let calendar = start_session_backend("create_event");
-    let yaml = session_broker_yaml(&replica_a, &calendar, "").replacen(
-        &format!("endpoints: [\"{}\"]", replica_a.endpoint()),
-        &format!(
-            "endpoints: [\"{}\", \"{}\"]",
-            replica_a.endpoint(),
-            replica_b.endpoint()
-        ),
-        1,
-    );
+    let yaml = with_weather_replicas(&session_broker_yaml(&replica_a, &calendar, ""), &replica_a, &replica_b);
     let proxy = start_proxy(&Config::from_yaml(&yaml).unwrap());
     let gateway = initialize_gateway(proxy.addr());
 
@@ -502,15 +486,7 @@ fn current_profile_handshake_answers_backend_ping_before_initialize_result() {
     };
     let (replica_a, replica_b) = (ping_backend(), ping_backend());
     let calendar = start_session_backend("create_event");
-    let yaml = session_broker_yaml(&replica_a, &calendar, "").replacen(
-        &format!("endpoints: [\"{}\"]", replica_a.endpoint()),
-        &format!(
-            "endpoints: [\"{}\", \"{}\"]",
-            replica_a.endpoint(),
-            replica_b.endpoint()
-        ),
-        1,
-    );
+    let yaml = with_weather_replicas(&session_broker_yaml(&replica_a, &calendar, ""), &replica_a, &replica_b);
     let proxy = start_proxy(&Config::from_yaml(&yaml).unwrap());
     let gateway = initialize_gateway(proxy.addr());
 
@@ -576,11 +552,11 @@ fn current_profile_handshake_answers_backend_ping_before_initialize_result() {
 
 #[test]
 fn current_profile_handshake_works_through_a_buffering_outbound_filter() {
-    // `json_body` buffers response bodies, so the handshake reply is read
-    // whole instead of streamed.
+    // `json_body` with a response operation buffers response bodies, so the
+    // handshake reply is read whole instead of streamed.
     let weather = start_session_backend("get_weather");
     let calendar = start_session_backend("create_event");
-    let extra = "outbound_filters:\n            - filter: json_body\n              content_types: [application/json]\n              request_extract:\n                - pointer: /method\n                  metadata: mcp.method";
+    let extra = "outbound_filters:\n            - filter: json_body\n              content_types: [application/json]\n              request_extract:\n                - pointer: /method\n                  metadata: mcp.method\n              response_remove: [/unused]";
     let proxy = start_proxy(&Config::from_yaml(&session_broker_yaml(&weather, &calendar, extra)).unwrap());
     let gateway = initialize_gateway(proxy.addr());
 
@@ -655,6 +631,95 @@ fn current_profile_discovery_follows_a_changed_tool_list() {
         weather.method_count("tools/list"),
         2,
         "the refreshed listing is reused while fresh"
+    );
+}
+
+#[test]
+fn current_profile_discovery_runs_on_the_backend_session_endpoint() {
+    // Two replicas behind one cluster, each knowing only the sessions it
+    // minted. Round-robin would move the exchanges after `initialize` to the
+    // other replica, which rejects the unknown session.
+    let replica_a = start_session_backend("radar");
+    let replica_b = start_session_backend("radar");
+    let calendar = start_session_backend("create_event");
+    let yaml = with_weather_replicas(&discovery_broker_yaml(&replica_a, &calendar), &replica_a, &replica_b);
+    let proxy = start_proxy(&Config::from_yaml(&yaml).unwrap());
+    let gateway = initialize_gateway(proxy.addr());
+
+    assert_eq!(
+        listed_tools(proxy.addr(), &gateway),
+        ["weather_radar", "cal_create_event"],
+        "discovery must list the tools of the session's replica"
+    );
+    let raw = http_send(proxy.addr(), &tools_call(&gateway, 3, "weather_radar"));
+    assert_eq!(parse_status(&raw), 200, "a discovered tool is callable: {raw}");
+
+    let (owner, other) = owner_and_other(&replica_a, &replica_b);
+    assert_eq!(
+        owner.method_count("notifications/initialized"),
+        1,
+        "notifications/initialized must reach the replica that minted the session"
+    );
+    // `max_age_ms` may expire before the call and refresh discovery, so
+    // allow more than one listing as long as each runs in the session.
+    let listings = owner.session_ids_for("tools/list");
+    assert!(
+        !listings.is_empty() && listings.iter().all(|id| id.as_deref() == Some("mock-mcp-session-1")),
+        "discovery must run in the session on its replica"
+    );
+    assert_eq!(
+        owner.tool_call_count("radar"),
+        1,
+        "the call must reach the session's replica"
+    );
+    assert_eq!(
+        other.received_requests().len(),
+        0,
+        "nothing may reach the replica without the session"
+    );
+}
+
+#[test]
+fn current_profile_delete_terminates_backend_session_on_its_endpoint() {
+    let replica_a = start_session_backend("get_weather");
+    let replica_b = start_session_backend("get_weather");
+    let calendar = start_session_backend("create_event");
+    let yaml = with_weather_replicas(&session_broker_yaml(&replica_a, &calendar, ""), &replica_a, &replica_b);
+    let proxy = start_proxy(&Config::from_yaml(&yaml).unwrap());
+    let gateway = initialize_gateway(proxy.addr());
+    let raw = http_send(proxy.addr(), &tools_call(&gateway, 1, "weather_get_weather"));
+    assert_eq!(parse_status(&raw), 200, "first call must succeed: {raw}");
+
+    let raw = http_send(
+        proxy.addr(),
+        &format!("DELETE /mcp HTTP/1.1\r\nHost: localhost\r\nMcp-Session-Id: {gateway}\r\nConnection: close\r\n\r\n"),
+    );
+
+    assert_eq!(parse_status(&raw), 204, "gateway DELETE must succeed: {raw}");
+    let (owner, other) = owner_and_other(&replica_a, &replica_b);
+    let deletes: Vec<_> = owner
+        .received_requests()
+        .into_iter()
+        .filter(|r| r.http_method == "DELETE")
+        .collect();
+    assert_eq!(
+        deletes.len(),
+        1,
+        "the DELETE must reach the replica holding the session"
+    );
+    assert_eq!(
+        deletes[0]
+            .headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case("mcp-session-id"))
+            .map(|(_, v)| v.as_str()),
+        Some("mock-mcp-session-1"),
+        "the DELETE must name the backend session"
+    );
+    assert_eq!(
+        other.received_requests().len(),
+        0,
+        "nothing may reach the replica without the session"
     );
 }
 
@@ -856,6 +921,28 @@ fn discovery_broker_yaml(weather: &McpMockServerGuard, calendar: &McpMockServerG
             "            tool_prefix: \"weather_\"\n            tools:\n              - name: get_weather",
             "            tool_prefix: \"weather_\"\n            discover: true",
         )
+}
+
+/// `yaml` with the weather cluster served by two replicas, `a` and `b`.
+fn with_weather_replicas(yaml: &str, a: &McpMockServerGuard, b: &McpMockServerGuard) -> String {
+    yaml.replacen(
+        &format!("endpoints: [\"{}\"]", a.endpoint()),
+        &format!("endpoints: [\"{}\", \"{}\"]", a.endpoint(), b.endpoint()),
+        1,
+    )
+}
+
+/// The replica that minted the only backend session, then the other one.
+fn owner_and_other<'a>(
+    a: &'a McpMockServerGuard,
+    b: &'a McpMockServerGuard,
+) -> (&'a McpMockServerGuard, &'a McpMockServerGuard) {
+    assert_eq!(
+        a.sessions_minted() + b.sessions_minted(),
+        1,
+        "exactly one backend session must exist"
+    );
+    if a.sessions_minted() == 1 { (a, b) } else { (b, a) }
 }
 
 /// The tool names a gateway session's `tools/list` returns.
