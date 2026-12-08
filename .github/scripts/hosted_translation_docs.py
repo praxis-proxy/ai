@@ -95,6 +95,13 @@ output cap per request and SDK retries disabled. JUnit results are in `hosted-an
 A separate invalid-temperature request checks that Anthropic’s validation error
 reaches the OpenAI SDK as HTTP 400. Both streaming cases require a final
 usage-only chunk.
+The [controlled tenant test](../../tests/integration/sdk/openai/test_cloud_gateway_access.py)
+exercises the same route with separate listeners, credential mounts and upstreams.
+Only requests admitted on their tenant's listener reach `/v1/messages`, with the
+translated token limit and the tenant's projected `x-api-key`. See the
+[compatibility guide](openai-anthropic-compatibility.md) for request fields,
+finish reasons, error mapping and token accounting.
+
 During initial testing, Haiku 5.5 emitted a streamed thinking block that
 the Chat Completions translator rejected. This lane qualifies Haiku 4.5.
 """
