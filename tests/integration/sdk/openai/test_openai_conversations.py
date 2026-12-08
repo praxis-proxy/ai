@@ -728,6 +728,7 @@ def test_files_download_streams_binary_for_the_authorized_tenant(files_download_
     metadata = client.files.retrieve("file-download", extra_headers=headers)
     assert metadata.id == "file-download"
     assert metadata.bytes == 4
+    assert metadata.filename == "COM¹.report?.bin"
     with client.files.with_streaming_response.content(
         "file-download", extra_headers=headers
     ) as response:

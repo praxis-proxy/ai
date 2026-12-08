@@ -74,6 +74,7 @@ use crate::{
 /// ```
 #[derive(Default)]
 pub struct OpenaiFilesFilter {
+    /// Injected Files service that enables local downloads.
     service: Option<Arc<dyn FileService>>,
 }
 

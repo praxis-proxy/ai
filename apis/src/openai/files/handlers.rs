@@ -177,8 +177,32 @@ pub(super) fn content_response(download: FileDownload) -> Result<StreamingTermin
     Ok(StreamingTerminalResponse::new(200, Box::new(body)).with_headers(headers))
 }
 
-/// Build an attachment name from the catalog's last path component.
+/// Encode the catalog filename as an attachment header.
 fn attachment_disposition(filename: &str) -> Result<HeaderValue, FilterError> {
+    let clean = sanitize_attachment_filename(filename);
+    let filename = if clean.is_empty() { "download" } else { clean.as_str() };
+
+    // Legacy clients get a quoted ASCII fallback without escapes. Clients
+    // that support filename* get the cleaned name with its Unicode intact.
+    let fallback: String = filename
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, ' ' | '-' | '.' | '_') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let encoded = utf8_percent_encode(filename, FILENAME_ENCODE_SET);
+    HeaderValue::try_from(format!(
+        "attachment; filename=\"{fallback}\"; filename*=UTF-8''{encoded}"
+    ))
+    .map_err(|error| FilterError::from(format!("openai_files: invalid attachment disposition: {error}")))
+}
+
+/// Clean and bound the catalog filename's last path component.
+fn sanitize_attachment_filename(filename: &str) -> String {
     let basename = filename.rsplit(['/', '\\']).next().unwrap_or_default();
     let mut clean = String::new();
     for ch in basename
@@ -199,25 +223,7 @@ fn attachment_disposition(filename: &str) -> Result<HeaderValue, FilterError> {
         // Device names begin with an ASCII letter. Replacing it preserves the extension and byte limit.
         clean.replace_range(..1, "_");
     }
-    let filename = if clean.is_empty() { "download" } else { clean.as_str() };
-
-    // Legacy clients get a quoted ASCII fallback without escapes. Clients
-    // that support filename* get the cleaned name with its Unicode intact.
-    let fallback: String = filename
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() || matches!(ch, ' ' | '-' | '.' | '_') {
-                ch
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let encoded = utf8_percent_encode(filename, FILENAME_ENCODE_SET);
-    HeaderValue::try_from(format!(
-        "attachment; filename=\"{fallback}\"; filename*=UTF-8''{encoded}"
-    ))
-    .map_err(|error| FilterError::from(format!("openai_files: invalid attachment disposition: {error}")))
+    clean
 }
 
 /// Check for a Windows device name, including legacy forms with extensions.
