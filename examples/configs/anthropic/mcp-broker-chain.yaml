@@ -103,8 +103,18 @@ filter_chains:
                           tools:
                             - name: get_weather
                               description: Get the weather for a location
+                              input_schema:
+                                type: object
+                                properties:
+                                  city: {type: string}
+                                required: [city]
                             - name: delete_forecast
                               description: Delete a stored forecast
+                              input_schema:
+                                type: object
+                                properties:
+                                  city: {type: string}
+                                required: [city]
 
                     - filter: load_balancer
                       clusters:

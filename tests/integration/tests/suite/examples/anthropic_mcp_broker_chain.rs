@@ -121,6 +121,14 @@ fn broker_in_connector_chain_serves_session_policy_and_credentials() {
         0,
         "the denied call never reaches the server"
     );
+    assert!(
+        weather
+            .received_requests()
+            .iter()
+            .filter(|r| r.json_rpc_method.as_deref() == Some("tools/call"))
+            .all(|r| r.body.contains(r#""city":"Paris""#)),
+        "the model's arguments reach the server through the broker's schema check"
+    );
     let sessions = weather.session_ids_for("tools/call");
     assert!(
         sessions
@@ -387,14 +395,19 @@ fn example_config(model_port: u16, weather: &McpMockServerGuard) -> praxis_core:
 /// listed, and `delete_forecast` hidden.
 fn discovery_config(model_port: u16, weather: &McpMockServerGuard) -> praxis_core::config::Config {
     example_config_with(model_port, weather, |yaml| {
-        let from = "                          tools:\n\
-                    \x20                           - name: get_weather\n\
-                    \x20                             description: Get the weather for a location\n\
-                    \x20                           - name: delete_forecast\n\
-                    \x20                             description: Delete a stored forecast\n";
-        assert!(yaml.contains(from), "the edit must apply to the example");
+        let start = yaml
+            .find("                          tools:\n")
+            .expect("the example lists static tools");
+        let end = yaml[start..]
+            .find("\n\n")
+            .map_or(yaml.len(), |offset| start + offset + 1);
+        let from = yaml[start..end].to_owned();
+        assert!(
+            from.contains("- name: delete_forecast"),
+            "the edit must cover the whole catalog"
+        );
         yaml.replacen(
-            from,
+            &from,
             "                          discover: true\n\
              \x20                         tool_overrides:\n\
              \x20                           - name: delete_forecast\n\
@@ -452,9 +465,7 @@ fn request_body(stream: bool, toolset: &Value) -> String {
 fn tool_round(id: &str, calls: &[(&str, &str)]) -> String {
     let content: Vec<Value> = calls
         .iter()
-        // The example's static catalog declares no input schema, so a call
-        // takes no arguments.
-        .map(|(call_id, name)| json!({"type": "tool_use", "id": call_id, "name": name, "input": {}}))
+        .map(|(call_id, name)| json!({"type": "tool_use", "id": call_id, "name": name, "input": {"city": "Paris"}}))
         .collect();
     json!({
         "id": id, "type": "message", "role": "assistant", "model": MODEL,
@@ -486,7 +497,7 @@ fn streamed_tool_round(id: &str, call_id: &str, name: &str) -> String {
     [
         json!({"type": "message_start", "message": {"id": id, "type": "message", "role": "assistant", "model": MODEL, "content": [], "stop_reason": null, "stop_sequence": null, "usage": {"input_tokens": 10, "output_tokens": 0}}}),
         json!({"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": call_id, "name": name, "input": {}}}),
-        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": "{}"}}),
+        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": "{\"city\":\"Paris\"}"}}),
         json!({"type": "content_block_stop", "index": 0}),
         json!({"type": "message_delta", "delta": {"stop_reason": "tool_use", "stop_sequence": null}, "usage": {"output_tokens": 5}}),
         json!({"type": "message_stop"}),

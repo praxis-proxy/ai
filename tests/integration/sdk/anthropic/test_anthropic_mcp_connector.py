@@ -800,9 +800,8 @@ class _BrokerModelHandler(BaseHTTPRequestHandler):
             content, stop = [{"type": "text", "text": FINAL_TEXT}], "end_turn"
         else:
             content = [
-                # The example's static catalog declares no input schema, so calls take no arguments.
-                {"type": "tool_use", "id": "toolu_allowed", "name": BROKER_ALLOWED, "input": {}},
-                {"type": "tool_use", "id": "toolu_denied", "name": BROKER_DENIED, "input": {}},
+                {"type": "tool_use", "id": "toolu_allowed", "name": BROKER_ALLOWED, "input": {"city": "Paris"}},
+                {"type": "tool_use", "id": "toolu_denied", "name": BROKER_DENIED, "input": {"city": "Paris"}},
             ]
             stop = "tool_use"
         if request.get("stream"):
@@ -932,14 +931,16 @@ def _assert_broker_round(response, broker_stack):
     assert [block.name for block in uses] == ["weather_get_weather", "weather_delete_forecast"]
     assert all(block.server_name == "tools" for block in uses)
     assert results[0].is_error is False
-    assert results[0].content[0].text == weather_result({})
+    assert results[0].content[0].text == weather_result({"city": "Paris"})
     assert results[1].is_error is True, "policy denies weather_delete_forecast"
     assert response.content[-1].text == FINAL_TEXT
 
     mcp = broker_stack["mcp"]
     assert len(mcp.calls("initialize")) == 1, "only the broker's backend session reaches the server"
     assert mcp.calls("tools/list") == [], "the broker answers the connector's tools/list"
-    assert [call["params"]["name"] for call in mcp.calls("tools/call")] == ["get_weather"]
+    assert [(call["params"]["name"], call["params"]["arguments"]) for call in mcp.calls("tools/call")] == [
+        ("get_weather", {"city": "Paris"})
+    ]
     call_headers = [h for h, r in zip(mcp.headers, mcp.requests) if r.get("method") == "tools/call"]
     assert call_headers[0].get("authorization") == f"Bearer {BROKER_TOKEN}"
     for captured in broker_stack["model"].captured:
