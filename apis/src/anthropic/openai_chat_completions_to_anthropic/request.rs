@@ -106,14 +106,25 @@ pub(crate) fn translate_request(bytes: &[u8], target_model: &str) -> Result<(Vec
     }
     let tools = object.remove("tools");
     let tool_choice = object.remove("tool_choice");
+    let disable_parallel = match object.remove("parallel_tool_calls") {
+        Some(Value::Bool(parallel)) => !parallel,
+        Some(_) => return Err("Chat Completions parallel_tool_calls must be a boolean".to_owned()),
+        None => false,
+    };
     match tools {
         Some(Value::Array(tools)) => {
             let translated = translate_tools(&tools)?;
             if !translated.is_empty() {
                 output.insert("tools".to_owned(), Value::Array(translated));
-                if let Some(choice) = tool_choice.as_ref()
-                    && let Some(choice) = translate_tool_choice(choice)?
-                {
+                let choice = match tool_choice.as_ref() {
+                    Some(value) => Some(translate_tool_choice(value)?),
+                    None if disable_parallel => Some(json!({"type":"auto"})),
+                    None => None,
+                };
+                if let Some(mut choice) = choice {
+                    if disable_parallel && !tool_choice.as_ref().is_some_and(is_tool_choice_none) {
+                        choice["disable_parallel_tool_use"] = Value::Bool(true);
+                    }
                     output.insert("tool_choice".to_owned(), choice);
                 }
             } else if tool_choice.as_ref().is_some_and(|choice| !is_tool_choice_none(choice)) {
@@ -193,11 +204,6 @@ fn validate_ignored_legacy_fields(object: &mut Map<String, Value>) -> Result<(),
         && seed.as_i64().is_none()
     {
         return Err("Chat Completions seed must be an integer".to_owned());
-    }
-    if let Some(parallel) = object.remove("parallel_tool_calls")
-        && !parallel.is_boolean()
-    {
-        return Err("Chat Completions parallel_tool_calls must be a boolean".to_owned());
     }
     Ok(())
 }
@@ -487,12 +493,12 @@ fn translate_tool(value: &Value) -> Result<Value, String> {
 }
 
 /// Convert OpenAI tool selection into the corresponding Anthropic choice.
-fn translate_tool_choice(value: &Value) -> Result<Option<Value>, String> {
+fn translate_tool_choice(value: &Value) -> Result<Value, String> {
     if let Some(choice) = value.as_str() {
         return match choice {
-            "auto" => Ok(Some(json!({"type":"auto"}))),
-            "required" => Ok(Some(json!({"type":"any"}))),
-            "none" => Ok(Some(json!({"type":"none"}))),
+            "auto" => Ok(json!({"type":"auto"})),
+            "required" => Ok(json!({"type":"any"})),
+            "none" => Ok(json!({"type":"none"})),
             other => Err(format!(
                 "unsupported tool_choice value {other:?}. Use `auto`, `none`, `required`, or a named function."
             )),
@@ -511,7 +517,7 @@ fn translate_tool_choice(value: &Value) -> Result<Option<Value>, String> {
                 .and_then(Value::as_str)
                 .filter(|name| !name.is_empty())
                 .ok_or("named tool_choice requires function.name")?;
-            Ok(Some(json!({"type":"tool","name":name})))
+            Ok(json!({"type":"tool","name":name}))
         },
         Some(kind) => Err(format!(
             "unsupported tool_choice type {kind:?}. Use a function object with `function.name`."

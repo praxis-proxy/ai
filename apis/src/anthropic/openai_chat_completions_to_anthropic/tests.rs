@@ -364,6 +364,36 @@ fn rejects_malformed_or_unsupported_images() {
 }
 
 #[test]
+fn parallel_tool_selection_preserves_defaults_without_enabling_tools() {
+    for (fields, expected) in [
+        (json!({"parallel_tool_calls":false}), None),
+        (json!({"tools":[], "parallel_tool_calls":false}), None),
+        (
+            json!({"tools":[], "tool_choice":"none", "parallel_tool_calls":false}),
+            None,
+        ),
+        (json!({"tools":[{"type":"function","function":{"name":"f"}}]}), None),
+        (
+            json!({"tools":[{"type":"function","function":{"name":"f"}}], "parallel_tool_calls":true}),
+            None,
+        ),
+        (
+            json!({"tools":[{"type":"function","function":{"name":"f"}}], "tool_choice":"auto", "parallel_tool_calls":true}),
+            Some(json!({"type":"auto"})),
+        ),
+    ] {
+        let mut input = json!({"model":"m","messages":[{"role":"user","content":"hi"}]});
+        input
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        let (bytes, _) = translate_request(&serde_json::to_vec(&input).unwrap(), "provider-model").unwrap();
+        let translated: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(translated.get("tool_choice"), expected.as_ref());
+    }
+}
+
+#[test]
 fn tool_choice_none_preserves_tools_for_existing_tool_history() {
     let input = br#"{"model":"m","messages":[{"role":"assistant","tool_calls":[{"id":"call-1","type":"function","function":{"name":"f","arguments":"{}"}}]},{"role":"tool","tool_call_id":"call-1","content":"done"},{"role":"user","content":"continue"}],"max_tokens":8,"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object"}}}],"tool_choice":"none"}"#;
     let (bytes, _) = translate_request(input, "provider-model").unwrap();
@@ -617,7 +647,7 @@ async fn openai_candidate_rewrites_only_the_selected_target_model() {
         FilterAction::Continue
     ));
     let original =
-        Bytes::from_static(br#"{"model":"client-model","messages":[{"role":"user","content":"hi"}],"max_tokens":20}"#);
+        Bytes::from_static(br#"{"model":"client-model","messages":[{"role":"user","content":"hi"}],"max_tokens":20,"parallel_tool_calls":false}"#);
     let mut body = Some(original.clone());
     let outcome = filter
         .on_selected_upstream_request_body(&mut ctx, &mut body)

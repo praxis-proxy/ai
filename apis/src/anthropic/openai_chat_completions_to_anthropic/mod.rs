@@ -133,11 +133,10 @@ struct BufferedJsonResponse {
 /// removed; `credential_inject` installs the selected provider credential.
 ///
 /// The compatibility contract defaults an omitted token limit to 4096 and
-/// ignores `user`, `n`, `seed`,
-/// and `parallel_tool_calls` after validating their types. Ignoring `n` does
-/// not produce multiple completions; ignoring `seed` does not make generation
-/// deterministic; and ignoring `parallel_tool_calls` does not constrain the
-/// provider's tool scheduling. Other unsupported fields fail with HTTP 400.
+/// ignores `user`, `n`, and `seed` after validating their types. Anthropic
+/// returns one completion and chooses its own random seed.
+/// With tools, `parallel_tool_calls: false` limits the provider to one tool call per turn.
+/// Other unsupported fields fail with HTTP 400.
 pub struct OpenaiChatCompletionsToAnthropicFilter {
     /// Filter body-processing limits.
     config: OpenaiChatCompletionsToAnthropicConfig,

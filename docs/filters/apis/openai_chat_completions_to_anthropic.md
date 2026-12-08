@@ -17,7 +17,7 @@ Installing this filter enables translation for selected Anthropic providers.
 
 Anthropic candidates have the caller's `authorization` and `x-api-key` removed; `credential_inject` installs the selected provider credential.
 
-The compatibility contract defaults an omitted token limit to 4096 and ignores `user`, `n`, `seed`, and `parallel_tool_calls` after validating their types. Ignoring `n` does not produce multiple completions; ignoring `seed` does not make generation deterministic; and ignoring `parallel_tool_calls` does not constrain the provider's tool scheduling. Other unsupported fields fail with HTTP 400.
+The compatibility contract defaults an omitted token limit to 4096 and ignores `user`, `n`, and `seed` after validating their types. Anthropic returns one completion and chooses its own random seed. With tools, `parallel_tool_calls: false` limits the provider to one tool call per turn. Other unsupported fields fail with HTTP 400.
 
 ## Configuration
 

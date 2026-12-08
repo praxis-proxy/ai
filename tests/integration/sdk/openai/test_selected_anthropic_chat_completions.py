@@ -507,6 +507,33 @@ def test_failover_example_supports_explicit_stream_modes(failover_client: OpenAI
     assert STATE.requests[0][2]["stream"] is stream, "primary must receive the SDK stream selection"
 
 
+@pytest.mark.parametrize(("selection", "expected"), [
+    ({}, {"type": "auto", "disable_parallel_tool_use": True}),
+    ({"tool_choice": "auto"}, {"type": "auto", "disable_parallel_tool_use": True}),
+    ({"tool_choice": "required"}, {"type": "any", "disable_parallel_tool_use": True}),
+    ({"tool_choice": {"type": "function", "function": {"name": "weather"}}},
+     {"type": "tool", "name": "weather", "disable_parallel_tool_use": True}),
+    ({"tool_choice": "none"}, {"type": "none"}),
+])
+def test_sequential_tool_selection(client: OpenAI, selection, expected) -> None:
+    if expected["type"] in ("any", "tool"):
+        content = [{"type": "tool_use", "id": "toolu_1", "name": "weather", "input": {}}]
+        stop_reason = "tool_use"
+    else:
+        content = [{"type": "text", "text": "sunny"}]
+        stop_reason = "end_turn"
+    STATE.script(200, "application/json", _message(content, {"input_tokens": 4, "output_tokens": 2}, stop_reason))
+    client.chat.completions.create(
+        model=MODEL, messages=[{"role": "user", "content": "weather?"}],
+        tools=[{"type": "function", "function": {"name": "weather", "parameters": {"type": "object"}}}],
+        parallel_tool_calls=False, **selection,
+    )
+    path, _headers, body = STATE.requests[-1]
+    assert path == "/v1/messages"
+    assert body["tool_choice"] == expected
+    assert "parallel_tool_calls" not in body
+
+
 def test_tool_call_and_result_round_trip(client: OpenAI) -> None:
     STATE.script(200, "application/json", _message(
         [{"type": "tool_use", "id": "toolu_1", "name": "weather", "input": {"city": "Oslo"}}],
