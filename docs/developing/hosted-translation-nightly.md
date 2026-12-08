@@ -40,6 +40,11 @@ message and the tenant's upstream bearer token. Retry behavior is unqualified.
 
 ## OpenAI Responses to Chat Completions
 
+The [gateway access test](../../tests/integration/sdk/openai/test_cloud_gateway_access.py)
+runs the translation fixture with two tenant listeners and controlled Chat backends.
+It checks that rejected requests reach neither backend and that each admitted
+request carries the translated message and only its tenant's bearer credential.
+
 A separate job builds with `--features openai-responses` and uses the
 [Responses translation fixture](../../tests/integration/fixtures/openai/responses-to-chat-live.yaml).
 It runs the Responses completion and streaming cases from the
