@@ -967,31 +967,34 @@ fn parse_you_results(json: &Value) -> Vec<SearchResult> {
                 .and_then(Value::as_str)
                 .filter(|title| !title.trim().is_empty())
                 .unwrap_or(url);
-            let snippet = result
-                .get("description")
-                .and_then(Value::as_str)
-                .filter(|description| !description.trim().is_empty())
-                .map_or_else(
-                    || {
-                        result
-                            .get("snippets")
-                            .and_then(Value::as_array)
-                            .into_iter()
-                            .flatten()
-                            .filter_map(Value::as_str)
-                            .filter(|snippet| !snippet.trim().is_empty())
-                            .collect::<Vec<_>>()
-                            .join("\n")
-                    },
-                    str::to_owned,
-                );
             Some(SearchResult {
                 title: title.to_owned(),
                 url: url.to_owned(),
-                snippet,
+                snippet: you_result_snippet(result),
             })
         })
         .collect()
+}
+
+fn you_result_snippet(result: &Value) -> String {
+    result
+        .get("description")
+        .and_then(Value::as_str)
+        .filter(|description| !description.trim().is_empty())
+        .map_or_else(
+            || {
+                result
+                    .get("snippets")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .filter(|snippet| !snippet.trim().is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            },
+            str::to_owned,
+        )
 }
 
 // -----------------------------------------------------------------------------
