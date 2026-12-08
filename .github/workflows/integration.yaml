@@ -549,6 +549,9 @@ jobs:
       - name: Run OpenAI Agents SDK Responses compatibility test
         run: uv run tests/integration/sdk/openai/test_openai_agents_sdk.py -s
 
+      - name: Run You.com web-search result preservation E2E tests
+        run: uv run tests/integration/sdk/test_you_web_search.py -s
+
   # Anthropic Python SDK vs Chat Completions translation (local fake backend)
   # ----------------------------------------------------------------------------
 

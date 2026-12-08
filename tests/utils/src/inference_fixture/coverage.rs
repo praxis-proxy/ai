@@ -2186,6 +2186,9 @@ mod tests {
         }
         for feature in &manifest.features {
             let expected_reason = match feature.id.as_str() {
+                "responses.chat.web_search" => Some(
+                    "Replay covers the private Chat tool shape. You.com optional result fields are covered by tests/integration/sdk/test_you_web_search.py through buffered and streaming OpenAI and Anthropic proxy loops; independent search callouts are outside the one-exchange replay model.",
+                ),
                 "responses.native.request" => Some(
                     "Native request ordering also has controlled local Files API and SDK evidence; independent file callouts are outside the one-exchange replay model.",
                 ),

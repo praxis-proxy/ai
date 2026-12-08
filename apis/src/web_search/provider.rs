@@ -953,21 +953,42 @@ fn parse_tavily_results(json: &Value) -> Vec<SearchResult> {
 
 /// Parse You.com Search API results.
 ///
-/// Expected shape: `{ "results": { "web": [ { "title", "url", "description" } ], "news": [...] } }`.
+/// Titles and descriptions are optional. Keep URL-bearing results and fall back
+/// to snippets when the provider has no usable description (issue #2186).
 fn parse_you_results(json: &Value) -> Vec<SearchResult> {
     ["web", "news"]
         .into_iter()
         .filter_map(|section| json.get("results")?.get(section)?.as_array())
         .flatten()
         .filter_map(|result| {
+            let url = result.get("url")?.as_str().filter(|url| !url.trim().is_empty())?;
+            let title = result
+                .get("title")
+                .and_then(Value::as_str)
+                .filter(|title| !title.trim().is_empty())
+                .unwrap_or(url);
+            let snippet = result
+                .get("description")
+                .and_then(Value::as_str)
+                .filter(|description| !description.trim().is_empty())
+                .map_or_else(
+                    || {
+                        result
+                            .get("snippets")
+                            .and_then(Value::as_array)
+                            .into_iter()
+                            .flatten()
+                            .filter_map(Value::as_str)
+                            .filter(|snippet| !snippet.trim().is_empty())
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    },
+                    str::to_owned,
+                );
             Some(SearchResult {
-                title: result.get("title")?.as_str()?.to_owned(),
-                url: result.get("url")?.as_str()?.to_owned(),
-                snippet: result
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned(),
+                title: title.to_owned(),
+                url: url.to_owned(),
+                snippet,
             })
         })
         .collect()
@@ -1263,6 +1284,68 @@ mod tests {
             parse_you_results(&json!({"results": {}})).is_empty(),
             "missing You.com result sections should parse as empty"
         );
+    }
+
+    #[test]
+    fn parse_you_results_preserves_optional_titles_and_snippets() {
+        let results = parse_you_results(&json!({"results": {
+            "web": [
+                {"url": "https://example.org/untitled", "snippets": ["first excerpt", "second excerpt"]},
+                {"title": "Titled", "url": "https://example.org/empty", "description": "", "snippets": ["third excerpt"]},
+                {"title": "Control", "url": "https://example.org/control", "description": "original description", "snippets": ["unused fallback"]}
+            ],
+            "news": [{"url": "https://example.org/news", "snippets": ["news excerpt"]}]
+        }}));
+
+        assert_eq!(results.len(), 4);
+        assert_eq!(results[0].title, "https://example.org/untitled");
+        assert_eq!(results[0].url, "https://example.org/untitled");
+        assert_eq!(results[0].snippet, "first excerpt\nsecond excerpt");
+        assert_eq!(results[1].title, "Titled");
+        assert_eq!(results[1].snippet, "third excerpt");
+        assert_eq!(results[2].snippet, "original description");
+        assert_eq!(results[3].title, "https://example.org/news");
+        assert_eq!(results[3].snippet, "news excerpt");
+    }
+
+    #[test]
+    fn parse_you_results_uses_nonblank_fallbacks() {
+        for title in [Value::Null, json!(""), json!(" \t")] {
+            for description in [Value::Null, json!(""), json!(" \n")] {
+                let results = parse_you_results(&json!({"results": {"web": [{
+                    "url": "https://example.org/fallback",
+                    "title": title,
+                    "description": description,
+                    "snippets": ["", " \t", "first", "second"]
+                }]}}));
+                assert_eq!(results.len(), 1);
+                assert_eq!(results[0].title, "https://example.org/fallback");
+                assert_eq!(results[0].snippet, "first\nsecond");
+            }
+        }
+    }
+
+    #[test]
+    fn parse_you_results_keeps_urls_without_excerpt_text() {
+        for snippets in [Value::Null, json!([]), json!(["", " \t"])] {
+            let results = parse_you_results(&json!({"results": {"web": [{
+                "url": "https://example.org/url-only", "snippets": snippets
+            }]}}));
+            assert_eq!(results.len(), 1);
+            assert_eq!(results[0].snippet, "");
+        }
+        let results = parse_you_results(&json!({"results": {"web": [{"url": "https://example.org/url-only"}]}}));
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].snippet, "");
+    }
+
+    #[test]
+    fn parse_you_results_requires_a_usable_url() {
+        let results = parse_you_results(&json!({"results": {"web": [
+            {"title": "Missing", "snippets": ["no URL"]},
+            {"url": null}, {"url": 42}, {"url": ""}, {"url": " \t"}
+        ]}}));
+        assert!(results.is_empty());
     }
 
     #[test]
