@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["openai==3.49.0", "pytest==8.4.2", "httpx>=0.27,<1"]
+# dependencies = ["openai==3.49.0", "pytest==8.4.2", "httpx>=0.27,<1", "pyyaml>=6"]
 # ///
 """Exercise the cloud routes against controlled tenant-specific upstreams."""
 
@@ -17,6 +17,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import pytest
+import yaml
 
 from test_cloud_chat_completions_live import gateway_config, wait_for_gateway
 
@@ -57,8 +58,13 @@ def capture_upstream(responses=None):
 
 def tenant_config(provider, tenant, port, backend_port):
     standard_embeddings = provider == "standard-embeddings"
-    config = gateway_config("azure-embeddings" if standard_embeddings else provider, "fixture-model", port)
+    if provider == "messages-to-openai":
+        fixture = Path(__file__).resolve().parents[2] / "fixtures/anthropic/messages-to-openai-live.yaml"
+        config = yaml.safe_load(fixture.read_text())
+    else:
+        config = gateway_config("azure-embeddings" if standard_embeddings else provider, "fixture-model", port)
     listener, = config["listeners"]
+    listener["address"] = f"127.0.0.1:{port}"
     listener["name"] = tenant
     listener["filter_chains"] = [tenant]
     chain, = config["filter_chains"]
@@ -88,6 +94,7 @@ def tenant_config(provider, tenant, port, backend_port):
      "/v1/projects/fixture-project/locations/global/publishers/google/models/fixture-model:generateContent"),
     ("azure-embeddings", "/v1/embeddings", "/openai/v1/embeddings"),
     ("standard-embeddings", "/v1/embeddings", "/v1/embeddings"),
+    ("messages-to-openai", "/v1/messages", "/v1/chat/completions"),
 ])
 def test_cloud_route_tenant_admission(tmp_path, monkeypatch, provider, path, upstream_path):
     monkeypatch.setenv("AZURE_OPENAI_RESOURCE", "fixture-resource")
@@ -121,10 +128,14 @@ def test_cloud_route_tenant_admission(tmp_path, monkeypatch, provider, path, ups
         else:
             body["messages"] = [{"role": "user", "content": "hello"}]
 
+        headers = {"api-key": "caller-key"}
+        if provider == "messages-to-openai":
+            headers = {"anthropic-version": "2023-06-01", "x-api-key": "caller-key"}
+            body.update(system="Use a short answer.", max_tokens=16)
+
         for i, (tenant, port, (_, captured)) in enumerate(zip(tenants, ports, upstreams, strict=True)):
             wait_for_gateway(gateway, port)
             url = f"http://127.0.0.1:{port}{path}"
-            headers = {"api-key": "caller-key"}
             for auth in (None, (tenant, "wrong"), (tenants[1 - i], "fixture")):
                 assert client.post(url, json=body, headers=headers, auth=auth).status_code == 401
             assert not captured
@@ -133,11 +144,16 @@ def test_cloud_route_tenant_admission(tmp_path, monkeypatch, provider, path, ups
             assert response.status_code == 429
             (target, upstream_headers, upstream_body), = captured
             assert urlsplit(target).path == upstream_path
-            if provider in {"vertex", "standard-embeddings"}:
+            if provider in {"vertex", "standard-embeddings", "messages-to-openai"}:
                 assert upstream_headers.get_all("Authorization") == [f"Bearer upstream-{tenant}"]
             else:
                 assert upstream_headers.get_all("api-key") == [f"upstream-{tenant}"]
                 assert upstream_headers.get("Authorization") is None
+            if provider == "messages-to-openai":
+                assert upstream_headers.get("x-api-key") is None
+                assert upstream_body["messages"] == [
+                    {"role": "system", "content": body["system"]}, *body["messages"]
+                ]
             if provider == "azure":
                 assert parse_qs(urlsplit(target).query) == {"api-version": ["2024-10-21"]}
             if provider.endswith("embeddings"):
