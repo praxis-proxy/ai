@@ -33,6 +33,13 @@ use crate::{
 /// as `application/octet-stream` from the byte store after a catalog lookup.
 /// Upload requests continue down the pipeline.
 ///
+/// To support transfers up to the Files maximum, set the top-level
+/// `body_limits.max_response_bytes` to at least the maximum file size. Set
+/// `body_limits.max_request_bytes` high enough for the full multipart upload,
+/// including the file, form fields, and multipart overhead. Both limits default
+/// to 10 MiB. If a stored file exceeds the response limit, its download can be
+/// cut off after it starts. See [Praxis body limits](https://praxis.fast/praxis/v0.8.0/operating/configuration/#payload-size-limits).
+///
 /// A delete hides the file at once and marks it for physical deletion. The
 /// background cleanup that removes the bytes is not implemented yet. Only the
 /// delete that hides the file succeeds.
