@@ -65,8 +65,8 @@ use praxis_core::{
     subrequest::{DEPTH_HEADER, SubRequestClient},
 };
 use praxis_filter::{
-    BodyAccess, BodyMode, ChainBindingContext, FilterAction, FilterError, HttpFilter, HttpFilterContext,
-    IterationState, Rejection, SubrequestRuntime, TraceContext,
+    BodyAccess, BodyMode, ChainBindingContext, FilterAction, FilterError, FilterPipeline, HttpFilter,
+    HttpFilterContext, IterationState, Rejection, SubrequestRuntime, TraceContext,
     builtins::http::payload_processing::json_rpc::{
         config::JsonRpcConfig,
         envelope::{JsonRpcEnvelope, JsonRpcIdKind, JsonRpcKind, parse_json_rpc_value},
@@ -348,7 +348,6 @@ impl McpBrokerFilter {
             .unwrap_or_default();
         let servers_cfg = cfg.servers.clone();
         let (validated, catalog) = build_config(cfg)?;
-        let mut pages: Option<Arc<dyn McpToolPages>> = None;
         let backend = match (validated.backend_sessions.as_ref(), handshake_filters) {
             (Some(settings), Some(filters)) => {
                 let Some(binding) = binding else {
@@ -361,8 +360,6 @@ impl McpBrokerFilter {
                     settings.max_response_bytes,
                     settings.handshake_timeout,
                 ));
-                let shared: Arc<dyn McpToolPages> = Arc::<FilteredMcpBackendClient>::clone(&client);
-                pages = Some(shared);
                 Some(BackendSessions::new(
                     client,
                     fallback_client.clone(),
@@ -374,24 +371,28 @@ impl McpBrokerFilter {
         };
         let discovery = match validated.discovery.as_ref() {
             Some(settings) => {
-                let pages = match (pages, settings.stateless.as_ref()) {
-                    (Some(pages), _) => pages,
-                    (None, Some(stateless)) => {
+                // Discovery inside a backend session lists through that
+                // session's client; only the stateless profile binds its own
+                // chain.
+                let stateless_pages = match (backend.is_some(), settings.stateless.as_ref()) {
+                    (true, _) => None,
+                    (false, Some(stateless)) => {
                         let Some(binding) = binding else {
                             return Err("mcp: discover requires chain-binding registration".into());
                         };
                         let (pipeline, clusters) =
                             bind_backend_chain(DISCOVERY_CHAIN_NAME, &servers_cfg, discovery_filters, binding)?;
-                        Arc::new(FilteredMcpBackendClient::new(
+                        let pages: Arc<dyn McpToolPages> = Arc::new(FilteredMcpBackendClient::new(
                             Arc::new(pipeline),
                             clusters,
                             stateless.max_response_bytes,
                             settings.timeout,
-                        ))
+                        ));
+                        Some(pages)
                     },
-                    (None, None) => return Err("mcp: discover requires backend_sessions".into()),
+                    (false, None) => return Err("mcp: discover requires backend_sessions".into()),
                 };
-                Some(Discovery::new(settings, pages, fallback_client))
+                Some(Discovery::new(settings, stateless_pages, fallback_client))
             },
             None => None,
         };
@@ -1124,6 +1125,19 @@ impl HttpFilter for McpBrokerFilter {
         "mcp"
     }
 
+    /// Install server runtime resources (the endpoint health registry and the
+    /// private-upstream posture among them) in the backend session and
+    /// stateless discovery chains, so their exchanges select and dial
+    /// endpoints the way the main proxy path does.
+    fn visit_nested_pipelines(&mut self, visitor: &mut dyn FnMut(&mut FilterPipeline)) {
+        if let Some(backend) = self.backend.as_mut() {
+            backend.visit_nested_pipelines(visitor);
+        }
+        if let Some(discovery) = self.discovery.as_mut() {
+            discovery.visit_nested_pipelines(visitor);
+        }
+    }
+
     fn selects_cluster(&self) -> bool {
         self.protocol_profile == ProtocolProfile::Stateless || self.backend.is_some()
     }
@@ -1302,6 +1316,24 @@ impl BackendSessions {
             store: BackendSessionStore::new(settings.max_sessions, settings.idle_timeout),
             supported_versions,
         })
+    }
+
+    /// The client's `tools/list` pages, for discovery inside a session.
+    fn pages(&self) -> &dyn McpToolPages {
+        &*self.client
+    }
+
+    /// Visit the backend session chain. Discovery inside a session runs
+    /// through it too.
+    fn visit_nested_pipelines(&mut self, visitor: &mut dyn FnMut(&mut FilterPipeline)) {
+        if let Some(client) = Arc::get_mut(&mut self.client) {
+            client.visit_nested_pipelines(visitor);
+        } else {
+            debug_assert!(
+                false,
+                "mcp backend session client must be uniquely owned during configuration"
+            );
+        }
     }
 
     /// Drop the mapping a forwarded call used, if it still holds that session.
@@ -1578,7 +1610,7 @@ fn bind_backend_chain(
     servers: &[McpServerConfig],
     outbound_filters: Vec<FilterEntry>,
     binding: &ChainBindingContext<'_>,
-) -> Result<(praxis_filter::FilterPipeline, BackendClusters), FilterError> {
+) -> Result<(FilterPipeline, BackendClusters), FilterError> {
     if servers.is_empty() {
         return Err("mcp: backend_sessions requires at least one server".into());
     }

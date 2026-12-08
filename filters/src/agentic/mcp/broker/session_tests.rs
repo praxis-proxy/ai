@@ -20,6 +20,7 @@ use super::{
         BackendCallout, BackendInit, BackendTarget, InitializeFailure, IssuedSession, McpBackendClient, McpBackendError,
     },
     config::{McpBrokerConfig, build_config},
+    discovery::{ListingScope, McpToolPages},
 };
 
 // -----------------------------------------------------------------------------
@@ -68,6 +69,20 @@ impl MockBackend {
             .lock()
             .unwrap()
             .push((exchange.to_owned(), target.cluster.to_string(), detail));
+    }
+}
+
+/// Session tests configure no discovery, so no listing is ever requested.
+#[async_trait]
+impl McpToolPages for MockBackend {
+    async fn list_tools_page(
+        &self,
+        _target: BackendTarget<'_>,
+        _scope: ListingScope<'_>,
+        _cursor: Option<String>,
+        _callout: &BackendCallout,
+    ) -> Result<praxis_ai_apis::mcp_session::McpToolPage<serde_json::Value>, McpBackendError> {
+        Err(McpBackendError::Transport)
     }
 }
 
@@ -1808,4 +1823,144 @@ fn server_build_keeps_plain_broker_working() {
         build_server_pipeline(entry, "[]").is_ok(),
         "a broker without backend_sessions needs no top-level clusters"
     );
+}
+
+// -----------------------------------------------------------------------------
+// Backend Chain Runtime Resources
+// -----------------------------------------------------------------------------
+
+/// What one visit saw in a backend chain the broker owns.
+#[derive(Debug, PartialEq, Eq)]
+struct VisitedChain {
+    /// Whether the chain allows private upstreams.
+    allow_private_upstreams: bool,
+    /// Whether the chain carries an endpoint health registry.
+    has_health_registry: bool,
+}
+
+/// Build the broker from `filter_yaml` through a real chain binding against
+/// `clusters_yaml`, install runtime resources the way server finalization
+/// does, and report what each visited chain carries before and after.
+fn visit_backend_chains(filter_yaml: &str, clusters_yaml: &str) -> (Vec<VisitedChain>, Vec<VisitedChain>) {
+    type Seen = (Vec<VisitedChain>, Vec<VisitedChain>);
+    let slot: Arc<Mutex<Option<Seen>>> = Arc::default();
+    let captured = Arc::clone(&slot);
+    let mut registry = praxis_filter::FilterRegistry::with_builtins();
+    registry
+        .register_chain_binding(
+            "mcp_probe",
+            Arc::new(
+                move |config: &serde_yaml::Value, ctx: &praxis_filter::ChainBindingContext<'_>| {
+                    let mut filter = McpBrokerFilter::from_config_with_binding(config, Some(ctx), None)?;
+                    let snapshot = |filter: &mut Box<dyn praxis_filter::HttpFilter>| {
+                        let mut seen = Vec::new();
+                        filter.visit_nested_pipelines(&mut |pipeline| {
+                            seen.push(VisitedChain {
+                                allow_private_upstreams: pipeline.allow_private_upstreams(),
+                                has_health_registry: pipeline.health_registry().is_some(),
+                            });
+                        });
+                        seen
+                    };
+                    let before = snapshot(&mut filter);
+                    let registry: praxis_core::health::HealthRegistry = Arc::default();
+                    filter.visit_nested_pipelines(&mut |pipeline| {
+                        pipeline.set_allow_private_upstreams(true);
+                        pipeline.set_health_registry(Arc::clone(&registry));
+                    });
+                    let after = snapshot(&mut filter);
+                    *captured.lock().unwrap() = Some((before, after));
+                    Ok(filter)
+                },
+            ),
+        )
+        .unwrap();
+    let mut entries: Vec<praxis_core::config::FilterEntry> =
+        serde_yaml::from_str(&filter_yaml.replacen("filter: mcp", "filter: mcp_probe", 1)).unwrap();
+    let clusters: Vec<praxis_core::config::Cluster> = serde_yaml::from_str(clusters_yaml).unwrap();
+    praxis_filter::FilterPipeline::build_with_chains(
+        &mut entries,
+        &registry,
+        &std::collections::HashMap::new(),
+        &praxis_core::config::InsecureOptions::default(),
+        &clusters,
+    )
+    .unwrap();
+    slot.lock().unwrap().take().expect("the broker was built")
+}
+
+/// Both servers' clusters.
+const BOTH_CLUSTERS: &str = r#"
+- name: weather-mcp
+  endpoints: ["127.0.0.1:3001"]
+- name: calendar-mcp
+  endpoints: ["127.0.0.1:3002"]
+"#;
+
+/// A chain carrying both runtime resources after the visit.
+const PROVISIONED: VisitedChain = VisitedChain {
+    allow_private_upstreams: true,
+    has_health_registry: true,
+};
+
+/// A chain as binding leaves it.
+const UNPROVISIONED: VisitedChain = VisitedChain {
+    allow_private_upstreams: false,
+    has_health_registry: false,
+};
+
+#[test]
+fn visit_reaches_the_backend_session_chain() {
+    let (before, after) = visit_backend_chains(&session_broker_entry(), BOTH_CLUSTERS);
+
+    assert_eq!(
+        before,
+        [UNPROVISIONED],
+        "binding leaves the session chain unprovisioned"
+    );
+    assert_eq!(
+        after,
+        [PROVISIONED],
+        "the session chain must carry the health registry and the private-upstream posture"
+    );
+}
+
+#[test]
+fn visit_reaches_the_session_chain_current_discovery_lists_through() {
+    let entry = session_broker_entry().replace("      tools:\n        - name: get_weather\n", "      discover: true\n");
+    assert!(
+        entry.contains("discover: true"),
+        "fixture must enable discovery: {entry}"
+    );
+
+    let (_, after) = visit_backend_chains(&entry, BOTH_CLUSTERS);
+
+    assert_eq!(
+        after,
+        [PROVISIONED],
+        "current-profile discovery shares the one session chain, which must be visited once"
+    );
+}
+
+#[test]
+fn visit_reaches_the_stateless_discovery_chain() {
+    let entry = "- filter: mcp\n  protocol_profile: stateless\n  servers:\n    - name: weather\n      cluster: weather-mcp\n      discover: true\n";
+
+    let (before, after) = visit_backend_chains(entry, BOTH_CLUSTERS);
+
+    assert_eq!(
+        before,
+        [UNPROVISIONED],
+        "binding leaves the discovery chain unprovisioned"
+    );
+    assert_eq!(after, [PROVISIONED], "the stateless discovery chain must be visited");
+}
+
+#[test]
+fn visit_skips_a_broker_without_backend_chains() {
+    let entry = "- filter: mcp\n  servers:\n    - name: a\n      cluster: c\n      tools: [{name: t}]\n";
+
+    let (before, after) = visit_backend_chains(entry, "[]");
+
+    assert!(before.is_empty() && after.is_empty(), "a static broker owns no chain");
 }

@@ -36,14 +36,13 @@ use praxis_ai_apis::mcp_session::{
     MAX_LISTING_RESPONSE_BYTES, McpListingError, McpListingLimits, McpToolPage, paginate_tools,
 };
 use praxis_core::subrequest::SubRequestClient;
+use praxis_filter::FilterPipeline;
 use tracing::{debug, warn};
 
 use super::{
     BackendSessions, BrokerServer,
     backend::{BackendCallout, BackendInit, BackendTarget, McpBackendError},
-    config::{
-        CatalogTool, InvalidToolPolicy, ServerDiscovery, StatelessDiscovery, ValidatedDiscovery, validate_schema_object,
-    },
+    config::{CatalogTool, InvalidToolPolicy, ServerDiscovery, ValidatedDiscovery, validate_schema_object},
     sessions::{BackendSessionKey, CredentialFingerprint, credential_fingerprint},
 };
 
@@ -451,6 +450,10 @@ pub(crate) trait McpToolPages: Send + Sync {
         cursor: Option<String>,
         callout: &BackendCallout,
     ) -> Result<McpToolPage<serde_json::Value>, McpBackendError>;
+
+    /// Visit the outbound chain the pages are fetched through, so server
+    /// runtime resources reach it. Called only during configuration.
+    fn visit_nested_pipelines(&mut self, _visitor: &mut dyn FnMut(&mut FilterPipeline)) {}
 }
 
 /// Fetch a server's complete listing within `limits`.
@@ -624,8 +627,6 @@ pub(crate) struct Discovery {
     cache: DiscoveryCache,
     /// Bounds on one server's listing.
     limits: McpListingLimits,
-    /// Fetches `tools/list` pages.
-    pages: Arc<dyn McpToolPages>,
     /// Per-server settings in configuration order; `None` without discovery.
     servers: Vec<Option<ServerDiscovery>>,
     /// Stateless-profile transport settings.
@@ -634,10 +635,13 @@ pub(crate) struct Discovery {
     timeout: Duration,
 }
 
-/// Stateless-profile discovery transport.
+/// Stateless-profile discovery transport. Current-profile discovery lists
+/// through the backend session runtime's client instead.
 struct StatelessTransport {
     /// Transport used when the request context exposes no shared client.
     fallback_client: Option<SubRequestClient>,
+    /// Fetches `tools/list` pages through the discovery chain.
+    pages: Arc<dyn McpToolPages>,
 }
 
 /// How a request's discovery callout is built.
@@ -700,10 +704,11 @@ pub(crate) struct CallerListings {
 }
 
 impl Discovery {
-    /// Build the runtime from validated settings.
+    /// Build the runtime from validated settings. `stateless_pages` fetches
+    /// stateless-profile listings and is ignored without stateless settings.
     pub(crate) fn new(
         settings: &ValidatedDiscovery,
-        pages: Arc<dyn McpToolPages>,
+        stateless_pages: Option<Arc<dyn McpToolPages>>,
         fallback_client: Option<SubRequestClient>,
     ) -> Self {
         Self {
@@ -712,13 +717,26 @@ impl Discovery {
                 max_tools: settings.max_tools,
                 max_bytes: MAX_LISTING_RESPONSE_BYTES,
             },
-            pages,
             servers: settings.servers.clone(),
             stateless: settings
                 .stateless
                 .as_ref()
-                .map(|_: &StatelessDiscovery| StatelessTransport { fallback_client }),
+                .and(stateless_pages)
+                .map(|pages| StatelessTransport { fallback_client, pages }),
             timeout: settings.timeout,
+        }
+    }
+
+    /// Visit the stateless discovery chain. Current-profile discovery runs
+    /// through the backend session chain, which the backend runtime visits.
+    pub(crate) fn visit_nested_pipelines(&mut self, visitor: &mut dyn FnMut(&mut FilterPipeline)) {
+        let Some(stateless) = self.stateless.as_mut() else {
+            return;
+        };
+        if let Some(pages) = Arc::get_mut(&mut stateless.pages) {
+            pages.visit_nested_pipelines(visitor);
+        } else {
+            debug_assert!(false, "mcp discovery chain must be uniquely owned during configuration");
         }
     }
 
@@ -832,13 +850,17 @@ impl Discovery {
                     key: &key,
                     version,
                 };
-                Box::pin(session.list(&*self.pages, target, &run.callout, self.limits)).await
+                Box::pin(session.list(backend.pages(), target, &run.callout, self.limits)).await
             },
             RunScope::Stateless { version } => {
                 let scope = ListingScope::Stateless {
                     protocol_version: version,
                 };
-                list_server_tools(&*self.pages, target, scope, &run.callout, self.limits).await
+                let stateless = self
+                    .stateless
+                    .as_ref()
+                    .ok_or(DiscoveryError::Backend(McpBackendError::Transport))?;
+                list_server_tools(&*stateless.pages, target, scope, &run.callout, self.limits).await
             },
         }
     }

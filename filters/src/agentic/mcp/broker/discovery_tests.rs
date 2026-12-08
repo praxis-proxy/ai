@@ -237,13 +237,10 @@ fn current_broker(backend: &Arc<ScriptedBackend>, yaml: &str) -> McpBrokerFilter
         validated.supported_versions.clone(),
     )
     .unwrap();
-    let discovery = validated.discovery.as_ref().map(|settings| {
-        Discovery::new(
-            settings,
-            Arc::<ScriptedBackend>::clone(backend),
-            Some(crate::isolated_subrequest_client(1)),
-        )
-    });
+    let discovery = validated
+        .discovery
+        .as_ref()
+        .map(|settings| Discovery::new(settings, None, Some(crate::isolated_subrequest_client(1))));
     McpBrokerFilter::build(&validated, catalog, &servers, Some(sessions), discovery)
 }
 
@@ -260,9 +257,10 @@ fn stateless_broker(backend: &Arc<ScriptedBackend>, yaml: &str) -> McpBrokerFilt
     let cfg: McpBrokerConfig = serde_yaml::from_str(yaml).unwrap();
     let servers = cfg.servers.clone();
     let (validated, catalog) = build_config(cfg).unwrap();
+    let pages: Arc<dyn McpToolPages> = Arc::<ScriptedBackend>::clone(backend);
     let discovery = Discovery::new(
         validated.discovery.as_ref().unwrap(),
-        Arc::<ScriptedBackend>::clone(backend),
+        Some(pages),
         Some(crate::isolated_subrequest_client(1)),
     );
     McpBrokerFilter::build(&validated, catalog, &servers, None, Some(discovery))

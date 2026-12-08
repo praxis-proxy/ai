@@ -191,9 +191,10 @@ impl From<McpSessionError> for McpBackendError {
 ///
 /// Implementations must bound every response they read and keep timeout,
 /// transport, protocol, malformed-reply, and oversized-reply failures
-/// distinct.
+/// distinct. Discovery inside a backend session lists tools through the same
+/// client, so it also fetches `tools/list` pages.
 #[async_trait]
-pub(crate) trait McpBackendClient: Send + Sync {
+pub(crate) trait McpBackendClient: McpToolPages {
     /// Send `initialize` and capture the backend session.
     async fn initialize(
         &self,
@@ -234,10 +235,16 @@ pub(crate) trait McpBackendClient: Send + Sync {
 /// [`McpBackendClient`] backed by [`McpSessionClient`], staging each
 /// exchange at its server's cluster.
 pub(crate) struct FilteredMcpBackendClient {
-    /// Shared MCP session client bound to the broker's outbound chain.
-    client: McpSessionClient,
+    /// The broker's bound outbound chain. Held here, not inside an
+    /// [`McpSessionClient`], so configuration can reach it to install server
+    /// runtime resources.
+    pipeline: Arc<FilterPipeline>,
     /// Clusters the exchanges are staged at.
     clusters: BackendClusters,
+    /// Response ceiling for each exchange.
+    max_response_bytes: usize,
+    /// Per-exchange timeout.
+    step_timeout: Duration,
 }
 
 impl FilteredMcpBackendClient {
@@ -249,9 +256,16 @@ impl FilteredMcpBackendClient {
         step_timeout: Duration,
     ) -> Self {
         Self {
-            client: McpSessionClient::new(pipeline, max_response_bytes, step_timeout),
+            pipeline,
             clusters,
+            max_response_bytes,
+            step_timeout,
         }
+    }
+
+    /// The MCP client one exchange runs through.
+    fn client(&self) -> McpSessionClient {
+        McpSessionClient::new(Arc::clone(&self.pipeline), self.max_response_bytes, self.step_timeout)
     }
 
     /// Stage an exchange at `target`'s cluster, pinned to `endpoint` when a
@@ -279,7 +293,7 @@ impl McpBackendClient for FilteredMcpBackendClient {
         // Unpinned: the cluster's strategy picks the endpoint, and the stage
         // records it so later exchanges reach the session's endpoint.
         let stage = Arc::new(self.stage(target, None)?);
-        let init = Box::pin(self.client.initialize(
+        let init = Box::pin(self.client().initialize(
             target.path,
             Arc::<ClusterStage>::clone(&stage),
             callout,
@@ -308,7 +322,7 @@ impl McpBackendClient for FilteredMcpBackendClient {
     ) -> Result<(), McpBackendError> {
         let stage = Arc::new(self.stage(target, session.endpoint.clone())?);
         Box::pin(
-            self.client
+            self.client()
                 .send_initialized(target.path, stage, callout, &session_init(session)),
         )
         .await
@@ -323,7 +337,7 @@ impl McpBackendClient for FilteredMcpBackendClient {
     ) -> Result<(), McpBackendError> {
         let stage = Arc::new(self.stage(target, session.endpoint.clone())?);
         Box::pin(
-            self.client
+            self.client()
                 .terminate(target.path, stage, callout, &session_init(session)),
         )
         .await
@@ -338,7 +352,7 @@ impl McpBackendClient for FilteredMcpBackendClient {
     ) -> Result<(), McpBackendError> {
         let stage = Arc::new(self.stage(target, session.endpoint.clone())?);
         Box::pin(
-            self.client
+            self.client()
                 .terminate_issued(target.path, stage, callout, &session.session_id),
         )
         .await
@@ -361,14 +375,14 @@ impl McpToolPages for FilteredMcpBackendClient {
                 let stage = Arc::new(self.stage(target, session.endpoint.clone())?);
                 let init = session_init(session);
                 Box::pin(
-                    self.client
+                    self.client()
                         .list_tools(target.path, stage, callout, McpListingScope::Session(&init), cursor),
                 )
                 .await
             },
             ListingScope::Stateless { protocol_version } => {
                 let stage = Arc::new(self.stage(target, None)?);
-                Box::pin(self.client.list_tools(
+                Box::pin(self.client().list_tools(
                     target.path,
                     stage,
                     callout,
@@ -379,6 +393,16 @@ impl McpToolPages for FilteredMcpBackendClient {
             },
         };
         page.map_err(McpBackendError::from)
+    }
+
+    fn visit_nested_pipelines(&mut self, visitor: &mut dyn FnMut(&mut FilterPipeline)) {
+        // Configuration owns the chain uniquely until the filter is installed;
+        // a shared handle would mean an exchange started before finalization.
+        if let Some(pipeline) = Arc::get_mut(&mut self.pipeline) {
+            visitor(pipeline);
+        } else {
+            debug_assert!(false, "mcp backend chain must be uniquely owned during configuration");
+        }
     }
 }
 
