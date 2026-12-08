@@ -60,11 +60,12 @@ def capture_upstream(responses=None):
             thread.join()
 
 
-def tenant_config(provider, tenant, port, backend_port):
+def tenant_config(provider, tenant, port, backend_port, tmp_path):
     standard_embeddings = provider == "standard-embeddings"
     fixture_names = {
         "messages-to-openai": "anthropic/messages-to-openai-live.yaml",
         "bedrock": "bedrock/runtime-chat-live.yaml",
+        "chat-to-anthropic": "anthropic/chat-to-anthropic-live.yaml",
     }
     if provider in fixture_names:
         fixture = Path(__file__).resolve().parents[2] / "fixtures" / fixture_names[provider]
@@ -91,6 +92,14 @@ def tenant_config(provider, tenant, port, backend_port):
     balancer = by_name["load_balancer"]
     cluster, = balancer["clusters"]
     balancer["clusters"] = [{"name": cluster["name"], "endpoints": [f"127.0.0.1:{backend_port}"]}]
+    if provider == "chat-to-anthropic":
+        mount = tmp_path / tenant
+        key = mount / "grid-fixture/anthropic-fixture-secret/api-key"
+        key.parent.mkdir(parents=True)
+        key.write_text(f"upstream-{tenant}")
+        by_name["credential_inject"]["projected_credential_mount_base"] = str(mount)
+        return config
+
     if provider == "bedrock":
         signer = by_name["aws_sigv4_sign"]
         for field in ("access_key_env_var", "secret_key_env_var", "session_token_env_var"):
@@ -133,6 +142,7 @@ def assert_bedrock_signature(tenant, path, headers, body):
     ("standard-embeddings", "/v1/embeddings", "/v1/embeddings"),
     ("messages-to-openai", "/v1/messages", "/v1/chat/completions"),
     ("bedrock", "/v1/chat/completions", "/openai/v1/chat/completions"),
+    ("chat-to-anthropic", "/v1/chat/completions", "/v1/messages"),
 ])
 def test_cloud_route_tenant_admission(tmp_path, monkeypatch, provider, path, upstream_path):
     monkeypatch.setenv("AZURE_OPENAI_RESOURCE", "fixture-resource")
@@ -153,7 +163,7 @@ def test_cloud_route_tenant_admission(tmp_path, monkeypatch, provider, path, ups
                 monkeypatch.setenv(f"TEST_{tenant.upper()}_AWS_ACCESS_KEY_ID", f"access-{tenant}")
                 monkeypatch.setenv(f"TEST_{tenant.upper()}_AWS_SECRET_ACCESS_KEY", f"secret-{tenant}")
                 monkeypatch.setenv(f"TEST_{tenant.upper()}_AWS_SESSION_TOKEN", f"token-{tenant}")
-            tenant_route = tenant_config(provider, tenant, port, upstream_port)
+            tenant_route = tenant_config(provider, tenant, port, upstream_port, tmp_path)
             for field in ("listeners", "filter_chains"):
                 config[field].extend(tenant_route[field])
 
@@ -173,6 +183,9 @@ def test_cloud_route_tenant_admission(tmp_path, monkeypatch, provider, path, ups
         headers = {"api-key": "caller-key"}
         if provider == "bedrock":
             headers = {}
+        elif provider == "chat-to-anthropic":
+            headers = {"x-api-key": "caller-key"}
+            body.update(model="claude-haiku-4-5-20251001", max_completion_tokens=16)
         elif provider == "messages-to-openai":
             headers = {"anthropic-version": "2023-06-01", "x-api-key": "caller-key"}
             body.update(system="Use a short answer.", max_tokens=16)
@@ -191,6 +204,14 @@ def test_cloud_route_tenant_admission(tmp_path, monkeypatch, provider, path, ups
             if provider == "bedrock":
                 assert json.loads(upstream_body) == body
                 assert_bedrock_signature(tenant, target, upstream_headers, upstream_body)
+            elif provider == "chat-to-anthropic":
+                assert upstream_headers.get_all("x-api-key") == [f"upstream-{tenant}"]
+                assert upstream_headers.get("Authorization") is None
+                assert upstream_headers["anthropic-version"] == "2023-06-01"
+                translated = json.loads(upstream_body)
+                assert translated["model"] == body["model"]
+                assert translated["max_tokens"] == body["max_completion_tokens"]
+                assert "max_completion_tokens" not in translated
             elif provider in {"vertex", "standard-embeddings", "messages-to-openai"}:
                 assert upstream_headers.get_all("Authorization") == [f"Bearer upstream-{tenant}"]
             else:
@@ -228,7 +249,7 @@ def test_embeddings_preserves_provider_errors(tmp_path, monkeypatch, azure):
             listener.bind(("127.0.0.1", 0))
             port = listener.getsockname()[1]
         provider = "azure-embeddings" if azure else "standard-embeddings"
-        config = tenant_config(provider, "alpha", port, upstream_port)
+        config = tenant_config(provider, "alpha", port, upstream_port, tmp_path)
         config["insecure_options"] = {"allow_private_endpoints": True}
         config_file = tmp_path / "gateway.json"
         config_file.write_text(json.dumps(config))
