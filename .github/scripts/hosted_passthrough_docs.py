@@ -75,8 +75,16 @@ qualification records this lane when it finds a run for the exact release
 commit. A release with no matching run shows `not_run`. Update the pinned
 model snapshot in the SDK suite when OpenAI retires it.
 
-The OpenAI tests forward the caller's provider key. Gateway authorization,
-tenant isolation, credential injection, and retries are outside the OpenAI suite.
+The live Chat Completions route forwards the caller's bearer key and request body
+to OpenAI. OpenAI validates request parameters. The suite exercises
+`max_completion_tokens`, `stream_options.include_usage`, `tools`, and `tool_choice`.
+An unknown model reaches the SDK as HTTP 404 with code `model_not_found`.
+SDK retries are disabled and the gateway fixture has no retry policy.
+
+The [tenant access test](../../tests/integration/tests/suite/examples/credential_injection.rs)
+uses two listeners and a controlled upstream. Each listener returns HTTP 401 for
+missing, invalid, or other-tenant credentials. For an admitted request, the
+upstream receives only that tenant's bearer credential in `Authorization`.
 
 ## Bedrock Runtime
 
