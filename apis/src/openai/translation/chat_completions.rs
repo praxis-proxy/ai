@@ -2138,7 +2138,17 @@ fn metadata_value(context: &ResponseContext<'_>) -> Value {
 
 /// Build the `text` response field.
 fn text_value(context: &ResponseContext<'_>) -> Value {
-    context.text.cloned().unwrap_or_else(default_text_config)
+    let mut text = context
+        .text
+        .filter(|text| !text.is_null())
+        .cloned()
+        .unwrap_or_else(default_text_config);
+    if let Some(config) = text.as_object_mut()
+        && config.get("format").is_none_or(Value::is_null)
+    {
+        config.insert("format".to_owned(), json!({"type": DEFAULT_TEXT_FORMAT}));
+    }
+    text
 }
 
 /// Normalize echoed request tools to the Responses response-side tool schema.

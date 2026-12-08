@@ -1489,6 +1489,62 @@ mod tests {
     }
 
     #[test]
+    fn chat_response_text_materializes_defaults_and_preserves_explicit_formats() {
+        let default = json!({"format": {"type": "text"}});
+        let explicit_schema = json!({
+            "format": {
+                "type": "json_schema",
+                "name": "answer",
+                "description": "An answer",
+                "strict": true,
+                "schema": {"type": "object", "properties": {"answer": {"type": "string"}}}
+            },
+            "verbosity": "high"
+        });
+        let cases = [
+            (None, default.clone()),
+            (Some(Value::Null), default.clone()),
+            (Some(json!({})), default.clone()),
+            (Some(json!({"format": null})), default),
+            (
+                Some(json!({"verbosity": "low"})),
+                json!({"format": {"type": "text"}, "verbosity": "low"}),
+            ),
+            (
+                Some(json!({"format": null, "verbosity": "medium"})),
+                json!({"format": {"type": "text"}, "verbosity": "medium"}),
+            ),
+            (
+                Some(json!({"format": {"type": "text"}, "verbosity": "high"})),
+                json!({"format": {"type": "text"}, "verbosity": "high"}),
+            ),
+            (
+                Some(json!({"format": {"type": "json_object"}, "verbosity": "low"})),
+                json!({"format": {"type": "json_object"}, "verbosity": "low"}),
+            ),
+            (Some(explicit_schema.clone()), explicit_schema),
+        ];
+        let fixture = chat_completion_response_fixture();
+        let completion = &fixture["response"];
+        for (text, expected) in cases {
+            let mut request = json!({"model": "gpt-4o-mini", "input": "hello"});
+            if let Some(text) = text {
+                request["text"] = text;
+            }
+            let context =
+                super::chat_completions::ResponseContext::from_responses_request(&request, "resp_text".to_owned(), 7);
+            let finite = super::chat_completions::chat_response_to_response_resource(completion, &context).unwrap();
+            let in_progress = super::chat_completions::in_progress_response_resource(&context).unwrap();
+
+            assert_eq!(finite["text"], expected, "finite response for {request}");
+            assert_eq!(
+                in_progress["text"], expected,
+                "streaming lifecycle response for {request}"
+            );
+        }
+    }
+
+    #[test]
     fn chat_tool_calls_and_content_filter_map_to_responses_items() {
         let tool_response = json!({
             "id": "chatcmpl-tool",

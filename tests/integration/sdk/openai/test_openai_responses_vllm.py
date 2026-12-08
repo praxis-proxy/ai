@@ -6277,6 +6277,98 @@ class TestResponsesToChatCompletionsVLLM:
         }, "prompt_cache_options must reach the Chat backend"
         assert chat["verbosity"] == "high", "text.verbosity must map to Chat verbosity"
 
+    @pytest.mark.parametrize("stream", [False, True], ids=["finite", "streaming"])
+    @pytest.mark.parametrize(
+        "options, expected_text",
+        [
+            pytest.param({}, {"format": {"type": "text"}}, id="omitted"),
+            pytest.param({"text": None}, {"format": {"type": "text"}}, id="null-text"),
+            pytest.param({"text": {}}, {"format": {"type": "text"}}, id="empty-text"),
+            *[
+                pytest.param(
+                    {"text": {"verbosity": verbosity}},
+                    {"format": {"type": "text"}, "verbosity": verbosity},
+                    id=f"verbosity-{verbosity}",
+                )
+                for verbosity in ("low", "medium", "high")
+            ],
+            pytest.param(
+                {"text": {"format": None, "verbosity": "low"}},
+                {"format": {"type": "text"}, "verbosity": "low"},
+                id="null-format",
+            ),
+            *[
+                pytest.param(
+                    {"text": {"format": text_format, "verbosity": "low"}},
+                    {"format": text_format, "verbosity": "low"},
+                    id=text_format["type"],
+                )
+                for text_format in (
+                    {"type": "text"},
+                    {"type": "json_object"},
+                    {
+                        "type": "json_schema",
+                        "name": "answer",
+                        "description": "An answer",
+                        "strict": True,
+                        "schema": {
+                            "type": "object",
+                            "properties": {"answer": {"type": "string"}},
+                            "required": ["answer"],
+                            "additionalProperties": False,
+                        },
+                    },
+                )
+            ],
+        ],
+    )
+    def test_text_format_defaults_through_sdk(
+        self, reasoning_capture_client, options, expected_text, stream
+    ):
+        client, forwarded = reasoning_capture_client
+        answer = '{"answer":"fixture-answer"}'
+        ChatCaptureHandler.finite_choices = [{
+            "index": 0,
+            "finish_reason": "stop",
+            "message": {"role": "assistant", "content": answer},
+        }]
+        ChatCaptureHandler.stream_deltas = [{"role": "assistant", "content": answer}]
+        if stream:
+            with client.responses.stream(
+                model=CHAT_TRANSLATION_MODEL, input="hello", store=True, extra_body=options
+            ) as response_stream:
+                events = list(response_stream)
+                response = response_stream.get_final_response()
+            snapshots = [event.response for event in events if hasattr(event, "response")]
+            assert snapshots, "the SDK must receive response lifecycle snapshots"
+            for snapshot in snapshots:
+                assert snapshot.text.model_dump(by_alias=True, exclude_none=True) == expected_text
+        else:
+            response = client.responses.create(
+                model=CHAT_TRANSLATION_MODEL, input="hello", store=True, extra_body=options
+            )
+        assert response.status == "completed"
+        assert response.output_text == answer
+        assert response.text.model_dump(by_alias=True, exclude_none=True) == expected_text
+        assert len(forwarded) == 1, forwarded
+        assert forwarded[0].get("verbosity") == expected_text.get("verbosity")
+        expected_format = expected_text["format"]
+        if expected_format["type"] == "text":
+            assert "response_format" not in forwarded[0]
+        elif expected_format["type"] == "json_object":
+            assert forwarded[0]["response_format"] == expected_format
+        else:
+            assert forwarded[0]["response_format"] == {
+                "type": "json_schema",
+                "json_schema": {
+                    key: value for key, value in expected_format.items() if key != "type"
+                },
+            }
+        stored = _retrieve_with_retry(client, response.id)
+        assert stored.text.model_dump(by_alias=True, exclude_none=True) == expected_text
+        assert stored.output_text == answer
+        assert len(forwarded) == 1, "retrieval must not trigger inference"
+
     def test_multiple_choice_finite_response_fails_closed(self, reasoning_capture_client):
         """Issue #1141: a finite multi-choice Chat completion must fail closed.
 
