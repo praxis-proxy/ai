@@ -1049,7 +1049,7 @@ fn with_weather_health_check(yaml: &str) -> String {
     yaml.replacen(
         "  - name: calendar-mcp\n",
         "    health_check:\n      type: http\n      path: /healthz\n      expected_status: 405\n      \
-         interval_ms: 250\n      timeout_ms: 200\n      unhealthy_threshold: 1\n  - name: calendar-mcp\n",
+         interval_ms: 1000\n      timeout_ms: 900\n      unhealthy_threshold: 1\n  - name: calendar-mcp\n",
         1,
     )
     .replace(
