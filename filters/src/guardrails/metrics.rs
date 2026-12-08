@@ -183,41 +183,31 @@ impl CalloutResult {
 
 /// Map a provider failure onto a closed `result` label.
 ///
-/// `FilteredSubrequestExecutor::run_classified` surfaces transport failures as
-/// synthetic HTTP responses (`504` deadline, `502` connect/I/O, `503`
-/// admission/circuit). Those statuses are mapped to `timeout` /
-/// `transport_error` so the closed vocabulary stays meaningful; other non-2xx
-/// codes remain `http_error`.
+/// Response-validation failures (`unknown status`, parse errors) are checked
+/// before deadline/timeout substrings so a provider JSON status of `"timeout"`
+/// cannot be counted as a genuine callout timeout. Synthetic transport
+/// failures from `run_classified` use distinct `callout … failure` messages;
+/// real provider HTTP statuses stay `http_error` regardless of code.
 fn classify_error(error: &FilterError) -> &'static str {
     let message = error.to_string().to_ascii_lowercase();
-    if message.contains("deadline exceeded") || message.contains("timeout") {
-        "timeout"
-    } else if let Some(status) = provider_http_status(&message) {
-        match status {
-            504 => "timeout",
-            502 | 503 => "transport_error",
-            _ => "http_error",
-        }
-    } else if message.contains("failed to parse")
+    if message.contains("failed to parse")
         || message.contains("unknown status")
         || message.contains("streaming nemo responses are not supported")
         || message.contains("unsupported provider response mode")
         || message.contains("provider response exceeded size limit")
     {
         "invalid_response"
+    } else if message.contains("callout timeout failure") || message.contains("deadline exceeded") {
+        "timeout"
+    } else if message.contains("callout transport failure") {
+        "transport_error"
+    } else if message.contains("provider returned http status") {
+        "http_error"
     } else if message.contains("cancel") {
         "cancellation"
     } else {
         "transport_error"
     }
-}
-
-/// Parse `provider returned http status code NNN` from a lowercased error.
-fn provider_http_status(message: &str) -> Option<u16> {
-    const MARKER: &str = "provider returned http status code ";
-    let rest = message.split_once(MARKER)?.1;
-    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-    digits.parse().ok()
 }
 
 #[cfg(test)]
@@ -364,22 +354,30 @@ mod tests {
     }
 
     #[test]
-    fn observe_maps_synthetic_transport_http_statuses() {
+    fn observe_maps_synthetic_transport_and_real_http_separately() {
         assert_eq!(
-            classify_error(&"ai_guardrails (nemo): provider returned HTTP status code 504".into()),
+            classify_error(&"ai_guardrails (nemo): callout timeout failure (status 504)".into()),
             "timeout"
         );
         assert_eq!(
-            classify_error(&"ai_guardrails (nemo): provider returned HTTP status code 502".into()),
+            classify_error(&"ai_guardrails (nemo): callout transport failure (status 502)".into()),
             "transport_error"
+        );
+        assert_eq!(
+            classify_error(&"ai_guardrails (nemo): callout transport failure (status 503)".into()),
+            "transport_error"
+        );
+        assert_eq!(
+            classify_error(&"ai_guardrails (nemo): provider returned HTTP status code 504".into()),
+            "http_error"
         );
         assert_eq!(
             classify_error(&"ai_guardrails (nemo): provider returned HTTP status code 503".into()),
-            "transport_error"
+            "http_error"
         );
         assert_eq!(
-            classify_error(&"ai_guardrails (nemo): provider returned HTTP status code 500".into()),
-            "http_error"
+            classify_error(&"ai_guardrails (nemo): unknown status 'timeout'".into()),
+            "invalid_response"
         );
     }
 
