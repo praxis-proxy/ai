@@ -913,6 +913,15 @@ features:
     providers:
       synthetic:
         status: synthetic_only
+  - id: external_model.anthropic.request.sequential_tools
+    scopes:
+      - openai_chat_completions_to_anthropic_messages
+    status: synthetic_only
+    scenarios:
+      - openai_legacy/anthropic-json-sse-error
+    providers:
+      synthetic:
+        status: synthetic_only
   - id: external_model.anthropic.response.json
     scopes:
       - openai_chat_completions_to_anthropic_messages

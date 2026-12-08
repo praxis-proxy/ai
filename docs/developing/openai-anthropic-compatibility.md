@@ -62,7 +62,8 @@ Anthropic evidence.
 | `user` | omitted | Accepted only as a string, then discarded. User identity is not forwarded. |
 | `n` | omitted | The default and `n: 1` return one choice. Larger positive integers receive HTTP 400 unless the operator enables `allow_lossy_features: [multiple_choices]`, which returns one choice. |
 | `seed` | omitted | Accepted only as an integer, then discarded. This does not make generation deterministic. |
-| `parallel_tool_calls` | omitted | Accepted only as a boolean, then discarded. It does not constrain provider tool scheduling. |
+| `parallel_tool_calls: false` | `tool_choice.disable_parallel_tool_use: true` | With tools, an omitted or `auto` choice allows at most one call. A required or named tool choice selects exactly one. With no tools or a `none` choice, the restriction is already satisfied. |
+| `parallel_tool_calls: true` or omitted | provider default | Tools may run in parallel. |
 | Text content | Anthropic text block | Preserved in order. |
 | Base64 `image_url` data URL | Anthropic base64 image source | JPEG, PNG, GIF, and WebP are accepted when the base64 payload is non-empty, decodable, and has a matching format signature. |
 | HTTPS `image_url` | Anthropic URL image source | The URL is passed through; the translator does not fetch it. |
