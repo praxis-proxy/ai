@@ -49,9 +49,8 @@ openai-conversations = ["store", "dep:jsonschema", "dep:utoipa"]
 # Files API contract and service-layer traits; concrete backends and handlers
 # are not part of this feature yet.
 openai-files = ["experimental", "dep:utoipa"]
-# Streaming S3 byte storage for Files with OpenSSL signing and caller-supplied
-# HTTP transport.
-openai-files-s3 = ["openai-files", "dep:object_store", "object_store/aws-base"]
+# Streaming S3 byte storage for Files with OpenSSL signing and Praxis transport.
+openai-files-s3 = ["openai-files", "dep:http-body", "dep:http-body-util", "dep:humantime", "dep:object_store", "object_store/aws-base", "dep:sync_wrapper"]
 # Context compaction with tiktoken token estimation.
 openai-compact = ["store", "dep:tiktoken-rs"]
 # MCP client transport over filtered subrequests and the public session
@@ -90,6 +89,9 @@ bytes = { workspace = true }
 crc32fast = { workspace = true }
 futures = { workspace = true }
 http = { workspace = true }
+http-body = { workspace = true, optional = true }
+http-body-util = { workspace = true, optional = true }
+humantime = { workspace = true, optional = true }
 humantime-serde = { workspace = true }
 jsonschema = { workspace = true, optional = true }
 metrics = { workspace = true }
@@ -120,6 +122,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml = { workspace = true }
 sse-stream = { workspace = true, optional = true }
+sync_wrapper = { workspace = true, features = ["futures"], optional = true }
 thiserror = { workspace = true }
 tiktoken-rs = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["rt", "sync", "time", "net"] }

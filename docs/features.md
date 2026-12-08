@@ -106,7 +106,7 @@ tracked in [#1717](https://github.com/praxis-proxy/ai/issues/1717).
 | `store-postgres`, `store-postgres-cert-auth`, `store-sqlite`, `store-all` | `openai_responses_store`, `openai_responses_rehydrate`, and the SQL backends | `sqlx` (PostgreSQL adds native TLS through the system OpenSSL; the certificate-only profile omits password authentication) |
 | `openai-conversations` | `openai_conversations` | `jsonschema`, `utoipa`, a store backend |
 | `openai-files` | none yet (Files wire contracts, generated OpenAPI, and conformance checks) | `utoipa`; activates `experimental` |
-| `openai-files-s3` | `openai-files`; S3 byte store adapter with OpenSSL signing | `object_store/aws-base` (HTTP transport supplied by caller) |
+| `openai-files-s3` | `openai-files`; S3 byte store adapter with OpenSSL signing and a Praxis HTTP connector | `object_store/aws-base` |
 | `openai-compact` | `openai_responses_compact` | `tiktoken-rs`, a store backend |
 | `openai-mcp-tools` | `openai_mcp_connector` | `rmcp`, a store backend |
 | `openai-all` | every OpenAI group above, without choosing a store backend | |
