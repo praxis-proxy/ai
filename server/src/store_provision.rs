@@ -27,8 +27,12 @@ use pingora_core::{
     server::ShutdownWatch,
     services::{ServiceReadyNotifier, background::BackgroundService},
 };
+#[cfg(any(feature = "openai-conversations", feature = "openai-files"))]
+use praxis_ai_apis::store::plan::validate_cross_store_collisions;
+#[cfg(feature = "openai-files")]
+use praxis_ai_apis::store::plan::validate_files_catalog_conflicts;
 #[cfg(feature = "openai-conversations")]
-use praxis_ai_apis::store::plan::{StoreRefLocation, coalesce_compatible_filter_refs, validate_cross_store_collisions};
+use praxis_ai_apis::store::plan::{StoreRefLocation, coalesce_compatible_filter_refs};
 #[cfg(feature = "openai-conversations")]
 use praxis_ai_apis::store::{CONVERSATIONS_STORE_NAME, DEFAULT_STORE_NAME};
 use praxis_ai_apis::store::{ResponseStoreRegistry, plan, store_backend_factories};
@@ -382,8 +386,12 @@ fn validate_and_deduplicate_refs(
         if let (Some(cache), Some(active_plans)) = (cache, active_plans) {
             preserve_active_store_configs(plans, active_plans, &factories, cache, &promoted)?;
         }
-        validate_cross_store_collisions(plans, &factories)?;
     }
+
+    #[cfg(any(feature = "openai-conversations", feature = "openai-files"))]
+    validate_cross_store_collisions(plans, &factories)?;
+    #[cfg(feature = "openai-files")]
+    validate_files_catalog_conflicts(plans, &factories)?;
 
     for plan in plans.iter_mut() {
         plan::deduplicate_refs(&format!("listener '{}'", plan.listener), &mut plan.refs, &factories)?;
@@ -1266,16 +1274,20 @@ async fn release_after_drain(old_pipelines: Vec<Weak<FilterPipeline>>, leases: V
 #[cfg(test)]
 #[cfg(any(feature = "store-postgres", feature = "store-sqlite"))]
 #[expect(clippy::allow_attributes, reason = "blanket test suppressions")]
-#[allow(clippy::expect_used, clippy::too_many_lines, reason = "tests")]
+#[allow(clippy::expect_used, clippy::too_many_lines, clippy::unimplemented, reason = "tests")]
 mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+    #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
+    use praxis_ai_apis::store::FILE_CATALOG_NAME;
     use praxis_ai_store::{
-        BackendError, BackendNamespaceKey, ConversationItemRecord, ConversationItemStore, ConversationRecord,
-        EffectiveConfigKey, EventLogStatus, PendingApprovalRecord, ProvisionedBackend, ResponseCasOutcome,
-        ResponseEventRecord, ResponseRecord, ResponseStore, RetireBackend, StateOwner, StoreBackendFactory, StoreError,
-        SweepStats, memory::InMemoryStore,
+        BackendError, BackendHandle, BackendNamespaceKey, ConversationItemRecord, ConversationItemStore,
+        ConversationRecord, EffectiveConfigKey, EventLogStatus, PendingApprovalRecord, ProvisionedBackend,
+        ResponseCasOutcome, ResponseEventRecord, ResponseRecord, ResponseStore, RetireBackend, StateOwner,
+        StoreBackendFactory, StoreError, SweepStats, memory::InMemoryStore,
     };
+    #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
+    use praxis_ai_store::{FileCatalog, POSTGRES_FILE_CATALOG_BACKEND_ID, StubCatalog};
     use praxis_filter::FilterRegistry;
     use serde_json::json;
     use tokio::sync::Notify;
@@ -1314,7 +1326,7 @@ mod tests {
 
         async fn build(&self, _config: &serde_json::Value) -> Result<ProvisionedBackend, BackendError> {
             Ok(ProvisionedBackend {
-                backend: Arc::new(InMemoryStore::new()),
+                backend: BackendHandle::persisted_state(Arc::new(InMemoryStore::new())),
                 retire: Arc::new(CountingRetire(Arc::clone(&self.retires))),
             })
         }
@@ -1342,7 +1354,7 @@ mod tests {
         async fn build(&self, _config: &serde_json::Value) -> Result<ProvisionedBackend, BackendError> {
             self.builds.fetch_add(1, Ordering::SeqCst);
             Ok(ProvisionedBackend {
-                backend: Arc::new(InMemoryStore::new()),
+                backend: BackendHandle::persisted_state(Arc::new(InMemoryStore::new())),
                 retire: Arc::new(CountingRetire(Arc::clone(&self.retires))),
             })
         }
@@ -1418,7 +1430,7 @@ mod tests {
                 return Err(BackendError::Unavailable("replacement backend is down".to_owned()));
             }
             Ok(ProvisionedBackend {
-                backend: Arc::new(InMemoryStore::new()),
+                backend: BackendHandle::persisted_state(Arc::new(InMemoryStore::new())),
                 retire: Arc::new(CountingRetire(Arc::clone(&self.retires))),
             })
         }
@@ -1440,7 +1452,7 @@ mod tests {
                 return Err(BackendError::Transient("test backend has not recovered yet".to_owned()));
             }
             Ok(ProvisionedBackend {
-                backend: Arc::new(InMemoryStore::new()),
+                backend: BackendHandle::persisted_state(Arc::new(InMemoryStore::new())),
                 retire: Arc::new(CountingRetire(Arc::clone(&self.retires))),
             })
         }
@@ -3277,6 +3289,13 @@ filter_chains:
             Ok(EffectiveConfigKey::new(url))
         }
 
+        fn schema_objects(
+            &self,
+            config: &serde_json::Value,
+        ) -> Result<Option<Vec<praxis_ai_store::SchemaObject>>, BackendError> {
+            Ok(praxis_ai_store::responses_schema_objects_from_config(config))
+        }
+
         fn namespace_key(&self, config: &serde_json::Value) -> Result<Option<BackendNamespaceKey>, BackendError> {
             Ok(config
                 .get("database_url")
@@ -3287,10 +3306,10 @@ filter_chains:
         async fn build(&self, _config: &serde_json::Value) -> Result<ProvisionedBackend, BackendError> {
             self.builds.fetch_add(1, Ordering::SeqCst);
             Ok(ProvisionedBackend {
-                backend: Arc::new(SpyBackend {
+                backend: BackendHandle::persisted_state(Arc::new(SpyBackend {
                     spy: Arc::clone(&self.spy),
                     gate: self.gate.as_ref().map(Arc::clone),
-                }),
+                })),
                 retire: Arc::new(CountingRetire(Arc::new(AtomicUsize::new(0)))),
             })
         }
@@ -3327,10 +3346,10 @@ filter_chains:
         async fn build(&self, _config: &serde_json::Value) -> Result<ProvisionedBackend, BackendError> {
             self.builds.fetch_add(1, Ordering::SeqCst);
             Ok(ProvisionedBackend {
-                backend: Arc::new(SpyBackend {
+                backend: BackendHandle::persisted_state(Arc::new(SpyBackend {
                     spy: Arc::clone(&self.spy),
                     gate: None,
-                }),
+                })),
                 retire: Arc::new(CountingRetire(Arc::new(AtomicUsize::new(0)))),
             })
         }
@@ -3361,6 +3380,13 @@ filter_chains:
             )))
         }
 
+        fn schema_objects(
+            &self,
+            config: &serde_json::Value,
+        ) -> Result<Option<Vec<praxis_ai_store::SchemaObject>>, BackendError> {
+            Ok(praxis_ai_store::responses_schema_objects_from_config(config))
+        }
+
         fn namespace_key(&self, config: &serde_json::Value) -> Result<Option<BackendNamespaceKey>, BackendError> {
             Ok(config
                 .get("database_url")
@@ -3376,7 +3402,7 @@ filter_chains:
                 Err(poisoned) => poisoned.into_inner().push(Arc::clone(&spy)),
             }
             Ok(ProvisionedBackend {
-                backend: Arc::new(SpyBackend { spy, gate: None }),
+                backend: BackendHandle::persisted_state(Arc::new(SpyBackend { spy, gate: None })),
                 retire: Arc::new(CountingRetire(Arc::new(AtomicUsize::new(0)))),
             })
         }
@@ -3407,6 +3433,13 @@ filter_chains:
             )))
         }
 
+        fn schema_objects(
+            &self,
+            config: &serde_json::Value,
+        ) -> Result<Option<Vec<praxis_ai_store::SchemaObject>>, BackendError> {
+            Ok(praxis_ai_store::responses_schema_objects_from_config(config))
+        }
+
         fn namespace_key(&self, config: &serde_json::Value) -> Result<Option<BackendNamespaceKey>, BackendError> {
             Ok(config
                 .get("database_url")
@@ -3417,7 +3450,7 @@ filter_chains:
         async fn build(&self, _config: &serde_json::Value) -> Result<ProvisionedBackend, BackendError> {
             self.builds.fetch_add(1, Ordering::SeqCst);
             Ok(ProvisionedBackend {
-                backend: Arc::new(InMemoryStore::new()),
+                backend: BackendHandle::persisted_state(Arc::new(InMemoryStore::new())),
                 retire: Arc::new(CountingRetire(Arc::new(AtomicUsize::new(0)))),
             })
         }
@@ -4526,5 +4559,277 @@ filter_chains:
             message.contains("conversations"),
             "the error must name the shared physical table: {message}"
         );
+    }
+
+    // Files catalog provisioning through a fake catalog factory, so no database is needed.
+    #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
+    /// Fake catalog factory keyed by table, URL and quota.
+    struct FakeCatalogFactory {
+        builds: Arc<AtomicUsize>,
+        retires: Arc<AtomicUsize>,
+    }
+
+    #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
+    #[async_trait]
+    impl StoreBackendFactory for FakeCatalogFactory {
+        fn backend_id(&self) -> &str {
+            POSTGRES_FILE_CATALOG_BACKEND_ID
+        }
+
+        fn effective_key(&self, config: &serde_json::Value) -> Result<EffectiveConfigKey, BackendError> {
+            let field = |name| config.get(name).map_or_else(String::new, serde_json::Value::to_string);
+            Ok(EffectiveConfigKey::new(format!(
+                "{}|{}|{}",
+                field("database_url"),
+                field("files_table"),
+                field("tenant_quota_bytes"),
+            )))
+        }
+
+        fn namespace_key(&self, _config: &serde_json::Value) -> Result<Option<BackendNamespaceKey>, BackendError> {
+            Ok(None)
+        }
+
+        fn schema_objects(
+            &self,
+            _config: &serde_json::Value,
+        ) -> Result<Option<Vec<praxis_ai_store::SchemaObject>>, BackendError> {
+            Ok(None)
+        }
+
+        fn validate_config(&self, _config: &serde_json::Value) -> Result<(), BackendError> {
+            Ok(())
+        }
+
+        async fn build(&self, _config: &serde_json::Value) -> Result<ProvisionedBackend, BackendError> {
+            self.builds.fetch_add(1, Ordering::SeqCst);
+            Ok(ProvisionedBackend {
+                backend: BackendHandle::file_catalog(Arc::new(StubCatalog::failing())),
+                retire: Arc::new(CountingRetire(Arc::clone(&self.retires))),
+            })
+        }
+    }
+
+    #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
+    fn files_config(table: &str) -> Config {
+        Config::from_yaml(&format!(
+            r#"
+listeners:
+  - name: web
+    address: "127.0.0.1:8080"
+    filter_chains: [main]
+filter_chains:
+  - name: main
+    filters:
+      - filter: openai_files
+        catalog:
+          postgres:
+            database_url: "postgresql://user:password@8.8.8.8/store"
+            files_table: {table}
+            tenant_quota_bytes: 1000
+"#
+        ))
+        .expect("files config")
+    }
+
+    #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
+    /// A running provisioner over the fake catalog factory.
+    struct Harness {
+        builds: Arc<AtomicUsize>,
+        retires: Arc<AtomicUsize>,
+        registries: HashMap<String, ResponseStoreRegistry>,
+        handle: StoreReloadHandle,
+        readiness: watch::Receiver<StoreReadiness>,
+        shutdown: watch::Sender<bool>,
+        running: tokio::task::JoinHandle<()>,
+    }
+
+    #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
+    impl Harness {
+        fn start(config: &Config) -> Self {
+            let builds = Arc::new(AtomicUsize::new(0));
+            let retires = Arc::new(AtomicUsize::new(0));
+            let factories: Vec<Arc<dyn StoreBackendFactory>> = vec![Arc::new(FakeCatalogFactory {
+                builds: Arc::clone(&builds),
+                retires: Arc::clone(&retires),
+            })];
+            let mut plans = build_listener_store_plans(config).expect("listener store plans");
+            validate_and_deduplicate_refs(&mut plans, &factories, None, None).expect("files plans");
+            let registries = registries_map(&plans);
+            let (readiness_tx, readiness) = watch::channel(StoreReadiness::Pending);
+            let (commands, command_rx) = mpsc::unbounded_channel();
+            let service = Arc::new(StoreProvisionService {
+                cache: Arc::new(BackendCache::new(factories.clone())),
+                factories,
+                plans,
+                readiness: readiness_tx,
+                commands: AsyncMutex::new(Some(command_rx)),
+            });
+            let (shutdown, shutdown_rx) = watch::channel(false);
+            let running = tokio::spawn(async move { service.start(shutdown_rx).await });
+            Self {
+                builds,
+                retires,
+                registries,
+                handle: StoreReloadHandle { commands },
+                readiness,
+                shutdown,
+                running,
+            }
+        }
+
+        async fn wait_ready(&mut self) {
+            self.readiness
+                .wait_for(|state| *state == StoreReadiness::Ready)
+                .await
+                .expect("generation should become ready");
+        }
+
+        /// Prepare and commit `config`, draining the previous pipeline at once.
+        async fn reload(&self, config: Config) -> PreparedRegistries {
+            let prepared = tokio::task::spawn_blocking({
+                let handle = self.handle.clone();
+                move || handle.prepare(&config)
+            })
+            .await
+            .expect("prepare task")
+            .expect("replacement generation should provision");
+            let registries = prepared.registries.clone();
+            let registry = FilterRegistry::with_builtins();
+            let mut entries = [];
+            let old_pipeline = Arc::new(FilterPipeline::build(&mut entries, &registry).expect("old pipeline"));
+            let observer = Arc::downgrade(&old_pipeline);
+            drop(old_pipeline);
+            tokio::task::spawn_blocking({
+                let handle = self.handle.clone();
+                move || handle.commit(prepared, vec![observer])
+            })
+            .await
+            .expect("commit task")
+            .expect("replacement generation should commit");
+            registries
+        }
+
+        async fn stop(self) {
+            self.shutdown.send(true).expect("service should receive shutdown");
+            self.running.await.expect("provisioner task should stop");
+        }
+    }
+
+    #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
+    type PreparedRegistries = HashMap<String, ResponseStoreRegistry>;
+
+    #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
+    fn catalog_of(registries: &PreparedRegistries) -> Arc<dyn FileCatalog> {
+        registries
+            .get("web")
+            .and_then(|registry| registry.file_catalog(FILE_CATALOG_NAME))
+            .expect("file catalog registered")
+    }
+
+    #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
+    async fn wait_for(counter: &AtomicUsize, expected: usize) {
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while counter.load(Ordering::SeqCst) != expected {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("counter should reach the expected value");
+    }
+
+    #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn provisioning_registers_the_files_backend_and_marks_ready() {
+        let mut harness = Harness::start(&files_config("openai_files"));
+        harness.wait_ready().await;
+
+        let registry = harness.registries.get("web").expect("listener registry");
+        assert!(registry.is_ready());
+        assert!(registry.file_catalog(FILE_CATALOG_NAME).is_some());
+        assert_eq!(harness.builds.load(Ordering::SeqCst), 1);
+
+        harness.stop().await;
+    }
+
+    #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unchanged_reload_reuses_the_backend() {
+        let config = files_config("openai_files");
+        let mut harness = Harness::start(&config);
+        harness.wait_ready().await;
+        let before = catalog_of(&harness.registries);
+
+        let after = catalog_of(&harness.reload(config).await);
+
+        assert!(
+            Arc::ptr_eq(&before, &after),
+            "an unchanged reload must reuse the catalog"
+        );
+        assert_eq!(harness.builds.load(Ordering::SeqCst), 1);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(harness.retires.load(Ordering::SeqCst), 0);
+
+        harness.stop().await;
+    }
+
+    #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn changed_files_table_builds_a_new_backend_and_retires_the_old_after_drain() {
+        let mut harness = Harness::start(&files_config("openai_files"));
+        harness.wait_ready().await;
+        let before = catalog_of(&harness.registries);
+
+        let after = catalog_of(&harness.reload(files_config("other_files")).await);
+
+        assert!(!Arc::ptr_eq(&before, &after), "a new table needs a new catalog");
+        assert_eq!(harness.builds.load(Ordering::SeqCst), 2);
+        wait_for(&harness.retires, 1).await;
+
+        harness.stop().await;
+    }
+
+    #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
+    #[test]
+    fn files_table_colliding_with_a_responses_table_is_rejected() {
+        let config = Config::from_yaml(
+            r#"
+listeners:
+  - name: web
+    address: "127.0.0.1:8080"
+    filter_chains: [main]
+filter_chains:
+  - name: main
+    filters:
+      - filter: openai_responses_store
+        backend: postgres
+        database_url: "postgresql://user:password@8.8.8.8/store"
+        responses_table: responses
+        conversations_table: conversations
+      - filter: openai_files
+        catalog:
+          postgres:
+            database_url: "postgresql://user:password@8.8.8.8/store"
+            files_table: responses
+            tenant_quota_bytes: 1000
+"#,
+        )
+        .expect("colliding config");
+
+        let error = build_store_wiring(&config)
+            .err()
+            .expect("a shared table name must fail startup");
+        assert!(error.to_string().contains("same SQL namespace"), "{error}");
+    }
+
+    #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
+    #[test]
+    fn missing_catalog_factory_is_rejected_at_wiring() {
+        // A build without a catalog factory, such as one lacking `_store-postgres`.
+        let factories: Vec<Arc<dyn StoreBackendFactory>> = Vec::new();
+        let mut plans = build_listener_store_plans(&files_config("openai_files")).expect("listener store plans");
+        let error = validate_and_deduplicate_refs(&mut plans, &factories, None, None)
+            .expect_err("no catalog factory is available");
+        assert!(error.to_string().contains(POSTGRES_FILE_CATALOG_BACKEND_ID), "{error}");
     }
 }

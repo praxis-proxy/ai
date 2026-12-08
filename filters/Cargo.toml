@@ -51,10 +51,11 @@ store-postgres-cert-auth = ["store", "praxis-ai-apis/store-postgres-cert-auth"]
 store-sqlite = ["store", "praxis-ai-apis/store-sqlite"]
 store-all = ["store-postgres", "store-sqlite"]
 openai-conversations = ["store", "praxis-ai-apis/openai-conversations"]
+openai-files = ["praxis-ai-apis/openai-files"]
 openai-compact = ["store", "praxis-ai-apis/openai-compact"]
 openai-mcp-tools = ["store", "praxis-ai-apis/openai-mcp-tools"]
 # Every OpenAI group, including experimental capabilities, without a backend.
-openai-all = ["openai-agentic-loop", "openai-file-resolve-filter", "openai-conversations", "openai-compact", "openai-mcp-tools"]
+openai-all = ["openai-agentic-loop", "openai-file-resolve-filter", "openai-conversations", "openai-files", "openai-compact", "openai-mcp-tools"]
 # Every non-experimental filter. Experimental OpenAI groups stay opt-in.
 full = ["standard"]
 # Experimental: the generic http_callout filter. Work in progress; the config
