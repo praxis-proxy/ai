@@ -3792,7 +3792,7 @@ dependencies = [
  "openssl",
  "percent-encoding",
  "praxis-ai-apis",
- "praxis-policy 0.7.0",
+ "praxis-policy",
  "praxis-proxy-core",
  "praxis-proxy-filter",
  "praxis-proxy-tls",
@@ -3931,40 +3931,15 @@ dependencies = [
 
 [[package]]
 name = "praxis-policy"
-version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ba9565c9143abbb0fcb315f968713c3e8d7fda05f3cf8f66c19c0aa1f1d31f31"
-dependencies = [
- "praxis-policy-apl-cmf 0.7.0",
- "praxis-policy-apl-core 0.7.0",
- "praxis-policy-apl-runtime 0.7.0",
- "praxis-policy-builtins 0.7.0",
- "praxis-policy-core 0.7.0",
-]
-
-[[package]]
-name = "praxis-policy"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c68de5cfa60abd27eec8db9ff244ec61ea9d904e3890c13cc8a41c04023bc27"
 dependencies = [
- "praxis-policy-apl-cmf 0.8.0",
- "praxis-policy-apl-core 0.8.0",
- "praxis-policy-apl-runtime 0.8.0",
- "praxis-policy-builtins 0.8.0",
- "praxis-policy-core 0.8.0",
-]
-
-[[package]]
-name = "praxis-policy-apl-cmf"
-version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "becb5da1b6d2308ed1fadd7708499059535b0ff1bf4733b346910c02585b33fd"
-dependencies = [
- "chrono",
- "praxis-policy-apl-core 0.7.0",
- "praxis-policy-core 0.7.0",
- "serde_json",
+ "praxis-policy-apl-cmf",
+ "praxis-policy-apl-core",
+ "praxis-policy-apl-runtime",
+ "praxis-policy-builtins",
+ "praxis-policy-core",
 ]
 
 [[package]]
@@ -3974,26 +3949,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3d3ed1dd3302ce0f1b980366285bf8e3ddb2b030300bfc56f46cab12c662397a"
 dependencies = [
  "chrono",
- "praxis-policy-apl-core 0.8.0",
- "praxis-policy-core 0.8.0",
+ "praxis-policy-apl-core",
+ "praxis-policy-core",
  "serde_json",
-]
-
-[[package]]
-name = "praxis-policy-apl-core"
-version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9493f8caa280055034b071f36cb5162e9ae6ae6d93d7bf6c8b740998189b9977"
-dependencies = [
- "async-trait",
- "futures",
- "praxis-policy-orchestration 0.7.0",
- "regex",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
- "yaml_serde",
 ]
 
 [[package]]
@@ -4004,30 +3962,12 @@ checksum = "857cd7d9659b84afbce6c33f18f586da75046f543a187b1f884c0efef7dc5b66"
 dependencies = [
  "async-trait",
  "futures",
- "praxis-policy-orchestration 0.8.0",
+ "praxis-policy-orchestration",
  "regex",
  "serde",
  "serde_json",
  "thiserror",
  "tokio",
- "yaml_serde",
-]
-
-[[package]]
-name = "praxis-policy-apl-runtime"
-version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "430342f3ca72c828db96465a2d6353661e23eed25009218b988a5af7ba0c21b4"
-dependencies = [
- "async-trait",
- "chrono",
- "praxis-policy-apl-cmf 0.7.0",
- "praxis-policy-apl-core 0.7.0",
- "praxis-policy-core 0.7.0",
- "serde_json",
- "thiserror",
- "tokio",
- "tracing",
  "yaml_serde",
 ]
 
@@ -4039,38 +3979,14 @@ checksum = "1668814762e36c0bd038d3d6d3886b260e4cbaa353b01453457bdc1c2092031f"
 dependencies = [
  "async-trait",
  "chrono",
- "praxis-policy-apl-cmf 0.8.0",
- "praxis-policy-apl-core 0.8.0",
- "praxis-policy-core 0.8.0",
+ "praxis-policy-apl-cmf",
+ "praxis-policy-apl-core",
+ "praxis-policy-core",
  "serde_json",
  "thiserror",
  "tokio",
  "tracing",
  "yaml_serde",
-]
-
-[[package]]
-name = "praxis-policy-builtins"
-version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5a97788156632556d251b980925b9630840d4a67fa2f3d9fec3b415c9f95e55"
-dependencies = [
- "arc-swap",
- "async-trait",
- "bytes",
- "chrono",
- "futures",
- "praxis-policy-apl-cmf 0.7.0",
- "praxis-policy-apl-runtime 0.7.0",
- "praxis-policy-core 0.7.0",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
- "tracing",
- "uuid",
- "yaml_serde",
- "zeroize",
 ]
 
 [[package]]
@@ -4092,10 +4008,10 @@ dependencies = [
  "http",
  "jsonwebtoken",
  "moka",
- "praxis-policy-apl-cmf 0.8.0",
- "praxis-policy-apl-core 0.8.0",
- "praxis-policy-apl-runtime 0.8.0",
- "praxis-policy-core 0.8.0",
+ "praxis-policy-apl-cmf",
+ "praxis-policy-apl-core",
+ "praxis-policy-apl-runtime",
+ "praxis-policy-core",
  "redis",
  "regorus",
  "serde",
@@ -4107,35 +4023,6 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
- "yaml_serde",
- "zeroize",
-]
-
-[[package]]
-name = "praxis-policy-core"
-version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cc2a7e63a7402b7dd96e16f9d22858e0b3ced8f8e82bfefd3554cfa71d151ebf"
-dependencies = [
- "arc-swap",
- "async-trait",
- "bytes",
- "chrono",
- "futures",
- "getrandom 0.4.3",
- "hashbrown 0.17.1",
- "hmac",
- "http",
- "praxis-policy-orchestration 0.7.0",
- "serde",
- "serde_json",
- "sha2 0.11.1",
- "thiserror",
- "tokio",
- "tokio-util",
- "tracing",
- "uuid",
- "wildmatch",
  "yaml_serde",
  "zeroize",
 ]
@@ -4156,7 +4043,7 @@ dependencies = [
  "hashbrown 0.17.1",
  "hmac",
  "http",
- "praxis-policy-orchestration 0.8.0",
+ "praxis-policy-orchestration",
  "serde",
  "serde_json",
  "sha2 0.11.1",
@@ -4168,16 +4055,6 @@ dependencies = [
  "wildmatch",
  "yaml_serde",
  "zeroize",
-]
-
-[[package]]
-name = "praxis-policy-orchestration"
-version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d938a2ce09d90761befd75dbaf02e492a8a923d8a941f7d26f02d136eb82324a"
-dependencies = [
- "futures",
- "tokio",
 ]
 
 [[package]]
@@ -4255,7 +4132,7 @@ dependencies = [
  "openssl",
  "parking_lot",
  "percent-encoding",
- "praxis-policy 0.8.0",
+ "praxis-policy",
  "praxis-proxy-core",
  "praxis-proxy-tls",
  "rand 0.10.4",
