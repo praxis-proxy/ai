@@ -227,7 +227,14 @@ fn build_listener_pipelines(
         #[cfg(feature = "llmd-ext-proc")]
         validate_endpoint_picker_runtime(&entries, &chains, &listener.name, config.runtime.work_stealing)?;
         #[cfg(feature = "llmd-ext-proc")]
-        validate_endpoint_picker_response_order(&entries, &registry, &listener.name)?;
+        validate_endpoint_picker_response_order(
+            &entries,
+            &registry,
+            &chains,
+            &config.insecure_options,
+            &config.clusters,
+            &listener.name,
+        )?;
         let mut pipeline = FilterPipeline::build_with_chains(
             &mut entries,
             &registry,
@@ -297,11 +304,15 @@ fn validate_endpoint_picker_runtime(
 /// after `ext_proc` handles each chunk first. EPP accounts for the bytes the
 /// worker sent; one that can rewrite them, such as a protocol translator, must
 /// be listed before `ext_proc`. Branch filters never run body hooks, so only
-/// top-level entries matter.
+/// top-level entries matter. Each later entry is built the way the listener
+/// builds it, so filters that bind an outbound chain are checked too.
 #[cfg(feature = "llmd-ext-proc")]
 fn validate_endpoint_picker_response_order(
     entries: &[FilterEntry],
     registry: &FilterRegistry,
+    chains: &HashMap<&str, &[FilterEntry]>,
+    insecure_options: &InsecureOptions,
+    clusters: &[praxis_core::config::Cluster],
     listener_name: &str,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let Some(picker) = entries
@@ -311,10 +322,9 @@ fn validate_endpoint_picker_response_order(
         return Ok(());
     };
     for entry in entries.iter().skip(picker + 1) {
-        let praxis_filter::AnyFilter::Http(filter) = registry.create(&entry.filter_type, &entry.config)? else {
-            continue;
-        };
-        if matches!(filter.response_body_access(), praxis_filter::BodyAccess::ReadWrite(_)) {
+        let mut single = [entry.clone()];
+        let built = FilterPipeline::build_with_chains(&mut single, registry, chains, insecure_options, clusters)?;
+        if built.body_capabilities().any_response_body_writer {
             return Err(format!(
                 "listener '{listener_name}': filter '{}' rewrites response bodies and must be listed before \
                  ext_proc with endpoint_picker_protocol, so EPP observes the worker's response",
@@ -1090,7 +1100,14 @@ filter_chains:
             ([picker, translator, selector], true),
         ] {
             let entries: Vec<FilterEntry> = serde_yaml::from_str(&order.concat()).expect("entries should parse");
-            let result = validate_endpoint_picker_response_order(&entries, &registry, "inference");
+            let result = validate_endpoint_picker_response_order(
+                &entries,
+                &registry,
+                &HashMap::new(),
+                &InsecureOptions::default(),
+                &[],
+                "inference",
+            );
             assert_eq!(result.is_err(), rejected, "order {order:?}: {result:?}");
             if let Err(error) = result {
                 assert!(
@@ -1102,6 +1119,35 @@ filter_chains:
                 );
             }
         }
+    }
+
+    #[cfg(all(feature = "llmd-ext-proc", feature = "openai-file-resolve-filter"))]
+    #[test]
+    fn endpoint_picker_accepts_a_chain_binding_filter_listed_after_it() {
+        let yaml = r#"
+- filter: ext_proc
+  target: "http://127.0.0.1:50051"
+  endpoint_picker_protocol: true
+  processing_mode:
+    request_body_mode: full_duplex_streamed
+    response_header_mode: send
+    response_body_mode: full_duplex_streamed
+- filter: openai_file_resolve
+  files_api_url: http://files-api:8321
+  allow_pre_security_callout: true
+"#;
+        let client = test_client();
+        let registry = crate::build_full_registry(&client);
+        let entries: Vec<FilterEntry> = serde_yaml::from_str(yaml).expect("entries should parse");
+        validate_endpoint_picker_response_order(
+            &entries,
+            &registry,
+            &HashMap::new(),
+            &InsecureOptions::default(),
+            &[],
+            "inference",
+        )
+        .expect("a filter that binds an outbound chain and does not rewrite response bodies must be accepted");
     }
 
     #[cfg(feature = "token-rate-limit-filter")]
