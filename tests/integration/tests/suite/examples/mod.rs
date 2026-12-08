@@ -11,6 +11,8 @@ pub use test_utils::load_example_config;
 mod agentic_routing;
 mod anthropic_full_flow_agentic;
 mod anthropic_full_flow_agentic_chat;
+#[cfg(all(feature = "anthropic-mcp-connector-filter", feature = "policy-engine"))]
+mod anthropic_mcp_broker_chain;
 #[cfg(feature = "anthropic-mcp-connector-filter")]
 mod anthropic_mcp_connector;
 #[cfg(feature = "openai-responses")]

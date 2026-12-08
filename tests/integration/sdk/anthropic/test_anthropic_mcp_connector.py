@@ -17,6 +17,10 @@ Praxis lists the server's tools, runs the model's MCP calls, and returns
 `mcp_tool_use` / `mcp_tool_result` blocks that the SDK parses into its own
 types.
 
+The `TestAnthropicMcpBrokerChain` cases drive `anthropic/mcp-broker-chain.yaml`
+instead: the request names the `tools` connector, and the `mcp` broker in the
+connector's outbound chain answers the MCP session and reaches the stub.
+
 Usage:
     cargo build -p praxis-ai-proxy --features anthropic-mcp-connector-filter
     uv run tests/integration/sdk/anthropic/test_anthropic_mcp_connector.py -s -v
@@ -770,6 +774,197 @@ class TestAnthropicMcpConnector:
         assert seen.count("message_start") == 1 and "message_stop" not in seen
         assert stack["mcp"].calls("tools/call")
         assert len(stack["model"].requests) == 1
+
+
+# ---------------------------------------------------------------------------
+# Broker chain (anthropic/mcp-broker-chain.yaml)
+# ---------------------------------------------------------------------------
+
+BROKER_CONFIG_PATH = "examples/configs/anthropic/mcp-broker-chain.yaml"
+BROKER_TOKEN = "sdk-broker-token"
+BROKER_ALLOWED = "tools__weather_get_weather"
+BROKER_DENIED = "tools__weather_delete_forecast"
+
+
+class _BrokerModelHandler(BaseHTTPRequestHandler):
+    """Ask for the allowed and the denied broker tool, then answer."""
+
+    protocol_version = "HTTP/1.1"
+
+    def do_POST(self):  # noqa: N802 (http.server API)
+        length = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(length) or b"{}"
+        request = json.loads(raw)
+        self.server.captured.append({"raw": raw.decode(), "headers": dict(self.headers.items())})
+        if _has_tool_result(request):
+            content, stop = [{"type": "text", "text": FINAL_TEXT}], "end_turn"
+        else:
+            content = [
+                # The example's static catalog declares no input schema, so calls take no arguments.
+                {"type": "tool_use", "id": "toolu_allowed", "name": BROKER_ALLOWED, "input": {}},
+                {"type": "tool_use", "id": "toolu_denied", "name": BROKER_DENIED, "input": {}},
+            ]
+            stop = "tool_use"
+        if request.get("stream"):
+            self._stream(content, stop)
+            return
+        body = _message(content, stop, (10, 5))
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _stream(self, content, stop):
+        events = [{"type": "message_start", "message": json.loads(_message([], None, (10, 0)))}]
+        for index, block in enumerate(content):
+            if block["type"] == "text":
+                events += [
+                    {"type": "content_block_start", "index": index, "content_block": {"type": "text", "text": ""}},
+                    {"type": "content_block_delta", "index": index, "delta": {"type": "text_delta", "text": block["text"]}},
+                ]
+            else:
+                events += [
+                    {"type": "content_block_start", "index": index, "content_block": {**block, "input": {}}},
+                    {"type": "content_block_delta", "index": index,
+                     "delta": {"type": "input_json_delta", "partial_json": json.dumps(block["input"])}},
+                ]
+            events.append({"type": "content_block_stop", "index": index})
+        events += [
+            {"type": "message_delta", "delta": {"stop_reason": stop, "stop_sequence": None}, "usage": {"output_tokens": 5}},
+            {"type": "message_stop"},
+        ]
+        body = "".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_args):
+        pass
+
+
+@pytest.fixture(scope="module")
+def broker_stack(request):
+    """Start the model and MCP stubs and a proxy on the broker-chain example."""
+    try:
+        binary = _find_binary()
+    except FileNotFoundError as exc:
+        pytest.skip(str(exc))
+
+    model_port = _free_port()
+    model = ThreadingHTTPServer(("127.0.0.1", model_port), _BrokerModelHandler)
+    model.captured = []
+    threading.Thread(target=model.serve_forever, daemon=True).start()
+    mcp = McpStub().start()
+    proxy_port = _free_port()
+    with open(BROKER_CONFIG_PATH) as f:
+        config = f.read()
+    for old, new in [
+        ("127.0.0.1:8080", f"127.0.0.1:{proxy_port}"),
+        ('endpoints: ["127.0.0.1:3001"]', f'endpoints: ["127.0.0.1:{model_port}"]'),
+        ('endpoints: ["127.0.0.1:8001"]', f'endpoints: ["127.0.0.1:{mcp.port}"]'),
+    ]:
+        replaced = config.replace(old, new)
+        assert replaced != config, f"example drift: {old!r} not found"
+        config = replaced
+    fd, config_path = tempfile.mkstemp(suffix=".yaml")
+    with os.fdopen(fd, "w") as f:
+        f.write(config)
+    log_fd, log_path = tempfile.mkstemp(suffix=".log")
+    log_file = os.fdopen(log_fd, "w")
+    proc = subprocess.Popen([binary, "-c", config_path], stdout=log_file, stderr=subprocess.STDOUT)
+    started = False
+    try:
+        _wait_for_proxy(proxy_port)
+        started = True
+        yield {"proxy_port": proxy_port, "model": model, "mcp": mcp}
+    finally:
+        proc.send_signal(signal.SIGINT)
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        log_file.close()
+        model.shutdown()
+        model.server_close()
+        mcp.stop()
+        if not started or request.session.testsfailed > 0:
+            with open(log_path) as f:
+                print(f"\n=== Praxis logs ===\n{f.read()}", file=sys.stderr)
+        os.unlink(config_path)
+        os.unlink(log_path)
+
+
+@pytest.fixture
+def broker_client(broker_stack):
+    broker_stack["model"].captured.clear()
+    broker_stack["mcp"].requests.clear()
+    broker_stack["mcp"].headers.clear()
+    broker_stack["mcp"].deletes.clear()
+    return Anthropic(
+        base_url=f"http://127.0.0.1:{broker_stack['proxy_port']}",
+        api_key="test-anthropic-key",
+        max_retries=0,
+        timeout=60,
+    )
+
+
+def _broker_kwargs(name: str = "tools") -> dict:
+    return {
+        "model": MODEL,
+        "max_tokens": 512,
+        "betas": [BETA],
+        "messages": [{"role": "user", "content": "What is the weather in Paris?"}],
+        # The url is required by the Messages API; a broker connector never dials it.
+        "mcp_servers": [{
+            "type": "url", "url": "https://unused.example/mcp", "name": name, "authorization_token": BROKER_TOKEN,
+        }],
+        "tools": [{"type": "mcp_toolset", "mcp_server_name": name}],
+    }
+
+
+def _assert_broker_round(response, broker_stack):
+    uses = [block for block in response.content if block.type == "mcp_tool_use"]
+    results = [block for block in response.content if block.type == "mcp_tool_result"]
+    assert [block.name for block in uses] == ["weather_get_weather", "weather_delete_forecast"]
+    assert all(block.server_name == "tools" for block in uses)
+    assert results[0].is_error is False
+    assert results[0].content[0].text == weather_result({})
+    assert results[1].is_error is True, "policy denies weather_delete_forecast"
+    assert response.content[-1].text == FINAL_TEXT
+
+    mcp = broker_stack["mcp"]
+    assert len(mcp.calls("initialize")) == 1, "only the broker's backend session reaches the server"
+    assert mcp.calls("tools/list") == [], "the broker answers the connector's tools/list"
+    assert [call["params"]["name"] for call in mcp.calls("tools/call")] == ["get_weather"]
+    call_headers = [h for h, r in zip(mcp.headers, mcp.requests) if r.get("method") == "tools/call"]
+    assert call_headers[0].get("authorization") == f"Bearer {BROKER_TOKEN}"
+    for captured in broker_stack["model"].captured:
+        assert BROKER_TOKEN not in captured["raw"] and BROKER_TOKEN not in json.dumps(captured["headers"])
+    deadline = time.monotonic() + 5
+    while not mcp.deletes and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert len(mcp.deletes) == 1, "the server receives the backend session DELETE when the request ends"
+
+
+class TestAnthropicMcpBrokerChain:
+    def test_sdk_runs_tools_through_the_broker(self, broker_client, broker_stack):
+        response = broker_client.beta.messages.create(**_broker_kwargs())
+        _assert_broker_round(response, broker_stack)
+
+    def test_sdk_stream_runs_tools_through_the_broker(self, broker_client, broker_stack):
+        with broker_client.beta.messages.stream(**_broker_kwargs()) as stream:
+            response = stream.get_final_message()
+        _assert_broker_round(response, broker_stack)
+
+    def test_unknown_server_name_is_rejected_without_dialing(self, broker_client, broker_stack):
+        with pytest.raises(BadRequestError):
+            broker_client.beta.messages.create(**_broker_kwargs("other"))
+        assert broker_stack["mcp"].requests == []
+        assert broker_stack["model"].captured == []
 
 
 if __name__ == "__main__":
