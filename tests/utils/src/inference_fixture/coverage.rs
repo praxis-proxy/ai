@@ -1333,6 +1333,7 @@ mod tests {
                 vec!["openai_chat_completions_to_anthropic_messages"],
                 vec!["openai_chat_completions_to_anthropic_messages"],
                 vec!["openai_chat_completions_to_anthropic_messages"],
+                vec!["openai_chat_completions_to_anthropic_messages"],
                 vec!["openai_mcp_connector", "responses_native_passthrough"],
                 vec!["openai_chat_completions_to_anthropic_messages"],
                 vec!["openai_responses_to_chat_completions"],
@@ -1346,6 +1347,7 @@ mod tests {
                 vec!["messages_to_chat_completions"],
                 vec!["messages_to_chat_completions"],
                 vec!["messages_to_chat_completions"],
+                vec!["openai_chat_completions_to_anthropic_messages"],
             ]
         );
         assert_eq!(
@@ -1469,9 +1471,11 @@ mod tests {
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
             ]
         );
-        assert_eq!(report.features_total, 114, "manifest feature inventory count");
+        assert_eq!(report.features_total, 116, "manifest feature inventory count");
         assert_eq!(report.scenarios_total, 88, "manifest scenario inventory count");
         assert_eq!(report.recordings_total, 93, "manifest recording inventory count");
         assert_eq!(
@@ -1567,7 +1571,7 @@ mod tests {
                 "vertex/thought-usage",
             ]
         );
-        assert_eq!(manifest.features.len(), 114, "manifest must declare every feature");
+        assert_eq!(manifest.features.len(), 116, "manifest must declare every feature");
         assert_eq!(manifest.version, 1);
         assert_eq!(
             manifest
@@ -2006,6 +2010,10 @@ mod tests {
                     &vec!["openai_legacy/anthropic-json-sse-error".to_owned()]
                 ),
                 (
+                    &"external_model.anthropic.request.sequential_tools".to_owned(),
+                    &vec!["openai_legacy/anthropic-json-sse-error".to_owned()]
+                ),
+                (
                     &"external_model.anthropic.response.json".to_owned(),
                     &vec!["openai_legacy/anthropic-json-sse-error".to_owned()]
                 ),
@@ -2079,6 +2087,10 @@ mod tests {
                 (
                     &"messages.request.tool_result_image_rejection".to_owned(),
                     &vec!["messages/tool-result-image".to_owned()]
+                ),
+                (
+                    &"external_model.anthropic.request.multiple_choices".to_owned(),
+                    &vec!["openai_legacy/anthropic-version-sampling".to_owned()]
                 ),
             ]
         );

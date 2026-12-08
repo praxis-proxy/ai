@@ -45,8 +45,8 @@ PRAXIS_AI_FEATURES ?= full
 LEAN_GRAPH_DENY := sqlx sqlx-core libsqlite3-sys native-tls \
 	jsonschema utoipa tiktoken-rs reqwest serde_json_path tonic prost
 # Upper bound on crates (name@version, normal + build edges, host target) in the
-# explicit lean graph. Linux measures 436 and macOS 440 with Cargo.lock.
-LEAN_GRAPH_BUDGET ?= 440
+# explicit lean graph. PPE 0.8 includes cap-std. Linux measures 448 and macOS 450.
+LEAN_GRAPH_BUDGET ?= 450
 STORE_BACKEND_FREE_FEATURES := standard,openai-all
 STORE_POSTGRES_FEATURES := standard,openai-all,store-postgres
 STORE_POSTGRES_CERT_AUTH_FEATURES := openai-responses,store-postgres-cert-auth
@@ -253,6 +253,8 @@ test-responses-features:
 	PRAXIS_AI_BIN=$(abspath $(or $(CARGO_TARGET_DIR),target)/debug/praxis-ai) PRAXIS_TEST_RESPONSES_ONLY=1 \
 		uv run tests/integration/sdk/openai/test_openai_conversations.py \
 		-k 'passthrough_chain_forwards_create or agentic_loop_requires_separate_feature'
+	PRAXIS_TEST_BINARY=$(abspath $(or $(CARGO_TARGET_DIR),target)/debug/praxis-ai) PRAXIS_TEST_RESPONSES_ONLY=1 \
+		uv run --script tests/integration/sdk/openai/test_cloud_gateway_access.py -k responses-to-chat
 
 test-feature-isolation: test-responses-features
 	@for group in openai-responses openai-agentic-loop openai-file-resolve-filter openai-mcp-tools; do \
