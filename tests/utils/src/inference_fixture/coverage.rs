@@ -1573,7 +1573,7 @@ mod tests {
                 "vertex/thought-usage",
             ]
         );
-        assert_eq!(manifest.features.len(), 116, "manifest must declare every feature");
+        assert_eq!(manifest.features.len(), 117, "manifest must declare every feature");
         assert_eq!(manifest.version, 1);
         assert_eq!(
             manifest
