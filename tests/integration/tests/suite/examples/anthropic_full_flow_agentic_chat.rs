@@ -567,11 +567,13 @@ fn buffered_expanding_translation_is_rejected_over_web_search_limit() {
     // Complementary bypass: the Chat Completions -> Anthropic translation EXPANDS a
     // successful response (the Anthropic envelope is larger than the Chat one). The
     // loop must reject when the translated body it buffers exceeds max_body_bytes,
-    // even though the raw upstream round did not. Pin the web-search limit to the
-    // exact raw Chat length so the raw round passes and only the larger translated
-    // body can trip the ceiling -- checking raw size alone would wrongly return 200.
+    // even though the raw upstream round did not. Keep the limit above the initial
+    // Anthropic request as well, because the request-side ceiling is intentionally
+    // enforced before translation. The translated response remains larger than
+    // this limit, so checking raw size alone would wrongly return 200.
     let answer = chat_answer_round("Potato is a starchy tuber native to the Americas.");
     let raw_len = answer.len();
+    let initial_request_len = client_request().len();
     let model = StatefulCapturingBackend::new(vec![(200, answer)]).start_with_shutdown();
     let search = TavilyStub::start(&tavily_results());
     let proxy_port = free_port();
@@ -579,7 +581,7 @@ fn buffered_expanding_translation_is_rejected_over_web_search_limit() {
         proxy_port,
         model.port(),
         search.port(),
-        raw_len,
+        raw_len.max(initial_request_len),
     ));
 
     let raw = http_send(proxy.addr(), &json_post("/v1/messages", &client_request()));
