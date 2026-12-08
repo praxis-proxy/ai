@@ -59,9 +59,9 @@ The fixture-pinned Codex CLI 0.172.0 runs against a scripted provider through th
 | HTTP 404 `model_not_found` | Exit 1, `turn.failed` with the provider message, no retry | None |
 | HTTP 429 `insufficient_quota` | Exit 1, `turn.failed` with Codex's quota message, no retry | None |
 | `response.failed` with `context_length_exceeded` | Exit 1, `turn.failed` with Codex's context-window message, no retry | Equals the usage on `response.failed` |
-| HTTP 503 provider error | Exit 1 within 60 seconds, `turn.failed` with the provider status and body, after six stream attempts of five request attempts each | None; the provider reported no usage |
+| HTTP 503 provider error | Exit 1 within 60 seconds, `turn.failed` with the provider status and message, after six stream attempts of five request attempts each | None; the provider reported no usage |
 | Truncated stream, no terminal event | Exit 1 within 60 seconds, `turn.failed` with the CLI's transport error, after six requests | None; the provider reported no usage |
-| Idle stream past `timeout_secs` | Exit 1 within 60 seconds, `turn.failed` with the CLI's stream-closed message, after six requests | None; the provider reported no usage |
+| Idle stream past `timeout_secs` | Exit 1 within 30 seconds, `turn.failed` with the CLI's stream-closed message, after six requests | None; the provider reported no usage |
 | Interrupted with SIGINT mid-stream | Exit 1 within 5 seconds, no terminal turn event | None; the provider never reported usage |
 
 Codex reports its own transport wording for both terminated streams instead of the incomplete-stream message `openai_stream_events` records.

@@ -77,9 +77,10 @@ const PROVIDER_5XX_STATUS: u16 = 503;
 const PROVIDER_5XX_MESSAGE: &str = "synthetic provider outage";
 /// `openai_stream_events` `timeout_secs` the idle-stream scenario configures.
 const STREAM_TIMEOUT_SECS: u64 = 1;
-/// Wall-clock bound for the idle-stream turn. The configured stream timeout must
-/// fire inside it, and Codex must still be able to spend its retry budget.
-const IDLE_EXIT_BOUND: Duration = Duration::from_secs(60);
+/// Wall-clock bound for the idle-stream turn. Strictly below `STALL` so the
+/// test cannot pass by waiting out the backend stall, while leaving headroom
+/// for Codex's six timed-out attempts.
+const IDLE_EXIT_BOUND: Duration = Duration::from_secs(30);
 /// `openai_stream_events` filter line in the native example, with its indent.
 const STREAM_EVENTS_FILTER: &str = "              - filter: openai_stream_events\n";
 /// Scripted turns for a fault scenario. Above the largest observed request
@@ -240,12 +241,12 @@ async fn assert_http_error_turn(case: HttpErrorCase) {
 // Failed turns: provider fault before the stream, and terminated streams
 // -----------------------------------------------------------------------------
 
-/// A 5xx provider response reaches Codex, which retries it five times before
-/// failing the turn; Praxis meters nothing because no usage was reported.
+/// A 5xx provider response reaches Codex, which spends six stream attempts of
+/// five request attempts each (30 requests total) before failing the turn;
+/// Praxis meters nothing because no usage was reported.
 ///
-/// The first attempt keeps the provider status and body on the wire, so this
-/// also proves Praxis forwards a 5xx body intact. The terminal message is
-/// Codex's canned overload text, not the provider's.
+/// The terminal `turn.failed` message carries the provider's HTTP 503 status
+/// and error message, proving Praxis forwards 5xx responses intact.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pinned_codex_provider_5xx_retries_then_fails_turn_without_metering() {
     let Some(codex_bin) = codex_bin().await else {
@@ -341,13 +342,22 @@ async fn pinned_codex_idle_stream_times_out_without_metering() {
     )
     .await;
 
+    let started_at = std::time::Instant::now();
     let output = fixture.run_with(&codex_bin, IDLE_EXIT_BOUND).await;
+    let elapsed = started_at.elapsed();
 
     assert_failed_turn(&output, IDLE_STREAM_CLI_MESSAGE);
     assert_eq!(
         fixture.drain_requests().await,
         STREAM_RETRY_REQUESTS,
         "Codex should retry a timed-out stream five times before failing the turn\n{}",
+        describe(&output)
+    );
+    let min_elapsed =
+        Duration::from_secs(STREAM_TIMEOUT_SECS) * u32::try_from(STREAM_RETRY_REQUESTS).expect("retry count fits");
+    assert!(
+        elapsed >= min_elapsed,
+        "idle-stream turn finished in {elapsed:?}, before six {STREAM_TIMEOUT_SECS}s timeouts could fire\n{}",
         describe(&output)
     );
     fixture.assert_nothing_metered("idle").await;
@@ -815,7 +825,7 @@ fn metered_native_config(
 
     let yaml = std::fs::read_to_string(example_config_path(NATIVE_EXAMPLE)).expect("native Codex example should exist");
     assert!(
-        yaml.contains(IRR) && yaml.contains(DATABASE) && yaml.contains(STREAM_EVENTS_FILTER),
+        yaml.contains(IRR) && yaml.contains(DATABASE) && yaml.matches(STREAM_EVENTS_FILTER).count() == 1,
         "{NATIVE_EXAMPLE} layout changed"
     );
     let database = store.path().join("responses.db");
@@ -842,9 +852,10 @@ fn metered_native_config(
             &format!("database_url: \"sqlite://{}?mode=rwc\"", database.display()),
         );
     let patched = match pipeline.stream_timeout_secs {
-        Some(secs) => patched.replace(
+        Some(secs) => patched.replacen(
             STREAM_EVENTS_FILTER,
             &format!("{STREAM_EVENTS_FILTER}                timeout_secs: {secs}\n"),
+            1,
         ),
         None => patched,
     };
@@ -895,18 +906,8 @@ fn created_event() -> String {
     )
 }
 
-/// Whether Codex emitted an `error` event whose message contains `needle`.
-fn has_error_message_containing(stdout: &str, needle: &str) -> bool {
-    events(stdout).any(|event| {
-        event["type"] == "error"
-            && event["message"]
-                .as_str()
-                .is_some_and(|message| message.contains(needle))
-    })
-}
-
 /// Assert a non-zero exit whose only terminal event is a failed turn whose
-/// message contains `needle`, and whose `error` events report it too.
+/// message contains `needle`, and that Codex emits a matching `error` event.
 ///
 /// Use this when the CLI embeds request-scoped values, such as the backend URL,
 /// in the message it reports.
@@ -922,8 +923,8 @@ fn assert_failed_turn_containing(output: &CodexOutput, needle: &str) {
         describe(output)
     );
     assert!(
-        has_error_message_containing(&output.stdout, needle),
-        "Codex should report the failure as an error event\n{}",
+        events(&output.stdout).any(|event| event["type"] == "error" && event["message"] == message),
+        "Codex should report the terminal failure as an error event\n{}",
         describe(output)
     );
 }

@@ -178,8 +178,9 @@ pub async fn start_scripted_http_backend(
 /// sequential request.
 ///
 /// Each [`HttpServerAction`] is one response turn. The backend advances to
-/// the next action after the previous one has been delivered. `Json` and
-/// `StreamSse` actions both consume exactly one request.
+/// the next action after the previous one has been delivered. Every
+/// [`HttpServerAction`] variant (`Json`, `StreamSse`, `TruncatedSse`) consumes
+/// exactly one request.
 ///
 /// # Panics
 ///
@@ -507,14 +508,16 @@ async fn execute_turn_action(stream: &mut tokio::net::TcpStream, action: &HttpSe
     }
 }
 
+/// HTTP response head shared by complete and truncated chunked SSE responses.
+const SSE_RESPONSE_HEAD: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n";
+
 /// Write a chunked transfer-encoded SSE response.
 async fn write_sse_response(
     stream: &mut tokio::net::TcpStream,
     events: &[String],
     inter_event_delay: Duration,
 ) -> bool {
-    let head = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n";
-    if stream.write_all(head).await.is_err() {
+    if stream.write_all(SSE_RESPONSE_HEAD).await.is_err() {
         return false;
     }
     for (index, event) in events.iter().enumerate() {
@@ -538,8 +541,7 @@ async fn write_sse_response(
 /// a chunked body cut off mid-transfer exactly as it would when an upstream
 /// dies after a non-terminal event.
 async fn write_truncated_sse_response(stream: &mut tokio::net::TcpStream, events: &[String]) -> bool {
-    let head = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n";
-    if stream.write_all(head).await.is_err() {
+    if stream.write_all(SSE_RESPONSE_HEAD).await.is_err() {
         return false;
     }
     for event in events {
