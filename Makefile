@@ -45,8 +45,8 @@ PRAXIS_AI_FEATURES ?= full
 LEAN_GRAPH_DENY := sqlx sqlx-core libsqlite3-sys native-tls \
 	jsonschema utoipa tiktoken-rs reqwest serde_json_path tonic prost
 # Upper bound on crates (name@version, normal + build edges, host target) in the
-# explicit lean graph. Linux measures 436 and macOS 440 with Cargo.lock.
-LEAN_GRAPH_BUDGET ?= 440
+# explicit lean graph. PPE 0.8 includes cap-std. Linux measures 448 and macOS 450.
+LEAN_GRAPH_BUDGET ?= 450
 STORE_BACKEND_FREE_FEATURES := standard,openai-all
 STORE_POSTGRES_FEATURES := standard,openai-all,store-postgres
 STORE_POSTGRES_CERT_AUTH_FEATURES := openai-responses,store-postgres-cert-auth
