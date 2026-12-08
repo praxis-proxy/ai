@@ -61,7 +61,7 @@ use base64::Engine as _;
 use bytes::Bytes;
 use praxis_ai_apis::{RecordAiMetadata as _, promotion::contains_control_chars};
 use praxis_core::{
-    config::{ChainRef, FilterEntry},
+    config::{ChainRef, FilterEntry, InsecureOptions},
     subrequest::{DEPTH_HEADER, SubRequestClient},
 };
 use praxis_filter::{
@@ -446,6 +446,14 @@ impl McpBrokerFilter {
             static_tools,
             supported_versions: validated.supported_versions.clone(),
         }
+    }
+
+    /// The backend chains this broker owns: the session chain, which
+    /// current-profile discovery shares, and the stateless discovery chain.
+    fn backend_chains(&self) -> impl Iterator<Item = &FilterPipeline> {
+        let session = self.backend.as_ref().and_then(|backend| backend.client.chain());
+        let discovery = self.discovery.as_ref().and_then(Discovery::stateless_chain);
+        session.into_iter().chain(discovery)
     }
 
     // -------------------------------------------------------------------------
@@ -1135,6 +1143,20 @@ impl HttpFilter for McpBrokerFilter {
         }
         if let Some(discovery) = self.discovery.as_mut() {
             discovery.visit_nested_pipelines(visitor);
+        }
+    }
+
+    /// Files the operator's backend `outbound_filters` read, so editing one
+    /// reloads the configuration.
+    fn referenced_files(&self) -> Vec<std::path::PathBuf> {
+        self.backend_chains()
+            .flat_map(FilterPipeline::referenced_files)
+            .collect()
+    }
+
+    fn apply_insecure_options(&self, options: &InsecureOptions) {
+        for chain in self.backend_chains() {
+            chain.apply_insecure_options(options);
         }
     }
 

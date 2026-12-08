@@ -395,6 +395,10 @@ impl McpToolPages for FilteredMcpBackendClient {
         page.map_err(McpBackendError::from)
     }
 
+    fn chain(&self) -> Option<&FilterPipeline> {
+        Some(&self.pipeline)
+    }
+
     fn visit_nested_pipelines(&mut self, visitor: &mut dyn FnMut(&mut FilterPipeline)) {
         // Configuration owns the chain uniquely until the filter is installed;
         // a shared handle would mean an exchange started before finalization.

@@ -12,7 +12,7 @@ use std::sync::{
 use async_trait::async_trait;
 use bytes::Bytes;
 use http::HeaderValue;
-use praxis_filter::{FilterAction, HttpFilter as _};
+use praxis_filter::{FilterAction, HttpFilter};
 
 use super::{
     BackendSessions, McpBrokerFilter,
@@ -1839,37 +1839,23 @@ struct VisitedChain {
 }
 
 /// Build the broker from `filter_yaml` through a real chain binding against
-/// `clusters_yaml`, install runtime resources the way server finalization
-/// does, and report what each visited chain carries before and after.
-fn visit_backend_chains(filter_yaml: &str, clusters_yaml: &str) -> (Vec<VisitedChain>, Vec<VisitedChain>) {
-    type Seen = (Vec<VisitedChain>, Vec<VisitedChain>);
-    let slot: Arc<Mutex<Option<Seen>>> = Arc::default();
+/// `clusters_yaml`, with `registry`'s filters available to its chains, and
+/// return what `inspect` reports about the built filter.
+fn inspect_bound_broker<T: Send + 'static>(
+    mut registry: praxis_filter::FilterRegistry,
+    filter_yaml: &str,
+    clusters_yaml: &str,
+    inspect: impl Fn(&mut Box<dyn HttpFilter>) -> T + Send + Sync + 'static,
+) -> T {
+    let slot: Arc<Mutex<Option<T>>> = Arc::new(Mutex::new(None));
     let captured = Arc::clone(&slot);
-    let mut registry = praxis_filter::FilterRegistry::with_builtins();
     registry
         .register_chain_binding(
             "mcp_probe",
             Arc::new(
                 move |config: &serde_yaml::Value, ctx: &praxis_filter::ChainBindingContext<'_>| {
                     let mut filter = McpBrokerFilter::from_config_with_binding(config, Some(ctx), None)?;
-                    let snapshot = |filter: &mut Box<dyn praxis_filter::HttpFilter>| {
-                        let mut seen = Vec::new();
-                        filter.visit_nested_pipelines(&mut |pipeline| {
-                            seen.push(VisitedChain {
-                                allow_private_upstreams: pipeline.allow_private_upstreams(),
-                                has_health_registry: pipeline.health_registry().is_some(),
-                            });
-                        });
-                        seen
-                    };
-                    let before = snapshot(&mut filter);
-                    let registry: praxis_core::health::HealthRegistry = Arc::default();
-                    filter.visit_nested_pipelines(&mut |pipeline| {
-                        pipeline.set_allow_private_upstreams(true);
-                        pipeline.set_health_registry(Arc::clone(&registry));
-                    });
-                    let after = snapshot(&mut filter);
-                    *captured.lock().unwrap() = Some((before, after));
+                    *captured.lock().unwrap() = Some(inspect(&mut filter));
                     Ok(filter)
                 },
             ),
@@ -1887,6 +1873,36 @@ fn visit_backend_chains(filter_yaml: &str, clusters_yaml: &str) -> (Vec<VisitedC
     )
     .unwrap();
     slot.lock().unwrap().take().expect("the broker was built")
+}
+
+/// Install runtime resources in the broker's backend chains the way server
+/// finalization does, and report what each visited chain carries before and
+/// after.
+fn visit_backend_chains(filter_yaml: &str, clusters_yaml: &str) -> (Vec<VisitedChain>, Vec<VisitedChain>) {
+    inspect_bound_broker(
+        praxis_filter::FilterRegistry::with_builtins(),
+        filter_yaml,
+        clusters_yaml,
+        |filter| {
+            let snapshot = |filter: &mut Box<dyn HttpFilter>| {
+                let mut seen = Vec::new();
+                filter.visit_nested_pipelines(&mut |pipeline| {
+                    seen.push(VisitedChain {
+                        allow_private_upstreams: pipeline.allow_private_upstreams(),
+                        has_health_registry: pipeline.health_registry().is_some(),
+                    });
+                });
+                seen
+            };
+            let before = snapshot(filter);
+            let registry: praxis_core::health::HealthRegistry = Arc::default();
+            filter.visit_nested_pipelines(&mut |pipeline| {
+                pipeline.set_allow_private_upstreams(true);
+                pipeline.set_health_registry(Arc::clone(&registry));
+            });
+            (before, snapshot(filter))
+        },
+    )
 }
 
 /// Both servers' clusters.
@@ -1963,4 +1979,100 @@ fn visit_skips_a_broker_without_backend_chains() {
     let (before, after) = visit_backend_chains(entry, "[]");
 
     assert!(before.is_empty() && after.is_empty(), "a static broker owns no chain");
+}
+
+/// Test filter for a backend chain: reports the file named in its config and
+/// counts the insecure options applied to it.
+struct ChainProbe {
+    /// File reported by `referenced_files`.
+    file: std::path::PathBuf,
+    /// Times `apply_insecure_options` ran.
+    applied: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl HttpFilter for ChainProbe {
+    fn name(&self) -> &'static str {
+        "chain_probe"
+    }
+
+    fn referenced_files(&self) -> Vec<std::path::PathBuf> {
+        vec![self.file.clone()]
+    }
+
+    fn apply_insecure_options(&self, _options: &praxis_core::config::InsecureOptions) {
+        self.applied.fetch_add(1, Ordering::SeqCst);
+    }
+
+    async fn on_request(
+        &self,
+        _ctx: &mut praxis_filter::HttpFilterContext<'_>,
+    ) -> Result<FilterAction, praxis_filter::FilterError> {
+        Ok(FilterAction::Continue)
+    }
+}
+
+/// Builtins plus `chain_probe`, whose instances count into `applied`.
+fn probe_registry(applied: &Arc<AtomicUsize>) -> praxis_filter::FilterRegistry {
+    let applied = Arc::clone(applied);
+    let mut registry = praxis_filter::FilterRegistry::with_builtins();
+    registry
+        .register(
+            "chain_probe",
+            praxis_filter::FilterFactory::Http(Arc::new(move |config: &serde_yaml::Value| {
+                let file = config["file"].as_str().unwrap_or_default().into();
+                let filter: Box<dyn HttpFilter> = Box::new(ChainProbe {
+                    file,
+                    applied: Arc::clone(&applied),
+                });
+                Ok(filter)
+            })),
+        )
+        .unwrap();
+    registry
+}
+
+/// What the broker reports for its backend chains: their referenced files
+/// and how many chain filters the insecure options reached.
+fn backend_chain_config(filter_yaml: &str) -> (Vec<std::path::PathBuf>, usize) {
+    let applied = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&applied);
+    inspect_bound_broker(probe_registry(&applied), filter_yaml, BOTH_CLUSTERS, move |filter| {
+        let before = counter.load(Ordering::SeqCst);
+        filter.apply_insecure_options(&praxis_core::config::InsecureOptions::default());
+        let reached = counter.load(Ordering::SeqCst) - before;
+        (filter.referenced_files(), reached)
+    })
+}
+
+#[test]
+fn session_chain_files_and_insecure_options_reach_the_broker() {
+    let entry = session_broker_entry().replace(
+        "    max_sessions: 16\n",
+        "    max_sessions: 16\n    outbound_filters:\n      - filter: chain_probe\n        file: /etc/praxis/session.yaml\n",
+    );
+    assert!(entry.contains("chain_probe"), "fixture must add the probe: {entry}");
+
+    let (files, reached) = backend_chain_config(&entry);
+
+    assert_eq!(
+        files,
+        [std::path::PathBuf::from("/etc/praxis/session.yaml")],
+        "a file the session chain reads must trigger a reload when edited"
+    );
+    assert_eq!(reached, 1, "insecure options must reach the session chain's filters");
+}
+
+#[test]
+fn stateless_discovery_chain_files_and_insecure_options_reach_the_broker() {
+    let entry = "- filter: mcp\n  protocol_profile: stateless\n  discovery:\n    outbound_filters:\n      - filter: chain_probe\n        file: /etc/praxis/discovery.yaml\n  servers:\n    - name: weather\n      cluster: weather-mcp\n      discover: true\n";
+
+    let (files, reached) = backend_chain_config(entry);
+
+    assert_eq!(
+        files,
+        [std::path::PathBuf::from("/etc/praxis/discovery.yaml")],
+        "a file the discovery chain reads must trigger a reload when edited"
+    );
+    assert_eq!(reached, 1, "insecure options must reach the discovery chain's filters");
 }

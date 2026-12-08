@@ -451,6 +451,12 @@ pub(crate) trait McpToolPages: Send + Sync {
         callout: &BackendCallout,
     ) -> Result<McpToolPage<serde_json::Value>, McpBackendError>;
 
+    /// The outbound chain the pages are fetched through; `None` for a
+    /// transport without one.
+    fn chain(&self) -> Option<&FilterPipeline> {
+        None
+    }
+
     /// Visit the outbound chain the pages are fetched through, so server
     /// runtime resources reach it. Called only during configuration.
     fn visit_nested_pipelines(&mut self, _visitor: &mut dyn FnMut(&mut FilterPipeline)) {}
@@ -738,6 +744,11 @@ impl Discovery {
         } else {
             debug_assert!(false, "mcp discovery chain must be uniquely owned during configuration");
         }
+    }
+
+    /// The stateless discovery chain, when this broker binds one.
+    pub(crate) fn stateless_chain(&self) -> Option<&FilterPipeline> {
+        self.stateless.as_ref()?.pages.chain()
     }
 
     /// Deadline for one request's discovery of every server it needs.
