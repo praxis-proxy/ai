@@ -3,7 +3,7 @@
 
 //! `OpenAI` Responses API translation for Chat Completions-compatible providers.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use serde::Deserialize;
 use serde_json::{Map, Number, Value, json};
@@ -713,8 +713,8 @@ fn build_chat_messages(
 /// Call IDs that an assistant `tool_calls` message expects tool answers for.
 ///
 /// Returns `None` for messages that do not open a tool-call block. The IDs
-/// are copied into owned `String`s so planning can hold them while scanning
-/// the whole slot list; the cost is one short allocation per expected call
+/// are copied into owned `String`s so planning can hold them while walking
+/// the slot list; the cost is one short allocation per expected call
 /// ID, once per translated request.
 fn expected_tool_answers(message: &Value) -> Option<Vec<String>> {
     if message.get("role").and_then(Value::as_str) != Some("assistant") {
@@ -770,28 +770,41 @@ fn keep_tool_answers_adjacent(messages: &mut Vec<Value>) {
 /// Each answer position is assigned to the first block that expects its call
 /// ID, so a block can collect answers that trail a later block. Answers that
 /// appear before their block, or that no block expects, are left in place.
-/// Planning scans the drained slot list once per expected call ID, so its cost
-/// is linear in history length per expected answer and it runs once per
-/// translated request; displacement itself is a single rebuild that moves
-/// each message exactly once.
+///
+/// Planning is a single pre-pass that groups answer positions by call ID into
+/// ascending queues, then one walk over the blocks. Blocks are visited in
+/// ascending order, so when a block takes an answer, queue entries at or
+/// before the block position are ineligible for this and every later block;
+/// they are discarded from the queue without being marked consumed and stay
+/// in place. Taking an answer removes it from its queue, which is exactly the
+/// "first unconsumed position after the block" the repair contract promises —
+/// including duplicate call IDs within one block and across blocks. The cost
+/// is linear in history length and it runs once per translated request;
+/// displacement itself is a single rebuild that moves each message exactly
+/// once.
 fn plan_answer_pulls(slots: &[Option<Value>], consumed: &mut HashSet<usize>) -> HashMap<usize, Vec<usize>> {
+    let mut answers_by_call_id: HashMap<&str, VecDeque<usize>> = HashMap::new();
+    for (position, slot) in slots.iter().enumerate() {
+        if let Some(id) = slot.as_ref().and_then(tool_answer_call_id) {
+            answers_by_call_id.entry(id).or_default().push_back(position);
+        }
+    }
+
     let mut pulled_after: HashMap<usize, Vec<usize>> = HashMap::new();
     for (block, slot) in slots.iter().enumerate() {
         let Some(needed) = slot.as_ref().and_then(expected_tool_answers) else {
             continue;
         };
         for id in &needed {
-            let answer = slots
-                .iter()
-                .enumerate()
-                .skip(block + 1)
-                .find(|&(candidate, candidate_slot)| {
-                    !consumed.contains(&candidate)
-                        && candidate_slot
-                            .as_ref()
-                            .is_some_and(|message| is_tool_answer_for(message, std::slice::from_ref(id)))
-                });
-            if let Some((position, _)) = answer {
+            let Some(queue) = answers_by_call_id.get_mut(id.as_str()) else {
+                continue;
+            };
+            // Discard answers at or before this block: they are ineligible
+            // here and in every later block, which only scans further ahead.
+            while queue.front().is_some_and(|&position| position <= block) {
+                queue.pop_front();
+            }
+            if let Some(position) = queue.pop_front() {
                 consumed.insert(position);
                 pulled_after.entry(block).or_default().push(position);
             }
@@ -800,13 +813,11 @@ fn plan_answer_pulls(slots: &[Option<Value>], consumed: &mut HashSet<usize>) -> 
     pulled_after
 }
 
-/// Whether `message` is a Chat `tool` answer for one of `needed` call IDs.
-fn is_tool_answer_for(message: &Value, needed: &[String]) -> bool {
-    message.get("role").and_then(Value::as_str) == Some("tool")
-        && message
-            .get("tool_call_id")
-            .and_then(Value::as_str)
-            .is_some_and(|answer_id| needed.iter().any(|needed_id| needed_id == answer_id))
+/// The call ID a Chat `tool` message answers, if any.
+fn tool_answer_call_id(message: &Value) -> Option<&str> {
+    (message.get("role").and_then(Value::as_str) == Some("tool"))
+        .then(|| message.get("tool_call_id").and_then(Value::as_str))
+        .flatten()
 }
 
 /// Append converted input messages to a Chat Completions message list.
@@ -2527,4 +2538,126 @@ fn usage_tokens(usage: Option<&Value>, field: &str) -> u64 {
         .and_then(|usage| usage.get(field))
         .and_then(Value::as_u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+#[expect(clippy::allow_attributes, reason = "blanket test suppressions")]
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::indexing_slicing,
+    clippy::too_many_lines,
+    reason = "tests"
+)]
+mod answer_planning_tests {
+    use std::collections::{HashMap, HashSet};
+
+    use serde_json::{Value, json};
+
+    use super::{expected_tool_answers, plan_answer_pulls};
+
+    /// Verbatim copy of the pre-#1892 quadratic planner, kept only in tests to
+    /// prove the queue-based rewrite is behavior-preserving on randomized
+    /// histories. Never ships in the binary.
+    fn plan_answer_pulls_reference(
+        slots: &[Option<Value>],
+        consumed: &mut HashSet<usize>,
+    ) -> HashMap<usize, Vec<usize>> {
+        let mut pulled_after: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (block, slot) in slots.iter().enumerate() {
+            let Some(needed) = slot.as_ref().and_then(expected_tool_answers) else {
+                continue;
+            };
+            for id in &needed {
+                let answer = slots
+                    .iter()
+                    .enumerate()
+                    .skip(block + 1)
+                    .find(|&(candidate, candidate_slot)| {
+                        !consumed.contains(&candidate)
+                            && candidate_slot.as_ref().is_some_and(|message| {
+                                message.get("role").and_then(Value::as_str) == Some("tool")
+                                    && message.get("tool_call_id").and_then(Value::as_str) == Some(id.as_str())
+                            })
+                    });
+                if let Some((position, _)) = answer {
+                    consumed.insert(position);
+                    pulled_after.entry(block).or_default().push(position);
+                }
+            }
+        }
+        pulled_after
+    }
+
+    /// Deterministic xorshift64* PRNG: failures are reproducible by seed.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    /// Randomized history over a small ID alphabet (forces duplicate call IDs),
+    /// including shapes the public request path rejects but planning must still
+    /// treat identically in both implementations: non-string `tool_call_id`
+    /// (never an answer), empty-string IDs, and drained `None` slots.
+    fn random_history(rng: &mut Rng) -> Vec<Option<Value>> {
+        const IDS: [&str; 4] = ["a", "b", "dup", ""];
+        let len = 1 + rng.below(12) as usize;
+        (0..len)
+            .map(|_| match rng.below(10) {
+                0..=2 => {
+                    let count = 1 + rng.below(3) as usize;
+                    Some(json!({
+                        "role": "assistant",
+                        "content": null,
+                        "tool_calls": (0..count)
+                            .map(|_| {
+                                let id = IDS[rng.below(IDS.len() as u64) as usize];
+                                json!({"id": id, "type": "function",
+                                       "function": {"name": "f", "arguments": "{}"}})
+                            })
+                            .collect::<Vec<_>>()
+                    }))
+                },
+                3..=6 => Some(json!({
+                    "role": "tool",
+                    "tool_call_id": IDS[rng.below(IDS.len() as u64) as usize],
+                    "content": "x"
+                })),
+                7 => Some(json!({
+                    "role": "tool",
+                    "tool_call_id": 7,
+                    "content": "non-string id must be ignored by both planners"
+                })),
+                8 => Some(json!({"role": "user", "content": "interlude"})),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn answer_planning_matches_the_reference_on_random_histories() {
+        for seed in 0..2000_u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+            let history = random_history(&mut rng);
+
+            let mut consumed_new = HashSet::new();
+            let planned = plan_answer_pulls(&history, &mut consumed_new);
+            let mut consumed_ref = HashSet::new();
+            let reference = plan_answer_pulls_reference(&history, &mut consumed_ref);
+
+            assert_eq!(planned, reference, "pull plan mismatch at seed {seed}");
+            assert_eq!(consumed_new, consumed_ref, "consumed set mismatch at seed {seed}");
+        }
+    }
 }
