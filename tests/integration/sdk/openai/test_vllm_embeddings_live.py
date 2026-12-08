@@ -68,6 +68,14 @@ def test_embedding_batch_rejects_input_over_model_limit(client):
     assert "512" in str(error.value)
 
 
+def test_embedding_batch_accepts_32_inputs(client):
+    model = os.environ["EMBEDDING_MODEL"]
+    response = client.embeddings.create(model=model, input=["test"] * 32, encoding_format="float")
+    assert [item.index for item in response.data] == list(range(32))
+    assert all(len(item.embedding) == 768 for item in response.data)
+    assert response.usage.prompt_tokens >= 32
+
+
 def test_unknown_embedding_model(client):
     with pytest.raises(NotFoundError):
         client.embeddings.create(model="praxis-missing-embedding-model", input="hello")

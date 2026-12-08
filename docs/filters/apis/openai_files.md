@@ -7,7 +7,7 @@ Serves Files metadata, downloads, and deletion for the caller's tenant.
 
 ## Configuration Notes
 
-`GET /v1/files`, `GET /v1/files/{file_id}` and `DELETE /v1/files/{file_id}` use the file catalog. `GET /v1/files/{file_id}/content` streams the file as `application/octet-stream` from the byte store after a catalog lookup, with `X-Content-Type-Options: nosniff` and `Content-Disposition: attachment` using a sanitized catalog filename. Upload requests continue down the pipeline.
+`GET /v1/files`, `GET /v1/files/{file_id}` and `DELETE /v1/files/{file_id}` use the file catalog. With an injected Files service, `GET /v1/files/{file_id}/content` streams the file as `application/octet-stream` after a catalog lookup, with `X-Content-Type-Options: nosniff` and `Content-Disposition: attachment` using a sanitized catalog filename. Uploads continue down the pipeline, as do downloads when the filter only has a catalog.
 
 To support transfers up to the Files maximum, set the top-level `body_limits.max_response_bytes` to at least the maximum file size. Set `body_limits.max_request_bytes` high enough for the full multipart upload, including the file, form fields, and multipart overhead. Both limits default to 10 MiB. If a stored file exceeds the response limit, its download can be cut off after it starts. See [Praxis body limits](https://praxis.fast/praxis/v0.8.0/operating/configuration/#payload-size-limits).
 
@@ -15,9 +15,26 @@ A delete hides the file at once and marks it for physical deletion. The backgrou
 
 Place `state_owner` earlier in the chain to establish a trusted owner. Local requests without one return 401. Missing, expired, pending, failed, deleted and other tenants' files return 404. Invalid request parameters return 400. Catalog and byte-store failures before streaming return a generic 500. A failure during streaming terminates the response.
 
-Production registration and storage provisioning are tracked in #504.
+Production registration and byte-store provisioning are tracked in #504.
 
-No settings yet: catalog and store provisioning land with the serving runtime wiring. Unknown fields are rejected so a misspelled setting fails at pipeline construction.
+Unknown fields are rejected so a misspelled setting fails at pipeline construction.
+
+## Configuration
+
+| Field | Type | Required | Description |
+|-------|------|---------|-------------|
+| `catalog` | object | yes | Metadata catalog settings. |
+| `catalog.postgres` | object | yes | `PostgreSQL` catalog. Requires `store-postgres`. |
+| `catalog.postgres.database_url` | string (secret) | yes | Database connection URL. Wrapped in [`SecretString`] to prevent accidental logging of credentials. |
+| `catalog.postgres.files_table` | string | no | Table name for file records. Defaults to `openai_files`. |
+| `catalog.postgres.tenant_quota_bytes` | integer | yes | Per-tenant byte quota across live and reserved files. |
+| `catalog.postgres.pool` | PoolConfig | no | Connection pool tuning options. |
+| `catalog.postgres.ssl_mode` | SslMode | no | TLS mode for `PostgreSQL` connections. |
+| `catalog.postgres.ssl_root_cert` | string (secret) | no | Path to a PEM-encoded root CA certificate. |
+| `catalog.postgres.ssl_client_cert` | string (secret) | no | Path to a PEM-encoded client certificate for mutual TLS. |
+| `catalog.postgres.ssl_client_key` | string (secret) | no | Path to the PEM-encoded PKCS#8 private key for `ssl_client_cert`. |
+| `catalog.postgres.require_certificate_authentication` | bool | no | Enforce the certificate-authentication compliance profile. |
+| `catalog.postgres.allow_private_database_url` | bool | no | Allow `PostgreSQL` URLs that target local-sensitive addresses (local development and tests only). |
 
 ## Example
 
@@ -26,4 +43,11 @@ No settings yet: catalog and store provisioning land with the serving runtime wi
   mode: single_tenant
   tenant_id: development
 - filter: openai_files
+  catalog:
+    postgres:
+      database_url: "${DATABASE_URL}"
+      files_table: openai_files # optional, default openai_files
+      tenant_quota_bytes: 10737418240
+      # optional: pool, ssl_mode, ssl_root_cert, ssl_client_cert, ssl_client_key,
+      #           require_certificate_authentication, allow_private_database_url
 ```

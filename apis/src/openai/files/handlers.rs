@@ -17,7 +17,10 @@ use praxis_filter::{FilterError, StreamingResponseBody, StreamingTerminalRespons
 use serde::{Deserialize as _, Serialize};
 use serde_json::{Map, Value};
 
-use super::{FileDownload, FileServiceError, FileStream, contracts::ListFilesQuery, routes::BINARY_CONTENT_TYPE};
+use super::{
+    FILES_FILTER_NAME, FileDownload, FileServiceError, FileStream, contracts::ListFilesQuery,
+    routes::BINARY_CONTENT_TYPE,
+};
 use crate::openai::{error::ErrorResponse, query::decode_query_component_strict};
 
 /// Prevent caches from storing tenant-scoped file downloads and download errors.
@@ -154,7 +157,7 @@ pub(super) fn unavailable_response() -> Result<TerminalResponse, FilterError> {
 /// Serialize `body` as a buffered JSON response.
 pub(super) fn json_response<T: Serialize>(status: u16, body: &T) -> Result<TerminalResponse, FilterError> {
     let bytes = serde_json::to_vec(body)
-        .map_err(|error| FilterError::from(format!("openai_files: serialize failed: {error}")))?;
+        .map_err(|error| FilterError::from(format!("{FILES_FILTER_NAME}: serialize failed: {error}")))?;
     let mut headers = HeaderMap::new();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     Ok(TerminalResponse::new(status).with_headers(headers).with_body(bytes))

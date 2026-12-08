@@ -34,7 +34,6 @@ use praxis_filter::{
 };
 use tracing::{trace, warn};
 
-pub use self::broker::McpBrokerBackendSelectorFilter;
 use self::{
     config::{McpConfig, MismatchBehavior, MissingHeaderBehavior, build_config},
     envelope::{McpEnvelope, extract_mcp_envelope},
@@ -104,7 +103,8 @@ impl McpFilter {
     }
 
     /// Create a filter with a chain-binding context, which the static catalog
-    /// broker needs to bind its `backend_sessions` handshake chain.
+    /// broker needs to resolve its server clusters and bind its backend
+    /// outbound chain.
     ///
     /// `fallback_client` is used for handshakes when the request context
     /// exposes no shared sub-request client.
