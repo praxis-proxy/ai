@@ -80,6 +80,30 @@ Tool declarations, tool choices, assistant tool calls, and tool results keep
 their existing validation and conversion. None of the options above change
 response conversion or the incremental SSE translator.
 
+## Responses, usage, and errors
+
+| Anthropic `stop_reason` | Chat Completions `finish_reason` |
+|---|---|
+| `end_turn`, `stop_sequence` | `stop` |
+| `tool_use` | `tool_calls` |
+| `max_tokens`, `model_context_window_exceeded` | `length` |
+| `refusal` | `content_filter` |
+
+`prompt_tokens` sums uncached, cache-read, and cache-creation input tokens.
+`completion_tokens` counts output tokens. For example, 10 uncached input tokens,
+1,000 cache reads, 50 cache writes, and 4 output tokens yield 1,060 prompt tokens
+and 1,064 total tokens. A buffered response also reports the provider's cache-read
+count in `prompt_tokens_details.cached_tokens` when present. For streaming,
+request `stream_options.include_usage: true` to receive totals in the final usage
+chunk before `[DONE]`.
+
+Provider HTTP errors keep their status and expose it in `error.code`. HTTP 429 maps
+to `rate_limit_error`, 5xx to `server_error`, and other provider HTTP errors to
+`invalid_request_error`. The [controlled SDK tests](../../tests/integration/sdk/openai/test_selected_anthropic_chat_completions.py)
+exercise HTTP 429 and 529, cache accounting, and terminal streaming usage.
+The [hosted qualification guide](hosted-translation-nightly.md#openai-chat-completions-to-anthropic-messages)
+covers live tool round trips, usage and an invalid request on the pinned model.
+
 ## Body limits
 
 Request and response buffering limits are independent:
