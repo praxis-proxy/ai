@@ -680,7 +680,7 @@ jobs:
           # Turn termination, provider errors and usage accounting run through
           # the native example, whose response store needs sqlite.
           test "$(cargo test -p praxis-tests-integration --features openai-all,store-sqlite --test suite \
-            codex_faults::pinned_codex_ -- --list | grep -c ': test$')" -eq 6
+            codex_faults::pinned_codex_ -- --list | grep -c ': test$')" -eq 9
 
       - name: Run pinned Codex HTTP acceptance test without external network access
         env:
@@ -737,7 +737,7 @@ jobs:
                   cargo test --offline -p praxis-tests-integration --features openai-all,store-sqlite --test suite \
                     codex_faults::pinned_codex_ \
                     | tee target/codex-http-faults.log
-                  grep -F \"test result: ok. 6 passed; 0 failed; 0 ignored;\" target/codex-http-faults.log
+                  grep -F \"test result: ok. 9 passed; 0 failed; 0 ignored;\" target/codex-http-faults.log
                 "
           ' bash \
             "$runner_uid" \
