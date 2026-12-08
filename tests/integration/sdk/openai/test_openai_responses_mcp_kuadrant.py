@@ -30,6 +30,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from urllib.parse import urlparse
 
 import httpx
 import pytest
@@ -317,7 +318,11 @@ def _full_flow_config(proxy_port, model_port, gateway_url, nemo_port, db_path):
 
     replace_exact('127.0.0.1:8080', f'127.0.0.1:{proxy_port}')
     replace_exact('127.0.0.1:3001', f'127.0.0.1:{model_port}', expected=6)
-    replace_exact('http://127.0.0.1:8001/mcp', gateway_url)
+    # The broker reaches the gateway through the trusted-mcp cluster and keeps
+    # the /mcp path, so only the cluster endpoint changes.
+    gateway = urlparse(gateway_url)
+    assert gateway.path == "/mcp", gateway_url
+    replace_exact('endpoints: ["127.0.0.1:8001"]', f'endpoints: ["{gateway.netloc}"]')
     replace_exact(
         'sqlite://responses.db?mode=rwc',
         f'sqlite://{db_path}?mode=rwc',

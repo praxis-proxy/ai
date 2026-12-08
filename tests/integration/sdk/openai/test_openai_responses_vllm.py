@@ -431,9 +431,13 @@ def _write_full_flow_config(
             "                # Require the per-user key",
         )
     if mcp_endpoint is not None:
-        mcp_anchor = "server_url: http://127.0.0.1:8001/mcp"
+        # The broker reaches the MCP server through the trusted-mcp cluster
+        # and keeps the /mcp path, so only the cluster endpoint changes.
+        parsed = urlparse(mcp_endpoint)
+        assert parsed.path == "/mcp", mcp_endpoint
+        mcp_anchor = 'endpoints: ["127.0.0.1:8001"]'
         assert config.count(mcp_anchor) == 1, config
-        config = config.replace(mcp_anchor, f"server_url: {mcp_endpoint}")
+        config = config.replace(mcp_anchor, f'endpoints: ["{parsed.netloc}"]')
     if nemo_port is not None:
         nemo_anchor = "http://127.0.0.1:3003/v1/checks"
         assert config.count(nemo_anchor) == 1
@@ -721,10 +725,17 @@ class MCPHandler(BaseHTTPRequestHandler):
         rid = req.get("id")
 
         if method == "initialize":
+            # Answer with the requested version when this server supports it,
+            # as MCP lifecycle negotiation requires. The broker requests
+            # 2025-03-26.
+            requested = (req.get("params") or {}).get("protocolVersion")
+            supported = {"2025-03-26", self.mcp_protocol_version}
             self._json_rpc(
                 rid,
                 {
-                    "protocolVersion": self.mcp_protocol_version,
+                    "protocolVersion": (
+                        requested if requested in supported else self.mcp_protocol_version
+                    ),
                     "capabilities": {"tools": {"listChanged": False}},
                     "serverInfo": {"name": "weather-mock", "version": "0.1.0"},
                 },
@@ -8563,9 +8574,18 @@ def test_mcp_connector_inside_irr(tmp_path, nemo_guardrails_server, scenario):
         ))
         try:
             yaml = config.read_text()
-            anchor = "              - filter: openai_mcp_connector\n"
-            assert yaml.count(anchor) == 1
-            yaml = yaml.replace(anchor, anchor + "                outbound_chain: test-mcp-egress\n")
+            # This test covers MCP listing inside IRR, not the broker (the Rust
+            # full-flow tests cover that). Swap the broker connector for a URL
+            # connector whose outbound chain marks every exchange it sends.
+            start = yaml.index("                    broker_path: /mcp\n")
+            end_anchor = "                        - name: trusted-mcp\n"
+            end = yaml.index(end_anchor, start) + len(end_anchor)
+            yaml = (
+                yaml[:start]
+                + f"                    server_url: http://127.0.0.1:{mcp_port}/mcp\n"
+                + "                outbound_chain: test-mcp-egress\n"
+                + yaml[end:]
+            )
             yaml = yaml.replace(
                 "\nfilter_chains:\n",
                 "\nfilter_chains:\n"

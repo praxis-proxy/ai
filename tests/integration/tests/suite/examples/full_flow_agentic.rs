@@ -2538,10 +2538,15 @@ fn full_flow_mcp_broker_forwards_caller_context_to_the_server_only() {
     assert_eq!(model_requests.len(), 2, "the tool result re-enters inference");
     for request in model_requests {
         let headers = request.headers.to_lowercase();
-        for secret in [MCP_CREDENTIAL, MCP_ASSERTION, SPOOFED] {
+        // Name each value instead of printing it in the failure message.
+        for (label, value) in [
+            ("the MCP credential", MCP_CREDENTIAL),
+            ("the MCP assertion", MCP_ASSERTION),
+            ("a spoofed value", SPOOFED),
+        ] {
             assert!(
-                !headers.contains(&secret.to_lowercase()) && !request.body.contains(secret),
-                "the inference backend must not receive {secret}"
+                !headers.contains(&value.to_lowercase()) && !request.body.contains(value),
+                "the inference backend must not receive {label}"
             );
         }
         // The client's own Authorization may reach inference; the MCP bearer
