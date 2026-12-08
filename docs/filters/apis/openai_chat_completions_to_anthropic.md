@@ -17,13 +17,14 @@ Installing this filter enables translation for selected Anthropic providers.
 
 Anthropic candidates have the caller's `authorization` and `x-api-key` removed; `credential_inject` installs the selected provider credential.
 
-The compatibility contract defaults an omitted token limit to 4096 and ignores `user`, `n`, and `seed` after validating their types. Anthropic returns one completion and chooses its own random seed. With tools, `parallel_tool_calls: false` limits the provider to one tool call per turn. Other unsupported fields fail with HTTP 400.
+The compatibility contract defaults an omitted token limit to 4096 and ignores `user` and `seed` after validating their types. Anthropic Messages returns a single choice. Requests for `n > 1` receive HTTP 400 unless `allow_lossy_features` includes `multiple_choices`. With tools, `parallel_tool_calls: false` limits the provider to one tool call per turn.
 
 ## Configuration
 
 | Field | Type | Required | Description |
 |-------|------|---------|-------------|
 | `api_version` | string | no | Operator-selected Anthropic contract: `2023-06-01` (default) or `2026-10-21`. Independent of caller headers; sampling validation remains the responsibility of the backend. |
+| `allow_lossy_features` | `multiple_choices`[] | no | Set `multiple_choices` to return one choice when `n` exceeds one. Empty by default. |
 | `max_body_bytes` | integer | no | Compatibility setting for the former shared request/response limit. A direction-specific limit takes precedence when set. |
 | `max_request_body_bytes` | integer | no | Maximum complete translated Chat Completions request body. |
 | `max_response_body_bytes` | integer | no | Maximum complete Anthropic JSON response body retained for conversion. |

@@ -9,6 +9,9 @@ use base64::{engine::general_purpose::STANDARD, read::DecoderReader};
 use serde_json::{Map, Value, json};
 use url::Url;
 
+use super::config::ChatToAnthropicLossyFeature;
+use crate::lossy_translation::require_opt_in;
+
 /// Request details retained for response JSON and SSE conversion.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct RequestProfile {
@@ -61,14 +64,18 @@ pub(crate) fn rewrite_openai_target_model(bytes: &[u8], target_model: &str) -> R
     clippy::too_many_lines,
     reason = "The strict request mapping keeps validation adjacent to each field conversion"
 )]
-pub(crate) fn translate_request(bytes: &[u8], target_model: &str) -> Result<(Vec<u8>, RequestProfile), String> {
+pub(crate) fn translate_request(
+    bytes: &[u8],
+    target_model: &str,
+    allowed: &[ChatToAnthropicLossyFeature],
+) -> Result<(Vec<u8>, RequestProfile), String> {
     let mut value: Value =
         serde_json::from_slice(bytes).map_err(|error| format!("invalid Chat Completions JSON: {error}"))?;
     let object = value
         .as_object_mut()
         .ok_or("Chat Completions request must be a JSON object")?;
     reject_unknown_fields(object)?;
-    validate_ignored_legacy_fields(object)?;
+    validate_ignored_legacy_fields(object, allowed)?;
 
     let client_model = take_string(object, "model")?;
     if client_model.trim().is_empty() {
@@ -181,16 +188,25 @@ fn resolve_max_tokens(object: &mut Map<String, Value>) -> Result<u64, String> {
 
 /// Validate the small set of legacy-accepted fields whose semantics are not
 /// represented by Anthropic Messages, then drop them from the upstream body.
-fn validate_ignored_legacy_fields(object: &mut Map<String, Value>) -> Result<(), String> {
+fn validate_ignored_legacy_fields(
+    object: &mut Map<String, Value>,
+    allowed: &[ChatToAnthropicLossyFeature],
+) -> Result<(), String> {
     if let Some(user) = object.remove("user")
         && !user.is_string()
     {
         return Err("Chat Completions user must be a string".to_owned());
     }
-    if let Some(n) = object.remove("n")
-        && n.as_u64().is_none_or(|value| value == 0)
-    {
-        return Err("Chat Completions n must be a positive integer".to_owned());
+    if let Some(n) = object.remove("n") {
+        match n.as_u64() {
+            Some(1) => {},
+            None | Some(0) => return Err("Chat Completions n must be a positive integer".to_owned()),
+            Some(_) => require_opt_in(
+                allowed,
+                &ChatToAnthropicLossyFeature::MultipleChoices,
+                "Anthropic Messages returns one choice. Set n to 1 or ask your administrator to enable lossy translation for multiple choices.",
+            )?,
+        }
     }
     if let Some(seed) = object.remove("seed")
         && seed.as_i64().is_none()

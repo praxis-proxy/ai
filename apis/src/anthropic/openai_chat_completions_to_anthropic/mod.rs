@@ -133,10 +133,10 @@ struct BufferedJsonResponse {
 /// removed; `credential_inject` installs the selected provider credential.
 ///
 /// The compatibility contract defaults an omitted token limit to 4096 and
-/// ignores `user`, `n`, and `seed` after validating their types. Anthropic
-/// returns one completion and chooses its own random seed.
+/// ignores `user` and `seed` after validating their types. Anthropic Messages
+/// returns a single choice. Requests for `n > 1` receive HTTP 400 unless
+/// `allow_lossy_features` includes `multiple_choices`.
 /// With tools, `parallel_tool_calls: false` limits the provider to one tool call per turn.
-/// Other unsupported fields fail with HTTP 400.
 pub struct OpenaiChatCompletionsToAnthropicFilter {
     /// Filter body-processing limits.
     config: OpenaiChatCompletionsToAnthropicConfig,
@@ -342,16 +342,17 @@ impl HttpFilter for OpenaiChatCompletionsToAnthropicFilter {
             }
             return Ok(SelectedUpstreamBodyOutcome::Continue);
         }
-        let (translated, request) = match request::translate_request(bytes, &profile.target_model) {
-            Ok(result) => result,
-            Err(error) => {
-                return Ok(SelectedUpstreamBodyOutcome::Reject(Self::openai_error_rejection(
-                    400,
-                    "invalid_request_error",
-                    &error,
-                )));
-            },
-        };
+        let (translated, request) =
+            match request::translate_request(bytes, &profile.target_model, &self.config.allow_lossy_features) {
+                Ok(result) => result,
+                Err(error) => {
+                    return Ok(SelectedUpstreamBodyOutcome::Reject(Self::openai_error_rejection(
+                        400,
+                        "invalid_request_error",
+                        &error,
+                    )));
+                },
+            };
         ctx.record_ai_metadata(REQUEST_STREAM, request.stream.to_string());
         ctx.record_ai_metadata(CLIENT_MODEL, request.client_model);
         ctx.record_ai_metadata(INCLUDE_USAGE, request.include_usage.to_string());
