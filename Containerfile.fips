@@ -94,6 +94,7 @@ COPY store-backends store-backends
 COPY apis apis
 COPY filters filters
 COPY server server
+COPY examples/configs examples/configs
 COPY integrations integrations
 COPY tests tests
 COPY xtask xtask
@@ -200,6 +201,9 @@ COPY --from=builder --chown=root:root --chmod=0444 /src/integrations/llmd/ext-pr
 
 COPY --from=builder --chown=root:root --chmod=0555 \
     /fips/praxis-ai /usr/local/bin/praxis-ai
+
+# Alias so tooling that invokes `praxis` can run this image.
+RUN ln -s praxis-ai /usr/local/bin/praxis
 
 USER 1001:1001
 

@@ -226,7 +226,9 @@ pub(crate) enum TranslationError {
     #[error("{0} must be a JSON object")]
     ExpectedObject(&'static str),
     /// A Responses input value has no valid Chat Completions representation.
-    #[error("unsupported Responses input type for Chat Completions translation: {0}")]
+    #[error(
+        "unsupported Responses input type for Chat Completions translation: {0}. Send `input` as a string or array of input items."
+    )]
     UnsupportedInputType(&'static str),
     /// A Responses input item omitted a field required for faithful translation.
     #[error("Responses {item_type} input item is missing required field `{field}`")]
@@ -248,7 +250,9 @@ pub(crate) enum TranslationError {
     #[error("Responses function_call_output input item field `output` must be a string or array of input_text parts")]
     InvalidFunctionCallOutput,
     /// A function output array contains a part that cannot become tool text.
-    #[error("unsupported Responses function_call_output part for Chat Completions translation: {0}")]
+    #[error(
+        "unsupported Responses function_call_output part for Chat Completions translation: {0}. Send `output` as a string or an array of `input_text` parts."
+    )]
     UnsupportedFunctionCallOutputPart(String),
     /// A compaction item's `encrypted_content` is not valid base64 or UTF-8.
     #[error("Responses compaction input item field `encrypted_content` {0}")]
@@ -260,22 +264,30 @@ pub(crate) enum TranslationError {
     #[error("Responses input item field `type` must be a string")]
     InvalidInputItemType,
     /// A Responses input item has no Chat Completions-compatible representation.
-    #[error("unsupported Responses input item type for Chat Completions translation: {0}")]
+    #[error(
+        "unsupported Responses input item type for Chat Completions translation: {0}. Remove the unsupported item from `input` or use an endpoint that supports it."
+    )]
     UnsupportedInputItemType(String),
     /// A Responses content part has no Chat Completions-compatible representation.
-    #[error("unsupported Responses content part type for Chat Completions translation: {0}")]
+    #[error(
+        "unsupported Responses content part type for Chat Completions translation: {0}. Remove the unsupported part from `input` or use an endpoint that supports it."
+    )]
     UnsupportedContentPartType(String),
     /// A Responses content part has a supported type but unsupported fields.
     #[error("unsupported Responses content part for Chat Completions translation: {0}")]
     UnsupportedContentPart(String),
     /// A Responses tool has no Chat Completions-compatible representation.
-    #[error("unsupported Responses tool type for Chat Completions translation: {0}")]
+    #[error(
+        "unsupported Responses tool type for Chat Completions translation: {0}. Remove the unsupported entry from `tools` or use an endpoint that supports it."
+    )]
     UnsupportedToolType(String),
     /// A present tools field cannot be translated unless it is an array.
     #[error("Responses `tools` must be an array for Chat Completions translation")]
     InvalidTools,
     /// A Responses tool choice has no Chat Completions-compatible representation.
-    #[error("unsupported Responses tool_choice type for Chat Completions translation: {0}")]
+    #[error(
+        "unsupported Responses tool_choice type for Chat Completions translation: {0}. Omit `tool_choice` or select a supported tool."
+    )]
     UnsupportedToolChoiceType(String),
     /// A successful Chat Completions response is missing required translation state.
     #[error("invalid Chat Completions response: {0}")]
@@ -296,10 +308,12 @@ pub(crate) enum TranslationError {
     #[error("invalid Responses file_search tool for Chat Completions translation: {0}")]
     InvalidFileSearchTool(&'static str),
     /// A reasoning summary was requested for a dialect without a safe-summary contract.
-    #[error("reasoning.summary is not supported by the configured reasoning dialect")]
+    #[error(
+        "reasoning.summary is not supported by the configured reasoning dialect. Omit `reasoning.summary` or `reasoning.generate_summary`, or set the summary control to `auto`. For explicit summaries, ask your platform administrator for a route that supports them."
+    )]
     UnsupportedReasoningSummary,
     /// The request specified conflicting reasoning summary controls.
-    #[error("reasoning.summary and reasoning.generate_summary conflict")]
+    #[error("reasoning.summary and reasoning.generate_summary conflict. Send only `reasoning.summary`.")]
     ConflictingReasoningSummary,
     /// The provider returned more raw reasoning than the configured limit allows.
     #[error("raw reasoning content ({bytes} bytes) exceeds the configured maximum of {max_bytes} bytes")]

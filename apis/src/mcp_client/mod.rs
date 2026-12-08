@@ -7,6 +7,7 @@
 //! MCP tool declarations. Designed for reuse by `mcp_tool` (#27)
 //! when `call_tool` support is added.
 
+mod listing;
 mod session;
 #[cfg_attr(
     all(feature = "mcp", not(feature = "openai-mcp-tools")),
@@ -54,21 +55,23 @@ use secrecy::{ExposeSecret as _, SecretString};
 #[cfg(any(test, feature = "openai-mcp-tools"))]
 pub(crate) use self::subrequest_transport::validate_mcp_target;
 pub use self::{
-    session::{McpInitializeError, McpSessionCallout, McpSessionClient, McpSessionError, McpSessionInit},
-    streaming_selector::McpStreamingSelectorFilter,
+    listing::{MAX_PAGES, McpListingError, McpListingLimits, McpToolPage, paginate_tools},
+    session::{
+        McpInitializeError, McpListingScope, McpSessionCallout, McpSessionClient, McpSessionError, McpSessionInit,
+    },
     subrequest_transport::{McpExchangeStage, McpStreamingRequested},
 };
-use self::{session_pool::PooledSession, subrequest_transport::MAX_CONTROL_RESPONSE_BYTES};
+use self::{
+    session_pool::PooledSession, streaming_selector::McpStreamingSelectorFilter,
+    subrequest_transport::MAX_CONTROL_RESPONSE_BYTES,
+};
 #[cfg_attr(
     not(feature = "mcp"),
     expect(unused_imports, reason = "the hosted MCP adapters import the rest of the client")
 )]
 pub(crate) use self::{
     session_pool::{McpPoolKey, McpPoolNamespace, McpSessionPool},
-    subrequest_transport::{
-        McpCallout, bind_mcp_outbound_chain, build_bare_outbound_pipeline, mcp_resolution_policy,
-        transport_signal_error,
-    },
+    subrequest_transport::{McpCallout, build_bare_outbound_pipeline, mcp_resolution_policy, transport_signal_error},
 };
 use crate::StateOwner;
 
@@ -93,7 +96,7 @@ pub(crate) struct McpConnectorContext<'a> {
 /// Cumulative byte budget for a complete `tools/list` result across all
 /// paginated pages.
 ///
-/// Each page is already wire-bounded to [`MAX_CONTROL_RESPONSE_BYTES`] before
+/// Each page is already wire-bounded to the 1 MiB control-response ceiling before
 /// deserialization, but pagination must not multiply that ceiling: without an
 /// aggregate cap a server could return up to [`MAX_PAGES`] near-ceiling pages —
 /// each carrying a single, count-cheap tool that stays under `max_tools` — and
@@ -101,11 +104,11 @@ pub(crate) struct McpConnectorContext<'a> {
 /// server, amplified across concurrently resolved servers). This bounds that
 /// union. It is deliberately generous relative to a realistic listing (128
 /// tools averaging 32 KiB) so well-behaved servers are never rejected.
-pub(super) const MAX_LISTING_RESPONSE_BYTES: usize = 4 * MAX_CONTROL_RESPONSE_BYTES;
+pub const MAX_LISTING_RESPONSE_BYTES: usize = 4 * MAX_CONTROL_RESPONSE_BYTES;
 
 /// Per-call ceilings reserved by the Responses request-wide budget before a
-/// budgeted MCP side effect. Budgeted calls use fresh sessions so an older
-/// pooled transport cannot retain a less restrictive response ceiling.
+/// budgeted MCP side effect. Each call installs them on the session it uses,
+/// including a pooled session's open GET stream.
 #[derive(Clone, Copy)]
 pub(crate) struct McpBudgetedCallLimits {
     /// Maximum raw bytes in one JSON-RPC response or SSE operation.
@@ -435,7 +438,7 @@ pub(crate) async fn list_tools_with_forwarded_headers_budgeted(
     // control ceiling before deserialization, so an untrusted server cannot
     // exhaust proxy memory before `max_tools` (a count-only limit) is ever
     // evaluated. Across pagination the decoded listing is additionally
-    // bounded by `MAX_LISTING_RESPONSE_BYTES` (see `paginate_tools`).
+    // bounded by `MAX_LISTING_RESPONSE_BYTES` (see `paginate_peer_tools`).
     let display_url = parse_display_url(server_url);
     let resolution_policy = mcp_resolution_policy(connector_context.is_some());
     let owner = connector_context.map(|context| context.owner.clone());
@@ -478,7 +481,7 @@ pub(crate) async fn list_tools_with_forwarded_headers_budgeted(
         let listing_limit = budget.map_or(MAX_LISTING_RESPONSE_BYTES, |(_, limit)| {
             limit.min(MAX_LISTING_RESPONSE_BYTES)
         });
-        let tools = Box::pin(paginate_tools(client, max_tools, listing_limit, &display_url))
+        let tools = Box::pin(paginate_peer_tools(client, max_tools, listing_limit, &display_url))
             .await
             .map_err(|err| transport_signal_error(&signal, &display_url).unwrap_or(err))?;
         tools_to_json(tools)
@@ -597,7 +600,7 @@ async fn open_tool_session(
         })
     })?;
     signal_state.finish_exchange(&signal);
-    Ok(PooledSession::new(service, signal_state, max_result_bytes))
+    Ok(PooledSession::new(service, signal_state))
 }
 
 /// Issue one `tools/call` on an already-initialized session without closing it.
@@ -684,10 +687,11 @@ pub(crate) async fn call_tool_with_forwarded_headers(
 }
 
 /// Execute a budgeted call with transport limits reserved by the Responses
-/// owner. The fresh session keeps a pooled transport's older, larger ceilings
-/// from bypassing this request's limit.
+/// owner. A pooled session applies this call's limits, never the ceilings of
+/// the call it was opened for.
 #[expect(clippy::too_many_arguments, reason = "mirrors the unbudgeted MCP call boundary")]
 pub(crate) async fn call_tool_with_forwarded_headers_budgeted(
+    pool: Option<(&McpSessionPool, &McpPoolKey)>,
     server_url: &str,
     headers: Option<&serde_json::Value>,
     authorization: Option<&str>,
@@ -702,7 +706,7 @@ pub(crate) async fn call_tool_with_forwarded_headers_budgeted(
     limits: McpBudgetedCallLimits,
 ) -> Result<rmcp::model::CallToolResult, McpClientError> {
     call_tool_with_limits(
-        None,
+        pool,
         server_url,
         headers,
         authorization,
@@ -720,7 +724,7 @@ pub(crate) async fn call_tool_with_forwarded_headers_budgeted(
 }
 
 /// Execute the common pooled or fresh MCP session path with optional budgeted
-/// transport bounds. Only unbudgeted callers can reuse the session pool.
+/// transport bounds, which each call installs on the session it uses.
 #[expect(
     clippy::too_many_arguments,
     reason = "shared budgeted and unbudgeted MCP call boundary"
@@ -750,16 +754,17 @@ async fn call_tool_with_limits(
 ) -> Result<rmcp::model::CallToolResult, McpClientError> {
     let display_url = parse_display_url(server_url);
     let deadline = tokio::time::Instant::now() + timeout;
+    let limits = subrequest_transport::McpCallLimits::for_tool(max_result_bytes, budgeted_limits);
     // 1. Reuse a warm session for this exact identity, if one exists. A reused session only ever existed after a prior
-    //    clean success. Checkout rejects closed, expired, or limit-mismatched sessions before any request is sent;
-    //    those sessions are explicitly closed in the background so their DELETE cannot consume this call's delivery
-    //    deadline, and a miss safely falls through to a fresh open. Each attempt installs a fresh transport signal so
-    //    an idle GET-stream failure cannot poison this call.
-    if let Some((pool, key)) = pool.filter(|_| budgeted_limits.is_none()) {
-        let checkout = pool.checkout(key, max_result_bytes);
+    //    clean success. Checkout rejects closed or expired sessions before any request is sent; those sessions are
+    //    explicitly closed in the background so their DELETE cannot consume this call's delivery deadline, and a miss
+    //    safely falls through to a fresh open. Each attempt installs a fresh transport signal so an idle GET-stream
+    //    failure cannot poison this call.
+    if let Some((pool, key)) = pool {
+        let checkout = pool.checkout(key);
         session_pool::close_sessions_in_background(checkout.rejected);
         if let Some(session) = checkout.session {
-            let signal = session.begin_call();
+            let signal = session.begin_call(limits);
             let outcome = tokio::time::timeout_at(
                 deadline,
                 invoke_tool(&session, &signal, tool_name, arguments, &display_url),
@@ -768,21 +773,20 @@ async fn call_tool_with_limits(
             session.finish_call(&signal);
             return match outcome {
                 Ok(Ok(result)) => {
-                    let rejected = pool.checkin(key.clone(), session);
-                    session_pool::close_sessions_in_background(rejected);
+                    check_in_session(pool, key, session, budgeted_limits).await;
                     Ok(result)
                 },
                 // A reused session's failure is evicted, never retried: rmcp already transparently reinitializes a 404
                 // `SessionExpired` session, so any error surfaced here is genuine and of unknown delivery — retrying a
                 // timeout or 5xx could execute a non-idempotent tool twice (at-most-once for the reused path).
                 Ok(Err(err)) => {
-                    session.close_before(deadline).await;
+                    close_fresh_session(session, deadline, budgeted_limits).await;
                     Err(err)
                 },
                 Err(_elapsed) => {
                     // Read the signal (an oversized/SSRF exchange surfaced only when the deadline fired) before
                     // closing.
-                    session.close_before(deadline).await;
+                    close_fresh_session(session, deadline, budgeted_limits).await;
                     Err(classify_deadline(&signal, &display_url, timeout))
                 },
             };
@@ -809,7 +813,7 @@ async fn call_tool_with_limits(
         )
         .await?;
         let opened = session.insert(opened);
-        let signal = opened.begin_call();
+        let signal = opened.begin_call(limits);
         call_signal = Some(Arc::clone(&signal));
         invoke_tool(opened, &signal, tool_name, arguments, &display_url).await
     })
@@ -821,11 +825,8 @@ async fn call_tool_with_limits(
 
     match outcome {
         Ok(Ok(result)) => {
-            match (pool.filter(|_| budgeted_limits.is_none()), session.take()) {
-                (Some((pool, key)), Some(session)) => {
-                    let rejected = pool.checkin(key.clone(), session);
-                    session_pool::close_sessions_in_background(rejected);
-                },
+            match (pool, session.take()) {
+                (Some((pool, key)), Some(session)) => check_in_session(pool, key, session, budgeted_limits).await,
                 (None, Some(session)) => close_fresh_session(session, deadline, budgeted_limits).await,
                 (_, None) => {},
             }
@@ -855,6 +856,24 @@ async fn call_tool_with_limits(
     }
 }
 
+/// Return a successful call's session to the pool. The pool may turn a
+/// session away when its idle slots are full. A budgeted call's reservation
+/// covers that session's DELETE, so the call waits for the close before it
+/// returns; an unbudgeted call closes it in the background.
+async fn check_in_session(
+    pool: &McpSessionPool,
+    key: &McpPoolKey,
+    session: PooledSession,
+    budgeted_limits: Option<McpBudgetedCallLimits>,
+) {
+    let rejected = pool.checkin(key.clone(), session);
+    if budgeted_limits.is_some() {
+        futures::future::join_all(rejected.into_iter().map(PooledSession::close_budgeted)).await;
+    } else {
+        session_pool::close_sessions_in_background(rejected);
+    }
+}
+
 /// A budgeted result can release its callout reservation only after rmcp's
 /// worker has stopped retaining the transport and any DELETE response. Normal
 /// unbudgeted calls keep their existing bounded close behavior.
@@ -870,50 +889,46 @@ async fn close_fresh_session(
     }
 }
 
-/// Cap on pagination rounds to prevent infinite loops from
-/// servers returning empty pages with valid cursors.
-const MAX_PAGES: usize = 100;
-
-/// Paginate `tools/list`, bounded by [`MAX_LISTING_RESPONSE_BYTES`]
-/// (cumulative decoded size), `max_tools` (count), and [`MAX_PAGES`].
+/// Paginate `tools/list` over an rmcp peer, bounded by
+/// [`MAX_LISTING_RESPONSE_BYTES`] (cumulative decoded size), `max_tools`
+/// (count), and [`MAX_PAGES`].
 ///
 /// Each page body is already capped to the control-response ceiling
 /// before deserialization, but a server can still return many
 /// near-ceiling pages; the cumulative byte budget bounds that
 /// amplification independently of the tool count.
-async fn paginate_tools(
+async fn paginate_peer_tools(
     client: &Peer<RoleClient>,
     max_tools: usize,
     max_listing_bytes: usize,
     url: &McpDisplayUrl,
 ) -> Result<Vec<rmcp::model::Tool>, McpClientError> {
-    let mut all_tools = Vec::new();
-    let mut total_bytes: usize = 0;
-    let mut cursor = None;
-    for _ in 0..MAX_PAGES {
+    let limits = McpListingLimits {
+        max_tools,
+        max_bytes: max_listing_bytes,
+    };
+    let fetch_page = |cursor| async move {
         let params = PaginatedRequestParams::default().with_cursor(cursor);
-        let page = Box::pin(client.list_tools(Some(params)))
-            .await
-            .map_err(|_source| McpClientError::ListTools { url: url.clone() })?;
-        accumulate_listing_bytes(&mut total_bytes, &page.tools, max_listing_bytes, url)?;
-        all_tools.extend(page.tools);
-        if all_tools.len() > max_tools {
-            return Err(McpClientError::TooManyTools {
+        Box::pin(client.list_tools(Some(params))).await.map(|page| McpToolPage {
+            tools: page.tools,
+            next_cursor: page.next_cursor,
+        })
+    };
+    Box::pin(paginate_tools(limits, fetch_page))
+        .await
+        .map_err(|error| match error {
+            McpListingError::Page(_source) => McpClientError::ListTools { url: url.clone() },
+            McpListingError::TooManyTools { count, max } => McpClientError::TooManyTools {
                 url: url.clone(),
-                count: all_tools.len(),
-                max: max_tools,
-            });
-        }
-        match page.next_cursor {
-            Some(next) => cursor = Some(next),
-            None => return Ok(all_tools),
-        }
-    }
-    Err(McpClientError::TooManyTools {
-        url: url.clone(),
-        count: all_tools.len(),
-        max: max_tools,
-    })
+                count,
+                max,
+            },
+            McpListingError::TooLarge { bytes, max } => McpClientError::ListingTooLarge {
+                url: url.clone(),
+                bytes,
+                max,
+            },
+        })
 }
 
 // -----------------------------------------------------------------------------
@@ -1177,24 +1192,4 @@ fn measure_tools_json_bytes<T: serde::Serialize + ?Sized>(tools: &T) -> usize {
             Ok(()) | Err(_) => counter.count,
         }
     })
-}
-
-/// Add one page's decoded size to the running listing total and reject the
-/// whole operation once it crosses [`MAX_LISTING_RESPONSE_BYTES`], so
-/// pagination cannot multiply the per-page ceiling.
-fn accumulate_listing_bytes(
-    total_bytes: &mut usize,
-    tools: &[rmcp::model::Tool],
-    max_listing_bytes: usize,
-    url: &McpDisplayUrl,
-) -> Result<(), McpClientError> {
-    *total_bytes = total_bytes.saturating_add(measure_tools_json_bytes(tools));
-    if *total_bytes > max_listing_bytes {
-        return Err(McpClientError::ListingTooLarge {
-            url: url.clone(),
-            bytes: *total_bytes,
-            max: max_listing_bytes,
-        });
-    }
-    Ok(())
 }

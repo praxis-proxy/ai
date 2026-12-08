@@ -135,6 +135,14 @@ When a change starts in one protocol, identify the underlying operation and trac
 - Apply the shared behavior to every existing path whose contract requires it. Check that each path can use the implementation with its own feature flags. If a related path is outside the change, explain why in the PR.
 - Test the common behavior once at its owner, then test each affected protocol through its normal entry point. For web-search domain restrictions, verify which results reach the model through each adapter.
 
+## Lossy translation
+
+Reject requests with unsupported translation semantics by default. Add a
+named entry to the filter's `allow_lossy_features` configuration so an
+administrator can explicitly opt into the loss. Use
+`apis/src/lossy_translation.rs` for typed request-time opt-in checks.
+Document which semantics are lost and test default rejection and opt-in behavior.
+
 ## Filter ordering and dependencies
 
 When implementing or reviewing behavior that spans filters, trace each
@@ -293,6 +301,10 @@ which existing filters were considered and why extending them is unsuitable.
 - **Validate only proxy-needed fields**: let the
   backend handle parameter ranges, model
   availability, and role ordering.
+- **Actionable client errors**: Explain what the end user can change
+  in the request. When the remedy requires administrator access, tell
+  the user what behavior to ask their administrator to enable or change.
+  Keep configuration keys and exact flag settings in operator documentation.
 - **Log metadata, never content**: tracing fields
   carry sizes, counts, JSON types, IDs, and bounded
   classification fields (`type`, `code`). Request,

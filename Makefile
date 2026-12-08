@@ -319,11 +319,15 @@ test-anthropic-sdk-v2:
 	uv run --with "anthropic==2.3.0" --with "pytest>=8.0" \
 		tests/integration/sdk/anthropic/test_anthropic_sdk_compat.py -s --anthropic-sdk-version=2.x
 
-# Every ignored test in praxis-ai-apis is a PostgreSQL store contract, so
-# --ignored alone selects them all: no name filter can drop one silently.
+# Every ignored test in praxis-ai-apis's library is a PostgreSQL store
+# contract, so --ignored alone selects them all: no name filter can drop one
+# silently. --lib keeps out the ignored RustFS E2E tests in
+# apis/tests/s3_file_store.rs, which `openai-files-s3` (needed here for the
+# in-memory byte store) would otherwise build; they need RUSTFS_S3_* and run in
+# test-s3-file-store-e2e. Keep every other ignored test out of apis/src.
 # Backend history regressions run the same way with only PostgreSQL enabled.
 test-postgres-unit:
-	cargo test -p praxis-ai-apis --no-default-features --features openai-all,store-all -- --ignored $(if $(V),--nocapture)
+	cargo test -p praxis-ai-apis --no-default-features --features openai-all,openai-files-s3,store-all --lib -- --ignored $(if $(V),--nocapture)
 	cargo test -p praxis-ai-store-backends --no-default-features --features postgres \
 		-- --ignored $(if $(V),--nocapture)
 
@@ -771,11 +775,21 @@ test-schema-fips:
 # the fork's explicit password-authentication-disabled refusal before any
 # exchange begins.
 test-postgres-fips-host: | require-podman
+	@mkdir -p "$(FIPS_TARGET_DIR)"
+	@set -e; results=$$(mktemp "$(FIPS_TARGET_DIR)/postgres-mtls.XXXXXX"); \
+	trap 'rm -f "$$results"' EXIT; \
 	PRAXIS_FIPS_HOST=1 PRAXIS_REQUIRE_FIPS=1 PRAXIS_TEST_FIPS_PROVIDER=1 \
-	cargo test --target-dir $(FIPS_TARGET_DIR) -p praxis-tests-integration \
+	cargo test --locked --target-dir "$(FIPS_TARGET_DIR)" -p praxis-tests-integration \
 		--no-default-features --features $(FIPS_FEATURES),store-postgres-cert-auth,openai-conversations \
-		--test suite -- --ignored openai_response_store_postgres_mtls \
-		openai_conversations_postgres_mtls $(if $(V),--nocapture)
+		--test suite -- --ignored _postgres_mtls:: --format pretty --color never $(if $(V),--nocapture) \
+		> "$$results" || { cat "$$results"; exit 1; }; \
+	cat "$$results"; \
+	for case in \
+		openai_responses_store_postgres_mtls::response_store_persists_over_certificate_authenticated_tls \
+		openai_responses_store_postgres_mtls::certificate_only_profile_rejects_unexpected_scram_challenge \
+		openai_conversations_postgres_mtls::conversations_persist_over_certificate_authenticated_tls; do \
+		grep -Fxq "test examples::$$case ... ok" "$$results" || { echo "Missing passing FIPS test: $$case" >&2; exit 1; }; \
+	done
 
 # The same unit tests with the RHEL FIPS provider active in every test
 # process: OPENSSL_CONF names xtask/assets/fips/fips-provider.cnf (the file

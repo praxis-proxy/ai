@@ -82,6 +82,51 @@ fn build_record_returns_none_for_missing_required_fields() {
 }
 
 #[test]
+fn build_record_accepts_decimal_created_at_and_preserves_provider_value() {
+    let cases = [
+        (json!(1_719_900_000), 1_719_900_000_i64, "integer"),
+        (json!(1_719_900_000.0), 1_719_900_000_i64, "integral_float"),
+        (json!(1_719_900_000.5), 1_719_900_000_i64, "fractional"),
+    ];
+    for (stamp, index_secs, label) in cases {
+        let response_object = json!({
+            "id": "resp_decimal_created_at",
+            "created_at": stamp.clone(),
+            "model": "gpt-4.1",
+            "output": []
+        });
+        let record = build_record(response_object, owner("alice"), None, None, StoredOutputPlan::EMPTY)
+            .unwrap_or_else(|| panic!("created_at {label}={stamp} should be persistable"));
+        assert_eq!(
+            record.created_at, index_secs,
+            "store index is whole seconds for {label}"
+        );
+        assert_eq!(
+            record.response_object.get("created_at"),
+            Some(&stamp),
+            "public response_object must preserve provider created_at for {label}"
+        );
+    }
+}
+
+#[test]
+fn build_record_returns_none_for_non_numeric_created_at() {
+    let record = build_record(
+        json!({
+            "id": "resp_bad_created_at",
+            "created_at": "1719900000",
+            "model": "gpt-4.1",
+            "output": []
+        }),
+        owner("alice"),
+        None,
+        None,
+        StoredOutputPlan::EMPTY,
+    );
+    assert!(record.is_none(), "string created_at is not persistable");
+}
+
+#[test]
 fn build_record_uses_request_input_when_state_messages_absent() {
     let request_input = json!([{"role": "user", "content": "Captured streaming input"}]);
     let response_object = json!({
@@ -406,6 +451,80 @@ fn list_input_items_paginates_stored_input() {
     let page = list_input_items(&record, &params, IncludeFields::default()).expect("listing should succeed");
     assert_eq!(page.data.len(), 2, "the limit caps the page size");
     assert!(page.has_more, "more items remain beyond the first page");
+}
+
+#[test]
+fn list_input_items_default_projection_keeps_required_fields() {
+    use crate::openai::include::{IncludeField, IncludeFields};
+
+    let alice = owner("alice");
+    let record = ResponseRecord {
+        input: json!([
+            {
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{
+                    "type": "output_text",
+                    "text": "hello",
+                    "annotations": [],
+                    "logprobs": [{"token": "hello", "logprob": -0.1, "top_logprobs": []}]
+                }]
+            },
+            {
+                "id": "ci_1",
+                "type": "code_interpreter_call",
+                "status": "completed",
+                "container_id": "cntr_1",
+                "code": null,
+                "outputs": [{"type": "logs", "logs": "done"}]
+            }
+        ]),
+        ..sample_record(&alice, "resp_projection")
+    };
+
+    let params = ListParams {
+        cursor: None,
+        limit: 10,
+        order: Order::Ascending,
+    };
+    let default_page = list_input_items(&record, &params, IncludeFields::default()).expect("default list");
+    let message = default_page
+        .data
+        .iter()
+        .find(|item| item.get("type") == Some(&json!("message")))
+        .expect("assistant message");
+    let code = default_page
+        .data
+        .iter()
+        .find(|item| item.get("type") == Some(&json!("code_interpreter_call")))
+        .expect("code interpreter call");
+    assert_eq!(message.pointer("/content/0/logprobs"), Some(&json!([])));
+    assert_eq!(code.get("outputs"), Some(&json!(null)));
+
+    let mut includes = IncludeFields::default();
+    includes.insert(IncludeField::MessageOutputTextLogprobs);
+    includes.insert(IncludeField::CodeInterpreterCallOutputs);
+    let included = list_input_items(&record, &params, includes).expect("include list");
+    let included_message = included
+        .data
+        .iter()
+        .find(|item| item.get("type") == Some(&json!("message")))
+        .expect("assistant message");
+    let included_code = included
+        .data
+        .iter()
+        .find(|item| item.get("type") == Some(&json!("code_interpreter_call")))
+        .expect("code interpreter call");
+    assert_eq!(
+        included_message.pointer("/content/0/logprobs"),
+        Some(&json!([{"token": "hello", "logprob": -0.1, "top_logprobs": []}]))
+    );
+    assert_eq!(
+        included_code.get("outputs"),
+        Some(&json!([{"type": "logs", "logs": "done"}]))
+    );
 }
 
 fn types(items: &[Value]) -> Vec<&str> {

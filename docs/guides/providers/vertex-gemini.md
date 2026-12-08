@@ -70,6 +70,30 @@ unset GCP_ACCESS_TOKEN
 
 Then finish the [shared cleanup](README.md#cleanup-and-qualification).
 
+## Qualified Chat Completions configuration
+
+Hosted qualification used `gemini-3.5-flash-lite` on Vertex AI's global
+endpoint and OpenAI Python SDK `3.49.0`. The live checks cover a text
+completion, a buffered function call, streamed continuation after a tool
+result, token usage, and HTTP 400 for an invalid output limit.
+[Hosted SDK evidence](https://github.com/praxis-proxy/ai/actions/runs/45986840188/job/140464560824)
+
+The [translation matrix](../../conformance/translation-matrix.md#openai-chat-completions-to-vertex-ai-gemini)
+documents parameter mapping, errors, and cached and reasoning token fields.
+The [controlled SDK tests](../../../tests/integration/sdk/openai/test_vertex_gemini_chat_completions.py)
+verify that unsupported content parts, malformed tool arguments, and a
+non-boolean `stream_options.include_usage` are rejected before forwarding.
+The adapter maps the JSON schema and rejects `json_schema.strict: true`
+with HTTP 400 by default. Set `allow_lossy_features: [strict_json_schema]`
+on the filter to forward the schema with strictness disabled. Vertex may
+ignore constraints it cannot enforce, and Praxis does not validate the
+generated JSON against the original schema.
+
+The SDK ran with retries disabled. The gateway fixture configured no
+backend retry policy, so the evidence covers the initial attempt.
+The [controlled integration job](https://github.com/praxis-proxy/ai/actions/runs/46385927965/job/141736115978)
+covers tenant admission, upstream routing, and credential injection.
+
 ## Filter reference
 
 - [`openai_chat_completions_to_vertexai_gemini`](../../filters/providers/openai_chat_completions_to_vertexai_gemini.md)

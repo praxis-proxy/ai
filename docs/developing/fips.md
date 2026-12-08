@@ -190,8 +190,19 @@ and checked by image id, and runs `make fips-host-check`,
 `make test-fips-host`, `make test-postgres-fips-host` and
 `make fips-runtime-probe` through `.github/actions/fips-host`.
 
+The host job runs weekly on `main` (Monday at 04:53 UTC) and when a release
+tag is pushed. To run it for a PR from a branch in this repository, add the
+`run-fips-host` label. Adding the label requests one run. Remove and re-add
+it to test a later revision. Fork PRs use the hosted image check.
+
+If weekly verification fails, the workflow opens or updates an `area/fips`
+issue with the run link and both job results. Set the repository Actions
+variable `FIPS_FAILURE_NOTIFY_USER` to the GitHub username to mention.
+
 The release workflow requires a recorded green `fips-host` run for the exact
 commit being released (its `fips-proof` gate polls out a run still in flight).
+To recover from a failed or missing run, dispatch the `FIPS` workflow on
+the release tag and wait for `fips-host` to pass before rerunning the release.
 It also runs the same composite action, without the suites, against the pushed
 `-fips` image pulled by digest. That digest attestation runs alongside the
 release rather than gating it: an offline runner leaves a self-hosted job

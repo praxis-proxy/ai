@@ -19,6 +19,8 @@ pub mod files;
 #[cfg(feature = "store")]
 pub(crate) mod include;
 mod operation;
+#[cfg(any(feature = "store", feature = "openai-files"))]
+pub(crate) mod query;
 pub(crate) mod responses;
 pub(crate) mod sse;
 #[expect(clippy::allow_attributes, reason = "dead_code expect unfulfilled on module")]
@@ -81,6 +83,3 @@ pub use responses::{RehydrateFilter, ResponseStoreFilter};
 pub use vector_stores::routes::{
     VectorStoresOperation, VectorStoresOperationSpec, operation_specs as vector_stores_operation_specs,
 };
-
-#[cfg(feature = "openai-mcp-tools")]
-pub use crate::mcp_client::McpStreamingSelectorFilter;

@@ -1,11 +1,11 @@
 version: 1
-id: messages/tool-result-image-promotion
-description: Images promoted out of tool_result parts keep their backend-visible order with trailing content after the tool replies of the group.
+id: messages/replay-unsigned-thinking
+description: Replayed unsigned assistant thinking and its tool exchange reach Chat Completions.
 protocol: anthropic_messages
 example_config: anthropic/messages-to-openai.yaml
 upstream_authority: 127.0.0.1:8000
 features:
-  - messages.request.tool_result_image_promotion
+  - messages.request.replay_unsigned_thinking
 turns:
   - name: initial
     request:
@@ -21,29 +21,22 @@ turns:
           max_tokens: 64
           stream: false
           messages:
+            - role: user
+              content: Look up the answer.
             - role: assistant
               content:
+                - type: thinking
+                  thinking: I need the lookup tool.
+                  signature: ""
                 - type: tool_use
-                  id: call_chart
-                  name: render_chart
+                  id: call_lookup
+                  name: lookup
                   input: {}
             - role: user
               content:
                 - type: tool_result
-                  tool_use_id: call_chart
-                  content:
-                    - type: text
-                      text: chart
-                    - type: image
-                      source:
-                        type: url
-                        url: https://example.com/a.png
-                - type: text
-                  text: meanwhile
-                - type: image
-                  source:
-                    type: url
-                    url: https://example.com/b.png
+                  tool_use_id: call_lookup
+                  content: "4"
     expect:
       client_status: 200
       client_body_kind: json

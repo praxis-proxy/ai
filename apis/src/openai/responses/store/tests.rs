@@ -1791,6 +1791,43 @@ async fn on_response_body_skips_when_model_field_missing() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn on_response_body_persists_decimal_created_at() {
+    let filter = make_filter();
+    let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
+    let mut ctx = crate::test_utils::make_owned_filter_context(&req);
+    let store = install_store(&mut ctx).await;
+    ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
+    drop(filter.on_request(&mut ctx).await.unwrap());
+
+    let body_json = json!({
+        "id": "resp_decimal_created_at",
+        "created_at": 1_719_900_000.5,
+        "model": "gpt-4.1",
+        "status": "completed",
+        "output": []
+    });
+    let mut body = Some(Bytes::from(serde_json::to_vec(&body_json).unwrap()));
+
+    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    assert!(
+        matches!(action, FilterAction::Continue),
+        "decimal created_at must continue after persist"
+    );
+
+    let record = store
+        .get_response(&crate::test_utils::test_owner("default"), "resp_decimal_created_at")
+        .await
+        .expect("get_response should succeed")
+        .expect("decimal created_at must persist");
+    assert_eq!(record.created_at, 1_719_900_000, "store index is whole seconds");
+    assert_eq!(
+        record.response_object.get("created_at"),
+        Some(&json!(1_719_900_000.5)),
+        "public response_object must preserve provider created_at"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[expect(clippy::print_stdout, reason = "sentinel output for xtask conformance verification")]
 async fn conformance_responses_on_response_body_persists_valid_response() {
     let filter = make_filter();
@@ -4719,7 +4756,7 @@ async fn get_input_items_duplicate_ids_paginate_to_later_items() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn get_input_items_with_malformed_cursor_returns_400() {
+async fn get_input_items_with_unknown_after_id_returns_404() {
     let filter = make_filter();
     let registry = init_store_and_seed(
         "resp_bad_cursor",
@@ -4740,19 +4777,98 @@ async fn get_input_items_with_malformed_cursor_returns_400() {
 
     let action = filter.on_request(&mut ctx).await.unwrap();
     let rejection = expect_reject(action);
-    assert_eq!(rejection.status, 400, "malformed cursor should return 400");
+    assert_eq!(
+        rejection.status, 404,
+        "an after value that is not an item on this response must be 404"
+    );
     assert_has_json_content_type(&rejection);
 
     let body: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().unwrap()).unwrap();
     assert_eq!(
         body["error"]["type"], "invalid_request_error",
-        "malformed cursor should return an invalid request error"
+        "missing after item should still use invalid_request_error"
     );
     assert!(
         body["error"]["message"]
             .as_str()
-            .is_some_and(|message| message.contains("invalid input_items cursor")),
-        "error message should explain the invalid input_items cursor"
+            .is_some_and(|message| message.contains("No item found with id 'not-a-cursor'")),
+        "error message should name the missing after item"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn get_input_items_foreign_after_id_returns_404() {
+    let filter = make_filter();
+    let registry = init_store_and_seed("resp_b", "default", json!("second")).await;
+
+    // Positive control: own synthetic item ID yields an empty 200 page.
+    let own_req = crate::test_utils::make_request(
+        http::Method::GET,
+        "/v1/responses/resp_b/input_items?after=msg_resp_b_input_0&order=asc",
+    );
+    let mut own_ctx = crate::test_utils::make_owned_filter_context(&own_req);
+    own_ctx.extensions.insert(registry.clone());
+    let own = expect_reject(filter.on_request(&mut own_ctx).await.unwrap());
+    assert_eq!(own.status, 200, "own after cursor should page successfully");
+    let own_body: serde_json::Value = serde_json::from_slice(own.body.as_deref().unwrap()).unwrap();
+    assert_eq!(own_body["object"], "list");
+    assert_eq!(own_body["data"], json!([]));
+
+    // A real-looking item ID from another response must be 404, not 400.
+    let foreign = "msg_resp_a_input_0";
+    let req = crate::test_utils::make_request(
+        http::Method::GET,
+        &format!("/v1/responses/resp_b/input_items?after={foreign}&order=asc"),
+    );
+    let mut ctx = crate::test_utils::make_owned_filter_context(&req);
+    ctx.extensions.insert(registry);
+    let rejection = expect_reject(filter.on_request(&mut ctx).await.unwrap());
+    assert_eq!(
+        rejection.status, 404,
+        "foreign after item id must follow listInputItems 404"
+    );
+    let body: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().unwrap()).unwrap();
+    assert_eq!(body["error"]["type"], "invalid_request_error");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains(&format!("No item found with id '{foreign}'"))),
+        "404 body should name the missing after item: {body}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn get_input_items_malformed_position_cursor_returns_400() {
+    let filter = make_filter();
+    let registry = init_store_and_seed(
+        "resp_pos_cursor",
+        "default",
+        json!([
+            {"id": "item_1", "type": "message"},
+            {"id": "item_2", "type": "message"}
+        ]),
+    )
+    .await;
+
+    let req = crate::test_utils::make_request(
+        http::Method::GET,
+        "/v1/responses/resp_pos_cursor/input_items?after=praxis_input_items_offset:bad",
+    );
+    let mut ctx = crate::test_utils::make_owned_filter_context(&req);
+    ctx.extensions.insert(registry);
+
+    let rejection = expect_reject(filter.on_request(&mut ctx).await.unwrap());
+    assert_eq!(
+        rejection.status, 400,
+        "malformed position cursors stay invalid-request, not missing-item"
+    );
+    let body: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().unwrap()).unwrap();
+    assert_eq!(body["error"]["type"], "invalid_request_error");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("invalid input_items position cursor")),
+        "error should explain the malformed position cursor: {body}"
     );
 }
 
@@ -5686,7 +5802,7 @@ fn list_input_items_numeric_cursor_fallback() {
 }
 
 #[test]
-fn list_input_items_invalid_cursor_returns_error() {
+fn list_input_items_unknown_after_id_returns_not_found() {
     let record = make_record_with_input(json!([
         {"val": 1},
         {"val": 2}
@@ -5698,7 +5814,37 @@ fn list_input_items_invalid_cursor_returns_error() {
     };
     let includes = IncludeFields::default();
     let result = list_input_items(&record, &params, includes);
-    assert!(result.is_err(), "non-numeric cursor not matching any ID should error");
+    assert!(
+        matches!(result, Err(crate::store::StoreError::NotFound)),
+        "non-numeric cursor not matching any ID is a missing after item"
+    );
+}
+
+#[test]
+fn list_input_items_foreign_msg_id_returns_not_found() {
+    let record = make_record_with_input(json!("second"));
+    let params = ListParams {
+        cursor: Some("msg_resp_a_input_0".to_owned()),
+        order: Order::Ascending,
+        ..Default::default()
+    };
+    let result = list_input_items(&record, &params, IncludeFields::default());
+    assert!(
+        matches!(result, Err(crate::store::StoreError::NotFound)),
+        "a msg_ id from another response must be NotFound"
+    );
+
+    let own = list_input_items(
+        &record,
+        &ListParams {
+            cursor: Some("msg_resp_test_input_0".to_owned()),
+            order: Order::Ascending,
+            ..Default::default()
+        },
+        IncludeFields::default(),
+    )
+    .expect("own synthetic id should page");
+    assert!(own.data.is_empty(), "after the sole item the page is empty");
 }
 
 #[test]

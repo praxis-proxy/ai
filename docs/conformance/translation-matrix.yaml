@@ -253,9 +253,14 @@ surfaces:
       multimodal-image:
         status: translated
         note: >-
-          User messages only. An image in an assistant message, or in any
-          message that also carries tool_use, is rejected 400.
-        evidence: apis/src/anthropic/messages_to_chat_completions/request.rs:627-641; apis/src/anthropic/messages_to_chat_completions/request.rs:688
+          Message images translate only when the selected cluster declares
+          image in http.input_modalities; otherwise they are rejected 400
+          before the backend call. An image nested in tool_result content is
+          rejected 400 whatever the cluster declares, because a Chat
+          Completions tool message cannot carry it. An image in an assistant
+          message, or in any message that also carries tool_use, is rejected
+          400.
+        evidence: apis/src/anthropic/messages_to_chat_completions/mod.rs:364-370; apis/src/anthropic/messages_to_chat_completions/request.rs:983-990; apis/src/anthropic/messages_to_chat_completions/request.rs:1108-1121
       multimodal-audio:
         status: n-a
       documents-files:
@@ -325,13 +330,19 @@ surfaces:
           end_turn.
         evidence: apis/src/anthropic/messages_to_chat_completions/response.rs:123-126; apis/src/anthropic/messages_to_chat_completions/mod.rs:408-419; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:624-645; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1323-1365
       usage-accounting:
-        status: dropped
+        status: translated-lossy
         note: >-
-          message_start.usage.input_tokens is hardcoded 0 rather than null, so
-          clients reading prompt tokens at message_start get a wrong number,
-          not a missing one. Finite-path usage is correct.
-        blocker: https://github.com/praxis-proxy/ai/issues/2046
-        evidence: apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1045-1047
+          A prompt token count present in the first upstream JSON chunk is
+          passed through to message_start with the same non-cached semantics
+          as the terminal delta. Usage arriving in later chunks, even before
+          the first text delta, is reported only in the final message_delta
+          because the opening event has already been emitted. When the
+          upstream delivers no usage before the final chunk (OpenAI; vLLM
+          without stream_options.continuous_usage_stats, which reports usage
+          on every chunk including the first), message_start reports 0
+          because the pinned Anthropic schema requires non-nullable integer
+          token counts.
+        evidence: apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:679-689; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:746-764; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1166-1172
       cache-accounting:
         status: translated-lossy
         note: >-
@@ -345,15 +356,13 @@ surfaces:
           Upstream message reasoning (the vLLM `reasoning` field, falling back
           to the deprecated `reasoning_content` alias) is surfaced as a leading
           Anthropic thinking block on both the finite and the streaming path,
-          so billed reasoning output no longer vanishes. Lossy because the
-          Chat Completions protocol carries no Anthropic signature: the
-          translated block's signature is empty and cannot be replayed to a
-          native Anthropic API. A non-string reasoning field is rejected on
-          the finite path. A non-null finite `refusal` is read and refused
-          (the upstream success is rejected with 500); a non-null streaming
-          delta.refusal emits a terminal Anthropic error instead of being
-          silently dropped.
-        evidence: apis/src/anthropic/messages_to_chat_completions/response.rs:110-121; apis/src/anthropic/messages_to_chat_completions/response.rs:186-209; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:806-830; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1160-1240
+          so billed reasoning output stays visible. The translated block has an
+          empty signature, which the native Anthropic API rejects. On a translated
+          route, replay maps unsigned assistant thinking to Chat `reasoning`
+          without requiring an opt-in. The finite path rejects
+          non-string reasoning and non-null `refusal` fields with a 500. A non-null
+          streaming `delta.refusal` emits a terminal Anthropic error.
+        evidence: apis/src/anthropic/messages_to_chat_completions/request.rs:991-995; apis/src/anthropic/messages_to_chat_completions/request.rs:1526-1548; apis/src/anthropic/messages_to_chat_completions/request.rs:1674-1702; apis/src/anthropic/messages_to_chat_completions/response.rs:110-121; apis/src/anthropic/messages_to_chat_completions/response.rs:186-209; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:806-830; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1160-1240
       request-reasoning-cache-controls:
         status: rejected
         note: >-
@@ -603,26 +612,29 @@ surfaces:
           Gemini's OpenAPI subset, so unsupported keywords reach Vertex
           unchanged and fail upstream rather than at the edge. function.strict
           true is rejected 400.
-        evidence: apis/src/vertex/gemini/request.rs:985-1040
+        evidence: apis/src/vertex/gemini/request.rs:1005-1060
       tool-choice:
         status: translated
-        evidence: apis/src/vertex/gemini/request.rs:1052-1081
+        evidence: apis/src/vertex/gemini/request.rs:1072-1101
       parallel-tool-calls:
         status: rejected
         note: Only the default true is accepted and discarded; false is rejected 400.
         evidence: apis/src/vertex/gemini/request.rs:119-127
       hosted-tools:
         status: rejected
-        evidence: apis/src/vertex/gemini/request.rs:997-999
+        evidence: apis/src/vertex/gemini/request.rs:1016-1019
       structured-output:
         status: dropped
+        blocker: https://github.com/praxis-proxy/ai/issues/1754
         note: >-
-          json_schema translates, but only json_schema.schema is read: name,
-          description and strict are read by nothing. strict:true is accepted
-          and silently ignored, so structured-output strictness is lost with
-          no error.
-        blocker: https://github.com/praxis-proxy/ai/issues/2050
-        evidence: apis/src/vertex/gemini/request.rs:146-151; apis/src/vertex/gemini/request.rs:942-969
+          Maps json_schema.schema to responseSchema. Requests with
+          json_schema.strict set to true are rejected with HTTP 400 because
+          the translator cannot preserve strictness. The administrator can opt in
+          with allow_lossy_features: [strict_json_schema]. Malformed strict
+          values are rejected even with the opt-in. The cell is dropped because
+          name and description are silently omitted. Some JSON Schema shapes, such as
+          nullable type unions, are incompatible with Vertex responseSchema.
+        evidence: apis/src/vertex/gemini/request.rs:148-172
       streaming:
         status: translated
         evidence: apis/src/vertex/gemini/response.rs:622-649; apis/src/vertex/gemini/response.rs:762-804; apis/src/vertex/gemini/mod.rs:405-455
@@ -849,45 +861,54 @@ surfaces:
         evidence: apis/src/bedrock/converse/request.rs:141-146; apis/src/bedrock/converse/request.rs:217
       streaming:
         status: translated
-        evidence: apis/src/bedrock/converse/response.rs:315-340; apis/src/bedrock/converse/response.rs:346-510
+        evidence: apis/src/bedrock/converse/response.rs:388-421; apis/src/bedrock/converse/response.rs:426-640
       streaming-terminal-events:
         status: translated
         note: >-
           [DONE] is appended only on a clean end of stream; truncation and
           decode failures become in-band SSE error frames instead.
-        evidence: apis/src/bedrock/converse/mod.rs:414-434
+        evidence: apis/src/bedrock/converse/mod.rs:414-442
       upstream-error-midstream:
         status: translated
         note: >-
           Exception and truncated frames become an in-band SSE error frame
           with a typed code and no [DONE].
-        evidence: apis/src/bedrock/converse/mod.rs:414-430; apis/src/bedrock/converse/mod.rs:453-509; apis/src/bedrock/converse/response.rs:543-601
+        evidence: apis/src/bedrock/converse/mod.rs:414-438; apis/src/bedrock/converse/mod.rs:461-519; apis/src/bedrock/converse/response.rs:642-685
       content-filter-signal:
         status: translated
         note: >-
           content_filtered and guardrail_intervened both map to
           content_filter. An unknown stopReason fails the response instead of
           defaulting to stop.
-        evidence: apis/src/bedrock/converse/response.rs:70-95; apis/src/bedrock/converse/response.rs:122-127
+        evidence: apis/src/bedrock/converse/response.rs:71-91; apis/src/bedrock/converse/response.rs:139-144
       usage-accounting:
         status: translated-lossy
         note: Missing token fields default to 0 rather than erroring.
-        evidence: apis/src/bedrock/converse/response.rs:250-269
+        evidence: apis/src/bedrock/converse/response.rs:314-350
       cache-accounting:
-        status: dropped
-        note: cacheReadInputTokens and cacheWriteInputTokens are discarded.
-        blocker: https://github.com/praxis-proxy/ai/issues/2054
-        evidence: apis/src/bedrock/converse/response.rs:250-269
-      reasoning-content:
-        status: dropped
+        status: translated
         note: >-
-          Finite single-member object reasoningContent and streaming object
-          reasoningContent are omitted while adjacent answer text is preserved;
-          finite empty or multi-member reasoning unions are rejected. Streaming
-          citation, toolResult and image deltas take the same path and vanish
-          silently.
-        blocker: https://github.com/praxis-proxy/ai/issues/2055
-        evidence: apis/src/bedrock/converse/response.rs:162-222; apis/src/bedrock/converse/response.rs:470-477
+          cacheReadInputTokens and cacheWriteInputTokens are added to
+          prompt_tokens and carried as prompt_tokens_details.cached_tokens and
+          cache_write_tokens on finite responses and on the trailing
+          include_usage chunk. The details object carries only the counters
+          Bedrock reported.
+        evidence: apis/src/bedrock/converse/response.rs:314-350; apis/src/bedrock/converse/response.rs:148; apis/src/bedrock/converse/response.rs:621-625
+      reasoning-content:
+        status: translated-lossy
+        note: >-
+          Reasoning text is surfaced in the vLLM `reasoning` field on both the
+          finite message and streaming deltas. Lossy because reasoning
+          signatures and redactedContent have no Chat Completions field and are
+          omitted, so extended-thinking tool loops cannot be replayed to
+          Bedrock. Malformed or unknown reasoningContent variants are rejected.
+          Citation, toolResult and image content is rejected on both paths.
+          A finite rejection returns HTTP 500 only when it fails before the
+          upstream success headers reach the client; otherwise the proxy
+          aborts the body and the client sees a connection error or an
+          incomplete HTTP 200. A streaming rejection ends with an in-band error
+          frame, and no later frame or [DONE] follows it.
+        evidence: apis/src/bedrock/converse/response.rs:153-158; apis/src/bedrock/converse/response.rs:181-287; apis/src/bedrock/converse/response.rs:493-582; apis/src/bedrock/converse/mod.rs:401-422; apis/src/bedrock/converse/mod.rs:377-398
       request-reasoning-cache-controls:
         status: rejected
         note: >-
@@ -931,9 +952,10 @@ cross_surface_gaps:
   - id: reasoning-and-cache-tokens-vanish
     affects: [anthropic-messages-to-chat-completions, chat-completions-to-bedrock-converse]
     summary: >-
-      The Anthropic and Bedrock translations can silently discard reasoning
-      content. Bedrock drops both cache-token counters, and Anthropic maps
-      cache reads while omitting the cache-write counter.
+      Both translations surface reasoning text, but neither carries a
+      replayable reasoning signature, so extended-thinking tool loops cannot
+      continue against the native provider API. Anthropic also maps cache
+      reads while omitting the cache-write counter.
     blocker: https://github.com/praxis-proxy/ai/issues/2058
 
   - id: oversized-body-generic-413

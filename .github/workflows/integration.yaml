@@ -215,7 +215,7 @@ jobs:
           # Keep in sync with tests/integration/fixtures/claude-code-cli/pin.toml;
           # the offline test `claude_code::claude_code_lane_is_wired_in_ci`
           # enforces it.
-          CLAUDE_CODE_PINNED_VERSION: "2.1.278"
+          CLAUDE_CODE_PINNED_VERSION: "2.1.332"
         run: |
           npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_PINNED_VERSION}"
           claude --version | grep -F "$CLAUDE_CODE_PINNED_VERSION"
@@ -425,7 +425,7 @@ jobs:
       - name: Run Azure OpenAI Python SDK tests
         run: uv run tests/integration/sdk/openai/test_azure_chat_completions.py -s
 
-      - name: Verify Azure and Vertex gateway access controls
+      - name: Verify provider gateway access controls
         run: uv run --script tests/integration/sdk/openai/test_cloud_gateway_access.py
 
   # ----------------------------------------------------------------------------
@@ -452,7 +452,7 @@ jobs:
           cache-suffix: decisions-sdk-cargo
 
       - name: Install uv
-        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: true
           cache-dependency-glob: |
@@ -620,7 +620,7 @@ jobs:
     env:
       # Keep in sync with tests/integration/fixtures/codex-cli/pin.toml; the
       # offline test `codex_pin::codex_lanes_are_wired_in_ci` enforces it.
-      CODEX_VERSION: "0.170.0"
+      CODEX_VERSION: "0.172.0"
       CODEX_ARCHIVE: codex-x86_64-unknown-linux-musl.tar.gz
       CODEX_BIN: codex-x86_64-unknown-linux-musl
     steps:
@@ -665,14 +665,22 @@ jobs:
           PRAXIS_TEST_CODEX_BIN: ${{ runner.tool_cache }}/codex/${{ env.CODEX_VERSION }}/x86_64-unknown-linux-musl/${{ env.CODEX_BIN }}
         run: |
           test -x "$PRAXIS_TEST_CODEX_BIN"
-          cargo test -p praxis-tests-integration --features openai-all --test suite --no-run
-          # Fail if feature gates or renamed selectors remove either acceptance case.
-          cargo test -p praxis-tests-integration --features openai-all --test suite \
+          # store-sqlite compiles the stored-response isolation case.
+          cargo test -p praxis-tests-integration --features openai-all,store-sqlite --test suite --no-run
+          # Fail if feature gates or renamed selectors remove any acceptance case.
+          cargo test -p praxis-tests-integration --features openai-all,store-sqlite --test suite \
             codex_http::pinned_codex_completes_chat_backend_coding_workflow_over_http -- --list --exact \
             | grep -Fx "codex_http::pinned_codex_completes_chat_backend_coding_workflow_over_http: test"
-          cargo test -p praxis-tests-integration --features openai-all --test suite \
+          cargo test -p praxis-tests-integration --features openai-all,store-sqlite --test suite \
             codex_http::pinned_codex_uses_responses_http_through_full_flow -- --list --exact \
             | grep -Fx "codex_http::pinned_codex_uses_responses_http_through_full_flow: test"
+          cargo test -p praxis-tests-integration --features openai-all,store-sqlite --test suite \
+            codex_http::pinned_codex_isolates_stored_responses_by_api_key -- --list --exact \
+            | grep -Fx "codex_http::pinned_codex_isolates_stored_responses_by_api_key: test"
+          # Turn termination, provider errors and usage accounting run through
+          # the native example, whose response store needs sqlite.
+          test "$(cargo test -p praxis-tests-integration --features openai-all,store-sqlite --test suite \
+            codex_faults::pinned_codex_ -- --list | grep -c ': test$')" -eq 6
 
       - name: Run pinned Codex HTTP acceptance test without external network access
         env:
@@ -714,14 +722,22 @@ jobs:
                 PATH="$runner_path" \
                 PRAXIS_TEST_CODEX_BIN="$codex_bin" \
                 bash -ceuo pipefail "
-                  cargo test --offline -p praxis-tests-integration --features openai-all --test suite \
+                  cargo test --offline -p praxis-tests-integration --features openai-all,store-sqlite --test suite \
                     codex_http::pinned_codex_completes_chat_backend_coding_workflow_over_http -- --exact \
                     | tee target/codex-http-chat.log
                   grep -F \"test result: ok. 1 passed; 0 failed; 0 ignored;\" target/codex-http-chat.log
-                  cargo test --offline -p praxis-tests-integration --features openai-all --test suite \
+                  cargo test --offline -p praxis-tests-integration --features openai-all,store-sqlite --test suite \
                     codex_http::pinned_codex_uses_responses_http_through_full_flow -- --exact \
                     | tee target/codex-http-responses.log
                   grep -F \"test result: ok. 1 passed; 0 failed; 0 ignored;\" target/codex-http-responses.log
+                  cargo test --offline -p praxis-tests-integration --features openai-all,store-sqlite --test suite \
+                    codex_http::pinned_codex_isolates_stored_responses_by_api_key -- --exact \
+                    | tee target/codex-http-isolation.log
+                  grep -F \"test result: ok. 1 passed; 0 failed; 0 ignored;\" target/codex-http-isolation.log
+                  cargo test --offline -p praxis-tests-integration --features openai-all,store-sqlite --test suite \
+                    codex_faults::pinned_codex_ \
+                    | tee target/codex-http-faults.log
+                  grep -F \"test result: ok. 6 passed; 0 failed; 0 ignored;\" target/codex-http-faults.log
                 "
           ' bash \
             "$runner_uid" \
@@ -781,23 +797,36 @@ jobs:
 
       - name: Build test binary
         # Compiled outside the namespace, where the network still exists.
-        run: cargo test -p praxis-tests-integration --features openai-all,store-all --test suite --no-run
+        run: |
+          set -euo pipefail
+          suite_bin="$(
+            cargo test -p praxis-tests-integration --features openai-all,store-all \
+              --test suite --no-run --message-format=json-render-diagnostics \
+              | jq -ser '
+                  map(select(.reason == "compiler-artifact" and .target.name == "suite"
+                    and .profile.test == true and .executable != null) | .executable)
+                  | if length == 1 then .[0] else error("expected one suite executable") end
+                '
+          )"
+          test -x "$suite_bin"
+          echo "PRAXIS_OPENCODE_SUITE_BIN=$suite_bin" >> "$GITHUB_ENV"
 
       - name: OpenCode acceptance (network namespace)
+        # Match the working directory Cargo uses for suite tests.
+        working-directory: tests/integration
         run: |
           runner_uid="$(id -u)"
           runner_gid="$(id -g)"
           runner_home="$HOME"
-          runner_cargo_home="$CARGO_HOME"
           runner_path="$PATH"
 
           sudo unshare --net -- bash -ceu '
             runner_uid="$1"
             runner_gid="$2"
             runner_home="$3"
-            runner_cargo_home="$4"
-            runner_path="$5"
-            opencode_bin="$6"
+            runner_path="$4"
+            opencode_bin="$5"
+            suite_bin="$6"
 
             ip link set lo up
             if ip route show default | grep -q .; then
@@ -815,21 +844,17 @@ jobs:
               --clear-groups \
               -- env \
                 HOME="$runner_home" \
-                CARGO_HOME="$runner_cargo_home" \
-                CARGO_INCREMENTAL=0 \
                 PATH="$runner_path" \
                 PRAXIS_TEST_OPENCODE_BIN="$opencode_bin" \
-                bash -ceu "
-                  cargo test --offline -p praxis-tests-integration --features openai-all,store-all --test suite \
-                    opencode:: -- --nocapture
-                "
+                CARGO_PKG_NAME=praxis-tests-integration \
+                "$suite_bin" opencode:: --nocapture
           ' bash \
             "$runner_uid" \
             "$runner_gid" \
             "$runner_home" \
-            "$runner_cargo_home" \
             "$runner_path" \
-            "$PRAXIS_TEST_OPENCODE_BIN"
+            "$PRAXIS_TEST_OPENCODE_BIN" \
+            "$PRAXIS_OPENCODE_SUITE_BIN"
 
   # ----------------------------------------------------------------------------
   # Pinned OpenCode 2.x CLI acceptance
@@ -860,7 +885,7 @@ jobs:
     permissions:
       contents: read
     env:
-      OPENCODE_V2_VERSION: "2.1.2"
+      OPENCODE_V2_VERSION: "2.4.3"
       OPENCODE_V2_PLATFORM: "linux-x64"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -905,23 +930,36 @@ jobs:
 
       - name: Build test binary
         # Compiled outside the namespace, where the network still exists.
-        run: cargo test -p praxis-tests-integration --features openai-all,store-all --test suite --no-run
+        run: |
+          set -euo pipefail
+          suite_bin="$(
+            cargo test -p praxis-tests-integration --features openai-all,store-all \
+              --test suite --no-run --message-format=json-render-diagnostics \
+              | jq -ser '
+                  map(select(.reason == "compiler-artifact" and .target.name == "suite"
+                    and .profile.test == true and .executable != null) | .executable)
+                  | if length == 1 then .[0] else error("expected one suite executable") end
+                '
+          )"
+          test -x "$suite_bin"
+          echo "PRAXIS_OPENCODE_V2_SUITE_BIN=$suite_bin" >> "$GITHUB_ENV"
 
       - name: OpenCode 2.x acceptance (network namespace)
+        # Match the working directory Cargo uses for suite tests.
+        working-directory: tests/integration
         run: |
           runner_uid="$(id -u)"
           runner_gid="$(id -g)"
           runner_home="$HOME"
-          runner_cargo_home="$CARGO_HOME"
           runner_path="$PATH"
 
           sudo unshare --net -- bash -ceu '
             runner_uid="$1"
             runner_gid="$2"
             runner_home="$3"
-            runner_cargo_home="$4"
-            runner_path="$5"
-            opencode_bin="$6"
+            runner_path="$4"
+            opencode_bin="$5"
+            suite_bin="$6"
 
             ip link set lo up
             if ip route show default | grep -q .; then
@@ -939,21 +977,17 @@ jobs:
               --clear-groups \
               -- env \
                 HOME="$runner_home" \
-                CARGO_HOME="$runner_cargo_home" \
-                CARGO_INCREMENTAL=0 \
                 PATH="$runner_path" \
                 PRAXIS_TEST_OPENCODE_V2_BIN="$opencode_bin" \
-                bash -ceu "
-                  cargo test --offline -p praxis-tests-integration --features openai-all,store-all --test suite \
-                    opencode_v2:: -- --nocapture
-                "
+                CARGO_PKG_NAME=praxis-tests-integration \
+                "$suite_bin" opencode_v2:: --nocapture
           ' bash \
             "$runner_uid" \
             "$runner_gid" \
             "$runner_home" \
-            "$runner_cargo_home" \
             "$runner_path" \
-            "$PRAXIS_TEST_OPENCODE_V2_BIN"
+            "$PRAXIS_TEST_OPENCODE_V2_BIN" \
+            "$PRAXIS_OPENCODE_V2_SUITE_BIN"
 
   # ----------------------------------------------------------------------------
   # Pinned pi coding agent acceptance
@@ -985,7 +1019,7 @@ jobs:
     permissions:
       contents: read
     env:
-      PI_VERSION: "1.5.2"
+      PI_VERSION: "1.7.0"
       PI_PLATFORM: "linux-x64"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1029,23 +1063,36 @@ jobs:
 
       - name: Build test binary
         # Compiled outside the namespace, where the network still exists.
-        run: cargo test -p praxis-tests-integration --features openai-all,store-all --test suite --no-run
+        run: |
+          set -euo pipefail
+          suite_bin="$(
+            cargo test -p praxis-tests-integration --features openai-all,store-all \
+              --test suite --no-run --message-format=json-render-diagnostics \
+              | jq -ser '
+                  map(select(.reason == "compiler-artifact" and .target.name == "suite"
+                    and .profile.test == true and .executable != null) | .executable)
+                  | if length == 1 then .[0] else error("expected one suite executable") end
+                '
+          )"
+          test -x "$suite_bin"
+          echo "PRAXIS_PI_SUITE_BIN=$suite_bin" >> "$GITHUB_ENV"
 
       - name: pi acceptance (network namespace)
+        # Match the working directory Cargo uses for suite tests.
+        working-directory: tests/integration
         run: |
           runner_uid="$(id -u)"
           runner_gid="$(id -g)"
           runner_home="$HOME"
-          runner_cargo_home="$CARGO_HOME"
           runner_path="$PATH"
 
           sudo unshare --net -- bash -ceu '
             runner_uid="$1"
             runner_gid="$2"
             runner_home="$3"
-            runner_cargo_home="$4"
-            runner_path="$5"
-            pi_bin="$6"
+            runner_path="$4"
+            pi_bin="$5"
+            suite_bin="$6"
 
             ip link set lo up
             if ip route show default | grep -q .; then
@@ -1059,27 +1106,24 @@ jobs:
 
             # `pi::` also matches `examples::vllm_agentic_api::`, so skip the
             # examples tree; it runs in test-integration.
+            # The gateway fixture reads CARGO_PKG_NAME for its dummy upstream credential.
             setpriv \
               --reuid="$runner_uid" \
               --regid="$runner_gid" \
               --clear-groups \
               -- env \
                 HOME="$runner_home" \
-                CARGO_HOME="$runner_cargo_home" \
-                CARGO_INCREMENTAL=0 \
                 PATH="$runner_path" \
                 PRAXIS_TEST_PI_BIN="$pi_bin" \
-                bash -ceu "
-                  cargo test --offline -p praxis-tests-integration --features openai-all,store-all --test suite \
-                    pi:: -- --skip examples:: --nocapture
-                "
+                CARGO_PKG_NAME=praxis-tests-integration \
+                "$suite_bin" pi:: --skip examples:: --nocapture
           ' bash \
             "$runner_uid" \
             "$runner_gid" \
             "$runner_home" \
-            "$runner_cargo_home" \
             "$runner_path" \
-            "$PRAXIS_TEST_PI_BIN"
+            "$PRAXIS_TEST_PI_BIN" \
+            "$PRAXIS_PI_SUITE_BIN"
 
   # ----------------------------------------------------------------------------
   # OpenAI Python SDK vs Vertex/Gemini translation (local fake backend)
@@ -1164,7 +1208,7 @@ jobs:
     env:
       # Keep in sync with tests/integration/fixtures/codex-cli/pin.toml; the
       # offline test `codex_pin::codex_lanes_are_wired_in_ci` enforces it.
-      CODEX_VERSION: "0.170.0"
+      CODEX_VERSION: "0.172.0"
       CODEX_ARCHIVE: codex-x86_64-unknown-linux-musl.tar.gz
       CODEX_BIN: codex-x86_64-unknown-linux-musl
     steps:

@@ -36,7 +36,7 @@ fn file_service_error_mapping_keeps_client_outcomes() {
     ));
     assert!(matches!(
         FileServiceError::from(CatalogError::InvalidCursor),
-        FileServiceError::InvalidInput(message) if message.contains("after")
+        FileServiceError::CursorNotFound
     ));
     // A store limit error has no reservation context. The upload session
     // classifies its bound before passing the chunk to the writer.

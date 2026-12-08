@@ -1,19 +1,19 @@
 {
   "version": 1,
-  "scenario_id": "messages/tool-result-image-promotion",
+  "scenario_id": "messages/replay-unsigned-thinking",
   "protocol": "anthropic_messages",
   "provenance": {
     "kind": "synthetic",
     "provider": "synthetic",
-    "model": "synthetic-tool-result-image-model",
-    "source_id": "controlled-anthropic-tool-result-image-promotion"
+    "model": "synthetic-unsigned-thinking-model",
+    "source_id": "controlled-anthropic-unsigned-thinking-replay"
   },
   "normalization": {
     "version": 1,
     "linked_ids": {
-      "call_chart": "call_recorded_0001",
-      "chatcmpl-tool-result-image-promotion": "chatcmpl-recorded-0003",
-      "msg_chatcmpl-tool-result-image-promotion": "msg_recorded_0002"
+      "call_lookup": "call_recorded_0001",
+      "chatcmpl-unsigned-thinking": "chatcmpl-recorded-0003",
+      "msg_chatcmpl-unsigned-thinking": "msg_recorded_0002"
     }
   },
   "turns": [
@@ -34,11 +34,20 @@
               "max_tokens": 64,
               "messages": [
                 {
+                  "content": "Look up the answer.",
+                  "role": "user"
+                },
+                {
                   "content": [
+                    {
+                      "signature": "",
+                      "thinking": "I need the lookup tool.",
+                      "type": "thinking"
+                    },
                     {
                       "id": "call_recorded_0001",
                       "input": {},
-                      "name": "render_chart",
+                      "name": "lookup",
                       "type": "tool_use"
                     }
                   ],
@@ -47,38 +56,15 @@
                 {
                   "content": [
                     {
-                      "content": [
-                        {
-                          "text": "chart",
-                          "type": "text"
-                        },
-                        {
-                          "source": {
-                            "type": "url",
-                            "url": "https://example.com/a.png"
-                          },
-                          "type": "image"
-                        }
-                      ],
-                      "tool_use_id": "call_chart",
+                      "content": "4",
+                      "tool_use_id": "call_recorded_0001",
                       "type": "tool_result"
-                    },
-                    {
-                      "text": "meanwhile",
-                      "type": "text"
-                    },
-                    {
-                      "source": {
-                        "type": "url",
-                        "url": "https://example.com/b.png"
-                      },
-                      "type": "image"
                     }
                   ],
                   "role": "user"
                 }
               ],
-              "model": "synthetic-tool-result-image-model",
+              "model": "synthetic-unsigned-thinking-model",
               "stream": false
             }
           }
@@ -97,12 +83,12 @@
               "content": [
                 {
                   "citations": null,
-                  "text": "Rendered",
+                  "text": "4",
                   "type": "text"
                 }
               ],
               "id": "msg_recorded_0002",
-              "model": "synthetic-tool-result-image-model",
+              "model": "synthetic-unsigned-thinking-model",
               "role": "assistant",
               "stop_details": null,
               "stop_reason": "end_turn",
@@ -138,12 +124,17 @@
               "max_completion_tokens": 64,
               "messages": [
                 {
+                  "content": "Look up the answer.",
+                  "role": "user"
+                },
+                {
+                  "reasoning": "I need the lookup tool.",
                   "role": "assistant",
                   "tool_calls": [
                     {
                       "function": {
                         "arguments": "{}",
-                        "name": "render_chart"
+                        "name": "lookup"
                       },
                       "id": "call_recorded_0001",
                       "type": "function"
@@ -151,33 +142,12 @@
                   ]
                 },
                 {
-                  "content": "chart",
+                  "content": "4",
                   "role": "tool",
                   "tool_call_id": "call_recorded_0001"
-                },
-                {
-                  "content": [
-                    {
-                      "image_url": {
-                        "url": "https://example.com/a.png"
-                      },
-                      "type": "image_url"
-                    },
-                    {
-                      "text": "meanwhile",
-                      "type": "text"
-                    },
-                    {
-                      "image_url": {
-                        "url": "https://example.com/b.png"
-                      },
-                      "type": "image_url"
-                    }
-                  ],
-                  "role": "user"
                 }
               ],
-              "model": "synthetic-tool-result-image-model",
+              "model": "synthetic-unsigned-thinking-model",
               "stream": false
             }
           }
@@ -197,14 +167,14 @@
                   "finish_reason": "stop",
                   "index": 0,
                   "message": {
-                    "content": "Rendered",
+                    "content": "4",
                     "role": "assistant"
                   }
                 }
               ],
               "created": 0,
               "id": "chatcmpl-recorded-0003",
-              "model": "synthetic-tool-result-image-model",
+              "model": "synthetic-unsigned-thinking-model",
               "object": "chat.completion",
               "usage": {
                 "completion_tokens": 1,

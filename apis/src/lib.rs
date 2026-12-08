@@ -30,6 +30,7 @@ pub mod hash;
 mod history_allocation_tests;
 pub mod http_hop;
 pub mod json_body;
+mod lossy_translation;
 #[cfg(feature = "mcp-client")]
 #[cfg_attr(
     not(feature = "mcp"),
@@ -38,16 +39,13 @@ pub mod json_body;
 pub(crate) mod mcp_client;
 #[cfg(feature = "mcp")]
 pub(crate) mod mcp_core;
-/// Outbound MCP chain selector shared by every MCP adapter. Registered under
-/// its historical `openai_mcp_streaming_selector` name for config stability.
-#[cfg(feature = "mcp-client")]
-pub use mcp_client::McpStreamingSelectorFilter;
 /// MCP session lifecycle for callers that keep their own session map.
 #[cfg(feature = "mcp-client")]
 pub mod mcp_session {
     pub use crate::mcp_client::{
-        McpExchangeStage, McpInitializeError, McpSessionCallout, McpSessionClient, McpSessionError, McpSessionInit,
-        McpStreamingRequested,
+        MAX_LISTING_RESPONSE_BYTES, MAX_PAGES, McpExchangeStage, McpInitializeError, McpListingError, McpListingLimits,
+        McpListingScope, McpSessionCallout, McpSessionClient, McpSessionError, McpSessionInit, McpStreamingRequested,
+        McpToolPage, paginate_tools,
     };
 }
 pub mod model_field;
@@ -154,7 +152,6 @@ pub(crate) mod test_utils {
     /// Installs a thread-local subscriber, so parallel tests sharing the
     /// process-wide subscriber are unaffected. Use it to assert that request
     /// or response content never reaches logs.
-    #[cfg(any(feature = "openai-responses", feature = "mcp-client"))]
     pub(crate) fn capture_log_output<F: FnOnce()>(f: F) -> String {
         use std::{
             fmt::Write as _,
@@ -202,6 +199,8 @@ pub(crate) mod test_utils {
             branch_iterations: std::collections::HashMap::new(),
             grpc_completion: None,
             client_addr: None,
+            client_socket_addr: None,
+            local_socket_addr: None,
             cluster: None,
             current_filter_id: None,
             downstream_tls: false,

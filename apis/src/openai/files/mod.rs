@@ -5,10 +5,23 @@
 //!
 //! With `openai-files`, this module also exposes the service, metadata
 //! catalog, and byte-store contracts for a local implementation. The default
-//! service is currently a placeholder.
+//! service implements upload, retrieve, list and delete. The `openai_files`
+//! filter serves list, retrieve and delete from the catalog and passes upload
+//! and download through. Filter registration and provisioning are tracked in
+//! #504.
 
 #[cfg(feature = "openai-files")]
+mod config;
+
+/// Registry name the file catalog is provisioned under.
+#[cfg(feature = "openai-files")]
+pub const FILE_CATALOG_NAME: &str = "file_catalog";
+#[cfg(feature = "openai-files")]
 pub(crate) mod contracts;
+#[cfg(feature = "openai-files")]
+mod filter;
+#[cfg(feature = "openai-files")]
+mod handlers;
 #[cfg(feature = "openai-files")]
 mod mapping;
 #[cfg(feature = "openai-files")]
@@ -22,7 +35,11 @@ mod service;
 mod store;
 
 #[cfg(feature = "openai-files")]
+pub use config::{FILES_FILTER_NAME, catalog_backend_id, store_ref_config};
+#[cfg(feature = "openai-files")]
 pub use contracts::{FilePurpose, InvalidField, ListOrder as FileListOrder, UploadPurpose};
+#[cfg(feature = "openai-files")]
+pub use filter::OpenaiFilesFilter;
 #[cfg(feature = "openai-files")]
 pub use model::{FileExpiration, FileInfo, FileList, FilePage, FileStream, FileUploadMetadata};
 #[cfg(feature = "openai-files")]
@@ -30,7 +47,9 @@ pub use openapi::implementation_openapi_json;
 #[cfg(feature = "openai-files")]
 pub use praxis_ai_store::{CatalogError, FileCatalog};
 #[cfg(feature = "openai-files")]
-pub use service::{DefaultFileService, FileDownload, FileService, FileServiceError, FileUploadSession};
+pub use service::{
+    DefaultFileService, FileDownload, FileService, FileServiceConfigError, FileServiceError, FileUploadSession,
+};
 #[cfg(feature = "openai-files-s3")]
 pub use store::S3FileStore;
 #[cfg(feature = "openai-files")]

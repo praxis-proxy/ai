@@ -46,9 +46,9 @@ store-all = ["store-postgres", "store-sqlite"]
 # Locally served Conversations API with JSON Schema item validation and the
 # generated implementation OpenAPI document.
 openai-conversations = ["store", "dep:jsonschema", "dep:utoipa"]
-# Files API contract and service-layer traits; concrete backends and handlers
-# are not part of this feature yet.
-openai-files = ["experimental", "dep:utoipa"]
+# Files API contract, service-layer traits and the `openai_files` filter. It
+# needs `store`: the catalog is provisioned through the store registry.
+openai-files = ["store", "experimental", "dep:utoipa"]
 # Streaming S3 byte storage for Files with OpenSSL signing and caller-supplied
 # HTTP transport.
 openai-files-s3 = ["openai-files", "dep:object_store", "object_store/aws-base"]
@@ -138,7 +138,7 @@ praxis-ai-store = { workspace = true, features = ["test-support"] }
 rmcp = { workspace = true, features = ["server", "macros", "transport-streamable-http-server"] }
 schemars = { workspace = true }
 tempfile = { workspace = true }
-tokio = { workspace = true, features = ["rt-multi-thread"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
 tokio-util = { workspace = true }
 tracing-subscriber = { workspace = true }
 

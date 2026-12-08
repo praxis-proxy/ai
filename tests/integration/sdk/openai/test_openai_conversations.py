@@ -29,6 +29,7 @@ import base64
 import http.server
 import json
 import os
+from typing import ClassVar
 import signal
 import socket
 import sqlite3
@@ -81,10 +82,39 @@ def _reasoning_effort(item) -> object:
 # ---------------------------------------------------------------------------
 
 
+class _ReservedPorts:
+    """Hold distinct local TCP ports until the caller is ready to bind them.
+
+    Sequential bind/close cycles can recycle the same port number, so a later
+    readiness listener may collide with the proxy listener and surface
+    ``missing_state_owner`` on ``/ready``. Keep the sockets open until
+    ``release()`` immediately before ``Popen``.
+    """
+
+    def __init__(self, count: int) -> None:
+        if count < 1:
+            raise ValueError("count must be >= 1")
+        self._sockets = [
+            socket.socket(socket.AF_INET, socket.SOCK_STREAM) for _ in range(count)
+        ]
+        for sock in self._sockets:
+            sock.bind(("127.0.0.1", 0))
+        self.ports = tuple(sock.getsockname()[1] for sock in self._sockets)
+
+    def release(self) -> None:
+        while self._sockets:
+            self._sockets.pop().close()
+
+
+def _free_ports(count: int) -> tuple[int, ...]:
+    reserved = _ReservedPorts(count)
+    ports = reserved.ports
+    reserved.release()
+    return ports
+
+
 def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    return _free_ports(1)[0]
 
 
 def _find_binary() -> str:
@@ -224,6 +254,57 @@ def _write_tenant_config(port: int, db_path: str) -> str:
     with os.fdopen(fd, "w") as f:
         json.dump(config, f)
     return path
+
+
+DECIMAL_CREATED_AT_CASES = (
+    (1_719_900_000, "resp_decimal_int"),
+    (1_719_900_000.0, "resp_decimal_float0"),
+    (1_719_900_000.5, "resp_decimal_frac"),
+)
+
+
+class _DecimalCreatedAtResponsesBackend(http.server.BaseHTTPRequestHandler):
+    """Native Responses backend emitting a fixed decimal ``created_at`` per case."""
+
+    protocol_version = "HTTP/1.1"
+    created_at_stamp: ClassVar[float | int] = 1_719_900_000
+    response_id: ClassVar[str] = "resp_decimal_int"
+
+    def do_POST(self):  # noqa: N802 - BaseHTTPRequestHandler API
+        content_length = int(self.headers.get("Content-Length", "0"))
+        self.rfile.read(content_length)
+        body = json.dumps(
+            {
+                "id": type(self).response_id,
+                "object": "response",
+                "status": "completed",
+                "created_at": type(self).created_at_stamp,
+                "model": "gpt-4.1",
+                "tools": [],
+                "output": [
+                    {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "stored"}],
+                    },
+                ],
+                "parallel_tool_calls": True,
+                "metadata": {},
+                "tool_choice": "auto",
+                "temperature": 1.0,
+                "top_p": 1.0,
+            },
+            separators=(",", ":"),
+        ).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+        self.wfile.flush()
+
+    def log_message(self, _format, *_args):
+        return
 
 
 class _ChunkedResponsesBackend(http.server.BaseHTTPRequestHandler):
@@ -584,6 +665,15 @@ def _proxy_env(readiness_port: int) -> dict[str, str]:
     return env
 
 
+def _is_store_readiness_payload(body: str) -> bool:
+    """True when the body matches the dedicated store readiness listener."""
+    try:
+        payload = json.loads(body)
+    except json.JSONDecodeError:
+        return False
+    return isinstance(payload, dict) and "store" in payload and "clusters_ready" in payload
+
+
 def _wait_for_store_ready(
     readiness_port: int,
     process: subprocess.Popen,
@@ -592,6 +682,7 @@ def _wait_for_store_ready(
     """Wait until asynchronous store provisioning has completed."""
     deadline = time.monotonic() + timeout
     url = f"http://127.0.0.1:{readiness_port}/ready"
+    last_unexpected: str | None = None
     while time.monotonic() < deadline:
         if process.poll() is not None:
             stderr = process.stderr.read().strip() if process.stderr is not None else ""
@@ -599,8 +690,14 @@ def _wait_for_store_ready(
                 f"proxy exited with status {process.returncode} before becoming ready: {stderr}"
             )
         try:
-            response = httpx.get(url, timeout=0.5)
+            # trust_env=False so CI HTTP(S)_PROXY cannot divert loopback /ready
+            # probes onto an authenticated gateway (missing_state_owner 401).
+            response = httpx.get(url, timeout=0.5, trust_env=False)
         except httpx.HTTPError:
+            time.sleep(0.1)
+            continue
+        if not _is_store_readiness_payload(response.text):
+            last_unexpected = f"{response.status_code}: {response.text}"
             time.sleep(0.1)
             continue
         if response.status_code == 200:
@@ -610,9 +707,41 @@ def _wait_for_store_ready(
                 f"unexpected readiness response {response.status_code}: {response.text}"
             )
         time.sleep(0.1)
+    detail = f" (last response {last_unexpected})" if last_unexpected else ""
     raise TimeoutError(
         f"store did not become ready within {timeout}s "
-        f"(process status: {process.poll()})"
+        f"(process status: {process.poll()}){detail}"
+    )
+
+
+
+def test_free_ports_reserves_distinct_local_ports():
+    ports = _free_ports(3)
+    assert len(ports) == 3
+    assert len(set(ports)) == 3
+
+
+def test_reserved_ports_stay_held_until_release():
+    reserved = _ReservedPorts(2)
+    try:
+        assert len(set(reserved.ports)) == 2
+        other = _ReservedPorts(1)
+        try:
+            assert other.ports[0] not in reserved.ports
+        finally:
+            other.release()
+    finally:
+        reserved.release()
+
+
+def test_store_readiness_payload_rejects_filter_chain_errors():
+    assert _is_store_readiness_payload(
+        '{"status":"ready","store":"ready","clusters_ready":true}'
+    )
+    assert not _is_store_readiness_payload(
+        '{"type":"error","error":{"type":"authentication_error",'
+        '"code":"missing_state_owner",'
+        '"message":"trusted state owner assertion is required"}}'
     )
 
 
@@ -620,12 +749,13 @@ def _wait_for_store_ready(
 def praxis_proxy():
     """Start a Praxis proxy for the test session and tear it down after."""
     with tempfile.TemporaryDirectory() as db_dir:
-        port = _free_port()
-        readiness_port = _free_port()
+        reserved_ports = _ReservedPorts(2)
+        port, readiness_port = reserved_ports.ports
         db_path = os.path.join(db_dir, "conversations.db")
         config_path = _write_config(port, db_path)
         binary = _find_binary()
 
+        reserved_ports.release()
         proc = subprocess.Popen(
             [binary, "-c", config_path],
             stdout=subprocess.DEVNULL,
@@ -651,10 +781,11 @@ def praxis_proxy():
 def legacy_sqlite_record_clients():
     """Isolated SQLite store for tests that inject legacy database records."""
     with tempfile.TemporaryDirectory() as db_dir:
-        port = _free_port()
-        readiness_port = _free_port()
+        reserved_ports = _ReservedPorts(2)
+        port, readiness_port = reserved_ports.ports
         db_path = os.path.join(db_dir, "legacy.db")
         config_path = _write_config(port, db_path)
+        reserved_ports.release()
         proc = subprocess.Popen(
             [_find_binary(), "-c", config_path],
             stdout=subprocess.DEVNULL,
@@ -737,12 +868,13 @@ def test_legacy_mcp_error_is_normalized_on_list_and_retrieve(legacy_sqlite_recor
 def classifier_missing_proxy():
     """Start Praxis with the Conversations dependency deliberately omitted."""
     with tempfile.TemporaryDirectory() as db_dir:
-        port = _free_port()
-        readiness_port = _free_port()
+        reserved_ports = _ReservedPorts(2)
+        port, readiness_port = reserved_ports.ports
         db_path = os.path.join(db_dir, "conversations.db")
         config_path = _write_config(port, db_path, include_operation_classifier=False)
         binary = _find_binary()
 
+        reserved_ports.release()
         proc = subprocess.Popen(
             [binary, "-c", config_path],
             stdout=subprocess.DEVNULL,
@@ -847,6 +979,62 @@ def managed_state_client():
         os.unlink(config_path)
 
 
+@pytest.fixture(
+    params=DECIMAL_CREATED_AT_CASES,
+    ids=["integer", "integral_float", "fractional"],
+)
+def decimal_created_at_store(request):
+    """Start a scripted native backend and response-store proxy for one stamp."""
+    stamp, resp_id = request.param
+
+    class Backend(_DecimalCreatedAtResponsesBackend):
+        created_at_stamp = stamp
+        response_id = resp_id
+
+    backend = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Backend)
+    backend_thread = threading.Thread(target=backend.serve_forever, daemon=True)
+    backend_thread.start()
+
+    with tempfile.TemporaryDirectory() as db_dir:
+        reserved_ports = _ReservedPorts(2)
+        proxy_port, readiness_port = reserved_ports.ports
+        db_path = os.path.join(db_dir, "responses.db")
+        config_path = _write_chunked_response_config(
+            proxy_port, backend.server_port, db_path
+        )
+        binary = _find_binary()
+        reserved_ports.release()
+        proc = subprocess.Popen(
+            [binary, "-c", config_path],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=_proxy_env(readiness_port),
+        )
+        try:
+            _wait_for_proxy(proxy_port, proc)
+            _wait_for_store_ready(readiness_port, proc)
+            client = OpenAI(
+                api_key="not-needed",
+                base_url=f"http://127.0.0.1:{proxy_port}/v1",
+                default_headers={OWNER_HEADER: _owner_assertion("alice")},
+                max_retries=0,
+                timeout=10.0,
+            )
+            yield client, stamp, resp_id
+        finally:
+            proc.send_signal(signal.SIGINT)
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            os.unlink(config_path)
+            backend.shutdown()
+            backend.server_close()
+            backend_thread.join(timeout=5)
+
+
 @pytest.fixture
 def chunked_response_store():
     """Start a composed response-store/Conversations proxy and chunked backend."""
@@ -857,13 +1045,14 @@ def chunked_response_store():
     backend_thread.start()
 
     with tempfile.TemporaryDirectory() as db_dir:
-        proxy_port = _free_port()
-        readiness_port = _free_port()
+        reserved_ports = _ReservedPorts(2)
+        proxy_port, readiness_port = reserved_ports.ports
         db_path = os.path.join(db_dir, "responses.db")
         config_path = _write_chunked_response_config(
             proxy_port, backend.server_port, db_path
         )
         binary = _find_binary()
+        reserved_ports.release()
         proc = subprocess.Popen(
             [binary, "-c", config_path],
             stdout=subprocess.DEVNULL,
@@ -912,13 +1101,14 @@ def malformed_response_client():
     backend_thread.start()
 
     with tempfile.TemporaryDirectory() as db_dir:
-        proxy_port = _free_port()
-        readiness_port = _free_port()
+        reserved_ports = _ReservedPorts(2)
+        proxy_port, readiness_port = reserved_ports.ports
         db_path = os.path.join(db_dir, "append_back.db")
         config_path = _write_append_back_config(
             proxy_port, backend.server_port, db_path
         )
         binary = _find_binary()
+        reserved_ports.release()
         proc = subprocess.Popen(
             [binary, "-c", config_path],
             stdout=subprocess.DEVNULL,
@@ -966,11 +1156,12 @@ def tenant_praxis_proxy():
     """Start Praxis with deterministic test credentials mapped to tenants."""
     binary = _find_tenant_binary()
     with tempfile.TemporaryDirectory() as db_dir:
-        port = _free_port()
-        readiness_port = _free_port()
+        reserved_ports = _ReservedPorts(2)
+        port, readiness_port = reserved_ports.ports
         db_path = os.path.join(db_dir, "conversations.db")
         config_path = _write_tenant_config(port, db_path)
 
+        reserved_ports.release()
         proc = subprocess.Popen(
             [binary, "-c", config_path],
             stdout=subprocess.DEVNULL,
@@ -1190,6 +1381,26 @@ class TestOpenAIConversations:
         retrieved = chunked_response_client.responses.retrieve(response.id)
         assert retrieved.id == response.id
         assert retrieved.status == "completed"
+
+    def test_decimal_created_at_persists_and_retrieves_through_sdk(
+        self, decimal_created_at_store
+    ):
+        """Buffered store must persist finite JSON numbers in ``created_at`` (#2181)."""
+        client, stamp, response_id = decimal_created_at_store
+        response = client.responses.create(
+            model="gpt-4.1",
+            input="timestamp",
+            store=True,
+        )
+
+        assert response.status == "completed"
+        assert response.id == response_id
+        assert response.created_at == stamp
+
+        retrieved = client.responses.retrieve(response.id)
+        assert retrieved.id == response_id
+        assert retrieved.status == "completed"
+        assert retrieved.created_at == stamp
 
     @pytest.mark.skipif(
         DATABASE_URL.startswith("postgres"),
@@ -1748,6 +1959,86 @@ class TestOpenAIConversations:
                 item.id,
                 conversation_id=conversation.id,
             )
+
+    def test_default_item_projection_keeps_required_keys(self, openai_client):
+        conversation = openai_client.conversations.create()
+        try:
+            created = openai_client.conversations.items.create(
+                conversation.id,
+                items=[
+                    {"type": "message", "role": "assistant", "content": "hello"},
+                    {
+                        "type": "code_interpreter_call",
+                        "id": "ci_fixture",
+                        "code": None,
+                        "status": "completed",
+                        "container_id": "cntr_fixture",
+                        "outputs": [{"type": "logs", "logs": "done"}],
+                    },
+                ],
+            )
+            listed = openai_client.conversations.items.list(conversation.id)
+            message = next(row for row in created.data if row.type == "message")
+            code = next(row for row in created.data if row.type == "code_interpreter_call")
+
+            for source_name, rows in (
+                ("create", created.data),
+                ("list", listed.data),
+            ):
+                source_message = next(row for row in rows if row.type == "message")
+                source_code = next(
+                    row for row in rows if row.type == "code_interpreter_call"
+                )
+                # exclude_unset keeps SDK defaults out so omitted wire keys fail.
+                message_json = source_message.model_dump(
+                    mode="json", exclude_unset=True
+                )
+                code_json = source_code.model_dump(mode="json", exclude_unset=True)
+                assert "logprobs" in message_json["content"][0], (
+                    f"{source_name} must keep the required logprobs key on the wire"
+                )
+                assert message_json["content"][0]["logprobs"] == [], (
+                    f"{source_name} must keep required empty logprobs"
+                )
+                assert "outputs" in code_json, (
+                    f"{source_name} must keep the required outputs key on the wire"
+                )
+                assert code_json["outputs"] is None, (
+                    f"{source_name} must keep required outputs as null when withheld"
+                )
+
+            retrieved_message = openai_client.conversations.items.retrieve(
+                message.id,
+                conversation_id=conversation.id,
+            )
+            retrieved_code = openai_client.conversations.items.retrieve(
+                code.id,
+                conversation_id=conversation.id,
+            )
+            retrieved_message_json = retrieved_message.model_dump(
+                mode="json", exclude_unset=True
+            )
+            retrieved_code_json = retrieved_code.model_dump(
+                mode="json", exclude_unset=True
+            )
+            assert "logprobs" in retrieved_message_json["content"][0]
+            assert retrieved_message_json["content"][0]["logprobs"] == []
+            assert "outputs" in retrieved_code_json
+            assert retrieved_code_json["outputs"] is None
+
+            included_code = openai_client.conversations.items.retrieve(
+                code.id,
+                conversation_id=conversation.id,
+                include=["code_interpreter_call.outputs"],
+            )
+            included_code_json = included_code.model_dump(
+                mode="json", exclude_unset=True
+            )
+            assert included_code_json["outputs"] == [
+                {"type": "logs", "logs": "done"}
+            ]
+        finally:
+            openai_client.conversations.delete(conversation.id)
 
     @pytest.mark.parametrize("initial_items", [True, False], ids=["create", "append"])
     @pytest.mark.parametrize("call_id", ["omitted", None, "call_preserved"])
@@ -2643,7 +2934,8 @@ def _run_conversation_proxy(tmp_path, translated, extra_request_filters=()):
     backend = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Backend)
     thread = threading.Thread(target=backend.serve_forever, daemon=True)
     thread.start()
-    port = _free_port()
+    reserved_ports = _ReservedPorts(2)
+    port, readiness_port = reserved_ports.ports
     conversations, store = _chunked_response_store_filters(
         str(tmp_path / "store.db"), port
     )
@@ -2704,7 +2996,7 @@ def _run_conversation_proxy(tmp_path, translated, extra_request_filters=()):
             }
         )
     )
-    readiness_port = _free_port()
+    reserved_ports.release()
     process = subprocess.Popen(
         [_find_binary(), "-c", str(config)],
         stdout=subprocess.DEVNULL,
@@ -3324,8 +3616,8 @@ def test_capturing_backend_records_both_request_framings(chunked):
 def ttl_proxy_client():
     """Start a proxy with short TTL for testing automatic purge (function-scoped to isolate)."""
     with tempfile.TemporaryDirectory() as db_dir:
-        port = _free_port()
-        readiness_port = _free_port()
+        reserved_ports = _ReservedPorts(2)
+        port, readiness_port = reserved_ports.ports
         db_path = os.path.join(db_dir, "ttl_test.db")
 
         # Build config with short TTL: 2s retention, 1s sweep interval
@@ -3360,6 +3652,7 @@ def ttl_proxy_client():
             json.dump(config, f)
 
         binary = _find_binary()
+        reserved_ports.release()
         proc = subprocess.Popen(
             [binary, "-c", config_path],
             stdout=subprocess.DEVNULL,
@@ -3422,7 +3715,8 @@ if __name__ == "__main__":
 @pytest.fixture(scope="module")
 def rate_limited_conversation_clients(request):
     with tempfile.TemporaryDirectory() as db_dir:
-        port, control_port, readiness_port = _free_port(), _free_port(), _free_port()
+        reserved_ports = _ReservedPorts(3)
+        port, control_port, readiness_port = reserved_ports.ports
         path = _write_config(port, os.path.join(db_dir, "rate_limited.db"))
         with open(path) as config_file:
             config = json.load(config_file)
@@ -3441,6 +3735,7 @@ def rate_limited_conversation_clients(request):
         })
         with open(path, "w") as config_file:
             json.dump(config, config_file)
+        reserved_ports.release()
         proc = subprocess.Popen(
             [_find_binary(), "-c", path], stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE, text=True, env=_proxy_env(readiness_port),

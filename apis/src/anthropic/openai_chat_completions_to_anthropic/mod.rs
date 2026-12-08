@@ -21,10 +21,13 @@ use praxis_filter::{
     SelectedUpstreamBodyOutcome, parse_filter_config,
 };
 pub(crate) use response::{map_stop_reason, total_input_tokens};
+use tracing::warn;
 
 use self::config::OpenaiChatCompletionsToAnthropicConfig;
 use crate::RecordAiMetadata as _;
 
+/// Client guidance for an unavailable or inconsistent selected provider profile.
+const PROVIDER_PROFILE_GUIDANCE: &str = "The selected provider is unavailable for translation. Ask your platform administrator to check the model route and its provider settings.";
 /// Registered filter identifier.
 const FILTER_NAME: &str = "openai_chat_completions_to_anthropic";
 /// Trusted request outcome written by `intelligent_route`.
@@ -252,18 +255,20 @@ impl HttpFilter for OpenaiChatCompletionsToAnthropicFilter {
         let profile = match selected_profile(ctx) {
             Ok(profile) => profile,
             Err(error) => {
+                warn!(%error, "selected provider profile unavailable for translation");
                 return Ok(FilterAction::Reject(Self::openai_error_rejection(
                     503,
                     "provider_profile_unavailable",
-                    &error,
+                    PROVIDER_PROFILE_GUIDANCE,
                 )));
             },
         };
         if let Err(error) = Self::bind_profile(ctx, &profile) {
+            warn!(%error, "selected provider profile changed before binding");
             return Ok(FilterAction::Reject(Self::openai_error_rejection(
                 503,
                 "provider_profile_changed",
-                &error.to_string(),
+                PROVIDER_PROFILE_GUIDANCE,
             )));
         }
         self.set_path_and_headers(ctx, &profile);
@@ -279,10 +284,11 @@ impl HttpFilter for OpenaiChatCompletionsToAnthropicFilter {
         let profile = match selected_profile(ctx) {
             Ok(profile) => profile,
             Err(error) => {
+                warn!(%error, "selected provider profile unavailable for translation");
                 return Ok(SelectedUpstreamBodyOutcome::Reject(Self::openai_error_rejection(
                     503,
                     "provider_profile_unavailable",
-                    &error,
+                    PROVIDER_PROFILE_GUIDANCE,
                 )));
             },
         };
@@ -290,21 +296,21 @@ impl HttpFilter for OpenaiChatCompletionsToAnthropicFilter {
             return Ok(SelectedUpstreamBodyOutcome::Reject(Self::openai_error_rejection(
                 503,
                 "provider_profile_changed",
-                "selected provider profile changed before request translation",
+                PROVIDER_PROFILE_GUIDANCE,
             )));
         }
         let Some(bytes) = body.as_ref().filter(|bytes| !bytes.is_empty()) else {
             return Ok(SelectedUpstreamBodyOutcome::Reject(Self::openai_error_rejection(
                 400,
                 "invalid_request_error",
-                "Chat Completions request body is empty",
+                "Chat Completions request body is empty. Send a JSON body with `model` and `messages`.",
             )));
         };
         if bytes.len() > self.config.request_limit() {
             return Ok(SelectedUpstreamBodyOutcome::Reject(Self::openai_error_rejection(
                 413,
                 "request_too_large",
-                "Chat Completions request body exceeds a size limit set by the platform administrator.",
+                "Chat Completions request body exceeds a size limit set by the platform administrator. Shorten `messages` or remove large attachments or unused `tools`. If you need to send the full request, ask your platform administrator to increase the translation request size limit.",
             )));
         }
         let client_model = match request::client_model(bytes) {
@@ -321,7 +327,7 @@ impl HttpFilter for OpenaiChatCompletionsToAnthropicFilter {
             return Ok(SelectedUpstreamBodyOutcome::Reject(Self::openai_error_rejection(
                 400,
                 "invalid_request_error",
-                "request model does not match the selected ExternalModel candidate",
+                "The requested `model` does not match the model selected by the gateway. Ask your platform administrator to correct the route for the requested model.",
             )));
         }
         if profile.api_format == "openai-chat" {
@@ -376,21 +382,21 @@ impl HttpFilter for OpenaiChatCompletionsToAnthropicFilter {
             return Ok(FilterAction::Reject(Self::openai_error_rejection(
                 502,
                 "server_error",
-                "Anthropic provider streamed a response for a non-streaming request",
+                "Anthropic provider streamed a response for a non-streaming request. Ask your platform administrator to route requests to a backend that honors `stream`.",
             )));
         }
         if success && ctx.filter_metadata.get(REQUEST_STREAM) == Some("true") {
             return Ok(FilterAction::Reject(Self::openai_error_rejection(
                 502,
                 "server_error",
-                "Anthropic provider returned a non-streaming response for a streaming request",
+                "Anthropic provider returned a non-streaming response for a streaming request. Set `stream` to false if you can use a buffered response, or ask your platform administrator to route requests to a backend that supports streaming.",
             )));
         }
         if response.headers.contains_key(http::header::CONTENT_ENCODING) {
             return Ok(FilterAction::Reject(Self::openai_error_rejection(
                 502,
                 "server_error",
-                "compressed Anthropic responses cannot be translated",
+                "Compressed Anthropic responses cannot be translated. Ask your platform administrator to configure the upstream connection to return unencoded responses.",
             )));
         }
         if let Some(response) = &mut ctx.response_header {
@@ -427,7 +433,7 @@ impl HttpFilter for OpenaiChatCompletionsToAnthropicFilter {
             return Ok(FilterAction::Reject(Self::openai_error_rejection(
                 502,
                 "provider_response_too_large",
-                "Anthropic provider response exceeds a size limit set by the platform administrator.",
+                "Anthropic provider response exceeds a size limit set by the platform administrator. Try lowering `max_completion_tokens` or `max_tokens`. If the error persists, ask your platform administrator to increase the translation response size limit.",
             )));
         }
 
@@ -460,12 +466,16 @@ impl HttpFilter for OpenaiChatCompletionsToAnthropicFilter {
         } else {
             let client_model = ctx.filter_metadata.get(CLIENT_MODEL).unwrap_or("unknown");
             match response::translate_response(raw, client_model) {
-                Ok(bytes) => bytes,
+                Ok(translated) => translated,
                 Err(error) => {
+                    warn!(
+                        error_category = error.category(),
+                        "Anthropic provider response translation failed"
+                    );
                     return Ok(FilterAction::Reject(Self::openai_error_rejection(
                         502,
                         "server_error",
-                        &error,
+                        "The Anthropic provider response could not be translated. Ask your platform administrator to check the upstream response format or route requests to a compatible backend.",
                     )));
                 },
             }

@@ -3,7 +3,7 @@
 
 //! Configuration types for the MCP static catalog filter.
 
-use std::time::Duration;
+use std::{collections::HashMap, time::Duration};
 
 use praxis_core::config::FilterEntry;
 use praxis_filter::{
@@ -41,6 +41,27 @@ const DEFAULT_HANDSHAKE_RESPONSE_BYTES: usize = 1_048_576;
 /// Upper bound on `backend_sessions.max_response_bytes` (16 MiB).
 const MAX_HANDSHAKE_RESPONSE_BYTES_LIMIT: usize = 16 * 1_048_576;
 
+/// Default maximum number of cached `(caller, server)` tool listings.
+const DEFAULT_MAX_DISCOVERY_ENTRIES: usize = 1_024;
+
+/// Upper bound on `discovery.max_entries`.
+const MAX_DISCOVERY_ENTRIES_LIMIT: usize = 1_000_000;
+
+/// Default age after which a caller's tools for a server are rediscovered
+/// (5 minutes).
+const DEFAULT_DISCOVERY_MAX_AGE_MS: u64 = 300_000;
+
+/// Default deadline for one request's discovery of every server it needs
+/// (5 seconds).
+const DEFAULT_DISCOVERY_TIMEOUT_MS: u64 = 5_000;
+
+/// Default maximum number of tools one server may list, as on the hosted
+/// MCP connectors.
+const DEFAULT_DISCOVERY_MAX_TOOLS: usize = 128;
+
+/// Upper bound on `discovery.max_tools`.
+const MAX_DISCOVERY_MAX_TOOLS_LIMIT: usize = 10_000;
+
 // -----------------------------------------------------------------------------
 // CacheScope
 // -----------------------------------------------------------------------------
@@ -73,7 +94,7 @@ impl CacheScope {
 /// Behavior when a tool definition has an invalid schema.
 #[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum InvalidToolPolicy {
+pub(crate) enum InvalidToolPolicy {
     /// Reject the entire server config at load time.
     #[default]
     RejectServer,
@@ -102,6 +123,26 @@ pub(super) struct ToolConfig {
 }
 
 // -----------------------------------------------------------------------------
+// ToolOverrideConfig
+// -----------------------------------------------------------------------------
+
+/// Change to one tool a discovering server lists.
+///
+/// An override only edits a tool the server lists for the caller; it never
+/// adds one.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ToolOverrideConfig {
+    /// Tool name on the backend.
+    pub name: String,
+    /// Description shown instead of the listed one.
+    pub description: Option<String>,
+    /// Leave the tool out of the catalog.
+    #[serde(default)]
+    pub hidden: bool,
+}
+
+// -----------------------------------------------------------------------------
 // McpServerConfig
 // -----------------------------------------------------------------------------
 
@@ -116,11 +157,98 @@ pub(super) struct McpServerConfig {
     /// Backend MCP path.
     #[serde(default = "default_path")]
     pub path: String,
+    /// Discover this server's tools from its `tools/list` instead of
+    /// `tools`.
+    #[serde(default)]
+    pub discover: bool,
     /// Tool prefix for this server.
     pub tool_prefix: Option<String>,
-    /// Statically defined tools.
+    /// Changes to tools the server lists. Requires `discover`.
+    #[serde(default)]
+    pub tool_overrides: Vec<ToolOverrideConfig>,
+    /// Statically defined tools. Not allowed with `discover`.
     #[serde(default)]
     pub tools: Vec<ToolConfig>,
+}
+
+// -----------------------------------------------------------------------------
+// DiscoveryConfig
+// -----------------------------------------------------------------------------
+
+/// Settings shared by every server with `discover: true`.
+///
+/// Current-profile discovery runs inside the caller's backend sessions, so
+/// its credential, transport, and response ceiling come from
+/// `backend_sessions`. The stateless-only fields configure the transport for
+/// the stateless profile, which forwards no client header: discovery there
+/// carries only what the server's cluster and `outbound_filters` add.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DiscoveryConfig {
+    /// Age after which a caller's tools for a server are rediscovered, in
+    /// milliseconds. A failed rediscovery keeps the older listing for at most
+    /// 30 seconds more.
+    #[serde(default = "default_discovery_max_age_ms")]
+    pub max_age_ms: u64,
+    /// Maximum cached `(caller, server)` tool listings.
+    #[serde(default = "default_max_discovery_entries")]
+    pub max_entries: usize,
+    /// Response body ceiling for each `tools/list` page, in bytes.
+    /// Stateless profile only.
+    pub max_response_bytes: Option<usize>,
+    /// Maximum tools one server may list.
+    #[serde(default = "default_discovery_max_tools")]
+    pub max_tools: usize,
+    /// Filters run on each discovery subrequest to the server's cluster. Must
+    /// not contain `load_balancer`. Stateless profile only.
+    pub outbound_filters: Option<Vec<FilterEntry>>,
+    /// Deadline for one request's discovery of every server it needs, in
+    /// milliseconds. Servers are discovered at once.
+    #[serde(default = "default_discovery_timeout_ms")]
+    pub timeout_ms: u64,
+}
+
+/// Normalized discovery settings.
+#[derive(Debug, Clone)]
+pub(crate) struct ValidatedDiscovery {
+    /// Age after which a caller's tools for a server are rediscovered.
+    pub max_age: Duration,
+    /// Maximum cached `(caller, server)` tool listings.
+    pub max_entries: usize,
+    /// Maximum tools one server may list.
+    pub max_tools: usize,
+    /// Per-server discovery settings, in configuration order; `None` for a
+    /// server without `discover`.
+    pub servers: Vec<Option<ServerDiscovery>>,
+    /// Stateless-profile transport settings.
+    pub stateless: Option<StatelessDiscovery>,
+    /// Deadline for one request's discovery of every server it needs.
+    pub timeout: Duration,
+}
+
+/// Stateless-profile discovery transport settings.
+#[derive(Debug, Clone)]
+pub(crate) struct StatelessDiscovery {
+    /// Response body ceiling for each `tools/list` page.
+    pub max_response_bytes: usize,
+}
+
+/// Discovery settings for one server.
+#[derive(Debug, Clone)]
+pub(crate) struct ServerDiscovery {
+    /// Behavior for a discovered tool with an invalid input schema.
+    pub invalid_tool_policy: InvalidToolPolicy,
+    /// Overrides by backend tool name.
+    pub overrides: HashMap<String, ToolOverride>,
+}
+
+/// Override applied to the listed tool of the same name.
+#[derive(Debug, Clone)]
+pub(crate) struct ToolOverride {
+    /// Replacement description.
+    pub description: Option<String>,
+    /// Whether the tool is hidden.
+    pub hidden: bool,
 }
 
 // -----------------------------------------------------------------------------
@@ -153,8 +281,8 @@ pub(super) struct BackendSessionsConfig {
     /// Response body ceiling for each handshake exchange, in bytes.
     #[serde(default = "default_handshake_response_bytes")]
     pub max_response_bytes: usize,
-    /// Extra filters run on each handshake subrequest before the broker's
-    /// generated `load_balancer` (for example credential injection).
+    /// Filters run on each handshake subrequest to the server's cluster (for
+    /// example credential injection). Must not contain `load_balancer`.
     #[serde(default)]
     pub outbound_filters: Vec<FilterEntry>,
 }
@@ -195,6 +323,8 @@ pub(super) struct McpBrokerConfig {
     pub cache_ttl_ms: Option<u64>,
     /// Fallback MCP protocol version. When omitted, derived from the profile.
     pub default_version: Option<String>,
+    /// Runtime tool discovery settings for servers with `discover: true`.
+    pub discovery: Option<DiscoveryConfig>,
     /// Behavior when a tool has an invalid schema.
     #[serde(default)]
     pub invalid_tool_policy: InvalidToolPolicy,
@@ -231,6 +361,8 @@ pub(super) struct ValidatedBrokerConfig {
     pub cache_ttl_ms: u64,
     /// Fallback MCP protocol version.
     pub default_version: String,
+    /// Runtime tool discovery settings, when any server discovers.
+    pub discovery: Option<ValidatedDiscovery>,
     /// Maximum body size in bytes.
     pub max_body_bytes: usize,
     /// Public MCP path handled by Praxis.
@@ -258,6 +390,9 @@ pub(crate) struct CatalogTool {
     pub description: Option<String>,
     /// Exposed (prefixed) tool name visible to clients.
     pub exposed_name: String,
+    /// Other fields of a discovered tool definition (`title`,
+    /// `outputSchema`, ...), served unchanged. Empty for static tools.
+    pub extra: serde_json::Map<String, serde_json::Value>,
     /// MCP input schema.
     pub input_schema: serde_json::Value,
     /// Original tool name on the backend.
@@ -308,6 +443,26 @@ fn default_handshake_response_bytes() -> usize {
     DEFAULT_HANDSHAKE_RESPONSE_BYTES
 }
 
+/// Default discovery cache entry cap.
+fn default_max_discovery_entries() -> usize {
+    DEFAULT_MAX_DISCOVERY_ENTRIES
+}
+
+/// Default discovery age.
+fn default_discovery_max_age_ms() -> u64 {
+    DEFAULT_DISCOVERY_MAX_AGE_MS
+}
+
+/// Default discovery deadline.
+fn default_discovery_timeout_ms() -> u64 {
+    DEFAULT_DISCOVERY_TIMEOUT_MS
+}
+
+/// Default per-server tool cap.
+fn default_discovery_max_tools() -> usize {
+    DEFAULT_DISCOVERY_MAX_TOOLS
+}
+
 // -----------------------------------------------------------------------------
 // Validation
 // -----------------------------------------------------------------------------
@@ -321,6 +476,8 @@ pub(super) fn build_config(cfg: McpBrokerConfig) -> Result<(ValidatedBrokerConfi
     let backend_sessions = validate_profile_fields(profile, &cfg)?;
 
     let catalog = validate_and_build_catalog(&cfg)?;
+
+    let discovery = validate_discovery(profile, &cfg)?;
 
     let default_version = cfg
         .default_version
@@ -343,6 +500,7 @@ pub(super) fn build_config(cfg: McpBrokerConfig) -> Result<(ValidatedBrokerConfi
         cache_scope,
         cache_ttl_ms,
         default_version,
+        discovery,
         max_body_bytes: cfg.max_body_bytes,
         path: cfg.path,
         protocol_profile: profile,
@@ -473,6 +631,170 @@ fn is_reserved_forward_header(name: &http::HeaderName) -> bool {
         http::header::ACCEPT | http::header::CONTENT_LENGTH | http::header::CONTENT_TYPE | http::header::HOST
     ) || matches!(s, "mcp-session-id" | "mcp-protocol-version" | "last-event-id")
         || s.starts_with("x-praxis-")
+}
+
+/// Validate per-server discovery fields and normalize the `discovery` block.
+///
+/// Returns `None` when no server discovers.
+#[expect(clippy::too_many_lines, reason = "linear validation with early returns")]
+fn validate_discovery(
+    profile: ProtocolProfile,
+    cfg: &McpBrokerConfig,
+) -> Result<Option<ValidatedDiscovery>, FilterError> {
+    validate_server_discovery_fields(&cfg.servers)?;
+    let any_discovers = cfg.servers.iter().any(|server| server.discover);
+    if !any_discovers {
+        if cfg.discovery.is_some() {
+            return Err("mcp: discovery requires at least one server with discover: true".into());
+        }
+        return Ok(None);
+    }
+    let settings = cfg.discovery.clone().unwrap_or_else(|| DiscoveryConfig {
+        max_age_ms: DEFAULT_DISCOVERY_MAX_AGE_MS,
+        max_entries: DEFAULT_MAX_DISCOVERY_ENTRIES,
+        max_response_bytes: None,
+        max_tools: DEFAULT_DISCOVERY_MAX_TOOLS,
+        outbound_filters: None,
+        timeout_ms: DEFAULT_DISCOVERY_TIMEOUT_MS,
+    });
+    validate_discovery_limits(&settings)?;
+    let stateless = match profile {
+        ProtocolProfile::Current => {
+            validate_current_discovery(cfg, &settings)?;
+            None
+        },
+        ProtocolProfile::Stateless => {
+            if cfg.cache_scope == Some(CacheScope::Public) {
+                return Err(
+                    "mcp: cache_scope 'public' conflicts with discover: true; discovered tools are per caller".into(),
+                );
+            }
+            Some(validate_stateless_discovery(&settings)?)
+        },
+    };
+    let servers = cfg
+        .servers
+        .iter()
+        .map(|server| {
+            server.discover.then(|| ServerDiscovery {
+                invalid_tool_policy: cfg.invalid_tool_policy,
+                overrides: server
+                    .tool_overrides
+                    .iter()
+                    .map(|entry| {
+                        (
+                            entry.name.clone(),
+                            ToolOverride {
+                                description: entry.description.clone(),
+                                hidden: entry.hidden,
+                            },
+                        )
+                    })
+                    .collect(),
+            })
+        })
+        .collect();
+    Ok(Some(ValidatedDiscovery {
+        max_age: Duration::from_millis(settings.max_age_ms),
+        max_entries: settings.max_entries,
+        max_tools: settings.max_tools,
+        servers,
+        stateless,
+        timeout: Duration::from_millis(settings.timeout_ms),
+    }))
+}
+
+/// A discovering server takes its tools from its listing and may only
+/// override them; a static server has no listing to override.
+fn validate_server_discovery_fields(servers: &[McpServerConfig]) -> Result<(), FilterError> {
+    for server in servers {
+        if server.discover && !server.tools.is_empty() {
+            return Err(format!(
+                "mcp: server '{}' tools are not allowed with discover: true; use tool_overrides to change a listed \
+                 tool",
+                server.name
+            )
+            .into());
+        }
+        if !server.discover && !server.tool_overrides.is_empty() {
+            return Err(format!("mcp: server '{}' tool_overrides requires discover: true", server.name).into());
+        }
+        let mut names = std::collections::HashSet::new();
+        for entry in &server.tool_overrides {
+            if entry.name.is_empty() {
+                return Err(format!("mcp: server '{}' has a tool override with an empty name", server.name).into());
+            }
+            if !names.insert(entry.name.as_str()) {
+                return Err(format!(
+                    "mcp: server '{}' has two tool overrides for '{}'",
+                    server.name, entry.name
+                )
+                .into());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Range-check numeric discovery settings.
+fn validate_discovery_limits(settings: &DiscoveryConfig) -> Result<(), FilterError> {
+    if settings.max_entries == 0 || settings.max_entries > MAX_DISCOVERY_ENTRIES_LIMIT {
+        return Err(format!("mcp: discovery.max_entries must be between 1 and {MAX_DISCOVERY_ENTRIES_LIMIT}").into());
+    }
+    if settings.max_age_ms == 0 {
+        return Err("mcp: discovery.max_age_ms must be greater than 0".into());
+    }
+    if settings.timeout_ms == 0 {
+        return Err("mcp: discovery.timeout_ms must be greater than 0".into());
+    }
+    if settings.max_tools == 0 || settings.max_tools > MAX_DISCOVERY_MAX_TOOLS_LIMIT {
+        return Err(format!("mcp: discovery.max_tools must be between 1 and {MAX_DISCOVERY_MAX_TOOLS_LIMIT}").into());
+    }
+    Ok(())
+}
+
+/// Current-profile discovery runs in backend sessions: require them, and
+/// reject the stateless-only transport fields.
+fn validate_current_discovery(cfg: &McpBrokerConfig, settings: &DiscoveryConfig) -> Result<(), FilterError> {
+    if cfg.backend_sessions.is_none() {
+        return Err("mcp: discover: true requires backend_sessions in protocol_profile 'current'".into());
+    }
+    let stateless_only = [
+        ("max_response_bytes", settings.max_response_bytes.is_some()),
+        ("outbound_filters", settings.outbound_filters.is_some()),
+    ];
+    if let Some((field, _)) = stateless_only.iter().find(|(_, set)| *set) {
+        return Err(format!(
+            "mcp: discovery.{field} requires protocol_profile 'stateless'; current-profile discovery uses \
+             backend_sessions.{field}"
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Normalize stateless-profile discovery transport settings.
+fn validate_stateless_discovery(settings: &DiscoveryConfig) -> Result<StatelessDiscovery, FilterError> {
+    let max_response_bytes = settings.max_response_bytes.unwrap_or(DEFAULT_HANDSHAKE_RESPONSE_BYTES);
+    if max_response_bytes == 0 || max_response_bytes > MAX_HANDSHAKE_RESPONSE_BYTES_LIMIT {
+        return Err(format!(
+            "mcp: discovery.max_response_bytes must be between 1 and {MAX_HANDSHAKE_RESPONSE_BYTES_LIMIT}"
+        )
+        .into());
+    }
+    if settings
+        .outbound_filters
+        .iter()
+        .flatten()
+        .any(|entry| entry.filter_type == "load_balancer")
+    {
+        return Err(
+            "mcp: discovery.outbound_filters must not contain load_balancer; the broker routes discovery to each \
+             server's top-level cluster"
+                .into(),
+        );
+    }
+    Ok(StatelessDiscovery { max_response_bytes })
 }
 
 /// Rejects versions that the selected profile does not recognize.
@@ -632,7 +954,7 @@ fn validate_tool_schemas(tool: &ToolConfig) -> Result<(), String> {
 }
 
 /// Tool schemas without `type: object` confuse clients that validate calls.
-fn validate_schema_object(label: &str, schema: &serde_json::Value) -> Result<(), String> {
+pub(super) fn validate_schema_object(label: &str, schema: &serde_json::Value) -> Result<(), String> {
     if !schema.is_object() {
         return Err(format!("{label} must be a JSON object"));
     }
@@ -674,6 +996,7 @@ fn build_catalog_entry(server_index: usize, server: &McpServerConfig, tool: &Too
         cluster: server.cluster.clone(),
         description: tool.description.clone(),
         exposed_name,
+        extra: serde_json::Map::new(),
         input_schema: tool.input_schema.clone().unwrap_or_else(default_input_schema),
         original_name: tool.name.clone(),
         server_index,
@@ -920,7 +1243,9 @@ schema:
             name: "srv".into(),
             cluster: "c".into(),
             path: "/backend".into(),
+            discover: false,
             tool_prefix: None,
+            tool_overrides: vec![],
             tools: vec![],
         };
         let tool = ToolConfig {
@@ -946,7 +1271,9 @@ schema:
             name: "srv".into(),
             cluster: "c".into(),
             path: "/mcp".into(),
+            discover: false,
             tool_prefix: Some("ns_".into()),
+            tool_overrides: vec![],
             tools: vec![],
         };
         let tool = ToolConfig {
@@ -1026,14 +1353,18 @@ schema:
                 name: "a".into(),
                 cluster: "c".into(),
                 path: "/mcp".into(),
+                discover: false,
                 tool_prefix: None,
+                tool_overrides: vec![],
                 tools: vec![],
             },
             McpServerConfig {
                 name: "b".into(),
                 cluster: "c".into(),
                 path: "/mcp".into(),
+                discover: false,
                 tool_prefix: None,
+                tool_overrides: vec![],
                 tools: vec![],
             },
         ];
@@ -1047,14 +1378,18 @@ schema:
                 name: "dup".into(),
                 cluster: "c".into(),
                 path: "/mcp".into(),
+                discover: false,
                 tool_prefix: None,
+                tool_overrides: vec![],
                 tools: vec![],
             },
             McpServerConfig {
                 name: "dup".into(),
                 cluster: "c2".into(),
                 path: "/mcp".into(),
+                discover: false,
                 tool_prefix: None,
+                tool_overrides: vec![],
                 tools: vec![],
             },
         ];
@@ -1068,7 +1403,9 @@ schema:
             name: String::new(),
             cluster: "c".into(),
             path: "/mcp".into(),
+            discover: false,
             tool_prefix: None,
+            tool_overrides: vec![],
             tools: vec![],
         }];
         let err = validate_unique_server_names(&servers).unwrap_err();
@@ -1086,7 +1423,9 @@ schema:
             name: "s".into(),
             cluster: String::new(),
             path: "/mcp".into(),
+            discover: false,
             tool_prefix: None,
+            tool_overrides: vec![],
             tools: vec![],
         }];
         let err = validate_server_clusters(&servers).unwrap_err();
@@ -1099,7 +1438,9 @@ schema:
             name: "s".into(),
             cluster: "c".into(),
             path: "/mcp".into(),
+            discover: false,
             tool_prefix: None,
+            tool_overrides: vec![],
             tools: vec![ToolConfig {
                 name: String::new(),
                 description: None,
@@ -1117,7 +1458,9 @@ schema:
             name: "s".into(),
             cluster: "c".into(),
             path: "/mcp".into(),
+            discover: false,
             tool_prefix: None,
+            tool_overrides: vec![],
             tools: vec![
                 ToolConfig {
                     name: "a".into(),
@@ -1145,6 +1488,7 @@ schema:
                 cluster: "c".into(),
                 description: None,
                 exposed_name: "dup".into(),
+                extra: serde_json::Map::new(),
                 input_schema: serde_json::json!({"type": "object"}),
                 original_name: "a".into(),
                 server_index: 0,
@@ -1156,6 +1500,7 @@ schema:
                 cluster: "c2".into(),
                 description: None,
                 exposed_name: "dup".into(),
+                extra: serde_json::Map::new(),
                 input_schema: serde_json::json!({"type": "object"}),
                 original_name: "b".into(),
                 server_index: 0,
@@ -1174,6 +1519,7 @@ schema:
             cluster: "c".into(),
             description: None,
             exposed_name: "unique".into(),
+            extra: serde_json::Map::new(),
             input_schema: serde_json::json!({"type": "object"}),
             original_name: "x".into(),
             server_index: 0,

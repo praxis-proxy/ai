@@ -1235,6 +1235,10 @@ mod tests {
                 vec!["chat_completions_to_bedrock_converse"],
                 vec!["chat_completions_to_bedrock_converse"],
                 vec!["chat_completions_to_bedrock_converse"],
+                vec!["chat_completions_to_bedrock_converse"],
+                vec!["chat_completions_to_bedrock_converse"],
+                vec!["messages_to_chat_completions"],
+                vec!["messages_to_chat_completions"],
                 vec!["messages_to_chat_completions"],
                 vec!["messages_to_chat_completions"],
                 vec!["messages_to_chat_completions"],
@@ -1307,6 +1311,7 @@ mod tests {
                 vec!["openai_chat_completions_to_azureai_chat_completions"],
                 vec!["openai_chat_completions_to_azureai_chat_completions"],
                 vec!["openai_chat_completions_to_vertexai_gemini"],
+                vec!["openai_chat_completions_to_vertexai_gemini"],
                 vec!["chat_completions_to_bedrock_converse"],
                 vec!["messages_to_chat_completions"],
                 vec!["openai_responses_to_chat_completions"],
@@ -1338,6 +1343,9 @@ mod tests {
                 vec!["responses_agentic_loop"],
                 vec!["messages_to_chat_completions"],
                 vec!["responses_native_passthrough"],
+                vec!["messages_to_chat_completions"],
+                vec!["messages_to_chat_completions"],
+                vec!["messages_to_chat_completions"],
             ]
         );
         assert_eq!(
@@ -1350,9 +1358,6 @@ mod tests {
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
-                CoverageStatus::LiveCovered,
-                CoverageStatus::SyntheticOnly,
-                CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::LiveCovered,
@@ -1360,22 +1365,12 @@ mod tests {
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
-                CoverageStatus::SyntheticOnly,
                 CoverageStatus::LiveCovered,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
-                CoverageStatus::SyntheticOnly,
-                CoverageStatus::SyntheticOnly,
-                CoverageStatus::LiveCovered,
-                CoverageStatus::LiveCovered,
-                CoverageStatus::LiveCovered,
-                CoverageStatus::SyntheticOnly,
-                CoverageStatus::SyntheticOnly,
-                CoverageStatus::LiveCovered,
-                CoverageStatus::LiveCovered,
                 CoverageStatus::LiveCovered,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
@@ -1386,12 +1381,12 @@ mod tests {
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
+                CoverageStatus::LiveCovered,
+                CoverageStatus::LiveCovered,
+                CoverageStatus::LiveCovered,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
-                CoverageStatus::SyntheticOnly,
-                CoverageStatus::SyntheticOnly,
-                CoverageStatus::SyntheticOnly,
-                CoverageStatus::SyntheticOnly,
+                CoverageStatus::LiveCovered,
                 CoverageStatus::LiveCovered,
                 CoverageStatus::LiveCovered,
                 CoverageStatus::SyntheticOnly,
@@ -1409,11 +1404,32 @@ mod tests {
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
+                CoverageStatus::LiveCovered,
+                CoverageStatus::LiveCovered,
+                CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::LiveCovered,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::LiveCovered,
+                CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
@@ -1455,9 +1471,9 @@ mod tests {
                 CoverageStatus::SyntheticOnly,
             ]
         );
-        assert_eq!(report.features_total, 106, "manifest feature inventory count");
-        assert_eq!(report.scenarios_total, 82, "manifest scenario inventory count");
-        assert_eq!(report.recordings_total, 87, "manifest recording inventory count");
+        assert_eq!(report.features_total, 114, "manifest feature inventory count");
+        assert_eq!(report.scenarios_total, 88, "manifest scenario inventory count");
+        assert_eq!(report.recordings_total, 93, "manifest recording inventory count");
         assert_eq!(
             scenarios.keys().collect::<Vec<_>>(),
             vec![
@@ -1465,10 +1481,14 @@ mod tests {
                 "azure/error-status-event-stream",
                 "azure/request-preservation",
                 "bedrock/basic-nonstream",
+                "bedrock/cached-usage",
                 "messages/basic-nonstream",
                 "messages/basic-stream",
                 "messages/degrade-features",
                 "messages/empty-string-tool-arguments",
+                "messages/first-chunk-usage-stream",
+                "messages/image-input",
+                "messages/image-text-only",
                 "messages/invalid-tool-id",
                 "messages/malformed-success",
                 "messages/malformed-tool-arguments",
@@ -1480,11 +1500,13 @@ mod tests {
                 "messages/native-count-tokens",
                 "messages/native-tool-use",
                 "messages/provider-parameter-passthrough",
+                "messages/replay-unsigned-thinking",
                 "messages/stop-sequence-nonstream",
                 "messages/stop-sequence-stream",
                 "messages/tool-input-presence",
                 "messages/tool-result-error",
-                "messages/tool-result-image-promotion",
+                "messages/tool-result-image",
+                "messages/tool-result-trailing-content",
                 "messages/typed-server-tools",
                 "messages/unrepresentable-parameters",
                 "messages/upstream-error",
@@ -1545,7 +1567,7 @@ mod tests {
                 "vertex/thought-usage",
             ]
         );
-        assert_eq!(manifest.features.len(), 106, "manifest must declare every feature");
+        assert_eq!(manifest.features.len(), 114, "manifest must declare every feature");
         assert_eq!(manifest.version, 1);
         assert_eq!(
             manifest
@@ -1564,6 +1586,14 @@ mod tests {
                 ),
                 (
                     &"bedrock.converse.response.reasoning".to_owned(),
+                    &vec!["bedrock/basic-nonstream".to_owned()]
+                ),
+                (
+                    &"bedrock.converse.response.cached_usage".to_owned(),
+                    &vec!["bedrock/cached-usage".to_owned()]
+                ),
+                (
+                    &"bedrock.converse.streaming.reasoning".to_owned(),
                     &vec!["bedrock/basic-nonstream".to_owned()]
                 ),
                 (
@@ -1586,8 +1616,8 @@ mod tests {
                     &vec!["messages/tool-result-error".to_owned()]
                 ),
                 (
-                    &"messages.request.tool_result_image_promotion".to_owned(),
-                    &vec!["messages/tool-result-image-promotion".to_owned()]
+                    &"messages.request.tool_result_content_ordering".to_owned(),
+                    &vec!["messages/tool-result-trailing-content".to_owned()]
                 ),
                 (
                     &"messages.response.text".to_owned(),
@@ -1621,6 +1651,10 @@ mod tests {
                     &vec!["messages/basic-stream".to_owned()]
                 ),
                 (
+                    &"messages.streaming.usage_first_chunk".to_owned(),
+                    &vec!["messages/first-chunk-usage-stream".to_owned()]
+                ),
+                (
                     &"messages.error.upstream".to_owned(),
                     &vec![
                         "messages/upstream-error".to_owned(),
@@ -1650,6 +1684,10 @@ mod tests {
                 (
                     &"messages.request.degrade_extended_thinking".to_owned(),
                     &vec!["messages/degrade-features".to_owned()]
+                ),
+                (
+                    &"messages.request.replay_unsigned_thinking".to_owned(),
+                    &vec!["messages/replay-unsigned-thinking".to_owned()]
                 ),
                 (
                     &"messages.native.request".to_owned(),
@@ -1900,6 +1938,10 @@ mod tests {
                     &vec!["vertex/invalid-content".to_owned()]
                 ),
                 (
+                    &"vertex.gemini.request.strict_json_schema".to_owned(),
+                    &vec!["vertex/invalid-content".to_owned()]
+                ),
+                (
                     &"bedrock.converse.request.invalid_content".to_owned(),
                     &vec!["bedrock/basic-nonstream".to_owned()]
                 ),
@@ -2025,6 +2067,18 @@ mod tests {
                 (
                     &"responses.native.mcp_structured_result_projection".to_owned(),
                     &vec!["responses/mcp-structured-result-projection".to_owned()]
+                ),
+                (
+                    &"messages.request.image_input".to_owned(),
+                    &vec!["messages/image-input".to_owned()]
+                ),
+                (
+                    &"messages.request.image_text_only_rejection".to_owned(),
+                    &vec!["messages/image-text-only".to_owned()]
+                ),
+                (
+                    &"messages.request.tool_result_image_rejection".to_owned(),
+                    &vec!["messages/tool-result-image".to_owned()]
                 ),
             ]
         );
@@ -2163,6 +2217,26 @@ mod tests {
                 "messages.response.text",
                 "messages.streaming.usage",
             ],
+            "Say hello in one sentence.",
+            true,
+            BodyKind::Sse,
+            200,
+            &[
+                "message_start",
+                "content_block_start",
+                "content_block_delta",
+                "content_block_stop",
+                "message_delta",
+                "message_stop",
+            ],
+        );
+        let first_chunk_usage =
+            InferenceScenario::load(&root.join("scenarios/messages/first-chunk-usage-stream.yaml")).unwrap();
+        assert_scenario(
+            &first_chunk_usage,
+            "messages/first-chunk-usage-stream",
+            "Prompt usage carried by the first upstream JSON chunk is reported in message_start; later chunks report through the final message_delta.",
+            &["messages.streaming.usage_first_chunk"],
             "Say hello in one sentence.",
             true,
             BodyKind::Sse,

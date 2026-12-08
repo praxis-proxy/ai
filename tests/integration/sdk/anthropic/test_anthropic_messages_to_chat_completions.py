@@ -73,6 +73,34 @@ def _wait_for_proxy(port: int, timeout: float = 10.0) -> None:
     raise TimeoutError(f"proxy did not start within {timeout}s on port {port}")
 
 
+def stub_stream_chunk(delta, finish_reason, usage=None):
+    """Build a Chat Completions streaming chunk with one choice."""
+    return {
+        "id": "chatcmpl-stub",
+        "object": "chat.completion.chunk",
+        "created": 1_700_000_000,
+        "model": MODEL,
+        "choices": [{
+            "index": 0,
+            "delta": delta,
+            "finish_reason": finish_reason,
+        }],
+        "usage": usage,
+    }
+
+
+def stub_usage_chunk(usage):
+    """Build a Chat Completions usage-only streaming chunk."""
+    return {
+        "id": "chatcmpl-stub",
+        "object": "chat.completion.chunk",
+        "created": 1_700_000_000,
+        "model": MODEL,
+        "choices": [],
+        "usage": usage,
+    }
+
+
 class RecordingBackend(BaseHTTPRequestHandler):
     """Chat Completions stub that keeps the last request body it received."""
 
@@ -87,6 +115,10 @@ class RecordingBackend(BaseHTTPRequestHandler):
     reasoning_reply_once = False
     reasoning_stream_once = False
     fragmented_stream_once = False
+    usage_first_chunk_stream_once = False
+    late_usage_stream_once = False
+    cleared_cache_stream_once = False
+    plain_stream_once = False
     error_response_once = False
     named_tool_finish_gate = threading.Event()
 
@@ -143,6 +175,18 @@ class RecordingBackend(BaseHTTPRequestHandler):
             elif RecordingBackend.many_tool_calls_stream_once:
                 RecordingBackend.many_tool_calls_stream_once = False
                 self._send_many_tool_calls_stream()
+            elif RecordingBackend.usage_first_chunk_stream_once:
+                RecordingBackend.usage_first_chunk_stream_once = False
+                self._send_usage_first_chunk_stream()
+            elif RecordingBackend.late_usage_stream_once:
+                RecordingBackend.late_usage_stream_once = False
+                self._send_late_usage_stream()
+            elif RecordingBackend.cleared_cache_stream_once:
+                RecordingBackend.cleared_cache_stream_once = False
+                self._send_cleared_cache_stream()
+            elif RecordingBackend.plain_stream_once:
+                RecordingBackend.plain_stream_once = False
+                self._send_plain_stream()
             elif RecordingBackend.reasoning_stream_once:
                 RecordingBackend.reasoning_stream_once = False
                 self._send_reasoning_stream()
@@ -206,6 +250,13 @@ class RecordingBackend(BaseHTTPRequestHandler):
             ({"content": "4"}, None),
             ({}, "stop"),
         ]
+        if RecordingBackend.send_tool_reply_once:
+            RecordingBackend.send_tool_reply_once = False
+            outcomes[2:] = [
+                ({"tool_calls": [{"index": 0, "id": "call_1", "type": "function",
+                                  "function": {"name": "lookup", "arguments": "{}"}}]}, None),
+                ({}, "tool_calls"),
+            ]
         chunks = []
         for delta, finish_reason in outcomes:
             chunk = {
@@ -414,11 +465,105 @@ class RecordingBackend(BaseHTTPRequestHandler):
         self.wfile.write(wire)
         self.wfile.flush()
 
+    def _send_sse(self, chunks):
+        """Serialize Chat Completions chunks as one SSE response with [DONE]."""
+        wire = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks)
+        wire = (wire + "data: [DONE]\n\n").encode()
+        self.send_response(200)
+        self.send_header("content-type", "text/event-stream")
+        self.send_header("content-length", str(len(wire)))
+        self.end_headers()
+        self.wfile.write(wire)
+        self.wfile.flush()
+
+    def _send_usage_first_chunk_stream(self):
+        """Send a stream whose first chunk carries a prompt token count.
+
+        Mirrors OpenAI-compatible backends that report usage before content
+        generation begins: the opening chunk carries `prompt_tokens` and a
+        cached-token detail, content follows, and a final usage-only chunk
+        supersedes the opening counts.
+        """
+        self._send_sse([
+            stub_stream_chunk(
+                {"role": "assistant"},
+                None,
+                {
+                    "prompt_tokens": 13,
+                    "completion_tokens": 0,
+                    "total_tokens": 13,
+                    "prompt_tokens_details": {"cached_tokens": 5},
+                },
+            ),
+            stub_stream_chunk({"role": "assistant", "content": "Hi"}, "stop"),
+            stub_usage_chunk({
+                "prompt_tokens": 20,
+                "completion_tokens": 2,
+                "total_tokens": 22,
+                "prompt_tokens_details": {"cached_tokens": 6},
+            }),
+        ])
+
+    def _send_late_usage_stream(self):
+        """Send a stream whose usage first appears in the second chunk.
+
+        The opening chunk is role-only, so `message_start` is emitted before
+        any usage exists; the prompt token count arrives next — still before
+        the first text delta — and can only surface in the final
+        `message_delta`. The late usage carries a cached-token detail while
+        the final usage does not, so the final `message_delta` also proves
+        that usage state is replaced per usage object rather than merged.
+        """
+        self._send_sse([
+            stub_stream_chunk({"role": "assistant"}, None),
+            stub_usage_chunk({
+                "prompt_tokens": 13,
+                "completion_tokens": 0,
+                "total_tokens": 13,
+                "prompt_tokens_details": {"cached_tokens": 5},
+            }),
+            stub_stream_chunk({"role": "assistant", "content": "Hi"}, "stop"),
+            stub_usage_chunk({"prompt_tokens": 14, "completion_tokens": 2, "total_tokens": 16}),
+        ])
+
+    def _send_cleared_cache_stream(self):
+        """Send a stream whose final usage clears an opening cache count.
+
+        The first chunk carries prompt usage with a cached-token detail, so
+        `message_start` reports a cache read; the final usage object reports
+        prompt counts without cache details, so the terminal `message_delta`
+        must clear the opening count with an explicit zero.
+        """
+        self._send_sse([
+            stub_stream_chunk(
+                {"role": "assistant"},
+                None,
+                {
+                    "prompt_tokens": 13,
+                    "completion_tokens": 0,
+                    "total_tokens": 13,
+                    "prompt_tokens_details": {"cached_tokens": 5},
+                },
+            ),
+            stub_stream_chunk({"role": "assistant", "content": "Hi"}, "stop"),
+            stub_usage_chunk({"prompt_tokens": 20, "completion_tokens": 2, "total_tokens": 22}),
+        ])
+
+    def _send_plain_stream(self):
+        """Send a minimal stream with no usage until a final usage-only chunk."""
+        self._send_sse([
+            stub_stream_chunk({"role": "assistant"}, None),
+            stub_stream_chunk({"role": "assistant", "content": "Hi"}, "stop"),
+            stub_usage_chunk({"prompt_tokens": 14, "completion_tokens": 2, "total_tokens": 16}),
+        ])
+
     def log_message(self, format, *args):
         pass
 
 
-def _write_config(proxy_port: int, backend_port: int, allow_lossy: bool = False) -> str:
+def _write_config(
+    proxy_port: int, backend_port: int, allow_lossy: bool = False, text_only: bool = False
+) -> str:
     with open(CONFIG_PATH) as f:
         config = f.read()
     for old, new in [
@@ -442,17 +587,25 @@ def _write_config(proxy_port: int, backend_port: int, allow_lossy: bool = False)
         replaced = config.replace(marker, replacement)
         assert replaced != config, f"example drift: translation filter block not found in {CONFIG_PATH}"
         config = replaced
+    if text_only:
+        # Declare the same cluster text-only, so the routed pipeline rejects images.
+        marker = "              input_modalities: [text, image]\n"
+        replaced = config.replace(marker, "              input_modalities: [text]\n")
+        assert replaced != config, f"example drift: cluster input_modalities not found in {CONFIG_PATH}"
+        config = replaced
     fd, path = tempfile.mkstemp(suffix=".yaml")
     with os.fdopen(fd, "w") as f:
         f.write(config)
     return path
 
 
-def _start_client(*, allow_lossy: bool, process_holder=None) -> Iterator[Anthropic]:
+def _start_client(*, allow_lossy: bool, text_only: bool = False, process_holder=None) -> Iterator[Anthropic]:
     """Start a backend + proxy and yield an Anthropic client plus the proxy port.
 
     `allow_lossy` selects the strict example config (the default) or the same
     config with operator-approved degradation enabled on the translation filter.
+    `text_only` declares the example's image-capable cluster text-only so image
+    content fails closed.
     When `process_holder` is supplied, the live proxy subprocess is published
     under its ``"proxy"`` key so tests can assert the proxy stays up (e.g. a
     connection abort must come from a committed-body reset, not a crash).
@@ -462,7 +615,7 @@ def _start_client(*, allow_lossy: bool, process_holder=None) -> Iterator[Anthrop
     threading.Thread(target=backend.serve_forever, daemon=True).start()
 
     proxy_port = _free_port()
-    config_path = _write_config(proxy_port, backend_port, allow_lossy=allow_lossy)
+    config_path = _write_config(proxy_port, backend_port, allow_lossy=allow_lossy, text_only=text_only)
     proc = subprocess.Popen(
         [_find_binary(), "-c", config_path],
         stdout=subprocess.DEVNULL,
@@ -505,6 +658,11 @@ def anthropic_client(proxy_process):
 @pytest.fixture(scope="module")
 def degrading_client():
     yield from _start_client(allow_lossy=True)
+
+
+@pytest.fixture(scope="module")
+def text_only_client():
+    yield from _start_client(allow_lossy=False, text_only=True)
 
 
 class TestRequestFieldHandling:
@@ -767,50 +925,50 @@ class TestRequestFieldHandling:
             "Anthropic tool_result error:\ncat: missing.txt: No such file or directory"
         )
 
-    def test_tool_result_image_content_is_promoted_to_user_message(self, anthropic_client):
+    def test_tool_result_image_content_is_rejected(self, anthropic_client):
+        # A Chat Completions tool message cannot carry an image, and moving it
+        # to a follow-up user message would lose its association with the tool
+        # result, so the request is rejected before any backend call even when
+        # the selected cluster accepts message images.
         RecordingBackend.bodies.clear()
 
-        response = anthropic_client.messages.create(
-            model=MODEL,
-            max_tokens=64,
-            messages=[
-                {"role": "user", "content": "Call lookup"},
-                {
-                    "role": "assistant",
-                    "content": [{"type": "tool_use", "id": "toolu_1", "name": "lookup", "input": {}}],
-                },
-                {
-                    "role": "user",
-                    "content": [{
-                        "type": "tool_result",
-                        "tool_use_id": "toolu_1",
-                        "content": [
-                            {"type": "text", "text": "chart"},
-                            {
-                                "type": "image",
-                                "source": {"type": "url", "url": "https://example.com/chart.png"},
-                            },
-                        ],
-                    }],
-                },
-            ],
-        )
+        with pytest.raises(BadRequestError) as caught:
+            anthropic_client.messages.create(
+                model=MODEL,
+                max_tokens=64,
+                messages=[
+                    {"role": "user", "content": "Call lookup"},
+                    {
+                        "role": "assistant",
+                        "content": [{"type": "tool_use", "id": "toolu_1", "name": "lookup", "input": {}}],
+                    },
+                    {
+                        "role": "user",
+                        "content": [{
+                            "type": "tool_result",
+                            "tool_use_id": "toolu_1",
+                            "content": [
+                                {"type": "text", "text": "chart"},
+                                {
+                                    "type": "image",
+                                    "source": {"type": "url", "url": "https://example.com/chart.png"},
+                                },
+                            ],
+                        }],
+                    },
+                ],
+            )
 
-        assert response.content[0].text == "4"
-        [upstream] = RecordingBackend.bodies
-        tool_message = upstream["messages"][2]
-        assert tool_message["role"] == "tool"
-        assert tool_message["content"] == "chart"
-        image_message = upstream["messages"][3]
-        assert image_message["role"] == "user"
-        assert image_message["content"][0]["type"] == "image_url"
-        assert image_message["content"][0]["image_url"]["url"] == "https://example.com/chart.png"
+        assert caught.value.status_code == 400
+        assert caught.value.body["error"]["type"] == "invalid_request_error"
+        assert "tool_result" in caught.value.body["error"]["message"]
+        assert RecordingBackend.bodies == [], "a rejected tool_result image must not reach the backend"
 
-    def test_parallel_tool_result_images_follow_all_tool_messages(self, anthropic_client):
+    def test_parallel_tool_results_precede_trailing_content(self, anthropic_client):
         # Chat Completions requires every tool reply to follow the assistant
-        # `tool_calls` message directly, so an image promoted out of the first
-        # of two parallel tool results may only appear as a user message after
-        # the last tool message — never between two tool messages.
+        # `tool_calls` message directly, so trailing content in the same user
+        # message may only appear as a user message after the last tool
+        # message — never between two tool messages.
         RecordingBackend.bodies.clear()
 
         response = anthropic_client.messages.create(
@@ -828,22 +986,9 @@ class TestRequestFieldHandling:
                 {
                     "role": "user",
                     "content": [
-                        {
-                            "type": "tool_result",
-                            "tool_use_id": "toolu_1",
-                            "content": [
-                                {"type": "text", "text": "chart"},
-                                {
-                                    "type": "image",
-                                    "source": {"type": "url", "url": "https://example.com/chart.png"},
-                                },
-                            ],
-                        },
-                        {
-                            "type": "tool_result",
-                            "tool_use_id": "toolu_2",
-                            "content": "ready",
-                        },
+                        {"type": "tool_result", "tool_use_id": "toolu_1", "content": "chart"},
+                        {"type": "tool_result", "tool_use_id": "toolu_2", "content": "ready"},
+                        {"type": "text", "text": "meanwhile"},
                     ],
                 },
             ],
@@ -855,9 +1000,9 @@ class TestRequestFieldHandling:
         assert roles == ["user", "assistant", "tool", "tool", "user"], upstream["messages"]
         assert upstream["messages"][2]["tool_call_id"] == "toolu_1"
         assert upstream["messages"][3]["tool_call_id"] == "toolu_2"
-        image_message = upstream["messages"][4]
-        assert image_message["role"] == "user"
-        assert image_message["content"][0]["image_url"]["url"] == "https://example.com/chart.png"
+        trailing = upstream["messages"][4]
+        assert trailing["role"] == "user"
+        assert trailing["content"][0]["text"] == "meanwhile"
 
     def test_tool_result_search_result_part_is_flattened(self, anthropic_client):
         RecordingBackend.bodies.clear()
@@ -1109,11 +1254,11 @@ class TestRequestFieldHandling:
         assert "document" in str(excinfo.value), "error message must name the document part"
         assert RecordingBackend.bodies == [], "rejected request must not reach the backend"
 
-    def test_parallel_tool_result_images_across_consecutive_user_messages(self, anthropic_client):
+    def test_trailing_content_waits_for_consecutive_user_message_tool_results(self, anthropic_client):
         # Anthropic combines consecutive user messages into one turn, so a
         # client may return parallel tool results in two separate user
-        # messages. The image promoted out of the first result may only
-        # appear as a user message after the last tool reply of the group.
+        # messages. Deferred trailing content may only appear as a user
+        # message after the last tool reply of the group.
         RecordingBackend.bodies.clear()
 
         response = anthropic_client.messages.create(
@@ -1131,17 +1276,8 @@ class TestRequestFieldHandling:
                 {
                     "role": "user",
                     "content": [
-                        {
-                            "type": "tool_result",
-                            "tool_use_id": "toolu_1",
-                            "content": [
-                                {"type": "text", "text": "chart"},
-                                {
-                                    "type": "image",
-                                    "source": {"type": "url", "url": "https://example.com/chart.png"},
-                                },
-                            ],
-                        },
+                        {"type": "tool_result", "tool_use_id": "toolu_1", "content": "chart"},
+                        {"type": "text", "text": "meanwhile"},
                     ],
                 },
                 {
@@ -1163,58 +1299,9 @@ class TestRequestFieldHandling:
         assert roles == ["user", "assistant", "tool", "tool", "user"], upstream["messages"]
         assert upstream["messages"][2]["tool_call_id"] == "toolu_1"
         assert upstream["messages"][3]["tool_call_id"] == "toolu_2"
-        image_message = upstream["messages"][4]
-        assert image_message["role"] == "user"
-        assert image_message["content"][0]["image_url"]["url"] == "https://example.com/chart.png"
-
-    def test_tool_result_image_keeps_backend_order_with_trailing_content(self, anthropic_client):
-        # Ordinary content emitted in place would overtake the deferred image:
-        # for [tool_result(image A), text, image B] the backend must receive
-        # A, then the text, then B, so "first image" keeps its Anthropic
-        # meaning.
-        RecordingBackend.bodies.clear()
-
-        response = anthropic_client.messages.create(
-            model=MODEL,
-            max_tokens=64,
-            messages=[
-                {"role": "user", "content": "Call lookup"},
-                {
-                    "role": "assistant",
-                    "content": [{"type": "tool_use", "id": "toolu_1", "name": "lookup", "input": {}}],
-                },
-                {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "tool_result",
-                            "tool_use_id": "toolu_1",
-                            "content": [
-                                {
-                                    "type": "image",
-                                    "source": {"type": "url", "url": "https://example.com/a.png"},
-                                },
-                            ],
-                        },
-                        {"type": "text", "text": "meanwhile"},
-                        {
-                            "type": "image",
-                            "source": {"type": "url", "url": "https://example.com/b.png"},
-                        },
-                    ],
-                },
-                {"role": "assistant", "content": "done"},
-            ],
-        )
-
-        assert response.content[0].text == "4"
-        [upstream] = RecordingBackend.bodies
-        roles = [message["role"] for message in upstream["messages"]]
-        assert roles == ["user", "assistant", "tool", "user", "assistant"], upstream["messages"]
-        deferred = upstream["messages"][3]["content"]
-        assert deferred[0]["image_url"]["url"] == "https://example.com/a.png"
-        assert deferred[1] == {"type": "text", "text": "meanwhile"}
-        assert deferred[2]["image_url"]["url"] == "https://example.com/b.png"
+        trailing = upstream["messages"][4]
+        assert trailing["role"] == "user"
+        assert trailing["content"][0]["text"] == "meanwhile"
 
     def test_empty_string_tool_arguments_become_empty_input(self, anthropic_client):
         RecordingBackend.bodies.clear()
@@ -1348,6 +1435,70 @@ class TestRequestFieldHandling:
         assert message.content[1].text == "4"
         assert message.stop_reason == "end_turn"
 
+    @pytest.mark.parametrize("streaming", [False, True])
+    def test_unsigned_thinking_can_be_replayed_with_a_tool_result(self, anthropic_client, streaming):
+        RecordingBackend.bodies.clear()
+        messages = [{"role": "user", "content": "Look up the answer."}]
+        tools = [{"name": "lookup", "input_schema": {"type": "object"}}]
+        RecordingBackend.send_tool_reply_once = True
+        try:
+            if streaming:
+                RecordingBackend.reasoning_stream_once = True
+                with anthropic_client.messages.stream(
+                    model=MODEL, max_tokens=64, messages=messages, tools=tools
+                ) as stream:
+                    reply = stream.get_final_message()
+            else:
+                RecordingBackend.reasoning_reply_once = True
+                reply = anthropic_client.messages.create(
+                    model=MODEL, max_tokens=64, messages=messages, tools=tools
+                )
+        finally:
+            RecordingBackend.reasoning_reply_once = False
+            RecordingBackend.reasoning_stream_once = False
+            RecordingBackend.send_tool_reply_once = False
+
+        thinking, tool_use = reply.content
+        assert thinking.type == "thinking" and thinking.signature == ""
+        assert tool_use.type == "tool_use"
+
+        raw = anthropic_client.messages.with_raw_response.create(
+            model=MODEL,
+            max_tokens=64,
+            tools=tools,
+            messages=[
+                *messages,
+                {
+                    "role": "assistant",
+                    "content": [block.model_dump(exclude_none=True) for block in reply.content],
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "tool_result", "tool_use_id": tool_use.id, "content": "4"}
+                    ],
+                },
+            ],
+        )
+
+        assert DEGRADED_HEADER not in raw.http_response.headers
+        assert raw.parse().content[0].text == "4"
+        assert RecordingBackend.bodies[-1]["messages"] == [
+            {"role": "user", "content": "Look up the answer."},
+            {
+                "role": "assistant",
+                "reasoning": "thinking it through",
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "lookup", "arguments": "{}"},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": "4"},
+        ]
+
     def test_chat_completions_field_whose_output_is_discarded_is_rejected(
         self, anthropic_client
     ):
@@ -1450,6 +1601,146 @@ class TestStreamingResponseValidation:
             assert message.stop_reason == "end_turn"
         finally:
             RecordingBackend.fragmented_stream_once = False
+
+    def test_message_start_reports_usage_from_first_chunk(self, anthropic_client):
+        # A prompt token count delivered before content generation begins must
+        # reach `message_start` instead of a false zero: cached tokens are
+        # excluded from `input_tokens` and reported as cache reads, matching
+        # the terminal delta's semantics.
+        RecordingBackend.usage_first_chunk_stream_once = True
+        try:
+            with anthropic_client.messages.stream(
+                model=MODEL, max_tokens=64,
+                messages=[{"role": "user", "content": "hello"}],
+            ) as stream:
+                start_usage = None
+                delta_usage = None
+                for event in stream:
+                    if event.type == "message_start":
+                        start_usage = event.message.usage
+                    elif event.type == "message_delta":
+                        delta_usage = event.usage
+                message = stream.get_final_message()
+        finally:
+            RecordingBackend.usage_first_chunk_stream_once = False
+
+        assert start_usage is not None, "stream must open with message_start"
+        assert start_usage.input_tokens == 8, (
+            "message_start must report the non-cached prompt token count: "
+            f"{start_usage.input_tokens} != 13 - 5"
+        )
+        assert start_usage.cache_read_input_tokens == 5
+        assert start_usage.output_tokens == 0
+        assert delta_usage is not None, "stream must close with message_delta"
+        assert delta_usage.input_tokens == 14, (
+            "the final usage chunk must supersede the opening counts: "
+            f"{delta_usage.input_tokens} != 20 - 6"
+        )
+        assert delta_usage.cache_read_input_tokens == 6
+        assert delta_usage.output_tokens == 2
+        assert message.usage.output_tokens == 2
+
+    def test_usage_after_first_chunk_waits_for_message_delta(self, anthropic_client):
+        # A role-only first chunk emits message_start immediately; prompt usage
+        # arriving in a later chunk — even before the first text delta — can
+        # only surface in the final message_delta.
+        RecordingBackend.late_usage_stream_once = True
+        try:
+            with anthropic_client.messages.stream(
+                model=MODEL, max_tokens=64,
+                messages=[{"role": "user", "content": "hello"}],
+            ) as stream:
+                start_usage = None
+                delta_usage = None
+                for event in stream:
+                    if event.type == "message_start":
+                        start_usage = event.message.usage
+                    elif event.type == "message_delta":
+                        delta_usage = event.usage
+        finally:
+            RecordingBackend.late_usage_stream_once = False
+
+        assert start_usage is not None, "stream must open with message_start"
+        assert start_usage.input_tokens == 0, (
+            "message_start is already emitted when later usage arrives"
+        )
+        assert delta_usage is not None, "stream must close with message_delta"
+        assert delta_usage.input_tokens == 14, (
+            "the late usage chunk must reach message_delta via the final counts"
+        )
+        assert delta_usage.output_tokens == 2
+        # The final usage object reports no cached tokens, so the late usage
+        # chunk's cache count must not be applied to the final prompt count.
+        assert delta_usage.cache_read_input_tokens is None, (
+            "usage state must be replaced per usage object, not merged"
+        )
+
+    def test_final_usage_clearing_start_cache_resets_sdk_usage(self, anthropic_client):
+        # The opening usage carries a cached-token detail and the final usage
+        # does not, so the terminal delta must clear the cache count with an
+        # explicit zero: SDK accumulation keeps the message_start count when a
+        # delta omits one, so a null would leave the stale value in the final
+        # message and overcount input tokens.
+        RecordingBackend.cleared_cache_stream_once = True
+        try:
+            with anthropic_client.messages.stream(
+                model=MODEL, max_tokens=64,
+                messages=[{"role": "user", "content": "hello"}],
+            ) as stream:
+                start_usage = None
+                delta_usage = None
+                for event in stream:
+                    if event.type == "message_start":
+                        start_usage = event.message.usage
+                    elif event.type == "message_delta":
+                        delta_usage = event.usage
+                final_usage = stream.get_final_message().usage
+        finally:
+            RecordingBackend.cleared_cache_stream_once = False
+
+        assert start_usage is not None, "stream must open with message_start"
+        assert start_usage.input_tokens == 8
+        assert start_usage.cache_read_input_tokens == 5
+        assert delta_usage is not None, "stream must close with message_delta"
+        assert delta_usage.input_tokens == 20
+        assert delta_usage.cache_read_input_tokens == 0, (
+            "a cleared cache count must be an explicit zero, not null"
+        )
+        assert final_usage.input_tokens == 20
+        assert final_usage.cache_read_input_tokens == 0, (
+            "the SDK-accumulated final message must not retain the opening "
+            f"cache count: {final_usage.cache_read_input_tokens} != 0"
+        )
+        assert final_usage.output_tokens == 2
+
+    def test_message_start_usage_stays_zero_without_upstream_usage(self, anthropic_client):
+        # A stream that carries no usage until the final chunk must report
+        # schema-valid zeros in `message_start`: the pinned Anthropic schema
+        # requires non-nullable integer token counts, so an unknown count has
+        # no representation other than 0.
+        RecordingBackend.plain_stream_once = True
+        try:
+            with anthropic_client.messages.stream(
+                model=MODEL, max_tokens=64,
+                messages=[{"role": "user", "content": "hello"}],
+            ) as stream:
+                start_usage = None
+                delta_usage = None
+                for event in stream:
+                    if event.type == "message_start":
+                        start_usage = event.message.usage
+                    elif event.type == "message_delta":
+                        delta_usage = event.usage
+        finally:
+            RecordingBackend.plain_stream_once = False
+
+        assert start_usage is not None, "stream must open with message_start"
+        assert start_usage.input_tokens == 0
+        assert start_usage.output_tokens == 0
+        assert delta_usage is not None, "stream must close with message_delta"
+        assert delta_usage.input_tokens == 14, (
+            "the final usage chunk must still reach message_delta"
+        )
 
     def test_long_matched_stop_sequence_is_reported(self, anthropic_client):
         RecordingBackend.bodies.clear()
@@ -1611,7 +1902,8 @@ class TestStreamingResponseValidation:
         assert error.body.get("error", {}).get("type") == "api_error", "error envelope error type must be api_error"
         assert (
             error.body.get("error", {}).get("message")
-            == "upstream response could not be transformed"
+            == "upstream response could not be transformed. Ask your platform administrator to check "
+            "whether the Chat Completions backend returns valid streaming choices and tool calls."
         ), "error message must report the failed transformation"
         assert not any(event.type == "message_stop" for event in events), "aborted stream must not emit message_stop"
         assert not any(
@@ -1944,6 +2236,111 @@ class TestOperatorApprovedDegradation:
         assert excinfo.value.status_code == 400
         assert "context_management" in str(excinfo.value)
         assert RecordingBackend.bodies == [], "a malformed edit must not reach the backend"
+
+
+
+IMAGE_SOURCES = {
+    "base64": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="},
+    "url": {"type": "url", "url": "https://images.example.test/chart.png"},
+}
+EXPECTED_IMAGE_URLS = {
+    "base64": "data:image/png;base64,iVBORw0KGgo=",
+    "url": "https://images.example.test/chart.png",
+}
+
+
+def _message_image(source: dict) -> list[dict]:
+    return [
+        {
+            "role": "user",
+            "content": [
+                {"type": "image", "source": source},
+                {"type": "text", "text": "Describe the chart."},
+            ],
+        }
+    ]
+
+
+def _tool_result_image(source: dict) -> list[dict]:
+    return [
+        {"role": "user", "content": "Plot the data."},
+        {
+            "role": "assistant",
+            "content": [{"type": "tool_use", "id": "call_1", "name": "plot", "input": {}}],
+        },
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "call_1",
+                    "content": [
+                        {"type": "text", "text": "chart rendered"},
+                        {"type": "image", "source": source},
+                    ],
+                }
+            ],
+        },
+    ]
+
+
+class TestSelectedClusterImagePolicy:
+    """Image handling follows the routed cluster's declared input_modalities."""
+
+    @pytest.mark.parametrize("source", IMAGE_SOURCES)
+    def test_image_capable_cluster_receives_translated_image(self, anthropic_client, source):
+        RecordingBackend.bodies.clear()
+
+        anthropic_client.messages.create(
+            model=MODEL, max_tokens=16, messages=_message_image(IMAGE_SOURCES[source])
+        )
+
+        assert len(RecordingBackend.bodies) == 1
+        part = RecordingBackend.bodies[0]["messages"][0]["content"][0]
+        assert part == {"type": "image_url", "image_url": {"url": EXPECTED_IMAGE_URLS[source]}}
+
+    @pytest.mark.parametrize("source", IMAGE_SOURCES)
+    def test_image_capable_cluster_rejects_tool_result_images(self, anthropic_client, source):
+        # Nested tool_result images are never translated, even for a cluster
+        # that declares image: a Chat Completions tool message cannot carry
+        # them and promoting them loses their association with the tool result.
+        RecordingBackend.bodies.clear()
+
+        with pytest.raises(BadRequestError) as caught:
+            anthropic_client.messages.create(
+                model=MODEL, max_tokens=16, messages=_tool_result_image(IMAGE_SOURCES[source])
+            )
+
+        assert caught.value.body["error"]["type"] == "invalid_request_error"
+        assert "tool_result" in caught.value.body["error"]["message"]
+        assert RecordingBackend.bodies == [], "a rejected tool_result image must not reach the backend"
+
+    @pytest.mark.parametrize("location", ["message", "tool_result"])
+    @pytest.mark.parametrize("source", IMAGE_SOURCES)
+    def test_text_only_cluster_rejects_images_before_backend(self, text_only_client, location, source):
+        RecordingBackend.bodies.clear()
+        build = _message_image if location == "message" else _tool_result_image
+
+        with pytest.raises(BadRequestError) as caught:
+            text_only_client.messages.create(model=MODEL, max_tokens=16, messages=build(IMAGE_SOURCES[source]))
+
+        assert caught.value.body["type"] == "error"
+        assert caught.value.body["error"]["type"] == "invalid_request_error"
+        message = caught.value.body["error"]["message"]
+        if location == "message":
+            assert "selected backend" in message
+        else:
+            assert "tool_result" in message
+        assert RecordingBackend.bodies == [], "a rejected image request must not reach the backend"
+
+    def test_text_only_cluster_serves_text_requests(self, text_only_client):
+        RecordingBackend.bodies.clear()
+
+        text_only_client.messages.create(
+            model=MODEL, max_tokens=16, messages=[{"role": "user", "content": "Describe a chart."}]
+        )
+
+        assert len(RecordingBackend.bodies) == 1
 
 
 if __name__ == "__main__":

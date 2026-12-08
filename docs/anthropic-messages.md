@@ -281,7 +281,10 @@ present, and named tool choice remains unqualified.
 Image coverage uses Qwen3-VL-4B-Instruct in the separate
 [`anthropic-vllm-vision.yaml`](../.github/workflows/anthropic-vllm-vision.yaml)
 GPU workflow, which sends generated red and blue PNGs through both routes and
-checks that the model names each color. Both workflows set
+checks that the model names each color. The translated route declares its vLLM
+cluster `input_modalities: [text, image]` in the generated config, because the
+committed example is text-only; the text matrix asserts that the committed
+translated example rejects images. Both workflows set
 `PRAXIS_TEST_REQUIRE_LIVE=1`, so missing infrastructure fails instead of
 skipping. Label an upstream PR `vllm-full-suite` to run both before merge; the
 vision workflow also runs on its own schedule and by manual dispatch once it
@@ -545,15 +548,16 @@ translation also:
 - Translates `tool_result.is_error: true` by prefixing the tool message with
   `Anthropic tool_result error:` (a bare marker when the content is empty),
   since Chat Completions has no tool-result error flag.
-- Splits array-form `tool_result.content`. Text parts join the tool message.
-  Image parts move to a follow-up user message emitted after every tool
-  message of the same Anthropic message, because Chat Completions requires
-  all tool replies to follow the assistant `tool_calls` message directly.
-  `search_result` and `document` parts are flattened to text. Unsupported part
-  types, malformed image sources, and parts that flatten to nothing are
-  rejected.
+- Splits array-form `tool_result.content`. Text parts join the tool message;
+  `search_result` and `document` parts are flattened to text. Unsupported
+  part types and parts that flatten to nothing are rejected. An `image` part
+  is rejected with a 400 because a Chat Completions tool message cannot carry
+  it, and moving it to a follow-up user message would lose its association
+  with the tool result.
 - Maps `stop_sequences` to `stop`, plus `tool_choice` semantics and tool
   definitions.
+- Applies the selected cluster's image policy (see
+  [Image input and cluster profiles](#image-input-and-cluster-profiles)).
 - Reports a matched stop sequence as `stop_reason: stop_sequence` with the
   matched value when the backend names it in vLLM's choice-level
   `stop_reason`. A backend that returns only `finish_reason: stop` (for
@@ -562,7 +566,9 @@ translation also:
 - Maps `metadata.user_id` to `safety_identifier` as its SHA-256 hex digest,
   `output_config.effort` to `reasoning_effort`, and a `json_schema`
   `output_config.format` (or the deprecated `output_format`) to a strict
-  `response_format`. Any other `output_config` key gets a 400.
+  `response_format`. Any other `output_config` key gets a 400. A `system`
+  message's `output_config` that equals the top-level one is dropped; any
+  other per-message `output_config` gets a 400.
 - Rejects the MCP connector (`mcp_servers` or any `mcp_toolset` tool) with a
   400 that names it, unless `anthropic_mcp_connector` resolved it earlier in
   the step (see [MCP connector](#mcp-connector)).
@@ -572,9 +578,10 @@ translation also:
   `top_logprobs`, `audio`, `modalities`, `functions`, `function_call`,
   `web_search_options`, `moderation`). A `null` or the field's documented
   default (for example `n: 1`) is dropped instead.
-- Rejects non-null `thinking` and `context_management`, and `thinking` blocks
-  or blocks with non-empty citations or prompt-cache controls, unless the
-  matching lossy feature is enabled.
+- Rejects non-empty `citations` and unsupported thinking and cache controls
+  with a 400. See the
+  [translation filter reference](filters/apis/anthropic_messages_to_chat_completions.md)
+  for the `allow_lossy_features` options and supported replay shapes.
 - Forwards every other field (for example `top_k`) for the backend to
   validate.
 - Keeps a text-only `system` message inside `messages` in place unless
@@ -592,6 +599,46 @@ If an upstream success response cannot be translated, the filter rejects it,
 which can return an HTTP 500 before response headers are sent. Once the
 upstream success headers have been sent, the proxy aborts the body, and the
 client may see a connection error or an incomplete HTTP 200 response.
+
+### Image input and cluster profiles
+
+Whether a translated request may carry images depends on the cluster the
+router selects, not on the request. Each cluster declares what every endpoint
+and model behind it accepts with `http.input_modalities`. Two clusters can
+share a protocol and provider and still differ:
+
+```yaml
+- filter: load_balancer
+  clusters:
+    - name: vllm-vision
+      http:
+        application_provider: vllm
+        input_modalities: [text, image]
+      endpoints: ["10.0.0.10:8000"]
+    - name: vllm-text
+      http:
+        application_provider: vllm
+        input_modalities: [text]
+      endpoints: ["10.0.0.11:8000"]
+```
+
+- A cluster that declares `image` receives Anthropic image blocks in message
+  content as Chat Completions `image_url` parts. `base64` sources become data
+  URLs and `url` sources are forwarded unchanged for the backend to fetch.
+  Praxis never fetches a remote image.
+- A cluster that omits `input_modalities` or leaves out `image` rejects a
+  request carrying a message image with a 400 `invalid_request_error` before
+  any backend call. Text requests work either way.
+- An image nested in `tool_result` content is rejected with a 400 whatever the
+  cluster declares. A Chat Completions tool message cannot carry an image, and
+  moving it to a follow-up user message would lose its association with the
+  tool result.
+
+The vLLM translation path in
+[`messages-to-openai-vllm.yaml`](../examples/configs/anthropic/messages-to-openai-vllm.yaml)
+declares `input_modalities: [text]` for the Qwen3-8B model it serves. To serve
+a vision-capable vLLM model, declare `input_modalities: [text, image]` on its
+cluster.
 
 ## Running with Debug Logging
 

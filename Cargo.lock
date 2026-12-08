@@ -1096,9 +1096,9 @@ dependencies = [
 
 [[package]]
 name = "crc32fast"
-version = "1.5.5"
+version = "1.5.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2b929dd2a135771f40afabd1073f85eed59c800b7c61901e5c254270497dad64"
+checksum = "fd9ae8fcb3ea71b0b26338b4ffb13006bb175de8fd07921089a906ce7e5e6945"
 dependencies = [
  "cfg-if",
 ]
@@ -1883,9 +1883,9 @@ dependencies = [
 
 [[package]]
 name = "h2"
-version = "0.4.20"
+version = "0.4.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7d29020232d6aa3fb1daca64c1127cf662cf97f254ae16c18c05b8ab635fc118"
+checksum = "b634322c4924093fe6a6e05ecbe5717cd3c6014934455f4ae8e5cf14ba3264a8"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -2074,9 +2074,9 @@ dependencies = [
 
 [[package]]
 name = "hyper"
-version = "1.12.0"
+version = "1.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2c3e324da4c95177d6291d4c8730197c0d1822f8a9766814a4a44fa5ab797c9c"
+checksum = "229c6ff5584df4c6becbfe00567128bac768c8cd32ebc8a8366bd81ed072e8f3"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -2538,9 +2538,9 @@ dependencies = [
 
 [[package]]
 name = "jsonschema"
-version = "0.62.0"
+version = "0.63.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4c5400a8dc340fa3ed743068cf8f3c1719f4f71e1260115dffc64da6bf339135"
+checksum = "b0802aebc749a4ef12e76aee083622b100249be0dc6d2103d84bbb2f7936a1ae"
 dependencies = [
  "ahash",
  "bytecount",
@@ -2566,18 +2566,18 @@ dependencies = [
 
 [[package]]
 name = "jsonschema-regex"
-version = "0.62.0"
+version = "0.63.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7fdaef5fd9b5ee4cc56b9f8d373d811fc4d7b8fdcb0902cf3b7749e5c478118d"
+checksum = "ba1527289dfcb1400df61b5c591218e8e30031376671f611faecb5b9a1ff4987"
 dependencies = [
  "regex-syntax",
 ]
 
 [[package]]
 name = "jsonschema-value"
-version = "0.62.0"
+version = "0.63.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fcb55c1402635417a02ce0a53e890ce191cf5b276fc1ec92284fc544d257d127"
+checksum = "a95285ab129d630f01cf2f1345c28662116340fac1a35eb0795e5dbbf0ef990d"
 dependencies = [
  "ahash",
  "bytecount",
@@ -3095,25 +3095,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9737e026353e5cd0736f98eddae28665118eb6f6600902a7f50db585621fecb6"
 dependencies = [
  "serde",
-]
-
-[[package]]
-name = "notify"
-version = "8.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c41a04a5f59df9322cc657286dd2d79f90816119b22c5f847607c850110205ab"
-dependencies = [
- "bitflags 2.13.2",
- "inotify",
- "kqueue",
- "libc",
- "log",
- "mio",
- "notify-types",
- "objc2-core-foundation",
- "objc2-core-services",
- "walkdir",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3647,7 +3628,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-ai-apis"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "allocation-counter",
  "arc-swap",
@@ -3663,7 +3644,7 @@ dependencies = [
  "jsonschema",
  "metrics",
  "metrics-util",
- "notify 9.0.0",
+ "notify",
  "object_store",
  "openssl",
  "percent-encoding",
@@ -3696,11 +3677,12 @@ dependencies = [
 
 [[package]]
 name = "praxis-ai-benchmarks"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "allocation-counter",
  "criterion",
  "praxis-ai-apis",
+ "serde",
  "serde_json",
  "sqlx",
  "tempfile",
@@ -3709,7 +3691,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-ai-build-support"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "cargo_metadata",
  "tempfile",
@@ -3717,7 +3699,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-ai-filters"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -3731,7 +3713,7 @@ dependencies = [
  "http",
  "metrics",
  "metrics-util",
- "notify 9.0.0",
+ "notify",
  "openssl",
  "percent-encoding",
  "praxis-ai-apis",
@@ -3764,7 +3746,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-ai-llmd-ext-proc"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3793,7 +3775,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-ai-proxy"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3802,7 +3784,7 @@ dependencies = [
  "futures",
  "http",
  "nix 0.32.0",
- "notify 9.0.0",
+ "notify",
  "percent-encoding",
  "praxis-ai-apis",
  "praxis-ai-build-support",
@@ -3828,7 +3810,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-ai-store"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "async-trait",
  "dashmap",
@@ -3842,7 +3824,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-ai-store-backends"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "allocation-counter",
  "async-trait",
@@ -3864,7 +3846,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-ai-store-lifecycle"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "async-trait",
  "dashmap",
@@ -4012,12 +3994,12 @@ dependencies = [
 [[package]]
 name = "praxis-proxy"
 version = "0.8.0"
-source = "git+https://github.com/praxis-proxy/praxis?branch=main#6116247b486f29baaebcedd80cc809fb65c6b05c"
+source = "git+https://github.com/praxis-proxy/praxis?branch=main#77fbb7f518f9f0d099e780a7a20202884f9eca1f"
 dependencies = [
  "cargo_metadata",
  "clap",
  "nix 0.32.0",
- "notify 8.2.2",
+ "notify",
  "praxis-proxy-core",
  "praxis-proxy-filter",
  "praxis-proxy-protocol",
@@ -4033,7 +4015,7 @@ dependencies = [
 [[package]]
 name = "praxis-proxy-core"
 version = "0.8.0"
-source = "git+https://github.com/praxis-proxy/praxis?branch=main#6116247b486f29baaebcedd80cc809fb65c6b05c"
+source = "git+https://github.com/praxis-proxy/praxis?branch=main#77fbb7f518f9f0d099e780a7a20202884f9eca1f"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4060,7 +4042,7 @@ dependencies = [
 [[package]]
 name = "praxis-proxy-filter"
 version = "0.8.0"
-source = "git+https://github.com/praxis-proxy/praxis?branch=main#6116247b486f29baaebcedd80cc809fb65c6b05c"
+source = "git+https://github.com/praxis-proxy/praxis?branch=main#77fbb7f518f9f0d099e780a7a20202884f9eca1f"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -4094,7 +4076,7 @@ dependencies = [
 [[package]]
 name = "praxis-proxy-protocol"
 version = "0.8.0"
-source = "git+https://github.com/praxis-proxy/praxis?branch=main#6116247b486f29baaebcedd80cc809fb65c6b05c"
+source = "git+https://github.com/praxis-proxy/praxis?branch=main#77fbb7f518f9f0d099e780a7a20202884f9eca1f"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -4125,10 +4107,10 @@ dependencies = [
 [[package]]
 name = "praxis-proxy-tls"
 version = "0.8.0"
-source = "git+https://github.com/praxis-proxy/praxis?branch=main#6116247b486f29baaebcedd80cc809fb65c6b05c"
+source = "git+https://github.com/praxis-proxy/praxis?branch=main#77fbb7f518f9f0d099e780a7a20202884f9eca1f"
 dependencies = [
  "arc-swap",
- "notify 8.2.2",
+ "notify",
  "openssl",
  "quixotic-plecostomus-rustls-openssl",
  "rustls",
@@ -4142,7 +4124,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-test-utils"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -4188,7 +4170,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-tests-environment"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "praxis-ai-proxy",
  "praxis-proxy-core",
@@ -4198,7 +4180,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-tests-integration"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -4229,7 +4211,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-tests-schema"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "praxis-proxy-core",
  "praxis-proxy-filter",
@@ -4882,9 +4864,9 @@ dependencies = [
 
 [[package]]
 name = "redis"
-version = "1.8.2"
+version = "1.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4bef8fa589dd53a8a379a7856de1365d0a1be50c6b8aebb5c01c1ec441a2c509"
+checksum = "c85db9332bbc47e826283f0a6058d747c478ed2278976279cefd22154d541b98"
 dependencies = [
  "arc-swap",
  "arcstr",
@@ -4943,9 +4925,9 @@ dependencies = [
 
 [[package]]
 name = "referencing"
-version = "0.62.0"
+version = "0.63.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5658eec40ff1065debe70c744f3c36accc3b41566359e098942a101e30d0029e"
+checksum = "858eb92e3a3c1d120695a04d5c6e8861915ee4394b8f77c90adbf686d6ddbf6e"
 dependencies = [
  "ahash",
  "fluent-uri",
@@ -5474,9 +5456,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "foldhash 0.2.0",
  "indexmap 2.14.2",
@@ -6344,9 +6326,9 @@ dependencies = [
 
 [[package]]
 name = "toml"
-version = "1.2.2+spec-1.1.0"
+version = "1.2.3+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5426cb1b964690d913f6c5c1a1ae0b42f428ec506bb4d452876d7a209c9bca3b"
+checksum = "26b1f26e9485c1fa43ee89fe76e9f3fb9e2e52bb227f8594b4d687496b83d073"
 dependencies = [
  "indexmap 2.14.2",
  "serde_core",
@@ -7296,7 +7278,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "chrono",
  "clap",
@@ -7481,27 +7463,27 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
 name = "zstd"
-version = "0.14.4"
+version = "0.14.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ad5020ab8f27bfc0024ad0a07aed6bf022a16208f479686fbed4fdd0c85eb0b3"
+checksum = "465cb081cac3a28a84ef547702dba1fe0f4a9f22e4e57a0b675ceee028c2af80"
 dependencies = [
  "zstd-safe",
 ]
 
 [[package]]
 name = "zstd-safe"
-version = "8.3.0"
+version = "8.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5a9ea9cc2576c2fcc104e9cec04f46e3ede564f4fbc206831e4ef7e859a4140d"
+checksum = "9b09bddd92c53b91833f4df03e0ea07e02d8367cfcd15a3b9acda94fc273f793"
 dependencies = [
  "zstd-sys",
 ]
 
 [[package]]
 name = "zstd-sys"
-version = "2.1.3+zstd.1.5.7"
+version = "2.2.0+zstd.1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f729a06d0257428fd9d997ac8db7e1407bd0262ab016b085b36bc52957c0052d"
+checksum = "c3f4089cda6dda4dc43c43dd9f8964140064fd2f752f3da46c3a483c3c175160"
 dependencies = [
  "cc",
  "pkg-config",

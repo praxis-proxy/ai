@@ -40,6 +40,24 @@ features:
     providers:
       synthetic:
         status: synthetic_only
+  - id: bedrock.converse.response.cached_usage
+    scopes:
+      - chat_completions_to_bedrock_converse
+    status: synthetic_only
+    scenarios:
+      - bedrock/cached-usage
+    providers:
+      synthetic:
+        status: synthetic_only
+  - id: bedrock.converse.streaming.reasoning
+    scopes:
+      - chat_completions_to_bedrock_converse
+    status: synthetic_only
+    scenarios:
+      - bedrock/basic-nonstream
+    providers:
+      synthetic:
+        status: synthetic_only
   - id: messages.request.minimal
     scopes:
       - messages_to_chat_completions
@@ -79,12 +97,12 @@ features:
     providers:
       synthetic:
         status: synthetic_only
-  - id: messages.request.tool_result_image_promotion
+  - id: messages.request.tool_result_content_ordering
     scopes:
       - messages_to_chat_completions
     status: synthetic_only
     scenarios:
-      - messages/tool-result-image-promotion
+      - messages/tool-result-trailing-content
     providers:
       synthetic:
         status: synthetic_only
@@ -157,6 +175,15 @@ features:
         status: live_covered
       vllm:
         status: live_covered
+  - id: messages.streaming.usage_first_chunk
+    scopes:
+      - messages_to_chat_completions
+    status: synthetic_only
+    scenarios:
+      - messages/first-chunk-usage-stream
+    providers:
+      synthetic:
+        status: synthetic_only
   - id: messages.error.upstream
     scopes:
       - messages_to_chat_completions
@@ -218,6 +245,15 @@ features:
     status: synthetic_only
     scenarios:
       - messages/degrade-features
+    providers:
+      synthetic:
+        status: synthetic_only
+  - id: messages.request.replay_unsigned_thinking
+    scopes:
+      - messages_to_chat_completions
+    status: synthetic_only
+    scenarios:
+      - messages/replay-unsigned-thinking
     providers:
       synthetic:
         status: synthetic_only
@@ -723,6 +759,16 @@ features:
     providers:
       synthetic:
         status: synthetic_only
+  - id: vertex.gemini.request.strict_json_schema
+    scopes:
+      - openai_chat_completions_to_vertexai_gemini
+    status: synthetic_only
+    # Covers default strict rejection and malformed strict input before Vertex.
+    scenarios:
+      - vertex/invalid-content
+    providers:
+      synthetic:
+        status: synthetic_only
   - id: bedrock.converse.request.invalid_content
     scopes:
       - chat_completions_to_bedrock_converse
@@ -1006,3 +1052,30 @@ features:
       synthetic:
         status: synthetic_only
     reason: Native-boundary projection evidence only. MCP execution and both output paths are covered through the real proxy by the OpenAI SDK tests; independent MCP callouts are outside the one-exchange replay model.
+  - id: messages.request.image_input
+    scopes:
+      - messages_to_chat_completions
+    status: synthetic_only
+    scenarios:
+      - messages/image-input
+    providers:
+      synthetic:
+        status: synthetic_only
+  - id: messages.request.image_text_only_rejection
+    scopes:
+      - messages_to_chat_completions
+    status: synthetic_only
+    scenarios:
+      - messages/image-text-only
+    providers:
+      synthetic:
+        status: synthetic_only
+  - id: messages.request.tool_result_image_rejection
+    scopes:
+      - messages_to_chat_completions
+    status: synthetic_only
+    scenarios:
+      - messages/tool-result-image
+    providers:
+      synthetic:
+        status: synthetic_only

@@ -12,6 +12,7 @@
     "version": 1,
     "linked_ids": {
       "call_weather": "call_recorded_0002",
+      "chatcmpl-5f0c2a7e9d4b1386": "chatcmpl-recorded-0004",
       "chatcmpl-bedrock": "chatcmpl-recorded-0001",
       "chatcmpl-bedrock-tool": "chatcmpl-recorded-0003"
     }
@@ -59,6 +60,7 @@
                   "logprobs": null,
                   "message": {
                     "content": "Paris is the capital of France.",
+                    "reasoning": "Thinking",
                     "refusal": null,
                     "role": "assistant"
                   }
@@ -525,7 +527,7 @@
             "frames": [
               {
                 "event": null,
-                "data": "{\"error\":{\"code\":\"stream_translation_error\",\"message\":\"invalid Bedrock stream event: messageStop payload is missing string `stopReason`\",\"type\":\"server_error\"}}",
+                "data": "{\"error\":{\"code\":\"stream_translation_error\",\"message\":\"Invalid Bedrock stream event. Ask your platform administrator to check the upstream event format or route requests to a compatible backend.\",\"type\":\"server_error\"}}",
                 "id": null,
                 "retry": null
               }
@@ -569,6 +571,109 @@
           "body": {
             "kind": "base64",
             "data": "AAAAQgAAADBhyOTsDTptZXNzYWdlLXR5cGUHAAVldmVudAs6ZXZlbnQtdHlwZQcAC21lc3NhZ2VTdG9we30mQFst"
+          }
+        }
+      }
+    },
+    {
+      "name": "reasoning-stream",
+      "client": {
+        "request": {
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "headers": {
+            "content-type": [
+              "application/json"
+            ]
+          },
+          "body": {
+            "kind": "json",
+            "value": {
+              "messages": [
+                {
+                  "content": "What is the capital of France?",
+                  "role": "user"
+                }
+              ],
+              "model": "synthetic-bedrock-model",
+              "stream": true
+            }
+          }
+        },
+        "response": {
+          "status": 200,
+          "headers": {
+            "content-type": [
+              "text/event-stream"
+            ]
+          },
+          "body": {
+            "kind": "sse",
+            "frames": [
+              {
+                "event": null,
+                "data": "{\"choices\":[{\"delta\":{\"content\":\"\",\"role\":\"assistant\"},\"finish_reason\":null,\"index\":0,\"logprobs\":null}],\"created\":0,\"id\":\"chatcmpl-recorded-0004\",\"model\":\"synthetic-bedrock-model\",\"object\":\"chat.completion.chunk\"}",
+                "id": null,
+                "retry": null
+              },
+              {
+                "event": null,
+                "data": "{\"choices\":[{\"delta\":{\"reasoning\":\"Thinking\"},\"finish_reason\":null,\"index\":0,\"logprobs\":null}],\"created\":0,\"id\":\"chatcmpl-recorded-0004\",\"model\":\"synthetic-bedrock-model\",\"object\":\"chat.completion.chunk\"}",
+                "id": null,
+                "retry": null
+              },
+              {
+                "event": null,
+                "data": "{\"choices\":[{\"delta\":{\"content\":\"Paris is the capital of France.\"},\"finish_reason\":null,\"index\":0,\"logprobs\":null}],\"created\":0,\"id\":\"chatcmpl-recorded-0004\",\"model\":\"synthetic-bedrock-model\",\"object\":\"chat.completion.chunk\"}",
+                "id": null,
+                "retry": null
+              },
+              {
+                "event": null,
+                "data": "{\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\",\"index\":0,\"logprobs\":null}],\"created\":0,\"id\":\"chatcmpl-recorded-0004\",\"model\":\"synthetic-bedrock-model\",\"object\":\"chat.completion.chunk\"}",
+                "id": null,
+                "retry": null
+              }
+            ],
+            "done": true
+          }
+        }
+      },
+      "upstream": {
+        "request": {
+          "method": "POST",
+          "path": "/model/synthetic-bedrock-model/converse-stream",
+          "headers": {
+            "content-type": [
+              "application/json"
+            ]
+          },
+          "body": {
+            "kind": "json",
+            "value": {
+              "messages": [
+                {
+                  "content": [
+                    {
+                      "text": "What is the capital of France?"
+                    }
+                  ],
+                  "role": "user"
+                }
+              ]
+            }
+          }
+        },
+        "response": {
+          "status": 200,
+          "headers": {
+            "content-type": [
+              "application/vnd.amazon.eventstream"
+            ]
+          },
+          "body": {
+            "kind": "base64",
+            "data": "AAAAdgAAAFKW1freDTptZXNzYWdlLXR5cGUHAAVldmVudAs6ZXZlbnQtdHlwZQcADG1lc3NhZ2VTdGFydA06Y29udGVudC10eXBlBwAQYXBwbGljYXRpb24vanNvbnsicm9sZSI6ImFzc2lzdGFudCJ9HMa+GAAAAK8AAABXYloTeQ06bWVzc2FnZS10eXBlBwAFZXZlbnQLOmV2ZW50LXR5cGUHABFjb250ZW50QmxvY2tEZWx0YQ06Y29udGVudC10eXBlBwAQYXBwbGljYXRpb24vanNvbnsiY29udGVudEJsb2NrSW5kZXgiOjAsImRlbHRhIjp7InJlYXNvbmluZ0NvbnRlbnQiOnsidGV4dCI6IlRoaW5raW5nIn19fZue49cAAACyAAAAV/oqQEoNOm1lc3NhZ2UtdHlwZQcABWV2ZW50CzpldmVudC10eXBlBwARY29udGVudEJsb2NrRGVsdGENOmNvbnRlbnQtdHlwZQcAEGFwcGxpY2F0aW9uL2pzb257ImNvbnRlbnRCbG9ja0luZGV4IjowLCJkZWx0YSI6eyJyZWFzb25pbmdDb250ZW50Ijp7InNpZ25hdHVyZSI6Im9wYXF1ZSJ9fX12OIVbAAAAfQAAAFbmaA/WDTptZXNzYWdlLXR5cGUHAAVldmVudAs6ZXZlbnQtdHlwZQcAEGNvbnRlbnRCbG9ja1N0b3ANOmNvbnRlbnQtdHlwZQcAEGFwcGxpY2F0aW9uL2pzb257ImNvbnRlbnRCbG9ja0luZGV4IjowfVh+qsIAAACxAAAAV72KOpoNOm1lc3NhZ2UtdHlwZQcABWV2ZW50CzpldmVudC10eXBlBwARY29udGVudEJsb2NrRGVsdGENOmNvbnRlbnQtdHlwZQcAEGFwcGxpY2F0aW9uL2pzb257ImNvbnRlbnRCbG9ja0luZGV4IjoxLCJkZWx0YSI6eyJ0ZXh0IjoiUGFyaXMgaXMgdGhlIGNhcGl0YWwgb2YgRnJhbmNlLiJ9fYTQ/FEAAAB9AAAAVuZoD9YNOm1lc3NhZ2UtdHlwZQcABWV2ZW50CzpldmVudC10eXBlBwAQY29udGVudEJsb2NrU3RvcA06Y29udGVudC10eXBlBwAQYXBwbGljYXRpb24vanNvbnsiY29udGVudEJsb2NrSW5kZXgiOjF9QWWbgwAAAHoAAABRyixGZQ06bWVzc2FnZS10eXBlBwAFZXZlbnQLOmV2ZW50LXR5cGUHAAttZXNzYWdlU3RvcA06Y29udGVudC10eXBlBwAQYXBwbGljYXRpb24vanNvbnsic3RvcFJlYXNvbiI6ImVuZF90dXJuIn09wzv6"
           }
         }
       }

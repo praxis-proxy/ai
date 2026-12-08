@@ -51,7 +51,7 @@
             "kind": "json",
             "value": {
               "error": {
-                "message": "`inference_geo` is not supported when translating Anthropic Messages to Chat Completions",
+                "message": "`inference_geo` is not supported when translating Anthropic Messages to Chat Completions. Omit it from the request.",
                 "type": "invalid_request_error"
               },
               "request_id": null,
@@ -116,7 +116,7 @@
             "kind": "json",
             "value": {
               "error": {
-                "message": "`n` is not supported when translating Anthropic Messages to Chat Completions",
+                "message": "`n` is not supported when translating Anthropic Messages to Chat Completions. Omit it from the request.",
                 "type": "invalid_request_error"
               },
               "request_id": null,
@@ -185,7 +185,7 @@
               "type": "error",
               "error": {
                 "type": "invalid_request_error",
-                "message": "`thinking` cannot be translated to Chat Completions"
+                "message": "`thinking` cannot be translated to Chat Completions. Omit it from the request."
               },
               "request_id": null
             }
