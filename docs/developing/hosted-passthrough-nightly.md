@@ -66,7 +66,14 @@ through the [Bedrock translation fixture](../../tests/integration/fixtures/bedro
 Praxis translates it to Chat Completions and signs the final request body
 for Bedrock Runtime.
 The check requires a completed Responses resource with output text.
-Tenant isolation and retries remain unqualified by this job. The separate [direct connectivity probe](../../.github/workflows/bedrock-runtime-smoke.yaml)
+The [controlled tenant test](../../tests/integration/sdk/openai/test_cloud_gateway_access.py)
+uses two listeners with distinct test credentials. Missing, invalid and cross-tenant
+credentials receive HTTP 401 before forwarding. For each admitted request, the
+test verifies the destination, request body, session token and SigV4 signature
+using the tenant's signing secret. The live SDK fixture disables client retries
+and configures no gateway retry policy.
+
+The separate [direct connectivity probe](../../.github/workflows/bedrock-runtime-smoke.yaml)
 exercises AWS credentials and inference independently of the gateway.
 
 ## Anthropic Messages passthrough
