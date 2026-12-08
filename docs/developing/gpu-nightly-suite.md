@@ -79,6 +79,9 @@ Details per use case:
   case enables `native_tool_compat` to expose search to function-only inference. A host-side
   relay records the real Tavily exchange while the isolated CLI reaches Praxis.
   A passing case requires a completed CLI answer citing a returned source URL.
+  On a citation mismatch, the search step reports how many URLs Tavily returned,
+  how many URL tokens the final answer contained, and whether a trailing slash
+  alone separated any pair. Only an exact URL match passes.
   Read the independent `codex_native_search` and `codex_translated_search` results
   in `suites.codex_acceptance.cases`. Fork PRs and compaction-only runs skip both.
 - **Claude Code.** A pinned Claude Code binary completes the same multi-step

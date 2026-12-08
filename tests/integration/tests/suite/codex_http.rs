@@ -585,24 +585,13 @@ async fn run_codex_web_search(translated: bool) {
         no_proxy: &format!("127.0.0.1,localhost,{}", live.listen_address),
         netns: live.netns.as_deref(),
         reasoning_effort: None,
-        tolerate_timeout: false,
+        // Report timeouts here without printing the live search transcript.
+        tolerate_timeout: true,
         compaction_limits: None,
     };
     let output = run_codex(&live.codex_bin, options).await;
-    // This controlled acceptance prompt contains no user data. Keep provider
-    // credentials out of the retained CLI trace.
-    eprintln!(
-        "Codex search stdout: {}\nstderr: {}",
-        output
-            .stdout
-            .replace(&key, "<REDACTED>")
-            .replace(&live.backend_token, "<REDACTED>"),
-        output
-            .stderr
-            .replace(&key, "<REDACTED>")
-            .replace(&live.backend_token, "<REDACTED>")
-    );
-    assert!(output.status.success(), "Codex search exited unsuccessfully");
+    assert!(!output.timed_out, "Codex live search exceeded {LIVE_CHILD_TIMEOUT:?}");
+    assert!(output.status.success(), "Codex search exited with {}", output.status);
     let captures = relay.captures();
     assert!(!captures.is_empty(), "Praxis made no Tavily request");
     let authorization = format!("Bearer {key}");
@@ -627,8 +616,19 @@ async fn run_codex_web_search(translated: bool) {
         }
     }
     assert!(
-        completed_codex_answer_cites(&output.stdout, &sources),
-        "completed Codex answer must cite an exact URL returned by Tavily"
+        !sources.is_empty(),
+        "Tavily returned no source URLs across {} searches",
+        captures.len()
+    );
+    let citation =
+        completed_codex_citation(&output.stdout, &sources).expect("Codex must complete a turn with an agent answer");
+    assert!(
+        citation.exact_match,
+        "completed Codex answer must cite an exact URL returned by Tavily: {} searches, {} returned URLs, {} answer URL tokens, trailing-slash-only difference: {}",
+        captures.len(),
+        sources.len(),
+        citation.answer_urls,
+        citation.trailing_slash_difference
     );
     record_codex_capabilities(
         example,
@@ -741,42 +741,68 @@ async fn codex_search_builds_the_dispatch_loop_on_both_routes() {
     }
 }
 
-fn completed_codex_answer_cites(stdout: &str, sources: &[&str]) -> bool {
-    let mut cited = false;
+/// Content-free evidence from the final agent message of a completed turn.
+#[derive(Debug, Default)]
+struct CodexCitation {
+    answer_urls: usize,
+    exact_match: bool,
+    trailing_slash_difference: bool,
+}
+
+fn completed_codex_citation(stdout: &str, sources: &[&str]) -> Option<CodexCitation> {
+    let mut citation = None;
     for line in stdout.lines() {
-        let Ok(event) = serde_json::from_str::<serde_json::Value>(line) else {
-            return false;
-        };
+        let event: serde_json::Value = serde_json::from_str(line).ok()?;
         match event["type"].as_str() {
             Some("item.completed") if event["item"]["type"] == "agent_message" => {
-                cited = event["item"]["text"].as_str().is_some_and(|answer| {
-                    answer
-                        .split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '<' | '>'))
-                        .any(|word| sources.contains(&word))
+                citation = event["item"]["text"].as_str().map(|answer| {
+                    let mut evidence = CodexCitation::default();
+                    for token in answer.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '<' | '>')) {
+                        if token.starts_with("https://") || token.starts_with("http://") {
+                            evidence.answer_urls += 1;
+                            evidence.exact_match |= sources.contains(&token);
+                            evidence.trailing_slash_difference |= sources.iter().any(|&source| {
+                                token.strip_suffix('/') == Some(source) || source.strip_suffix('/') == Some(token)
+                            });
+                        }
+                    }
+                    evidence
                 });
             },
-            Some("turn.completed") => return cited,
-            Some("turn.failed" | "error") => return false,
+            Some("turn.completed") => return citation,
+            Some("turn.failed" | "error") => return None,
             _ => {},
         }
     }
-    false
+    None
 }
 
 #[test]
 fn codex_search_requires_a_completed_answer_with_a_returned_source() {
     let source = "https://example.org/release";
-    let item = |kind, text| serde_json::json!({"type":"item.completed","item":{"type":kind,"text":text}}).to_string();
+    let item =
+        |kind, text: &str| serde_json::json!({"type":"item.completed","item":{"type":kind,"text":text}}).to_string();
     let done = r#"{"type":"turn.completed"}"#;
-    let answer = item("agent_message", source);
-    assert!(completed_codex_answer_cites(&format!("{answer}\n{done}"), &[source]));
-    for trace in [
-        answer.clone(),
-        format!("{}\n{done}", item("command_execution", source)),
-        format!("{}\n{done}", item("agent_message", "https://example.org/releases")),
-        format!("{answer}\n{}\n{done}", item("agent_message", "No source")),
+    let answer = item("agent_message", &format!("[Release]({source})"));
+    let completed = |trace: &str| completed_codex_citation(trace, &[source]);
+    let exact = completed(&format!("{answer}\n{done}")).unwrap();
+    assert!(exact.exact_match);
+    assert_eq!(exact.answer_urls, 1);
+    assert!(!exact.trailing_slash_difference);
+
+    for trace in [answer.clone(), format!("{}\n{done}", item("command_execution", source))] {
+        assert!(completed(&trace).is_none());
+    }
+    for (text, count, trailing_slash) in [
+        ("No source", 0, false),
+        ("https://example.org/releases", 1, false),
+        ("[Release](https://example.org/release/)", 1, true),
     ] {
-        assert!(!completed_codex_answer_cites(&trace, &[source]));
+        let last = item("agent_message", text);
+        let evidence = completed(&format!("{answer}\n{last}\n{done}")).unwrap();
+        assert_eq!(evidence.answer_urls, count);
+        assert_eq!(evidence.trailing_slash_difference, trailing_slash);
+        assert!(!evidence.exact_match);
     }
 }
 
