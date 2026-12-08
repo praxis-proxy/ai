@@ -284,6 +284,19 @@ def _load_example_config(
     return config
 
 
+def _use_url_connector(config: str, server_url: str) -> str:
+    """Replace the example's broker connector and its outbound chain with a URL
+    connector.
+
+    Tests of client-selected ``server_url`` targets need
+    ``require_connector: false``, which a ``broker_path`` connector rejects.
+    """
+    start = config.index("                    broker_path: /mcp\n")
+    end_anchor = "                        - name: trusted-mcp\n"
+    end = config.index(end_anchor, start) + len(end_anchor)
+    return config[:start] + f"                    server_url: {server_url}\n" + config[end:]
+
+
 def _write_full_flow_config(
     praxis_port: int,
     db_path: str,
@@ -305,6 +318,7 @@ def _write_full_flow_config(
     web_search_provider: str = "brave",
     tool_admission: str | None = None,
     require_connector: bool | None = None,
+    url_connector: bool = False,
     mcp_minimum_approval: str | None = None,
     max_retained_bytes: int | None = None,
 ) -> str:
@@ -328,6 +342,8 @@ def _write_full_flow_config(
             marker,
             f"                require_connector: {str(require_connector).lower()}\n",
         )
+    if url_connector or require_connector is False:
+        config = _use_url_connector(config, mcp_endpoint or "http://127.0.0.1:8001/mcp")
     config = config.replace("127.0.0.1:9999", ogx_endpoint or _ogx_endpoint())
     # The unified gateway wires openai_web_search_dispatch into the IRR; its config
     # resolves the `env_var: WEB_SEARCH_API_KEY` source at startup and fails closed
@@ -8571,21 +8587,16 @@ def test_mcp_connector_inside_irr(tmp_path, nemo_guardrails_server, scenario):
             mcp_endpoint=f"http://127.0.0.1:{mcp_port}/mcp",
             nemo_port=nemo_guardrails_server,
             require_connector=False if scenario == "cached" else None,
+            url_connector=True,
         ))
         try:
             yaml = config.read_text()
             # This test covers MCP listing inside IRR, not the broker (the Rust
-            # full-flow tests cover that). Swap the broker connector for a URL
-            # connector whose outbound chain marks every exchange it sends.
-            start = yaml.index("                    broker_path: /mcp\n")
-            end_anchor = "                        - name: trusted-mcp\n"
-            end = yaml.index(end_anchor, start) + len(end_anchor)
-            yaml = (
-                yaml[:start]
-                + f"                    server_url: http://127.0.0.1:{mcp_port}/mcp\n"
-                + "                outbound_chain: test-mcp-egress\n"
-                + yaml[end:]
-            )
+            # full-flow tests cover that), so it uses a URL connector whose
+            # outbound chain marks every exchange it sends.
+            anchor = f"                    server_url: http://127.0.0.1:{mcp_port}/mcp\n"
+            assert yaml.count(anchor) == 1
+            yaml = yaml.replace(anchor, anchor + "                outbound_chain: test-mcp-egress\n")
             yaml = yaml.replace(
                 "\nfilter_chains:\n",
                 "\nfilter_chains:\n"
@@ -11163,6 +11174,9 @@ def streaming_mcp_failure_client(
         backend_endpoint=backend_endpoint,
         mcp_endpoint=f"http://127.0.0.1:{dead_mcp_port}/mcp",
         nemo_port=nemo_guardrails_server,
+        # The broker reports a failed backend discovery as an empty tool list;
+        # this test covers the connector's own listing-failure lifecycle.
+        url_connector=True,
     )
     binary = _find_binary()
 
