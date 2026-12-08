@@ -395,11 +395,19 @@ fn append_sse_frame(output: &mut Vec<u8>, frame: &SseFrame) {
     }
 }
 
-/// Append a `data:` field terminated by a blank line.
+/// Append a `data:` field for each logical payload line, terminated by a blank line.
+///
+/// SSE joins multiple `data:` fields with LF when dispatching an event. A
+/// parsed payload may therefore contain embedded newlines and must be emitted
+/// as multiple `data:` fields again; putting one prefix in front of the whole
+/// payload would make every subsequent line an invalid SSE field.
 fn append_sse_data(output: &mut Vec<u8>, data: &[u8]) {
-    output.extend_from_slice(b"data: ");
-    output.extend_from_slice(data);
-    output.extend_from_slice(b"\n\n");
+    for line in data.split(|byte| *byte == b'\n') {
+        output.extend_from_slice(b"data: ");
+        output.extend_from_slice(line);
+        output.push(b'\n');
+    }
+    output.push(b'\n');
 }
 
 // -----------------------------------------------------------------------------
@@ -834,6 +842,21 @@ mod tests {
         assert_eq!(
             rebuilt, expected,
             "dropping an annotation must not change the next event"
+        );
+    }
+
+    #[test]
+    fn rebuild_sse_frames_reprefixes_multiline_data() {
+        let data = b"{\n  \"message\": \"hello\"\n}";
+        let frames = vec![SseFrame {
+            event_type: None,
+            data: data.to_vec(),
+        }];
+
+        assert_eq!(
+            rebuild_sse_frames(&frames),
+            b"data: {\ndata:   \"message\": \"hello\"\ndata: }\n\n",
+            "every logical SSE data line needs its own data prefix"
         );
     }
 
