@@ -38,6 +38,7 @@
                 }
               ],
               "model": "fixture-openai-model",
+              "n": 2,
               "stream": false,
               "temperature": 1,
               "top_p": 1

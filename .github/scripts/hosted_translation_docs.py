@@ -72,13 +72,20 @@ message and the tenant's upstream bearer token. Retry behavior is unqualified.
 
 ## OpenAI Responses to Chat Completions
 
+The [gateway access test](../../tests/integration/sdk/openai/test_cloud_gateway_access.py)
+runs the translation fixture with two tenant listeners and controlled Chat backends.
+It checks that rejected requests reach neither backend and that each admitted
+request carries the translated message and only its tenant's bearer credential.
+
 A separate job builds with `--features openai-responses` and uses the
 [Responses translation fixture](../../tests/integration/fixtures/openai/responses-to-chat-live.yaml).
 It runs the Responses completion and streaming cases from the
 [OpenAI SDK suite](../../tests/integration/sdk/openai/test_openai_chat_completions_live.py).
 Praxis injects the provider key and translates requests to official OpenAI
 Chat Completions. The checks cover completed text and usage, streaming text
-the terminal completion event, and stateless tool-result continuation, with `store: false`. The
+the terminal completion event, and stateless tool-result continuation, with `store: false`.
+For a buffered unknown-model request, the SDK receives HTTP 404 with the translated
+Responses error code `invalid_prompt` and the model name in the message. The
 `hosted-responses-to-chat-results` artifact contains JUnit results and gateway logs.
 
 ## OpenAI Chat Completions to Anthropic Messages
@@ -95,6 +102,13 @@ output cap per request and SDK retries disabled. JUnit results are in `hosted-an
 A separate invalid-temperature request checks that Anthropic’s validation error
 reaches the OpenAI SDK as HTTP 400. Both streaming cases require a final
 usage-only chunk.
+The [controlled tenant test](../../tests/integration/sdk/openai/test_cloud_gateway_access.py)
+exercises the same route with separate listeners, credential mounts and upstreams.
+Only requests admitted on their tenant's listener reach `/v1/messages`, with the
+translated token limit and the tenant's projected `x-api-key`. See the
+[compatibility guide](openai-anthropic-compatibility.md) for request fields,
+finish reasons, error mapping and token accounting.
+
 During initial testing, Haiku 5.5 emitted a streamed thinking block that
 the Chat Completions translator rejected. This lane qualifies Haiku 4.5.
 """
