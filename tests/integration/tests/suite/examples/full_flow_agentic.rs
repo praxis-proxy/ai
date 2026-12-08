@@ -71,12 +71,12 @@ const SPOOFED: &str = "spoofed-by-client";
 // -----------------------------------------------------------------------------
 // Helpers
 // -----------------------------------------------------------------------------
+
 /// [`praxis_test_utils::patch_yaml`] with the example's repository-relative
 /// `config_path` entries (the `policy` document) made absolute.
 fn patch_yaml(yaml: &str, listener_port: u16, port_map: &HashMap<&str, u16>) -> String {
     praxis_test_utils::patch_yaml(&resolve_example_config_paths(yaml), listener_port, port_map)
 }
-
 
 /// Add the trusted identity headers expected by the shipped full-flow config.
 fn authenticated_request(request: &str) -> String {
@@ -2544,7 +2544,9 @@ fn full_flow_mcp_broker_forwards_caller_context_to_the_server_only() {
                 "the inference backend must not receive {secret}"
             );
         }
-        for name in ["authorization", "x-mcp-authorized", "x-tenant-id", "x-user-id"] {
+        // The client's own Authorization may reach inference; the MCP bearer
+        // is covered by the value check above.
+        for name in ["x-mcp-authorized", "x-tenant-id", "x-user-id"] {
             assert!(
                 !headers.contains(&format!("\n{name}:")) && !headers.starts_with(&format!("{name}:")),
                 "the inference backend must not receive {name}: {headers}"

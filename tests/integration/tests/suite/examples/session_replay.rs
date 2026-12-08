@@ -13,6 +13,10 @@ use serde_json::json;
 
 use super::load_example_config;
 
+// -----------------------------------------------------------------------------
+// Helpers
+// -----------------------------------------------------------------------------
+
 /// [`praxis_test_utils::patch_yaml`] with the example's repository-relative
 /// `config_path` entries (the `policy` document) made absolute.
 fn patch_yaml(yaml: &str, listener_port: u16, port_map: &HashMap<&str, u16>) -> String {
