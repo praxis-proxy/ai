@@ -976,6 +976,7 @@ fn parse_you_results(json: &Value) -> Vec<SearchResult> {
         .collect()
 }
 
+/// Prefer a usable You.com description, falling back to its nonblank excerpts.
 fn you_result_snippet(result: &Value) -> String {
     result
         .get("description")
