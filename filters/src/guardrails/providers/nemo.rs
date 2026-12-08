@@ -338,12 +338,25 @@ impl NemoProvider {
         runtime: &GuardCalloutRuntime<'_>,
     ) -> Result<NemoVerdict, FilterError> {
         let request = build_request(&self.model, messages, phase, self.guardrails.as_ref())?;
-        let response = Box::pin(self.execute_callout(request, runtime)).await?;
-        ensure_success_status(&response)?;
-        let nemo_response: NemoResponse = serde_json::from_slice(&response.body).map_err(|error| -> FilterError {
-            format!("ai_guardrails (nemo): failed to parse response: {error}").into()
-        })?;
-        map_nemo_response(nemo_response)
+        crate::guardrails::metrics::observe_nemo_callout(phase, async {
+            let response = Box::pin(self.execute_callout(request, runtime)).await?;
+            ensure_success_status(&response)?;
+            let nemo_response: NemoResponse =
+                serde_json::from_slice(&response.body).map_err(|error| -> FilterError {
+                    format!("ai_guardrails (nemo): failed to parse response: {error}").into()
+                })?;
+            let verdict = map_nemo_response(nemo_response)?;
+            crate::guardrails::metrics::record_nemo_verdict(
+                phase,
+                match &verdict {
+                    NemoVerdict::Pass => crate::guardrails::metrics::CalloutResult::Passed,
+                    NemoVerdict::Block { .. } => crate::guardrails::metrics::CalloutResult::Blocked,
+                    NemoVerdict::Modified { .. } => crate::guardrails::metrics::CalloutResult::Modified,
+                },
+            );
+            Ok(verdict)
+        })
+        .await
     }
 
     /// Execute one `NeMo` request through the bound outbound filter chain.
