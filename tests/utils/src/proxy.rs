@@ -515,7 +515,7 @@ fn build_pingora_server(
     // store-filter requests through the harness resolve a provisioned backend.
     #[cfg(feature = "_store-backend")]
     let (store_registries, store_service, _store_reload, store_readiness) =
-        praxis_ai::store_provision::build_store_wiring(config).expect("harness store config should be valid");
+        praxis_ai::store_provision::build_store_wiring(config, client).expect("harness store config should be valid");
     #[cfg(all(feature = "store", not(feature = "_store-backend")))]
     let store_registries: HashMap<String, praxis_ai_apis::store::ResponseStoreRegistry> = HashMap::new();
 

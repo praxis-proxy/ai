@@ -26,6 +26,8 @@ use super::{CONVERSATIONS_STORE_FILTER_NAME, CONVERSATIONS_STORE_NAME, conversat
 use super::{DEFAULT_STORE_NAME, RESPONSE_STORE_FILTER_NAME, discovery::find_store_configs};
 #[cfg(feature = "openai-files")]
 use super::{FILE_CATALOG_NAME, FILES_FILTER_NAME, files_catalog_backend_id, files_store_ref_config};
+#[cfg(feature = "openai-files")]
+use crate::openai::files::{FileCleanupPolicy, cleanup_policy_from_files};
 
 /// Location of a store reference within a transport's registry plans.
 pub type StoreRefLocation = (usize, usize);
@@ -142,9 +144,37 @@ fn permissive_conversations_ref(config: &serde_yaml::Value) -> Option<StoreRef> 
     }
 }
 
+/// What a store declaration asks a background reaper to do.
+#[derive(Clone, Debug)]
+pub enum ReaperDeclaration {
+    /// Age-based sweep of a response or conversations store.
+    Ttl(ReaperPolicy),
+    /// Purge of deleted, expired and failed files. Carries the filter's YAML so
+    /// the runner can build the byte store it deletes from.
+    #[cfg(feature = "openai-files")]
+    FileCleanup {
+        /// Resolved cleanup policy of the filter.
+        policy: FileCleanupPolicy,
+        /// The filter's raw YAML config.
+        filter_config: serde_yaml::Value,
+    },
+}
+
+impl ReaperDeclaration {
+    /// The TTL policy, or `None` for any other kind.
+    #[must_use]
+    pub const fn ttl(&self) -> Option<ReaperPolicy> {
+        match self {
+            Self::Ttl(policy) => Some(*policy),
+            #[cfg(feature = "openai-files")]
+            Self::FileCleanup { .. } => None,
+        }
+    }
+}
+
 /// One store filter declaration: its provisioned [`StoreRef`] and optional reaper
-/// policy (`None` when the filter sets no `ttl`).
-pub type StoreDeclaration = (StoreRef, Option<ReaperPolicy>);
+/// (`None` when the filter declares no reaper, i.e. sets no `ttl`).
+pub type StoreDeclaration = (StoreRef, Option<ReaperDeclaration>);
 
 /// Registry name paired with a TTL-enabled reaper policy.
 pub type ReaperBinding = (Arc<str>, ReaperPolicy);
@@ -174,7 +204,7 @@ where
     E: std::fmt::Display,
 {
     match parse(filter_config) {
-        Ok(policy) => Ok((store_ref, policy)),
+        Ok(policy) => Ok((store_ref, policy.map(ReaperDeclaration::Ttl))),
         Err(error) if filter_sets_reaper_fields(filter_config) => {
             Err(backend_error(store_name, BackendError::Config(error.to_string())))
         },
@@ -256,6 +286,42 @@ fn discover_conversations_declarations_permissive(
     Ok(declarations)
 }
 
+/// Discover files declarations, each paired with its cleanup reaper.
+///
+/// Every discovered files filter yields a [`ReaperDeclaration::FileCleanup`]:
+/// the reaper is always on, since a catalog without one holds deleted files'
+/// quota forever. Entries that yield no catalog are skipped.
+///
+/// # Errors
+///
+/// Returns [`ProvisionError`] when a discoverable files filter has an invalid
+/// cleanup setting.
+#[cfg(feature = "openai-files")]
+fn discover_files_declarations_permissive(
+    roots: &[String],
+    chains: &HashMap<&str, &[FilterEntry]>,
+) -> Result<Vec<StoreDeclaration>, ProvisionError> {
+    let mut declarations = Vec::new();
+    for config in find_store_configs(roots, chains, FILES_FILTER_NAME)
+        .into_iter()
+        .filter_map(Result::ok)
+    {
+        let Some(store_ref) = permissive_files_ref(&config) else {
+            continue;
+        };
+        let policy = cleanup_policy_from_files(&config)
+            .map_err(|error| backend_error(FILE_CATALOG_NAME, BackendError::Config(error.to_string())))?;
+        declarations.push((
+            store_ref,
+            Some(ReaperDeclaration::FileCleanup {
+                policy,
+                filter_config: config,
+            }),
+        ));
+    }
+    Ok(declarations)
+}
+
 /// Discover store declarations with a reaper policy paired to each ref.
 ///
 /// Walks the same filters as [`discover_store_refs_permissive`]. For every
@@ -286,15 +352,8 @@ pub fn discover_store_declarations_permissive(
     let mut declarations = discover_response_declarations_permissive(roots, chains)?;
     #[cfg(feature = "openai-conversations")]
     declarations.extend(discover_conversations_declarations_permissive(roots, chains)?);
-    // A files catalog has no reaper policy yet.
     #[cfg(feature = "openai-files")]
-    declarations.extend(
-        find_store_configs(roots, chains, FILES_FILTER_NAME)
-            .into_iter()
-            .filter_map(Result::ok)
-            .filter_map(|config| permissive_files_ref(&config))
-            .map(|store_ref| (store_ref, None)),
-    );
+    declarations.extend(discover_files_declarations_permissive(roots, chains)?);
     Ok(declarations)
 }
 
@@ -318,7 +377,11 @@ pub fn discover_reaper_bindings_permissive(
 ) -> Result<Vec<ReaperBinding>, ProvisionError> {
     Ok(discover_store_declarations_permissive(roots, chains)?
         .into_iter()
-        .filter_map(|(store_ref, policy)| policy.map(|policy| (store_ref.name, policy)))
+        .filter_map(|(store_ref, reaper)| {
+            reaper
+                .and_then(|reaper| reaper.ttl())
+                .map(|policy| (store_ref.name, policy))
+        })
         .collect())
 }
 

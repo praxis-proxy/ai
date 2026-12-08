@@ -82,7 +82,7 @@ pub(crate) fn reload_pipelines(
         || crate::store_provision::config_uses_store(old_config)
     {
         let (validation_registries, _service, _reload, _readiness) =
-            crate::store_provision::build_store_wiring(new_config)?;
+            crate::store_provision::build_store_wiring(new_config, &updated_client)?;
         resolve_pipelines_with_stores(
             new_config,
             registry,
@@ -92,7 +92,7 @@ pub(crate) fn reload_pipelines(
             &updated_client,
             &validation_registries,
         )?;
-        Some(store_reload.prepare(new_config)?)
+        Some(store_reload.prepare(new_config, &updated_client)?)
     } else {
         None
     };

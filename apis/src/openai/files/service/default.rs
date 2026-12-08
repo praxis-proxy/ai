@@ -43,6 +43,11 @@ pub struct FileServiceLimits {
 }
 
 impl FileServiceLimits {
+    /// Maximum active upload duration, including reconciliation.
+    pub const fn max_upload_duration(&self) -> Duration {
+        self.max_upload_duration
+    }
+
     /// Validate the limits.
     ///
     /// `upload_timeout` covers reservation through normal catalog completion.

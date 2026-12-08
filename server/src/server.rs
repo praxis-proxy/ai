@@ -195,7 +195,7 @@ fn build_server_state(
 
     #[cfg(feature = "_store-backend")]
     let (store_registries, store_service, store_reload, store_readiness) =
-        crate::store_provision::build_store_wiring(config).unwrap_or_else(|e| fatal(&e));
+        crate::store_provision::build_store_wiring(config, &subrequest_client).unwrap_or_else(|e| fatal(&e));
     #[cfg(all(feature = "store", not(feature = "_store-backend")))]
     let store_registries = crate::StoreRegistries::default();
     #[cfg(not(feature = "_store-backend"))]

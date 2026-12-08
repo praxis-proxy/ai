@@ -19,10 +19,9 @@ use praxis_filter::{
 };
 use tracing::{debug, warn};
 
-#[cfg(feature = "openai-files-s3")]
-use super::store::{connector::SubrequestConnector, s3::build::build_s3_file_store};
 use super::{
     DefaultFileService, FILE_CATALOG_NAME, FileList, FileService, FileServiceError, FileStore,
+    build::build_store,
     config::{FILES_FILTER_NAME, FilesConfig, validate_config},
     contracts::{DeleteFileResponse, ListFilesResponse, OpenAiFile},
     handlers,
@@ -146,31 +145,6 @@ impl OpenaiFilesFilter {
             limits,
         }
     }
-}
-
-/// Build the byte store: resolve the cluster and credentials, and connect the
-/// S3 client to the cluster through the placeholder transport.
-#[cfg(feature = "openai-files-s3")]
-fn build_store(
-    cfg: &FilesConfig,
-    ctx: &ChainBindingContext<'_>,
-    client: SubRequestClient,
-) -> Result<Arc<dyn FileStore>, FilterError> {
-    let super::config::StoreConfig::S3(store) = &cfg.store;
-    let cluster = ctx.cluster(&store.cluster)?;
-    // `None`: the default AWS endpoint, never dialed while the transport is a
-    // placeholder. The working connector passes the cluster's authority.
-    build_s3_file_store(store, None, SubrequestConnector::new(client, cluster))
-}
-
-/// Without `openai-files-s3` there is no store to build.
-#[cfg(not(feature = "openai-files-s3"))]
-fn build_store(
-    _cfg: &FilesConfig,
-    _ctx: &ChainBindingContext<'_>,
-    _client: SubRequestClient,
-) -> Result<Arc<dyn FileStore>, FilterError> {
-    Err(format!("{FILES_FILTER_NAME}: the byte store requires a build with the 'openai-files-s3' feature").into())
 }
 
 #[async_trait]
