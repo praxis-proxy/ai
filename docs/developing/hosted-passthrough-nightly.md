@@ -21,6 +21,7 @@ tool result continuation, and the upstream error for an unknown model.
 It also checks embedding batch indices, requested vector dimensions, and usage
 for `text-embedding-3-small`. Responses passthrough checks completed text, usage,
 streaming text events, and stateless tool-result continuation with `store: false` on `gpt-4.1-mini-2025-04-14`.
+A buffered Responses request for an unknown model returns HTTP 404 with `model_not_found`.
 
 To reproduce locally, build with `cargo build --locked -p praxis-ai-proxy`,
 start `target/debug/praxis-ai -c tests/integration/fixtures/openai/chat-completions-live.yaml` from the
