@@ -3801,6 +3801,7 @@ dependencies = [
  "redis",
  "rustls",
  "rustls-pki-types",
+ "secrecy",
  "serde",
  "serde_json",
  "serde_json_canonicalizer",
