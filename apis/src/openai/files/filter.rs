@@ -75,16 +75,16 @@ use crate::{
 ///       # optional: pool, ssl_mode, ssl_root_cert, ssl_client_cert, ssl_client_key,
 ///       #           require_certificate_authentication, allow_private_database_url
 ///   store:
-///     backend: s3
-///     cluster: s3 # a top-level `clusters:` entry
-///     bucket: praxis-files
-///     prefix: files/ # optional; with the bucket, identifies the store
-///     region: us-east-1
-///     multipart_lifecycle_configured: true # required attestation
-///     credentials: # each: value | env_var | file
-///       access_key_id: { env_var: S3_ACCESS_KEY_ID }
-///       secret_access_key: { file: /run/secrets/s3/secret_access_key }
-///       session_token: { env_var: S3_SESSION_TOKEN } # optional
+///     s3:
+///       cluster: s3 # a top-level `clusters:` entry
+///       bucket: praxis-files
+///       prefix: files/ # optional; with the bucket, identifies the store
+///       region: us-east-1
+///       multipart_lifecycle_configured: true # required attestation
+///       credentials: # each: value | env_var | file
+///         access_key_id: { env_var: S3_ACCESS_KEY_ID }
+///         secret_access_key: { file: /run/secrets/s3/secret_access_key }
+///         session_token: { env_var: S3_SESSION_TOKEN } # optional
 /// ```
 ///
 /// The `store` identity is `s3:{bucket}/{prefix}`. The catalog binds to it on
@@ -156,10 +156,11 @@ fn build_store(
     ctx: &ChainBindingContext<'_>,
     client: SubRequestClient,
 ) -> Result<Arc<dyn FileStore>, FilterError> {
-    let cluster = ctx.cluster(&cfg.store.cluster)?;
+    let super::config::StoreConfig::S3(store) = &cfg.store;
+    let cluster = ctx.cluster(&store.cluster)?;
     // `None`: the default AWS endpoint, never dialed while the transport is a
     // placeholder. The working connector passes the cluster's authority.
-    build_s3_file_store(&cfg.store, None, SubrequestConnector::new(client, cluster))
+    build_s3_file_store(store, None, SubrequestConnector::new(client, cluster))
 }
 
 /// Without `openai-files-s3` there is no store to build.
@@ -654,10 +655,10 @@ mod tests {
     #[cfg(feature = "_store-postgres")]
     fn filter_yaml(cluster: &str, access_key: &str) -> String {
         format!(
-            "filter: openai_files\ncatalog:\n  backend: postgres\n  database_url: postgres://u:p@127.0.0.1/db\n  \
-             allow_private_database_url: true\n  tenant_quota_bytes: 1024\nstore:\n  backend: s3\n  \
-             cluster: {cluster}\n  bucket: praxis-files\n  region: us-east-1\n  \
-             multipart_lifecycle_configured: true\n  credentials:\n    access_key_id: {access_key}\n    \
+            "filter: openai_files\ncatalog:\n  postgres:\n    database_url: postgres://u:p@127.0.0.1/db\n    \
+             allow_private_database_url: true\n    tenant_quota_bytes: 1024\nstore:\n  s3:\n    \
+             cluster: {cluster}\n    bucket: praxis-files\n    region: us-east-1\n    \
+             multipart_lifecycle_configured: true\n    credentials:\n      access_key_id: {access_key}\n      \
              secret_access_key: {{ value: secret }}\n"
         )
     }

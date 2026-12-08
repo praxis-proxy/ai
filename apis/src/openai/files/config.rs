@@ -39,7 +39,8 @@ pub(crate) struct FilesConfig {
     #[serde(with = "serde_yaml::with::singleton_map")]
     pub catalog: CatalogConfig,
 
-    /// Byte store settings.
+    /// Byte store settings: exactly one backend key.
+    #[serde(with = "serde_yaml::with::singleton_map")]
     pub store: StoreConfig,
 
     /// Maximum size of one file in bytes. Defaults to 512 MiB.
@@ -76,15 +77,16 @@ const fn default_reconciliation_timeout() -> Duration {
 // StoreConfig
 // -----------------------------------------------------------------------------
 
-/// Supported byte store backends.
-#[derive(Debug, Clone, Copy, Deserialize)]
+/// The `store:` mapping of [`FilesConfig`]: exactly one backend key, naming
+/// where file bytes live.
+#[derive(Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum StoreBackend {
+pub(crate) enum StoreConfig {
     /// An S3-compatible object store reached through a top-level `clusters:` entry.
-    S3,
+    S3(S3StoreConfig),
 }
 
-/// The `store:` mapping of [`FilesConfig`]: where file bytes live.
+/// The `store.s3:` mapping.
 ///
 /// Unknown fields are rejected, as in the rest of the filter config.
 #[derive(Debug, Deserialize)]
@@ -93,10 +95,7 @@ pub(crate) enum StoreBackend {
     not(any(test, feature = "openai-files-s3")),
     expect(dead_code, reason = "read when the store is built")
 )]
-pub(crate) struct StoreConfig {
-    /// Store backend.
-    pub backend: StoreBackend,
-
+pub(crate) struct S3StoreConfig {
     /// Name of the top-level cluster that carries the store endpoint.
     pub cluster: String,
 
@@ -146,8 +145,8 @@ impl StoreConfig {
     /// or pointing it at an alias does not look like a different store. The
     /// prefix is already normalized by deserialization.
     pub(crate) fn store_id(&self) -> String {
-        match self.backend {
-            StoreBackend::S3 => format!("s3:{}/{}", self.bucket, self.prefix),
+        match self {
+            Self::S3(s3) => format!("s3:{}/{}", s3.bucket, s3.prefix),
         }
     }
 }
@@ -170,6 +169,13 @@ fn deserialize_prefix<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Resu
 /// Checks only what any object-store backend needs; names and regions are the
 /// provider's to judge.
 fn validate_store(store: &StoreConfig) -> Result<(), FilterError> {
+    match store {
+        StoreConfig::S3(s3) => validate_s3(s3),
+    }
+}
+
+/// Validate the `store.s3:` settings.
+fn validate_s3(store: &S3StoreConfig) -> Result<(), FilterError> {
     for (name, value) in [
         ("cluster", &store.cluster),
         ("bucket", &store.bucket),
@@ -403,8 +409,8 @@ mod tests {
     const CATALOG: &str =
         "catalog:\n  postgres:\n    database_url: postgres://u:p@127.0.0.1/db\n    tenant_quota_bytes: 1024\n";
 
-    const STORE: &str = "store:\n  backend: s3\n  cluster: s3\n  bucket: praxis-files\n  prefix: files/\n  region: \
-         us-east-1\n  multipart_lifecycle_configured: true\n  credentials:\n    access_key_id: { value: AKIA }\n    \
+    const STORE: &str = "store:\n  s3:\n    cluster: s3\n    bucket: praxis-files\n    prefix: files/\n    region: \
+         us-east-1\n    multipart_lifecycle_configured: true\n    credentials:\n      access_key_id: { value: AKIA }\n      \
          secret_access_key: { env_var: S3_SECRET }\n";
 
     fn minimal() -> String {
@@ -423,6 +429,11 @@ mod tests {
 
     fn parse(text: &str) -> Result<FilesConfig, FilterError> {
         parse_filter_config(FILES_FILTER_NAME, &yaml(text))
+    }
+
+    fn s3(cfg: &FilesConfig) -> &S3StoreConfig {
+        let StoreConfig::S3(s3) = &cfg.store;
+        s3
     }
 
     #[test]
@@ -462,15 +473,15 @@ mod tests {
         assert!(store_ref_config(&yaml(&nested)).is_err());
         assert!(
             store_ref_config(&yaml(&store_with(
-                "  bucket: praxis-files\n",
-                "  bucket: praxis-files\n  bogus: 1\n"
+                "    bucket: praxis-files\n",
+                "    bucket: praxis-files\n    bogus: 1\n"
             )))
             .is_err()
         );
         assert!(
             store_ref_config(&yaml(&store_with(
-                "  credentials:\n",
-                "  credentials:\n    extra: { value: x }\n"
+                "    credentials:\n",
+                "    credentials:\n      extra: { value: x }\n"
             )))
             .is_err()
         );
@@ -511,20 +522,20 @@ mod tests {
 
     #[test]
     fn unknown_store_backend_is_rejected() {
-        assert!(parse(&store_with("backend: s3", "backend: filesystem")).is_err());
+        assert!(parse(&store_with("  s3:", "  filesystem:")).is_err());
     }
 
     #[test]
     fn credential_sources_parse_and_session_token_is_optional() {
         let cfg = parse(&minimal()).expect("parse");
-        let credentials = &cfg.store.credentials;
+        let credentials = &s3(&cfg).credentials;
         assert!(credentials.session_token.is_none());
         let with_token = store_with(
             "secret_access_key: { env_var: S3_SECRET }\n",
-            "secret_access_key: { file: /run/secrets/s3 }\n    session_token: { env_var: S3_TOKEN }\n",
+            "secret_access_key: { file: /run/secrets/s3 }\n      session_token: { env_var: S3_TOKEN }\n",
         );
         let cfg = parse(&with_token).expect("parse");
-        let credentials = &cfg.store.credentials;
+        let credentials = &s3(&cfg).credentials;
         assert!(credentials.session_token.is_some());
         assert!(
             parse(&store_with("{ value: AKIA }", "AKIA")).is_err(),
@@ -572,12 +583,12 @@ mod tests {
     #[test]
     fn store_validation_rejects_bad_settings() {
         for (old, new) in [
-            ("  bucket: praxis-files\n", "  bucket: ''\n"),
-            ("  bucket: praxis-files\n", "  bucket: a/b\n"),
-            ("  prefix: files/\n", "  prefix: /files\n"),
-            ("  prefix: files/\n", "  prefix: a//b\n"),
-            ("  cluster: s3\n", "  cluster: ''\n"),
-            ("  region: us-east-1\n", "  region: ''\n"),
+            ("    bucket: praxis-files\n", "    bucket: ''\n"),
+            ("    bucket: praxis-files\n", "    bucket: a/b\n"),
+            ("    prefix: files/\n", "    prefix: /files\n"),
+            ("    prefix: files/\n", "    prefix: a//b\n"),
+            ("    cluster: s3\n", "    cluster: ''\n"),
+            ("    region: us-east-1\n", "    region: ''\n"),
         ] {
             let cfg = parse(&store_with(old, new)).expect("parses");
             assert!(validate_store(&cfg.store).is_err(), "{new}");
@@ -588,10 +599,10 @@ mod tests {
     fn store_validation_is_provider_agnostic() {
         // Naming rules belong to the provider; only the shape is checked here.
         for (old, new) in [
-            ("  bucket: praxis-files\n", "  bucket: Mixed_Case.Bucket\n"),
-            ("  bucket: praxis-files\n", "  bucket: data--use1-az4--x-s3\n"),
-            ("  region: us-east-1\n", "  region: auto\n"),
-            ("  prefix: files/\n", "  prefix: a/b/../c\n"),
+            ("    bucket: praxis-files\n", "    bucket: Mixed_Case.Bucket\n"),
+            ("    bucket: praxis-files\n", "    bucket: data--use1-az4--x-s3\n"),
+            ("    region: us-east-1\n", "    region: auto\n"),
+            ("    prefix: files/\n", "    prefix: a/b/../c\n"),
         ] {
             let cfg = parse(&store_with(old, new)).expect("parses");
             assert!(validate_store(&cfg.store).is_ok(), "{new}");
@@ -605,7 +616,7 @@ mod tests {
                 "multipart_lifecycle_configured: true",
                 "multipart_lifecycle_configured: false",
             ),
-            store_with("  multipart_lifecycle_configured: true\n", ""),
+            store_with("    multipart_lifecycle_configured: true\n", ""),
         ] {
             let cfg = parse(&text).expect("parses");
             let error = validate_store(&cfg.store).expect_err("attestation").to_string();
@@ -617,8 +628,8 @@ mod tests {
     #[test]
     fn prefix_is_normalized_on_parse() {
         for (given, expected) in [("files", "files"), ("files/", "files"), ("", "")] {
-            let cfg = parse(&store_with("  prefix: files/\n", &format!("  prefix: '{given}'\n"))).expect("parses");
-            assert_eq!(cfg.store.prefix, expected, "{given}");
+            let cfg = parse(&store_with("    prefix: files/\n", &format!("    prefix: '{given}'\n"))).expect("parses");
+            assert_eq!(s3(&cfg).prefix, expected, "{given}");
         }
     }
 
@@ -626,8 +637,8 @@ mod tests {
     fn store_id_ignores_cluster_region_and_credentials() {
         let base = parse(&minimal()).expect("parse").store.store_id();
         for (old, new) in [
-            ("  cluster: s3\n", "  cluster: other\n"),
-            ("  region: us-east-1\n", "  region: eu-west-1\n"),
+            ("    cluster: s3\n", "    cluster: other\n"),
+            ("    region: us-east-1\n", "    region: eu-west-1\n"),
             ("{ value: AKIA }", "{ value: OTHER }"),
         ] {
             let id = parse(&store_with(old, new)).expect("parse").store.store_id();

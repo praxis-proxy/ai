@@ -13,7 +13,7 @@ use zeroize::Zeroizing;
 use super::{FileStore, S3FileStore};
 use crate::{
     credential_source::{CredentialSource, DiagnosticContext, resolve_raw_token},
-    openai::files::{FILES_FILTER_NAME, config::StoreConfig},
+    openai::files::{FILES_FILTER_NAME, config::S3StoreConfig},
 };
 
 /// Resolve one `store.credentials` source, naming `field` in every error.
@@ -44,7 +44,7 @@ fn resolve(source: &CredentialSource, field: &str) -> Result<Zeroizing<String>, 
 /// Returns [`FilterError`] when a credential cannot be resolved or the S3
 /// client cannot be built.
 pub(crate) fn build_s3_file_store(
-    cfg: &StoreConfig,
+    cfg: &S3StoreConfig,
     endpoint: Option<&str>,
     connector: impl HttpConnector,
 ) -> Result<Arc<dyn FileStore>, FilterError> {
@@ -71,7 +71,7 @@ pub(crate) fn build_s3_file_store(
 
 /// Configure the S3 builder: explicit credentials and path-style requests.
 fn configure(
-    cfg: &StoreConfig,
+    cfg: &S3StoreConfig,
     access_key_id: &str,
     secret_access_key: &str,
     connector: impl HttpConnector,
@@ -106,16 +106,16 @@ mod tests {
     use super::*;
     use crate::openai::files::store::connector::tests::pending_connector;
 
-    fn config(access: &str, secret: &str, extra: &str) -> StoreConfig {
+    fn config(access: &str, secret: &str, extra: &str) -> S3StoreConfig {
         serde_yaml::from_str(&format!(
-            "backend: s3\ncluster: s3\nbucket: praxis-files\nprefix: files/\nregion: us-east-1\n\
+            "cluster: s3\nbucket: praxis-files\nprefix: files/\nregion: us-east-1\n\
              multipart_lifecycle_configured: true\ncredentials:\n  access_key_id: {access}\n  \
              secret_access_key: {secret}\n{extra}"
         ))
         .expect("store config")
     }
 
-    fn error_of(cfg: &StoreConfig) -> String {
+    fn error_of(cfg: &S3StoreConfig) -> String {
         build_s3_file_store(cfg, None, pending_connector())
             .map(|_| ())
             .unwrap_err()

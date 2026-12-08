@@ -4647,14 +4647,14 @@ filter_chains:
             files_table: {table}
             tenant_quota_bytes: 1000
         store:
-          backend: s3
-          cluster: s3
-          bucket: {bucket}
-          region: us-east-1
-          multipart_lifecycle_configured: true
-          credentials:
-            access_key_id: {{ value: AKIA }}
-            secret_access_key: {{ value: SECRET }}
+          s3:
+            cluster: s3
+            bucket: {bucket}
+            region: us-east-1
+            multipart_lifecycle_configured: true
+            credentials:
+              access_key_id: {{ value: AKIA }}
+              secret_access_key: {{ value: SECRET }}
 "#
         ))
         .expect("files config")
@@ -4874,14 +4874,14 @@ filter_chains:
             files_table: responses
             tenant_quota_bytes: 1000
         store:
-          backend: s3
-          cluster: s3
-          bucket: praxis-files
-          region: us-east-1
-          multipart_lifecycle_configured: true
-          credentials:
-            access_key_id: { value: AKIA }
-            secret_access_key: { value: SECRET }
+          s3:
+            cluster: s3
+            bucket: praxis-files
+            region: us-east-1
+            multipart_lifecycle_configured: true
+            credentials:
+              access_key_id: { value: AKIA }
+              secret_access_key: { value: SECRET }
 "#,
         )
         .expect("colliding config");

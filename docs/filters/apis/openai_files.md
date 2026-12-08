@@ -59,14 +59,14 @@ Unknown fields are rejected so a misspelled setting fails at pipeline constructi
       # optional: pool, ssl_mode, ssl_root_cert, ssl_client_cert, ssl_client_key,
       #           require_certificate_authentication, allow_private_database_url
   store:
-    backend: s3
-    cluster: s3 # a top-level `clusters:` entry
-    bucket: praxis-files
-    prefix: files/ # optional; with the bucket, identifies the store
-    region: us-east-1
-    multipart_lifecycle_configured: true # required attestation
-    credentials: # each: value | env_var | file
-      access_key_id: { env_var: S3_ACCESS_KEY_ID }
-      secret_access_key: { file: /run/secrets/s3/secret_access_key }
-      session_token: { env_var: S3_SESSION_TOKEN } # optional
+    s3:
+      cluster: s3 # a top-level `clusters:` entry
+      bucket: praxis-files
+      prefix: files/ # optional; with the bucket, identifies the store
+      region: us-east-1
+      multipart_lifecycle_configured: true # required attestation
+      credentials: # each: value | env_var | file
+        access_key_id: { env_var: S3_ACCESS_KEY_ID }
+        secret_access_key: { file: /run/secrets/s3/secret_access_key }
+        session_token: { env_var: S3_SESSION_TOKEN } # optional
 ```

@@ -1258,7 +1258,7 @@ mod tests {
     }
 
     #[cfg(feature = "openai-files")]
-    const FILES_FILTER: &str = "- filter: openai_files\n  catalog:\n    postgres:\n      database_url: postgres://u:p@127.0.0.1/db\n      tenant_quota_bytes: 1024\n  store:\n    backend: s3\n    cluster: s3\n    bucket: praxis-files\n    prefix: files/\n    region: us-east-1\n    multipart_lifecycle_configured: true\n    credentials:\n      access_key_id: { value: AKIA }\n      secret_access_key: { value: SECRET }\n";
+    const FILES_FILTER: &str = "- filter: openai_files\n  catalog:\n    postgres:\n      database_url: postgres://u:p@127.0.0.1/db\n      tenant_quota_bytes: 1024\n  store:\n    s3:\n      cluster: s3\n      bucket: praxis-files\n      prefix: files/\n      region: us-east-1\n      multipart_lifecycle_configured: true\n      credentials:\n        access_key_id: { value: AKIA }\n        secret_access_key: { value: SECRET }\n";
 
     #[cfg(feature = "openai-files")]
     fn chain(yaml: &str) -> Vec<FilterEntry> {
@@ -1290,7 +1290,7 @@ mod tests {
     #[test]
     fn discovers_files_filter_in_nested_branch_chain() {
         let main = chain(
-            "- filter: iterative_request_router\n  steps:\n    - filters:\n        - filter: openai_files\n          catalog:\n            postgres:\n              database_url: postgres://u:p@127.0.0.1/db\n              tenant_quota_bytes: 1\n          store:\n            backend: s3\n            cluster: s3\n            bucket: praxis-files\n            region: us-east-1\n            multipart_lifecycle_configured: true\n            credentials:\n              access_key_id: { value: AKIA }\n              secret_access_key: { value: SECRET }\n",
+            "- filter: iterative_request_router\n  steps:\n    - filters:\n        - filter: openai_files\n          catalog:\n            postgres:\n              database_url: postgres://u:p@127.0.0.1/db\n              tenant_quota_bytes: 1\n          store:\n            s3:\n              cluster: s3\n              bucket: praxis-files\n              region: us-east-1\n              multipart_lifecycle_configured: true\n              credentials:\n                access_key_id: { value: AKIA }\n                secret_access_key: { value: SECRET }\n",
         );
         let named = chain(FILES_FILTER);
         let chains = HashMap::from([("main", main.as_slice()), ("named", named.as_slice())]);
