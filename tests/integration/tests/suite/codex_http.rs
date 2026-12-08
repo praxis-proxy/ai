@@ -2784,6 +2784,7 @@ pub(super) struct SpawnedCodex {
 }
 
 /// Start Codex with isolated configuration, credentials, input, and workspace.
+#[cfg(all(feature = "store-sqlite", unix))]
 pub(super) fn spawn_codex(codex_bin: &OsStr, options: CodexRunOptions<'_>) -> SpawnedCodex {
     spawn_codex_with_client(codex_bin, options, None)
 }
