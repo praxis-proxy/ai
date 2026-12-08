@@ -15,7 +15,39 @@ use praxis_ai_apis::{
         FileUploadSession, OpenaiFilesFilter,
     },
 };
-use praxis_filter::FilterFactory;
+use praxis_filter::{
+    BodyAccess, BodyRequirement, FilterAction, FilterError, FilterFactory, HttpFilter, HttpFilterContext,
+};
+
+/// Masks a byte in the second chunk when the SDK test enables this policy.
+struct DownloadBodyPolicy;
+
+#[async_trait]
+impl HttpFilter for DownloadBodyPolicy {
+    fn name(&self) -> &'static str {
+        "test_download_body_policy"
+    }
+
+    async fn on_request(&self, _ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+        Ok(FilterAction::Continue)
+    }
+
+    fn response_body_access(&self) -> BodyAccess {
+        BodyAccess::ReadWrite(BodyRequirement::Optional)
+    }
+
+    fn on_response_body(
+        &self,
+        _ctx: &mut HttpFilterContext<'_>,
+        body: &mut Option<Bytes>,
+        _end_of_stream: bool,
+    ) -> Result<FilterAction, FilterError> {
+        if body.as_deref() == Some(b"\xffz") {
+            *body = Some(Bytes::from_static(b"*z"));
+        }
+        Ok(FilterAction::Continue)
+    }
+}
 
 /// Seeded file content and metadata for the SDK fixture.
 struct FixtureFile {
@@ -48,7 +80,7 @@ impl FileService for FixtureFile {
             bytes: 4,
             created_at: 1,
             expires_at: None,
-            filename: "download.bin".to_owned(),
+            filename: "COM¹.report?.bin".to_owned(),
             purpose: FilePurpose::UserData,
         })
     }
@@ -102,6 +134,12 @@ fn main() {
     let _tracing_guard = praxis_ai::init_tracing(&config).unwrap_or_else(|error| praxis_ai::fatal(&error));
     let client = praxis_ai::create_subrequest_client(&config);
     let mut registry = praxis_ai::build_full_registry(&client);
+    registry
+        .register(
+            "test_download_body_policy",
+            FilterFactory::Http(Arc::new(|_| Ok(Box::new(DownloadBodyPolicy)))),
+        )
+        .unwrap_or_else(|error| praxis_ai::fatal(error.as_ref()));
     registry
         .register(
             "openai_files",

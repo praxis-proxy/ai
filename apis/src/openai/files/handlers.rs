@@ -10,8 +10,9 @@ use bytes::Bytes;
 use futures::StreamExt as _;
 use http::{
     HeaderMap, HeaderValue,
-    header::{CACHE_CONTROL, CONTENT_TYPE},
+    header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS},
 };
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use praxis_filter::{FilterError, StreamingResponseBody, StreamingTerminalResponse, TerminalResponse};
 use serde::{Deserialize as _, Serialize};
 use serde_json::{Map, Value};
@@ -21,6 +22,12 @@ use crate::openai::{error::ErrorResponse, query::decode_query_component_strict};
 
 /// Prevent caches from storing tenant-scoped file downloads and download errors.
 const DOWNLOAD_CACHE_CONTROL: &str = "no-store";
+
+/// The RFC 3986 unreserved characters are all valid in an RFC 8187 parameter.
+const FILENAME_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'_').remove(b'~');
+
+/// Bound the download name before percent encoding it into a header.
+const MAX_DOWNLOAD_FILENAME_BYTES: usize = 255;
 
 /// A rejected query parameter.
 #[derive(Debug, Eq, PartialEq)]
@@ -154,15 +161,79 @@ pub(super) fn json_response<T: Serialize>(status: u16, body: &T) -> Result<Termi
 }
 
 /// Stream raw bytes from the store and keep the tenant's file out of shared caches.
-pub(super) fn content_response(download: FileDownload) -> StreamingTerminalResponse {
+pub(super) fn content_response(download: FileDownload) -> Result<StreamingTerminalResponse, FilterError> {
     let mut headers = HeaderMap::new();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static(BINARY_CONTENT_TYPE));
     headers.insert(CACHE_CONTROL, HeaderValue::from_static(DOWNLOAD_CACHE_CONTROL));
+    headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers.insert(CONTENT_DISPOSITION, attachment_disposition(&download.info.filename)?);
     let body = DownloadBody {
         content: Some(download.content),
         remaining: download.info.bytes,
     };
-    StreamingTerminalResponse::new(200, Box::new(body)).with_headers(headers)
+    Ok(StreamingTerminalResponse::new(200, Box::new(body)).with_headers(headers))
+}
+
+/// Build an attachment name from the catalog's last path component.
+fn attachment_disposition(filename: &str) -> Result<HeaderValue, FilterError> {
+    let basename = filename.rsplit(['/', '\\']).next().unwrap_or_default();
+    let mut clean = String::new();
+    for ch in basename
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .skip_while(|ch| ch.is_whitespace())
+    {
+        if clean.len() + ch.len_utf8() > MAX_DOWNLOAD_FILENAME_BYTES {
+            break;
+        }
+        clean.push(match ch {
+            '"' | '*' | ':' | '<' | '>' | '?' | '|' => '_',
+            _ => ch,
+        });
+    }
+    clean.truncate(clean.trim_end_matches(|ch: char| ch == '.' || ch.is_whitespace()).len());
+    if is_windows_device_name(&clean) {
+        // Device names begin with an ASCII letter. Replacing it preserves the extension and byte limit.
+        clean.replace_range(..1, "_");
+    }
+    let filename = if clean.is_empty() { "download" } else { clean.as_str() };
+
+    // Legacy clients get a quoted ASCII fallback without escapes. Clients
+    // that support filename* get the cleaned name with its Unicode intact.
+    let fallback: String = filename
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, ' ' | '-' | '.' | '_') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let encoded = utf8_percent_encode(filename, FILENAME_ENCODE_SET);
+    HeaderValue::try_from(format!(
+        "attachment; filename=\"{fallback}\"; filename*=UTF-8''{encoded}"
+    ))
+    .map_err(|error| FilterError::from(format!("openai_files: invalid attachment disposition: {error}")))
+}
+
+/// Check for a Windows device name, including legacy forms with extensions.
+fn is_windows_device_name(filename: &str) -> bool {
+    let stem = filename.split('.').next().unwrap_or_default().trim_end_matches(' ');
+    if ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"]
+        .iter()
+        .any(|name| stem.eq_ignore_ascii_case(name))
+    {
+        return true;
+    }
+    let Some((prefix, suffix)) = stem.split_at_checked(3) else {
+        return false;
+    };
+    (prefix.eq_ignore_ascii_case("COM") || prefix.eq_ignore_ascii_case("LPT"))
+        && matches!(
+            suffix,
+            "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+        )
 }
 
 /// Render a download failure and prevent caches from reusing a tenant-scoped 404.
@@ -231,6 +302,45 @@ mod tests {
 
     fn body(response: &TerminalResponse) -> Value {
         serde_json::from_slice(response.body.as_ref().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn attachment_disposition_encodes_catalog_filenames() {
+        for (filename, fallback, encoded) in [
+            ("../private/report.txt", "report.txt", "report.txt"),
+            (r"C:\private\report.txt", "report.txt", "report.txt"),
+            ("C:report.txt", "C_report.txt", "C_report.txt"),
+            ("a\"b';%.txt", "a_b___.txt", "a_b%27%3B%25.txt"),
+            (r#"a"*:<>?|z.txt"#, "a_______z.txt", "a_______z.txt"),
+            ("nUl .txt", "_Ul .txt", "_Ul%20.txt"),
+            ("PRN", "_RN", "_RN"),
+            ("CoM¹.txt", "_oM_.txt", "_oM%C2%B9.txt"),
+            ("LPT9.tar.gz", "_PT9.tar.gz", "_PT9.tar.gz"),
+            ("ConOut$.txt", "_onOut_.txt", "_onOut%24.txt"),
+            ("COM10.txt", "COM10.txt", "COM10.txt"),
+            (" \r\nreport\0\t\x1f\x7f\u{85}.txt ", "report.txt", "report.txt"),
+            ("café 雪.txt", "caf_ _.txt", "caf%C3%A9%20%E9%9B%AA.txt"),
+            ("folder/..", "download", "download"),
+            ("folder/", "download", "download"),
+        ] {
+            let disposition = attachment_disposition(filename).unwrap();
+            assert_eq!(
+                disposition,
+                format!("attachment; filename=\"{fallback}\"; filename*=UTF-8''{encoded}"),
+                "{filename:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn attachment_disposition_bounds_filename_at_a_utf8_boundary() {
+        let filename = "é".repeat(128);
+        let fallback = "_".repeat(127);
+        let encoded = "%C3%A9".repeat(127);
+        assert_eq!(
+            attachment_disposition(&filename).unwrap(),
+            format!("attachment; filename=\"{fallback}\"; filename*=UTF-8''{encoded}")
+        );
     }
 
     #[tokio::test]

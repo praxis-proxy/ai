@@ -7,7 +7,7 @@ Serves Files metadata, downloads, and deletion for the caller's tenant.
 
 ## Configuration Notes
 
-`GET /v1/files`, `GET /v1/files/{file_id}` and `DELETE /v1/files/{file_id}` use the file catalog. `GET /v1/files/{file_id}/content` streams the file as `application/octet-stream` from the byte store after a catalog lookup. Upload requests continue down the pipeline.
+`GET /v1/files`, `GET /v1/files/{file_id}` and `DELETE /v1/files/{file_id}` use the file catalog. `GET /v1/files/{file_id}/content` streams the file as `application/octet-stream` from the byte store after a catalog lookup, with `X-Content-Type-Options: nosniff` and `Content-Disposition: attachment` using a sanitized catalog filename. Upload requests continue down the pipeline.
 
 To support transfers up to the Files maximum, set the top-level `body_limits.max_response_bytes` to at least the maximum file size. Set `body_limits.max_request_bytes` high enough for the full multipart upload, including the file, form fields, and multipart overhead. Both limits default to 10 MiB. If a stored file exceeds the response limit, its download can be cut off after it starts. See [Praxis body limits](https://praxis.fast/praxis/v0.8.0/operating/configuration/#payload-size-limits).
 

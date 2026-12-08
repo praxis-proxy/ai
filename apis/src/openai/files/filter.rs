@@ -30,8 +30,9 @@ use crate::{
 ///
 /// `GET /v1/files`, `GET /v1/files/{file_id}` and `DELETE /v1/files/{file_id}`
 /// use the file catalog. `GET /v1/files/{file_id}/content` streams the file
-/// as `application/octet-stream` from the byte store after a catalog lookup.
-/// Upload requests continue down the pipeline.
+/// as `application/octet-stream` from the byte store after a catalog lookup,
+/// with `X-Content-Type-Options: nosniff` and `Content-Disposition: attachment`
+/// using a sanitized catalog filename. Upload requests continue down the pipeline.
 ///
 /// To support transfers up to the Files maximum, set the top-level
 /// `body_limits.max_response_bytes` to at least the maximum file size. Set
@@ -188,7 +189,7 @@ async fn download(service: &dyn FileService, owner: &StateOwner, id: &str) -> Re
         Ok(download) => {
             debug!(operation = "downloadFile", status = 200_u16, "files request served");
             Ok(FilterAction::StreamingTerminalResponse(Box::new(
-                handlers::content_response(download),
+                handlers::content_response(download)?,
             )))
         },
         Err(error) => {

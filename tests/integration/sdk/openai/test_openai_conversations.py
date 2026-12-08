@@ -634,7 +634,7 @@ def _wait_for_proxy(
 
 @pytest.fixture
 def files_download_client(tmp_path):
-    """Start the Files example proxy with a controllable read failure."""
+    """Start the Files example proxy with response policies and a controllable read failure."""
     binary = os.environ.get(
         "PRAXIS_FILES_TEST_BIN", "target/debug/examples/files_download_proxy"
     )
@@ -645,8 +645,32 @@ def files_download_client(tmp_path):
 
     port = _free_port()
     example = Path("examples/configs/openai/files/download.yaml").read_text()
+    access_log = tmp_path / "files-access.jsonl"
+    policies = f"""\
+      - filter: access_log
+        fields: [method, path, status, response_body_bytes]
+        sink:
+          type: file
+          path: {json.dumps(str(access_log))}
+      - filter: headers
+        response_conditions:
+          - when:
+              headers_present: [content-disposition]
+        response_set:
+          - name: x-test-download-policy
+            value: applied
+      - filter: test_download_body_policy
+        conditions:
+          - when:
+              headers:
+                x-test-mask-download: "true"
+"""
     config_path = tmp_path / "download.yaml"
-    config_path.write_text(example.replace("127.0.0.1:8080", f"127.0.0.1:{port}"))
+    config_path.write_text(
+        example.replace("127.0.0.1:8080", f"127.0.0.1:{port}").replace(
+            "      - filter: openai_files\n", policies + "      - filter: openai_files\n"
+        )
+    )
     fail_read_signal = tmp_path / "fail-read"
     with subprocess.Popen(
         [binary, str(config_path), str(fail_read_signal)],
@@ -663,20 +687,24 @@ def files_download_client(tmp_path):
                 max_retries=0,
                 timeout=10.0,
             ) as client:
-                yield client, fail_read_signal
+                yield client, fail_read_signal, access_log
         finally:
             proc.kill()
 
 
 def test_files_download_streams_binary_for_the_authorized_tenant(files_download_client):
     """Exercise the example's Files filter through the OpenAI streaming client."""
-    client, _ = files_download_client
+    client, _, _ = files_download_client
     headers = {"Authorization": openai.Omit()}
     with client.files.with_streaming_response.content(
         "file-download", extra_headers=headers
     ) as response:
         assert response.headers["content-type"] == "application/octet-stream"
         assert response.headers["cache-control"] == "no-store"
+        assert response.headers["x-content-type-options"] == "nosniff"
+        assert response.headers["content-disposition"] == (
+            "attachment; filename=\"_OM_.report_.bin\"; filename*=UTF-8''_OM%C2%B9.report_.bin"
+        )
         assert b"".join(response.iter_bytes()) == b"a\x00\xffz"
     with pytest.raises(NotFoundError) as foreign:
         client.files.content(
@@ -692,10 +720,37 @@ def test_files_download_streams_binary_for_the_authorized_tenant(files_download_
     assert "authorization" not in foreign.value.response.request.headers
     assert foreign.value.response.headers.get("cache-control") == "no-store"
     assert missing.value.response.headers.get("cache-control") == "no-store"
+    assert "content-disposition" not in missing.value.response.headers
+    assert "x-content-type-options" not in missing.value.response.headers
+
+
+def test_files_download_applies_response_policies_and_logs_access(files_download_client):
+    client, _, access_log = files_download_client
+    with client.files.with_streaming_response.content(
+        "file-download",
+        extra_headers={"Authorization": openai.Omit(), "x-test-mask-download": "true"},
+    ) as response:
+        assert response.headers["x-test-download-policy"] == "applied"
+        assert b"".join(response.iter_bytes()) == b"a\x00*z"
+
+    # The access log sink writes asynchronously after the streamed reply.
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        record, newline, _ = access_log.read_text().partition("\n")
+        if newline:
+            break
+        time.sleep(0.01)
+    else:
+        pytest.fail("no access log record for the streamed download")
+    entry = json.loads(record)
+    assert entry["method"] == "GET"
+    assert entry["path"] == "/v1/files/file-download/content"
+    assert entry["status"] == "200"
+    assert entry["response_body_bytes"] == "4"
 
 
 def test_files_download_delivers_first_chunk_before_read_failure(files_download_client):
-    client, fail_read_signal = files_download_client
+    client, fail_read_signal, _ = files_download_client
     with client.files.with_streaming_response.content(
         "file-download-fails", extra_headers={"Authorization": openai.Omit()}
     ) as response:
