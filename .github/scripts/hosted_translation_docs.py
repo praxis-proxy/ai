@@ -72,13 +72,20 @@ message and the tenant's upstream bearer token. Retry behavior is unqualified.
 
 ## OpenAI Responses to Chat Completions
 
+The [gateway access test](../../tests/integration/sdk/openai/test_cloud_gateway_access.py)
+runs the translation fixture with two tenant listeners and controlled Chat backends.
+It checks that rejected requests reach neither backend and that each admitted
+request carries the translated message and only its tenant's bearer credential.
+
 A separate job builds with `--features openai-responses` and uses the
 [Responses translation fixture](../../tests/integration/fixtures/openai/responses-to-chat-live.yaml).
 It runs the Responses completion and streaming cases from the
 [OpenAI SDK suite](../../tests/integration/sdk/openai/test_openai_chat_completions_live.py).
 Praxis injects the provider key and translates requests to official OpenAI
 Chat Completions. The checks cover completed text and usage, streaming text
-the terminal completion event, and stateless tool-result continuation, with `store: false`. The
+the terminal completion event, and stateless tool-result continuation, with `store: false`.
+For a buffered unknown-model request, the SDK receives HTTP 404 with the translated
+Responses error code `invalid_prompt` and the model name in the message. The
 `hosted-responses-to-chat-results` artifact contains JUnit results and gateway logs.
 
 ## OpenAI Chat Completions to Anthropic Messages
