@@ -60,7 +60,7 @@ Anthropic evidence.
 | Neither token field | `max_tokens: 4096` | Uses this translator's compatibility default. |
 | Both token fields | `max_tokens` | `max_completion_tokens` wins, including when the values differ. This precedence is explicit and covered by tests. |
 | `user` | omitted | Accepted only as a string, then discarded. User identity is not forwarded. |
-| `n` | omitted | Accepted only as a positive integer, then discarded. This does not request multiple completions. |
+| `n` | omitted | The default and `n: 1` return one choice. Larger positive integers receive HTTP 400 unless the operator enables `allow_lossy_features: [multiple_choices]`, which returns one choice. |
 | `seed` | omitted | Accepted only as an integer, then discarded. This does not make generation deterministic. |
 | `parallel_tool_calls` | omitted | Accepted only as a boolean, then discarded. It does not constrain provider tool scheduling. |
 | Text content | Anthropic text block | Preserved in order. |
