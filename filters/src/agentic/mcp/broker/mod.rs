@@ -356,7 +356,7 @@ impl McpBrokerFilter {
                 };
                 let (pipeline, clusters) = bind_backend_chain(BACKEND_CHAIN_NAME, &servers_cfg, filters, binding)?;
                 let client = Arc::new(FilteredMcpBackendClient::new(
-                    Arc::new(pipeline),
+                    pipeline,
                     clusters,
                     settings.max_response_bytes,
                     settings.handshake_timeout,
@@ -383,7 +383,7 @@ impl McpBrokerFilter {
                         let (pipeline, clusters) =
                             bind_backend_chain(DISCOVERY_CHAIN_NAME, &servers_cfg, discovery_filters, binding)?;
                         Arc::new(FilteredMcpBackendClient::new(
-                            Arc::new(pipeline),
+                            pipeline,
                             clusters,
                             stateless.max_response_bytes,
                             settings.timeout,
@@ -1578,7 +1578,7 @@ fn bind_backend_chain(
     servers: &[McpServerConfig],
     outbound_filters: Vec<FilterEntry>,
     binding: &ChainBindingContext<'_>,
-) -> Result<(praxis_filter::FilterPipeline, BackendClusters), FilterError> {
+) -> Result<(Arc<praxis_filter::FilterPipeline>, BackendClusters), FilterError> {
     if servers.is_empty() {
         return Err("mcp: backend_sessions requires at least one server".into());
     }
@@ -1602,7 +1602,7 @@ fn bind_backend_chain(
             filters: outbound_filters,
         })
         .map_err(|e| FilterError::from(format!("mcp: {name} chain failed to bind: {e}")))?;
-    Ok((pipeline, clusters))
+    Ok((Arc::new(pipeline), clusters))
 }
 
 /// Sub-request nesting depth, preferring IRR-owned state over the framework

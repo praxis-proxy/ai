@@ -63,6 +63,7 @@ def capture_upstream(responses=None):
 def tenant_config(provider, tenant, port, backend_port, tmp_path):
     standard_embeddings = provider == "standard-embeddings"
     fixture_names = {
+        "responses-to-chat": "openai/responses-to-chat-live.yaml",
         "messages-to-openai": "anthropic/messages-to-openai-live.yaml",
         "bedrock": "bedrock/runtime-chat-live.yaml",
         "chat-to-anthropic": "anthropic/chat-to-anthropic-live.yaml",
@@ -88,6 +89,10 @@ def tenant_config(provider, tenant, port, backend_port, tmp_path):
         "strip_authorization": True,
         "credentials": [{"username": tenant, "password": "fixture"}],
     })
+    if provider == "responses-to-chat":
+        router = next(item for item in filters if item["filter"] == "iterative_request_router")
+        step, = router["steps"]
+        filters = step["filters"]
     by_name = {item["filter"]: item for item in filters}
     balancer = by_name["load_balancer"]
     cluster, = balancer["clusters"]
@@ -135,6 +140,11 @@ def assert_bedrock_signature(tenant, path, headers, body):
 
 
 @pytest.mark.parametrize(("provider", "path", "upstream_path"), [
+    pytest.param(
+        "responses-to-chat", "/v1/responses", "/v1/chat/completions", id="responses-to-chat",
+        marks=pytest.mark.skipif(os.getenv("PRAXIS_TEST_RESPONSES_ONLY") != "1",
+                                 reason="requires a Responses-enabled binary"),
+    ),
     ("azure", "/v1/chat/completions", "/openai/deployments/fixture-model/chat/completions"),
     ("vertex", "/v1/chat/completions",
      "/v1/projects/fixture-project/locations/global/publishers/google/models/fixture-model:generateContent"),
@@ -175,13 +185,15 @@ def test_cloud_route_tenant_admission(tmp_path, monkeypatch, provider, path, ups
         stack.callback(gateway.terminate)
         client = stack.enter_context(httpx.Client(timeout=10, trust_env=False))
         body = {"model": "fixture-model"}
-        if provider.endswith("embeddings"):
+        if provider == "responses-to-chat":
+            body.update(input="hello", store=False)
+        elif provider.endswith("embeddings"):
             body["input"] = ["hello"]
         else:
             body["messages"] = [{"role": "user", "content": "hello"}]
 
         headers = {"api-key": "caller-key"}
-        if provider == "bedrock":
+        if provider in {"bedrock", "responses-to-chat"}:
             headers = {}
         elif provider == "chat-to-anthropic":
             headers = {"x-api-key": "caller-key"}
@@ -201,7 +213,13 @@ def test_cloud_route_tenant_admission(tmp_path, monkeypatch, provider, path, ups
             assert response.status_code == 429
             (target, upstream_headers, upstream_body), = captured
             assert urlsplit(target).path == upstream_path
-            if provider == "bedrock":
+            if provider == "responses-to-chat":
+                assert upstream_headers.get_all("Authorization") == [f"Bearer upstream-{tenant}"]
+                translated = json.loads(upstream_body)
+                assert translated["model"] == body["model"]
+                assert translated["messages"] == [{"role": "user", "content": body["input"]}]
+                assert "input" not in translated
+            elif provider == "bedrock":
                 assert json.loads(upstream_body) == body
                 assert_bedrock_signature(tenant, target, upstream_headers, upstream_body)
             elif provider == "chat-to-anthropic":
