@@ -5163,7 +5163,13 @@ async fn init_store_and_seed_owner_object(id: &str, owner: crate::StateOwner, st
         owner,
         created_at: 1000,
         model: "gpt-4.1".to_owned(),
-        response_object: json!({"id": id, "object": "response", "background": true, "status": status}),
+        response_object: json!({
+            "id": id,
+            "object": "response",
+            "background": true,
+            "status": status,
+            "_praxis_provenance": "gateway_managed",
+        }),
         input: json!([]),
         messages: json!([{"role": "user", "content": "hello"}]),
     };
@@ -5197,6 +5203,10 @@ async fn cancel_queued_transitions_to_cancelled() {
         .expect("body should be valid JSON");
     assert_eq!(body["status"], "cancelled", "body should report the cancelled status");
     assert_eq!(body["id"], "resp_cq", "body should be the stored response object");
+    assert!(
+        body.get("_praxis_provenance").is_none(),
+        "gateway-private provenance key must be stripped from cancel response"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5259,6 +5269,82 @@ async fn cancel_of_a_foreground_response_is_rejected_without_changing_the_record
     assert_eq!(
         reloaded.response_object["status"], "queued",
         "a rejected foreground cancel must not modify the stored response"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_provider_owned_background_response_is_rejected() {
+    let (registry, store) = empty_registry().await;
+    let owner = crate::test_utils::test_owner("default");
+    let record = ResponseRecord {
+        id: "resp_provider".to_owned(),
+        owner: owner.clone(),
+        created_at: 1000,
+        model: "gpt-4.1".to_owned(),
+        response_object: json!({
+            "id": "resp_provider",
+            "object": "response",
+            "background": true,
+            "status": "queued",
+            "_praxis_provenance": "provider_owned",
+        }),
+        input: json!([]),
+        messages: json!([{"role": "user", "content": "hello"}]),
+    };
+    store.upsert_response(&record).await.expect("seed should succeed");
+
+    let rejection = run_cancel(&registry, "resp_provider").await;
+    assert_eq!(
+        rejection.status, 400,
+        "a provider-owned background response cannot be cancelled locally"
+    );
+
+    let body: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().expect("body should be present"))
+        .expect("body should be valid JSON");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("provider-owned")),
+        "error message should explain the rejection, got: {}",
+        body["error"]["message"]
+    );
+
+    let scoped = registry.get_scoped("default", &owner).expect("store should resolve");
+    let reloaded = scoped
+        .get_response("resp_provider")
+        .await
+        .expect("record should still exist")
+        .expect("record should still exist");
+    assert_eq!(
+        reloaded.response_object["status"], "queued",
+        "a rejected provider-owned cancel must not modify the stored response"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_legacy_record_without_provenance_is_rejected() {
+    let (registry, store) = empty_registry().await;
+    let owner = crate::test_utils::test_owner("default");
+    let record = ResponseRecord {
+        id: "resp_legacy".to_owned(),
+        owner: owner.clone(),
+        created_at: 1000,
+        model: "gpt-4.1".to_owned(),
+        response_object: json!({
+            "id": "resp_legacy",
+            "object": "response",
+            "background": true,
+            "status": "queued",
+        }),
+        input: json!([]),
+        messages: json!([{"role": "user", "content": "hello"}]),
+    };
+    store.upsert_response(&record).await.expect("seed should succeed");
+
+    let rejection = run_cancel(&registry, "resp_legacy").await;
+    assert_eq!(
+        rejection.status, 400,
+        "a legacy record without provenance should be treated as provider-owned"
     );
 }
 
@@ -5373,10 +5459,11 @@ async fn cancel_accepts_trailing_slash() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cancel_after_a_completion_won_the_claim_reports_the_terminal_status() {
-    // A worker completes the response between this handler's read and its
-    // compare-and-set claim: the claim mismatches, the record is re-read, and
-    // the terminal status is reported instead of a silent overwrite.
+async fn cancel_reads_a_completed_record_and_reports_terminal_status() {
+    // The record is already completed before cancel reads it, so the first
+    // read observes the terminal status and rejects without reaching CAS.
+    // The CAS retry path is covered by
+    // `cancel_cas_mismatch_then_completion_reports_terminal_status`.
     let registry = init_store_and_seed_status("resp_race", "default", "in_progress").await;
     let owner = crate::test_utils::test_owner("default");
     let scoped = registry.get_scoped("default", &owner).expect("store should resolve");
@@ -5426,7 +5513,7 @@ fn init_cas_racing_registry(id: &str, cas_behavior: RecordingCasBehavior) -> Res
                 owner,
                 created_at: 1000,
                 model: "gpt-4.1".to_owned(),
-                response_object: json!({"id": id, "object": "response", "background": true, "status": "in_progress"}),
+                response_object: json!({"id": id, "object": "response", "background": true, "status": "in_progress", "_praxis_provenance": "gateway_managed"}),
                 input: json!([]),
                 messages: json!([{"role": "user", "content": "hello"}]),
             },
@@ -5508,6 +5595,7 @@ async fn cancel_strips_citation_files_from_success_response() {
                     "object": "response",
                     "background": true,
                     "status": "in_progress",
+                    "_praxis_provenance": "gateway_managed",
                     STORED_CITATION_FILES_KEY: {"file-abc": "content.txt"}
                 }),
                 input: json!([]),
@@ -5528,6 +5616,10 @@ async fn cancel_strips_citation_files_from_success_response() {
     assert!(
         body.get(STORED_CITATION_FILES_KEY).is_none(),
         "the gateway-private citation map must be stripped from the client response"
+    );
+    assert!(
+        body.get("_praxis_provenance").is_none(),
+        "the gateway-private provenance key must be stripped from the client response"
     );
     assert_eq!(body["status"], "cancelled", "status should be cancelled");
 }

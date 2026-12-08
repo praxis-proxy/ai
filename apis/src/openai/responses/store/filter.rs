@@ -95,6 +95,20 @@ use crate::{
 /// the memory a replay holds at once; the whole log is never loaded.
 pub(crate) const REPLAY_PAGE_LIMIT: u32 = 256;
 
+/// Gateway-private JSON key recording which pipeline persisted the record.
+///
+/// `"gateway_managed"` — the managed request processor ran; cancellation is
+/// handled locally by the store.
+/// `"provider_owned"` — the create was forwarded to a provider-owned backend;
+/// the proxy cannot stop the provider's job, so local cancel is rejected.
+const STORED_PROVENANCE_KEY: &str = "_praxis_provenance";
+
+/// Provenance value for records persisted through the gateway-managed pipeline.
+const PROVENANCE_GATEWAY_MANAGED: &str = "gateway_managed";
+
+/// Provenance value for records persisted through a provider-owned pipeline.
+const PROVENANCE_PROVIDER_OWNED: &str = "provider_owned";
+
 /// How many times a cancel re-reads a record whose status changed between the
 /// read and its compare-and-set claim. Each retry costs one store read, and a
 /// record losing every race is being written at least as fast as this handler
@@ -220,10 +234,11 @@ impl ResponseStoreFilter {
     /// for every other request.
     ///
     /// This is the **store half** of the cancel contract: it transitions a
-    /// locally persisted record. Provider-forwarded background responses are
-    /// not yet supported (creates reject `background: true`), so the handler
-    /// never races a real provider job. When the runtime half lands, it must
-    /// use a status-guarded write to avoid overwriting `cancelled`.
+    /// locally persisted gateway-managed record. Provider-owned background
+    /// records (forwarded creates where the provider returned `queued`) are
+    /// rejected — the proxy cannot stop the provider's job. When the
+    /// gateway-owned runtime half lands, it must use a status-guarded write
+    /// to avoid overwriting `cancelled`.
     async fn try_handle_cancel(&self, ctx: &HttpFilterContext<'_>) -> Result<Option<FilterAction>, FilterError> {
         if ctx.request.method != http::Method::POST {
             return Ok(None);
@@ -554,6 +569,7 @@ fn build_streaming_record(
         &state.citation_files,
         &state.restored_citation_file_ids,
     );
+    inject_provenance(&mut response_object, is_gateway_managed_pipeline(ctx));
     // The durable record owns independent JSON. Materialize shared values only
     // at this persistence boundary, not while reading or projecting history.
     let state_messages = (state.captures_persistence_history() && !state.persisted_messages.is_empty())
@@ -586,6 +602,7 @@ fn build_buffered_record(
     if let Some(state) = state {
         persist_citation_files(&mut json, &state.citation_files, &state.restored_citation_file_ids);
     }
+    inject_provenance(&mut json, is_gateway_managed_pipeline(ctx));
     // The durable record owns independent JSON. Materialize shared values only
     // at this persistence boundary, not while reading or projecting history.
     let state_messages = state
@@ -830,6 +847,20 @@ fn is_background_record(response_object: &Value) -> bool {
         .unwrap_or(false)
 }
 
+/// Whether a stored response was persisted through a provider-owned pipeline.
+///
+/// Provider-owned records carry `_praxis_provenance: "provider_owned"`.
+/// Records without provenance (persisted before this field existed) are
+/// treated as provider-owned when they carry `background: true`, since
+/// the gateway-managed processor rejected background creates before
+/// provenance tracking was added.
+fn is_provider_owned_record(response_object: &Value) -> bool {
+    match response_object.get(STORED_PROVENANCE_KEY).and_then(Value::as_str) {
+        Some(p) => p == PROVENANCE_PROVIDER_OWNED,
+        None => true,
+    }
+}
+
 /// One cancel attempt: read the record, then act on its status.
 ///
 /// Returns `None` when the compare-and-set claim lost a race and the caller
@@ -840,16 +871,35 @@ async fn try_cancel_once(store: &OwnerScopedResponseStore, id: &str) -> Option<F
         Err(action) => return Some(action),
     };
 
-    let Some(status) = record.response_object.get("status").and_then(Value::as_str) else {
+    let Some(status) = record
+        .response_object
+        .get("status")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+    else {
         warn!(id, "stored response has no status field");
         return Some(FilterAction::Reject(reject_store_error()));
     };
 
+    dispatch_cancel(store, id, &status, record).await
+}
+
+/// Route a cancel to the appropriate handler based on record status and provenance.
+async fn dispatch_cancel(
+    store: &OwnerScopedResponseStore,
+    id: &str,
+    status: &str,
+    record: ResponseRecord,
+) -> Option<FilterAction> {
     match (status, is_background_record(&record.response_object)) {
+        ("queued" | "in_progress", true) if is_provider_owned_record(&record.response_object) => {
+            debug!(id, "cancel rejected for a provider-owned background response");
+            Some(FilterAction::Reject(cancel_provider_owned_rejection(id)))
+        },
         ("queued" | "in_progress", true) => try_claim_cancelled(store, id, record).await,
         ("cancelled", _) => {
             debug!(id, "cancel is idempotent for an already-cancelled response");
-            Some(cancel_success_rejection(&record.response_object))
+            Some(cancel_success_rejection(record.response_object))
         },
         (other, _) => {
             debug!(
@@ -906,16 +956,12 @@ async fn try_claim_cancelled(
             .compare_and_swap_response_object(id, &record.response_object, &cancelled)
             .await,
         id,
-        &cancelled,
+        cancelled,
     )
 }
 
 /// Translate a compare-and-set outcome into a cancel filter action.
-fn map_cas_outcome(
-    result: Result<ResponseCasOutcome, StoreError>,
-    id: &str,
-    cancelled: &Value,
-) -> Option<FilterAction> {
+fn map_cas_outcome(result: Result<ResponseCasOutcome, StoreError>, id: &str, cancelled: Value) -> Option<FilterAction> {
     match result {
         Ok(ResponseCasOutcome::Applied) => {
             debug!(id, "response cancelled");
@@ -935,12 +981,13 @@ fn map_cas_outcome(
 
 /// Build the 200 rejection returning a stored response for the cancel endpoint.
 ///
-/// Strips gateway-private keys (citation file map) so the response matches
-/// what `GET /v1/responses/{id}` returns.
-fn cancel_success_rejection(object: &Value) -> FilterAction {
-    let mut stripped = object.clone();
-    strip_stored_citation_files(&mut stripped);
-    match serde_json::to_vec(&stripped) {
+/// Strips gateway-private keys (citation file map, provenance) so the
+/// response matches what `GET /v1/responses/{id}` returns. Takes ownership
+/// to avoid a redundant clone when the caller already holds an owned value.
+fn cancel_success_rejection(mut object: Value) -> FilterAction {
+    strip_stored_citation_files(&mut object);
+    strip_stored_provenance(&mut object);
+    match serde_json::to_vec(&object) {
         Ok(body) => FilterAction::Reject(
             Rejection::status(200)
                 .with_header("content-type", "application/json")
@@ -962,6 +1009,49 @@ fn cancel_terminal_rejection(id: &str, status: &str) -> Rejection {
         "invalid_request_error",
         &format!("Cannot cancel a response with status of '{status}'. (response id: '{id}')"),
     )
+}
+
+/// Build the 400 rejection for cancelling a provider-owned background response.
+fn cancel_provider_owned_rejection(id: &str) -> Rejection {
+    responses_error_rejection(
+        400,
+        "invalid_request_error",
+        &format!(
+            "Cannot cancel a provider-owned background response locally; \
+             ask your administrator to cancel the response at the provider. \
+             (response id: '{id}')"
+        ),
+    )
+}
+
+/// Inject pipeline provenance into a response object before persistence.
+///
+/// Only background records carry provenance: the cancel handler checks it to
+/// distinguish gateway-managed from provider-owned jobs, and foreground
+/// records never reach that path.
+fn inject_provenance(response_object: &mut Value, gateway_managed: bool) {
+    let is_background = response_object
+        .get("background")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !is_background {
+        return;
+    }
+    if let Some(object) = response_object.as_object_mut() {
+        let provenance = if gateway_managed {
+            PROVENANCE_GATEWAY_MANAGED
+        } else {
+            PROVENANCE_PROVIDER_OWNED
+        };
+        object.insert(STORED_PROVENANCE_KEY.to_owned(), Value::String(provenance.to_owned()));
+    }
+}
+
+/// Remove the private provenance key before a stored response reaches a client.
+fn strip_stored_provenance(response_object: &mut Value) {
+    if let Some(object) = response_object.as_object_mut() {
+        object.remove(STORED_PROVENANCE_KEY);
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -1029,6 +1119,15 @@ fn is_non_post_request(ctx: &HttpFilterContext<'_>) -> bool {
         trace!(method = %ctx.request.method, "skipping non-POST request");
     }
     skip
+}
+
+/// Whether the managed request processor ran for this request.
+///
+/// The managed processor generates `responses.response_id`; the standalone
+/// classifier does not set this key. Presence distinguishes gateway-managed
+/// from provider-owned pipelines at persist time.
+fn is_gateway_managed_pipeline(ctx: &HttpFilterContext<'_>) -> bool {
+    ctx.filter_metadata.contains_key("responses.response_id")
 }
 
 /// Return whether the request is not a Responses API request.
@@ -1554,6 +1653,7 @@ impl ResponseStoreFilter {
         match store.get_response(id).await {
             Ok(Some(mut record)) => {
                 strip_stored_citation_files(&mut record.response_object);
+                strip_stored_provenance(&mut record.response_object);
                 let body = serde_json::to_vec(&record.response_object).unwrap_or_default();
                 FilterAction::Reject(
                     Rejection::status(200)
