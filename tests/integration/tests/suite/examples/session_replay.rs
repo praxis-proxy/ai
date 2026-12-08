@@ -7,11 +7,17 @@ use std::collections::HashMap;
 
 use praxis_test_utils::{
     Backend, SessionReplay, StatefulCapturingBackend, TempSqlite, example_config_path, free_port, http_send, json_post,
-    parse_body, parse_status, patch_yaml, start_capturing_backend, start_echo_backend, start_proxy,
+    parse_body, parse_status, resolve_example_config_paths, start_capturing_backend, start_echo_backend, start_proxy,
 };
 use serde_json::json;
 
 use super::load_example_config;
+
+/// [`praxis_test_utils::patch_yaml`] with the example's repository-relative
+/// `config_path` entries (the `policy` document) made absolute.
+fn patch_yaml(yaml: &str, listener_port: u16, port_map: &HashMap<&str, u16>) -> String {
+    praxis_test_utils::patch_yaml(&resolve_example_config_paths(yaml), listener_port, port_map)
+}
 
 // -----------------------------------------------------------------------------
 // Tests

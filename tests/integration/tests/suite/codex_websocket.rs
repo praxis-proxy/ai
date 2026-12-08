@@ -22,7 +22,7 @@ use std::{collections::HashMap, ffi::OsStr, process::Stdio, time::Duration};
 
 use praxis_test_utils::{
     CapturedWsMessage, TempSqlite, WsBackendEvent, WsServerAction, capture_child_output,
-    configure_isolated_process_group, example_config_path, free_port, patch_yaml, start_proxy,
+    configure_isolated_process_group, example_config_path, free_port, resolve_example_config_paths, start_proxy,
     start_scripted_websocket_backend_turns,
 };
 use serde::Deserialize;
@@ -362,4 +362,10 @@ fn assert_codex_jsonl(stdout: &str) {
         "Codex should complete an agent message whose exact text is PONG"
     );
     assert!(saw_completed_turn, "Codex should report a completed turn");
+}
+
+/// [`praxis_test_utils::patch_yaml`] with the example's repository-relative
+/// `config_path` entries (the `policy` document) made absolute.
+fn patch_yaml(yaml: &str, listener_port: u16, port_map: &HashMap<&str, u16>) -> String {
+    praxis_test_utils::patch_yaml(&resolve_example_config_paths(yaml), listener_port, port_map)
 }
