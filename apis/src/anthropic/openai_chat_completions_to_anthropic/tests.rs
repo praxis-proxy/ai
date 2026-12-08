@@ -30,7 +30,7 @@ const INPUT: &str = r#"{
 
 #[test]
 fn converts_legacy_request_direction_and_binds_target_model() {
-    let (bytes, profile) = translate_request(INPUT.as_bytes(), "claude-test").unwrap();
+    let (bytes, profile) = translate_request(INPUT.as_bytes(), "claude-test", &[]).unwrap();
     let translated: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(translated["model"], "claude-test");
     assert_eq!(translated["max_tokens"], 90);
@@ -55,7 +55,8 @@ fn supported_sampling_values_are_preserved() {
         for value in [json!(0), json!(1), json!(0.5)] {
             let mut input = json!({"model":"m","messages":[{"role":"user","content":"hi"}]});
             input[field] = value.clone();
-            let (translated, _) = translate_request(&serde_json::to_vec(&input).unwrap(), "provider-model").unwrap();
+            let (translated, _) =
+                translate_request(&serde_json::to_vec(&input).unwrap(), "provider-model", &[]).unwrap();
             let body: Value = serde_json::from_slice(&translated).unwrap();
             assert_eq!(body[field], value, "sampling values must reach the provider unchanged");
         }
@@ -101,7 +102,7 @@ fn rejects_unmapped_fields() {
         let mut input = json!({"model":"m","messages":[{"role":"user","content":"hi"}],"max_tokens":8});
         input[field] = value;
         assert!(
-            translate_request(&serde_json::to_vec(&input).unwrap(), "provider-model")
+            translate_request(&serde_json::to_vec(&input).unwrap(), "provider-model", &[])
                 .unwrap_err()
                 .contains(field),
             "unsupported fields must retain structural validation"
@@ -113,7 +114,7 @@ fn rejects_unmapped_fields() {
 fn invalid_tool_arguments_still_fail() {
     let invalid = br#"{"model":"m","messages":[{"role":"assistant","tool_calls":[{"id":"call","type":"function","function":{"name":"f","arguments":"[]"}}]}],"max_tokens":8}"#;
     assert!(
-        translate_request(invalid, "provider-model")
+        translate_request(invalid, "provider-model", &[])
             .unwrap_err()
             .contains("JSON object")
     );
@@ -123,7 +124,7 @@ fn invalid_tool_arguments_still_fail() {
 fn defaults_missing_max_tokens_and_preserves_alias_precedence() {
     let base = r#"{"model":"m","messages":[{"role":"user","content":"hi"}]"#;
     let defaulted = format!("{base}}}");
-    let (bytes, _) = translate_request(defaulted.as_bytes(), "provider-model").unwrap();
+    let (bytes, _) = translate_request(defaulted.as_bytes(), "provider-model", &[]).unwrap();
     assert_eq!(
         serde_json::from_slice::<Value>(&bytes).unwrap()["max_tokens"],
         4096,
@@ -132,7 +133,7 @@ fn defaults_missing_max_tokens_and_preserves_alias_precedence() {
 
     for (field, expected) in [("max_tokens", 12), ("max_completion_tokens", 13)] {
         let input = format!("{base},\"{field}\":{expected}}}");
-        let (bytes, _) = translate_request(input.as_bytes(), "provider-model").unwrap();
+        let (bytes, _) = translate_request(input.as_bytes(), "provider-model", &[]).unwrap();
         assert_eq!(
             serde_json::from_slice::<Value>(&bytes).unwrap()["max_tokens"],
             expected,
@@ -140,14 +141,14 @@ fn defaults_missing_max_tokens_and_preserves_alias_precedence() {
         );
     }
     let equal = format!("{base},\"max_tokens\":14,\"max_completion_tokens\":14}}");
-    let (bytes, _) = translate_request(equal.as_bytes(), "provider-model").unwrap();
+    let (bytes, _) = translate_request(equal.as_bytes(), "provider-model", &[]).unwrap();
     assert_eq!(
         serde_json::from_slice::<Value>(&bytes).unwrap()["max_tokens"],
         14,
         "equal token aliases must preserve their explicit value"
     );
     let conflict = format!("{base},\"max_tokens\":15,\"max_completion_tokens\":16}}");
-    let (bytes, _) = translate_request(conflict.as_bytes(), "provider-model").unwrap();
+    let (bytes, _) = translate_request(conflict.as_bytes(), "provider-model", &[]).unwrap();
     assert_eq!(
         serde_json::from_slice::<Value>(&bytes).unwrap()["max_tokens"],
         16,
@@ -171,7 +172,7 @@ fn rejects_invalid_token_values() {
     ] {
         let input = format!(r#"{{"model":"m","messages":[{{"role":"user","content":"hi"}}],"{field}":{value}}}"#);
         assert!(
-            translate_request(input.as_bytes(), "provider-model")
+            translate_request(input.as_bytes(), "provider-model", &[])
                 .unwrap_err()
                 .contains("positive integer"),
             "{field} value {value} should be rejected"
@@ -183,22 +184,22 @@ fn rejects_invalid_token_values() {
 fn accepts_and_drops_only_the_legacy_ignored_options() {
     for (field, value) in [
         ("user", r#""customer-42""#),
-        ("n", "2"),
+        ("n", "1"),
         ("seed", "42"),
         ("parallel_tool_calls", "true"),
     ] {
         let input = format!(
             r#"{{"model":"m","messages":[{{"role":"user","content":"hi"}}],"max_tokens":8,"{field}":{value}}}"#
         );
-        let (bytes, _) = translate_request(input.as_bytes(), "provider-model").unwrap();
+        let (bytes, _) = translate_request(input.as_bytes(), "provider-model", &[]).unwrap();
         let output: Value = serde_json::from_slice(&bytes).unwrap();
         assert!(
             output.get(field).is_none(),
             "{field} must be intentionally omitted upstream"
         );
     }
-    let combined = br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"max_tokens":8,"user":"u","n":3,"seed":-7,"parallel_tool_calls":false}"#;
-    let (bytes, _) = translate_request(combined, "provider-model").unwrap();
+    let combined = br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"max_tokens":8,"user":"u","n":1,"seed":-7,"parallel_tool_calls":false}"#;
+    let (bytes, _) = translate_request(combined, "provider-model", &[]).unwrap();
     let output: Value = serde_json::from_slice(&bytes).unwrap();
     for field in ["user", "n", "seed", "parallel_tool_calls"] {
         assert!(
@@ -206,6 +207,19 @@ fn accepts_and_drops_only_the_legacy_ignored_options() {
             "the combined request must omit {field} upstream"
         );
     }
+}
+
+#[test]
+fn multiple_choices_require_explicit_single_choice_fallback() {
+    let input = br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"n":3}"#;
+    let error = translate_request(input, "provider-model", &[]).unwrap_err();
+    assert!(error.contains("Set n to 1"));
+    let allowed = [super::config::ChatToAnthropicLossyFeature::MultipleChoices];
+    let (body, _) = translate_request(input, "provider-model", &allowed).unwrap();
+    let upstream: Value = serde_json::from_slice(&body).unwrap();
+    assert!(upstream.get("n").is_none());
+    let malformed = br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"n":0}"#;
+    assert!(translate_request(malformed, "provider-model", &allowed).is_err());
 }
 
 #[test]
@@ -221,7 +235,7 @@ fn rejects_malformed_ignored_options() {
             r#"{{"model":"m","messages":[{{"role":"user","content":"hi"}}],"max_tokens":8,"{field}":{value}}}"#
         );
         assert!(
-            translate_request(input.as_bytes(), "provider-model").is_err(),
+            translate_request(input.as_bytes(), "provider-model", &[]).is_err(),
             "invalid {field} must be rejected"
         );
     }
@@ -230,7 +244,7 @@ fn rejects_malformed_ignored_options() {
 #[test]
 fn translates_base64_and_remote_image_sources_in_content_order() {
     let input = br#"{"model":"client-model","messages":[{"role":"user","content":[{"type":"text","text":"first"},{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC","detail":"high"}},{"type":"text","text":"last"},{"type":"image_url","image_url":{"url":"https://images.example.test/photo.png"}}]}]}"#;
-    let (bytes, profile) = translate_request(input, "provider-model").unwrap();
+    let (bytes, profile) = translate_request(input, "provider-model", &[]).unwrap();
     let output: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(
         output["model"], "provider-model",
@@ -283,7 +297,7 @@ fn rejects_assistant_images_without_relabeling_or_dropping_them() {
             ]}
         ]});
         assert!(
-            translate_request(input.to_string().as_bytes(), "provider-model")
+            translate_request(input.to_string().as_bytes(), "provider-model", &[])
                 .unwrap_err()
                 .contains("supported only in user messages"),
             "assistant image must be rejected for source {image}"
@@ -297,7 +311,7 @@ fn rejects_invalid_preferred_token_alias_even_with_valid_legacy_alias() {
         let input = json!({"model":"m","messages":[{"role":"user","content":"hi"}],
             "max_tokens":8,"max_completion_tokens":invalid});
         assert!(
-            translate_request(input.to_string().as_bytes(), "provider-model")
+            translate_request(input.to_string().as_bytes(), "provider-model", &[])
                 .unwrap_err()
                 .contains("positive integer"),
             "invalid preferred alias must not fall back to max_tokens"
@@ -316,7 +330,7 @@ fn validates_base64_beyond_the_image_signature_and_preserves_encoded_data() {
         ]}]})
         .to_string()
     };
-    let (translated, _) = translate_request(request(&encoded).as_bytes(), "provider-model").unwrap();
+    let (translated, _) = translate_request(request(&encoded).as_bytes(), "provider-model", &[]).unwrap();
     let translated: Value = serde_json::from_slice(&translated).unwrap();
     assert_eq!(
         translated["messages"][0]["content"][0]["source"]["data"], encoded,
@@ -328,7 +342,7 @@ fn validates_base64_beyond_the_image_signature_and_preserves_encoded_data() {
         encoded.trim_end_matches('=').to_owned(),
     ] {
         assert!(
-            translate_request(request(&invalid).as_bytes(), "provider-model")
+            translate_request(request(&invalid).as_bytes(), "provider-model", &[])
                 .unwrap_err()
                 .contains("invalid base64"),
             "invalid trailing data or padding after a valid signature must be rejected"
@@ -355,7 +369,7 @@ fn rejects_malformed_or_unsupported_images() {
             r#"{{"model":"m","messages":[{{"role":"user","content":[{{"type":"image_url","image_url":{{"url":"{url}"}}}}]}}]}}"#
         );
         assert!(
-            translate_request(input.as_bytes(), "provider-model")
+            translate_request(input.as_bytes(), "provider-model", &[])
                 .unwrap_err()
                 .contains(reason),
             "{url} should fail with {reason}"
@@ -366,7 +380,7 @@ fn rejects_malformed_or_unsupported_images() {
 #[test]
 fn tool_choice_none_preserves_tools_for_existing_tool_history() {
     let input = br#"{"model":"m","messages":[{"role":"assistant","tool_calls":[{"id":"call-1","type":"function","function":{"name":"f","arguments":"{}"}}]},{"role":"tool","tool_call_id":"call-1","content":"done"},{"role":"user","content":"continue"}],"max_tokens":8,"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object"}}}],"tool_choice":"none"}"#;
-    let (bytes, _) = translate_request(input, "provider-model").unwrap();
+    let (bytes, _) = translate_request(input, "provider-model", &[]).unwrap();
     let translated: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(translated["tools"][0]["name"], "f");
     assert_eq!(translated["tool_choice"], json!({"type":"none"}));
@@ -378,7 +392,7 @@ fn tool_choice_none_preserves_tools_for_existing_tool_history() {
 #[test]
 fn empty_assistant_text_is_omitted_when_tool_calls_are_present() {
     let input = br#"{"model":"m","messages":[{"role":"assistant","content":"","tool_calls":[{"id":"call-1","type":"function","function":{"name":"f","arguments":"{}"}}]}],"max_tokens":8,"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object"}}}]}"#;
-    let (bytes, _) = translate_request(input, "provider-model").unwrap();
+    let (bytes, _) = translate_request(input, "provider-model", &[]).unwrap();
     let translated: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(translated["messages"][0]["content"].as_array().unwrap().len(), 1);
     assert_eq!(translated["messages"][0]["content"][0]["type"], "tool_use");
@@ -616,8 +630,9 @@ async fn openai_candidate_rewrites_only_the_selected_target_model() {
         filter.on_request(&mut ctx).await.unwrap(),
         FilterAction::Continue
     ));
-    let original =
-        Bytes::from_static(br#"{"model":"client-model","messages":[{"role":"user","content":"hi"}],"max_tokens":20}"#);
+    let original = Bytes::from_static(
+        br#"{"model":"client-model","messages":[{"role":"user","content":"hi"}],"max_tokens":20,"n":3}"#,
+    );
     let mut body = Some(original.clone());
     let outcome = filter
         .on_selected_upstream_request_body(&mut ctx, &mut body)
