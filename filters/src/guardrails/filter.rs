@@ -295,12 +295,7 @@ impl AiGuardrailsFilter {
         );
 
         GuardCalloutRuntime {
-            downstream: SubrequestRuntime::new(
-                ctx.client_addr,
-                ctx.downstream_tls,
-                ctx.peer_identity.clone(),
-                ctx.request_start,
-            ),
+            downstream: SubrequestRuntime::from_context(ctx),
             depth: subrequest_depth(ctx),
             deadline,
             outbound: &self.outbound,

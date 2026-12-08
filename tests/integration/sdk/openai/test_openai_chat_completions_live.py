@@ -125,6 +125,25 @@ def test_embeddings_rejects_invalid_dimensions(client):
     assert "dimensions" in error.value.message
 
 
+def test_embeddings_batch_count_boundary(client):
+    if os.getenv("PRAXIS_EMBEDDINGS_BATCH_BOUNDARY") != "1":
+        pytest.skip("Enable the on-demand embeddings batch boundary check")
+    limit = 2048
+    inputs = ["test"] * limit
+    response = client.embeddings.create(
+        model=EMBEDDING_MODEL, input=inputs, dimensions=8, encoding_format="float",
+    )
+    assert [item.index for item in response.data] == list(range(limit))
+    assert all(len(item.embedding) == 8 for item in response.data)
+    assert response.usage.prompt_tokens >= limit
+    with pytest.raises(BadRequestError) as error:
+        client.embeddings.create(
+            model=EMBEDDING_MODEL, input=[*inputs, "test"], dimensions=8, encoding_format="float",
+        )
+    assert error.value.status_code == 400
+    assert "2048" in error.value.message.replace(",", "")
+
+
 def test_responses_reports_text_and_usage(client):
     response = client.responses.create(
         model=MODEL, input="Reply with OK.", max_output_tokens=32, store=False,
@@ -134,6 +153,16 @@ def test_responses_reports_text_and_usage(client):
     assert response.output_text
     assert response.usage.input_tokens > 0
     assert response.usage.output_tokens > 0
+
+
+def test_responses_unknown_model_returns_sdk_error(client):
+    missing = "praxis-qualification-nonexistent-model"
+    with pytest.raises(NotFoundError) as caught:
+        client.responses.create(model=missing, input="Hello.", store=False)
+    backend = os.getenv("PRAXIS_LIVE_RESPONSES_BACKEND", "responses")
+    expected_code = {"responses": "model_not_found", "chat-completions": "invalid_prompt"}[backend]
+    assert caught.value.code == expected_code
+    assert missing in caught.value.message
 
 
 def test_responses_stream_reports_text_and_completion(client):

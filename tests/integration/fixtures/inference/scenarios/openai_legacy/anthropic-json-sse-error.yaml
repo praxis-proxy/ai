@@ -7,6 +7,7 @@ upstream_authority: 127.0.0.1:8001
 features:
   - external_model.anthropic.request.legacy_sampling
   - external_model.anthropic.request.text
+  - external_model.anthropic.request.sequential_tools
   - external_model.anthropic.response.json
   - external_model.anthropic.response.sse
   - external_model.anthropic.response.cached_usage
@@ -29,6 +30,13 @@ turns:
           messages:
             - role: user
               content: Say hello.
+          parallel_tool_calls: false
+          tools:
+            - type: function
+              function:
+                name: weather
+                parameters:
+                  type: object
           temperature: 0.5
           top_p: 0.9
           stream: false

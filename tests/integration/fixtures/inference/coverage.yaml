@@ -97,12 +97,12 @@ features:
     providers:
       synthetic:
         status: synthetic_only
-  - id: messages.request.tool_result_image_promotion
+  - id: messages.request.tool_result_content_ordering
     scopes:
       - messages_to_chat_completions
     status: synthetic_only
     scenarios:
-      - messages/tool-result-image-promotion
+      - messages/tool-result-trailing-content
     providers:
       synthetic:
         status: synthetic_only
@@ -913,6 +913,15 @@ features:
     providers:
       synthetic:
         status: synthetic_only
+  - id: external_model.anthropic.request.sequential_tools
+    scopes:
+      - openai_chat_completions_to_anthropic_messages
+    status: synthetic_only
+    scenarios:
+      - openai_legacy/anthropic-json-sse-error
+    providers:
+      synthetic:
+        status: synthetic_only
   - id: external_model.anthropic.response.json
     scopes:
       - openai_chat_completions_to_anthropic_messages
@@ -1052,3 +1061,39 @@ features:
       synthetic:
         status: synthetic_only
     reason: Native-boundary projection evidence only. MCP execution and both output paths are covered through the real proxy by the OpenAI SDK tests; independent MCP callouts are outside the one-exchange replay model.
+  - id: messages.request.image_input
+    scopes:
+      - messages_to_chat_completions
+    status: synthetic_only
+    scenarios:
+      - messages/image-input
+    providers:
+      synthetic:
+        status: synthetic_only
+  - id: messages.request.image_text_only_rejection
+    scopes:
+      - messages_to_chat_completions
+    status: synthetic_only
+    scenarios:
+      - messages/image-text-only
+    providers:
+      synthetic:
+        status: synthetic_only
+  - id: messages.request.tool_result_image_rejection
+    scopes:
+      - messages_to_chat_completions
+    status: synthetic_only
+    scenarios:
+      - messages/tool-result-image
+    providers:
+      synthetic:
+        status: synthetic_only
+  - id: external_model.anthropic.request.multiple_choices
+    scopes:
+      - openai_chat_completions_to_anthropic_messages
+    status: synthetic_only
+    scenarios:
+      - openai_legacy/anthropic-version-sampling
+    providers:
+      synthetic:
+        status: synthetic_only

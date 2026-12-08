@@ -18,7 +18,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.13.0"
+version = "0.14.0"
 edition = "2024"
 rust-version = "1.96"
 authors = ["Shane Utt <shaneutt@linux.com>"]
@@ -75,7 +75,7 @@ schemars = "1.2.2"
 secrecy = { version = "0.10.3", features = ["serde"] }
 serde = { version = "1.0.229", features = ["derive", "rc"] }
 serde_json_canonicalizer = "0.4.1"
-serde_json = { version = "1.0.151", features = ["preserve_order", "raw_value"] }
+serde_json = { version = "1.0.157", features = ["preserve_order", "raw_value"] }
 serde_json_path = "0.7.2"
 sha2 = "0.11.0"
 sse-stream = "0.2.6"
@@ -129,20 +129,20 @@ praxis-filter = { git = "https://github.com/praxis-proxy/praxis", branch = "main
 praxis-protocol = { git = "https://github.com/praxis-proxy/praxis", branch = "main", package = "praxis-proxy-protocol" }
 praxis-tls = { git = "https://github.com/praxis-proxy/praxis", branch = "main", package = "praxis-proxy-tls" }
 praxis = { git = "https://github.com/praxis-proxy/praxis", branch = "main", package = "praxis-proxy", default-features = false, features = ["config-reload", "admin-api", "pingora"] }
-ppe = { version = "0.7.0", package = "praxis-policy" }
+ppe = { version = "0.8.0", package = "praxis-policy" }
 praxis-test-utils = { path = "tests/utils", default-features = false }
 
 # AI-owned llm-d ext_proc compatibility layer
-praxis-ai-llmd-ext-proc = { version = "0.13.0", path = "integrations/llmd/ext-proc" }
+praxis-ai-llmd-ext-proc = { version = "0.14.0", path = "integrations/llmd/ext-proc" }
 
 # Praxis AI workspace dependencies
-praxis-ai-proxy = { version = "0.13.0", path = "server", default-features = false }
-praxis-ai-filters = { version = "0.13.0", path = "filters", default-features = false }
-praxis-ai-store = { version = "0.13.0", path = "store" }
-praxis-ai-store-backends = { version = "0.13.0", path = "store-backends" }
-praxis-ai-store-lifecycle = { version = "0.13.0", path = "store-lifecycle" }
-praxis-ai-apis = { version = "0.13.0", path = "apis", default-features = false }
-praxis-ai-build-support = { version = "0.13.0", path = "server/build_support" }
+praxis-ai-proxy = { version = "0.14.0", path = "server", default-features = false }
+praxis-ai-filters = { version = "0.14.0", path = "filters", default-features = false }
+praxis-ai-store = { version = "0.14.0", path = "store" }
+praxis-ai-store-backends = { version = "0.14.0", path = "store-backends" }
+praxis-ai-store-lifecycle = { version = "0.14.0", path = "store-lifecycle" }
+praxis-ai-apis = { version = "0.14.0", path = "apis", default-features = false }
+praxis-ai-build-support = { version = "0.14.0", path = "server/build_support" }
 
 # Pingora (temporary fork), at the version praxis builds against; two versions
 # of the fork in one graph do not share types, and the older one carries its
