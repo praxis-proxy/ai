@@ -59,6 +59,8 @@ class McpStub:
         captured = self.requests
         captured_headers = self.headers
         captured_deletes = self.deletes
+        # Keeps each request at the same index in ``requests`` and ``headers``.
+        record = threading.Lock()
 
         class _Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
@@ -85,8 +87,9 @@ class McpStub:
             def do_POST(self):  # noqa: N802 (http.server API)
                 length = int(self.headers.get("Content-Length", "0"))
                 message = json.loads(self.rfile.read(length) or b"{}")
-                captured.append(message)
-                captured_headers.append({key.lower(): value for key, value in self.headers.items()})
+                with record:
+                    captured.append(message)
+                    captured_headers.append({key.lower(): value for key, value in self.headers.items()})
                 method = message.get("method")
                 if "id" not in message:
                     self._reply(202, None)

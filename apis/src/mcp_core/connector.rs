@@ -42,7 +42,10 @@ pub(crate) struct ConnectorConfig {
     /// Path of the `mcp` broker in the filter's `outbound_chain` that serves
     /// this connector, in place of `server_url`; the broker selects the MCP
     /// server. When one connector sets it, every connector must, and the
-    /// filter must reject client-selected servers.
+    /// filter must reject client-selected servers: `require_connector: true`
+    /// for `openai_mcp_connector`, `allow_client_servers: false` (the default)
+    /// for `anthropic_mcp_connector`, which then selects the connector by
+    /// `mcp_servers[].name`.
     #[serde(default)]
     pub broker_path: Option<String>,
     /// Operator policy for tools from this connector. Defaults to `deny` and is
