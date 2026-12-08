@@ -3,7 +3,13 @@
 
 //! A scripted [`FileCatalog`] for tests that need a catalog handle but not a database.
 
-use std::time::Duration;
+use std::{
+    sync::{
+        Mutex, PoisonError,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use async_trait::async_trait;
 
@@ -23,11 +29,25 @@ enum Reads {
     Failing(fn() -> CatalogError),
 }
 
+/// What a [`StubCatalog::sweeping`] catalog answers on the cleanup side.
+#[derive(Default)]
+struct Sweep {
+    /// The claim the next `claim_cleanup` hands out, if armed.
+    claim: Mutex<Option<CleanupClaim>>,
+    /// Number of `complete_cleanup` calls.
+    completed: AtomicUsize,
+}
+
 /// A [`FileCatalog`] with scripted read answers.
 ///
-/// Operations outside the read side fail with [`CatalogError::Conflict`].
-/// Tests that need call recording or fault injection keep their own catalog.
-pub struct StubCatalog(Reads);
+/// Operations outside the read side fail with [`CatalogError::Conflict`],
+/// except on a [`sweeping`](Self::sweeping) catalog, which answers the cleanup
+/// side. Tests that need other call recording or fault injection keep their
+/// own catalog.
+pub struct StubCatalog {
+    reads: Reads,
+    sweep: Option<Sweep>,
+}
 
 impl StubCatalog {
     /// A catalog where every operation fails with [`CatalogError::Conflict`].
@@ -39,24 +59,60 @@ impl StubCatalog {
     /// A catalog where every operation fails with the error `error` builds.
     #[must_use]
     pub fn failing_with(error: fn() -> CatalogError) -> Self {
-        Self(Reads::Failing(error))
+        Self {
+            reads: Reads::Failing(error),
+            sweep: None,
+        }
     }
 
     /// A catalog holding exactly `file` as ready.
     #[must_use]
     pub fn found(file: StoredFile) -> Self {
-        Self(Reads::Found(file))
+        Self {
+            reads: Reads::Found(file),
+            sweep: None,
+        }
     }
 
     /// A catalog holding no files.
     #[must_use]
     pub fn missing() -> Self {
-        Self(Reads::Missing)
+        Self {
+            reads: Reads::Missing,
+            sweep: None,
+        }
+    }
+
+    /// A catalog for tests of the cleanup sweep: the read side fails with
+    /// [`CatalogError::Conflict`], marking and failing find nothing, and
+    /// `claim_cleanup` hands out the claim given to [`arm`](Self::arm), once.
+    #[must_use]
+    pub fn sweeping() -> Self {
+        Self {
+            sweep: Some(Sweep::default()),
+            ..Self::failing()
+        }
+    }
+
+    /// Make the next `claim_cleanup` return `claim`. Does nothing unless the
+    /// catalog is [`sweeping`](Self::sweeping).
+    pub fn arm(&self, claim: CleanupClaim) {
+        if let Some(sweep) = &self.sweep {
+            *sweep.claim.lock().unwrap_or_else(PoisonError::into_inner) = Some(claim);
+        }
+    }
+
+    /// How many claims have been completed (purged).
+    #[must_use]
+    pub fn completed(&self) -> usize {
+        self.sweep
+            .as_ref()
+            .map_or(0, |sweep| sweep.completed.load(Ordering::SeqCst))
     }
 
     /// The failure every operation returns, or `Ok` for a scripted read.
     fn reads(&self) -> Result<&Reads, CatalogError> {
-        match &self.0 {
+        match &self.reads {
             Reads::Failing(error) => Err(error()),
             reads => Ok(reads),
         }
@@ -107,21 +163,35 @@ impl FileCatalog for StubCatalog {
     }
 
     async fn mark_expired_for_deletion(&self, _limit: u32) -> Result<u32, CatalogError> {
+        if self.sweep.is_some() {
+            return Ok(0);
+        }
         self.reads()?;
         Err(CatalogError::Conflict)
     }
 
     async fn fail_abandoned_uploads(&self, _abandon_after: Duration, _limit: u32) -> Result<u32, CatalogError> {
+        if self.sweep.is_some() {
+            return Ok(0);
+        }
         self.reads()?;
         Err(CatalogError::Conflict)
     }
 
     async fn claim_cleanup(&self, _lease: Duration, _limit: u32) -> Result<Vec<CleanupClaim>, CatalogError> {
+        if let Some(sweep) = &self.sweep {
+            let claim = sweep.claim.lock().unwrap_or_else(PoisonError::into_inner).take();
+            return Ok(claim.into_iter().collect());
+        }
         self.reads()?;
         Err(CatalogError::Conflict)
     }
 
     async fn complete_cleanup(&self, _claim: &CleanupClaim) -> Result<bool, CatalogError> {
+        if let Some(sweep) = &self.sweep {
+            sweep.completed.fetch_add(1, Ordering::SeqCst);
+            return Ok(true);
+        }
         self.reads()?;
         Err(CatalogError::Conflict)
     }

@@ -18,13 +18,21 @@ use std::{
 };
 
 use praxis_ai_store::{CatalogError, CleanupClaim, FileCatalog};
+use praxis_filter::{FilterError, parse_filter_config};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
-use super::{FileStore, FileStoreError};
+use super::{FILES_FILTER_NAME, FileStore, FileStoreError, config::FilesConfig, service::FileServiceLimits};
 
 /// Bound on each catalog call, so a stuck database cannot hold up shutdown.
 const CATALOG_WAIT_BOUND: Duration = Duration::from_secs(30);
+
+/// Claim lease of the sweep. It is the crash-recovery window and the retry
+/// delay after a failed byte deletion.
+pub(crate) const CLEANUP_LEASE: Duration = Duration::from_mins(5);
+
+/// Bound on one byte-store deletion.
+pub(crate) const STORE_DELETE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Resolved settings of the cleanup sweep.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,6 +49,67 @@ pub struct FileCleanupPolicy {
     pub lease: Duration,
     /// Bound on one byte-store deletion.
     pub store_delete_timeout: Duration,
+}
+
+/// Margin added to the longest upload duration before a pending upload counts
+/// as abandoned.
+const ABANDON_MARGIN: Duration = Duration::from_mins(15);
+
+/// Resolve the cleanup policy of one filter entry.
+///
+/// `sweep_interval` and `sweep_batch_size` come from the config.
+/// `abandon_after` is derived from the upload limits, so it always exceeds the
+/// longest active upload. The lease and the byte-delete bound are constants.
+///
+/// # Errors
+///
+/// Returns [`FilterError`] when the config does not parse, `sweep_interval` is
+/// zero or the upload timeouts are out of range.
+pub fn cleanup_policy_from_files(filter_config: &serde_yaml::Value) -> Result<FileCleanupPolicy, FilterError> {
+    let cfg: FilesConfig = parse_filter_config(FILES_FILTER_NAME, filter_config)?;
+    validate_cleanup(&cfg)?;
+    cleanup_policy(&cfg)
+}
+
+/// Validate the cleanup keys of a parsed config.
+///
+/// # Errors
+///
+/// Returns [`FilterError`] when `sweep_interval` is zero or the upload
+/// timeouts are out of range.
+pub(crate) fn validate_cleanup(cfg: &FilesConfig) -> Result<(), FilterError> {
+    if cfg.sweep_interval.is_zero() {
+        return Err(format!("{FILES_FILTER_NAME}: 'sweep_interval' must be greater than zero").into());
+    }
+    derive_abandon_after(cfg)?;
+    Ok(())
+}
+
+/// Derive how long a pending upload may sit before it counts as abandoned: the
+/// longest active upload plus [`ABANDON_MARGIN`].
+fn derive_abandon_after(cfg: &FilesConfig) -> Result<Duration, FilterError> {
+    let limits = FileServiceLimits::new(cfg.upload_timeout, cfg.reconciliation_timeout, cfg.max_file_bytes)
+        .map_err(|error| FilterError::from(format!("{FILES_FILTER_NAME}: {error}")))?;
+    limits
+        .max_upload_duration()
+        .checked_add(ABANDON_MARGIN)
+        .ok_or_else(|| FilterError::from(format!("{FILES_FILTER_NAME}: upload timeouts are out of range")))
+}
+
+/// Resolve the cleanup policy of a parsed config.
+///
+/// # Errors
+///
+/// Returns [`FilterError`] when the upload timeouts are out of range.
+pub(crate) fn cleanup_policy(cfg: &FilesConfig) -> Result<FileCleanupPolicy, FilterError> {
+    let abandon_after = derive_abandon_after(cfg)?;
+    Ok(FileCleanupPolicy {
+        sweep_interval: cfg.sweep_interval,
+        batch_size: cfg.sweep_batch_size,
+        abandon_after,
+        lease: CLEANUP_LEASE,
+        store_delete_timeout: STORE_DELETE_TIMEOUT,
+    })
 }
 
 /// What one [`run_cleanup_pass`] did.

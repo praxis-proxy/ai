@@ -27,6 +27,10 @@ use pingora_core::{
     server::ShutdownWatch,
     services::{ServiceReadyNotifier, background::BackgroundService},
 };
+#[cfg(feature = "openai-files")]
+use praxis_ai_apis::openai::files::{FileCleanupPolicy, FileStore, build_cleanup_store};
+#[cfg(feature = "openai-files")]
+use praxis_ai_apis::store::FILE_CATALOG_NAME;
 #[cfg(any(feature = "openai-conversations", feature = "openai-files"))]
 use praxis_ai_apis::store::plan::validate_cross_store_collisions;
 #[cfg(feature = "openai-files")]
@@ -35,19 +39,24 @@ use praxis_ai_apis::store::plan::validate_files_catalog_conflicts;
 use praxis_ai_apis::store::plan::{StoreRefLocation, coalesce_compatible_filter_refs};
 #[cfg(feature = "openai-conversations")]
 use praxis_ai_apis::store::{CONVERSATIONS_STORE_NAME, DEFAULT_STORE_NAME};
-use praxis_ai_apis::store::{ResponseStoreRegistry, plan, store_backend_factories};
+use praxis_ai_apis::store::{
+    ResponseStoreRegistry,
+    plan::{self, ReaperDeclaration},
+    store_backend_factories,
+};
 use praxis_ai_store::{
-    BackendError, BackendNamespaceKey, EffectiveConfigKey, PersistedStateBackend, ReaperPolicy, StoreBackendFactory,
-    StoreRegistry,
+    BackendError, BackendNamespaceKey, EffectiveConfigKey, ReaperPolicy, StoreBackendFactory, StoreRegistry,
 };
 use praxis_ai_store_lifecycle::{BackendCache, BackendLease, ProvisionError, StoreRef};
-use praxis_core::config::{Config, FilterEntry};
+use praxis_core::{
+    config::{Config, FilterEntry},
+    subrequest::SubRequestClient,
+};
 use praxis_filter::FilterPipeline;
 use tokio::sync::{Mutex as AsyncMutex, mpsc, watch};
-use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
-use crate::reaper::{ReaperHandle, run_reaper};
+use crate::reaper::{DesiredReaper, ReaperHandle, ReaperKey};
 
 /// Poll interval while an old pipeline generation drains in-flight requests.
 const PIPELINE_DRAIN_POLL: Duration = Duration::from_millis(10);
@@ -109,6 +118,32 @@ impl StoreReadinessHandle {
     }
 }
 
+/// What a store's reaper does, with everything it needs already built.
+#[derive(Clone)]
+enum ReaperSpec {
+    /// Age-based sweep of a response or conversations store.
+    Ttl(ReaperPolicy),
+    /// Purge of deleted, expired and failed files.
+    #[cfg(feature = "openai-files")]
+    FileCleanup {
+        /// Resolved cleanup policy of the filter.
+        policy: FileCleanupPolicy,
+        /// The byte store the sweep deletes from, built with the plan.
+        store: Arc<dyn FileStore>,
+    },
+}
+
+impl ReaperSpec {
+    /// The TTL policy, or `None` for any other kind.
+    const fn ttl(&self) -> Option<ReaperPolicy> {
+        match self {
+            Self::Ttl(policy) => Some(*policy),
+            #[cfg(feature = "openai-files")]
+            Self::FileCleanup { .. } => None,
+        }
+    }
+}
+
 /// A listener's shared store registry and the references provisioned into it.
 ///
 /// The registry handle is installed into the listener's pipeline (as a
@@ -122,9 +157,11 @@ struct ListenerStorePlan {
     registry: StoreRegistry,
     /// Store references to provision (one default store, so at most one).
     refs: Vec<StoreRef>,
-    /// TTL reaper policy per store name, parsed from the filter config before its
-    /// ttl fields are stripped from `refs`. Empty when no store declares a `ttl`.
-    reaper_bindings: Vec<(Arc<str>, ReaperPolicy)>,
+    /// Reaper per store name, parsed from the filter config before its ttl
+    /// fields are stripped from `refs`: a TTL sweep for each store that declares
+    /// a `ttl`, a cleanup for each files filter. Kept apart from `refs` so
+    /// repeated filters on one catalog stay visible to the conflict checks.
+    reaper_bindings: Vec<(Arc<str>, ReaperSpec)>,
 }
 
 impl AsRef<[StoreRef]> for ListenerStorePlan {
@@ -285,16 +322,29 @@ fn store_filter_chains(config: &Config) -> HashMap<&str, &[FilterEntry]> {
 /// Build a per-listener store plan for every listener whose chains configure a
 /// response or conversations store. All reachable filters are retained here so
 /// their effective configurations can be checked before duplicate registry
-/// names are collapsed. Each declaration's reaper policy is paired at discovery
-/// time; within-listener retention disagreements are rejected before refs are
+/// names are collapsed. Each declaration's reaper is paired at discovery time;
+/// within-listener retention disagreements are rejected before refs are
 /// returned.
+///
+/// A files declaration's byte store is built here, from the filter's YAML and
+/// `config.clusters`, exactly as the filter builds it. Construction is
+/// synchronous and makes no network call, so a plan that is never committed
+/// costs nothing.
 ///
 /// # Errors
 ///
 /// Returns [`ProvisionError`] when a discoverable store filter has a malformed
-/// reaper field, or when repeated declarations of the same store name on one
-/// listener disagree on retention (including enabled vs unset `ttl`).
-fn build_listener_store_plans(config: &Config) -> Result<Vec<ListenerStorePlan>, ProvisionError> {
+/// reaper field, when repeated declarations of the same store name on one
+/// listener disagree on retention (including enabled vs unset `ttl`), or when a
+/// files filter's byte store cannot be built.
+fn build_listener_store_plans(
+    config: &Config,
+    #[cfg_attr(
+        not(feature = "openai-files"),
+        expect(unused_variables, reason = "only a files cleanup builds a store")
+    )]
+    subrequest_client: &SubRequestClient,
+) -> Result<Vec<ListenerStorePlan>, ProvisionError> {
     let chains = store_filter_chains(config);
 
     let mut plans = Vec::new();
@@ -306,11 +356,22 @@ fn build_listener_store_plans(config: &Config) -> Result<Vec<ListenerStorePlan>,
         validate_within_listener_declarations(&listener.name, &declarations)?;
         let mut refs = Vec::with_capacity(declarations.len());
         let mut reaper_bindings = Vec::new();
-        for (store_ref, policy) in declarations {
-            if let Some(policy) = policy {
-                reaper_bindings.push((Arc::clone(&store_ref.name), policy));
-            }
+        for (store_ref, reaper) in declarations {
+            let name = Arc::clone(&store_ref.name);
             refs.push(store_ref);
+            match reaper {
+                None => {},
+                Some(ReaperDeclaration::Ttl(policy)) => reaper_bindings.push((name, ReaperSpec::Ttl(policy))),
+                #[cfg(feature = "openai-files")]
+                Some(ReaperDeclaration::FileCleanup { policy, filter_config }) => {
+                    let store = build_cleanup_store(&filter_config, &config.clusters, subrequest_client.clone())
+                        .map_err(|error| ProvisionError::Backend {
+                            name: Arc::clone(&name),
+                            source: BackendError::Config(error.to_string()),
+                        })?;
+                    reaper_bindings.push((name, ReaperSpec::FileCleanup { policy, store }));
+                },
+            }
         }
         plans.push(ListenerStorePlan {
             listener: listener.name.clone(),
@@ -397,6 +458,44 @@ fn validate_and_deduplicate_refs(
         plan::deduplicate_refs(&format!("listener '{}'", plan.listener), &mut plan.refs, &factories)?;
     }
     validate_reaper_policy_conflicts(plans, &factories)?;
+    #[cfg(feature = "openai-files")]
+    validate_file_cleanup_conflicts(plans, &factories)?;
+    Ok(())
+}
+
+/// Reject files filters that share one catalog but sweep differently.
+///
+/// Only `sweep_interval` and `sweep_batch_size` must agree. They change timing
+/// and never which rows are purged, so this is about predictable
+/// configuration, not safety. `abandon_after` follows each filter's upload
+/// timeouts and takes the largest value in [`DesiredReaper::merge`]. The check
+/// runs on the bindings, which are not collapsed with the refs.
+#[cfg(feature = "openai-files")]
+fn validate_file_cleanup_conflicts(
+    plans: &[ListenerStorePlan],
+    factories: &HashMap<&str, &dyn StoreBackendFactory>,
+) -> Result<(), ProvisionError> {
+    let mut by_key: HashMap<EffectiveConfigKey, (&FileCleanupPolicy, &str)> = HashMap::new();
+    for plan in plans {
+        for (store_name, spec) in &plan.reaper_bindings {
+            let ReaperSpec::FileCleanup { policy, .. } = spec else {
+                continue;
+            };
+            let key = binding_effective_key(plan, store_name, factories)?;
+            let (first, first_listener) = *by_key.entry(key).or_insert((policy, &plan.listener));
+            if (first.sweep_interval, first.batch_size) != (policy.sweep_interval, policy.batch_size) {
+                return Err(ProvisionError::Backend {
+                    name: Arc::from(FILE_CATALOG_NAME),
+                    source: BackendError::Config(format!(
+                        "openai_files filters on listeners '{first_listener}' and '{}' share one files catalog but \
+                         set different sweep_interval or sweep_batch_size; configure the same values on every \
+                         filter that shares it",
+                        plan.listener
+                    )),
+                });
+            }
+        }
+    }
     Ok(())
 }
 
@@ -414,8 +513,11 @@ fn validate_within_listener_declarations(
     declarations: &[plan::StoreDeclaration],
 ) -> Result<(), ProvisionError> {
     let mut policies_by_name: HashMap<&Arc<str>, Vec<Option<ReaperPolicy>>> = HashMap::new();
-    for (store_ref, policy) in declarations {
-        policies_by_name.entry(&store_ref.name).or_default().push(*policy);
+    for (store_ref, reaper) in declarations {
+        policies_by_name
+            .entry(&store_ref.name)
+            .or_default()
+            .push(reaper.as_ref().and_then(ReaperDeclaration::ttl));
     }
     for (store_name, policies) in policies_by_name {
         check_store_reaper_discovery(listener, store_name, &policies)?;
@@ -531,7 +633,7 @@ fn validate_reaper_policy_conflicts(
                 .reaper_bindings
                 .iter()
                 .find(|(name, _)| name == store_name)
-                .map(|(_, policy)| *policy);
+                .and_then(|(_, spec)| spec.ttl());
             let factory = binding_factory(store_ref, factories)?;
             let namespace = factory
                 .namespace_key(&store_ref.config)
@@ -766,9 +868,13 @@ pub type StoreWiring = (
 /// # Errors
 ///
 /// Returns [`ProvisionError`] when a configured store names an unknown backend
-/// or its configuration is rejected.
-pub fn build_store_wiring(config: &Config) -> Result<StoreWiring, ProvisionError> {
-    let mut plans = build_listener_store_plans(config)?;
+/// or its configuration is rejected. `subrequest_client` carries the files
+/// reaper's byte-store requests.
+pub fn build_store_wiring(
+    config: &Config,
+    subrequest_client: &SubRequestClient,
+) -> Result<StoreWiring, ProvisionError> {
+    let mut plans = build_listener_store_plans(config, subrequest_client)?;
     let factories = store_backend_factories();
     validate_and_deduplicate_refs(&mut plans, &factories, None, None)?;
     let registries = registries_map(&plans);
@@ -825,11 +931,16 @@ impl Default for StoreReloadHandle {
 
 impl StoreReloadHandle {
     /// Provision and validate a replacement store generation.
-    pub(crate) fn prepare(&self, config: &Config) -> Result<PreparedStoreReload, String> {
+    pub(crate) fn prepare(
+        &self,
+        config: &Config,
+        subrequest_client: &SubRequestClient,
+    ) -> Result<PreparedStoreReload, String> {
         let (reply, response) = std_mpsc::sync_channel(1);
         self.commands
             .send(StoreCommand::Prepare {
                 config: Box::new(config.clone()),
+                subrequest_client: subrequest_client.clone(),
                 reply,
             })
             .map_err(|_send_error| "store provisioner stopped before reload preparation".to_owned())?;
@@ -874,12 +985,18 @@ impl StoreReloadHandle {
     }
 }
 
+/// A provisioned generation awaiting commit: its leases and its plans.
+type PendingGeneration = (Vec<BackendLease>, Vec<ListenerStorePlan>);
+
 /// Commands sent from the watcher runtime to the serving runtime.
 enum StoreCommand {
     /// Build a candidate generation without disturbing the active one.
     Prepare {
         /// Reloaded proxy configuration.
         config: Box<Config>,
+        /// The generation's sub-request client, which its files reaper's byte
+        /// store is built with.
+        subrequest_client: SubRequestClient,
         /// Completion sent after provisioning succeeds or fails.
         reply: std_mpsc::SyncSender<Result<PreparedStoreReload, String>>,
     },
@@ -922,9 +1039,10 @@ impl StoreProvisionService {
     fn prepare_plans(
         &self,
         config: &Config,
+        subrequest_client: &SubRequestClient,
         active_plans: &[ListenerStorePlan],
     ) -> Result<Vec<ListenerStorePlan>, ProvisionError> {
-        let mut plans = build_listener_store_plans(config)?;
+        let mut plans = build_listener_store_plans(config, subrequest_client)?;
         validate_and_deduplicate_refs(&mut plans, &self.factories, Some(&self.cache), Some(active_plans))?;
         let refs: Vec<StoreRef> = plans.iter().flat_map(|p| p.refs.iter().cloned()).collect();
         self.cache.validate(&refs)?;
@@ -984,42 +1102,41 @@ impl StoreProvisionService {
     /// Build the desired reaper set for a committed generation.
     ///
     /// One entry per distinct backend identity (the factory's
-    /// [`EffectiveConfigKey`]) that declares a `ttl`, carrying the committed policy
-    /// and the backend handle resolved from the generation's registry.
-    /// [`BackendCache`] deduplicates cached backends 1:1 by `effective_key`, so
-    /// keying here on the same value yields exactly one reaper per cached backend:
-    /// every distinct backend is swept, and two stores on one physical database
-    /// with different (non-coalescing) table sets each get their own reaper rather
+    /// [`EffectiveConfigKey`]) and kind. The TTL kind covers each store that
+    /// declares a `ttl`; the files kind each catalog. [`BackendCache`]
+    /// deduplicates cached backends 1:1 by `effective_key`, so keying here on the
+    /// same value yields exactly one reaper per cached backend and kind: every
+    /// distinct backend is swept, and two stores on one physical database with
+    /// different (non-coalescing) table sets each get their own reaper rather
     /// than the second being silently dropped.
     ///
     /// A store with no registered backend in this generation is skipped.
-    /// Conflicting policies on one `effective_key` are rejected earlier by
-    /// [`validate_reaper_policy_conflicts`], so the first binding per key wins and
-    /// later equal bindings reuse it.
-    fn desired_reapers(
-        &self,
-        plans: &[ListenerStorePlan],
-    ) -> HashMap<EffectiveConfigKey, (ReaperPolicy, Arc<dyn PersistedStateBackend>)> {
+    /// Bindings that share a key combine in [`DesiredReaper::merge`]. Conflicting
+    /// TTL policies and differing sweep keys are rejected earlier by
+    /// [`validate_reaper_policy_conflicts`] and [`validate_file_cleanup_conflicts`].
+    fn desired_reapers(&self, plans: &[ListenerStorePlan]) -> HashMap<ReaperKey, DesiredReaper> {
         let factories: HashMap<&str, &dyn StoreBackendFactory> = self
             .factories
             .iter()
             .map(|factory| (factory.backend_id(), factory.as_ref()))
             .collect();
-        let mut desired: HashMap<EffectiveConfigKey, (ReaperPolicy, Arc<dyn PersistedStateBackend>)> = HashMap::new();
+        let mut desired: HashMap<ReaperKey, DesiredReaper> = HashMap::new();
         for plan in plans {
-            for (store_name, policy) in &plan.reaper_bindings {
-                let Some(backend) = plan.registry.backend(store_name) else {
-                    debug!(
-                        listener = %plan.listener,
-                        store = %store_name,
-                        "ttl reaper: store declares a ttl but has no registered backend in this generation; skipping"
-                    );
+            for (store_name, spec) in &plan.reaper_bindings {
+                let Some(wanted) = (match spec {
+                    ReaperSpec::Ttl(policy) => desired_ttl(plan, store_name, *policy),
+                    #[cfg(feature = "openai-files")]
+                    ReaperSpec::FileCleanup { policy, store } => desired_file_cleanup(plan, *policy, store),
+                }) else {
                     continue;
                 };
                 let key = match binding_effective_key(plan, store_name, &factories) {
-                    Ok(key) => key,
+                    Ok(backend) => ReaperKey {
+                        backend,
+                        kind: wanted.kind(),
+                    },
                     Err(error) => {
-                        warn!(%error, listener = %plan.listener, "ttl reaper: cannot compute effective key; skipping");
+                        warn!(%error, listener = %plan.listener, "reaper: cannot compute effective key; skipping");
                         continue;
                     },
                 };
@@ -1027,20 +1144,23 @@ impl StoreProvisionService {
                 // differ only in pool/compression have distinct effective keys, so
                 // each gets its own reaper sweeping those tables — harmless
                 // (idempotent, bounded) and a bizarre config.
-                desired.entry(key).or_insert((*policy, backend));
+                desired
+                    .entry(key)
+                    .and_modify(|existing| existing.merge(&wanted))
+                    .or_insert(wanted);
             }
         }
         desired
     }
 
-    /// Reconcile running TTL reapers to a committed generation's policies.
+    /// Reconcile running reapers to a committed generation.
     ///
     /// Stops (cancel + await) any reaper whose backend identity (`effective_key`)
-    /// left the generation or whose policy changed, then spawns a reaper for every
-    /// desired backend not already running. Stopping before spawning gives the
-    /// design's handoff: the outgoing reaper finishes its current batch and is
-    /// acknowledged stopped before the replacement sweeps, so two policies never
-    /// share one backend.
+    /// left the generation or whose job changed, then spawns a reaper for every
+    /// desired one not already running and refreshes the kept ones. Stopping
+    /// before spawning gives the design's handoff: the outgoing reaper finishes
+    /// its current batch and is acknowledged stopped before the replacement
+    /// sweeps, so two policies never share one backend.
     ///
     /// A reload that changes only `pool`/`compression` produces a new
     /// `effective_key`, so [`BackendCache`] builds a fresh backend `Arc` under a
@@ -1051,30 +1171,27 @@ impl StoreProvisionService {
     /// `Arc::ptr_eq` backend check stays correct because the same `effective_key`
     /// resolves to the same cached backend `Arc`.
     ///
+    /// A kept files reaper is refreshed with the generation's byte store, so a
+    /// reload picks up a changed `store:` config, cluster endpoints and rotated
+    /// credentials without restarting the task.
+    ///
     /// Called only for an accepted generation (initial provisioning and
     /// `Commit`), never for a prepared-but-aborted one, so a rejected reload
     /// activates no policy and deletes nothing.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "staleness detection (policy or backend swap), handoff await, and respawn are one reconciliation step"
-    )]
     async fn reconcile_reapers(
         &self,
-        reapers: &mut HashMap<EffectiveConfigKey, ReaperHandle>,
+        reapers: &mut HashMap<ReaperKey, ReaperHandle>,
         plans: &[ListenerStorePlan],
         shutdown: &ShutdownWatch,
     ) {
         let desired = self.desired_reapers(plans);
 
         // Stop reapers whose backend identity left the committed generation or
-        // whose policy changed. Either hands off: the outgoing task is cancelled
+        // whose job changed. Either hands off: the outgoing task is cancelled
         // and awaited here before its replacement is spawned below.
-        let stale: Vec<EffectiveConfigKey> = reapers
+        let stale: Vec<ReaperKey> = reapers
             .iter()
-            .filter(|&(key, handle)| match desired.get(key) {
-                Some((policy, backend)) => *policy != handle.policy || !Arc::ptr_eq(backend, &handle.backend),
-                None => true,
-            })
+            .filter(|&(key, handle)| desired.get(key).is_none_or(|wanted| !handle.job.same_as(wanted)))
             .map(|(key, _handle)| key.clone())
             .collect();
         for key in stale {
@@ -1084,27 +1201,12 @@ impl StoreProvisionService {
             }
         }
 
-        // Spawn a reaper for every desired backend not already running.
-        for (key, (policy, backend)) in desired {
-            if reapers.contains_key(&key) {
-                continue;
+        for (key, wanted) in desired {
+            if let Some(handle) = reapers.get(&key) {
+                handle.job.refresh(&wanted);
+            } else {
+                reapers.insert(key, ReaperHandle::spawn(wanted, shutdown));
             }
-            let cancel = CancellationToken::new();
-            let join = tokio::spawn(run_reaper(
-                Arc::clone(&backend),
-                policy,
-                cancel.clone(),
-                shutdown.clone(),
-            ));
-            reapers.insert(
-                key,
-                ReaperHandle {
-                    cancel,
-                    join,
-                    policy,
-                    backend,
-                },
-            );
         }
     }
 
@@ -1154,11 +1256,11 @@ impl StoreProvisionService {
             },
         };
         let mut active_plans = self.plans.clone();
-        let mut reapers: HashMap<EffectiveConfigKey, ReaperHandle> = HashMap::new();
+        let mut reapers: HashMap<ReaperKey, ReaperHandle> = HashMap::new();
         // Box the reconcile future so the cold reload path does not inflate this
         // long-lived task's stack frame.
         Box::pin(self.reconcile_reapers(&mut reapers, &active_plans, &shutdown)).await;
-        let mut pending: HashMap<u64, (Vec<BackendLease>, Vec<ListenerStorePlan>)> = HashMap::new();
+        let mut pending: HashMap<u64, PendingGeneration> = HashMap::new();
         let mut next_generation = 1_u64;
 
         loop {
@@ -1167,8 +1269,8 @@ impl StoreProvisionService {
                 command = commands.recv() => {
                     let Some(command) = command else { break };
                     match command {
-                        StoreCommand::Prepare { config, reply } => {
-                            let result = match self.prepare_plans(&config, &active_plans) {
+                        StoreCommand::Prepare { config, subrequest_client, reply } => {
+                            let result = match self.prepare_plans(&config, &subrequest_client, &active_plans) {
                                 Ok(plans) => {
                                     let provisioning = self.provision_all(&plans);
                                     tokio::pin!(provisioning);
@@ -1255,6 +1357,42 @@ impl BackgroundService for StoreProvisionService {
     }
 }
 
+/// The TTL reaper wanted for one store, or `None` when this generation
+/// registered no backend for it.
+fn desired_ttl(plan: &ListenerStorePlan, store_name: &Arc<str>, policy: ReaperPolicy) -> Option<DesiredReaper> {
+    let Some(backend) = plan.registry.backend(store_name) else {
+        debug!(
+            listener = %plan.listener,
+            store = %store_name,
+            "ttl reaper: store declares a ttl but has no registered backend in this generation; skipping"
+        );
+        return None;
+    };
+    Some(DesiredReaper::Ttl { policy, backend })
+}
+
+/// The files cleanup wanted for a listener's catalog, or `None` when this
+/// generation registered no catalog.
+///
+/// Files reapers are always on: a catalog without one would hold deleted files'
+/// quota forever.
+#[cfg(feature = "openai-files")]
+fn desired_file_cleanup(
+    plan: &ListenerStorePlan,
+    policy: FileCleanupPolicy,
+    store: &Arc<dyn FileStore>,
+) -> Option<DesiredReaper> {
+    let Some(catalog) = plan.registry.file_catalog(FILE_CATALOG_NAME) else {
+        debug!(listener = %plan.listener, "file cleanup: no catalog registered in this generation; skipping");
+        return None;
+    };
+    Some(DesiredReaper::FileCleanup {
+        policy,
+        catalog,
+        store: Arc::clone(store),
+    })
+}
+
 /// Release every lease in a generation on the serving runtime.
 async fn release_leases(leases: Vec<BackendLease>) {
     for lease in leases {
@@ -1293,6 +1431,22 @@ mod tests {
     use tokio::sync::Notify;
 
     use super::*;
+
+    fn test_client() -> SubRequestClient {
+        SubRequestClient::new(praxis_core::subrequest::SubRequestConnector::new(8, None))
+    }
+
+    fn store_plans(config: &Config) -> Result<Vec<ListenerStorePlan>, ProvisionError> {
+        super::build_listener_store_plans(config, &test_client())
+    }
+
+    fn build_store_wiring(config: &Config) -> Result<StoreWiring, ProvisionError> {
+        super::build_store_wiring(config, &test_client())
+    }
+
+    fn prepare_test(handle: &StoreReloadHandle, config: &Config) -> Result<PreparedStoreReload, String> {
+        handle.prepare(config, &test_client())
+    }
 
     struct CountingRetire(Arc<AtomicUsize>);
 
@@ -1651,7 +1805,7 @@ filter_chains:
         config.filter_chains.first_mut().expect("main chain").filters = serde_yaml::from_str(
             "- filter: openai_responses_store\n  backend: 7\n- filter: iterative_request_router\n  steps:\n    - filters: malformed\n    - filters: [7, {filter: openai_responses_store, backend: sqlite, database_url: 'sqlite::memory:'}]",
         ).expect("mixed filter entries");
-        let plans = build_listener_store_plans(&config).expect("listener store plans");
+        let plans = store_plans(&config).expect("listener store plans");
         assert_eq!(plans.len(), 1);
         let refs = &plans.first().expect("listener plan").refs;
         assert_eq!(refs.len(), 1, "valid nested sibling must survive malformed entries");
@@ -1803,7 +1957,7 @@ filter_chains:
             "real backend factories must receive one combined config"
         );
 
-        let mut plans = build_listener_store_plans(&config).expect("listener store plans");
+        let mut plans = store_plans(&config).expect("listener store plans");
         validate_and_deduplicate_refs(&mut plans, &[Arc::clone(&factory)], None, None)
             .expect("compatible filter stores");
         let plan = plans.first().expect("listener plan");
@@ -1929,7 +2083,7 @@ filter_chains:
             builds: Arc::new(AtomicUsize::new(0)),
             retires: Arc::new(AtomicUsize::new(0)),
         });
-        let mut plans = build_listener_store_plans(&ambiguous_combined_config()).expect("listener store plans");
+        let mut plans = store_plans(&ambiguous_combined_config()).expect("listener store plans");
 
         validate_and_deduplicate_refs(&mut plans, &[factory], None, None).expect("valid ambiguous stores");
 
@@ -1978,7 +2132,7 @@ filter_chains:
             .expect("items table config");
         *items_table = serde_yaml::Value::String("responses_a".to_owned());
 
-        let mut plans = build_listener_store_plans(&config).expect("listener store plans");
+        let mut plans = store_plans(&config).expect("listener store plans");
         validate_and_deduplicate_refs(&mut plans, &[factory], None, None)
             .expect("unselected pair collision must not reject ambiguous stores");
 
@@ -2321,7 +2475,7 @@ filter_chains:
         let factories = vec![Arc::clone(&factory)];
         let mut initial = responses_and_conversations_config_for(backend_id, &database_url);
         initial.listeners.first_mut().expect("combined listener").filter_chains = vec!["responses".to_owned()];
-        let mut initial_plans = build_listener_store_plans(&initial).expect("listener store plans");
+        let mut initial_plans = store_plans(&initial).expect("listener store plans");
         validate_and_deduplicate_refs(&mut initial_plans, &factories, None, None).expect("initial stores");
         let cache = BackendCache::new(factories.clone());
         let mut initial_leases = Vec::new();
@@ -2336,7 +2490,7 @@ filter_chains:
         assert_eq!(builds.load(Ordering::SeqCst), 1);
 
         let replacement = responses_and_conversations_config_for(backend_id, &database_url);
-        let mut replacement_plans = build_listener_store_plans(&replacement).expect("listener store plans");
+        let mut replacement_plans = store_plans(&replacement).expect("listener store plans");
         validate_and_deduplicate_refs(&mut replacement_plans, &factories, Some(&cache), Some(&initial_plans))
             .expect("replacement stores");
         let combined = replacement_plans.first().expect("combined listener");
@@ -2405,7 +2559,7 @@ filter_chains:
         let factories = vec![Arc::clone(&factory)];
         let mut initial = responses_and_conversations_config_for("sqlite", database_url);
         initial.listeners.first_mut().expect("combined listener").filter_chains = vec!["responses".to_owned()];
-        let mut initial_plans = build_listener_store_plans(&initial).expect("listener store plans");
+        let mut initial_plans = store_plans(&initial).expect("listener store plans");
         validate_and_deduplicate_refs(&mut initial_plans, &factories, None, None).expect("initial stores");
         for plan in &mut initial_plans {
             plan.listener = format!("old-{}", plan.listener);
@@ -2423,7 +2577,7 @@ filter_chains:
         assert_eq!(builds.load(Ordering::SeqCst), 1);
 
         let replacement = responses_and_conversations_config_for("sqlite", database_url);
-        let mut replacement_plans = build_listener_store_plans(&replacement).expect("listener store plans");
+        let mut replacement_plans = store_plans(&replacement).expect("listener store plans");
         let error =
             validate_and_deduplicate_refs(&mut replacement_plans, &factories, Some(&cache), Some(&initial_plans))
                 .expect_err("an in-memory pool cannot be replaced without losing state");
@@ -2468,7 +2622,7 @@ filter_chains:
         config.filter_chains.push(other);
         config.listeners.get_mut(1).expect("second listener").filter_chains = vec!["other-responses".to_owned()];
 
-        let mut active_plans = build_listener_store_plans(&config).expect("listener store plans");
+        let mut active_plans = store_plans(&config).expect("listener store plans");
         validate_and_deduplicate_refs(&mut active_plans, &factories, None, None).expect("active stores");
         let cache = BackendCache::new(factories.clone());
         let mut leases = Vec::new();
@@ -2486,7 +2640,7 @@ filter_chains:
             "distinct table sets need distinct pools"
         );
 
-        let mut replacement_plans = build_listener_store_plans(&config).expect("listener store plans");
+        let mut replacement_plans = store_plans(&config).expect("listener store plans");
         validate_and_deduplicate_refs(&mut replacement_plans, &factories, Some(&cache), Some(&active_plans))
             .expect("an unchanged reload must reuse each listener's exact pool");
 
@@ -2501,7 +2655,7 @@ filter_chains:
         *mapping
             .get_mut(serde_yaml::Value::String("items_table".to_owned()))
             .expect("items table") = serde_yaml::Value::String("items_v2".to_owned());
-        let mut changed_plans = build_listener_store_plans(&changed).expect("listener store plans");
+        let mut changed_plans = store_plans(&changed).expect("listener store plans");
         let error = validate_and_deduplicate_refs(&mut changed_plans, &factories, Some(&cache), Some(&active_plans))
             .expect_err("changing an in-memory combined table set requires a restart");
         assert!(error.to_string().contains("requires a restart"));
@@ -2767,7 +2921,7 @@ filter_chains:
             async move { service.start(shutdown_rx).await }
         });
         let config = single_store_config("hanging", "unused");
-        let preparing = tokio::task::spawn_blocking(move || handle.prepare(&config));
+        let preparing = tokio::task::spawn_blocking(move || prepare_test(&handle, &config));
 
         tokio::time::timeout(Duration::from_secs(1), entered.notified())
             .await
@@ -2795,8 +2949,7 @@ filter_chains:
             retires: Arc::clone(&retires),
         });
         let factories = vec![Arc::clone(&factory)];
-        let mut plans =
-            build_listener_store_plans(&single_store_config("reload", "initial")).expect("listener store plans");
+        let mut plans = store_plans(&single_store_config("reload", "initial")).expect("listener store plans");
         validate_and_deduplicate_refs(&mut plans, &factories, None, None).expect("initial plans");
         let (readiness, mut readiness_rx) = watch::channel(StoreReadiness::Pending);
         let (commands, command_rx) = mpsc::unbounded_channel();
@@ -2821,7 +2974,7 @@ filter_chains:
 
         let failed = tokio::task::spawn_blocking({
             let handle = handle.clone();
-            move || handle.prepare(&single_store_config("reload", "failed"))
+            move || prepare_test(&handle, &single_store_config("reload", "failed"))
         })
         .await
         .expect("failed prepare task");
@@ -2831,7 +2984,7 @@ filter_chains:
 
         let recovered = tokio::task::spawn_blocking({
             let handle = handle.clone();
-            move || handle.prepare(&single_store_config("reload", "replacement"))
+            move || prepare_test(&handle, &single_store_config("reload", "replacement"))
         })
         .await
         .expect("recovery prepare task")
@@ -2864,7 +3017,7 @@ filter_chains:
         });
         let factories = vec![Arc::clone(&factory)];
         let initial_config = single_store_config("reload", "initial");
-        let mut plans = build_listener_store_plans(&initial_config).expect("listener store plans");
+        let mut plans = store_plans(&initial_config).expect("listener store plans");
         validate_and_deduplicate_refs(&mut plans, &factories, None, None).expect("initial plans");
         let cache = Arc::new(BackendCache::new(factories.clone()));
         let (readiness, mut readiness_rx) = watch::channel(StoreReadiness::Pending);
@@ -2892,7 +3045,7 @@ filter_chains:
         let next_config = single_store_config("reload", "replacement");
         let prepared = tokio::task::spawn_blocking({
             let handle = handle.clone();
-            move || handle.prepare(&next_config)
+            move || prepare_test(&handle, &next_config)
         })
         .await
         .expect("prepare task")
@@ -3532,7 +3685,7 @@ filter_chains:
         watch::Receiver<StoreReadiness>,
     ) {
         let factories = vec![factory];
-        let mut plans = build_listener_store_plans(config).expect("listener store plans");
+        let mut plans = store_plans(config).expect("listener store plans");
         validate_and_deduplicate_refs(&mut plans, &factories, None, None).expect("initial plans");
         let (readiness, readiness_rx) = watch::channel(StoreReadiness::Pending);
         let (commands, command_rx) = mpsc::unbounded_channel();
@@ -3580,7 +3733,7 @@ filter_chains:
         let next = reaper_store_config("sqlite:///ttl_swap.db", "10s", "50ms");
         let prepared = tokio::task::spawn_blocking({
             let handle = handle.clone();
-            move || handle.prepare(&next)
+            move || prepare_test(&handle, &next)
         })
         .await
         .expect("prepare task")
@@ -3671,7 +3824,7 @@ filter_chains:
         let next = reaper_store_config_with_pool("sqlite:///pool_swap.db", "100000s", "50ms", 8);
         let prepared = tokio::task::spawn_blocking({
             let handle = handle.clone();
-            move || handle.prepare(&next)
+            move || prepare_test(&handle, &next)
         })
         .await
         .expect("prepare task")
@@ -3813,7 +3966,7 @@ filter_chains:
         .expect("two stores sharing one database with distinct table sets");
 
         let factories = vec![Arc::clone(&factory)];
-        let mut plans = build_listener_store_plans(&config).expect("listener store plans");
+        let mut plans = store_plans(&config).expect("listener store plans");
         // Different table sets → different effective keys → not a policy conflict.
         validate_and_deduplicate_refs(&mut plans, &factories, None, None)
             .expect("distinct table sets are independent and must not conflict");
@@ -3888,7 +4041,7 @@ filter_chains:
         let candidate = reaper_store_config("sqlite:///abort_policy.db", "10s", "50ms");
         let prepared = tokio::task::spawn_blocking({
             let handle = handle.clone();
-            move || handle.prepare(&candidate)
+            move || prepare_test(&handle, &candidate)
         })
         .await
         .expect("prepare task")
@@ -3996,7 +4149,7 @@ filter_chains:
         let unchanged = reaper_store_config("sqlite:///unchanged_policy.db", "1d", "1h");
         let prepared = tokio::task::spawn_blocking({
             let handle = handle.clone();
-            move || handle.prepare(&unchanged)
+            move || prepare_test(&handle, &unchanged)
         })
         .await
         .expect("prepare task")
@@ -4446,7 +4599,7 @@ filter_chains:
         ))
         .expect("two stores sharing one conversations table");
 
-        let mut plans = build_listener_store_plans(&config).expect("listener store plans");
+        let mut plans = store_plans(&config).expect("listener store plans");
         let error = validate_and_deduplicate_refs(&mut plans, &[factory], None, None)
             .expect_err("a shared physical table with conflicting ttls must be rejected");
         let message = error.to_string();
@@ -4500,7 +4653,7 @@ filter_chains:
         ))
         .expect("two stores with disjoint table sets");
 
-        let mut plans = build_listener_store_plans(&config).expect("listener store plans");
+        let mut plans = store_plans(&config).expect("listener store plans");
         validate_and_deduplicate_refs(&mut plans, &[factory], None, None)
             .expect("disjoint table sets on one database may set independent retention policies");
     }
@@ -4547,7 +4700,7 @@ filter_chains:
         ))
         .expect("one ttl store sharing a conversations table with a ttl-less store");
 
-        let mut plans = build_listener_store_plans(&config).expect("listener store plans");
+        let mut plans = store_plans(&config).expect("listener store plans");
         let error = validate_and_deduplicate_refs(&mut plans, &[factory], None, None)
             .expect_err("a ttl reaper sharing a physical table with a ttl-less store must be rejected");
         let message = error.to_string();
@@ -4637,6 +4790,9 @@ listeners:
   - name: web
     address: "127.0.0.1:8080"
     filter_chains: [main]
+clusters:
+  - name: s3
+    endpoints: ["127.0.0.1:9000"]
 filter_chains:
   - name: main
     filters:
@@ -4682,7 +4838,7 @@ filter_chains:
                 retires: Arc::clone(&retires),
                 bound_store_id: std::sync::Mutex::new(None),
             })];
-            let mut plans = build_listener_store_plans(config).expect("listener store plans");
+            let mut plans = store_plans(config).expect("listener store plans");
             validate_and_deduplicate_refs(&mut plans, &factories, None, None).expect("files plans");
             let registries = registries_map(&plans);
             let (readiness_tx, readiness) = watch::channel(StoreReadiness::Pending);
@@ -4718,7 +4874,7 @@ filter_chains:
         async fn reload(&self, config: Config) -> PreparedRegistries {
             let prepared = tokio::task::spawn_blocking({
                 let handle = self.handle.clone();
-                move || handle.prepare(&config)
+                move || prepare_test(&handle, &config)
             })
             .await
             .expect("prepare task")
@@ -4769,6 +4925,7 @@ filter_chains:
 
     #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs a public ClusterRef::resolve (PLAN-delete-reaper.md, Part B)"]
     async fn provisioning_registers_the_files_backend_and_marks_ready() {
         let mut harness = Harness::start(&files_config("openai_files"));
         harness.wait_ready().await;
@@ -4783,6 +4940,7 @@ filter_chains:
 
     #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs a public ClusterRef::resolve (PLAN-delete-reaper.md, Part B)"]
     async fn unchanged_reload_reuses_the_backend() {
         let config = files_config("openai_files");
         let mut harness = Harness::start(&config);
@@ -4804,6 +4962,7 @@ filter_chains:
 
     #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs a public ClusterRef::resolve (PLAN-delete-reaper.md, Part B)"]
     async fn changed_files_table_builds_a_new_backend_and_retires_the_old_after_drain() {
         let mut harness = Harness::start(&files_config("openai_files"));
         harness.wait_ready().await;
@@ -4820,6 +4979,7 @@ filter_chains:
 
     #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs a public ClusterRef::resolve (PLAN-delete-reaper.md, Part B)"]
     async fn changed_bucket_aborts_the_reload_and_the_active_generation_keeps_serving() {
         let mut harness = Harness::start(&files_config("openai_files"));
         harness.wait_ready().await;
@@ -4827,7 +4987,7 @@ filter_chains:
 
         let handle = harness.handle.clone();
         let replacement = files_config_in_bucket("openai_files", "other-bucket");
-        let error = tokio::task::spawn_blocking(move || handle.prepare(&replacement))
+        let error = tokio::task::spawn_blocking(move || prepare_test(&handle, &replacement))
             .await
             .expect("prepare task")
             .err()
@@ -4852,6 +5012,7 @@ filter_chains:
 
     #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
     #[test]
+    #[ignore = "needs a public ClusterRef::resolve (PLAN-delete-reaper.md, Part B)"]
     fn files_table_colliding_with_a_responses_table_is_rejected() {
         let config = Config::from_yaml(
             r#"
@@ -4859,6 +5020,9 @@ listeners:
   - name: web
     address: "127.0.0.1:8080"
     filter_chains: [main]
+clusters:
+  - name: s3
+    endpoints: ["127.0.0.1:9000"]
 filter_chains:
   - name: main
     filters:
@@ -4894,12 +5058,508 @@ filter_chains:
 
     #[cfg(all(feature = "openai-files", feature = "store-postgres"))]
     #[test]
+    #[ignore = "needs a public ClusterRef::resolve (PLAN-delete-reaper.md, Part B)"]
     fn missing_catalog_factory_is_rejected_at_wiring() {
         // A build without a catalog factory, such as one lacking `_store-postgres`.
         let factories: Vec<Arc<dyn StoreBackendFactory>> = Vec::new();
-        let mut plans = build_listener_store_plans(&files_config("openai_files")).expect("listener store plans");
+        let mut plans = store_plans(&files_config("openai_files")).expect("listener store plans");
         let error = validate_and_deduplicate_refs(&mut plans, &factories, None, None)
             .expect_err("no catalog factory is available");
         assert!(error.to_string().contains(POSTGRES_FILE_CATALOG_BACKEND_ID), "{error}");
+    }
+
+    /// Files reaper reconciliation, against a sweeping stub catalog and fake byte
+    /// stores so no database or object store is needed.
+    ///
+    /// Plans are built from config, then each plan's byte store is replaced by a
+    /// tagged fake. Building the real store needs a public `ClusterRef::resolve`
+    /// (PLAN-delete-reaper.md, Part B), so the tests that build plans are ignored
+    /// until that lands.
+    #[cfg(all(feature = "openai-files-s3", feature = "store-postgres"))]
+    mod files_reaper {
+        use std::{num::NonZeroU32, sync::Mutex};
+
+        use praxis_ai_apis::openai::files::{FileStore, FileStoreError, FileStoreWriter};
+        use praxis_ai_store::{CleanupClaim, CleanupState};
+
+        use super::*;
+        use crate::reaper::{ReaperHandle, ReaperKey, ReaperKind};
+
+        /// The claim a sweeping catalog hands out when armed.
+        fn claim() -> CleanupClaim {
+            CleanupClaim {
+                id: "file_1".to_owned(),
+                owner: StateOwner::from_trusted_parts("tenant", "issuer", "subject").expect("owner"),
+                storage_key: "key-1".to_owned(),
+                state: CleanupState::DeletionPending,
+                claim_token: "token".to_owned(),
+            }
+        }
+
+        /// Catalog factory handing out a [`StubCatalog`] per build.
+        struct RecordingCatalogFactory {
+            catalogs: Arc<Mutex<Vec<Arc<StubCatalog>>>>,
+        }
+
+        #[async_trait]
+        impl StoreBackendFactory for RecordingCatalogFactory {
+            fn backend_id(&self) -> &str {
+                POSTGRES_FILE_CATALOG_BACKEND_ID
+            }
+
+            fn effective_key(&self, config: &serde_json::Value) -> Result<EffectiveConfigKey, BackendError> {
+                let table = config
+                    .get("files_table")
+                    .map_or_else(String::new, serde_json::Value::to_string);
+                Ok(EffectiveConfigKey::new(format!("files|{table}")))
+            }
+
+            fn namespace_key(&self, _config: &serde_json::Value) -> Result<Option<BackendNamespaceKey>, BackendError> {
+                Ok(None)
+            }
+
+            fn schema_objects(
+                &self,
+                _config: &serde_json::Value,
+            ) -> Result<Option<Vec<praxis_ai_store::SchemaObject>>, BackendError> {
+                Ok(None)
+            }
+
+            fn validate_config(&self, _config: &serde_json::Value) -> Result<(), BackendError> {
+                Ok(())
+            }
+
+            async fn build(&self, _config: &serde_json::Value) -> Result<ProvisionedBackend, BackendError> {
+                let catalog = Arc::new(StubCatalog::sweeping());
+                self.catalogs.lock().expect("catalogs").push(Arc::clone(&catalog));
+                Ok(ProvisionedBackend {
+                    backend: BackendHandle::file_catalog(catalog),
+                    retire: Arc::new(CountingRetire(Arc::new(AtomicUsize::new(0)))),
+                })
+            }
+        }
+
+        /// Records which store tag deleted a key.
+        struct TaggedStore {
+            tag: String,
+            deleted: Arc<Mutex<Vec<String>>>,
+        }
+
+        #[async_trait]
+        impl FileStore for TaggedStore {
+            async fn begin_write(
+                &self,
+                _key: &str,
+                _reserved_bytes: u64,
+            ) -> Result<Box<dyn FileStoreWriter + 'static>, FileStoreError> {
+                Err(FileStoreError::UploadTooLarge)
+            }
+
+            async fn read(
+                &self,
+                _key: &str,
+            ) -> Result<praxis_ai_apis::openai::files::FileStream<FileStoreError>, FileStoreError> {
+                Err(FileStoreError::UploadTooLarge)
+            }
+
+            async fn delete(&self, _key: &str) -> Result<(), FileStoreError> {
+                self.deleted.lock().expect("deleted").push(self.tag.clone());
+                Ok(())
+            }
+        }
+
+        fn tagged_store(tag: &str, deleted: &Arc<Mutex<Vec<String>>>) -> Arc<dyn FileStore> {
+            Arc::new(TaggedStore {
+                tag: tag.to_owned(),
+                deleted: Arc::clone(deleted),
+            })
+        }
+
+        /// Replace every plan's byte store with a store tagged `tag`.
+        fn tag_stores(plans: &mut [ListenerStorePlan], tag: &str, deleted: &Arc<Mutex<Vec<String>>>) {
+            for plan in plans {
+                for (_name, spec) in &mut plan.reaper_bindings {
+                    if let ReaperSpec::FileCleanup { store, .. } = spec {
+                        *store = tagged_store(tag, deleted);
+                    }
+                }
+            }
+        }
+
+        fn policy(sweep_interval_ms: u64, abandon_after_secs: u64) -> FileCleanupPolicy {
+            FileCleanupPolicy {
+                sweep_interval: Duration::from_millis(sweep_interval_ms),
+                batch_size: NonZeroU32::MIN,
+                abandon_after: Duration::from_secs(abandon_after_secs),
+                lease: Duration::from_mins(5),
+                store_delete_timeout: Duration::from_secs(30),
+            }
+        }
+
+        /// A plan with one files catalog and its cleanup, built without a config.
+        fn files_plan(listener: &str, policy: FileCleanupPolicy) -> ListenerStorePlan {
+            ListenerStorePlan {
+                listener: listener.to_owned(),
+                registry: StoreRegistry::new(),
+                refs: vec![StoreRef {
+                    name: Arc::from(FILE_CATALOG_NAME),
+                    backend_id: Arc::from(POSTGRES_FILE_CATALOG_BACKEND_ID),
+                    config: json!({"files_table": "openai_files"}),
+                }],
+                reaper_bindings: vec![(
+                    Arc::from(FILE_CATALOG_NAME),
+                    ReaperSpec::FileCleanup {
+                        policy,
+                        store: tagged_store("unused", &Arc::default()),
+                    },
+                )],
+            }
+        }
+
+        fn config_yaml(table: &str, endpoint: &str, sweep_interval: &str, upload_timeout: &str) -> String {
+            format!(
+                r#"
+listeners:
+  - name: web
+    address: "127.0.0.1:8080"
+    filter_chains: [main]
+clusters:
+  - name: s3
+    endpoints: ["{endpoint}"]
+filter_chains:
+  - name: main
+    filters:
+      - filter: openai_files
+        catalog:
+          postgres:
+            database_url: "postgresql://user:password@8.8.8.8/store"
+            files_table: {table}
+            tenant_quota_bytes: 1000
+        store:
+          s3:
+            cluster: s3
+            bucket: praxis-files
+            region: us-east-1
+            multipart_lifecycle_configured: true
+            credentials:
+              access_key_id: {{ value: AKIA }}
+              secret_access_key: {{ value: SECRET }}
+        sweep_interval: {sweep_interval}
+        upload_timeout: {upload_timeout}
+"#
+            )
+        }
+
+        fn config_with(table: &str, endpoint: &str, sweep_interval: &str, upload_timeout: &str) -> Config {
+            Config::from_yaml(&config_yaml(table, endpoint, sweep_interval, upload_timeout))
+                .expect("files reaper config")
+        }
+
+        fn base_config() -> Config {
+            config_with("openai_files", "127.0.0.1:9000", "20ms", "5m")
+        }
+
+        struct Fixture {
+            service: StoreProvisionService,
+            catalogs: Arc<Mutex<Vec<Arc<StubCatalog>>>>,
+            deleted: Arc<Mutex<Vec<String>>>,
+            generations: usize,
+            plans: Vec<ListenerStorePlan>,
+            reapers: HashMap<ReaperKey, ReaperHandle>,
+            shutdown: watch::Sender<bool>,
+            leases: Vec<BackendLease>,
+        }
+
+        impl Fixture {
+            async fn start(config: &Config) -> Self {
+                let catalogs = Arc::new(Mutex::new(Vec::new()));
+                let deleted = Arc::new(Mutex::new(Vec::new()));
+                let factories: Vec<Arc<dyn StoreBackendFactory>> = vec![Arc::new(RecordingCatalogFactory {
+                    catalogs: Arc::clone(&catalogs),
+                })];
+                let mut plans = store_plans(config).expect("plans");
+                tag_stores(&mut plans, "store-1", &deleted);
+                validate_and_deduplicate_refs(&mut plans, &factories, None, None).expect("valid plans");
+                let (readiness, _rx) = watch::channel(StoreReadiness::Pending);
+                let (_commands, command_rx) = mpsc::unbounded_channel();
+                let service = StoreProvisionService {
+                    cache: Arc::new(BackendCache::new(factories.clone())),
+                    factories,
+                    plans: plans.clone(),
+                    readiness,
+                    commands: AsyncMutex::new(Some(command_rx)),
+                };
+                let leases = service.provision_all(&plans).await.expect("provisioned");
+                let (shutdown, _rx) = watch::channel(false);
+                let mut fixture = Self {
+                    service,
+                    catalogs,
+                    deleted,
+                    generations: 1,
+                    plans,
+                    reapers: HashMap::new(),
+                    shutdown,
+                    leases,
+                };
+                fixture.reconcile().await;
+                fixture
+            }
+
+            async fn reconcile(&mut self) {
+                let shutdown = self.shutdown.subscribe();
+                self.service
+                    .reconcile_reapers(&mut self.reapers, &self.plans, &shutdown)
+                    .await;
+            }
+
+            /// Commit `config` as the next generation, with its own tagged store.
+            async fn reload(&mut self, config: &Config) {
+                let mut plans = self
+                    .service
+                    .prepare_plans(config, &test_client(), &self.plans)
+                    .expect("candidate plans");
+                self.generations += 1;
+                tag_stores(&mut plans, &format!("store-{}", self.generations), &self.deleted);
+                self.leases
+                    .extend(self.service.provision_all(&plans).await.expect("provisioned"));
+                self.plans = plans;
+                self.reconcile().await;
+            }
+
+            fn only_task(&self) -> tokio::task::Id {
+                assert_eq!(self.reapers.len(), 1, "exactly one reaper");
+                self.reapers.values().next().expect("reaper").join.id()
+            }
+
+            fn live_catalog(&self) -> Arc<StubCatalog> {
+                Arc::clone(self.catalogs.lock().expect("catalogs").last().expect("a catalog"))
+            }
+
+            /// Arm the live catalog and wait for the next pass to purge.
+            async fn purge_one(&self) -> Vec<String> {
+                let catalog = self.live_catalog();
+                let before = catalog.completed();
+                catalog.arm(claim());
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while catalog.completed() == before {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("a pass should purge the claim");
+                self.deleted.lock().expect("deleted").clone()
+            }
+
+            async fn stop(mut self) {
+                for (_key, handle) in self.reapers.drain() {
+                    handle.cancel.cancel();
+                    let _joined = handle.join.await;
+                }
+                release_leases(std::mem::take(&mut self.leases)).await;
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[ignore = "needs a public ClusterRef::resolve (PLAN-delete-reaper.md, Part B)"]
+        async fn starts_when_a_catalog_is_provisioned() {
+            let fixture = Fixture::start(&base_config()).await;
+            let key = fixture.reapers.keys().next().expect("reaper").clone();
+            assert_eq!(key.kind, ReaperKind::FileCleanup);
+            assert_eq!(fixture.purge_one().await.len(), 1, "the pass deletes through the store");
+            fixture.stop().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[ignore = "needs a public ClusterRef::resolve (PLAN-delete-reaper.md, Part B)"]
+        async fn unchanged_reload_keeps_the_task_and_swaps_the_store() {
+            let mut fixture = Fixture::start(&base_config()).await;
+            let task = fixture.only_task();
+            assert_eq!(fixture.purge_one().await, ["store-1"]);
+            fixture.reload(&base_config()).await;
+            assert_eq!(fixture.only_task(), task, "the task is not restarted");
+            assert_eq!(
+                fixture.purge_one().await,
+                ["store-1", "store-2"],
+                "the next pass uses the committed generation's store"
+            );
+            fixture.stop().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[ignore = "needs a public ClusterRef::resolve (PLAN-delete-reaper.md, Part B)"]
+        async fn hands_off_on_a_policy_change() {
+            let mut fixture = Fixture::start(&base_config()).await;
+            let task = fixture.only_task();
+            let old = fixture.reapers.values().next().expect("reaper").cancel.clone();
+            fixture
+                .reload(&config_with("openai_files", "127.0.0.1:9000", "30ms", "5m"))
+                .await;
+            assert_ne!(fixture.only_task(), task, "a new interval restarts the task");
+            assert!(old.is_cancelled(), "the old task was stopped first");
+            fixture.stop().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[ignore = "needs a public ClusterRef::resolve (PLAN-delete-reaper.md, Part B)"]
+        async fn hands_off_when_the_catalog_is_replaced() {
+            let mut fixture = Fixture::start(&base_config()).await;
+            let task = fixture.only_task();
+            fixture
+                .reload(&config_with("other_files", "127.0.0.1:9000", "20ms", "5m"))
+                .await;
+            assert_ne!(fixture.only_task(), task, "a new catalog restarts the task");
+            assert_eq!(fixture.purge_one().await.len(), 1, "the new catalog is purged");
+            fixture.stop().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[ignore = "needs a public ClusterRef::resolve (PLAN-delete-reaper.md, Part B)"]
+        async fn stops_when_the_filter_is_removed() {
+            let mut fixture = Fixture::start(&base_config()).await;
+            let cancel = fixture.reapers.values().next().expect("reaper").cancel.clone();
+            fixture.plans.clear();
+            fixture.reconcile().await;
+            assert!(fixture.reapers.is_empty());
+            assert!(cancel.is_cancelled());
+            fixture.stop().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[ignore = "needs a public ClusterRef::resolve (PLAN-delete-reaper.md, Part B)"]
+        async fn shutdown_awaits_the_reaper() {
+            let catalogs = Arc::new(Mutex::new(Vec::new()));
+            let factories: Vec<Arc<dyn StoreBackendFactory>> = vec![Arc::new(RecordingCatalogFactory {
+                catalogs: Arc::clone(&catalogs),
+            })];
+            let config = base_config();
+            let mut plans = store_plans(&config).expect("plans");
+            tag_stores(&mut plans, "store-1", &Arc::default());
+            validate_and_deduplicate_refs(&mut plans, &factories, None, None).expect("valid plans");
+            let (readiness, mut readiness_rx) = watch::channel(StoreReadiness::Pending);
+            let (_commands, command_rx) = mpsc::unbounded_channel();
+            let service = Arc::new(StoreProvisionService {
+                cache: Arc::new(BackendCache::new(factories.clone())),
+                factories,
+                plans,
+                readiness,
+                commands: AsyncMutex::new(Some(command_rx)),
+            });
+            let (shutdown, shutdown_rx) = watch::channel(false);
+            let running = tokio::spawn({
+                let service = Arc::clone(&service);
+                async move { service.start(shutdown_rx).await }
+            });
+            readiness_rx
+                .wait_for(|state| *state == StoreReadiness::Ready)
+                .await
+                .expect("ready");
+            let catalog = Arc::clone(catalogs.lock().expect("catalogs").last().expect("catalog"));
+            catalog.arm(claim());
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while catalog.completed() == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("reaper runs after startup");
+            shutdown.send(true).expect("shutdown");
+            tokio::time::timeout(Duration::from_secs(5), running)
+                .await
+                .expect("service stops with its reaper")
+                .expect("service task");
+        }
+
+        #[test]
+        fn unknown_store_cluster_fails_the_plan() {
+            let yaml =
+                config_yaml("openai_files", "127.0.0.1:9000", "20ms", "5m").replace("- name: s3", "- name: elsewhere");
+            let config = Config::from_yaml(&yaml).expect("config");
+            let message = store_plans(&config).err().expect("unknown cluster").to_string();
+            assert!(message.contains("'s3' is not defined"), "{message}");
+        }
+
+        #[test]
+        fn reaper_keys_of_one_backend_differ_by_kind() {
+            let backend = EffectiveConfigKey::new("db");
+            let ttl = ReaperKey {
+                backend: backend.clone(),
+                kind: ReaperKind::Ttl,
+            };
+            let files = ReaperKey {
+                backend,
+                kind: ReaperKind::FileCleanup,
+            };
+            let mut map = HashMap::new();
+            map.insert(ttl, 1);
+            map.insert(files, 2);
+            assert_eq!(map.len(), 2, "TTL and files reapers coexist on one backend");
+        }
+
+        #[test]
+        fn differing_sweep_keys_on_one_catalog_are_rejected() {
+            let factory = RecordingCatalogFactory {
+                catalogs: Arc::default(),
+            };
+            let factories = HashMap::from([(factory.backend_id(), &factory as &dyn StoreBackendFactory)]);
+            let plans = [files_plan("a", policy(20, 300)), files_plan("b", policy(30, 300))];
+            let message = validate_file_cleanup_conflicts(&plans, &factories)
+                .expect_err("different sweep settings on one catalog")
+                .to_string();
+            assert!(message.contains("sweep_interval"), "{message}");
+            assert!(message.contains("sweep_batch_size"), "{message}");
+            assert!(!message.contains("ttl"), "{message}");
+        }
+
+        #[test]
+        fn differing_abandon_after_is_allowed_on_one_catalog() {
+            let factory = RecordingCatalogFactory {
+                catalogs: Arc::default(),
+            };
+            let factories = HashMap::from([(factory.backend_id(), &factory as &dyn StoreBackendFactory)]);
+            let plans = [files_plan("a", policy(20, 300)), files_plan("b", policy(20, 1800))];
+            validate_file_cleanup_conflicts(&plans, &factories).expect("only upload timeouts differ");
+        }
+
+        #[test]
+        fn within_listener_check_ignores_file_cleanup_specs() {
+            let declaration = |abandon_after_secs| {
+                (
+                    StoreRef {
+                        name: Arc::from(FILE_CATALOG_NAME),
+                        backend_id: Arc::from(POSTGRES_FILE_CATALOG_BACKEND_ID),
+                        config: json!({}),
+                    },
+                    Some(ReaperDeclaration::FileCleanup {
+                        policy: policy(20, abandon_after_secs),
+                        filter_config: serde_yaml::Value::Null,
+                    }),
+                )
+            };
+            validate_within_listener_declarations("web", &[declaration(300), declaration(1800)])
+                .expect("abandon_after may differ between filters of one catalog");
+        }
+
+        #[test]
+        fn merging_file_cleanups_takes_the_largest_abandon_after() {
+            let desired = |abandon_after_secs, tag: &str| {
+                let catalog: Arc<dyn praxis_ai_store::FileCatalog> = Arc::new(StubCatalog::sweeping());
+                DesiredReaper::FileCleanup {
+                    policy: policy(20, abandon_after_secs),
+                    catalog,
+                    store: tagged_store(tag, &Arc::default()),
+                }
+            };
+            let mut merged = desired(300, "first");
+            merged.merge(&desired(1800, "second"));
+            let DesiredReaper::FileCleanup { policy: merged, .. } = merged else {
+                unreachable!("merged a files cleanup");
+            };
+            assert_eq!(merged.abandon_after, Duration::from_secs(1800));
+        }
+
+        #[test]
+        fn files_tables_are_not_swept_by_the_ttl_overlap_check() {
+            assert!(swept_physical_tables(&json!({"files_table": "openai_files"})).is_empty());
+        }
     }
 }

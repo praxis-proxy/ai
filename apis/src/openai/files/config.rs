@@ -3,7 +3,7 @@
 
 //! Configuration for the `openai_files` filter.
 
-use std::time::Duration;
+use std::{num::NonZeroU32, time::Duration};
 
 use praxis_ai_store::{POSTGRES_FILE_CATALOG_BACKEND_ID, PoolConfig, SslMode, validate_table_identifier};
 #[cfg(feature = "_store-postgres")]
@@ -13,6 +13,7 @@ use secrecy::{ExposeSecret as _, SecretString};
 use serde::Deserialize;
 use serde_json::Value;
 
+use super::cleanup::validate_cleanup;
 use crate::credential_source::CredentialSource;
 
 /// Filter type name: the `filter:` value in YAML, the name in error messages,
@@ -56,6 +57,14 @@ pub(crate) struct FilesConfig {
     /// failed upload; `0s` leaves cleanup to the reaper. Defaults to 10 seconds.
     #[serde(default = "default_reconciliation_timeout", with = "humantime_serde")]
     pub reconciliation_timeout: Duration,
+
+    /// Time between cleanup passes (humantime). Defaults to 1 minute.
+    #[serde(default = "default_sweep_interval", with = "humantime_serde")]
+    pub sweep_interval: Duration,
+
+    /// Rows handled by one catalog call of the cleanup pass. Defaults to 100.
+    #[serde(default = "default_sweep_batch_size")]
+    pub sweep_batch_size: NonZeroU32,
 }
 
 /// Serde default for [`FilesConfig::max_file_bytes`]: the OpenAI file size limit.
@@ -71,6 +80,16 @@ const fn default_upload_timeout() -> Duration {
 /// Serde default for [`FilesConfig::reconciliation_timeout`].
 const fn default_reconciliation_timeout() -> Duration {
     Duration::from_secs(10)
+}
+
+/// Serde default for [`FilesConfig::sweep_interval`].
+const fn default_sweep_interval() -> Duration {
+    Duration::from_mins(1)
+}
+
+/// Serde default for [`FilesConfig::sweep_batch_size`].
+const fn default_sweep_batch_size() -> NonZeroU32 {
+    NonZeroU32::MIN.saturating_add(99)
 }
 
 // -----------------------------------------------------------------------------
@@ -345,6 +364,7 @@ pub(crate) fn validate_config(cfg: &FilesConfig) -> Result<(), FilterError> {
     if cfg.max_file_bytes == 0 {
         return Err(format!("{FILES_FILTER_NAME}: 'max_file_bytes' must be greater than zero").into());
     }
+    validate_cleanup(cfg)?;
     match &cfg.catalog {
         CatalogConfig::Postgres(catalog) => validate_postgres(catalog)?,
     }
@@ -406,7 +426,10 @@ pub fn store_ref_config(filter_config: &serde_yaml::Value) -> Result<Value, Filt
 mod tests {
     use serde_json::json;
 
-    use super::*;
+    use super::{
+        super::cleanup::{CLEANUP_LEASE, STORE_DELETE_TIMEOUT, cleanup_policy_from_files},
+        *,
+    };
 
     fn yaml(text: &str) -> serde_yaml::Value {
         serde_yaml::from_str(text).expect("test yaml")
@@ -643,5 +666,44 @@ mod tests {
         }
         let other_bucket = parse(&store_with("praxis-files", "other-files")).expect("parse");
         assert_ne!(base, other_bucket.store.store_id());
+    }
+
+    #[test]
+    fn cleanup_policy_defaults_and_derives_abandon_after() {
+        let policy = cleanup_policy_from_files(&yaml(&minimal())).expect("policy");
+        assert_eq!(policy.sweep_interval, Duration::from_mins(1));
+        assert_eq!(policy.batch_size.get(), 100);
+        // 5m upload + 10s reconciliation + 15m margin.
+        assert_eq!(policy.abandon_after, Duration::from_secs(5 * 60 + 10 + 15 * 60));
+        assert_eq!(policy.lease, CLEANUP_LEASE);
+        assert_eq!(policy.store_delete_timeout, STORE_DELETE_TIMEOUT);
+    }
+
+    #[test]
+    fn cleanup_policy_follows_configured_keys() {
+        let text = format!(
+            "{}upload_timeout: 20m\nsweep_interval: 5s\nsweep_batch_size: 7\n",
+            minimal()
+        );
+        let policy = cleanup_policy_from_files(&yaml(&text)).expect("policy");
+        assert_eq!(policy.sweep_interval, Duration::from_secs(5));
+        assert_eq!(policy.batch_size.get(), 7);
+        assert_eq!(policy.abandon_after, Duration::from_secs(35 * 60 + 10));
+    }
+
+    #[test]
+    fn cleanup_rejects_zero_interval_and_zero_batch() {
+        let zero_interval = format!("{}sweep_interval: 0s\n", minimal());
+        let error = cleanup_policy_from_files(&yaml(&zero_interval)).expect_err("zero interval");
+        assert!(error.to_string().contains("sweep_interval"), "{error}");
+        let zero_batch = format!("{}sweep_batch_size: 0\n", minimal());
+        assert!(cleanup_policy_from_files(&yaml(&zero_batch)).is_err());
+    }
+
+    #[test]
+    fn sweep_keys_stay_out_of_the_catalog_ref_config() {
+        let text = format!("{}sweep_interval: 5s\nsweep_batch_size: 7\n", minimal());
+        let config = store_ref_config(&yaml(&text)).expect("config");
+        assert_eq!(config, store_ref_config(&yaml(&minimal())).expect("config"));
     }
 }
