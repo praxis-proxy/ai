@@ -1876,58 +1876,53 @@ async fn json_stream_buffer_released_fallback_beyond_limit_sets_overflow_status(
 // Automatic Provider Selection (`provider: auto`)
 // -----------------------------------------------------------------------------
 
-#[test]
-fn for_classified_operation_resolves_each_dialect() {
+#[tokio::test]
+async fn for_classified_operation_resolves_each_dialect() {
     use ProviderKind::{Anthropic, Bedrock, BedrockInvokeModel, Google, OpenAi};
 
-    assert_eq!(
-        ProviderKind::for_classified_operation(&classified_match_for("/v1/responses")),
-        Some(OpenAi)
-    );
-    assert_eq!(
-        ProviderKind::for_classified_operation(&classified_match_for("/v1/chat/completions")),
-        Some(OpenAi)
-    );
-    assert_eq!(
-        ProviderKind::for_classified_operation(&classified_match_for("/v1/messages")),
-        Some(Anthropic)
-    );
-    assert_eq!(
-        ProviderKind::for_classified_operation(&classified_match_for("/v1/models/gemini-pro:generateContent")),
-        Some(Google)
-    );
-    assert_eq!(
-        ProviderKind::for_classified_operation(&classified_match_for("/v1/models/gemini-pro:streamGenerateContent")),
-        Some(Google)
-    );
-    assert_eq!(
-        ProviderKind::for_classified_operation(&classified_match_for("/model/converse")),
-        Some(Bedrock)
-    );
-    assert_eq!(
-        ProviderKind::for_classified_operation(&classified_match_for("/model/invoke")),
-        Some(BedrockInvokeModel)
-    );
+    for (path, expected) in [
+        ("/v1/responses", OpenAi),
+        ("/v1/chat/completions", OpenAi),
+        ("/v1/messages", Anthropic),
+        ("/v1/models/gemini-pro:generateContent", Google),
+        ("/v1/models/gemini-pro:streamGenerateContent", Google),
+        ("/model/m1/converse", Bedrock),
+        ("/model/m1/invoke", BedrockInvokeModel),
+    ] {
+        assert_eq!(
+            ProviderKind::for_classified_operation(&classified_match_for(path).await),
+            Some(expected),
+            "{path} should resolve to {expected:?}"
+        );
+    }
 }
 
-#[test]
-fn for_classified_operation_rejects_unmeterable_operations() {
-    for path in [
+#[tokio::test]
+async fn for_classified_operation_rejects_unmeterable_operations() {
+    for (method, path) in [
         // Token-counting operations return an estimate for a request that
         // never ran; metering them would double-count the real call.
-        "/v1/messages/count_tokens",
-        "/v1/models/gemini-pro:countTokens",
+        (http::Method::POST, "/v1/messages/count_tokens"),
+        (http::Method::POST, "/v1/models/gemini-pro:countTokens"),
         // AWS streaming bodies are EventStream frames, not a format any
         // parser reads; mapping them would meter nothing while looking
         // metered.
-        "/model/converse-stream",
-        "/model/invoke-with-response-stream",
+        (http::Method::POST, "/model/m1/converse-stream"),
+        (http::Method::POST, "/model/m1/invoke-with-response-stream"),
         // Conversations carry no usage object.
-        "/v1/conversations",
+        (http::Method::POST, "/v1/conversations"),
+        // OpenAI non-inference operations carry no meterable usage.
+        (http::Method::GET, "/v1/responses/resp_123"),
+        (http::Method::DELETE, "/v1/responses/resp_123"),
+        (http::Method::POST, "/v1/responses/input_tokens"),
+        (http::Method::GET, "/v1/chat/completions"),
+        (http::Method::GET, "/v1/chat/completions/cmpl_123"),
     ] {
+        let matched = classify(method.clone(), path).await;
+        let provider = matched.as_ref().and_then(ProviderKind::for_classified_operation);
         assert!(
-            ProviderKind::for_classified_operation(&classified_match_for(path)).is_none(),
-            "the operation classified for '{path}' must not be metered by auto"
+            provider.is_none(),
+            "the operation classified for '{method} {path}' must not be metered by auto"
         );
     }
 }
@@ -1941,7 +1936,7 @@ async fn run_json_extraction_at_path(
     let filter = make_filter(ProviderKind::Auto);
     let req = crate::test_utils::make_request(http::Method::POST, path);
     let mut ctx = make_ctx(&req);
-    ctx.extensions.insert(classified_match_for(path));
+    ctx.extensions.insert(classified_match_for(path).await);
 
     let mut resp = make_response_with_content_type("application/json");
     ctx.response_header = Some(&mut resp);
@@ -1958,66 +1953,24 @@ async fn run_json_extraction_at_path(
     )
 }
 
-/// The `AiOperationMatch` the classifier publishes for a test path.
-///
-/// Mirrors the registries' path spaces: OpenAI, Anthropic, Gemini and
-/// Bedrock heads classify; token-counting and `EventStream` operations
-/// classify too, so the unmeterable mapping is exercised through them.
-fn classified_match_for(path: &str) -> AiOperationMatch {
-    use praxis_ai_apis::operation::{PathParameterOffsets, RequestBody, Transport};
-
-    let (protocol, operation_id) = classified_protocol_and_operation(path);
-
-    AiOperationMatch {
-        application_protocol: protocol,
-        operation_id,
-        transport: Transport::Http,
-        request_body: RequestBody::Json { required: true },
-        path_parameters: PathParameterOffsets::default(),
-    }
+/// Classify a test path through the real `AiOperationFilter` and return the
+/// published `AiOperationMatch`, if any.
+async fn classify(method: http::Method, path: &str) -> Option<AiOperationMatch> {
+    let classifier =
+        praxis_ai_apis::operation_classifier::AiOperationFilter::from_config(&serde_yaml::from_str("{}").unwrap())
+            .unwrap();
+    let req = crate::test_utils::make_request(method, path);
+    let mut ctx = make_ctx(&req);
+    drop(classifier.on_request_head(&mut ctx).await.unwrap());
+    ctx.extensions.get::<AiOperationMatch>().copied()
 }
 
-/// The protocol and operation ID the classifier publishes for a test path.
-fn classified_protocol_and_operation(path: &str) -> (praxis_ai_apis::operation::ApplicationProtocol, &'static str) {
-    use praxis_ai_apis::operation::ApplicationProtocol;
-
-    let (protocol, operation_id) = classified_suffix(path);
-    (ApplicationProtocol::new(protocol), operation_id)
+/// Classify a POST request and return the match (panics if unclassified).
+async fn classified_match_for(path: &str) -> AiOperationMatch {
+    classify(http::Method::POST, path)
+        .await
+        .unwrap_or_else(|| panic!("path {path} should classify"))
 }
-
-/// The `(protocol, operation_id)` pair for a test path's classified suffix.
-fn classified_suffix(path: &str) -> (&'static str, &'static str) {
-    for (suffix, protocol, operation_id) in CLASSIFIED_SUFFIXES {
-        if path.ends_with(suffix) {
-            return (protocol, operation_id);
-        }
-    }
-    ("openai_conversations", "createConversation")
-}
-
-/// Test-path suffixes in specificity order, mirroring the registries.
-const CLASSIFIED_SUFFIXES: &[(&str, &str, &str)] = &[
-    ("/responses", "openai_responses", "createResponse"),
-    ("/chat/completions", "openai_chat_completions", "createChatCompletion"),
-    (
-        "/messages/count_tokens",
-        "anthropic_messages",
-        "messages_count_tokens_post",
-    ),
-    ("/messages", "anthropic_messages", "messages_post"),
-    (":countTokens", "google_gemini", "countTokens"),
-    (":generateContent", "google_gemini", "generateContent"),
-    (":streamGenerateContent", "google_gemini", "generateContent"),
-    ("/converse-stream", "amazon_bedrock", "ConverseStream"),
-    (
-        "/invoke-with-response-stream",
-        "amazon_bedrock",
-        "InvokeModelWithResponseStream",
-    ),
-    ("/converse", "amazon_bedrock", "Converse"),
-    ("/invoke", "amazon_bedrock", "InvokeModel"),
-    ("/input_tokens", "openai_responses", "Getinputtokencounts"),
-];
 
 #[tokio::test]
 async fn auto_meters_openai_dialect_on_anthropic_style_route() {
@@ -2058,7 +2011,7 @@ async fn auto_meters_google_dialect() {
 async fn auto_meters_bedrock_converse_dialect() {
     let json = br#"{"usage":{"inputTokens":15,"outputTokens":42}}"#;
 
-    let (input, ..) = run_json_extraction_at_path("/model/converse", json).await;
+    let (input, ..) = run_json_extraction_at_path("/model/m1/converse", json).await;
 
     assert_eq!(input.as_deref(), Some("15"), "auto resolves the Bedrock parser");
 }
@@ -2088,9 +2041,9 @@ async fn auto_skips_unmeterable_path_without_metadata() {
 #[tokio::test]
 async fn auto_bedrock_invoke_model_meters_from_headers() {
     let filter = make_filter(ProviderKind::Auto);
-    let req = crate::test_utils::make_request(http::Method::POST, "/model/invoke");
+    let req = crate::test_utils::make_request(http::Method::POST, "/model/m1/invoke");
     let mut ctx = make_ctx(&req);
-    ctx.extensions.insert(classified_match_for("/model/invoke"));
+    ctx.extensions.insert(classified_match_for("/model/m1/invoke").await);
 
     let mut resp = make_response_with_status_and_content_type(http::StatusCode::OK, "application/json");
     resp.headers
@@ -2117,7 +2070,7 @@ async fn auto_sse_anthropic_accumulates_events() {
     let filter = make_filter(ProviderKind::Auto);
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/messages");
     let mut ctx = make_ctx(&req);
-    ctx.extensions.insert(classified_match_for("/v1/messages"));
+    ctx.extensions.insert(classified_match_for("/v1/messages").await);
 
     let mut resp = make_response_with_content_type("text/event-stream");
     ctx.response_header = Some(&mut resp);

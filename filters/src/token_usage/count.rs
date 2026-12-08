@@ -172,7 +172,10 @@ impl ProviderKind {
     fn for_classified_operation(matched: &AiOperationMatch) -> Option<Self> {
         let protocol = matched.application_protocol.as_str();
         match (protocol, matched.operation_id) {
-            ("openai_responses" | "openai_chat_completions", _) => Some(Self::OpenAi),
+            ("openai_responses", "createResponse") | ("openai_chat_completions", "createChatCompletion") => {
+                Some(Self::OpenAi)
+            }
+
             ("anthropic_messages", "messages_post") => Some(Self::Anthropic),
             ("google_gemini", "generateContent" | "streamGenerateContent") => Some(Self::Google),
             ("amazon_bedrock", "Converse") => Some(Self::Bedrock),
@@ -279,10 +282,12 @@ fn take_json_capture(ctx: &mut HttpFilterContext<'_>) -> Vec<u8> {
 /// five providers (OpenAI, Anthropic, Google, Bedrock Converse, Azure), plus
 /// a header-only extraction path for Bedrock `InvokeModel`.
 ///
-/// `provider: auto` selects the dialect per request from the endpoint path,
-/// for routes that serve several API formats behind one base URL. Paths with
-/// no usage format (health checks, `/v1/models`, `count_tokens`) are skipped
-/// and remain unmetered.
+/// `provider: auto` selects the dialect per request from the [`AiOperationMatch`]
+/// that the `ai_operation` classifier publishes. Only inference-bearing
+/// operations (`createResponse`, `createChatCompletion`, `messages_post`,
+/// `generateContent`, `streamGenerateContent`, `Converse`, `InvokeModel`)
+/// are metered; auxiliary operations (list, get, delete, `count_tokens`)
+/// are skipped.
 ///
 /// # YAML
 ///

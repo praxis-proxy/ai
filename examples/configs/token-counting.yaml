@@ -97,7 +97,7 @@ filter_chains:
       - filter: token_usage_headers
 
       - filter: token_count
-        provider: openai   # openai | anthropic | google | bedrock | bedrock_invoke_model | azure | auto
+        provider: openai   # openai | anthropic | google | bedrock | bedrock_invoke_model | azure
 
       - filter: access_log
 

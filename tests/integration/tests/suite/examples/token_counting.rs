@@ -408,8 +408,12 @@ fn auto_unmeterable_path_passes_through_unmetered() {
     let backend = Backend::fixed(OPENAI_JSON)
         .header("content-type", "application/json")
         .start_with_shutdown();
-    let proxy_port = free_port();
-    let config = token_count_config(proxy_port, backend.port(), "auto");
+    let (proxy_port, admin_port) = (free_port(), free_port());
+    let config = load_example_config(
+        "token-counting-auto.yaml",
+        proxy_port,
+        HashMap::from([("127.0.0.1:3000", backend.port()), ("127.0.0.1:9901", admin_port)]),
+    );
     let proxy = start_proxy(&config);
 
     let raw = http_send(proxy.addr(), &json_post("/v1/models", "{}"));

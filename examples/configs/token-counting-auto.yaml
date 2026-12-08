@@ -2,21 +2,20 @@
 #
 # The `auto` provider variant of token-counting.yaml: one chain serves
 # several AI API dialects behind a single base URL and picks the usage
-# parser per request from the endpoint path.
+# parser per request from the `ai_operation` classification.
 #
-# Path-to-parser mapping:
-#   /v1/responses, /v1/chat/completions, /v1/completions -> OpenAI
-#     (Azure's /openai/deployments/... paths share the OpenAI schema)
-#   /v1/messages                                         -> Anthropic
-#   ...:generateContent, ...:streamGenerateContent       -> Google
-#   .../converse                                         -> Bedrock
-#   .../invoke                                           -> Bedrock InvokeModel
+# Operation-to-parser mapping (resolved from ai_operation classification):
+#   createResponse       (openai_responses)         -> OpenAI
+#   createChatCompletion (openai_chat_completions)  -> OpenAI
+#   messages_post        (anthropic_messages)        -> Anthropic
+#   generateContent, streamGenerateContent (google_gemini) -> Google
+#   Converse             (amazon_bedrock)            -> Bedrock
+#   InvokeModel          (amazon_bedrock)            -> Bedrock InvokeModel
 #
-# Paths with no usage format (health checks, /v1/models,
-# /v1/messages/count_tokens) are skipped and stay unmetered. The AWS
-# streaming endpoints (/converse-stream, /invoke-with-response-stream)
-# are also skipped: their bodies are AWS EventStream frames, which no
-# parser can read.
+# Operations with no inference usage (health checks, list/get/delete,
+# count_tokens) are skipped and stay unmetered. The AWS EventStream
+# operations (ConverseStream, InvokeModelWithResponseStream) are also
+# skipped: their bodies are EventStream frames no parser can read.
 #
 # Usage:
 #   cargo run -p praxis-ai-proxy -- -c examples/configs/token-counting-auto.yaml
