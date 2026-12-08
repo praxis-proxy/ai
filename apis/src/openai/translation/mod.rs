@@ -2263,6 +2263,446 @@ mod tests {
         assert_eq!(messages[2]["tool_calls"][0]["id"], "c2");
     }
 
+    #[test]
+    fn parallel_tool_answers_reorder_to_tool_calls_order() {
+        let mapped = map(&json!({
+            "model": "m",
+            "input": [
+                {"type": "function_call", "call_id": "c1", "name": "f1", "arguments": "{}"},
+                {"type": "function_call", "call_id": "c2", "name": "f2", "arguments": "{}"},
+                {"type": "function_call", "call_id": "c3", "name": "f3", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "c3", "output": "third"},
+                {"type": "function_call_output", "call_id": "c2", "output": "second"},
+                {"type": "function_call_output", "call_id": "c1", "output": "first"},
+            ]
+        }));
+        assert_eq!(
+            mapped["messages"],
+            json!([
+                {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [
+                        {"id": "c1", "type": "function", "function": {"name": "f1", "arguments": "{}"}},
+                        {"id": "c2", "type": "function", "function": {"name": "f2", "arguments": "{}"}},
+                        {"id": "c3", "type": "function", "function": {"name": "f3", "arguments": "{}"}}
+                    ]
+                },
+                {"role": "tool", "tool_call_id": "c1", "content": "first"},
+                {"role": "tool", "tool_call_id": "c2", "content": "second"},
+                {"role": "tool", "tool_call_id": "c3", "content": "third"},
+            ]),
+            "answers pulled after a shared block follow tool_calls order, not arrival order"
+        );
+    }
+
+    #[test]
+    fn answer_before_its_block_passes_through_for_backend_rejection() {
+        let mapped = map(&json!({
+            "model": "m",
+            "input": [
+                {"type": "function_call_output", "call_id": "call_1", "output": "early result"},
+                {"type": "function_call", "call_id": "call_1", "name": "lookup", "arguments": "{}"},
+            ]
+        }));
+        assert_eq!(
+            mapped["messages"],
+            json!([
+                {"role": "tool", "tool_call_id": "call_1", "content": "early result"},
+                {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "lookup", "arguments": "{}"}
+                    }]
+                },
+            ]),
+            "an answer that precedes its block cannot be repaired by reordering and passes through"
+        );
+    }
+
+    #[test]
+    fn duplicate_call_ids_across_blocks_consume_answers_in_order() {
+        let mapped = map(&json!({
+            "model": "m",
+            "input": [
+                {"type": "function_call", "call_id": "dup", "name": "first", "arguments": "{}"},
+                {"role": "user", "content": "interlude"},
+                {"type": "function_call", "call_id": "dup", "name": "second", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "dup", "output": "answer one"},
+                {"type": "function_call_output", "call_id": "dup", "output": "answer two"},
+            ]
+        }));
+        assert_eq!(
+            mapped["messages"],
+            json!([
+                {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "dup",
+                        "type": "function",
+                        "function": {"name": "first", "arguments": "{}"}
+                    }]
+                },
+                {"role": "tool", "tool_call_id": "dup", "content": "answer one"},
+                {"role": "user", "content": "interlude"},
+                {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "dup",
+                        "type": "function",
+                        "function": {"name": "second", "arguments": "{}"}
+                    }]
+                },
+                {"role": "tool", "tool_call_id": "dup", "content": "answer two"},
+            ]),
+            "the first block expecting a duplicated call ID consumes the first answer, the second the next"
+        );
+    }
+
+    #[test]
+    fn duplicate_call_id_within_one_block_pulls_both_answers() {
+        let mapped = map(&json!({
+            "model": "m",
+            "input": [
+                {"type": "function_call", "call_id": "dup", "name": "f1", "arguments": "{}"},
+                {"type": "function_call", "call_id": "dup", "name": "f2", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "dup", "output": "answer one"},
+                {"type": "function_call_output", "call_id": "dup", "output": "answer two"},
+            ]
+        }));
+        assert_eq!(
+            mapped["messages"],
+            json!([
+                {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [
+                        {"id": "dup", "type": "function", "function": {"name": "f1", "arguments": "{}"}},
+                        {"id": "dup", "type": "function", "function": {"name": "f2", "arguments": "{}"}}
+                    ]
+                },
+                {"role": "tool", "tool_call_id": "dup", "content": "answer one"},
+                {"role": "tool", "tool_call_id": "dup", "content": "answer two"},
+            ]),
+            "a block expecting the same call ID twice pulls one answer per expectation, in order"
+        );
+    }
+
+    #[test]
+    fn large_parallel_tool_history_translates_in_order() {
+        const K: usize = 2000;
+        let mut input = Vec::with_capacity(K * 2);
+        for i in 0..K {
+            input.push(json!({
+                "type": "function_call",
+                "call_id": format!("call_{i}"),
+                "name": format!("fn_{i}"),
+                "arguments": "{}",
+            }));
+        }
+        // Answers arrive in reverse call order: the repair must reorder every
+        // answer behind its block, and the old per-ID scan hit its quadratic
+        // worst case (k(k+1)/2 visits) on exactly this shape.
+        for i in (0..K).rev() {
+            input.push(json!({
+                "type": "function_call_output",
+                "call_id": format!("call_{i}"),
+                "output": format!("result_{i}"),
+            }));
+        }
+        let mapped = map(&json!({"model": "m", "input": input}));
+        let messages = mapped["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), K + 1, "one assistant block plus k tool answers");
+        let tool_calls = messages[0]["tool_calls"].as_array().unwrap();
+        assert_eq!(tool_calls.len(), K, "adjacent calls share one assistant message");
+        for (i, call) in tool_calls.iter().enumerate() {
+            assert_eq!(call["id"], json!(format!("call_{i}")), "tool_calls keep call order");
+        }
+        for (i, message) in messages.iter().enumerate().skip(1) {
+            let call = i - 1;
+            assert_eq!(message["role"], "tool");
+            assert_eq!(message["tool_call_id"], json!(format!("call_{call}")));
+            assert_eq!(message["content"], json!(format!("result_{call}")));
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Answer-pull planning: boundaries (issue #1892 QE package)
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn empty_input_history_yields_no_messages() {
+        let mapped = map(&json!({"model": "m", "input": []}));
+        assert_eq!(
+            mapped["messages"],
+            json!([]),
+            "empty history must translate to no messages"
+        );
+    }
+
+    #[test]
+    fn single_call_single_answer_is_minimal_pairing() {
+        let mapped = map(&json!({
+            "model": "m",
+            "input": [
+                {"type": "function_call", "call_id": "solo", "name": "f", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "solo", "output": "only"},
+            ]
+        }));
+        assert_eq!(
+            mapped["messages"],
+            json!([
+                {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [
+                        {"id": "solo", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+                    ]
+                },
+                {"role": "tool", "tool_call_id": "solo", "content": "only"},
+            ]),
+            "k=1 is the minimal pairing shape"
+        );
+    }
+
+    #[test]
+    fn trailing_block_with_no_answer_stands_alone() {
+        let mapped = map(&json!({
+            "model": "m",
+            "input": [
+                {"role": "user", "content": "hi"},
+                {"type": "function_call", "call_id": "lonely", "name": "f", "arguments": "{}"},
+            ]
+        }));
+        assert_eq!(
+            mapped["messages"],
+            json!([
+                {"role": "user", "content": "hi"},
+                {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [
+                        {"id": "lonely", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+                    ]
+                },
+            ]),
+            "a block at the end with nothing after it must not invent or drop messages"
+        );
+    }
+
+    #[test]
+    fn empty_string_call_id_pairs_like_any_other_id() {
+        let mapped = map(&json!({
+            "model": "m",
+            "input": [
+                {"type": "function_call", "call_id": "", "name": "f", "arguments": "{}"},
+                {"role": "user", "content": "interlude"},
+                {"type": "function_call_output", "call_id": "", "output": "blank id answer"},
+            ]
+        }));
+        assert_eq!(
+            mapped["messages"],
+            json!([
+                {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [
+                        {"id": "", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+                    ]
+                },
+                {"role": "tool", "tool_call_id": "", "content": "blank id answer"},
+                {"role": "user", "content": "interlude"},
+            ]),
+            "an empty-string call ID is a valid string and must pair; it is not absence"
+        );
+    }
+
+    #[test]
+    fn unicode_call_id_is_matched_opaquely() {
+        let mapped = map(&json!({
+            "model": "m",
+            "input": [
+                {"type": "function_call", "call_id": "🦀-ü-𐌾", "name": "f", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "🦀-ü-𐌾", "output": "opaque"},
+                {"type": "function_call_output", "call_id": "🦀-ü", "output": "prefix only"},
+            ]
+        }));
+        assert_eq!(
+            mapped["messages"],
+            json!([
+                {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [
+                        {"id": "🦀-ü-𐌾", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+                    ]
+                },
+                {"role": "tool", "tool_call_id": "🦀-ü-𐌾", "content": "opaque"},
+                {"role": "tool", "tool_call_id": "🦀-ü", "content": "prefix only"},
+            ]),
+            "IDs match by full string equality; a prefix-only ID matches nothing and passes through"
+        );
+    }
+
+    #[test]
+    fn numeric_looking_call_ids_stay_opaque_strings() {
+        let mapped = map(&json!({
+            "model": "m",
+            "input": [
+                {"type": "function_call", "call_id": "18446744073709551615", "name": "f", "arguments": "{}"},
+                {"type": "function_call", "call_id": "0", "name": "f", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "18446744073709551615", "output": "max"},
+                {"type": "function_call_output", "call_id": "0", "output": "zero"},
+            ]
+        }));
+        assert_eq!(
+            mapped["messages"],
+            json!([
+                {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [
+                        {"id": "18446744073709551615", "type": "function", "function": {"name": "f", "arguments": "{}"}},
+                        {"id": "0", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+                    ]
+                },
+                {"role": "tool", "tool_call_id": "18446744073709551615", "content": "max"},
+                {"role": "tool", "tool_call_id": "0", "content": "zero"},
+            ]),
+            "IDs resembling usize::MAX and 0 must never be parsed as integers or collide"
+        );
+    }
+
+    #[test]
+    fn answer_for_a_later_block_positioned_before_it_stays_in_place() {
+        let mapped = map(&json!({
+            "model": "m",
+            "input": [
+                {"type": "function_call", "call_id": "one", "name": "f", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "two", "output": "early for block two"},
+                {"type": "function_call", "call_id": "two", "name": "f", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "one", "output": "late for block one"},
+            ]
+        }));
+        assert_eq!(
+            mapped["messages"],
+            json!([
+                {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [
+                        {"id": "one", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+                    ]
+                },
+                {"role": "tool", "tool_call_id": "one", "content": "late for block one"},
+                {"role": "tool", "tool_call_id": "two", "content": "early for block two"},
+                {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [
+                        {"id": "two", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+                    ]
+                },
+            ]),
+            "an answer positioned before its own block is ineligible everywhere and stays in place"
+        );
+    }
+
+    #[test]
+    fn partially_answered_block_pulls_only_present_answers() {
+        let mapped = map(&json!({
+            "model": "m",
+            "input": [
+                {"type": "function_call", "call_id": "answered", "name": "f", "arguments": "{}"},
+                {"type": "function_call", "call_id": "missing", "name": "f", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "answered", "output": "here"},
+                {"role": "user", "content": "turn"},
+            ]
+        }));
+        assert_eq!(
+            mapped["messages"],
+            json!([
+                {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [
+                        {"id": "answered", "type": "function", "function": {"name": "f", "arguments": "{}"}},
+                        {"id": "missing", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+                    ]
+                },
+                {"role": "tool", "tool_call_id": "answered", "content": "here"},
+                {"role": "user", "content": "turn"},
+            ]),
+            "a missing answer must not be invented and must not block the present one"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Answer-pull planning: determinism and concurrency
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn translation_is_deterministic_across_repeated_calls() {
+        let request = json!({
+            "model": "m",
+            "input": [
+                {"type": "function_call", "call_id": "b", "name": "f", "arguments": "{}"},
+                {"role": "user", "content": "mid"},
+                {"type": "function_call", "call_id": "a", "name": "f", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "a", "output": "A"},
+                {"type": "function_call_output", "call_id": "b", "output": "B"},
+            ]
+        });
+        let first = map(&request);
+        for _ in 0..50 {
+            assert_eq!(
+                map(&request),
+                first,
+                "planning output must not depend on HashMap iteration order"
+            );
+        }
+    }
+
+    #[test]
+    fn concurrent_translations_of_identical_history_agree() {
+        let mut input = Vec::new();
+        for i in 0..200 {
+            input.push(json!({
+                "type": "function_call",
+                "call_id": format!("call_{i}"),
+                "name": "f",
+                "arguments": "{}"
+            }));
+        }
+        for i in (0..200).rev() {
+            input.push(json!({
+                "type": "function_call_output",
+                "call_id": format!("call_{i}"),
+                "output": format!("result_{i}")
+            }));
+        }
+        let request = json!({"model": "m", "input": input});
+        let expected = map(&request);
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let request = request.clone();
+                std::thread::spawn(move || map(&request))
+            })
+            .collect();
+        for handle in handles {
+            assert_eq!(
+                handle.join().expect("translation thread must not panic"),
+                expected,
+                "concurrent translations of one history must agree; no shared planning state"
+            );
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Request translation: tool definitions
     // -------------------------------------------------------------------------

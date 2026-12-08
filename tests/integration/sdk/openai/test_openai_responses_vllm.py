@@ -13524,6 +13524,54 @@ def test_native_chat_completions_ttft_labeled_by_request_model(ttft_proxy):
     )
 
 
+@requires_real_inference
+def test_native_chat_completions_tool_round_trip(ttft_proxy):
+    """Complete an SDK tool round trip through the native vLLM route."""
+    praxis_port, _ = ttft_proxy
+    tool = {
+        "type": "function",
+        "function": {
+            "name": "lookup_code",
+            "description": "Look up the requested code.",
+            "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+        },
+    }
+    messages = [{"role": "user", "content": "Call lookup_code, then reply with the code it returns."}]
+    with _make_openai_client(praxis_port) as client:
+        first = client.chat.completions.create(
+            model=VLLM_MODEL,
+            messages=messages,
+            tools=[tool],
+            tool_choice={"type": "function", "function": {"name": "lookup_code"}},
+            max_tokens=256,
+        )
+        choice = first.choices[0]
+        assert choice.finish_reason == "tool_calls"
+        call, = choice.message.tool_calls
+        assert call.type == "function"
+        assert call.function.name == "lookup_code"
+        assert json.loads(call.function.arguments) == {}
+
+        final = client.chat.completions.create(
+            model=VLLM_MODEL,
+            messages=[
+                *messages,
+                {"role": "assistant", "tool_calls": [call.model_dump(exclude_none=True)]},
+                {"role": "tool", "tool_call_id": call.id, "content": "The code is ZEBRA-204."},
+            ],
+            tools=[tool],
+            tool_choice="none",
+            max_tokens=256,
+        )
+    final_choice = final.choices[0]
+    assert final_choice.finish_reason == "stop"
+    assert final_choice.message.content and "ZEBRA-204" in final_choice.message.content
+    assert final.usage is not None
+    assert final.usage.prompt_tokens > 0
+    assert final.usage.completion_tokens > 0
+    assert final.usage.total_tokens == final.usage.prompt_tokens + final.usage.completion_tokens
+
+
 @pytest.fixture()
 def native_guardrails_client(tmp_path, request):
     """Use the request guardrail example with passing NeMo and native backend mocks."""
