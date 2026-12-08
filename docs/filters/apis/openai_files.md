@@ -15,7 +15,24 @@ The three local operations require a trusted owner: place `state_owner` earlier 
 
 Not yet available: the filter is not registered, so the pipeline rejects it until catalog provisioning and registration land (#504).
 
-No settings yet: catalog and store provisioning land with the serving runtime wiring. Unknown fields are rejected so a misspelled setting fails at pipeline construction.
+Unknown fields are rejected so a misspelled setting fails at pipeline construction.
+
+## Configuration
+
+| Field | Type | Required | Description |
+|-------|------|---------|-------------|
+| `catalog` | object | yes | Metadata catalog settings. |
+| `catalog.postgres` | object | yes | `PostgreSQL` catalog. Requires `store-postgres`. |
+| `catalog.postgres.database_url` | string (secret) | yes | Database connection URL. Wrapped in [`SecretString`] to prevent accidental logging of credentials. |
+| `catalog.postgres.files_table` | string | no | Table name for file records. Defaults to `openai_files`. |
+| `catalog.postgres.tenant_quota_bytes` | integer | yes | Per-tenant byte quota across live and reserved files. |
+| `catalog.postgres.pool` | PoolConfig | no | Connection pool tuning options. |
+| `catalog.postgres.ssl_mode` | SslMode | no | TLS mode for `PostgreSQL` connections. |
+| `catalog.postgres.ssl_root_cert` | string (secret) | no | Path to a PEM-encoded root CA certificate. |
+| `catalog.postgres.ssl_client_cert` | string (secret) | no | Path to a PEM-encoded client certificate for mutual TLS. |
+| `catalog.postgres.ssl_client_key` | string (secret) | no | Path to the PEM-encoded PKCS#8 private key for `ssl_client_cert`. |
+| `catalog.postgres.require_certificate_authentication` | bool | no | Enforce the certificate-authentication compliance profile. |
+| `catalog.postgres.allow_private_database_url` | bool | no | Allow `PostgreSQL` URLs that target local-sensitive addresses (local development and tests only). |
 
 ## Example
 
@@ -24,4 +41,11 @@ No settings yet: catalog and store provisioning land with the serving runtime wi
   mode: single_tenant
   tenant_id: development
 - filter: openai_files
+  catalog:
+    postgres:
+      database_url: "${DATABASE_URL}"
+      files_table: openai_files # optional, default openai_files
+      tenant_quota_bytes: 10737418240
+      # optional: pool, ssl_mode, ssl_root_cert, ssl_client_cert, ssl_client_key,
+      #           require_certificate_authentication, allow_private_database_url
 ```

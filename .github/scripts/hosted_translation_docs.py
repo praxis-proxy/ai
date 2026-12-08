@@ -64,7 +64,11 @@ commit. A release with no matching run shows `not_run`. Update the pinned
 model snapshot in the SDK suite when OpenAI retires it.
 
 Praxis injects the OpenAI key upstream and the SDK uses a dummy local key.
-Gateway authorization, tenant isolation, and retries are outside this suite.
+A separate [gateway access test](../../tests/integration/sdk/openai/test_cloud_gateway_access.py)
+runs the same translation chain with two tenant listeners and controlled upstreams.
+It checks that rejected requests never reach either backend and that an admitted
+request reaches its tenant's Chat Completions endpoint with the translated system
+message and the tenant's upstream bearer token. Retry behavior is unqualified.
 
 ## OpenAI Responses to Chat Completions
 
