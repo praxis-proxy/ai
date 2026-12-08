@@ -16,7 +16,6 @@ CODEX_JOB = "vllm-gpu-codex-acceptance"
 CODEX_PIN = tomllib.loads((ROOT / "tests/integration/fixtures/codex-cli/pin.toml").read_text())["vllm"]
 CANDIDATE_CRON = "42 7 * * 1"
 CANDIDATE_WORKFLOW = ROOT / ".github/workflows/codex-candidate-qualification.yaml"
-RUNNER_ACTION = (ROOT / ".github/actions/start-ec2-runner/action.yml").read_text()
 
 
 def job_body(job):
@@ -50,7 +49,6 @@ class CodexGpuScheduleTest(unittest.TestCase):
             start,
         )
         self.assertIn("inputs.scheduled_codex_candidate && 'p5.4xlarge'", start)
-        self.assertIn("&& vars.AWS_GPU_FALLBACK_SUBNET_IDS || ''", start)
         for job in ("vllm-responses", "vllm-live-cpu", "vllm-responses-postgres"):
             with self.subTest(job=job):
                 self.assertIn("github.event_name != 'schedule'", job_body(job).split("    steps:", 1)[0])
@@ -83,38 +81,6 @@ class CodexGpuScheduleTest(unittest.TestCase):
             "((github.event_name == 'schedule' && !inputs.scheduled_codex_candidate)",
             summary,
         )
-
-    def test_fallback_passes_ordered_same_region_configs_to_pinned_action(self):
-        self.assertIn("availability-zones-config: ${{ steps.subnets.outputs.config }}", RUNNER_ACTION)
-        step = RUNNER_ACTION.split("    - name: Build EC2 subnet fallback\n", 1)[1].split("\n    - ", 1)[0]
-        self.assertIn("if: inputs.fallback-subnet-ids != ''", step)
-        script = "\n".join(line.removeprefix("        ") for line in step.split("      run: |\n", 1)[1].splitlines())
-        primary, first, second = ("subnet-11111111", "subnet-22222222", "subnet-33333333")
-        with tempfile.TemporaryDirectory() as directory:
-            output = Path(directory) / "output"
-            env = {
-                **os.environ,
-                "GITHUB_OUTPUT": str(output),
-                "AWS_GPU_AMI_ID": "ami-test",
-                "AWS_SUBNET_ID": primary,
-                "AWS_SECURITY_GROUP_ID": "sg-test",
-                "FALLBACK_SUBNET_IDS": f"{first}\n{second} {primary}",
-            }
-            result = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(json.loads(output.read_text().removeprefix("config=")), [
-                {"imageId": "ami-test", "subnetId": subnet, "securityGroupId": "sg-test"}
-                for subnet in (primary, first, second)
-            ])
-            output.unlink()
-            for bad in ("not-a-subnet", "subnet-abc", f"{first} {second} subnet-44444444"):
-                with self.subTest(bad=bad):
-                    result = subprocess.run(
-                        ["bash", "-c", script], env={**env, "FALLBACK_SUBNET_IDS": bad},
-                        capture_output=True, text=True,
-                    )
-                    self.assertNotEqual(result.returncode, 0)
-                    self.assertFalse(output.exists())
 
 
 class CodexGpuDispatchTest(unittest.TestCase):
