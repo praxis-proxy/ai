@@ -253,6 +253,8 @@ test-responses-features:
 	PRAXIS_AI_BIN=$(abspath $(or $(CARGO_TARGET_DIR),target)/debug/praxis-ai) PRAXIS_TEST_RESPONSES_ONLY=1 \
 		uv run tests/integration/sdk/openai/test_openai_conversations.py \
 		-k 'passthrough_chain_forwards_create or agentic_loop_requires_separate_feature'
+	PRAXIS_TEST_BINARY=$(abspath $(or $(CARGO_TARGET_DIR),target)/debug/praxis-ai) PRAXIS_TEST_RESPONSES_ONLY=1 \
+		uv run --script tests/integration/sdk/openai/test_cloud_gateway_access.py -k responses-to-chat
 
 test-feature-isolation: test-responses-features
 	@for group in openai-responses openai-agentic-loop openai-file-resolve-filter openai-mcp-tools; do \

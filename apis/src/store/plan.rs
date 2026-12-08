@@ -13,7 +13,9 @@ use std::{collections::HashMap, sync::Arc};
 
 #[cfg(feature = "openai-conversations")]
 use praxis_ai_store::EffectiveConfigKey;
-use praxis_ai_store::{BackendError, ReaperConfig, ReaperPolicy, StoreBackendFactory};
+use praxis_ai_store::{
+    BackendError, BackendNamespaceKey, ReaperConfig, ReaperPolicy, SchemaObject, StoreBackendFactory,
+};
 use praxis_ai_store_lifecycle::{ProvisionError, StoreRef};
 use praxis_core::config::FilterEntry;
 use praxis_filter::{FilterError, parse_filter_config};
@@ -22,6 +24,8 @@ use serde_json::Value;
 #[cfg(feature = "openai-conversations")]
 use super::{CONVERSATIONS_STORE_FILTER_NAME, CONVERSATIONS_STORE_NAME, conversations_store_ref_config};
 use super::{DEFAULT_STORE_NAME, RESPONSE_STORE_FILTER_NAME, discovery::find_store_configs};
+#[cfg(feature = "openai-files")]
+use super::{FILE_CATALOG_NAME, FILES_FILTER_NAME, files_catalog_backend_id, files_store_ref_config};
 
 /// Location of a store reference within a transport's registry plans.
 pub type StoreRefLocation = (usize, usize);
@@ -39,10 +43,13 @@ pub fn discover_store_refs(
         .into_iter()
         .collect::<Result<Vec<_>, _>>()
         .map_err(|source| backend_error(DEFAULT_STORE_NAME, source))?;
-    let refs: Vec<StoreRef> = configs.iter().map(response_store_ref).collect::<Result<_, _>>()?;
+    #[cfg_attr(
+        not(any(feature = "openai-conversations", feature = "openai-files")),
+        expect(unused_mut, reason = "only the conversations and files discovery extend the refs")
+    )]
+    let mut refs: Vec<StoreRef> = configs.iter().map(response_store_ref).collect::<Result<_, _>>()?;
     #[cfg(feature = "openai-conversations")]
     {
-        let mut refs = refs;
         let configs = find_store_configs(roots, chains, CONVERSATIONS_STORE_FILTER_NAME)
             .into_iter()
             .collect::<Result<Vec<_>, _>>()
@@ -54,10 +61,26 @@ pub fn discover_store_refs(
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|error| backend_error(CONVERSATIONS_STORE_NAME, BackendError::Config(error.to_string())))?,
         );
-        Ok(refs)
     }
-    #[cfg(not(feature = "openai-conversations"))]
+    #[cfg(feature = "openai-files")]
+    refs.extend(discover_files_refs(roots, chains)?);
     Ok(refs)
+}
+
+/// Strict discovery of files catalogs.
+#[cfg(feature = "openai-files")]
+fn discover_files_refs(
+    roots: &[String],
+    chains: &HashMap<&str, &[FilterEntry]>,
+) -> Result<Vec<StoreRef>, ProvisionError> {
+    find_store_configs(roots, chains, FILES_FILTER_NAME)
+        .into_iter()
+        .map(|config| {
+            let config = config.map_err(|source| backend_error(FILE_CATALOG_NAME, source))?;
+            files_store_ref(&config)
+                .map_err(|error| backend_error(FILE_CATALOG_NAME, BackendError::Config(error.to_string())))
+        })
+        .collect()
 }
 
 /// Discover stores using the Praxis server's existing permissive behavior.
@@ -67,24 +90,44 @@ pub fn discover_store_refs(
 /// and skipped, matching the server's pre-extraction planning behavior.
 #[must_use]
 pub fn discover_store_refs_permissive(roots: &[String], chains: &HashMap<&str, &[FilterEntry]>) -> Vec<StoreRef> {
-    let refs: Vec<StoreRef> = find_store_configs(roots, chains, RESPONSE_STORE_FILTER_NAME)
+    #[cfg_attr(
+        not(any(feature = "openai-conversations", feature = "openai-files")),
+        expect(unused_mut, reason = "only the conversations and files discovery extend the refs")
+    )]
+    let mut refs: Vec<StoreRef> = find_store_configs(roots, chains, RESPONSE_STORE_FILTER_NAME)
         .into_iter()
         .filter_map(Result::ok)
         .filter_map(|config| response_store_ref(&config).ok())
         .collect();
     #[cfg(feature = "openai-conversations")]
     {
-        let mut refs = refs;
         refs.extend(
             find_store_configs(roots, chains, CONVERSATIONS_STORE_FILTER_NAME)
                 .into_iter()
                 .filter_map(Result::ok)
                 .filter_map(|config| permissive_conversations_ref(&config)),
         );
-        refs
     }
-    #[cfg(not(feature = "openai-conversations"))]
+    #[cfg(feature = "openai-files")]
+    refs.extend(
+        find_store_configs(roots, chains, FILES_FILTER_NAME)
+            .into_iter()
+            .filter_map(Result::ok)
+            .filter_map(|config| permissive_files_ref(&config)),
+    );
     refs
+}
+
+/// Log and skip an invalid files config without rejecting discovery.
+#[cfg(feature = "openai-files")]
+fn permissive_files_ref(config: &serde_yaml::Value) -> Option<StoreRef> {
+    match files_store_ref(config) {
+        Ok(store_ref) => Some(store_ref),
+        Err(error) => {
+            tracing::error!(error = %error, "files store config could not be prepared for provisioning");
+            None
+        },
+    }
 }
 
 /// Preserve the server's Conversations diagnostics without rejecting discovery.
@@ -233,14 +276,26 @@ pub fn discover_store_declarations_permissive(
     roots: &[String],
     chains: &HashMap<&str, &[FilterEntry]>,
 ) -> Result<Vec<StoreDeclaration>, ProvisionError> {
+    #[cfg_attr(
+        not(any(feature = "openai-conversations", feature = "openai-files")),
+        expect(
+            unused_mut,
+            reason = "only the conversations and files discovery extend the declarations"
+        )
+    )]
+    let mut declarations = discover_response_declarations_permissive(roots, chains)?;
     #[cfg(feature = "openai-conversations")]
-    {
-        let mut declarations = discover_response_declarations_permissive(roots, chains)?;
-        declarations.extend(discover_conversations_declarations_permissive(roots, chains)?);
-        Ok(declarations)
-    }
-    #[cfg(not(feature = "openai-conversations"))]
-    discover_response_declarations_permissive(roots, chains)
+    declarations.extend(discover_conversations_declarations_permissive(roots, chains)?);
+    // A files catalog has no reaper policy yet.
+    #[cfg(feature = "openai-files")]
+    declarations.extend(
+        find_store_configs(roots, chains, FILES_FILTER_NAME)
+            .into_iter()
+            .filter_map(Result::ok)
+            .filter_map(|config| permissive_files_ref(&config))
+            .map(|store_ref| (store_ref, None)),
+    );
+    Ok(declarations)
 }
 
 /// Discover reaper policy bindings reachable from the selected root chains.
@@ -373,6 +428,16 @@ fn conversations_store_ref(filter_config: &serde_yaml::Value) -> Result<StoreRef
     })
 }
 
+/// Build the file catalog ref; the `catalog` backend key selects the factory id.
+#[cfg(feature = "openai-files")]
+fn files_store_ref(filter_config: &serde_yaml::Value) -> Result<StoreRef, FilterError> {
+    Ok(StoreRef {
+        name: Arc::from(FILE_CATALOG_NAME),
+        backend_id: Arc::from(files_catalog_backend_id(filter_config)?),
+        config: files_store_ref_config(filter_config)?,
+    })
+}
+
 /// Remove accepted no-op `PostgreSQL` fields before dispatching to SQLite.
 fn normalize_sqlite_factory_config(backend: &str, config: &mut Value) {
     if backend != "sqlite" {
@@ -432,70 +497,26 @@ fn connection_key(
         .map_err(|source| backend_error(&store_ref.name, source))
 }
 
-/// Inventory table and generated index names for collision checks.
-///
-/// The index names must stay in exact lockstep with the names
-/// `store-backends` `schemas::generate_ddl` emits, including every per-table
-/// `created_at` index, so a configured table that shadows a generated index name
-/// is caught here rather than failing later at `CREATE INDEX`.
-#[expect(
-    clippy::too_many_lines,
-    reason = "linear inventory: one entry per configured table and every generated table and index name"
-)]
-fn schema_objects(config: &Value) -> Vec<(&'static str, String)> {
-    let mut objects = Vec::new();
-    for field in ["responses_table", "conversations_table", "items_table"] {
-        if let Some(table) = config.get(field).and_then(Value::as_str) {
-            objects.push((field, table.to_owned()));
-            match field {
-                "responses_table" => objects.extend([
-                    (
-                        "responses pending-approvals table",
-                        format!("{table}_pending_approvals"),
-                    ),
-                    ("responses schema-version table", format!("{table}_schema_version")),
-                    ("responses event-log table", format!("{table}_events")),
-                    ("responses created_at index", format!("idx_{table}_created_at")),
-                    (
-                        "responses event-log created_at index",
-                        format!("idx_{table}_events_created_at"),
-                    ),
-                    (
-                        "responses pending-approvals created_at index",
-                        format!("idx_{table}_pending_approvals_created_at"),
-                    ),
-                ]),
-                "conversations_table" => objects.extend([
-                    ("conversations tenant index", format!("idx_{table}_tenant_id")),
-                    ("conversations created_at index", format!("idx_{table}_created_at")),
-                ]),
-                _ => objects.extend([
-                    ("items conversation index", format!("idx_{table}_conversation")),
-                    ("items position index", format!("idx_{table}_position")),
-                    ("items created_at index", format!("idx_{table}_created_at")),
-                ]),
-            }
-        }
-    }
-    objects
+/// Ask a ref's own factory for the SQL objects its config creates.
+fn inventory(
+    store_ref: &StoreRef,
+    factory: &dyn StoreBackendFactory,
+) -> Result<Option<Vec<SchemaObject>>, ProvisionError> {
+    factory
+        .schema_objects(&store_ref.config)
+        .map_err(|source| backend_error(&store_ref.name, source))
 }
 
 /// Allow repeated DDL of the same kind, never a different schema shape.
-fn validate_objects(first: &StoreRef, second: &StoreRef) -> Result<(), ProvisionError> {
-    validate_config_objects(&first.name, &first.config, &second.config)
-}
-
-/// Check two schema inventories without changing either store reference.
-fn validate_config_objects(name: &str, first: &Value, second: &Value) -> Result<(), ProvisionError> {
-    let first_objects = schema_objects(first);
-    let second_objects = schema_objects(second);
-    for (first_kind, first_name) in &first_objects {
-        for (second_kind, second_name) in &second_objects {
-            if first_kind != second_kind && first_name.eq_ignore_ascii_case(second_name) {
+fn validate_objects(name: &str, first: &[SchemaObject], second: &[SchemaObject]) -> Result<(), ProvisionError> {
+    for first in first {
+        for second in second {
+            if first.kind != second.kind && first.name.eq_ignore_ascii_case(&second.name) {
                 return Err(backend_error(
                     name,
                     BackendError::Config(format!(
-                        "Store configurations target the same SQL namespace, but {first_kind} collides with {second_kind}; configure distinct responses_table, conversations_table, and items_table names"
+                        "Store configurations target the same SQL namespace, but {} collides with {}; configure distinct responses_table, conversations_table, items_table, and files_table names",
+                        first.kind, second.kind
                     )),
                 ));
             }
@@ -536,13 +557,6 @@ fn combined_config(
     };
     object.insert("items_table".to_owned(), items_table);
     Ok(Some(combined))
-}
-
-/// The server inventories only configs with both required SQL table names.
-fn complete_sql_inventory(config: &Value) -> bool {
-    ["responses_table", "conversations_table"]
-        .iter()
-        .all(|field| config.get(field).and_then(Value::as_str).is_some())
 }
 
 /// One compatible pairing and its complete factory-normalized identity.
@@ -664,8 +678,12 @@ pub fn coalesce_compatible_filter_refs<P: AsRef<[StoreRef]> + AsMut<[StoreRef]>>
             if let Some(candidate) = mutually_selected_candidate(&candidates, (plan_index, ref_index), &store_ref.name)
             {
                 let pair = (candidate.response, candidate.conversation);
-                if validated_pairs.insert(pair) && complete_sql_inventory(&candidate.config) {
-                    validate_config_objects(DEFAULT_STORE_NAME, &candidate.config, &candidate.config)?;
+                if validated_pairs.insert(pair)
+                    && let Some(objects) = factory_for(store_ref, factories)?
+                        .schema_objects(&candidate.config)
+                        .map_err(|source| backend_error(DEFAULT_STORE_NAME, source))?
+                {
+                    validate_objects(DEFAULT_STORE_NAME, &objects, &objects)?;
                 }
                 store_ref.config.clone_from(&candidate.config);
                 promoted.insert((plan_index, ref_index));
@@ -687,23 +705,33 @@ pub fn validate_sql_namespace_collisions<P: AsRef<[StoreRef]>>(
     let refs: Vec<&StoreRef> = plans.iter().flat_map(AsRef::as_ref).collect();
     for (index, first) in refs.iter().enumerate() {
         let factory = factory_for(first, factories)?;
-        let namespace = factory
-            .namespace_key(&first.config)
-            .map_err(|source| backend_error(&first.name, source))?;
-        validate_objects(first, first)?;
+        let Some(objects) = inventory(first, factory)? else {
+            continue;
+        };
+        validate_objects(&first.name, &objects, &objects)?;
+        let Some(namespace) = namespace_key(first, factory)? else {
+            continue;
+        };
         for second in refs.iter().skip(index + 1) {
-            if first.backend_id == second.backend_id
-                && namespace.is_some()
-                && namespace
-                    == factory
-                        .namespace_key(&second.config)
-                        .map_err(|source| backend_error(&second.name, source))?
+            let second_factory = factory_for(second, factories)?;
+            if namespace_key(second, second_factory)?.as_ref() == Some(&namespace)
+                && let Some(second_objects) = inventory(second, second_factory)?
             {
-                validate_objects(first, second)?;
+                validate_objects(&first.name, &objects, &second_objects)?;
             }
         }
     }
     Ok(())
+}
+
+/// Namespace key of one ref, computed by that ref's own factory.
+fn namespace_key(
+    store_ref: &StoreRef,
+    factory: &dyn StoreBackendFactory,
+) -> Result<Option<BackendNamespaceKey>, ProvisionError> {
+    factory
+        .namespace_key(&store_ref.config)
+        .map_err(|source| backend_error(&store_ref.name, source))
 }
 
 /// Check cross-store SQL namespace collisions using the server's existing scope.
@@ -725,29 +753,72 @@ pub fn validate_cross_store_collisions<P: AsRef<[StoreRef]>>(
         let Some(factory) = factories.get(first.backend_id.as_ref()).copied() else {
             continue;
         };
-        let Some(namespace) = factory
-            .namespace_key(&first.config)
-            .map_err(|source| backend_error(&first.name, source))?
-        else {
+        let Some(namespace) = namespace_key(first, factory)? else {
             continue;
         };
-        for second in refs
-            .iter()
-            .skip(index + 1)
-            .filter(|second| second.backend_id == first.backend_id)
-        {
-            let second_namespace = factory
-                .namespace_key(&second.config)
-                .map_err(|source| backend_error(&second.name, source))?;
-            if second_namespace.as_ref() == Some(&namespace)
-                && complete_sql_inventory(&first.config)
-                && complete_sql_inventory(&second.config)
+        let Some(objects) = inventory(first, factory)? else {
+            continue;
+        };
+        for second in refs.iter().skip(index + 1) {
+            let Some(second_factory) = factories.get(second.backend_id.as_ref()).copied() else {
+                continue;
+            };
+            if namespace_key(second, second_factory)?.as_ref() == Some(&namespace)
+                && let Some(second_objects) = inventory(second, second_factory)?
             {
-                validate_objects(first, second)?;
+                validate_objects(&first.name, &objects, &second_objects)?;
             }
         }
     }
     Ok(())
+}
+
+/// Reject files catalogs that share a table in one namespace but disagree on
+/// the tenant quota.
+///
+/// The quota is held per catalog instance, so two instances over one table
+/// with different limits would each enforce their own. This runs across all
+/// plans because [`deduplicate_refs`] only collapses refs inside one listener.
+///
+/// # Errors
+///
+/// Returns a configuration error for the first conflicting pair.
+#[cfg(feature = "openai-files")]
+pub fn validate_files_catalog_conflicts<P: AsRef<[StoreRef]>>(
+    plans: &[P],
+    factories: &HashMap<&str, &dyn StoreBackendFactory>,
+) -> Result<(), ProvisionError> {
+    let refs: Vec<&StoreRef> = plans
+        .iter()
+        .flat_map(AsRef::as_ref)
+        .filter(|store_ref| store_ref.name.as_ref() == FILE_CATALOG_NAME)
+        .collect();
+    for (index, first) in refs.iter().enumerate() {
+        let Some(namespace) = namespace_key(first, factory_for(first, factories)?)? else {
+            continue;
+        };
+        for second in refs.iter().skip(index + 1) {
+            let same_table = catalog_field(first, "files_table") == catalog_field(second, "files_table");
+            if same_table
+                && catalog_field(first, "tenant_quota_bytes") != catalog_field(second, "tenant_quota_bytes")
+                && namespace_key(second, factory_for(second, factories)?)?.as_ref() == Some(&namespace)
+            {
+                return Err(backend_error(
+                    &first.name,
+                    BackendError::Config(
+                        "files catalogs share one files_table but configure different tenant_quota_bytes".to_owned(),
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// One field of a files ref's config.
+#[cfg(feature = "openai-files")]
+fn catalog_field<'a>(store_ref: &'a StoreRef, field: &str) -> Option<&'a Value> {
+    store_ref.config.get(field)
 }
 
 /// Collapse repeated bindings within one registry, rejecting different identities.
@@ -793,7 +864,7 @@ pub fn deduplicate_refs(
 #[expect(clippy::expect_used, clippy::indexing_slicing, reason = "tests")]
 mod tests {
     use async_trait::async_trait;
-    use praxis_ai_store::{BackendNamespaceKey, EffectiveConfigKey, ProvisionedBackend};
+    use praxis_ai_store::{EffectiveConfigKey, ProvisionedBackend};
     use serde_json::json;
 
     use super::*;
@@ -919,7 +990,7 @@ mod tests {
         conversation.config["items_table"] = json!("responses");
         let plans = vec![vec![response, conversation]];
         validate_cross_store_collisions(&plans, &factories()).expect("incomplete inventory is not newly rejected");
-        assert!(validate_sql_namespace_collisions(&plans, &factories()).is_err());
+        validate_sql_namespace_collisions(&plans, &factories()).expect("no inventory, no check");
     }
 
     #[test]
@@ -963,8 +1034,9 @@ mod tests {
             store_ref.config["responses_table"] = json!("responses");
             store_ref.config["conversations_table"] = json!("conversations");
             store_ref.config["items_table"] = json!(table);
+            let objects = inventory(&store_ref, &TestFactory).expect("config").expect("inventory");
             assert!(
-                validate_objects(&store_ref, &store_ref).is_err(),
+                validate_objects("default", &objects, &objects).is_err(),
                 "generated collision: {table}"
             );
         }
@@ -1030,7 +1102,10 @@ mod tests {
     fn generated_schema_collisions_require_one_namespace() {
         let mut response = reference("default", "a");
         response.config["responses_table"] = json!("responses");
+        response.config["conversations_table"] = json!("conversations");
         let mut conversation = reference("conversations", "a");
+        conversation.config["responses_table"] = json!("other_responses");
+        conversation.config["conversations_table"] = json!("other_conversations");
         conversation.config["items_table"] = json!("RESPONSES_EVENTS");
         let mut refs = vec![response, conversation];
         assert!(validate_sql_namespace_collisions(std::slice::from_ref(&refs), &factories()).is_err());
@@ -1135,6 +1210,10 @@ mod tests {
             ))
         }
 
+        fn schema_objects(&self, config: &Value) -> Result<Option<Vec<SchemaObject>>, BackendError> {
+            Ok(praxis_ai_store::responses_schema_objects_from_config(config))
+        }
+
         fn namespace_key(&self, config: &Value) -> Result<Option<BackendNamespaceKey>, BackendError> {
             Ok(config
                 .get("database_url")
@@ -1159,6 +1238,185 @@ mod tests {
             name: Arc::from(name),
             backend_id: Arc::from("sqlite"),
             config: json!({"database_url": url}),
+        }
+    }
+
+    #[cfg(feature = "openai-files")]
+    const FILES_FILTER: &str = "- filter: openai_files\n  catalog:\n    postgres:\n      database_url: postgres://u:p@127.0.0.1/db\n      tenant_quota_bytes: 1024\n";
+
+    #[cfg(feature = "openai-files")]
+    fn chain(yaml: &str) -> Vec<FilterEntry> {
+        serde_yaml::from_str(yaml).expect("filter chain")
+    }
+
+    #[cfg(feature = "openai-files")]
+    #[test]
+    fn discovers_files_ref_with_defaults() {
+        let filters = chain(FILES_FILTER);
+        let chains = HashMap::from([("main", filters.as_slice())]);
+        let roots = ["main".to_owned()];
+        for refs in [
+            discover_store_refs(&roots, &chains).expect("strict"),
+            discover_store_refs_permissive(&roots, &chains),
+        ] {
+            assert_eq!(refs.len(), 1);
+            assert_eq!(refs[0].name.as_ref(), FILE_CATALOG_NAME);
+            assert_eq!(
+                refs[0].backend_id.as_ref(),
+                praxis_ai_store::POSTGRES_FILE_CATALOG_BACKEND_ID
+            );
+            assert!(refs[0].config.get("backend").is_none());
+            assert_eq!(refs[0].config["files_table"], "openai_files");
+        }
+    }
+
+    #[cfg(feature = "openai-files")]
+    #[test]
+    fn discovers_files_filter_in_nested_branch_chain() {
+        let main = chain(
+            "- filter: iterative_request_router\n  steps:\n    - filters:\n        - filter: openai_files\n          catalog:\n            postgres:\n              database_url: postgres://u:p@127.0.0.1/db\n              tenant_quota_bytes: 1\n",
+        );
+        let named = chain(FILES_FILTER);
+        let chains = HashMap::from([("main", main.as_slice()), ("named", named.as_slice())]);
+        let roots = ["main".to_owned(), "named".to_owned()];
+        assert_eq!(discover_store_refs(&roots, &chains).expect("strict").len(), 2);
+    }
+
+    #[cfg(feature = "openai-files")]
+    #[test]
+    fn invalid_files_config_is_strict_error_and_permissive_skip() {
+        let filters = chain("- filter: openai_files\n  catalog:\n    postgres:\n      bogus: 1\n");
+        let chains = HashMap::from([("main", filters.as_slice())]);
+        let roots = ["main".to_owned()];
+        assert!(discover_store_refs(&roots, &chains).is_err());
+        assert!(discover_store_refs_permissive(&roots, &chains).is_empty());
+    }
+
+    /// Offline stand-in for the catalog factory: namespace comes from the config.
+    #[cfg(feature = "openai-files")]
+    struct FilesFactory;
+
+    #[cfg(feature = "openai-files")]
+    #[async_trait]
+    impl StoreBackendFactory for FilesFactory {
+        fn backend_id(&self) -> &str {
+            praxis_ai_store::POSTGRES_FILE_CATALOG_BACKEND_ID
+        }
+
+        fn effective_key(&self, config: &Value) -> Result<EffectiveConfigKey, BackendError> {
+            Ok(EffectiveConfigKey::new(config.to_string()))
+        }
+
+        fn namespace_key(&self, config: &Value) -> Result<Option<BackendNamespaceKey>, BackendError> {
+            Ok(config["database_url"].as_str().map(BackendNamespaceKey::new))
+        }
+
+        fn schema_objects(&self, config: &Value) -> Result<Option<Vec<SchemaObject>>, BackendError> {
+            Ok(config["files_table"].as_str().map(|t| {
+                vec![
+                    SchemaObject::new("files_table", t),
+                    SchemaObject::new("files schema-version table", format!("{t}_schema_version")),
+                    SchemaObject::new("files store-binding table", format!("{t}_store_binding")),
+                    SchemaObject::new("files list index", format!("{t}_list_idx")),
+                    SchemaObject::new("files expiry index", format!("{t}_expiry_idx")),
+                    SchemaObject::new("files pending index", format!("{t}_pending_idx")),
+                    SchemaObject::new("files lease index", format!("{t}_lease_idx")),
+                ]
+            }))
+        }
+
+        async fn build(&self, _config: &Value) -> Result<ProvisionedBackend, BackendError> {
+            Err(BackendError::Unavailable("offline test factory".to_owned()))
+        }
+    }
+
+    #[cfg(feature = "openai-files")]
+    fn files_factories() -> HashMap<&'static str, &'static dyn StoreBackendFactory> {
+        let files: &dyn StoreBackendFactory = &FilesFactory;
+        let mut all = factories();
+        all.insert(praxis_ai_store::POSTGRES_FILE_CATALOG_BACKEND_ID, files);
+        all
+    }
+
+    #[cfg(feature = "openai-files")]
+    fn files_ref(url: &str, table: &str, quota: u64) -> StoreRef {
+        StoreRef {
+            name: Arc::from(FILE_CATALOG_NAME),
+            backend_id: Arc::from(praxis_ai_store::POSTGRES_FILE_CATALOG_BACKEND_ID),
+            config: json!({ "database_url": url, "files_table": table, "tenant_quota_bytes": quota }),
+        }
+    }
+
+    #[cfg(feature = "openai-files")]
+    fn sql_ref(name: &str, url: &str, responses: &str, conversations: &str) -> StoreRef {
+        let mut store_ref = reference(name, url);
+        store_ref.config["responses_table"] = json!(responses);
+        store_ref.config["conversations_table"] = json!(conversations);
+        store_ref
+    }
+
+    #[cfg(feature = "openai-files")]
+    #[test]
+    fn files_table_colliding_with_other_store_tables_is_rejected() {
+        for table in ["responses", "conversations"] {
+            let plans = vec![vec![
+                sql_ref("default", "a", "responses", "conversations"),
+                files_ref("a", table, 1),
+            ]];
+            assert!(
+                validate_cross_store_collisions(&plans, &files_factories()).is_err(),
+                "files_table {table}"
+            );
+        }
+    }
+
+    #[cfg(feature = "openai-files")]
+    #[test]
+    fn files_table_shadowing_generated_names_is_rejected_both_ways() {
+        let plans = vec![vec![
+            sql_ref("default", "a", "responses", "conv"),
+            files_ref("a", "responses_events", 1),
+        ]];
+        assert!(validate_cross_store_collisions(&plans, &files_factories()).is_err());
+        let plans = vec![vec![
+            sql_ref("default", "a", "files_store_binding", "conv"),
+            files_ref("a", "files", 1),
+        ]];
+        assert!(validate_cross_store_collisions(&plans, &files_factories()).is_err());
+        assert!(validate_sql_namespace_collisions(&plans, &files_factories()).is_err());
+        let own = vec![vec![files_ref("a", "files", 1)]];
+        validate_sql_namespace_collisions(&own, &files_factories()).expect("generated names are distinct");
+    }
+
+    #[cfg(feature = "openai-files")]
+    #[test]
+    fn files_table_on_a_different_database_is_accepted() {
+        let plans = vec![vec![
+            sql_ref("default", "a", "responses", "conversations"),
+            files_ref("b", "responses", 1),
+        ]];
+        validate_cross_store_collisions(&plans, &files_factories()).expect("distinct namespaces");
+        validate_sql_namespace_collisions(&plans, &files_factories()).expect("distinct namespaces");
+    }
+
+    #[cfg(feature = "openai-files")]
+    #[test]
+    fn identical_files_refs_deduplicate() {
+        let mut refs = vec![files_ref("a", "f", 1), files_ref("a", "f", 1)];
+        deduplicate_refs("test", &mut refs, &files_factories()).expect("identical");
+        assert_eq!(refs.len(), 1);
+    }
+
+    #[cfg(feature = "openai-files")]
+    #[test]
+    fn files_quota_conflict_across_plans_is_rejected() {
+        let factories = files_factories();
+        let plans = vec![vec![files_ref("a", "f", 1)], vec![files_ref("a", "f", 2)]];
+        let error = validate_files_catalog_conflicts(&plans, &factories).expect_err("quota conflict");
+        assert!(error.to_string().contains("tenant_quota_bytes"));
+        for other in [files_ref("a", "f", 1), files_ref("a", "g", 2), files_ref("b", "f", 2)] {
+            let plans = vec![vec![files_ref("a", "f", 1)], vec![other]];
+            validate_files_catalog_conflicts(&plans, &factories).expect("compatible");
         }
     }
 }

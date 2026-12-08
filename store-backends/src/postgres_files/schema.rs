@@ -7,7 +7,7 @@
 //! index names derive from it, the same way the response
 //! store derives its auxiliary names.
 
-use praxis_ai_store::{StoreError, validate_table_identifier};
+use praxis_ai_store::{SchemaObject, StoreError, validate_table_identifier};
 
 use crate::{
     postgres::{begin_initialization, check_schema_version, run_ddl, validate_expected_tables},
@@ -19,13 +19,18 @@ use crate::{
     not(test),
     expect(dead_code, reason = "no caller until provisioning is wired in (#504)")
 )]
-pub(crate) const DEFAULT_FILES_TABLE: &str = "praxis_files";
+pub(crate) const DEFAULT_FILES_TABLE: &str = "openai_files";
 
 /// Current files schema version. Bump this when the DDL changes.
 pub(super) const FILES_SCHEMA_VERSION: i64 = 1;
 
 /// Suffix appended to the files table name for the schema version table.
 const VERSION_SUFFIX: &str = "_schema_version";
+
+/// Suffix appended to the files table name for the store binding table.
+///
+/// Shorter than [`VERSION_SUFFIX`], so [`MAX_FILES_TABLE_LEN`] is unchanged.
+const BINDING_SUFFIX: &str = "_store_binding";
 
 /// Suffix of the listing index, which also serves the tenant quota sum.
 const LIST_INDEX_SUFFIX: &str = "_list_idx";
@@ -38,6 +43,18 @@ const PENDING_INDEX_SUFFIX: &str = "_pending_idx";
 
 /// Suffix of the partial index behind the cleanup lease claim.
 const LEASE_INDEX_SUFFIX: &str = "_lease_idx";
+
+/// Suffix of the files table primary-key constraint (and its index).
+const PRIMARY_KEY_SUFFIX: &str = "_pkey";
+
+/// Suffix of the unique constraint on `storage_key`.
+const STORAGE_KEY_UNIQUE_SUFFIX: &str = "_storage_uq";
+
+/// Suffix of the schema version table primary-key constraint.
+const VERSION_KEY_SUFFIX: &str = "_ver_pkey";
+
+/// Suffix of the store binding table primary-key constraint.
+const BINDING_KEY_SUFFIX: &str = "_bind_pkey";
 
 /// `PostgreSQL` truncates identifiers longer than this many bytes.
 pub(super) const POSTGRES_MAX_IDENTIFIER_LEN: usize = 63;
@@ -69,9 +86,26 @@ const FILES_TABLE: ExpectedTable = ExpectedTable {
     unique_indexes: &[&["storage_key"]],
 };
 
+/// The store binding table contract: a singleton primary key.
+const BINDING_TABLE: ExpectedTable = ExpectedTable {
+    columns: &["singleton", "store_id", "bound_at"],
+    primary_key: &["singleton"],
+    unique_indexes: &[],
+};
+
 /// Derive the schema version table name from the files table name.
 pub(crate) fn version_table(files: &str) -> String {
     format!("{files}{VERSION_SUFFIX}")
+}
+
+/// Derive the store binding table name from the files table name.
+///
+/// The table holds at most one row recording the byte store this catalog's
+/// `storage_key`s live in (one bucket per catalog). It is created now so that
+/// enforcing the binding later needs no schema version bump; nothing reads or
+/// writes it yet (#504).
+pub(crate) fn binding_table(files: &str) -> String {
+    format!("{files}{BINDING_SUFFIX}")
 }
 
 /// Derive the listing index name from the files table name.
@@ -94,11 +128,58 @@ pub(super) fn lease_index(files: &str) -> String {
     format!("{files}{LEASE_INDEX_SUFFIX}")
 }
 
+/// Derive the files table primary-key constraint name.
+///
+/// Constraints are named explicitly, so the names are deterministic and the
+/// collision inventory does not depend on `PostgreSQL`'s name generation. Every
+/// constraint suffix is no longer than [`VERSION_SUFFIX`], so
+/// [`MAX_FILES_TABLE_LEN`] still bounds them.
+pub(super) fn primary_key(files: &str) -> String {
+    format!("{files}{PRIMARY_KEY_SUFFIX}")
+}
+
+/// Derive the `storage_key` unique constraint name.
+pub(super) fn storage_key_unique(files: &str) -> String {
+    format!("{files}{STORAGE_KEY_UNIQUE_SUFFIX}")
+}
+
+/// Derive the schema version table primary-key constraint name.
+pub(super) fn version_key(files: &str) -> String {
+    format!("{files}{VERSION_KEY_SUFFIX}")
+}
+
+/// Derive the store binding table primary-key constraint name.
+pub(super) fn binding_key(files: &str) -> String {
+    format!("{files}{BINDING_KEY_SUFFIX}")
+}
+
+/// Every table and index the files schema creates for one files table name,
+/// including the indexes behind its named key constraints.
+///
+/// Must stay in lockstep with `generate_files_ddl`; the server's offline
+/// collision check compares these names. Indexes share the relation
+/// namespace with tables, so `f1` and `f1_pkey` collide.
+pub(crate) fn schema_objects(files: &str) -> Vec<SchemaObject> {
+    vec![
+        SchemaObject::new("files primary-key index", primary_key(files)),
+        SchemaObject::new("files storage-key unique index", storage_key_unique(files)),
+        SchemaObject::new("files schema-version primary-key index", version_key(files)),
+        SchemaObject::new("files store-binding primary-key index", binding_key(files)),
+        SchemaObject::new("files_table", files),
+        SchemaObject::new("files schema-version table", version_table(files)),
+        SchemaObject::new("files store-binding table", binding_table(files)),
+        SchemaObject::new("files list index", list_index(files)),
+        SchemaObject::new("files expiry index", expiry_index(files)),
+        SchemaObject::new("files pending index", pending_index(files)),
+        SchemaObject::new("files lease index", lease_index(files)),
+    ]
+}
+
 /// Validate the files table name against shared and `PostgreSQL` rules.
 ///
 /// The name is interpolated unquoted into DDL, so it must be a plain
 /// lowercase identifier short enough for every derived name to fit.
-fn validate_files_table(files: &str) -> Result<(), StoreError> {
+pub(crate) fn validate_files_table(files: &str) -> Result<(), StoreError> {
     validate_table_identifier(files)?;
     validate_postgres_identifier_case("files table name", files)?;
     validate_postgres_identifier_len("files table name", files, MAX_FILES_TABLE_LEN)
@@ -106,13 +187,15 @@ fn validate_files_table(files: &str) -> Result<(), StoreError> {
 
 /// DDL for the files table itself.
 fn files_table_ddl(files: &str) -> String {
+    let pkey = primary_key(files);
+    let unique = storage_key_unique(files);
     format!(
         "CREATE TABLE IF NOT EXISTS {files} (\n\
-         \x20 id            TEXT   PRIMARY KEY,\n\
+         \x20 id            TEXT   CONSTRAINT {pkey} PRIMARY KEY,\n\
          \x20 tenant_id     TEXT   NOT NULL,\n\
          \x20 owner_issuer  TEXT   NOT NULL,\n\
          \x20 owner_subject TEXT   NOT NULL,\n\
-         \x20 storage_key   TEXT   NOT NULL UNIQUE,\n\
+         \x20 storage_key   TEXT   NOT NULL CONSTRAINT {unique} UNIQUE,\n\
          \x20 filename      TEXT   NOT NULL,\n\
          \x20 purpose       TEXT,\n\
          \x20 state         TEXT   NOT NULL\n\
@@ -159,17 +242,39 @@ fn lease_index_ddl(files: &str) -> String {
     )
 }
 
+/// DDL for the schema version table: one `version` row, checked at startup.
+fn version_table_ddl(files: &str) -> String {
+    let versions = version_table(files);
+    let key = version_key(files);
+    format!("CREATE TABLE IF NOT EXISTS {versions} (version BIGINT CONSTRAINT {key} PRIMARY KEY)")
+}
+
+/// DDL for the store binding table: at most one row, enforced by the `singleton` key.
+///
+/// The key is `TEXT` because the shared schema validator accepts only text keys.
+fn binding_table_ddl(files: &str) -> String {
+    let binding = binding_table(files);
+    let key = binding_key(files);
+    format!(
+        "CREATE TABLE IF NOT EXISTS {binding} (\n\
+         \x20 singleton TEXT        CONSTRAINT {key} PRIMARY KEY DEFAULT 'binding' CHECK (singleton = 'binding'),\n\
+         \x20 store_id  TEXT        NOT NULL,\n\
+         \x20 bound_at  TIMESTAMPTZ NOT NULL DEFAULT now()\n\
+         )"
+    )
+}
+
 /// Generate the idempotent DDL statements for the files schema.
 pub(super) fn generate_files_ddl(files: &str) -> Result<Vec<String>, StoreError> {
     validate_files_table(files)?;
-    let versions = version_table(files);
     Ok(vec![
         files_table_ddl(files),
         list_index_ddl(files),
         expiry_index_ddl(files),
         pending_index_ddl(files),
         lease_index_ddl(files),
-        format!("CREATE TABLE IF NOT EXISTS {versions} (version BIGINT PRIMARY KEY)"),
+        version_table_ddl(files),
+        binding_table_ddl(files),
     ])
 }
 
@@ -187,7 +292,11 @@ pub(crate) async fn initialize_files_schema(pool: &sqlx::PgPool, files: &str) ->
     let ddl = generate_files_ddl(files)?;
     let mut initialization = begin_initialization(pool).await?;
     run_ddl(&mut initialization, &ddl).await?;
-    validate_expected_tables(&mut initialization, &[(files.to_owned(), FILES_TABLE)]).await?;
+    validate_expected_tables(
+        &mut initialization,
+        &[(files.to_owned(), FILES_TABLE), (binding_table(files), BINDING_TABLE)],
+    )
+    .await?;
     check_schema_version(&mut initialization, &version_table(files), FILES_SCHEMA_VERSION).await?;
     initialization
         .commit()

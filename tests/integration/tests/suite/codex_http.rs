@@ -2757,7 +2757,7 @@ pub(super) async fn run_codex_with_client(
     let SpawnedCodex {
         child,
         codex_home: _home,
-    } = spawn_codex_with_client(codex_bin, options, client_value);
+    } = spawn_codex(codex_bin, options, client_value);
     let captured = capture_child_output(child, execution_timeout).await;
 
     let output = CodexOutput {
@@ -2783,18 +2783,8 @@ pub(super) struct SpawnedCodex {
     pub(super) codex_home: tempfile::TempDir,
 }
 
-/// Start Codex with isolated configuration, credentials, input, and workspace.
-#[cfg(all(feature = "store-sqlite", unix))]
-pub(super) fn spawn_codex(codex_bin: &OsStr, options: CodexRunOptions<'_>) -> SpawnedCodex {
-    spawn_codex_with_client(codex_bin, options, None)
-}
-
-/// Start Codex with an optional synthetic owner value.
-fn spawn_codex_with_client(
-    codex_bin: &OsStr,
-    options: CodexRunOptions<'_>,
-    client_value: Option<&str>,
-) -> SpawnedCodex {
+/// Start an isolated Codex process with an optional synthetic owner value.
+pub(super) fn spawn_codex(codex_bin: &OsStr, options: CodexRunOptions<'_>, client_value: Option<&str>) -> SpawnedCodex {
     let CodexRunOptions {
         web_search,
         proxy_base_url,
