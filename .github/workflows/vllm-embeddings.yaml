@@ -55,6 +55,8 @@ jobs:
           model-path: ${{ steps.vllm_image.outputs.model-path }}
           # The image is local after the step above; there is nothing to pull.
           pull: "false"
+          # The official CPU image's worker needs the shm headroom to survive.
+          device-args: --shm-size=4g --cap-add=SYS_NICE
           tool-call-parser: ""
           reasoning-parser: ""
           max-model-len: ${{ steps.vllm_image.outputs.max-model-len }}
