@@ -797,3 +797,112 @@ fn openai_responses_to_chat_completions_preserves_nonzero_zero_and_absent_cache_
     assert_eq!(resp3["usage"]["input_tokens_details"]["cached_tokens"], 80);
     assert_eq!(resp3["usage"]["input_tokens_details"]["cache_write_tokens"], 0);
 }
+
+#[test]
+fn compact_rejected_on_translated_route() {
+    let chat_response = serde_json::json!({
+        "id": "chatcmpl_compact",
+        "object": "chat.completion",
+        "model": "gpt-4.1-mini",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "Hi"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3}
+    });
+    let backend = StatefulCapturingBackend::new(vec![(200, chat_response.to_string())]).start_with_shutdown();
+    let proxy_port = free_port();
+    let (config, _db) = load_test_config(
+        "compact_rejected",
+        proxy_port,
+        &HashMap::from([("127.0.0.1:3001", backend.port())]),
+    );
+    let proxy = start_proxy(&config);
+
+    let create_raw = http_send(
+        proxy.addr(),
+        &json_post(
+            "/v1/responses",
+            r#"{"model":"gpt-4.1-mini","input":"Hello","stream":false,"store":true}"#,
+        ),
+    );
+    assert_eq!(parse_status(&create_raw), 200);
+    let created: serde_json::Value = serde_json::from_str(&parse_body(&create_raw)).unwrap();
+    let response_id = created["id"].as_str().unwrap();
+
+    let raw = http_send(
+        proxy.addr(),
+        &json_post(
+            "/v1/responses/compact",
+            &format!(r#"{{"previous_response_id":"{response_id}"}}"#),
+        ),
+    );
+    let response: serde_json::Value = serde_json::from_str(&parse_body(&raw)).expect("error response should be JSON");
+
+    assert_eq!(parse_status(&raw), 400);
+    assert_eq!(response["error"]["type"], "invalid_request_error");
+    assert!(
+        response["error"]["message"].as_str().unwrap().contains("compact"),
+        "error must name the operation: {response}"
+    );
+    assert_eq!(
+        backend.requests().len(),
+        1,
+        "only the create request should reach the backend, not compact"
+    );
+}
+
+#[test]
+fn count_input_tokens_rejected_on_translated_route() {
+    let backend = StatefulCapturingBackend::new(vec![(200, r#"{}"#.to_owned())]).start_with_shutdown();
+    let proxy_port = free_port();
+    let (config, _db) = load_test_config(
+        "count_tokens_rejected",
+        proxy_port,
+        &HashMap::from([("127.0.0.1:3001", backend.port())]),
+    );
+    let proxy = start_proxy(&config);
+
+    let raw = http_send(
+        proxy.addr(),
+        &json_post("/v1/responses/input_tokens", r#"{"model":"gpt-4.1","input":"hello"}"#),
+    );
+    let response: serde_json::Value = serde_json::from_str(&parse_body(&raw)).expect("error response should be JSON");
+
+    assert_eq!(parse_status(&raw), 400);
+    assert_eq!(response["error"]["type"], "invalid_request_error");
+    assert!(
+        response["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("count input tokens"),
+        "error must name the operation: {response}"
+    );
+    assert!(
+        backend.requests().is_empty(),
+        "count input tokens must not reach the backend on a translated route"
+    );
+}
+
+#[test]
+fn cancel_rejected_on_translated_route() {
+    let backend = StatefulCapturingBackend::new(vec![(200, r#"{}"#.to_owned())]).start_with_shutdown();
+    let proxy_port = free_port();
+    let (config, _db) = load_test_config(
+        "cancel_rejected",
+        proxy_port,
+        &HashMap::from([("127.0.0.1:3001", backend.port())]),
+    );
+    let proxy = start_proxy(&config);
+
+    let raw = http_send(proxy.addr(), &json_post("/v1/responses/resp_123/cancel", ""));
+    let response: serde_json::Value = serde_json::from_str(&parse_body(&raw)).expect("error response should be JSON");
+
+    assert_eq!(parse_status(&raw), 400);
+    assert_eq!(response["error"]["type"], "invalid_request_error");
+    assert!(
+        response["error"]["message"].as_str().unwrap().contains("cancel"),
+        "error must name the operation: {response}"
+    );
+    assert!(
+        backend.requests().is_empty(),
+        "cancel must not reach the backend on a translated route"
+    );
+}

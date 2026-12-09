@@ -1232,8 +1232,9 @@ fn non_ok_sse_rejection() -> FilterAction {
 ///
 /// Uses the route registry directly so the guard does not depend on
 /// `ai_operation` being in the pipeline. WebSocket upgrades never reach
-/// this point: the translator's `StreamBuffer` body mode causes core to
-/// reject opaque upgrades before the body phase.
+/// this point; on shipped translated configs another selected filter
+/// (e.g. `openai_responses_request`) requires body processing, so
+/// core refuses the opaque upgrade before the body phase.
 fn reject_untranslatable_operation(ctx: &HttpFilterContext<'_>) -> SelectedUpstreamBodyOutcome {
     if let Some(matched) =
         responses_routes::match_route(ctx.request.method.as_str(), ctx.request.uri.path(), Transport::Http)
@@ -1268,8 +1269,9 @@ fn untranslatable_rejection(operation: ResponsesOperation) -> Rejection {
         400,
         "invalid_request_error",
         &format!(
-            "The '{label}' operation is not supported on a Chat Completions \
-             translation route. Use a native Responses endpoint for this operation.",
+            "The '{label}' operation is not supported on this route. \
+             Ask your administrator to configure a native Responses endpoint \
+             for this operation.",
         ),
     )
 }
