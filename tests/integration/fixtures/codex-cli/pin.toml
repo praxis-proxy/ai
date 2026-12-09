@@ -38,6 +38,27 @@ archive = "codex-x86_64-unknown-linux-musl.tar.gz"
 # not `codex`.
 version_output = "codex-cli 0.174.0"
 
+[codex.apply_patch_grammar]
+# Codex release the vendored `apply_patch.lark` grammar was transcribed from.
+# Deliberately independent of [codex].version above, which moves weekly; this
+# only changes when the grammar itself is re-vendored. See the module doc in
+# apis/src/openai/responses/openai_client_tool_compat/custom_input.rs for the
+# upstream path and license.
+source_tag = "rust-v0.144.1"
+extraction_method = "transcribed verbatim from codex-rs/core/src/tools/handlers/apply_patch.lark at the tag above"
+# sha256 of apply_patch.lark's current bytes, recomputed (not copied) at pin time.
+digest = "d6367f4826ed608c424b0a308f3d6163527df63c22513d089b91863552f8bfeb"
+# The [codex].version this provenance block was last reviewed against. A
+# version bump that doesn't update this value means nobody re-checked whether
+# the new Codex release changed apply_patch's grammar; the offline test fails
+# until a human bumps it explicitly.
+#
+# Single-quoted (TOML literal string, same value as a basic string here): a
+# double-quoted `version = "{v}"` would collide with the `cargo xtask
+# check-pins` text anchor that enforces a single `[codex].version` occurrence
+# for the automated weekly pin bump.
+reviewed_against_version = '0.172.0'
+
 [vllm]
 # Backend pins for the GPU lane (`vllm-gpu-codex-acceptance`). The CPU lanes
 # ignore this block; they run against a scripted backend.
