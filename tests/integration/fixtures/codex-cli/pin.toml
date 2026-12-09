@@ -59,6 +59,23 @@ digest = "d6367f4826ed608c424b0a308f3d6163527df63c22513d089b91863552f8bfeb"
 # for the automated weekly pin bump.
 reviewed_against_version = '0.172.0'
 
+# Sanitized first Responses requests from the pinned client's default tool
+# profile, without and with one developer-configured MCP server. Offline
+# client-tool compatibility tests load them. Recapture with the ignored tests in
+# `tests/integration/tests/suite/codex_default_profile_capture.rs` when Codex's
+# default tools change, and record the capturing version here. Single-quoted
+# for the same `check-pins` anchor reason as `reviewed_against_version`.
+[codex.default_profile_fixtures]
+[codex.default_profile_fixtures."default-profile-first-request.json"]
+captured_with_version = '0.172.0'
+capture_method = "codex_default_profile_capture::capture_default_profile_first_request, PRAXIS_TEST_CODEX_BIN"
+sanitized = true
+
+[codex.default_profile_fixtures."default-profile-mcp-first-request.json"]
+captured_with_version = '0.172.0'
+capture_method = "codex_default_profile_capture::capture_default_profile_with_mcp_first_request, PRAXIS_TEST_CODEX_BIN"
+sanitized = true
+
 [vllm]
 # Backend pins for the GPU lane (`vllm-gpu-codex-acceptance`). The CPU lanes
 # ignore this block; they run against a scripted backend.
