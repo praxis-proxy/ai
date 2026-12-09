@@ -20,7 +20,7 @@ use self::config::OpenaiChatCompletionsToAnthropicStreamConfig;
 use super::openai_chat_completions_to_anthropic::{
     BOUND_PREFIX, CLIENT_MODEL, INCLUDE_USAGE, REQUEST_STREAM, map_stop_reason, total_input_tokens,
 };
-use crate::RecordAiMetadata as _;
+use crate::{RecordAiMetadata as _, openai::error_envelope::build_error_body};
 
 /// Registered filter identifier.
 const FILTER_NAME: &str = "openai_chat_completions_to_anthropic_stream";
@@ -133,7 +133,7 @@ impl OpenaiChatCompletionsToAnthropicStreamFilter {
 
     /// Emit a terminal OpenAI SSE error and `[DONE]` record.
     fn append_error(output: &mut BytesMut, message: &str) -> Result<(), FilterError> {
-        append_data(output, &json!({"error":{"message":message,"type":"server_error"}}))?;
+        append_data_bytes(output, build_error_body(message, "server_error", "internal_error"))?;
         append_done(output)?;
         Ok(())
     }
@@ -544,6 +544,16 @@ fn append_chunk(
 /// Encode a JSON SSE data record.
 fn append_data(output: &mut BytesMut, value: &Value) -> Result<(), FilterError> {
     let data = serde_json::to_vec(value).map_err(|error| FilterError::from(error.to_string()))?;
+    let record = SseRecord::builder()
+        .data(Bytes::from(data))
+        .build()
+        .map_err(|error| FilterError::from(error.to_string()))?;
+    output.extend_from_slice(&encode(&record));
+    Ok(())
+}
+
+/// Encode one pre-serialized OpenAI SSE data record.
+fn append_data_bytes(output: &mut BytesMut, data: Vec<u8>) -> Result<(), FilterError> {
     let record = SseRecord::builder()
         .data(Bytes::from(data))
         .build()
