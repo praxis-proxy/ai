@@ -642,7 +642,8 @@ def test_sampling_rejection_comes_from_upstream(client: OpenAI, api_version, str
         )
     assert exc.value.status_code == 400
     assert exc.value.response.json()["error"] == {
-        "code": 400, "type": "invalid_request_error", "message": "fixture backend rejected sampling",
+        "code": "invalid_request", "type": "invalid_request_error",
+        "message": "fixture backend rejected sampling", "param": None,
     }
     assert len(STATE.requests) == 1, "sampling must reach the backend before rejection"
     _, headers, body = STATE.requests[0]
