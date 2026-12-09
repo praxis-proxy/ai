@@ -115,7 +115,10 @@ pub(crate) struct S3StoreConfig {
     #[serde(default)]
     pub multipart_lifecycle_configured: bool,
 
-    /// Static credentials, each from a shared credential source.
+    /// Static credentials, each from a shared credential source. Read once when
+    /// the filter is built: a rotated secret file or an expired session token
+    /// has no effect until the pipeline is rebuilt, so byte-store requests can
+    /// fail until the configuration reloads or the proxy restarts.
     pub credentials: S3Credentials,
 }
 

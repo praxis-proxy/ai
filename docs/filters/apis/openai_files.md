@@ -40,7 +40,7 @@ Unknown fields are rejected so a misspelled setting fails at pipeline constructi
 | `store.s3.prefix` | string | no | Optional key prefix inside the bucket. Part of the store identity. Normalized on parse: one trailing `/` is removed. |
 | `store.s3.region` | string | yes | Region used for request signing. |
 | `store.s3.multipart_lifecycle_configured` | bool | no | Operator attestation that the bucket aborts incomplete multipart uploads. Must be `true`. |
-| `store.s3.credentials` | object | yes | Static credentials, each from a shared credential source. |
+| `store.s3.credentials` | object | yes | Static credentials, each from a shared credential source. Read once when the filter is built: a rotated secret file or an expired session token has no effect until the pipeline is rebuilt, so byte-store requests can fail until the configuration reloads or the proxy restarts. |
 | `store.s3.credentials.access_key_id` | CredentialSource | yes | Access key id. |
 | `store.s3.credentials.secret_access_key` | CredentialSource | yes | Secret access key. |
 | `store.s3.credentials.session_token` | CredentialSource | no | Optional session token for temporary credentials. |
