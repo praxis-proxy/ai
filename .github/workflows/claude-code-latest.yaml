@@ -11,9 +11,21 @@ name: Claude Code Latest Stable
 # pinned lanes: in this run's summary, and in its own tracking issue when a
 # scheduled run fails.
 #
+# The Bump Pins flow stays within the manifest's `major_series`, so this lane
+# does too: when npm's `latest` dist-tag crosses the series, the run records
+# the skip in the summary instead of installing a major the pinned launch
+# contract was not validated for. The series check here is a shell copy of the
+# dist-tag half of `npm_latest` (xtask/src/pins/upstream.rs); it stays separate
+# because version resolution must run before any Rust build — reusing xtask
+# would tax every no-op week with a cold compile — and this lane does not
+# reimplement the packument fallback, since a crossed dist-tag is a
+# re-validation event for the bump flow, not a release it can carry.
+#
 # When latest stable is the pin, the pinned lanes already cover it and the run
 # only records that. Native Messages has no CPU scenario; it runs against a new
 # release in `vllm-gpu-claude-acceptance` on the bump PR (`vllm-full-suite`).
+# The scenario runs with the same `openai-all,store-all` features as the pinned
+# CPU lane, keeping the two results comparable.
 # ------------------------------------------------------------------------------
 
 on:
@@ -35,7 +47,9 @@ jobs:
   latest-stable:
     if: github.repository_owner == 'praxis-proxy'
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    # A cold store-all compile with no target/ cache can be tight against the
+    # pinned CPU lane's 45m; a weekly dispatch after merge confirms.
+    timeout-minutes: 75
     permissions:
       contents: read
     outputs:
@@ -50,19 +64,35 @@ jobs:
         id: versions
         run: |
           set -euo pipefail
+          pin=tests/integration/fixtures/claude-code-cli/pin.toml
           latest=$(npm view @anthropic-ai/claude-code dist-tags.latest)
-          pinned=$(sed -n 's/^version = "\(.*\)"$/\1/p' tests/integration/fixtures/claude-code-cli/pin.toml)
+          pinned=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$pin")
+          major=$(sed -n 's/^major_series = \([0-9][0-9]*\)$/\1/p' "$pin")
           for value in "$latest" "$pinned"; do
             if [[ ! "$value" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
               echo "::error::expected a stable version, got '$value'"
               exit 1
             fi
           done
-          echo "latest=$latest" >> "$GITHUB_OUTPUT"
-          echo "pinned=$pinned" >> "$GITHUB_OUTPUT"
+          if [[ ! "$major" =~ ^[0-9]+$ ]]; then
+            echo "::error::expected major_series to be an integer, got '$major'"
+            exit 1
+          fi
+          {
+            echo "latest=$latest"
+            echo "pinned=$pinned"
+            echo "major=$major"
+            # The bump flow stays within `major_series`; a `latest` outside it is
+            # not a release it can carry, so this lane does not install it.
+            if [[ "${latest%%.*}" == "$major" && "$latest" != "$pinned" ]]; then
+              echo "run=true"
+            else
+              echo "run=false"
+            fi
+          } >> "$GITHUB_OUTPUT"
 
       - name: Setup Rust
-        if: steps.versions.outputs.latest != steps.versions.outputs.pinned
+        if: steps.versions.outputs.run == 'true'
         uses: praxis-proxy/conventions/.github/actions/setup-rust@4c5423e4197eadfe606d0397bed190e65ad86cf2 # v0.7.0
         with:
           # Registry-only, shared with the CI split jobs: a weekly cold compile
@@ -71,7 +101,7 @@ jobs:
           cache-target: "false"
 
       - name: Install latest stable Claude Code CLI
-        if: steps.versions.outputs.latest != steps.versions.outputs.pinned
+        if: steps.versions.outputs.run == 'true'
         env:
           LATEST: ${{ steps.versions.outputs.latest }}
         run: |
@@ -80,28 +110,36 @@ jobs:
 
       - name: Run the Messages to Chat Completions scenario
         id: translated
-        if: steps.versions.outputs.latest != steps.versions.outputs.pinned
+        if: steps.versions.outputs.run == 'true'
         env:
-          # The test returns early, and passes, without a binary.
+          # Without a binary the test returns early, and passes; require a real run.
           PRAXIS_TEST_CLAUDE_CODE_BIN: claude
+          PRAXIS_TEST_CLAUDE_CODE_REQUIRE_LIVE: "1"
         run: |
-          set -uo pipefail
-          cargo test -p praxis-tests-integration --test suite -- \
+          # GitHub's bash already runs -e -o pipefail: a failing cargo pipeline
+          # fails the step before these guards, and each grep fails it loudly.
+          set -euo pipefail
+          cargo test -p praxis-tests-integration --features openai-all,store-all --test suite -- \
             claude_code::pinned_claude_code_completes_messages_coding_workflow \
             --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/latest.log"
-          status=${PIPESTATUS[0]}
-          # A renamed test matches nothing and reports success.
-          if [ "$status" -eq 0 ] && ! grep -q '^test result: ok\. 1 passed' "$RUNNER_TEMP/latest.log"; then
+          # `--exact` on a renamed test matches nothing and reports success; the
+          # completion marker pins the guard to a client that actually ran.
+          grep -q '^test result: ok\. 1 passed' "$RUNNER_TEMP/latest.log" || {
             echo "::error::the Claude Code scenario did not run; update the test name in this workflow"
             exit 1
-          fi
-          exit "$status"
+          }
+          grep -q 'claude-code-coding-workflow-completed' "$RUNNER_TEMP/latest.log" || {
+            echo "::error::the Claude Code client did not run; the lane must not pass on a skipped client"
+            exit 1
+          }
 
       - name: Report latest stable result
         if: always()
         env:
           LATEST: ${{ steps.versions.outputs.latest }}
           PINNED: ${{ steps.versions.outputs.pinned }}
+          MAJOR: ${{ steps.versions.outputs.major }}
+          RUN: ${{ steps.versions.outputs.run }}
           OUTCOME: ${{ steps.translated.outcome }}
         run: |
           {
@@ -111,6 +149,8 @@ jobs:
               echo "Version resolution failed; nothing ran."
             elif [ "$LATEST" = "$PINNED" ]; then
               echo "Latest stable \`$LATEST\` is the pin. The pinned lanes cover it; nothing ran here."
+            elif [ "$RUN" != "true" ]; then
+              echo "npm's \`latest\` is \`$LATEST\`, outside the pinned major series (\`$MAJOR.x\` in pin.toml). Bump Pins stays on \`$MAJOR.x\`, so this lane did not install \`$LATEST\`. Re-validate the manifest for the new major before bumping."
             else
               echo "| Client | Route | Backend | Result |"
               echo "|---|---|---|---|"

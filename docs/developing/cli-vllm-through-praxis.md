@@ -1184,7 +1184,9 @@ request with that checklist, gated by the GPU acceptance lanes
 (`vllm-full-suite` label) before review.
 
 The weekly `Claude Code Latest Stable` workflow runs the CPU Messages → Chat
-Completions scenario against npm's `latest` Claude Code, separately from the
-pinned lanes. It reports in the run summary and opens or updates its own issue
-when a scheduled run fails. Native Messages runs against a new release only in
-`vllm-gpu-claude-acceptance` on the bump PR.
+Completions scenario against the newest npm release in the pinned major
+series, separately from the pinned lanes. It reports in the run summary and
+opens or updates its own issue when a scheduled run fails. When npm's `latest`
+crosses the pinned `major_series`, the run records the skip in the summary
+instead, since Bump Pins stays on the pinned series. Native Messages runs
+against a new release only in `vllm-gpu-claude-acceptance` on the bump PR.
