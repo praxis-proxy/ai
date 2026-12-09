@@ -148,10 +148,14 @@ fn one_request_uses_a_connector_and_a_request_named_server() {
     );
 
     for request in model.requests() {
-        for secret in [USER_KEY, ASSERTION, CLIENT_TOKEN] {
+        for (credential, secret) in [
+            ("the user MCP key", USER_KEY),
+            ("the authorization assertion", ASSERTION),
+            ("the client's MCP token", CLIENT_TOKEN),
+        ] {
             assert!(
                 !request.body.contains(secret) && !request.headers.contains(secret),
-                "the inference backend must not receive {secret}"
+                "the inference backend must not receive {credential}"
             );
         }
     }
