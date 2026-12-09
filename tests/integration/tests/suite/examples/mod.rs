@@ -15,6 +15,8 @@ mod anthropic_full_flow_agentic_chat;
 mod anthropic_mcp_broker_chain;
 #[cfg(feature = "anthropic-mcp-connector-filter")]
 mod anthropic_mcp_connector;
+#[cfg(all(feature = "anthropic-mcp-connector-filter", feature = "policy-engine"))]
+mod anthropic_mcp_request_named_servers;
 #[cfg(feature = "openai-responses")]
 mod anthropic_messages;
 mod anthropic_messages_native_vllm;
