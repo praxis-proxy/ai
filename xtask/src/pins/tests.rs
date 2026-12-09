@@ -135,6 +135,33 @@ fn drifted_vllm_image_is_reported_per_site() {
 }
 
 #[test]
+fn drifted_vllm_cpu_image_is_reported_per_site() {
+    for (path, from, to) in [
+        ("vllm/Containerfile.cpu", "@sha256:", "@sha256:0"),
+        // Drop a space from the anchor but keep the digest parseable, so the
+        // site anchor no longer matches what the manifest carries.
+        (
+            "vllm/images-cpu.json",
+            "\"base_image\": \"docker.io/",
+            "\"base_image\":\"docker.io/",
+        ),
+    ] {
+        let errors = errors_with(path, from, to);
+        assert_reported(&errors, &["vLLM CPU image", path]);
+    }
+}
+
+#[test]
+fn diverging_vllm_release_tags_are_reported() {
+    let errors = errors_with(
+        manifest::IMAGES_CPU,
+        "vllm-openai-cpu:v0.34.0@sha256:",
+        "vllm-openai-cpu:v0.33.0@sha256:",
+    );
+    assert_reported(&errors, &["same upstream release tag"]);
+}
+
+#[test]
 fn diverging_manifest_images_are_reported() {
     for path in [manifest::CLAUDE, manifest::CODEX] {
         let errors = errors_with(path, "base_image = \"docker.io/", "base_image = \"quay.io/");
@@ -494,7 +521,9 @@ mod bump {
     #[test]
     fn vllm_display_version_is_the_bare_tag() {
         let image = format!("docker.io/vllm/vllm-openai:v0.32.0@sha256:{}", "d".repeat(64));
+        let cpu_image = format!("docker.io/vllm/vllm-openai-cpu:v0.32.0@sha256:{}", "d".repeat(64));
         assert_eq!(display_version(Pin::Vllm, &image), "0.32.0");
+        assert_eq!(display_version(Pin::VllmCpu, &cpu_image), "0.32.0");
         assert_eq!(display_version(Pin::Pi, "1.4.0"), "1.4.0");
     }
 

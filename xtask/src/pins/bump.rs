@@ -171,7 +171,7 @@ fn discover(pin: Pin, manifests: &Manifests, upstream: &Upstream) -> Result<Outc
         Pin::OpencodeV2 => discover_opencode(&manifests.opencode_v2.opencode, &old, upstream),
         Pin::Pi => discover_pi(manifests, upstream),
         Pin::Codex => discover_codex(manifests, upstream),
-        Pin::Vllm => discover_vllm(&old, upstream),
+        Pin::Vllm | Pin::VllmCpu => discover_vllm(&old, upstream),
     };
     Ok(match discovered? {
         Err(reason) => Outcome::Skipped(pin, reason),
@@ -468,7 +468,7 @@ fn render_checklist(out: &mut String, repo: &Repo, update: &Update) {
 
 /// The bare version a pin's value names (the vLLM image's tag without `v`).
 pub(crate) fn display_version(pin: Pin, value: &str) -> String {
-    if pin != Pin::Vllm {
+    if !matches!(pin, Pin::Vllm | Pin::VllmCpu) {
         return value.to_owned();
     }
     value
@@ -487,7 +487,7 @@ fn release_link(pin: Pin, value: &str) -> String {
         Pin::OpencodeV2 => format!("https://www.npmjs.com/package/@opencode/cli/v/{version}"),
         Pin::Pi => format!("https://github.com/earendil-works/pi/releases/tag/v{version}"),
         Pin::Codex => format!("https://github.com/openai/codex/releases/tag/rust-v{version}"),
-        Pin::Vllm => format!("https://github.com/vllm-project/vllm/releases/tag/v{version}"),
+        Pin::Vllm | Pin::VllmCpu => format!("https://github.com/vllm-project/vllm/releases/tag/v{version}"),
     }
 }
 
@@ -551,6 +551,12 @@ const fn checklist_items(pin: Pin) -> &'static [&'static str] {
             "Review version-conditioned xfails and skips in the live SDK and suite tests.",
             "Re-check the client guide's vLLM claims and the CUDA image notes in `vllm-integration.yaml`.",
             "Rebuild the baked-model image (`vllm-gpu-container.yaml`).",
+        ],
+        Pin::VllmCpu => &[
+            "Review version-conditioned xfails and skips in the live SDK and suite tests.",
+            "Re-check the CPU lanes (`vllm-live-cpu`, `vllm-decisions-cpu`, `vllm-embeddings.yaml`, \
+             `openresponses-conformance.yaml`) against the new build.",
+            "Rebuild the baked-model images (`vllm-cpu-container.yaml`).",
         ],
     }
 }

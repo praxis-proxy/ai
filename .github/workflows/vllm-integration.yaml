@@ -37,6 +37,8 @@ on:
       - "Makefile"
       - "vllm/Containerfile"
       - "vllm/images.json"
+      - "vllm/Containerfile.cpu"
+      - "vllm/images-cpu.json"
       - ".github/scripts/vllm_qualification.py"
       - "tests/integration/sdk/openai/qualification_plugin.py"
       - ".github/actions/build-vllm-gpu/**"
@@ -205,17 +207,17 @@ env:
   # (debuginfo dominates artifact size), which also eases the hard 10 GB cache
   # cap so caches survive longer. Backtraces still resolve.
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
-  VLLM_IMAGE: "quay.io/opendatahub/vllm-cpu:Qwen3-0.6B-granite-embedding-125m-english@sha256:0212dc82981178033cb71c7477ba8ad1998fb6c0b1ee40646119fb9724ac951b"
-  VLLM_MODEL: "Qwen/Qwen3-0.6B"
-  # Every GPU job serves a model-baked image described by vllm/images.json and
-  # published by vllm-gpu-container.yaml; none is pinned here. Each job prepares
-  # it through the prepare-vllm-gpu-image action, which reuses an image an
+  # Every vLLM job serves a model-baked image described by vllm/images.json
+  # (GPU) or vllm/images-cpu.json (CPU), published by vllm-gpu-container.yaml and
+  # vllm-cpu-container.yaml respectively; none is pinned here. Each job prepares
+  # its image through the prepare-vllm-gpu-image action, which reuses an image an
   # earlier job on the runner prepared, else the published build when it matches
-  # this checkout, else builds it. The upstream vLLM image it builds FROM is
-  # pinned in vllm/Containerfile and in each client manifest's `base_image`.
+  # this checkout, else builds it. The upstream vLLM images it builds FROM are
+  # pinned in vllm/Containerfile and vllm/Containerfile.cpu (and in each client
+  # manifest's `base_image` for the GPU one).
   #
   # Model served on the GPU runner. A capable model is required for reliable
-  # tool-calling (file_search, MCP) — the 0.6B CPU model above is not. Qwen3-8B
+  # tool-calling (file_search, MCP) — the 0.6B CPU model is not. Qwen3-8B
   # fits the A10G (24GB) used by the g5.xlarge GPU runner with FlashAttention-2.
   VLLM_GPU_MODEL: "Qwen/Qwen3-8B"
   # Instance type for the ephemeral GPU runner. g5.xlarge = A10G (24GB, compute
@@ -282,6 +284,8 @@ jobs:
             'Makefile' \
             'vllm/Containerfile' \
             'vllm/images.json' \
+            'vllm/Containerfile.cpu' \
+            'vllm/images-cpu.json' \
             '.github/scripts/vllm_qualification.py' \
             'tests/integration/sdk/openai/qualification_plugin.py' \
             '.github/actions/build-vllm-gpu/' \
@@ -519,9 +523,8 @@ jobs:
     timeout-minutes: 45
     permissions:
       contents: read
+      packages: read
     env:
-      VLLM_DECISIONS_MODEL: Qwen/Qwen3-0.6B
-      VLLM_DECISIONS_IMAGE: docker.io/vllm/vllm-openai-cpu:v0.34.0@sha256:1640fdc27ae499572f611ffd4dc55e0b07ce97608f33566d5834c98671b115d4
       PRAXIS_DECISIONS_URL: http://127.0.0.1:8080
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -539,25 +542,44 @@ jobs:
       - name: Build Praxis
         run: cargo build --locked -p praxis-ai-proxy
 
-      # Keep model warmup from competing with Cargo on the hosted CPU runner.
+      - name: Prepare model-baked vLLM CPU image
+        id: vllm_image
+        uses: ./.github/actions/prepare-vllm-gpu-image
+        with:
+          key: chat
+          manifest: vllm/images-cpu.json
+          containerfile: vllm/Containerfile.cpu
+          runtime: docker
+          registry-username: ${{ github.actor }}
+          registry-token: ${{ secrets.GITHUB_TOKEN }}
+          hugging-face-token: ${{ secrets.HUGGING_FACE_HUB_TOKEN }}
+
+      # Prepared after the build so model warmup does not compete with Cargo.
       - name: Start vLLM CPU with Qwen3-0.6B
         uses: ./.github/actions/start-vllm
         with:
-          image: ${{ env.VLLM_DECISIONS_IMAGE }}
-          model: ${{ env.VLLM_DECISIONS_MODEL }}
-          model-path: ${{ env.VLLM_DECISIONS_MODEL }}
+          image: ${{ steps.vllm_image.outputs.image }}
+          model: ${{ steps.vllm_image.outputs.served-model-name }}
+          model-path: ${{ steps.vllm_image.outputs.model-path }}
+          pull: "false"
           device-args: --shm-size=4g --cap-add=SYS_NICE
           tool-call-parser: ""
           reasoning-parser: ""
           max-model-len: "2048"
           # Retain the bounded CPU worker reservation; size KV explicitly below.
           gpu-memory-utilization: "0.4"
-          # Triton 3.8.0 can emit AVX-512 on VMs that hide that CPU feature.
-          # Use its interpreter until https://github.com/triton-lang/triton-cpu/pull/350 ships in this image.
+          # Faulthandler keeps a worker fault distinguishable from a kill.
+          # Triton 3.8.0 can emit AVX-512 on VMs that hide that CPU feature;
+          # use its interpreter until
+          # https://github.com/triton-lang/triton-cpu/pull/350 ships in this
+          # image.
           env-args: -e PYTHONFAULTHANDLER=1 -e TRITON_INTERPRET=1
-          # Bound cold CPU startup and KV allocation before proxy acceptance.
+          # Eager mode and a bounded KV cache keep cold CPU startup from
+          # outlasting the engine core's shared-memory broadcast window (#2278).
+          # No --revision: the baked image already serves
+          # c1899de289a04d12100db370d81485cdf75e47ca from a local path.
           extra-args: >-
-            --revision c1899de289a04d12100db370d81485cdf75e47ca --dtype float32
+            --dtype float32
             --enforce-eager --kv-cache-memory-bytes 1073741824
             --max-num-seqs 4 --max-num-batched-tokens 512
 
@@ -576,17 +598,20 @@ jobs:
         if: ${{ !cancelled() && github.event_name == 'merge_group' && steps.wait-vllm.outcome == 'failure' }}
         uses: ./.github/actions/start-vllm
         with:
-          image: ${{ env.VLLM_DECISIONS_IMAGE }}
-          model: ${{ env.VLLM_DECISIONS_MODEL }}
-          model-path: ${{ env.VLLM_DECISIONS_MODEL }}
+          image: ${{ steps.vllm_image.outputs.image }}
+          model: ${{ steps.vllm_image.outputs.served-model-name }}
+          model-path: ${{ steps.vllm_image.outputs.model-path }}
+          pull: "false"
           device-args: --shm-size=4g --cap-add=SYS_NICE
           tool-call-parser: ""
           reasoning-parser: ""
           max-model-len: "2048"
           gpu-memory-utilization: "0.4"
           env-args: -e PYTHONFAULTHANDLER=1 -e TRITON_INTERPRET=1
+          # Same hardening as the first start above. The baked image already
+          # carries c1899de289a04d12100db370d81485cdf75e47ca, so no --revision.
           extra-args: >-
-            --revision c1899de289a04d12100db370d81485cdf75e47ca --dtype float32
+            --dtype float32
             --enforce-eager --kv-cache-memory-bytes 1073741824
             --max-num-seqs 4 --max-num-batched-tokens 512
 
@@ -626,10 +651,14 @@ jobs:
 
       - name: Test OpenAI Decisions through Praxis
         id: decisions
+        env:
+          VLLM_DECISIONS_MODEL: ${{ steps.vllm_image.outputs.served-model-name }}
         run: uv run tests/integration/sdk/openai/test_openai_decisions_vllm.py -k test_decisions_api
 
       - name: Test TypeSafe System One through Praxis
         if: ${{ !cancelled() && (steps.decisions.outcome == 'success' || steps.decisions.outcome == 'failure') }}
+        env:
+          VLLM_DECISIONS_MODEL: ${{ steps.vllm_image.outputs.served-model-name }}
         run: uv run tests/integration/sdk/openai/test_openai_decisions_vllm.py -k test_system_one
 
       - name: Collect vLLM startup diagnostics
@@ -682,6 +711,7 @@ jobs:
     timeout-minutes: 45
     permissions:
       contents: read
+      packages: read
     steps:
       - name: Free up disk space
         run: |
@@ -704,11 +734,32 @@ jobs:
           cache-dependency-glob: |
             tests/integration/ogx-constraints.txt
 
+      - name: Prepare model-baked vLLM CPU image
+        id: vllm_image
+        uses: ./.github/actions/prepare-vllm-gpu-image
+        with:
+          key: chat
+          manifest: vllm/images-cpu.json
+          containerfile: vllm/Containerfile.cpu
+          runtime: docker
+          registry-username: ${{ github.actor }}
+          registry-token: ${{ secrets.GITHUB_TOKEN }}
+          hugging-face-token: ${{ secrets.HUGGING_FACE_HUB_TOKEN }}
+
       - name: Start vLLM
         uses: ./.github/actions/start-vllm
         with:
-          image: ${{ env.VLLM_IMAGE }}
-          model: ${{ env.VLLM_MODEL }}
+          image: ${{ steps.vllm_image.outputs.image }}
+          model: ${{ steps.vllm_image.outputs.served-model-name }}
+          model-path: ${{ steps.vllm_image.outputs.model-path }}
+          # The image is local after the step above; there is nothing to pull.
+          pull: "false"
+          # The official CPU image's worker needs the shm headroom to survive.
+          device-args: --shm-size=4g --cap-add=SYS_NICE
+          gpu-memory-utilization: ${{ steps.vllm_image.outputs.gpu-memory-utilization }}
+          max-model-len: ${{ steps.vllm_image.outputs.max-model-len }}
+          tool-call-parser: ${{ steps.vllm_image.outputs.tool-call-parser }}
+          reasoning-parser: ${{ steps.vllm_image.outputs.reasoning-parser }}
 
       - name: Pre-install OGX dependencies
         run: |
@@ -750,6 +801,7 @@ jobs:
       - name: Run critical live vLLM smoke tests
         env:
           VLLM_TEST_BACKEND: live
+          VLLM_MODEL: ${{ steps.vllm_image.outputs.served-model-name }}
         run: |
           uv run tests/integration/sdk/openai/test_openai_responses_vllm.py \
             -s -m "critical_vllm"

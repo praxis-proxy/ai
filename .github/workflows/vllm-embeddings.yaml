@@ -7,6 +7,12 @@ on:
       - ".github/workflows/vllm-embeddings.yaml"
       - ".github/actions/start-vllm/**"
       - ".github/actions/wait-vllm/**"
+      - ".github/actions/prepare-vllm-gpu-image/**"
+      - ".github/actions/resolve-vllm-gpu-image/**"
+      - ".github/actions/build-vllm-gpu/**"
+      - ".github/actions/vllm-image-spec/**"
+      - "vllm/images-cpu.json"
+      - "vllm/Containerfile.cpu"
       - "tests/integration/fixtures/vllm/embeddings-live.yaml"
       - "tests/integration/sdk/openai/test_vllm_embeddings_live.py"
   schedule:
@@ -14,11 +20,7 @@ on:
 
 permissions:
   contents: read
-
-env:
-  EMBEDDING_MODEL: ibm-granite/granite-embedding-125m-english
-  EMBEDDING_REVISION: 4ab61ffd423be45cd932b21a7c696063d82bf45f
-  VLLM_IMAGE: quay.io/opendatahub/vllm-cpu:Qwen3-0.6B-granite-embedding-125m-english@sha256:0212dc82981178033cb71c7477ba8ad1998fb6c0b1ee40646119fb9724ac951b
+  packages: read
 
 jobs:
   embeddings:
@@ -34,16 +36,29 @@ jobs:
           cache-suffix: ci-split-registry
           cache-target: "false"
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Prepare model-baked vLLM CPU image
+        id: vllm_image
+        uses: ./.github/actions/prepare-vllm-gpu-image
+        with:
+          key: embeddings
+          manifest: vllm/images-cpu.json
+          containerfile: vllm/Containerfile.cpu
+          runtime: docker
+          registry-username: ${{ github.actor }}
+          registry-token: ${{ secrets.GITHUB_TOKEN }}
+          hugging-face-token: ${{ secrets.HUGGING_FACE_HUB_TOKEN }}
       - name: Start embedding model
         uses: ./.github/actions/start-vllm
         with:
-          image: ${{ env.VLLM_IMAGE }}
-          model: ${{ env.EMBEDDING_MODEL }}
-          model-path: ${{ env.EMBEDDING_MODEL }}
+          image: ${{ steps.vllm_image.outputs.image }}
+          model: ${{ steps.vllm_image.outputs.served-model-name }}
+          model-path: ${{ steps.vllm_image.outputs.model-path }}
+          # The image is local after the step above; there is nothing to pull.
+          pull: "false"
           tool-call-parser: ""
           reasoning-parser: ""
-          max-model-len: "512"
-          extra-args: --runner pooling --revision ${{ env.EMBEDDING_REVISION }}
+          max-model-len: ${{ steps.vllm_image.outputs.max-model-len }}
+          extra-args: ${{ steps.vllm_image.outputs.extra-serve-args }}
       - name: Build Praxis
         run: cargo build --locked -p praxis-ai-proxy
       - uses: ./.github/actions/wait-vllm
@@ -67,7 +82,7 @@ jobs:
             cat "$RUNNER_TEMP/embeddings-praxis.log"
             exit 1
           fi
-          printf "vLLM image: %s\nModel revision: %s@%s\n" "$VLLM_IMAGE" "$EMBEDDING_MODEL" "$EMBEDDING_REVISION" >> "$GITHUB_STEP_SUMMARY"
+          printf "vLLM image: %s\nModel revision: %s@%s\n" "${{ steps.vllm_image.outputs.image }}" "${{ steps.vllm_image.outputs.model }}" "${{ steps.vllm_image.outputs.revision }}" >> "$GITHUB_STEP_SUMMARY"
           uv run --script tests/integration/sdk/openai/test_vllm_embeddings_live.py \
             --junitxml="$RUNNER_TEMP/embeddings-junit.xml" --tb=line
       - name: Upload test results
