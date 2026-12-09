@@ -174,7 +174,7 @@ impl ProviderKind {
         match (protocol, matched.operation_id) {
             ("openai_responses", "createResponse") | ("openai_chat_completions", "createChatCompletion") => {
                 Some(Self::OpenAi)
-            }
+            },
 
             ("anthropic_messages", "messages_post") => Some(Self::Anthropic),
             ("google_gemini", "generateContent" | "streamGenerateContent") => Some(Self::Google),
