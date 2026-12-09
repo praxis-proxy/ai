@@ -418,6 +418,7 @@ features:
     providers:
       synthetic:
         status: synthetic_only
+    reason: Replay covers the private Chat tool shape. You.com optional result fields are covered by tests/integration/sdk/test_you_web_search.py through buffered and streaming OpenAI and Anthropic proxy loops; independent search callouts are outside the one-exchange replay model.
   - id: responses.chat.file_search
     scopes:
       - openai_responses_to_chat_completions
@@ -913,6 +914,15 @@ features:
     providers:
       synthetic:
         status: synthetic_only
+  - id: external_model.anthropic.request.sequential_tools
+    scopes:
+      - openai_chat_completions_to_anthropic_messages
+    status: synthetic_only
+    scenarios:
+      - openai_legacy/anthropic-json-sse-error
+    providers:
+      synthetic:
+        status: synthetic_only
   - id: external_model.anthropic.response.json
     scopes:
       - openai_chat_completions_to_anthropic_messages
@@ -1076,6 +1086,15 @@ features:
     status: synthetic_only
     scenarios:
       - messages/tool-result-image
+    providers:
+      synthetic:
+        status: synthetic_only
+  - id: external_model.anthropic.request.multiple_choices
+    scopes:
+      - openai_chat_completions_to_anthropic_messages
+    status: synthetic_only
+    scenarios:
+      - openai_legacy/anthropic-version-sampling
     providers:
       synthetic:
         status: synthetic_only
