@@ -464,8 +464,11 @@ struct OpenShellSandboxRequest<'a> {
 
 /// Captured result of running a command inside an OpenShell sandbox.
 struct OpenShellSandboxOutput {
-    /// Process exit status of `openshell sandbox create`.
-    status: std::process::ExitStatus,
+    /// Exit status of `openshell sandbox create`.
+    ///
+    /// `None` when the child could not be reaped after the deadline elapsed; the
+    /// caller checks `timed_out` first.
+    status: Option<std::process::ExitStatus>,
     /// Captured standard output (bounded by `MAX_SANDBOX_OUTPUT_BYTES`).
     stdout: String,
     /// Captured standard error (bounded by `MAX_SANDBOX_OUTPUT_BYTES`).
@@ -631,15 +634,17 @@ impl OpenShellHarness {
         let stderr_task = tokio::spawn(read_bounded_pipe(stderr_pipe, MAX_SANDBOX_OUTPUT_BYTES));
 
         let (status, timed_out) = if let Ok(waited) = tokio::time::timeout(req.timeout, child.wait()).await {
-            (waited.expect("waiting on openshell sandbox should succeed"), false)
+            (
+                Some(waited.expect("waiting on openshell sandbox should succeed")),
+                false,
+            )
         } else {
             drop(child.kill().await);
-            let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+            let reaped = tokio::time::timeout(Duration::from_secs(5), child.wait())
                 .await
                 .ok()
-                .and_then(Result::ok)
-                .unwrap_or_else(default_failed_status);
-            (status, true)
+                .and_then(Result::ok);
+            (reaped, true)
         };
 
         let stdout = tokio::time::timeout(Duration::from_secs(5), stdout_task)
@@ -749,17 +754,6 @@ async fn read_bounded_pipe<R: tokio::io::AsyncRead + Unpin>(mut reader: R, limit
         }
     }
     collected
-}
-
-#[cfg(unix)]
-fn default_failed_status() -> std::process::ExitStatus {
-    use std::os::unix::process::ExitStatusExt as _;
-    std::process::ExitStatus::from_raw(1 << 8)
-}
-
-#[cfg(not(unix))]
-fn default_failed_status() -> std::process::ExitStatus {
-    std::process::ExitStatus::default()
 }
 
 /// Build the OpenShell example config for a real container run:
@@ -1268,9 +1262,9 @@ echo "{OPENSHELL_POST_CHECK_MARKER}"
         output.stdout, output.stderr
     );
     assert!(
-        output.status.success(),
+        output.status.is_some_and(|status| status.success()),
         "OpenShell Codex sandbox failed with status {:?}\nstdout:\n{}\nstderr:\n{}",
-        output.status.code(),
+        output.status.and_then(|status| status.code()),
         output.stdout,
         output.stderr
     );

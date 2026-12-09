@@ -158,9 +158,12 @@ openshell provider create --name praxis --type praxis-gateway \
 `--credential KEY` reads the value from the CLI's environment, so the password
 stays off the command line. OpenShell stores it and never exports it.
 
-The container drivers refuse to start a sandbox until the gateway can sign a
-launch credential, and listener TLS does not supply that key. Generate both
-bundles once and start the gateway with the same directory so it discovers
+A container driver refuses to start a sandbox until the gateway can sign a
+launch credential, and listener TLS does not supply that key. If sandbox
+creation fails with `Podman sandbox launch authentication is required`, or
+`docker sandboxes require launch-scoped gateway authentication`, the gateway
+has no signing bundle. Generate one beside the listener certificates, then
+restart the gateway with the same directory in its environment so it discovers
 them:
 
 ```console
@@ -168,10 +171,8 @@ export OPENSHELL_LOCAL_TLS_DIR="$HOME/.local/state/openshell/tls"
 openshell-gateway generate-certs --output-dir "$OPENSHELL_LOCAL_TLS_DIR"
 ```
 
-The local gateway test below was last exercised with OpenShell `0.1.11` and
-the rootless Podman driver. Earlier releases accepted a plaintext gateway; on
-`0.1.11` a plaintext or TLS-only gateway fails sandbox creation with
-`Podman sandbox launch authentication is required`.
+The container test below was exercised with OpenShell `0.1.11` and the rootless
+Podman driver.
 
 ## 3. Build a sandbox image
 
@@ -337,10 +338,10 @@ kill "$PRAXIS_PID"
 `tests/integration/tests/suite/examples/openshell_sandboxed_coding_clients.rs`
 carries one env-gated test that runs the pinned Codex CLI inside a real
 OpenShell sandbox against this example config and a scripted Responses backend.
-It proves the transport and client behaviour — the sandbox reaching the
+It proves the transport and client behaviour: the sandbox reaching the
 gateway, the provider's credential substitution, `openai_client_tool_compat`
 lowering and restoring the patch tool, the file edit, and the verifier output
-coming back — and says nothing about model quality.
+coming back. It says nothing about model quality.
 
 Build the image with the pinned Codex release, then run the test:
 
@@ -350,7 +351,8 @@ podman build -f examples/openshell/Containerfile.harnesses -t localhost/praxis-h
 
 PRAXIS_TEST_OPENSHELL_BIN="$(command -v openshell)" \
   cargo test -p praxis-tests-integration --features openai-agentic-loop,store-sqlite \
-  --test suite openshell_sandboxed_coding_clients::pinned_codex_edits_and_verifies_file_inside_openshell_sandbox \
+  --test suite \
+  examples::openshell_sandboxed_coding_clients::pinned_codex_edits_and_verifies_file_inside_openshell_sandbox \
   -- --exact --nocapture
 ```
 
