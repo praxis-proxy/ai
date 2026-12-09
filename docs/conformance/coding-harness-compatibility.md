@@ -50,7 +50,7 @@ A deterministic fault test can supplement a qualified configuration when it uses
 
 ### Codex turn termination, provider errors and accounting
 
-The fixture-pinned Codex CLI 0.172.0 runs against a scripted provider through the [current native configuration][codex-native-current], with `token_count` and `token_usage_metrics` added. That CLI and gateway build differ from the 0.170.0 GPU baseline above. Accounting is the per-tenant `praxis_ai_tokens_total` counter. The idle-stream scenario additionally sets `openai_stream_events: timeout_secs: 1`; every other scenario keeps the example default. The `codex-http` CI job runs these scenarios on every change in [`codex_faults.rs`](../../tests/integration/tests/suite/codex_faults.rs).
+The fixture-pinned Codex CLI 0.174.0 runs against a scripted provider through the [current native configuration][codex-native-current], with `token_count` and `token_usage_metrics` added. That CLI and gateway build differ from the 0.170.0 GPU baseline above. Accounting is the per-tenant `praxis_ai_tokens_total` counter. The idle-stream scenario additionally sets `openai_stream_events: timeout_secs: 1`; every other scenario keeps the example default. The `codex-http` CI job runs these scenarios on every change in [`codex_faults.rs`](../../tests/integration/tests/suite/codex_faults.rs).
 
 | Turn | Native Responses: what Codex shows | Gateway-metered usage |
 | --- | --- | --- |
