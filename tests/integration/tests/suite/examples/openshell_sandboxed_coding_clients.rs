@@ -50,7 +50,7 @@ use praxis_test_utils::{
 };
 use tokio::io::AsyncReadExt as _;
 
-use crate::harness::CODEX_PINNED_VERSION;
+use crate::{codex_http::CODEX_APPLY_PATCH_MODEL, harness::CODEX_PINNED_VERSION};
 
 const CONFIG: &str = "openshell/sandboxed-coding-clients.yaml";
 
@@ -82,9 +82,6 @@ const OPENSHELL_SANDBOX_TIMEOUT: Duration = Duration::from_secs(120);
 /// Maximum retained bytes per output pipe from a sandbox child process.
 const MAX_SANDBOX_OUTPUT_BYTES: usize = 4_194_304; // 4 MiB
 
-/// Codex catalog model that enables grammar-based `apply_patch` and `exec_command`.
-const CODEX_APPLY_PATCH_MODEL: &str = "gpt-5.5";
-
 /// Deterministic file content written by Codex inside the OpenShell sandbox.
 const OPENSHELL_EDIT_MARKER: &str = "openshell-edit-verified-2121";
 
@@ -99,6 +96,13 @@ const OPENSHELL_PATCH_CALL_ID: &str = "call_openshell_patch_1";
 
 /// Tool call ID for the scripted `exec_command` verification turn.
 const OPENSHELL_VERIFY_CALL_ID: &str = "call_openshell_verify_1";
+
+/// Responses rounds the scripted backend must observe (patch, verify, summary).
+const OPENSHELL_REQUIRED_TURNS: usize = 3;
+
+/// Responses rounds the scripted backend can serve, including one spare for a
+/// client retry, so an observed round outside `REQUIRED..=SCRIPTED` is a defect.
+const OPENSHELL_SCRIPTED_TURNS: usize = 4;
 
 /// The gateway `basic_auth` username the example config configures.
 const GATEWAY_USER: &str = "gateway";
@@ -1283,9 +1287,13 @@ echo "{OPENSHELL_POST_CHECK_MARKER}"
 
     let events = drain_backend_events(&mut backend).await;
     let requests = collect_backend_requests(events);
+    // Three rounds are required (patch, verify, summary); the script carries one
+    // spare so a client retry cannot exhaust it. Assert the whole window so an
+    // extra round is visible rather than silently accepted.
     assert!(
-        requests.len() >= 3,
-        "expected at least 3 Responses rounds (patch, verify, summary), got {}",
+        (OPENSHELL_REQUIRED_TURNS..=OPENSHELL_SCRIPTED_TURNS).contains(&requests.len()),
+        "expected {OPENSHELL_REQUIRED_TURNS}..={OPENSHELL_SCRIPTED_TURNS} Responses rounds \
+         (patch, verify, summary, one spare), got {}",
         requests.len()
     );
 
