@@ -37,6 +37,7 @@ mod client_tool_compat_chat_completions;
 mod compact;
 mod credential_injection;
 mod decisions;
+mod error_envelope_conformance;
 mod external_metering;
 mod external_metering_file_key;
 mod external_metering_model_policy;

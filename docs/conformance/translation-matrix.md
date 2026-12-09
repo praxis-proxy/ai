@@ -71,7 +71,7 @@ surface section. These facts change what a cell means in a given deployment.
 | Logprobs | `rejected` | `lossy` | `translated` | `passthrough` | `rejected` |
 | Server-side state continuation | `n/a` | [`gap`](#known-gaps) | `n/a` | `n/a` | `n/a` |
 | Unsupported operations on a supported path | `n/a` | [`gap`](#known-gaps) | `n/a` | `n/a` | `n/a` |
-| Error envelope matches the client dialect | `lossy` | `lossy` | `lossy` | `lossy` | `lossy` |
+| Error envelope matches the client dialect | `lossy` | `lossy` | `translated` | `translated` | `translated` |
 | Oversized request body | [`gap`](#known-gaps) | [`gap`](#known-gaps) | [`gap`](#known-gaps) | [`gap`](#known-gaps) | [`gap`](#known-gaps) |
 
 ## Known gaps
@@ -87,9 +87,6 @@ defects, not support levels.
 - **oversized-body-generic-413** — A core body-limit rejection returns HTTP 413 with Content-Type application/json and the generic body {"error":"request body too large"}. It bypasses the installed provider formatter, so the error member is a string rather than an OpenAI or Anthropic error object. This applies to declared-length admission, the global ceiling, SizeLimit and StreamBuffer limits, including pre-reads before request filters install a formatter. The body is no longer empty, but it still does not match the client dialect.
   - Affects: anthropic-messages-to-chat-completions, responses-to-chat-completions, chat-completions-to-vertexai-gemini, chat-completions-to-azureai, chat-completions-to-bedrock-converse
   - Blocker: https://github.com/praxis-proxy/praxis/issues/1564
-- **divergent-error-envelopes** — Three filters emit three different OpenAI-shaped envelopes — Vertex includes param:null, Bedrock omits param and uses code "invalid_request", Azure rewrites whatever Azure returned. One client error handler cannot cover all three.
-  - Affects: chat-completions-to-vertexai-gemini, chat-completions-to-bedrock-converse, chat-completions-to-azureai
-  - Blocker: https://github.com/praxis-proxy/ai/issues/2056
 - **inverted-token-budget-precedence** — When both max_tokens and max_completion_tokens are present, Vertex prefers max_completion_tokens and Bedrock prefers max_tokens. The same client request gets a different token budget depending on the backend. Vertex documents and tests its own precedence; nothing explains why the two differ.
   - Affects: chat-completions-to-vertexai-gemini, chat-completions-to-bedrock-converse
   - Blocker: https://github.com/praxis-proxy/ai/issues/2057
@@ -215,7 +212,7 @@ defects, not support levels.
 | Logprobs | `translated` |  | `apis/src/vertex/gemini/response.rs:549-584` |
 | Server-side state continuation | `n/a` |  |  |
 | Unsupported operations on a supported path | `n/a` |  |  |
-| Error envelope matches the client dialect | `lossy` | OpenAI-shaped with param:null. Differs from the Bedrock filter's envelope — see the cross-surface gap below. | `apis/src/vertex/wire.rs:151-164` |
+| Error envelope matches the client dialect | `translated` | Rebuilt through the shared OpenAI error envelope: param is present and null, type and code come from the shared HTTP-status table, and the upstream message is preserved verbatim. | `apis/src/vertex/wire.rs:79-89; apis/src/openai/error_envelope.rs:31-83` |
 | Oversized request body | `gap` | See the shared oversized-body gap below. | `praxis-proxy-protocol-0.8.0/src/http/body_limit.rs:28-49; praxis-proxy-protocol-0.8.0/src/http/pingora/handler/request_body_filter.rs:169-213` |
 
 ### OpenAI Chat Completions to Azure AI Chat Completions
@@ -250,7 +247,7 @@ defects, not support levels.
 | Logprobs | `passthrough` |  | `apis/src/azure/to_openai/request.rs:19-26` |
 | Server-side state continuation | `n/a` |  |  |
 | Unsupported operations on a supported path | `n/a` |  |  |
-| Error envelope matches the client dialect | `lossy` | error.type is filled from the HTTP status; Azure's innererror is stripped. | `apis/src/azure/wire.rs:20-58` |
+| Error envelope matches the client dialect | `translated` | Unconditionally rebuilt through the shared OpenAI error envelope: Azure-native codes and innererror disappear by construction and the upstream message is preserved verbatim. | `apis/src/azure/wire.rs:21-34; apis/src/azure/to_openai/mod.rs:297-305; apis/src/openai/error_envelope.rs:31-83` |
 | Oversized request body | `gap` | See the shared oversized-body gap below. | `praxis-proxy-protocol-0.8.0/src/http/body_limit.rs:28-49; praxis-proxy-protocol-0.8.0/src/http/pingora/handler/request_body_filter.rs:169-213` |
 
 ### OpenAI Chat Completions to AWS Bedrock Converse
@@ -286,7 +283,7 @@ defects, not support levels.
 | Logprobs | `rejected` |  | `apis/src/bedrock/converse/request.rs:215` |
 | Server-side state continuation | `n/a` |  |  |
 | Unsupported operations on a supported path | `n/a` |  |  |
-| Error envelope matches the client dialect | `lossy` | OpenAI-shaped but omits `param` and uses code "invalid_request". Differs from the Vertex filter's envelope — see the cross-surface gap below. | `apis/src/bedrock/wire.rs:61-72; apis/src/bedrock/wire.rs:113-126` |
+| Error envelope matches the client dialect | `translated` | Rebuilt through the one shared OpenAI error envelope with param present and null (issue #1752); the finite, SSE error, and 400 rejection paths share one member set and status table. | `apis/src/bedrock/wire.rs:60-73; apis/src/bedrock/converse/mod.rs:521-540; apis/src/openai/error_envelope.rs:31-83` |
 | Oversized request body | `gap` | See the shared oversized-body gap below. | `praxis-proxy-protocol-0.8.0/src/http/body_limit.rs:28-49; praxis-proxy-protocol-0.8.0/src/http/pingora/handler/request_body_filter.rs:169-213` |
 
 ## Native surfaces

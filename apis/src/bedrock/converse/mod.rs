@@ -53,9 +53,12 @@ use self::{
     request::transform_request,
     response::{StreamState, transform_response, transform_stream_event},
 };
-use crate::bedrock::{
-    eventstream::{EventStreamDecoder, EventStreamMessage},
-    wire::{build_openai_error_body, normalize_error_response},
+use crate::{
+    bedrock::{
+        eventstream::{EventStreamDecoder, EventStreamMessage},
+        wire::normalize_error_response,
+    },
+    openai::error_envelope::build_error_body,
 };
 
 // -----------------------------------------------------------------------------
@@ -519,7 +522,7 @@ fn append_translated_stream_events(
 /// Append an OpenAI-shaped streaming error event.
 fn append_sse_error(output: &mut Vec<u8>, message: &str, code: &str) {
     output.extend_from_slice(b"data: ");
-    output.extend_from_slice(&build_openai_error_body(message, "server_error", code));
+    output.extend_from_slice(&build_error_body(message, "server_error", code));
     output.extend_from_slice(b"\n\n");
 }
 
@@ -529,7 +532,7 @@ fn invalid_request_action(message: &str) -> FilterAction {
     FilterAction::Reject(
         Rejection::status(400)
             .with_header("content-type", "application/json")
-            .with_body(Bytes::from(build_openai_error_body(
+            .with_body(Bytes::from(build_error_body(
                 message,
                 "invalid_request_error",
                 "invalid_request",
@@ -778,8 +781,17 @@ mod tests {
         };
         assert_eq!(rejection.status, 400);
         let error: Value = serde_json::from_slice(rejection.body.as_deref().unwrap()).unwrap();
+        // The 400 rejection carries the shared envelope's exact member set.
+        let members = error["error"].as_object().unwrap();
+        let mut keys: Vec<_> = members.keys().collect();
+        keys.sort();
+        assert_eq!(keys, ["code", "message", "param", "type"]);
         assert_eq!(error["error"]["type"], "invalid_request_error");
         assert_eq!(error["error"]["code"], "invalid_request");
+        assert!(
+            error["error"]["param"].is_null(),
+            "the 400 rejection must carry the shared envelope's null param"
+        );
         assert!(
             error["error"]["message"]
                 .as_str()
@@ -1134,6 +1146,16 @@ mod tests {
         let text = std::str::from_utf8(body.as_deref().unwrap()).unwrap();
         assert!(text.contains("stream_translation_error"));
         assert!(!text.contains("[DONE]"));
+
+        // The terminal SSE error frame carries the full shared member set.
+        let payload = text.strip_prefix("data: ").unwrap().trim();
+        let error: Value = serde_json::from_str(payload).unwrap();
+        let members = error["error"].as_object().unwrap();
+        let mut keys: Vec<_> = members.keys().collect();
+        keys.sort();
+        assert_eq!(keys, ["code", "message", "param", "type"]);
+        assert!(error["error"]["param"].is_null());
+        assert_eq!(error["error"]["type"], "server_error");
     }
 
     #[test]

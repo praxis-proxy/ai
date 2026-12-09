@@ -72,8 +72,8 @@ impl ResponseTranslation {
 /// response fields (`prompt_filter_results`, `content_filter_results`,
 /// `content_filter_offsets`), drops Azure async-filter annotation SSE
 /// chunks with no Chat payload or metadata, keeps usage and metadata in
-/// chunks with empty choices, and normalizes error
-/// responses where Azure omits the `type` field.
+/// chunks with empty choices, and rebuilds error responses under the
+/// shared OpenAI error envelope.
 ///
 /// # YAML
 ///
@@ -289,18 +289,20 @@ fn normalize_event_stream_error_content_type(ctx: &mut HttpFilterContext<'_>) {
     }
 }
 
-/// Normalize an Azure error response body (fill `type: null`, strip `innererror`).
+/// Rebuild an Azure error response body under the shared OpenAI envelope.
+///
+/// Always replaces the body: Azure-native codes, `innererror`, and any
+/// missing members are normalized away by construction. Empty bodies keep
+/// their status-derived fallback inside the rebuilt envelope.
 fn transform_error_body(status: http::StatusCode, body: &mut Option<Bytes>) {
-    if let Some(bytes) = body.as_ref().filter(|b| !b.is_empty())
-        && let Some(normalized) = wire::normalize_error_response(bytes, status)
-    {
-        debug!(
-            original_len = bytes.len(),
-            normalized_len = normalized.len(),
-            "normalized Azure error response type field"
-        );
-        *body = Some(Bytes::from(normalized));
-    }
+    let bytes = body.as_deref().unwrap_or(&[]);
+    let normalized = wire::normalize_error_response(bytes, status);
+    debug!(
+        original_len = bytes.len(),
+        normalized_len = normalized.len(),
+        "rebuilt Azure error response under the shared OpenAI envelope"
+    );
+    *body = Some(Bytes::from(normalized));
 }
 
 /// Strip Azure content-filter fields from a buffered JSON response body.
@@ -1016,10 +1018,16 @@ mod tests {
         drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
 
         let parsed: serde_json::Value = serde_json::from_slice(body.as_deref().unwrap()).unwrap();
+        let members = parsed["error"].as_object().unwrap();
+        let mut keys: Vec<_> = members.keys().collect();
+        keys.sort();
+        assert_eq!(keys, ["code", "message", "param", "type"]);
+        assert!(parsed["error"]["param"].is_null());
         assert_eq!(
             parsed["error"]["type"], "invalid_request_error",
             "the 404 seen with the headers types the error body"
         );
+        assert_eq!(parsed["error"]["code"], "model_not_found");
     }
 
     #[tokio::test]
@@ -1038,7 +1046,34 @@ mod tests {
 
         assert!(matches!(action, FilterAction::Continue));
         let parsed: serde_json::Value = serde_json::from_slice(body.unwrap().as_ref()).unwrap();
+        let members = parsed["error"].as_object().unwrap();
+        let mut keys: Vec<_> = members.keys().collect();
+        keys.sort();
+        assert_eq!(keys, ["code", "message", "param", "type"]);
+        assert!(parsed["error"]["param"].is_null());
         assert_eq!(parsed["error"]["type"], "invalid_request_error");
         assert_eq!(parsed["error"]["message"], "deployment not found");
+        assert_eq!(parsed["error"]["code"], "model_not_found");
+    }
+
+    #[tokio::test]
+    async fn on_response_body_rebuilds_unparseable_error_body() {
+        let yaml: serde_yaml::Value = serde_yaml::from_str("{}").unwrap();
+        let filter = ChatCompletionsToAzureaiChatCompletionsFilter::from_config(&yaml).unwrap();
+        let request = make_request(Method::POST, "/chat/completions");
+        let mut ctx = make_filter_context(&request);
+        ctx.current_filter_id = Some(0);
+        ctx.insert_filter_state(ResponseTranslation::Error(StatusCode::BAD_REQUEST));
+
+        let mut body = Some(Bytes::from_static(b"<html>bad request</html>"));
+
+        let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+
+        assert!(matches!(action, FilterAction::Continue));
+        let parsed: serde_json::Value = serde_json::from_slice(body.unwrap().as_ref()).unwrap();
+        assert_eq!(parsed["error"]["message"], "Azure returned HTTP 400 Bad Request");
+        assert_eq!(parsed["error"]["type"], "invalid_request_error");
+        assert_eq!(parsed["error"]["code"], "invalid_request");
+        assert!(parsed["error"]["param"].is_null());
     }
 }

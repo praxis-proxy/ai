@@ -13,7 +13,9 @@ pub(crate) mod chat_completions;
 pub(crate) mod conversations;
 pub(crate) mod decisions;
 #[cfg(any(feature = "openai-conversations", feature = "openai-files"))]
+#[cfg(any(feature = "openai-conversations", feature = "openai-files"))]
 pub(crate) mod error;
+pub(crate) mod error_envelope;
 pub(crate) mod error_response_formatter;
 pub mod files;
 #[cfg(feature = "store")]

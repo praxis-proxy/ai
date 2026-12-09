@@ -711,11 +711,12 @@ surfaces:
       unsupported-operations:
         status: n-a
       error-envelope:
-        status: translated-lossy
+        status: translated
         note: >-
-          OpenAI-shaped with param:null. Differs from the Bedrock filter's
-          envelope — see the cross-surface gap below.
-        evidence: apis/src/vertex/wire.rs:151-164
+          Rebuilt through the shared OpenAI error envelope: param is present
+          and null, type and code come from the shared HTTP-status table, and
+          the upstream message is preserved verbatim.
+        evidence: apis/src/vertex/wire.rs:79-89; apis/src/openai/error_envelope.rs:31-83
       oversized-body:
         status: dropped
         note: See the shared oversized-body gap below.
@@ -779,9 +780,12 @@ surfaces:
       state-continuation: {status: n-a}
       unsupported-operations: {status: n-a}
       error-envelope:
-        status: translated-lossy
-        note: error.type is filled from the HTTP status; Azure's innererror is stripped.
-        evidence: apis/src/azure/wire.rs:20-58
+        status: translated
+        note: >-
+          Unconditionally rebuilt through the shared OpenAI error envelope:
+          Azure-native codes and innererror disappear by construction and the
+          upstream message is preserved verbatim.
+        evidence: apis/src/azure/wire.rs:21-34; apis/src/azure/to_openai/mod.rs:297-305; apis/src/openai/error_envelope.rs:31-83
       oversized-body:
         status: dropped
         note: See the shared oversized-body gap below.
@@ -932,12 +936,12 @@ surfaces:
       unsupported-operations:
         status: n-a
       error-envelope:
-        status: translated-lossy
+        status: translated
         note: >-
-          OpenAI-shaped but omits `param` and uses code "invalid_request".
-          Differs from the Vertex filter's envelope — see the cross-surface gap
-          below.
-        evidence: apis/src/bedrock/wire.rs:61-72; apis/src/bedrock/wire.rs:113-126
+          Rebuilt through the one shared OpenAI error envelope with param
+          present and null (issue #1752); the finite, SSE error, and 400
+          rejection paths share one member set and status table.
+        evidence: apis/src/bedrock/wire.rs:60-73; apis/src/bedrock/converse/mod.rs:521-540; apis/src/openai/error_envelope.rs:31-83
       oversized-body:
         status: dropped
         note: See the shared oversized-body gap below.
@@ -969,15 +973,6 @@ cross_surface_gaps:
       limits, including pre-reads before request filters install a formatter.
       The body is no longer empty, but it still does not match the client dialect.
     blocker: https://github.com/praxis-proxy/praxis/issues/1564
-
-  - id: divergent-error-envelopes
-    affects: [chat-completions-to-vertexai-gemini, chat-completions-to-bedrock-converse, chat-completions-to-azureai]
-    summary: >-
-      Three filters emit three different OpenAI-shaped envelopes — Vertex
-      includes param:null, Bedrock omits param and uses code "invalid_request",
-      Azure rewrites whatever Azure returned. One client error handler cannot
-      cover all three.
-    blocker: https://github.com/praxis-proxy/ai/issues/2056
 
   - id: inverted-token-budget-precedence
     affects: [chat-completions-to-vertexai-gemini, chat-completions-to-bedrock-converse]
