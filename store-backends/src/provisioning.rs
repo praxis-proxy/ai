@@ -1525,16 +1525,6 @@ mod postgres_tests {
     }
 
     #[test]
-    fn files_config_requires_store_id() {
-        let mut config = catalog_config();
-        config.as_object_mut().expect("object").remove("store_id");
-        assert!(matches!(
-            PostgresFileCatalogFactory.validate_config(&config),
-            Err(BackendError::Config(message)) if message.contains("store_id")
-        ));
-    }
-
-    #[test]
     fn files_validate_accepts_a_valid_config() {
         PostgresFileCatalogFactory
             .validate_config(&catalog_config())
@@ -1543,6 +1533,8 @@ mod postgres_tests {
 
     #[test]
     fn files_validate_rejects_bad_config() {
+        let mut missing_store_id = catalog_config();
+        missing_store_id.as_object_mut().expect("object").remove("store_id");
         let cases = [
             (
                 with(catalog_config(), "database_url", json!("postgres://svc@127.0.0.1/app")),
@@ -1559,6 +1551,7 @@ mod postgres_tests {
             ),
             (with(catalog_config(), "surprise", json!(1)), "surprise"),
             (with(catalog_config(), "store_id", json!("")), "store_id"),
+            (missing_store_id, "store_id"),
         ];
         for (config, needle) in cases {
             match PostgresFileCatalogFactory.validate_config(&config) {

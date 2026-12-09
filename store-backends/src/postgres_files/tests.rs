@@ -190,11 +190,12 @@ mod schema {
         initialize_files_schema(&pool, &files, STORE).await.unwrap();
         exec(&pool, &format!("DROP TABLE {}", binding_table(&files))).await;
         initialize_files_schema(&pool, &files, STORE).await.unwrap();
-        let rows: i64 = sqlx::query_scalar(AssertSqlSafe(format!("SELECT count(*) FROM {}", binding_table(&files))))
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-        assert_eq!(rows, 0);
+        let bound: Vec<String> =
+            sqlx::query_scalar(AssertSqlSafe(format!("SELECT store_id FROM {}", binding_table(&files))))
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(bound, [STORE]);
         pool.close().await;
     }
 

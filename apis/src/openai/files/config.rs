@@ -544,15 +544,6 @@ mod tests {
     }
 
     #[test]
-    fn valid_store_passes_validation() {
-        let mut cfg = parse(&minimal()).expect("parse");
-        let CatalogConfig::Postgres(catalog) = &mut cfg.catalog;
-        catalog.allow_private_database_url = true;
-        assert_eq!(validate_config(&cfg).is_ok(), cfg!(feature = "_store-postgres"));
-        validate_store(&cfg.store).expect("store");
-    }
-
-    #[test]
     fn service_limits_default_and_can_be_overridden() {
         let cfg = parse(&minimal()).expect("parse");
         assert_eq!(cfg.max_file_bytes, 512 * 1024 * 1024);

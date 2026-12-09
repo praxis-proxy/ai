@@ -13,7 +13,7 @@ A delete hides the file at once and marks it for physical deletion. The backgrou
 
 The three local operations require a trusted owner: place `state_owner` earlier in the chain. Such a request without one is rejected with 401. Missing, expired, pending, failed, deleted and other tenants' files all return the same 404, for retrieve and delete alike. Query errors return 400 and catalog failures a generic 500; catalog error text never reaches the client or the logs.
 
-Not yet available: the filter is not registered, so the pipeline rejects it until catalog provisioning and registration land (#504).
+Not yet available: the filter is not registered, so the pipeline rejects it until the S3 transport works and registration lands (#504).
 
 Unknown fields are rejected so a misspelled setting fails at pipeline construction.
 
@@ -33,16 +33,20 @@ Unknown fields are rejected so a misspelled setting fails at pipeline constructi
 | `catalog.postgres.ssl_client_key` | string (secret) | no | Path to the PEM-encoded PKCS#8 private key for `ssl_client_cert`. |
 | `catalog.postgres.require_certificate_authentication` | bool | no | Enforce the certificate-authentication compliance profile. |
 | `catalog.postgres.allow_private_database_url` | bool | no | Allow `PostgreSQL` URLs that target local-sensitive addresses (local development and tests only). |
-| `store` | `s3` | yes | Byte store settings. |
-| `store.cluster` | string | yes | Name of the top-level cluster that carries the S3 endpoint. |
-| `store.bucket` | string | yes | Bucket name. Part of the store identity. |
-| `store.prefix` | string | no | Optional key prefix inside the bucket. Part of the store identity. |
-| `store.region` | string | yes | AWS region used for request signing. |
-| `store.multipart_lifecycle_configured` | bool | no | Operator attestation that the bucket aborts incomplete multipart uploads. Must be `true`. |
-| `store.credentials` | object | yes | Static credentials, each from a shared credential source. |
-| `store.credentials.access_key_id` | CredentialSource | yes | Access key id. |
-| `store.credentials.secret_access_key` | CredentialSource | yes | Secret access key. |
-| `store.credentials.session_token` | CredentialSource | no | Optional session token for temporary credentials. |
+| `store` | object | yes | Byte store settings: exactly one backend key. |
+| `store.s3` | object | yes | An S3-compatible object store reached through a top-level `clusters:` entry. |
+| `store.s3.cluster` | string | yes | Name of the top-level cluster that carries the store endpoint. |
+| `store.s3.bucket` | string | yes | Bucket name. Part of the store identity. |
+| `store.s3.prefix` | string | no | Optional key prefix inside the bucket. Part of the store identity. Normalized on parse: one trailing `/` is removed. |
+| `store.s3.region` | string | yes | Region used for request signing. |
+| `store.s3.multipart_lifecycle_configured` | bool | no | Operator attestation that the bucket aborts incomplete multipart uploads. Must be `true`. |
+| `store.s3.credentials` | object | yes | Static credentials, each from a shared credential source. |
+| `store.s3.credentials.access_key_id` | CredentialSource | yes | Access key id. |
+| `store.s3.credentials.secret_access_key` | CredentialSource | yes | Secret access key. |
+| `store.s3.credentials.session_token` | CredentialSource | no | Optional session token for temporary credentials. |
+| `max_file_bytes` | integer | no | Maximum size of one file in bytes. Defaults to 512 MiB. |
+| `upload_timeout` | Duration | no | Time allowed for one upload, from quota reservation through catalog completion (humantime, for example `15m`). Defaults to 5 minutes. |
+| `reconciliation_timeout` | Duration | no | Extra time to recover a timed-out catalog completion or to clean up a failed upload; `0s` leaves cleanup to the reaper. Defaults to 10 seconds. |
 
 ## Example
 
