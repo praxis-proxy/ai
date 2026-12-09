@@ -1506,6 +1506,7 @@ class TestOpenAIConversations:
             stored = json.loads(row[0])
             stored["background"] = True
             stored["status"] = status
+            stored["_praxis_provenance"] = "gateway_managed"
             database.execute(
                 f'UPDATE "{table}" SET response_object = ? WHERE id = ?',
                 (json.dumps(stored, separators=(",", ":")), response_id),
