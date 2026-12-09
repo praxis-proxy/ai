@@ -5,11 +5,11 @@
 //!
 //! These tests record what the pinned client sends with its default tool
 //! profile, so offline tests can drive the client-tool compatibility example
-//! with real Codex declarations. Codex runs with the same isolated
-//! `config.toml` as the `codex_http` acceptance lanes, including its
-//! `[features]` opt-outs, and no tool overrides. It talks straight to a
-//! scripted backend (no Praxis in between) that answers with one text-only
-//! turn, so Codex executes no tool. Recapture both fixtures with:
+//! with real Codex declarations. Codex's `config.toml` sets only the model and
+//! the test provider (plus the MCP server in one variant), so every feature
+//! and tool-inventory setting keeps its shipped default. Codex talks straight
+//! to a scripted backend (no Praxis in between) that answers with one
+//! text-only turn, so it executes no tool. Recapture both fixtures with:
 //!
 //! ```console
 //! PRAXIS_TEST_CODEX_BIN=/absolute/path/to/codex \
@@ -29,7 +29,7 @@ use serde_json::Value;
 
 use super::{
     codex_http::{
-        CODEX_APPLY_PATCH_MODEL, CODEX_WEB_SEARCH, CodexRunOptions, assert_pinned_codex_version, http_response_turn,
+        CODEX_APPLY_PATCH_MODEL, CodexProfile, CodexRunOptions, assert_pinned_codex_version, http_response_turn,
         observe_codex_requests, run_codex_with_config,
     },
     opencode::fixture_path,
@@ -91,7 +91,9 @@ async fn capture_first_request(relative: &str, extra_config: &str) {
     let output = run_codex_with_config(
         &codex_bin,
         CodexRunOptions {
-            web_search: CODEX_WEB_SEARCH,
+            // Ignored by `ShippedDefaults`, like `reasoning_effort` and
+            // `compaction_limits`: Codex keeps its own defaults.
+            web_search: "",
             proxy_base_url: &base_url,
             model: CODEX_APPLY_PATCH_MODEL,
             working_dir: workspace.path(),
@@ -100,13 +102,13 @@ async fn capture_first_request(relative: &str, extra_config: &str) {
             execution_timeout: Duration::from_secs(60),
             no_proxy: "127.0.0.1,localhost",
             netns: None,
-            reasoning_effort: Some("medium"),
+            reasoning_effort: None,
             tolerate_timeout: false,
             compaction_limits: None,
             mcp_servers: &[],
         },
         None,
-        extra_config,
+        CodexProfile::ShippedDefaults { extra_config },
     )
     .await;
     assert!(

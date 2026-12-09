@@ -3326,24 +3326,37 @@ pub(super) async fn run_codex_with_client(
     options: CodexRunOptions<'_>,
     client_value: Option<&str>,
 ) -> CodexOutput {
-    run_codex_with_config(codex_bin, options, client_value, "").await
+    run_codex_with_config(codex_bin, options, client_value, CodexProfile::Acceptance).await
 }
 
-/// Run the isolated client with `extra_config` appended verbatim to its
-/// generated `config.toml`, after the provider table (for example, an
-/// `[mcp_servers.<name>]` table).
+/// Which `config.toml` an isolated Codex child runs with.
+#[derive(Clone, Copy)]
+pub(super) enum CodexProfile<'a> {
+    /// The acceptance profile: the [`CodexRunOptions`] settings plus
+    /// `[features]` opt-outs that keep acceptance runs deterministic.
+    Acceptance,
+    /// Codex's shipped defaults: only the model and the test provider, then
+    /// `extra_config` verbatim (for example, an `[mcp_servers.<name>]` table).
+    /// Ignores `web_search`, `reasoning_effort`, and `compaction_limits`.
+    ShippedDefaults {
+        /// TOML appended after the provider table.
+        extra_config: &'a str,
+    },
+}
+
+/// Run the isolated client with the `config.toml` that `profile` selects.
 pub(super) async fn run_codex_with_config(
     codex_bin: &OsStr,
     options: CodexRunOptions<'_>,
     client_value: Option<&str>,
-    extra_config: &str,
+    profile: CodexProfile<'_>,
 ) -> CodexOutput {
     let execution_timeout = options.execution_timeout;
     let tolerate_timeout = options.tolerate_timeout;
     let SpawnedCodex {
         child,
         codex_home: _home,
-    } = spawn_codex_with_config(codex_bin, options, client_value, extra_config);
+    } = spawn_codex_with_config(codex_bin, options, client_value, profile);
     let captured = capture_child_output(child, execution_timeout).await;
 
     let output = CodexOutput {
@@ -3371,17 +3384,15 @@ pub(super) struct SpawnedCodex {
 
 /// Start an isolated Codex process with an optional synthetic owner value.
 pub(super) fn spawn_codex(codex_bin: &OsStr, options: CodexRunOptions<'_>, client_value: Option<&str>) -> SpawnedCodex {
-    spawn_codex_with_config(codex_bin, options, client_value, "")
+    spawn_codex_with_config(codex_bin, options, client_value, CodexProfile::Acceptance)
 }
 
-/// Start an isolated Codex process with `extra_config` appended verbatim to its
-/// generated `config.toml`, after the provider table (for example, an
-/// `[mcp_servers.<name>]` table).
+/// Start an isolated Codex process with the `config.toml` that `profile` selects.
 pub(super) fn spawn_codex_with_config(
     codex_bin: &OsStr,
     options: CodexRunOptions<'_>,
     client_value: Option<&str>,
-    extra_config: &str,
+    profile: CodexProfile<'_>,
 ) -> SpawnedCodex {
     let CodexRunOptions {
         web_search,
@@ -3419,8 +3430,17 @@ pub(super) fn spawn_codex_with_config(
             )
         })
         .collect::<String>();
-    let config = format!(
-        r#"model = "{model}"
+    let provider = format!(
+        r#"[model_providers.praxis]
+name = "Praxis test gateway"
+base_url = "{proxy_base_url}/v1"
+wire_api = "responses"
+env_key = "PRAXIS_TEST_API_KEY"
+{mcp_server_keys}"#
+    );
+    let config = match profile {
+        CodexProfile::Acceptance => format!(
+            r#"model = "{model}"
 model_provider = "praxis"
 approval_policy = "never"
 web_search = "{web_search}"
@@ -3435,13 +3455,12 @@ image_generation = false
 multi_agent = false
 tool_suggest = false
 
-[model_providers.praxis]
-name = "Praxis test gateway"
-base_url = "{proxy_base_url}/v1"
-wire_api = "responses"
-env_key = "PRAXIS_TEST_API_KEY"
-{mcp_server_keys}{extra_config}"#
-    );
+{provider}"#
+        ),
+        CodexProfile::ShippedDefaults { extra_config } => {
+            format!("model = \"{model}\"\nmodel_provider = \"praxis\"\n\n{provider}{extra_config}")
+        },
+    };
     std::fs::write(codex_home.path().join("config.toml"), config).expect("test config should be written");
 
     let mut child = match netns {
