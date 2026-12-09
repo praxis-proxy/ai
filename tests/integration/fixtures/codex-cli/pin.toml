@@ -59,8 +59,9 @@ digest = "d6367f4826ed608c424b0a308f3d6163527df63c22513d089b91863552f8bfeb"
 # for the automated weekly pin bump.
 reviewed_against_version = '0.172.0'
 
-# Sanitized first Responses requests from the pinned client's default tool
-# profile, without and with one developer-configured MCP server. Offline
+# Sanitized first Responses requests from the pinned client's shipped default
+# tool profile (config.toml sets only the model and test provider; no feature
+# or tool overrides), without and with one developer-configured MCP server. Offline
 # client-tool compatibility tests load them. Recapture with the ignored tests in
 # `tests/integration/tests/suite/codex_default_profile_capture.rs` when Codex's
 # default tools change, and record the capturing version here. Single-quoted
