@@ -1334,6 +1334,7 @@ mod tests {
                 vec!["openai_chat_completions_to_anthropic_messages"],
                 vec!["openai_chat_completions_to_anthropic_messages"],
                 vec!["openai_chat_completions_to_anthropic_messages"],
+                vec!["openai_chat_completions_to_anthropic_messages"],
                 vec!["openai_mcp_connector", "responses_native_passthrough"],
                 vec!["openai_chat_completions_to_anthropic_messages"],
                 vec!["openai_responses_to_chat_completions"],
@@ -1347,6 +1348,7 @@ mod tests {
                 vec!["messages_to_chat_completions"],
                 vec!["messages_to_chat_completions"],
                 vec!["messages_to_chat_completions"],
+                vec!["openai_chat_completions_to_anthropic_messages"],
             ]
         );
         assert_eq!(
@@ -1471,9 +1473,11 @@ mod tests {
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
             ]
         );
-        assert_eq!(report.features_total, 115, "manifest feature inventory count");
+        assert_eq!(report.features_total, 117, "manifest feature inventory count");
         assert_eq!(report.scenarios_total, 89, "manifest scenario inventory count");
         assert_eq!(report.recordings_total, 94, "manifest recording inventory count");
         assert_eq!(
@@ -1570,7 +1574,7 @@ mod tests {
                 "vertex/thought-usage",
             ]
         );
-        assert_eq!(manifest.features.len(), 115, "manifest must declare every feature");
+        assert_eq!(manifest.features.len(), 117, "manifest must declare every feature");
         assert_eq!(manifest.version, 1);
         assert_eq!(
             manifest
@@ -2013,6 +2017,10 @@ mod tests {
                     &vec!["openai_legacy/anthropic-json-sse-error".to_owned()]
                 ),
                 (
+                    &"external_model.anthropic.request.sequential_tools".to_owned(),
+                    &vec!["openai_legacy/anthropic-json-sse-error".to_owned()]
+                ),
+                (
                     &"external_model.anthropic.response.json".to_owned(),
                     &vec!["openai_legacy/anthropic-json-sse-error".to_owned()]
                 ),
@@ -2086,6 +2094,10 @@ mod tests {
                 (
                     &"messages.request.tool_result_image_rejection".to_owned(),
                     &vec!["messages/tool-result-image".to_owned()]
+                ),
+                (
+                    &"external_model.anthropic.request.multiple_choices".to_owned(),
+                    &vec!["openai_legacy/anthropic-version-sampling".to_owned()]
                 ),
             ]
         );
@@ -2187,6 +2199,9 @@ mod tests {
         }
         for feature in &manifest.features {
             let expected_reason = match feature.id.as_str() {
+                "responses.chat.web_search" => Some(
+                    "Replay covers the private Chat tool shape. You.com optional result fields are covered by tests/integration/sdk/test_you_web_search.py through buffered and streaming OpenAI and Anthropic proxy loops; independent search callouts are outside the one-exchange replay model.",
+                ),
                 "responses.native.request" => Some(
                     "Native request ordering also has controlled local Files API and SDK evidence; independent file callouts are outside the one-exchange replay model.",
                 ),

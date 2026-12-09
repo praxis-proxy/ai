@@ -76,6 +76,7 @@ thiserror = { workspace = true }
 async-trait = { workspace = true }
 bytes = { workspace = true }
 pingora-core = { workspace = true }
+prost-wkt-types = { workspace = true, features = ["vendored-protox"] }
 tokio = { workspace = true, features = ["rt", "net", "io-util", "time", "sync", "process"] }
 tokio-stream = { workspace = true, optional = true }
 tonic = { workspace = true, optional = true }
