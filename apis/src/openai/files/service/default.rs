@@ -163,6 +163,9 @@ mod tests {
         FileUploadMetadata, UploadPurpose, store::object_store_adapter::ObjectStoreFileStore,
     };
 
+    /// Distinguish fixtures created in the same clock tick.
+    static NEXT_TABLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
     /// Per-tenant quota, far above anything the tests store.
     const LIMIT: u64 = 1_000_000;
 
@@ -191,7 +194,9 @@ mod tests {
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos();
-            let table = format!("files_svc_{nanos}");
+            let sequence = NEXT_TABLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let pid = std::process::id();
+            let table = format!("files_svc_{pid}_{nanos}_{sequence}");
             let tls = PgTlsConfig {
                 ssl_mode: Some(SslMode::Disable),
                 ..PgTlsConfig::default()
