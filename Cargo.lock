@@ -3845,6 +3845,7 @@ dependencies = [
  "tonic-prost",
  "tonic-prost-build",
  "tracing",
+ "tracing-subscriber",
  "yaml_serde",
 ]
 
@@ -4225,6 +4226,7 @@ dependencies = [
  "praxis-proxy-filter",
  "praxis-proxy-protocol",
  "praxis-proxy-tls",
+ "prost-wkt-types",
  "quixotic-plecostomus-core",
  "rand 0.10.4",
  "rcgen",

@@ -381,6 +381,10 @@ coverage combines the complete fixture ordering sweep with controlled variants
 that supply two tools and nested, deliberately unsorted schemas to all six
 translator pipelines, including recordings whose original request has no tools.
 
+The [You.com SDK E2E tests](../../sdk/test_you_web_search.py) use a controlled
+synthetic provider response to verify optional titles, snippet fallback, and
+description precedence in both buffered and streaming OpenAI and Anthropic loops.
+
 File resolution is exercised through actual local Files API and file-URL
 servers in the capture and SDK suites. Offline replay rejects independent
 file-callout configurations, so its manifest links this additional controlled
