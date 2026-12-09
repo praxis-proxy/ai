@@ -286,15 +286,25 @@ def _load_example_config(
 
 def _use_url_connector(config: str, server_url: str) -> str:
     """Replace the example's broker connector and its outbound chain with a URL
-    connector.
+    connector and a chain that holds only ``policy``.
 
     Tests of client-selected ``server_url`` targets need
-    ``require_connector: false``, which a ``broker_path`` connector rejects.
+    ``require_connector: false``, which a ``broker_path`` connector rejects and
+    which requires an ``outbound_chain`` holding ``policy``.
     """
     start = config.index("                    broker_path: /mcp\n")
     end_anchor = "                        - name: trusted-mcp\n"
     end = config.index(end_anchor, start) + len(end_anchor)
-    return config[:start] + f"                    server_url: {server_url}\n" + config[end:]
+    chain = (
+        f"                    server_url: {server_url}\n"
+        "                outbound_chain:\n"
+        "                  name: mcp-egress\n"
+        "                  filters:\n"
+        "                    - filter: policy\n"
+        "                      config_path: examples/configs/openai/responses/mcp-egress.ppe.yaml\n"
+        "                      body_access: read_only\n"
+    )
+    return config[:start] + chain + config[end:]
 
 
 def _write_full_flow_config(

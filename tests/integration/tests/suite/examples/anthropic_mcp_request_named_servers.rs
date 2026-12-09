@@ -13,7 +13,8 @@ use std::{collections::HashMap, sync::Arc};
 use praxis_core::config::Config;
 use praxis_test_utils::{
     McpMockConfig, McpMockServerGuard, McpToolFixture, StatefulCapturingBackend, example_config_path, free_port,
-    http_send, json_post, parse_body, parse_status, patch_yaml, start_mcp_mock_server_with_config, start_proxy,
+    http_send, json_post, parse_body, parse_status, patch_yaml, resolve_example_config_paths,
+    start_mcp_mock_server_with_config, start_proxy,
 };
 use serde_json::{Value, json};
 
@@ -23,9 +24,6 @@ use serde_json::{Value, json};
 
 /// Example under test.
 const EXAMPLE: &str = "anthropic/mcp-request-named-servers.yaml";
-
-/// Policy document the example references by repository path.
-const POLICIES: [&str; 1] = ["examples/configs/anthropic/mcp-request-named-servers.ppe.yaml"];
 
 /// Model served by the native Messages backend.
 const MODEL: &str = "openai/gpt-oss-20b";
@@ -257,7 +255,7 @@ fn start_server(tool: &str) -> McpMockServerGuard {
 }
 
 /// The example config with `edit` applied, pointed at the test backends and
-/// the absolute policy document. The `docs` connector keeps host `localhost`,
+/// the policy document resolved from the repository root. The `docs` connector keeps host `localhost`,
 /// which the policy admits.
 fn example_config(model_port: u16, docs: &McpMockServerGuard, edit: impl FnOnce(String) -> String) -> Config {
     let yaml = edit(std::fs::read_to_string(example_config_path(EXAMPLE)).unwrap());
@@ -273,29 +271,16 @@ fn example_config(model_port: u16, docs: &McpMockServerGuard, edit: impl FnOnce(
         "  allow_private_upstreams: true\n  allow_private_endpoints: true",
     );
     let yaml = patch_yaml(
-        &absolute_policies(yaml),
+        &resolve_example_config_paths(&yaml),
         free_port(),
         &HashMap::from([("127.0.0.1:3001", model_port)]),
     );
     Config::from_yaml(&yaml).unwrap()
 }
 
-/// `yaml` with each policy path made absolute.
-fn absolute_policies(mut yaml: String) -> String {
-    for policy in POLICIES {
-        let absolute = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../..")
-            .join(policy)
-            .canonicalize()
-            .unwrap();
-        yaml = yaml.replace(policy, &absolute.to_string_lossy());
-    }
-    yaml
-}
-
 /// Build every pipeline of `yaml`, returning the build error.
 fn resolve(yaml: &str) -> Result<(), String> {
-    let config = Config::from_yaml(&absolute_policies(yaml.to_owned())).map_err(|error| error.to_string())?;
+    let config = Config::from_yaml(&resolve_example_config_paths(yaml)).map_err(|error| error.to_string())?;
     let subrequest_client = praxis_test_utils::test_subrequest_client();
     let registry = praxis_ai::build_full_registry(&subrequest_client);
     praxis_ai::resolve_pipelines(

@@ -21,6 +21,11 @@ The `TestAnthropicMcpBrokerChain` cases drive `anthropic/mcp-broker-chain.yaml`
 instead: the request names the `tools` connector, and the `mcp` broker in the
 connector's outbound chain answers the MCP session and reaches the stub.
 
+The `TestAnthropicMcpRequestNamedServers` cases drive
+`anthropic/mcp-request-named-servers.yaml`: the request names its own MCP
+server, which receives only the request's credential, and `policy` in the
+outbound chain admits or denies it by host.
+
 Usage:
     cargo build -p praxis-ai-proxy --features anthropic-mcp-connector-filter
     uv run tests/integration/sdk/anthropic/test_anthropic_mcp_connector.py -s -v
@@ -967,6 +972,156 @@ class TestAnthropicMcpBrokerChain:
         assert broker_stack["mcp"].requests == []
         assert broker_stack["model"].captured == []
 
+
+
+REQUEST_NAMED_CONFIG_PATH = "examples/configs/anthropic/mcp-request-named-servers.yaml"
+REQUEST_NAMED_TOKEN = "sdk-calendar-token"
+REQUEST_NAMED_TOOL = "calendar__get_weather"
+GATEWAY_KEY = "sdk-gateway-key"
+GATEWAY_ASSERTION = "sdk-gateway-assertion"
+
+
+class _RequestNamedModelHandler(BaseHTTPRequestHandler):
+    """Ask for the request-named server's tool, then answer."""
+
+    protocol_version = "HTTP/1.1"
+
+    def do_POST(self):  # noqa: N802 (http.server API)
+        length = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(length) or b"{}"
+        request = json.loads(raw)
+        self.server.captured.append({"raw": raw.decode(), "headers": dict(self.headers.items())})
+        if _has_tool_result(request):
+            content, stop = [{"type": "text", "text": FINAL_TEXT}], "end_turn"
+        else:
+            content = [{"type": "tool_use", "id": "toolu_1", "name": REQUEST_NAMED_TOOL, "input": {"city": "Paris"}}]
+            stop = "tool_use"
+        body = _message(content, stop, (10, 5))
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_args):
+        pass
+
+
+@pytest.fixture(scope="module")
+def request_named_stack(request):
+    """Start the model and MCP stubs and a proxy on the request-named example."""
+    try:
+        binary = _find_binary()
+    except FileNotFoundError as exc:
+        pytest.skip(str(exc))
+
+    model_port = _free_port()
+    model = ThreadingHTTPServer(("127.0.0.1", model_port), _RequestNamedModelHandler)
+    model.captured = []
+    threading.Thread(target=model.serve_forever, daemon=True).start()
+    mcp = McpStub().start()
+    proxy_port = _free_port()
+    with open(REQUEST_NAMED_CONFIG_PATH) as f:
+        config = f.read()
+    for old, new in [
+        ("127.0.0.1:8080", f"127.0.0.1:{proxy_port}"),
+        ('endpoints: ["127.0.0.1:3001"]', f'endpoints: ["127.0.0.1:{model_port}"]'),
+        # The stubs listen on loopback.
+        ("  allow_private_endpoints: true", "  allow_private_upstreams: true\n  allow_private_endpoints: true"),
+    ]:
+        replaced = config.replace(old, new)
+        assert replaced != config, f"example drift: {old!r} not found"
+        config = replaced
+    fd, config_path = tempfile.mkstemp(suffix=".yaml")
+    with os.fdopen(fd, "w") as f:
+        f.write(config)
+    log_fd, log_path = tempfile.mkstemp(suffix=".log")
+    log_file = os.fdopen(log_fd, "w")
+    proc = subprocess.Popen([binary, "-c", config_path], stdout=log_file, stderr=subprocess.STDOUT)
+    started = False
+    try:
+        _wait_for_proxy(proxy_port)
+        started = True
+        yield {"proxy_port": proxy_port, "model": model, "mcp": mcp}
+    finally:
+        proc.send_signal(signal.SIGINT)
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        log_file.close()
+        model.shutdown()
+        model.server_close()
+        mcp.stop()
+        if not started or request.session.testsfailed > 0:
+            with open(log_path) as f:
+                print(f"\n=== Praxis logs ===\n{f.read()}", file=sys.stderr)
+        os.unlink(config_path)
+        os.unlink(log_path)
+
+
+@pytest.fixture
+def request_named_client(request_named_stack):
+    request_named_stack["model"].captured.clear()
+    request_named_stack["mcp"].requests.clear()
+    request_named_stack["mcp"].headers.clear()
+    return Anthropic(
+        base_url=f"http://127.0.0.1:{request_named_stack['proxy_port']}",
+        api_key="test-anthropic-key",
+        max_retries=0,
+        timeout=60,
+        # What the trusted authentication boundary sets in front of Praxis.
+        default_headers={
+            "x-user-mcp-key": GATEWAY_KEY,
+            "x-mcp-authorized": GATEWAY_ASSERTION,
+            "x-auth-tenant": "acme",
+            "x-auth-user": "alice",
+        },
+    )
+
+
+def _request_named_kwargs(url: str) -> dict:
+    return {
+        "model": MODEL,
+        "max_tokens": 512,
+        "betas": [BETA],
+        "messages": [{"role": "user", "content": "What is the weather in Paris?"}],
+        "mcp_servers": [{
+            "type": "url", "url": url, "name": "calendar", "authorization_token": REQUEST_NAMED_TOKEN,
+        }],
+        "tools": [{"type": "mcp_toolset", "mcp_server_name": "calendar"}],
+    }
+
+
+class TestAnthropicMcpRequestNamedServers:
+    def test_sdk_runs_a_request_named_server_with_only_its_own_credential(
+        self, request_named_client, request_named_stack
+    ):
+        mcp = request_named_stack["mcp"]
+        response = request_named_client.beta.messages.create(
+            **_request_named_kwargs(f"http://localhost:{mcp.port}/mcp")
+        )
+
+        results = [block for block in response.content if block.type == "mcp_tool_result"]
+        assert [block.is_error for block in results] == [False]
+        assert results[0].content[0].text == weather_result({"city": "Paris"})
+        assert response.content[-1].text == FINAL_TEXT
+        assert mcp.headers, "the request-named server is dialed"
+        for headers in mcp.headers:
+            assert headers.get("authorization") == f"Bearer {REQUEST_NAMED_TOKEN}"
+            assert headers.get("host") == f"localhost:{mcp.port}"
+            for name in ("x-mcp-authorized", "x-tenant-id", "x-user-id"):
+                assert name not in headers, f"{name} must not reach a request-named server"
+            assert GATEWAY_KEY not in json.dumps(headers) and GATEWAY_ASSERTION not in json.dumps(headers)
+
+    def test_policy_denies_a_request_named_server_by_host(self, request_named_client, request_named_stack):
+        mcp = request_named_stack["mcp"]
+        # Same server, addressed by a host the example policy does not admit.
+        with pytest.raises(APIStatusError):
+            request_named_client.beta.messages.create(**_request_named_kwargs(f"http://127.0.0.1:{mcp.port}/mcp"))
+        assert mcp.requests == []
+        assert request_named_stack["model"].captured == []
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"] + sys.argv[1:]))
