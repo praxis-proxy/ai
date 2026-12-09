@@ -53,8 +53,13 @@ use crate::{
 /// cut off after it starts. See [Praxis body limits](https://praxis.fast/praxis/v0.8.0/operating/configuration/#payload-size-limits).
 ///
 /// A delete hides the file at once and marks it for physical deletion. The
-/// background cleanup that removes the bytes is not implemented yet. Only the
-/// delete that hides the file succeeds.
+/// proxy server runs a background cleanup for every configured catalog; the
+/// filter itself never deletes bytes. Each pass purges expired, deleted and
+/// failed files from the byte store and releases their quota, and fails
+/// uploads still pending after `upload_timeout` + `reconciliation_timeout` +
+/// 15 minutes. A deleted file's quota stays held until its purge, so lower
+/// `sweep_interval` to release it sooner. Every replica sweeps; the catalog
+/// keeps them from purging a file twice.
 ///
 /// Place `state_owner` earlier in the chain to establish a trusted owner.
 /// Local requests without one return 401. Missing, expired, pending, failed,

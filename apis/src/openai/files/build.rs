@@ -47,18 +47,6 @@ pub(super) fn build_store(
     Err(format!("{FILES_FILTER_NAME}: the byte store requires a build with the 'openai-files-s3' feature").into())
 }
 
-/// Resolve a cluster declaration into the handle the store's transport needs.
-///
-/// Placeholder: core's `ClusterRef::resolve` is still `pub(crate)`. Until the
-/// core hook lands this fails, so no cleanup store can be built and any
-/// configuration with an `openai_files` filter is rejected when the store
-/// plans are built. Replace the body with `ClusterRef::resolve(cluster)` and
-/// delete the placeholder error.
-#[cfg(feature = "openai-files-s3")]
-fn resolve_cluster_ref(_cluster: &Cluster) -> Result<ClusterRef, FilterError> {
-    Err(format!("{FILES_FILTER_NAME}: ClusterRef::resolve is not public yet (core hook pending)").into())
-}
-
 /// Build the byte store the cleanup sweep deletes from.
 ///
 /// For a runner that has no [`ChainBindingContext`]: the store's cluster is
@@ -89,7 +77,7 @@ pub fn build_cleanup_store(
                 s3.cluster
             ))
         })?;
-    build_file_store(&cfg.store, resolve_cluster_ref(cluster)?, client)
+    build_file_store(&cfg.store, ClusterRef::resolve(cluster)?, client)
 }
 
 /// Without `openai-files-s3` there is no store to build.
