@@ -186,6 +186,27 @@ pub fn example_config_path(filename: &str) -> String {
     format!("{}/../../examples/configs/{filename}", env!("CARGO_MANIFEST_DIR"),)
 }
 
+/// Make the repository-relative `config_path: examples/...` entries of an
+/// example YAML absolute.
+///
+/// Example configs name supporting files (such as `*.ppe.yaml` policies)
+/// relative to the repository root, where the proxy binary runs; tests run
+/// from their crate directory.
+///
+/// # Examples
+///
+/// ```
+/// let yaml = praxis_test_utils::resolve_example_config_paths(
+///     "config_path: examples/configs/a.ppe.yaml\n",
+/// );
+/// assert!(yaml.contains("/examples/configs/a.ppe.yaml"));
+/// assert!(!yaml.starts_with("config_path: examples/"));
+/// ```
+pub fn resolve_example_config_paths(yaml: &str) -> String {
+    let root = format!("{}/../../examples/", env!("CARGO_MANIFEST_DIR"));
+    yaml.replace("config_path: examples/", &format!("config_path: {root}"))
+}
+
 /// Replace the default listener address and all endpoint addresses
 /// in a YAML string.
 ///

@@ -48,22 +48,32 @@ class CodexGpuScheduleTest(unittest.TestCase):
             "(github.event_name == 'schedule' ||",
             start,
         )
-        self.assertIn("inputs.scheduled_codex_candidate && 'p5.4xlarge'", start)
+        self.assertIn("inputs.scheduled_codex_candidate && 'g6e.12xlarge'", start)
         for job in ("vllm-responses", "vllm-live-cpu", "vllm-responses-postgres"):
             with self.subTest(job=job):
                 self.assertIn("github.event_name != 'schedule'", job_body(job).split("    steps:", 1)[0])
-        for job in ("pins", "vllm-gpu-claude-acceptance", "vllm-gpu-opencode-acceptance",
+        # The pins job MUST still run on scheduled candidate runs because
+        # vllm-gpu-codex-acceptance requires its exported base image and flags.
+        pins_condition = " ".join(job_body("pins").split("    steps:", 1)[0].split())
+        self.assertIn("github.event_name == 'schedule'", pins_condition)
+        self.assertNotIn("!inputs.scheduled_codex_candidate", pins_condition)
+        for job in ("vllm-gpu-claude-acceptance", "vllm-gpu-opencode-acceptance",
                     "vllm-gpu-pi-acceptance", "vllm-gpu-full-suite"):
             with self.subTest(job=job):
                 condition = " ".join(job_body(job).split("    steps:", 1)[0].split())
                 self.assertIn("github.event_name == 'schedule' && !inputs.scheduled_codex_candidate", condition)
         codex = " ".join(job_body(CODEX_JOB).split())
         self.assertIn("needs.gpu-start-runner.result == 'success'", codex)
-        for value in ("openai/gpt-oss-120b", "gpt-oss-120b", "openai", "openai_gptoss"):
+        self.assertIn("timeout-minutes: 90", codex)
+        for value in ("openai/gpt-oss-120b", "gpt-oss-120b", "openai", "openai_gptoss", "4"):
             self.assertIn(f"inputs.scheduled_codex_candidate && '{value}'", codex)
         self.assertIn("CODEX_CANDIDATE: >- ${{ inputs.scheduled_codex_candidate ||", codex)
         self.assertIn("inputs.scheduled_codex_candidate || inputs.codex_skip_translated", codex)
         self.assertIn("env.CODEX_SKIP_TRANSLATED != 'true'", codex)
+        for search_case in ("codex_native_search", "codex_translated_search"):
+            with self.subTest(case=search_case):
+                step = job_body(CODEX_JOB).split(f"        id: {search_case}\n", 1)[1].split("\n      - ", 1)[0]
+                self.assertIn("(env.CODEX_CANDIDATE != 'true' || inputs.codex_search_only)", step)
         for case in ("codex_native", "codex_compaction"):
             with self.subTest(case=case):
                 step = job_body(CODEX_JOB).split(f"        id: {case}\n", 1)[1].split("\n      - ", 1)[0]

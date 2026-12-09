@@ -237,8 +237,9 @@ The native test requires a completed `apply_patch` edit through
 `openai_client_tool_compat` and positive reasoning-token usage in a completed
 Codex turn. The compaction test requires Codex's own compaction request,
 continued traffic through Praxis, and a correct result that passes
-verification. `codex_skip_translated=true` skips only the translated Chat case
-and its preflight; both native gates still run.
+verification. Candidate dispatches skip live Tavily web search unless
+`codex_search_only=true`. `codex_skip_translated=true` skips only the
+translated Chat case and its preflight; both native gates still run.
 
 Download `qualification.json` from the `vllm-qualification` artifact. Under
 `suites.codex_acceptance`, `cases` holds the scenario results and
@@ -253,8 +254,8 @@ not the Codex cases.
 
 Set `CODEX_GPT_OSS_120B_SCHEDULE=true` to enable the **Codex Candidate GPU
 Qualification** workflow on `main` in `praxis-proxy/ai`, Mondays at 07:42
-UTC. It runs `openai/gpt-oss-120b` on `p5.4xlarge` with tensor parallel size
-1 and a 16,384-token context, native Responses and compaction only. It shares
+UTC. It runs `openai/gpt-oss-120b` on `g6e.12xlarge` with tensor parallel size
+4 and a 16,384-token context, native Responses and compaction only. It shares
 the runner cleanup and qualification artifact of a manual run, but does not
 count as a Qwen nightly or release Responses qualification. In
 `qualification.json`, check that `suites.codex_acceptance` records success for

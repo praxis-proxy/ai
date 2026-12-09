@@ -132,6 +132,7 @@ async fn run_event_loop(rx: &mut mpsc::Receiver<()>, params: &WatcherParams) {
                 drain_and_debounce(rx).await;
                 handle_reload(
                     &params.config_path,
+                    params.initial_config.runtime.work_stealing,
                     &mut current_config,
                     &params.registry,
                     &params.pipelines,
@@ -151,24 +152,8 @@ async fn run_event_loop(rx: &mut mpsc::Receiver<()>, params: &WatcherParams) {
     }
 }
 
-/// Read the config file, parse it, and attempt a reload.
-#[expect(
-    clippy::too_many_arguments,
-    clippy::too_many_lines,
-    reason = "orchestration function"
-)]
-fn handle_reload(
-    config_path: &PathBuf,
-    current_config: &mut Config,
-    registry: &FilterRegistry,
-    pipelines: &ListenerPipelines,
-    health_shutdown: &Arc<Mutex<CancellationToken>>,
-    kv_stores: &praxis_core::kv::KvStoreRegistry,
-    inflight_registry: &praxis_ai_filters::InFlightRegistry,
-    subrequest_client: &praxis_core::subrequest::SubRequestClient,
-    store_reload: &crate::StoreReloadHandle,
-    health_slot: &crate::SharedHealthRegistry,
-) {
+/// Read and parse the config file, refusing one the serving runtime cannot run.
+fn read_candidate(config_path: &PathBuf, startup_work_stealing: bool) -> Option<Config> {
     let content = match std::fs::read_to_string(config_path) {
         Ok(c) => c,
         Err(e) => {
@@ -177,7 +162,7 @@ fn handle_reload(
                 error = %e,
                 "failed to read config file for reload"
             );
-            return;
+            return None;
         },
     };
 
@@ -189,8 +174,40 @@ fn handle_reload(
                 error = %e,
                 "config reload failed: invalid config"
             );
-            return;
+            return None;
         },
+    };
+
+    // A reload cannot change the runtime, so the startup value describes the
+    // one that is serving, whatever the candidate asks for.
+    #[cfg(feature = "llmd-ext-proc")]
+    if let Err(e) = crate::pipelines::validate_endpoint_picker_startup_runtime(&new_config, startup_work_stealing) {
+        error!(error = %e, "config reload failed");
+        return None;
+    }
+    #[cfg(not(feature = "llmd-ext-proc"))]
+    let _ = startup_work_stealing;
+
+    Some(new_config)
+}
+
+/// Read the config file, parse it, and attempt a reload.
+#[expect(clippy::too_many_arguments, reason = "orchestration function")]
+fn handle_reload(
+    config_path: &PathBuf,
+    startup_work_stealing: bool,
+    current_config: &mut Config,
+    registry: &FilterRegistry,
+    pipelines: &ListenerPipelines,
+    health_shutdown: &Arc<Mutex<CancellationToken>>,
+    kv_stores: &praxis_core::kv::KvStoreRegistry,
+    inflight_registry: &praxis_ai_filters::InFlightRegistry,
+    subrequest_client: &praxis_core::subrequest::SubRequestClient,
+    store_reload: &crate::StoreReloadHandle,
+    health_slot: &crate::SharedHealthRegistry,
+) {
+    let Some(new_config) = read_candidate(config_path, startup_work_stealing) else {
+        return;
     };
 
     match reload_pipelines(
@@ -349,6 +366,89 @@ mod tests {
         shutdown.cancel();
         let result = handle.join();
         assert!(result.is_ok(), "watcher thread should exit cleanly on cancel");
+    }
+
+    #[cfg(feature = "llmd-ext-proc")]
+    #[tokio::test]
+    async fn reload_rejects_endpoint_picker_when_the_process_started_without_work_stealing() {
+        const STARTUP: &str = r#"
+runtime:
+  work_stealing: false
+listeners:
+  - name: web
+    address: "127.0.0.1:8080"
+    filter_chains: [main]
+filter_chains:
+  - name: main
+    filters:
+      - filter: static_response
+        status: 200
+"#;
+        // The reload turns work stealing on in the same edit, which cannot
+        // change the runtime that is already serving.
+        const ENABLES_ENDPOINT_PICKER: &str = r#"
+runtime:
+  work_stealing: true
+listeners:
+  - name: web
+    address: "127.0.0.1:8080"
+    filter_chains: [main]
+filter_chains:
+  - name: main
+    filters:
+      - filter: ext_proc
+        target: "http://127.0.0.1:50051"
+        endpoint_picker_protocol: true
+        processing_mode:
+          request_body_mode: full_duplex_streamed
+          response_header_mode: send
+          response_body_mode: full_duplex_streamed
+      - filter: static_response
+        status: 200
+"#;
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("praxis.yaml");
+        std::fs::write(&config_path, ENABLES_ENDPOINT_PICKER).unwrap();
+
+        let startup = Config::from_yaml(STARTUP).unwrap();
+        let client = test_client();
+        let registry = crate::build_full_registry(&client);
+        let kv_stores = praxis_core::kv::KvStoreRegistry::new();
+        let pipelines = crate::pipelines::resolve_pipelines(
+            &startup,
+            &registry,
+            &Arc::new(std::collections::HashMap::new()),
+            &kv_stores,
+            &empty_inflight_registry(),
+            &client,
+        )
+        .unwrap();
+        let old_ptr = Arc::as_ptr(&pipelines.get("web").unwrap().load());
+        let mut current_config = startup.clone();
+
+        handle_reload(
+            &config_path,
+            startup.runtime.work_stealing,
+            &mut current_config,
+            &registry,
+            &pipelines,
+            &Arc::new(Mutex::new(CancellationToken::new())),
+            &kv_stores,
+            &empty_inflight_registry(),
+            &client,
+            &crate::StoreReloadHandle::default(),
+            &crate::SharedHealthRegistry::default(),
+        );
+
+        assert_eq!(
+            Arc::as_ptr(&pipelines.get("web").unwrap().load()),
+            old_ptr,
+            "the reload must not install a pipeline the serving runtime cannot run"
+        );
+        assert!(
+            !current_config.runtime.work_stealing,
+            "a rejected reload must not become the current config"
+        );
     }
 
     #[test]

@@ -288,7 +288,7 @@ jobs:
           cache-target: "false"
 
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: tests/integration/sdk/openai/test_bedrock_converse_chat_completions.py
@@ -414,7 +414,7 @@ jobs:
           cache-suffix: azure-sdk-cargo
 
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: tests/integration/sdk/openai/test_azure_chat_completions.py
@@ -448,7 +448,7 @@ jobs:
           cache-suffix: models-sdk-cargo
 
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: tests/integration/sdk/test_model_catalog.py
@@ -483,7 +483,7 @@ jobs:
           cache-suffix: decisions-sdk-cargo
 
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: |
@@ -528,7 +528,7 @@ jobs:
           cache-suffix: agents-sdk-cargo
 
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: tests/integration/sdk/openai/test_openai_conversations.py
@@ -569,7 +569,7 @@ jobs:
           cache-target: "false"
 
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: tests/integration/sdk/openai/test_openai_agents_sdk.py
@@ -579,6 +579,9 @@ jobs:
 
       - name: Run OpenAI Agents SDK Responses compatibility test
         run: uv run tests/integration/sdk/openai/test_openai_agents_sdk.py -s
+
+      - name: Run You.com web-search result preservation E2E tests
+        run: uv run tests/integration/sdk/test_you_web_search.py -s
 
   # Anthropic Python SDK vs Chat Completions translation (local fake backend)
   # ----------------------------------------------------------------------------
@@ -603,7 +606,7 @@ jobs:
           cache-suffix: anthropic-sdk-cargo
 
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: tests/integration/sdk/anthropic/*.py
@@ -1180,7 +1183,7 @@ jobs:
           cache-suffix: vertex-gemini-sdk-cargo
 
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: tests/integration/sdk/openai/test_vertex_gemini_chat_completions.py
@@ -1212,7 +1215,7 @@ jobs:
           cache-suffix: selected-anthropic-sdk-cargo
 
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: tests/integration/sdk/openai/test_selected_anthropic_chat_completions.py

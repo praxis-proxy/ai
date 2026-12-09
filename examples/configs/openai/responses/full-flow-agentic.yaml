@@ -59,7 +59,9 @@
 #      project_state_owner_headers then projects that context as x-tenant-id and
 #      x-user-id for OGX and explicitly allowlisted callouts. The raw ingress
 #      names are stripped, and the projection is repeated inside the IRR step
-#      because it owns a separate destination request lifecycle.
+#      because it owns a separate destination request lifecycle. The step's
+#      `headers` filter removes the projection again before the inference
+#      load_balancer, so the model backend never receives it.
 #      These adapters do not themselves change persistence predicates: this
 #      context-only configuration must be combined with owner-scoped store
 #      enforcement before it is exposed as a multi-owner state service.
@@ -355,6 +357,11 @@ listeners:
 #   3. managed-execution   — the local resource-store 404 and the agentic IRR.
 #      No shared condition (see that chain's note).
 #   4. unsupported-method returns 405 if no handler accepted the request.
+clusters:
+  # MCP server behind the broker in openai_mcp_connector's outbound_chain.
+  - name: trusted-mcp
+    endpoints: ["127.0.0.1:8001"]
+
 filter_chains:
   - name: ingress-and-binding
     filters:
@@ -813,12 +820,58 @@ filter_chains:
                 forward_headers:
                   - x-tenant-id
                   - x-user-id
-                # Ambient trusted headers are forwarded only for connector-backed MCP
-                # entries; arbitrary client-supplied server_url targets never receive
-                # them. Clients reference this destination with connector_id.
+                # Clients reference the MCP server with connector_id; client
+                # server_url tools are rejected. The connector sets the bearer,
+                # the x-mcp-authorized assertion, and forward_headers on every
+                # MCP exchange it sends into outbound_chain, and drops client
+                # tool-entry copies of them.
                 connectors:
                   - id: trusted-mcp
-                    server_url: http://127.0.0.1:8001/mcp
+                    broker_path: /mcp
+                # Every MCP exchange runs through this chain. `mcp-classify`
+                # publishes the JSON-RPC method and tool name for `policy`; a
+                # denied call stops before `mcp-broker`, which answers the
+                # connector's session itself, opens one backend session per
+                # connector session on the `trusted-mcp` cluster, and routes
+                # tools/call there. See mcp-broker-chain.yaml for the chain.
+                outbound_chain:
+                  name: mcp-gateway
+                  filters:
+                    - filter: mcp
+                      name: mcp-classify
+                      conditions:
+                        - when:
+                            methods: ["POST"]
+                    # Routes in the policy document name the broker's tools.
+                    - filter: policy
+                      config_path: examples/configs/openai/responses/full-flow-agentic.ppe.yaml
+                      body_access: read_only
+                      require_protocol_metadata: false
+                    - filter: mcp
+                      name: mcp-broker
+                      path: /mcp
+                      backend_sessions:
+                        # tools/call carries the connector's headers as sent.
+                        # The broker's own backend exchanges (initialize,
+                        # tools/list) copy only these names, so list every
+                        # header the MCP server needs. These values are
+                        # trusted only because the connector sets them and
+                        # drops client copies before this chain runs. Do not
+                        # copy this list into a public `/mcp` route: there
+                        # the broker would forward the client's own values.
+                        forward_headers:
+                          - authorization
+                          - x-mcp-authorized
+                          - x-tenant-id
+                          - x-user-id
+                      servers:
+                        - name: weather
+                          cluster: trusted-mcp
+                          path: /mcp
+                          discover: true
+                    - filter: load_balancer
+                      clusters:
+                        - name: trusted-mcp
                 max_calls_per_round: 32
                 max_parallel_calls: 8
                 max_result_bytes: 1048576
@@ -885,11 +938,16 @@ filter_chains:
                 max_rewritten_body_bytes: 67108864
                 max_client_tools: 512
               # Protocol adapters run after the load balancer publishes the
-              # selected cluster's typed application metadata.
+              # selected cluster's typed application metadata. The projected
+              # identity above is for the hosted-tool dispatchers; strip it
+              # here so the inference backend never receives it.
               - filter: headers
                 request_set:
                   - name: Content-Type
                     value: application/json
+                request_remove:
+                  - x-tenant-id
+                  - x-user-id
               # Select an endpoint from the request-level binding and publish
               # exchange-local application metadata. Every selected_upstream
               # condition below reads this fresh selection, so the matching

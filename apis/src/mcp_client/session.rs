@@ -61,7 +61,10 @@ const CLIENT_NAME: &str = "praxis";
 const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Maximum accepted `Mcp-Session-Id` length.
-const MAX_SESSION_ID_LEN: usize = 256;
+///
+/// MCP requires visible ASCII and sets no length limit. Gateways that issue
+/// signed-token ids send more than 256 bytes, so the bound only caps abuse.
+const MAX_SESSION_ID_LEN: usize = 1024;
 
 /// Maximum accepted negotiated protocol version length.
 const MAX_PROTOCOL_VERSION_LEN: usize = 64;
