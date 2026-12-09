@@ -77,7 +77,11 @@ const DEFAULT_OPENSHELL_IMAGE: &str = "localhost/praxis-harness:local";
 const DEFAULT_OPENSHELL_RESPONSES_PORT: u16 = 8081;
 
 /// Maximum time allowed for one OpenShell sandbox run (image start + Codex turns).
-const OPENSHELL_SANDBOX_TIMEOUT: Duration = Duration::from_secs(120);
+///
+/// A warm gateway finishes the whole run in a few seconds. The budget leaves
+/// room for a first run that has to pull the supervisor image, which is the one
+/// step here with no local cache.
+const OPENSHELL_SANDBOX_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Maximum retained bytes per output pipe from a sandbox child process.
 const MAX_SANDBOX_OUTPUT_BYTES: usize = 4_194_304; // 4 MiB
