@@ -47,39 +47,56 @@ fn visit(
             check_outbound_chain(entry, chains, switch)
                 .map_err(|error| format!("listener '{listener_name}': {}: {error}", entry.filter_type))?;
         }
-        if entry.filter_type == "iterative_request_router"
-            && let Some(steps) = entry.config.get("steps").and_then(serde_yaml::Value::as_sequence)
-        {
-            for filters in steps
-                .iter()
-                .filter_map(|step| step.get("filters").and_then(serde_yaml::Value::as_sequence))
-            {
-                let nested: Vec<FilterEntry> = filters
-                    .iter()
-                    .cloned()
-                    .map(serde_yaml::from_value)
-                    .collect::<Result<_, _>>()?;
-                visit(&nested, chains, visited, listener_name)?;
-            }
+        for nested in irr_step_entries(entry)? {
+            visit(&nested, chains, visited, listener_name)?;
         }
-        for chain in entry
-            .branch_chains
-            .iter()
-            .flatten()
-            .flat_map(|branch| branch.chains.iter())
-        {
-            match chain {
-                ChainRef::Inline { filters, .. } => visit(filters, chains, visited, listener_name)?,
-                ChainRef::Named(name) if visited.insert(name.clone()) => {
-                    visit(
-                        chains.get(name.as_str()).copied().unwrap_or_default(),
-                        chains,
-                        visited,
-                        listener_name,
-                    )?;
-                },
-                ChainRef::Named(_) => {},
-            }
+        visit_branches(entry, chains, visited, listener_name)?;
+    }
+    Ok(())
+}
+
+/// The parsed filter entries of each step of an `iterative_request_router`.
+fn irr_step_entries(entry: &FilterEntry) -> Result<Vec<Vec<FilterEntry>>, BoxError> {
+    if entry.filter_type != "iterative_request_router" {
+        return Ok(Vec::new());
+    }
+    let Some(steps) = entry.config.get("steps").and_then(serde_yaml::Value::as_sequence) else {
+        return Ok(Vec::new());
+    };
+    steps
+        .iter()
+        .filter_map(|step| step.get("filters").and_then(serde_yaml::Value::as_sequence))
+        .map(|filters| {
+            filters
+                .iter()
+                .cloned()
+                .map(serde_yaml::from_value)
+                .collect::<Result<Vec<FilterEntry>, _>>()
+                .map_err(Into::into)
+        })
+        .collect()
+}
+
+/// Check every inline or named branch chain of `entry`, each named chain once.
+fn visit_branches(
+    entry: &FilterEntry,
+    chains: &HashMap<&str, &[FilterEntry]>,
+    visited: &mut HashSet<String>,
+    listener_name: &str,
+) -> Result<(), BoxError> {
+    for chain in entry
+        .branch_chains
+        .iter()
+        .flatten()
+        .flat_map(|branch| branch.chains.iter())
+    {
+        match chain {
+            ChainRef::Inline { filters, .. } => visit(filters, chains, visited, listener_name)?,
+            ChainRef::Named(name) if visited.insert(name.clone()) => {
+                let filters = chains.get(name.as_str()).copied().unwrap_or_default();
+                visit(filters, chains, visited, listener_name)?;
+            },
+            ChainRef::Named(_) => {},
         }
     }
     Ok(())
