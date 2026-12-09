@@ -2812,6 +2812,7 @@ fn make_ctx(req: &praxis_filter::Request) -> HttpFilterContext<'_> {
         cluster: None,
         current_filter_id: None,
         downstream_tls: false,
+        endpoint_lease: None,
         hedge_policy: None,
         extensions: praxis_filter::RequestExtensions::default(),
         executed_filter_indices: Vec::new(),
