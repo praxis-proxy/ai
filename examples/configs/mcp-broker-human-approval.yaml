@@ -1,0 +1,82 @@
+# MCP Broker with Human Approval
+#
+# Holds a sensitive MCP tool behind the session broker until a person
+# approves it out of band
+#
+# The `/mcp` chain runs `mcp` (classifier), then `policy`, then `mcp`
+# (broker with backend sessions):
+#
+# 1. `mcp-classify` publishes `mcp.method` and `mcp.name` for every POST,
+#    so `policy` picks a route by the broker tool name.
+# 2. `policy` applies the route in mcp-broker-human-approval.ppe.yaml.
+#    `ops_get_status` is allowed. `ops_restart_service` sends an OIDC CIBA
+#    request to the identity provider and answers the client with JSON-RPC
+#    error `-32120` and an `elicitation_id` in `error.data`. Nothing reaches
+#    the MCP server. The client retries the same `tools/call` with header
+#    `X-Policy-Elicitation-Id: <elicitation_id>`: while the approver has not
+#    answered it gets `-32120` again; after a denial it gets an error and the
+#    call never reaches the server; after an approval the call runs once.
+#    An approval is spent by the call it admits.
+# 3. `mcp-broker` answers `initialize` and `tools/list`, opens the backend
+#    session on the first admitted `tools/call`, and forwards the call.
+#
+# Every request carries a caller JWT, which `policy` verifies. CIBA binds
+# each approval to the policy route, the tool, and the caller's subject, so
+# another caller cannot redeem the `elicitation_id`.
+#
+# The session `GET` stream and `DELETE` carry no JSON-RPC message, so
+# `policy` sets `require_protocol_metadata: false` to admit them; the broker
+# answers both itself. The policy reads the CIBA client secret from
+# `CIBA_CLIENT_SECRET`, and `allow_private_idp` lets it reach the local
+# identity provider.
+#
+#   CIBA_CLIENT_SECRET=... cargo run -p praxis-ai-proxy -- \
+#     -c examples/configs/mcp-broker-human-approval.yaml
+
+listeners:
+  - name: default
+    address: "127.0.0.1:8080"
+    filter_chains: [main]
+
+clusters:
+  - name: ops-mcp
+    endpoints:
+      - "127.0.0.1:3001"
+
+filter_chains:
+  - name: main
+    filters:
+      - filter: mcp
+        name: mcp-classify
+        conditions:
+          - when:
+              methods: ["POST"]
+
+      - filter: policy
+        config_path: examples/configs/mcp-broker-human-approval.ppe.yaml
+        body_access: read_only
+        require_protocol_metadata: false
+        allow_private_idp: true
+
+      - filter: mcp
+        name: mcp-broker
+        path: /mcp
+        backend_sessions:
+          handshake_timeout_ms: 5000
+        servers:
+          - name: ops
+            cluster: ops-mcp
+            path: /mcp
+            tool_prefix: "ops_"
+            tools:
+              - name: get_status
+                description: Report a service's status
+              - name: restart_service
+                description: Restart a service
+
+      - filter: load_balancer
+        clusters:
+          - name: ops-mcp
+
+insecure_options:
+  allow_private_endpoints: true # example proxies to local backends

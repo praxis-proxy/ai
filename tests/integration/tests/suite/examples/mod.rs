@@ -86,6 +86,7 @@ mod lakera_guard;
 mod llmd_ext_proc;
 mod llmisvc_model_provider_resolver;
 mod mcp_broker;
+mod mcp_broker_human_approval;
 #[cfg(all(feature = "openai-agentic-loop", feature = "openai-mcp-tools"))]
 mod mcp_kuadrant_gateway;
 #[cfg(all(feature = "model-catalog-filter", feature = "basic-auth-filter"))]
