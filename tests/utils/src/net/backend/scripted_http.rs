@@ -18,8 +18,9 @@ use std::{
     time::Duration,
 };
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use http::HeaderMap;
+use pingora_core::protocols::{Stream, http::v1::server::HttpSession, l4::stream::Stream as Transport};
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
     net::TcpListener,
@@ -391,7 +392,7 @@ async fn handle_connection(
         return;
     }
 
-    let Some(request) = read_full_request(&mut stream, peek).await else {
+    let Some((request, mut stream)) = read_full_request(stream, peek).await else {
         return;
     };
     if event_tx.send(HttpBackendEvent::Request(request)).await.is_err() {
@@ -449,11 +450,7 @@ async fn reject_unexpected_request(
 }
 
 /// Claim and execute the next global response turn.
-async fn respond_to_turn(
-    stream: &mut tokio::net::TcpStream,
-    state: &ScriptState,
-    event_tx: &mpsc::Sender<HttpBackendEvent>,
-) {
+async fn respond_to_turn(stream: &mut Stream, state: &ScriptState, event_tx: &mpsc::Sender<HttpBackendEvent>) {
     let index = state.turn_index.fetch_add(1, Ordering::SeqCst);
     let Some(script) = state.turns.get(index) else {
         let _queued = event_tx.send(HttpBackendEvent::ScriptExhausted { turn: index }).await;
@@ -497,7 +494,7 @@ async fn handle_websocket_upgrade(
 }
 
 /// Execute one response action, returning whether it was sent.
-async fn execute_turn_action(stream: &mut tokio::net::TcpStream, action: &HttpServerAction) -> bool {
+async fn execute_turn_action(stream: &mut Stream, action: &HttpServerAction) -> bool {
     match action {
         HttpServerAction::StreamSse {
             events,
@@ -512,11 +509,7 @@ async fn execute_turn_action(stream: &mut tokio::net::TcpStream, action: &HttpSe
 const SSE_RESPONSE_HEAD: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n";
 
 /// Write a chunked transfer-encoded SSE response.
-async fn write_sse_response(
-    stream: &mut tokio::net::TcpStream,
-    events: &[String],
-    inter_event_delay: Duration,
-) -> bool {
+async fn write_sse_response(stream: &mut Stream, events: &[String], inter_event_delay: Duration) -> bool {
     if stream.write_all(SSE_RESPONSE_HEAD).await.is_err() {
         return false;
     }
@@ -540,7 +533,7 @@ async fn write_sse_response(
 /// The connection closes when the caller drops the stream, so the client sees
 /// a chunked body cut off mid-transfer exactly as it would when an upstream
 /// dies after a non-terminal event.
-async fn write_truncated_sse_response(stream: &mut tokio::net::TcpStream, events: &[String]) -> bool {
+async fn write_truncated_sse_response(stream: &mut Stream, events: &[String]) -> bool {
     if stream.write_all(SSE_RESPONSE_HEAD).await.is_err() {
         return false;
     }
@@ -553,7 +546,7 @@ async fn write_truncated_sse_response(stream: &mut tokio::net::TcpStream, events
 }
 
 /// Write and flush one chunked SSE frame.
-async fn write_sse_chunk(stream: &mut tokio::net::TcpStream, event: &str) -> bool {
+async fn write_sse_chunk(stream: &mut Stream, event: &str) -> bool {
     let payload = if event.ends_with("\n\n") {
         event.to_owned()
     } else {
@@ -570,7 +563,7 @@ async fn write_sse_chunk(stream: &mut tokio::net::TcpStream, event: &str) -> boo
 }
 
 /// Write a non-streaming JSON response with a known content length.
-async fn write_json_response(stream: &mut tokio::net::TcpStream, status: u16, body: &str) -> bool {
+async fn write_json_response(stream: &mut Stream, status: u16, body: &str) -> bool {
     let reason = status_reason(status);
     let head = format!(
         "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -739,24 +732,28 @@ async fn drain_unexpected_request(
     true
 }
 
-/// Read a full request (head + body) and emit a captured copy.
-async fn read_full_request(stream: &mut tokio::net::TcpStream, peek: PeekedHttpRequest) -> Option<CapturedHttpRequest> {
-    let request_bytes = peek.head_bytes.checked_add(peek.body_bytes)?;
-    let mut buffer = vec![0_u8; request_bytes];
-    stream.read_exact(&mut buffer).await.ok()?;
-
-    let method = peek.method;
-    let path = peek.path;
-    let query = peek.query;
-    let headers = peek.headers;
-    let body = Bytes::copy_from_slice(buffer.get(peek.head_bytes..)?);
-    Some(CapturedHttpRequest {
-        body,
-        headers,
-        method,
-        path,
-        query,
-    })
+/// Decode HTTP transfer framing before reporting the bytes seen by the upstream.
+async fn read_full_request(
+    stream: tokio::net::TcpStream,
+    peek: PeekedHttpRequest,
+) -> Option<(CapturedHttpRequest, Stream)> {
+    let mut session = HttpSession::new(Box::new(Transport::from(stream)));
+    session.read_request().await.ok()??;
+    let mut body = BytesMut::with_capacity(peek.body_bytes);
+    while let Some(chunk) = session.read_body_bytes().await.ok()? {
+        if chunk.len() > MAX_REQUEST_BODY_BYTES - body.len() {
+            return None;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let request = CapturedHttpRequest {
+        body: body.freeze(),
+        headers: peek.headers,
+        method: peek.method,
+        path: peek.path,
+        query: peek.query,
+    };
+    Some((request, session.into_inner()))
 }
 
 #[cfg(test)]
@@ -810,6 +807,30 @@ mod tests {
             "query should be preserved separately"
         );
         assert_eq!(request.body, Bytes::from(body), "captured body should match exactly");
+    }
+
+    /// Capture decoded bytes when the proxy preserves chunked framing on a no-op path.
+    #[tokio::test]
+    async fn scripted_http_backend_captures_chunked_request() {
+        let mut backend = start_scripted_http_backend(
+            "POST",
+            "/",
+            vec![HttpServerAction::Json {
+                status: 200,
+                body: String::new(),
+            }],
+        )
+        .await;
+        let response = send_raw_request(
+            &backend,
+            "POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n3\r\none\r\n3\r\ntwo\r\n0\r\n\r\n",
+        )
+        .await;
+        assert!(response.contains("200 OK"));
+        let HttpBackendEvent::Request(request) = next_event(&mut backend).await else {
+            panic!("expected a captured request");
+        };
+        assert_eq!(request.body, "onetwo");
     }
 
     /// Advance response turns globally when each request uses a new connection.

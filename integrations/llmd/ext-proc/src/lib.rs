@@ -75,12 +75,17 @@ use praxis_filter::{
     SelectedUpstreamBodyOutcome, TrustedHeaderMutation, parse_filter_config,
 };
 use serde::Deserialize;
+use tokio::sync::{mpsc as TokioMpsc, oneshot as TokioOneshot};
 use tonic::transport::{Channel, Endpoint};
 
 use crate::{
     duplex::{ExchangeConfig, ExchangeError, ExchangeEvent, ExtProcExchange},
-    proto::envoy::service::ext_proc::v3::{
-        BodyResponse, HeaderMutation, HttpBody, HttpHeaders, body_mutation, processing_request,
+    proto::envoy::service::{
+        common::v3::{HeaderValue, Metadata, header_value_option::HeaderAppendAction},
+        ext_proc::v3::{
+            BodyResponse, HeaderMutation, HeadersResponse, HttpBody, HttpHeaders, ImmediateResponse, body_mutation,
+            processing_request,
+        },
     },
 };
 
@@ -112,6 +117,18 @@ const MAX_COALESCED_BODY_BYTES: usize = 67_108_864; // 64 MiB
 
 /// Split buffered requests into messages well below gRPC's receive limit.
 const REQUEST_BODY_CHUNK_BYTES: usize = 65_536; // 64 KiB
+
+/// Number of response-body events that can wait for the EPP session.
+const RESPONSE_BODY_REPORT_QUEUE_CAPACITY: usize = 8;
+
+/// Endpoint Picker Protocol destination header.
+const DESTINATION_ENDPOINT_HEADER: &str = "x-gateway-destination-endpoint";
+
+/// Endpoint Picker Protocol metadata namespace.
+const ENDPOINT_PICKER_METADATA_NAMESPACE: &str = "envoy.lb";
+
+/// Endpoint Picker Protocol response metadata key.
+const SERVED_ENDPOINT_METADATA_KEY: &str = "x-gateway-destination-endpoint-served";
 
 // -----------------------------------------------------------------------------
 // Phase
@@ -188,6 +205,19 @@ struct ExtProcConfig {
     /// filters have run and before the return value selects the endpoint.
     #[serde(default)]
     defer_request_processing: bool,
+
+    /// Enforce the Endpoint Picker Protocol header/metadata contract.
+    ///
+    /// Requires `runtime.work_stealing: true`: the response-body reporting
+    /// bridge runs asynchronous gRPC work from a synchronous hook and needs
+    /// Tokio's multi-thread runtime.
+    ///
+    /// EPP accounts for the response the worker sent. Response-body hooks run
+    /// in reverse filter order, so list any filter that rewrites the response
+    /// body, such as a protocol translator, before `ext_proc`. Praxis AI
+    /// rejects a pipeline that lists one after it.
+    #[serde(default)]
+    endpoint_picker_protocol: bool,
 
     /// When `true`, the content-length header is preserved after
     /// external processing body mutation. Only relevant for body
@@ -481,12 +511,21 @@ struct ForwardRulesConfig {
 /// produce a clear error rather than being silently ignored.
 fn validate_config(cfg: &ExtProcConfig) -> Result<(), FilterError> {
     validate_core_fields(cfg)?;
-    validate_processing_mode(cfg.processing_mode)?;
+    validate_processing_mode(cfg.processing_mode, cfg.endpoint_picker_protocol)?;
+    validate_deferred_request_processing(cfg)?;
+    validate_unsupported_features(cfg)
+}
 
+/// Validate the deferred request-processing prerequisites.
+fn validate_deferred_request_processing(cfg: &ExtProcConfig) -> Result<(), FilterError> {
     if cfg.defer_request_processing && !cfg.processing_mode.request_body_mode.is_full_duplex() {
         return Err("ext_proc: defer_request_processing requires request_body_mode: full_duplex_streamed".into());
     }
+    Ok(())
+}
 
+/// Reject configuration fields whose behavior is not implemented.
+fn validate_unsupported_features(cfg: &ExtProcConfig) -> Result<(), FilterError> {
     if cfg.allow_mode_override {
         return Err("ext_proc: allow_mode_override is not yet supported".into());
     }
@@ -563,24 +602,65 @@ fn validate_core_fields(cfg: &ExtProcConfig) -> Result<(), FilterError> {
 ///
 /// Request and response trailers remain unsupported because Pingora
 /// has no request-trailer hooks in this integration path.
-fn validate_processing_mode(pm: ProcessingModeConfig) -> Result<(), FilterError> {
+fn validate_processing_mode(pm: ProcessingModeConfig, endpoint_picker_protocol: bool) -> Result<(), FilterError> {
     if pm.request_header_mode == HeaderSendMode::Skip {
         return Err("ext_proc: request_header_mode 'skip' is not yet supported".into());
     }
+    validate_request_body_mode(pm.request_body_mode)?;
+    validate_response_lifecycle_profile(pm, endpoint_picker_protocol)?;
+    validate_trailer_modes(pm)
+}
+
+/// Validate the supported request-body processing modes.
+fn validate_request_body_mode(mode: BodySendMode) -> Result<(), FilterError> {
+    if matches!(mode, BodySendMode::None | BodySendMode::FullDuplexStreamed) {
+        return Ok(());
+    }
+    Err(
+        format!("ext_proc: request_body_mode '{mode}' is not yet supported (only 'none' or 'full_duplex_streamed')")
+            .into(),
+    )
+}
+
+/// Validate the one complete response-lifecycle profile supported by this filter.
+fn validate_response_lifecycle_profile(
+    pm: ProcessingModeConfig,
+    endpoint_picker_protocol: bool,
+) -> Result<(), FilterError> {
     if !matches!(
-        pm.request_body_mode,
+        pm.response_body_mode,
         BodySendMode::None | BodySendMode::FullDuplexStreamed
     ) {
-        let mode = pm.request_body_mode;
+        let mode = pm.response_body_mode;
         return Err(format!(
-            "ext_proc: request_body_mode '{mode}' is not yet supported (only 'none' or 'full_duplex_streamed')"
+            "ext_proc: response_body_mode '{mode}' is not yet supported (only 'none' or 'full_duplex_streamed')"
         )
         .into());
     }
-    if pm.response_body_mode != BodySendMode::None {
-        let mode = pm.response_body_mode;
-        return Err(format!("ext_proc: response_body_mode '{mode}' is not yet supported (only 'none')").into());
+    if pm.response_body_mode.is_full_duplex() && !pm.request_body_mode.is_full_duplex() {
+        return Err(
+            "ext_proc: response_body_mode 'full_duplex_streamed' requires request_body_mode 'full_duplex_streamed'"
+                .into(),
+        );
     }
+    if pm.response_body_mode.is_full_duplex() && !endpoint_picker_protocol {
+        return Err("ext_proc: response_body_mode 'full_duplex_streamed' requires endpoint_picker_protocol".into());
+    }
+    if pm.response_body_mode.is_full_duplex() && pm.response_header_mode != HeaderSendMode::Send {
+        return Err("ext_proc: response_body_mode 'full_duplex_streamed' requires response_header_mode 'send'".into());
+    }
+    if endpoint_picker_protocol && !pm.response_body_mode.is_full_duplex() {
+        return Err(
+            "ext_proc: endpoint_picker_protocol requires request_body_mode and response_body_mode \
+             'full_duplex_streamed' with response_header_mode 'send'"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// Validate the unsupported trailer processing modes.
+fn validate_trailer_modes(pm: ProcessingModeConfig) -> Result<(), FilterError> {
     if pm.request_trailer_mode == HeaderSendMode::Send {
         return Err(
             "ext_proc: request_trailer_mode 'send' is not yet supported (Pingora has no request-trailer hooks)".into(),
@@ -589,7 +669,6 @@ fn validate_processing_mode(pm: ProcessingModeConfig) -> Result<(), FilterError>
     if pm.response_trailer_mode == HeaderSendMode::Send {
         return Err("ext_proc: response_trailer_mode 'send' is not yet supported".into());
     }
-
     Ok(())
 }
 
@@ -644,6 +723,9 @@ pub struct ExtProcFilter {
     /// expected processor response has been consumed. Zero skips
     /// the drain entirely.
     deferred_close_timeout: Duration,
+
+    /// Whether to enforce Endpoint Picker Protocol metadata semantics.
+    endpoint_picker_protocol: bool,
 
     /// Bounded lifecycle timeout for coalesced drain at request
     /// body EOS. Separate from per-message timeout.
@@ -704,6 +786,7 @@ impl ExtProcFilter {
         Ok(Box::new(Self {
             defer_request_processing: cfg.defer_request_processing,
             deferred_close_timeout: Duration::from_millis(cfg.deferred_close_timeout_ms),
+            endpoint_picker_protocol: cfg.endpoint_picker_protocol,
             endpoint,
             lazy_channel: std::sync::OnceLock::new(),
             lifecycle_timeout: Duration::from_millis(cfg.lifecycle_timeout_ms),
@@ -769,6 +852,18 @@ impl ExtProcFilter {
         }
     }
 
+    /// Send one full-duplex message without allowing outbound backpressure to
+    /// stall the proxy indefinitely.
+    async fn send_with_timeout(
+        exchange: &mut ExtProcExchange,
+        request: processing_request::Request,
+        timeout: Duration,
+    ) -> Result<(), ExchangeError> {
+        tokio::time::timeout(timeout, exchange.send(request))
+            .await
+            .map_err(|_elapsed| ExchangeError::Timeout)?
+    }
+
     /// Best-effort trailing cleanup for non-lifecycle exchange paths.
     ///
     /// Calls `finish_sending()` then drains remaining server data
@@ -816,10 +911,11 @@ impl ExtProcFilter {
                 .map_err(Self::exchange_err)?;
 
         Ok(ExtProcState {
-            exchange,
+            exchange_owner: ExchangeOwner::Request(exchange),
             headers_sent: true,
             request_phase_complete: false,
             body_replacement: None,
+            response_bytes_reported: 0,
         })
     }
 
@@ -838,16 +934,7 @@ impl ExtProcFilter {
             "ext_proc: deferred request processing requires a buffered request body".into()
         })?;
         let mut state = self.open_duplex_exchange(headers)?;
-        for chunk in body.chunks(REQUEST_BODY_CHUNK_BYTES) {
-            match state.exchange.send(request_body_message(chunk, false)).await {
-                // The request stream can close while an EPP rejection is still readable.
-                Err(ExchangeError::SendFailed) => break,
-                result => result.map_err(Self::exchange_err)?,
-            }
-        }
-        self.finish_request_body(&mut state.exchange)
-            .await
-            .map_err(Self::exchange_err)?;
+        self.send_deferred_request_body(state.exchange_mut()?, body).await?;
 
         let finish_after_request = self.response_header_mode == HeaderSendMode::Skip;
         let action = self.drain_exchange_inner(&mut state, ctx, finish_after_request).await?;
@@ -856,6 +943,23 @@ impl ExtProcFilter {
             ctx.insert_filter_state(state);
         }
         Ok(action)
+    }
+
+    /// Send the buffered request body and its terminal marker to the processor.
+    async fn send_deferred_request_body(&self, exchange: &mut ExtProcExchange, body: &[u8]) -> Result<(), FilterError> {
+        for chunk in body.chunks(REQUEST_BODY_CHUNK_BYTES) {
+            // The deferred body is split here, so each protobuf message needs
+            // its own owned slice. Streaming hooks pass their `Bytes` directly.
+            match exchange
+                .send(request_body_message(Bytes::copy_from_slice(chunk), false))
+                .await
+            {
+                // The request stream can close while an EPP rejection is still readable.
+                Err(ExchangeError::SendFailed) => break,
+                result => result.map_err(Self::exchange_err)?,
+            }
+        }
+        self.finish_request_body(exchange).await.map_err(Self::exchange_err)
     }
 
     /// Send request headers and wait for the matching processor response.
@@ -875,12 +979,13 @@ impl ExtProcFilter {
         let headers_request = processing_request::Request::RequestHeaders(headers);
 
         let mut state = ExtProcState {
-            exchange: ExtProcExchange::open(self.channel(), &self.exchange_config()),
+            exchange_owner: ExchangeOwner::Request(ExtProcExchange::open(self.channel(), &self.exchange_config())),
             headers_sent: false,
             request_phase_complete: false,
             body_replacement: None,
+            response_bytes_reported: 0,
         };
-        tokio::time::timeout(self.message_timeout, state.exchange.send(headers_request))
+        tokio::time::timeout(self.message_timeout, state.exchange_mut()?.send(headers_request))
             .await
             .map_err(|_elapsed| -> FilterError { "ext_proc: message timeout during request headers".into() })?
             .map_err(Self::exchange_err)?;
@@ -898,7 +1003,7 @@ impl ExtProcFilter {
     ) -> Result<FilterAction, FilterError> {
         match result {
             Ok(Some(action)) => {
-                self.bounded_cleanup(&mut state.exchange).await;
+                self.bounded_cleanup(state.exchange_mut()?).await;
                 Ok(action)
             },
             Ok(None) if self.response_header_mode == HeaderSendMode::Send => {
@@ -908,11 +1013,11 @@ impl ExtProcFilter {
             },
             Ok(None) => {
                 state.request_phase_complete = true;
-                self.bounded_cleanup(&mut state.exchange).await;
+                self.bounded_cleanup(state.exchange_mut()?).await;
                 Ok(FilterAction::Continue)
             },
             Err(e) => {
-                state.exchange.finish_sending();
+                state.exchange_mut()?.finish_sending();
                 Err(e)
             },
         }
@@ -965,15 +1070,17 @@ impl ExtProcFilter {
         finish_after_request: bool,
     ) -> Result<FilterAction, FilterError> {
         if let Some(action) = self.drain_header_response(state, ctx).await? {
-            state.exchange.finish_sending();
-            state.exchange.drain_trailing().await;
+            let exchange = state.exchange_mut()?;
+            exchange.finish_sending();
+            exchange.drain_trailing().await;
             return Ok(action);
         }
 
         let result = self.drain_body_responses(state, ctx).await;
         if finish_after_request || !matches!(result, Ok(FilterAction::Continue)) {
-            state.exchange.finish_sending();
-            state.exchange.drain_trailing().await;
+            let exchange = state.exchange_mut()?;
+            exchange.finish_sending();
+            exchange.drain_trailing().await;
         } else {
             state.request_phase_complete = true;
         }
@@ -991,10 +1098,13 @@ impl ExtProcFilter {
         state: &mut ExtProcState,
         ctx: &mut HttpFilterContext<'_>,
     ) -> Result<Option<FilterAction>, FilterError> {
-        let event = state.exchange.receive().await.map_err(Self::exchange_err)?;
+        let event = state.exchange_mut()?.receive().await.map_err(Self::exchange_err)?;
 
         match event {
             ExchangeEvent::RequestHeaders { response, metadata } => {
+                if self.endpoint_picker_protocol {
+                    validate_endpoint_picker_response(&response, metadata.as_ref())?;
+                }
                 apply_dynamic_metadata(metadata, ctx);
                 if let Some(mutation) = response
                     .response
@@ -1009,7 +1119,11 @@ impl ExtProcFilter {
                 apply_dynamic_metadata(metadata, ctx);
                 Ok(Some(mutations::immediate_to_rejection(&response)))
             },
-            other => Err(format!("ext_proc: expected RequestHeaders or Immediate during drain, got {other:?}").into()),
+            other => Err(format!(
+                "ext_proc: expected RequestHeaders or Immediate during drain, got {}",
+                other.kind()
+            )
+            .into()),
         }
     }
 
@@ -1027,9 +1141,12 @@ impl ExtProcFilter {
         let mut has_body_mutation = false;
         let max_body_bytes = coalesced_body_limit(ctx);
         loop {
-            let event = state.exchange.receive().await.map_err(Self::exchange_err)?;
+            let event = state.exchange_mut()?.receive().await.map_err(Self::exchange_err)?;
             match event {
                 ExchangeEvent::RequestBody { response, metadata } => {
+                    if self.endpoint_picker_protocol {
+                        validate_endpoint_picker_body_response(&response, metadata.as_ref())?;
+                    }
                     apply_dynamic_metadata(metadata, ctx);
                     if let Some(common) = &response.response
                         && let Some(mutation) = &common.header_mutation
@@ -1059,9 +1176,11 @@ impl ExtProcFilter {
                     return Ok(mutations::immediate_to_rejection(&response));
                 },
                 other => {
-                    return Err(
-                        format!("ext_proc: expected RequestBody or Immediate during drain, got {other:?}").into(),
-                    );
+                    return Err(format!(
+                        "ext_proc: expected RequestBody or Immediate during drain, got {}",
+                        other.kind()
+                    )
+                    .into());
                 },
             }
         }
@@ -1092,7 +1211,7 @@ impl ExtProcFilter {
 
     /// Send the body terminator or allow a closed exchange to drain its reply.
     async fn finish_request_body(&self, exchange: &mut ExtProcExchange) -> Result<(), ExchangeError> {
-        match exchange.send(request_body_message(&[], true)).await {
+        match exchange.send(request_body_message(Bytes::new(), true)).await {
             Err(ExchangeError::Closed) => {
                 tracing::debug!(target = %self.target, "ext_proc: EOS body send skipped (exchange closed); proceeding to drain");
                 Ok(())
@@ -1114,58 +1233,259 @@ impl ExtProcFilter {
             .remove_filter_state::<ExtProcState>()
             .ok_or_else(|| -> FilterError { "ext_proc: missing exchange state during response headers".into() })?;
 
-        let result = self.process_response_headers_inner(&mut state, ctx).await;
-        if result.is_ok() {
-            self.bounded_cleanup(&mut state.exchange).await;
-        } else {
-            state.exchange.finish_sending();
+        // No body hook follows such a response. A full-duplex processor is
+        // told through the body event it is waiting for; any other mode has
+        // only the headers to carry the end of the stream.
+        let bodyless = response_has_no_body(ctx);
+        let full_duplex = self.response_body_mode.is_full_duplex();
+        let result = self
+            .process_response_headers_inner(&mut state, ctx, bodyless && !full_duplex)
+            .await;
+        if matches!(result, Ok(FilterAction::Continue)) && full_duplex {
+            if !state.is_released() {
+                state = state.into_response_body_session(self.message_timeout)?;
+                if bodyless {
+                    return self.finish_bodyless_response(state, ctx).await;
+                }
+            }
+            ctx.insert_filter_state(state);
+        } else if result.is_ok() {
+            if let Ok(exchange) = state.exchange_mut() {
+                self.bounded_cleanup(exchange).await;
+            }
+        } else if let Ok(exchange) = state.exchange_mut() {
+            exchange.finish_sending();
+        }
+        result
+    }
+
+    /// Complete response reporting for a response that has no body phase.
+    ///
+    /// llm-d records a normal completion for a chat request only on a
+    /// terminal body event, so send the empty one the body hook would have
+    /// sent. It is the sequence a processor sees when a response ends with an
+    /// empty final frame.
+    async fn finish_bodyless_response(
+        &self,
+        mut state: ExtProcState,
+        ctx: &mut HttpFilterContext<'_>,
+    ) -> Result<FilterAction, FilterError> {
+        let terminal = HttpBody {
+            body: Bytes::new(),
+            end_of_stream: true,
+        };
+        let outcome = state
+            .response_session_mut()?
+            .report(terminal, true, self.message_timeout)
+            .await?;
+        // Reporting is over; a body hook that still runs must pass through.
+        state.release_exchange();
+        let result = response_body_outcome_action(outcome, ctx);
+        if matches!(result, Ok(FilterAction::Continue)) {
+            ctx.insert_filter_state(state);
         }
         result
     }
 
     /// Inner response-header processing using an owned [`ExtProcState`].
     ///
-    /// Send is bounded by `message_timeout`. Receive uses the
-    /// exchange's active-processing deadline, which supports
-    /// `override_message_timeout` from the processor.
+    /// Endpoint Picker Protocol bounds the send and matching response as one
+    /// round trip because its full-duplex lifecycle has no internal receive
+    /// deadline. General `ext_proc` retains Envoy timeout-override semantics.
     #[expect(clippy::too_many_lines, reason = "send + receive + classification match")]
     async fn process_response_headers_inner(
         &self,
         state: &mut ExtProcState,
         ctx: &mut HttpFilterContext<'_>,
+        end_of_stream: bool,
     ) -> Result<FilterAction, FilterError> {
         if !state.request_phase_complete {
             return Err("ext_proc: response headers reached before request phase completed".into());
         }
 
-        let headers = mutations::response_to_proto_headers(ctx);
-        let timeout = self.message_timeout;
-        tokio::time::timeout(
-            timeout,
-            state
-                .exchange
-                .send(processing_request::Request::ResponseHeaders(headers)),
-        )
-        .await
-        .map_err(|_elapsed| -> FilterError { "ext_proc: message timeout sending response headers".into() })?
-        .map_err(Self::exchange_err)?;
+        let headers = HttpHeaders {
+            end_of_stream,
+            ..mutations::response_to_proto_headers(ctx)
+        };
+        let metadata_context = self
+            .endpoint_picker_protocol
+            .then(|| served_endpoint_metadata(ctx))
+            .transpose()?;
+        let event = if self.endpoint_picker_protocol {
+            // EPP keeps the exchange open for response-body accounting. Its
+            // response-header exchange therefore has no internal active
+            // processing deadline, so bound the complete round trip here.
+            let exchange = state.exchange_mut()?;
+            let result = tokio::time::timeout(self.message_timeout, async {
+                match exchange
+                    .send_with_metadata(processing_request::Request::ResponseHeaders(headers), metadata_context)
+                    .await
+                {
+                    Ok(()) | Err(ExchangeError::SendFailed) => exchange.receive().await,
+                    Err(error) => Err(error),
+                }
+            })
+            .await
+            .map_err(|_elapsed| -> FilterError { "ext_proc: message timeout processing response headers".into() })?;
 
-        let event = state.exchange.receive().await.map_err(Self::exchange_err)?;
+            match result {
+                Ok(event) => event,
+                Err(ExchangeError::EmptyStream) => {
+                    // A processor may make a valid destination selection, finish
+                    // request processing, then cleanly close because it does not
+                    // need response accounting. Preserve the upstream response;
+                    // a gRPC status error or a close before request completion
+                    // still reaches the regular fail-closed path.
+                    state.release_exchange();
+                    tracing::debug!(
+                        target = %self.target,
+                        "ext_proc: EPP closed cleanly after request processing; skipping response reporting"
+                    );
+                    return Ok(FilterAction::Continue);
+                },
+                Err(error) => return Err(Self::exchange_err(error)),
+            }
+        } else {
+            // Preserve Envoy timeout-override handling for the general
+            // ext_proc compatibility path. Non-full-duplex exchanges carry
+            // their active-processing deadline inside `receive()`.
+            tokio::time::timeout(
+                self.message_timeout,
+                state
+                    .exchange_mut()?
+                    .send_with_metadata(processing_request::Request::ResponseHeaders(headers), metadata_context),
+            )
+            .await
+            .map_err(|_elapsed| -> FilterError { "ext_proc: message timeout sending response headers".into() })?
+            .map_err(Self::exchange_err)?;
+            state.exchange_mut()?.receive().await.map_err(Self::exchange_err)?
+        };
         match event {
             ExchangeEvent::ResponseHeaders { response, metadata } => {
                 apply_dynamic_metadata(metadata, ctx);
-                mutations::apply_headers_response(&response, ctx, Phase::Response);
+                if self.endpoint_picker_protocol {
+                    mutations::apply_endpoint_picker_headers_response(&response, ctx, Phase::Response);
+                } else {
+                    mutations::apply_headers_response(&response, ctx, Phase::Response);
+                }
                 Ok(FilterAction::Continue)
             },
             ExchangeEvent::Immediate { response, metadata } => {
                 apply_dynamic_metadata(metadata, ctx);
                 Ok(mutations::immediate_to_rejection(&response))
             },
-            other => {
-                Err(format!("ext_proc: expected ResponseHeaders or Immediate during response, got {other:?}").into())
-            },
+            other => Err(format!(
+                "ext_proc: expected ResponseHeaders or Immediate during response, got {}",
+                other.kind()
+            )
+            .into()),
         }
     }
+
+    /// Report one streamed response chunk to EPP through the shared session.
+    ///
+    /// The Praxis response-body hook is currently synchronous, so
+    /// [`HttpFilter::on_response_body`] bridges to this method with
+    /// `block_in_place`. Keep the asynchronous gRPC exchange here so the
+    /// bridge can be replaced by the generic async response hook tracked by
+    /// `praxis#1105` when it becomes available. The session drains EPP output
+    /// continuously, while only the terminal event waits for EPP completion.
+    async fn report_response_body(
+        &self,
+        ctx: &mut HttpFilterContext<'_>,
+        body: &Option<Bytes>,
+        end_of_stream: bool,
+    ) -> Result<FilterAction, FilterError> {
+        let mut state = ctx
+            .remove_filter_state::<ExtProcState>()
+            .ok_or_else(|| -> FilterError { "ext_proc: missing exchange state during response body".into() })?;
+        let chunk = body.clone().unwrap_or_default();
+        let event = HttpBody {
+            body: if end_of_stream && matches!(ctx.response_body_mode, BodyMode::StreamBuffer { .. }) {
+                state.unreported_worker_bytes(&chunk, ctx.response_body_bytes)
+            } else {
+                state.response_bytes_reported = state.response_bytes_reported.saturating_add(chunk.len());
+                chunk
+            },
+            end_of_stream,
+        };
+        let outcome = state
+            .response_session_mut()?
+            .report(event, end_of_stream, self.message_timeout)
+            .await?;
+        if matches!(outcome, ResponseBodyOutcome::Released) {
+            state.release_exchange();
+        }
+        let result = response_body_outcome_action(outcome, ctx);
+
+        finish_response_body(state, ctx, result, end_of_stream)
+    }
+}
+
+/// Whether the upstream sent an interim head ahead of its final response.
+///
+/// The response hook runs for every head, so `103 Early Hints` arrives before
+/// the response the processor is waiting to see. `101` is final: it ends the
+/// HTTP exchange.
+fn is_interim_response(ctx: &HttpFilterContext<'_>) -> bool {
+    ctx.response_header.as_ref().is_some_and(|response| {
+        response.status.is_informational() && response.status != http::StatusCode::SWITCHING_PROTOCOLS
+    })
+}
+
+/// Whether the response is delivered without a body phase.
+///
+/// That covers the statuses and methods that never carry a body and a
+/// response that declares an empty one.
+fn response_has_no_body(ctx: &HttpFilterContext<'_>) -> bool {
+    ctx.response_header.as_ref().is_some_and(|response| {
+        praxis_filter::bodyless_response(response.status, &ctx.request.method)
+            || (!response.headers.contains_key(http::header::TRANSFER_ENCODING)
+                && declares_empty_body(&response.headers))
+    })
+}
+
+/// Whether `Content-Length` declares a zero-length body.
+///
+/// The value is `1*DIGIT`, and a repeated or comma-joined field is valid when
+/// every member is the same number (RFC 9110 section 8.6), so `00` and `0, 0`
+/// declare an empty body just as `0` does.
+fn declares_empty_body(headers: &http::HeaderMap) -> bool {
+    let mut lengths = headers
+        .get_all(CONTENT_LENGTH)
+        .iter()
+        .flat_map(|value| value.as_bytes().split(|byte| *byte == b','))
+        .map(<[u8]>::trim_ascii)
+        .peekable();
+    lengths.peek().is_some() && lengths.all(|length| !length.is_empty() && length.iter().all(|digit| *digit == b'0'))
+}
+
+/// Convert a completed response-body session outcome into a filter action.
+fn response_body_outcome_action(
+    outcome: ResponseBodyOutcome,
+    ctx: &mut HttpFilterContext<'_>,
+) -> Result<FilterAction, FilterError> {
+    match outcome {
+        ResponseBodyOutcome::Continue | ResponseBodyOutcome::Released => Ok(FilterAction::Continue),
+        ResponseBodyOutcome::Immediate { response, metadata } => {
+            apply_dynamic_metadata(metadata, ctx);
+            Ok(mutations::immediate_to_rejection(&response))
+        },
+        ResponseBodyOutcome::Error(message) => Err(message.into()),
+    }
+}
+
+/// Store or close the exchange after processing one response-body event.
+fn finish_response_body(
+    state: ExtProcState,
+    ctx: &mut HttpFilterContext<'_>,
+    result: Result<FilterAction, FilterError>,
+    end_of_stream: bool,
+) -> Result<FilterAction, FilterError> {
+    if !end_of_stream && matches!(&result, Ok(FilterAction::Continue)) {
+        ctx.insert_filter_state(state);
+    }
+    result
 }
 
 /// Resolve the maximum bytes allowed for coalesced processor body
@@ -1184,13 +1504,301 @@ fn coalesced_body_limit(ctx: &HttpFilterContext<'_>) -> usize {
 // ExtProcState
 // -----------------------------------------------------------------------------
 
+/// The result produced by the response-body reporting session.
+enum ResponseBodyOutcome {
+    /// EPP completed its response-body lifecycle.
+    Continue,
+
+    /// EPP closed cleanly and released Praxis from further response reporting.
+    Released,
+
+    /// EPP rejected the request after response headers were committed.
+    Immediate {
+        /// EPP's immediate response.
+        response: Box<ImmediateResponse>,
+        /// EPP metadata associated with the response.
+        metadata: Option<prost_wkt_types::Struct>,
+    },
+
+    /// The reporting session could not complete.
+    Error(String),
+}
+
+/// Owns the asynchronous EPP response-body reporting task for one request.
+struct ResponseBodySession {
+    /// Bounded channel carrying response chunks to the EPP task.
+    chunks: TokioMpsc::Sender<HttpBody>,
+    /// The task's only terminal outcome channel.
+    outcome: Option<TokioOneshot::Receiver<ResponseBodyOutcome>>,
+}
+
+/// Result of waiting for bounded response-body queue capacity.
+enum QueueWait {
+    /// The body event entered the queue.
+    Sent,
+    /// The reporting task dropped the queue receiver.
+    Closed,
+    /// EPP completed the session while the queue was full.
+    Outcome(Result<ResponseBodyOutcome, TokioOneshot::error::RecvError>),
+    /// Bounded backpressure elapsed before either event completed.
+    TimedOut,
+    /// The session had already consumed its only outcome receiver.
+    Completed,
+}
+
+impl ResponseBodySession {
+    /// Start an EPP task that sends body events and drains all EPP replies.
+    fn start(exchange: ExtProcExchange, message_timeout: Duration) -> Self {
+        let (chunks, receiver) = TokioMpsc::channel(RESPONSE_BODY_REPORT_QUEUE_CAPACITY);
+        let (outcome_sender, outcome) = TokioOneshot::channel();
+        tokio::spawn(run_response_body_session(
+            exchange,
+            receiver,
+            outcome_sender,
+            message_timeout,
+        ));
+        Self {
+            chunks,
+            outcome: Some(outcome),
+        }
+    }
+
+    /// Enqueue one body event and await EPP only for the terminal event.
+    async fn report(
+        &mut self,
+        body: HttpBody,
+        end_of_stream: bool,
+        message_timeout: Duration,
+    ) -> Result<ResponseBodyOutcome, FilterError> {
+        if let Some(outcome) = self.take_ready_outcome()? {
+            return Ok(outcome);
+        }
+
+        if end_of_stream {
+            return self.finish(body, message_timeout).await;
+        }
+
+        if let Some(outcome) = self
+            .enqueue(body, message_timeout, "ext_proc: message timeout queuing response body")
+            .await?
+        {
+            return Ok(outcome);
+        }
+        Ok(self.take_ready_outcome()?.unwrap_or(ResponseBodyOutcome::Continue))
+    }
+
+    /// Send the terminal body event and await EPP's terminal result.
+    async fn finish(&mut self, body: HttpBody, message_timeout: Duration) -> Result<ResponseBodyOutcome, FilterError> {
+        if let Some(outcome) = self
+            .enqueue(
+                body,
+                message_timeout,
+                "ext_proc: message timeout queuing response body EOS",
+            )
+            .await?
+        {
+            return Ok(outcome);
+        }
+        self.await_outcome(message_timeout).await
+    }
+
+    /// Queue one body event, waiting only when bounded backpressure is active.
+    async fn enqueue(
+        &mut self,
+        body: HttpBody,
+        message_timeout: Duration,
+        timeout_message: &'static str,
+    ) -> Result<Option<ResponseBodyOutcome>, FilterError> {
+        match self.chunks.try_send(body) {
+            Ok(()) => Ok(None),
+            Err(TokioMpsc::error::TrySendError::Full(body)) => {
+                match self.wait_for_queue_or_outcome(body, message_timeout).await {
+                    QueueWait::Sent => Ok(None),
+                    QueueWait::Closed => self.ready_outcome_or_error("ext_proc: response-body session closed"),
+                    QueueWait::Outcome(Ok(outcome)) => {
+                        self.outcome = None;
+                        Ok(Some(outcome))
+                    },
+                    QueueWait::Outcome(Err(_closed)) => {
+                        self.outcome = None;
+                        Err("ext_proc: response-body session closed before EPP completion".into())
+                    },
+                    QueueWait::TimedOut => self.ready_outcome_or_error(timeout_message),
+                    QueueWait::Completed => {
+                        Err("ext_proc: response-body session completed before EPP completion".into())
+                    },
+                }
+            },
+            Err(TokioMpsc::error::TrySendError::Closed(_body)) => {
+                self.ready_outcome_or_error("ext_proc: response-body session closed")
+            },
+        }
+    }
+
+    /// Wait for bounded queue capacity or a terminal EPP outcome.
+    async fn wait_for_queue_or_outcome(&mut self, body: HttpBody, message_timeout: Duration) -> QueueWait {
+        let Some(outcome) = self.outcome.as_mut() else {
+            return QueueWait::Completed;
+        };
+        let chunks = &self.chunks;
+        match tokio::time::timeout(message_timeout, async {
+            tokio::select! {
+                sent = chunks.send(body) => {
+                    if sent.is_ok() { QueueWait::Sent } else { QueueWait::Closed }
+                },
+                outcome = outcome => QueueWait::Outcome(outcome),
+            }
+        })
+        .await
+        {
+            Ok(result) => result,
+            Err(_elapsed) => QueueWait::TimedOut,
+        }
+    }
+
+    /// Return a concurrent EPP outcome before falling back to a queue error.
+    fn ready_outcome_or_error(&mut self, fallback: &'static str) -> Result<Option<ResponseBodyOutcome>, FilterError> {
+        if let Some(outcome) = self.take_ready_outcome()? {
+            return Ok(Some(outcome));
+        }
+        Err(fallback.into())
+    }
+
+    /// Observe an outcome that completed before the next body event.
+    fn take_ready_outcome(&mut self) -> Result<Option<ResponseBodyOutcome>, FilterError> {
+        let Some(receiver) = &mut self.outcome else {
+            return Ok(None);
+        };
+        match receiver.try_recv() {
+            Ok(outcome) => {
+                self.outcome = None;
+                Ok(Some(outcome))
+            },
+            Err(TokioOneshot::error::TryRecvError::Empty) => Ok(None),
+            Err(TokioOneshot::error::TryRecvError::Closed) => {
+                self.outcome = None;
+                Err("ext_proc: response-body session closed before EPP completion".into())
+            },
+        }
+    }
+
+    /// Await the one terminal result after Praxis has sent EOS.
+    async fn await_outcome(&mut self, message_timeout: Duration) -> Result<ResponseBodyOutcome, FilterError> {
+        let receiver = self.outcome.take().ok_or_else(|| -> FilterError {
+            "ext_proc: response-body session completed before EPP completion".into()
+        })?;
+        tokio::time::timeout(message_timeout, receiver)
+            .await
+            .map_err(|_elapsed| -> FilterError { "ext_proc: message timeout processing response body EOS".into() })?
+            .map_err(|_closed| -> FilterError { "ext_proc: response-body session closed before EPP completion".into() })
+    }
+}
+
+/// Run the full-duplex EPP response-body exchange for one HTTP response.
+async fn run_response_body_session(
+    mut exchange: ExtProcExchange,
+    mut chunks: TokioMpsc::Receiver<HttpBody>,
+    mut outcome: TokioOneshot::Sender<ResponseBodyOutcome>,
+    message_timeout: Duration,
+) {
+    let mut sent_eos = false;
+    loop {
+        tokio::select! {
+            biased;
+            _ = outcome.closed() => {
+                exchange.finish_sending();
+                return;
+            },
+            event = exchange.receive() => if let Some(result) = response_body_event_outcome(event, sent_eos) {
+                drop(outcome.send(result));
+                return;
+            },
+            body = chunks.recv(), if !sent_eos => if let Some(body) = body {
+                sent_eos = body.end_of_stream;
+                if let Err(error) = send_response_body_event(&mut exchange, body, message_timeout).await {
+                    drop(outcome.send(ResponseBodyOutcome::Error(error)));
+                    return;
+                }
+            } else {
+                exchange.finish_sending();
+                drop(outcome.send(ResponseBodyOutcome::Error("ext_proc: response-body session ended before EOS".to_owned())));
+                return;
+            },
+        }
+    }
+}
+
+/// Handle one EPP response-body event, returning whether the session is done.
+fn response_body_event_outcome(
+    event: Result<ExchangeEvent, ExchangeError>,
+    sent_eos: bool,
+) -> Option<ResponseBodyOutcome> {
+    match event {
+        Ok(ExchangeEvent::ResponseBody { response, .. }) if response_body_eos(&response) => Some(if sent_eos {
+            ResponseBodyOutcome::Continue
+        } else {
+            ResponseBodyOutcome::Error("ext_proc: EPP completed response body before Praxis sent EOS".to_owned())
+        }),
+        Ok(ExchangeEvent::ResponseBody { .. }) => None,
+        Ok(ExchangeEvent::Immediate { response, metadata }) => Some(ResponseBodyOutcome::Immediate {
+            response: Box::new(response),
+            metadata,
+        }),
+        Ok(other) => Some(ResponseBodyOutcome::Error(format!(
+            "ext_proc: expected ResponseBody or Immediate during response body, got {}",
+            other.kind()
+        ))),
+        Err(ExchangeError::EmptyStream) => Some(ResponseBodyOutcome::Released),
+        Err(error) => Some(ResponseBodyOutcome::Error(format!("ext_proc: {error}"))),
+    }
+}
+
+/// Send one response-body message without allowing unbounded EPP backpressure.
+async fn send_response_body_event(
+    exchange: &mut ExtProcExchange,
+    body: HttpBody,
+    message_timeout: Duration,
+) -> Result<(), String> {
+    tokio::time::timeout(
+        message_timeout,
+        exchange.send(processing_request::Request::ResponseBody(body)),
+    )
+    .await
+    .map_err(|_elapsed| "ext_proc: message timeout sending response body".to_owned())?
+    .map_err(|error| format!("ext_proc: {error}"))
+}
+
+
+/// Whether a body reply explicitly completes the full-duplex EPP lifecycle.
+fn response_body_eos(response: &BodyResponse) -> bool {
+    response
+        .response
+        .as_ref()
+        .and_then(|common| common.body_mutation.as_ref())
+        .and_then(|mutation| match &mutation.mutation {
+            Some(body_mutation::Mutation::StreamedResponse(streamed)) => Some(streamed.end_of_stream),
+            Some(_) | None => None,
+        })
+        .unwrap_or(false)
+}
+
+/// The unique owner of the EPP exchange for each lifecycle phase.
+enum ExchangeOwner {
+    /// The request and response-header phases own the gRPC exchange directly.
+    Request(ExtProcExchange),
+    /// The response-body session owns the gRPC exchange after response headers.
+    ResponseBody(ResponseBodySession),
+    /// EPP closed cleanly after a valid destination selection.
+    Released,
+}
+
 /// Per-request state stored in [`HttpFilterContext::filter_state`].
 ///
 /// Tracks the persistent duplex exchange and whether request
 /// headers have been sent to the processor.
 struct ExtProcState {
-    /// Bidirectional exchange with the external processor.
-    exchange: ExtProcExchange,
+    /// The sole owner of the exchange for this lifecycle phase.
+    exchange_owner: ExchangeOwner,
 
     /// Whether request headers have been committed to the exchange.
     headers_sent: bool,
@@ -1199,9 +1807,79 @@ struct ExtProcState {
     request_phase_complete: bool,
     /// Replacement returned by EPP. An empty buffer means remove the body.
     body_replacement: Option<Bytes>,
+
+    /// Response-body bytes already reported to EPP.
+    response_bytes_reported: usize,
 }
 
 impl ExtProcState {
+    /// Access the exchange while it is still owned by the request phase.
+    fn exchange_mut(&mut self) -> Result<&mut ExtProcExchange, FilterError> {
+        match &mut self.exchange_owner {
+            ExchangeOwner::Request(exchange) => Ok(exchange),
+            ExchangeOwner::ResponseBody(_) => Err("ext_proc: exchange is owned by response-body session".into()),
+            ExchangeOwner::Released => Err("ext_proc: EPP response reporting was released".into()),
+        }
+    }
+
+    /// Access the response-body session after it takes ownership of the exchange.
+    fn response_session_mut(&mut self) -> Result<&mut ResponseBodySession, FilterError> {
+        match &mut self.exchange_owner {
+            ExchangeOwner::Request(_) => Err("ext_proc: response-body session has not started".into()),
+            ExchangeOwner::ResponseBody(session) => Ok(session),
+            ExchangeOwner::Released => Err("ext_proc: EPP response reporting was released".into()),
+        }
+    }
+
+    /// Drop the exchange or reporting task after EPP cleanly releases it.
+    fn release_exchange(&mut self) {
+        self.exchange_owner = ExchangeOwner::Released;
+    }
+
+    /// Whether EPP has cleanly opted out of further response reporting.
+    fn is_released(&self) -> bool {
+        matches!(self.exchange_owner, ExchangeOwner::Released)
+    }
+
+    /// Transfer exchange ownership to the response-body reporting task.
+    fn into_response_body_session(mut self, message_timeout: Duration) -> Result<Self, FilterError> {
+        let previous = std::mem::replace(&mut self.exchange_owner, ExchangeOwner::Released);
+        let ExchangeOwner::Request(exchange) = previous else {
+            self.exchange_owner = previous;
+            return Err("ext_proc: response-body session already owns exchange".into());
+        };
+        self.exchange_owner = ExchangeOwner::ResponseBody(ResponseBodySession::start(exchange, message_timeout));
+        Ok(self)
+    }
+
+    /// Return the worker bytes EPP has not seen when a buffered response ends.
+    ///
+    /// While another filter buffers the response, each chunk is shown as the
+    /// worker sent it and reported then. The terminal event instead carries
+    /// the whole buffer, which filters that ran earlier in the response path
+    /// may have rewritten, so its contents cannot be assumed to start with the
+    /// reported bytes. `worker_bytes` is the pipeline's count of what the
+    /// worker sent, taken before any filter ran.
+    ///
+    /// Only bytes that arrived together with end of stream are still owed.
+    /// They can be recovered only from a buffer that kept the worker's length;
+    /// a rewritten one no longer holds them.
+    fn unreported_worker_bytes(&self, buffer: &Bytes, worker_bytes: u64) -> Bytes {
+        let reported = self.response_bytes_reported;
+        let worker_bytes = usize::try_from(worker_bytes).unwrap_or(usize::MAX);
+        if worker_bytes <= reported {
+            return Bytes::new();
+        }
+        if buffer.len() == worker_bytes {
+            return buffer.slice(reported..);
+        }
+        tracing::warn!(
+            unreported_bytes = worker_bytes - reported,
+            "ext_proc: a filter rewrote the buffered response before its last worker bytes reached EPP"
+        );
+        Bytes::new()
+    }
+
     /// Move an EPP replacement into the body that will be forwarded.
     fn apply_body_replacement(&mut self, body: &mut Option<Bytes>) {
         if let Some(replacement) = self.body_replacement.take() {
@@ -1210,12 +1888,9 @@ impl ExtProcState {
     }
 }
 
-/// Build one outbound body message, copying only the bytes gRPC must own.
-fn request_body_message(chunk: &[u8], end_of_stream: bool) -> processing_request::Request {
-    processing_request::Request::RequestBody(HttpBody {
-        body: chunk.to_vec(),
-        end_of_stream,
-    })
+/// Build one outbound body message from an owned protobuf body buffer.
+fn request_body_message(body: Bytes, end_of_stream: bool) -> processing_request::Request {
+    processing_request::Request::RequestBody(HttpBody { body, end_of_stream })
 }
 
 // -----------------------------------------------------------------------------
@@ -1231,6 +1906,147 @@ fn apply_dynamic_metadata(metadata: Option<prost_wkt_types::Struct>, ctx: &mut H
             ctx.set_structured_metadata("ext_proc", &key, json_value);
         }
     }
+}
+
+/// Verify that an Endpoint Picker Protocol response reports one consistent
+/// destination through both its header mutation and dynamic metadata.
+fn validate_endpoint_picker_response(
+    response: &HeadersResponse,
+    metadata: Option<&prost_wkt_types::Struct>,
+) -> Result<(), FilterError> {
+    let header_value = endpoint_from_header_mutation(response)?;
+    let metadata_value = endpoint_from_dynamic_metadata(metadata)?;
+    if header_value != metadata_value {
+        return Err("ext_proc: endpoint picker destination header and metadata disagree".into());
+    }
+    Ok(())
+}
+
+/// Reject request-body replies that try to alter an already validated EPP pick.
+///
+/// The EPP selection is defined solely by the matching destination header and
+/// envoy.lb metadata on the request-headers response. Later body replies may
+/// still mutate unrelated request headers or the body, but they cannot replace
+/// or remove either part of that selection.
+fn validate_endpoint_picker_body_response(
+    response: &BodyResponse,
+    metadata: Option<&prost_wkt_types::Struct>,
+) -> Result<(), FilterError> {
+    let mutates_destination = response
+        .response
+        .as_ref()
+        .and_then(|common| common.header_mutation.as_ref())
+        .is_some_and(|mutation| {
+            mutation
+                .set_headers
+                .iter()
+                .filter_map(|option| option.header.as_ref())
+                .any(|header| header.key.eq_ignore_ascii_case(DESTINATION_ENDPOINT_HEADER))
+                || mutation
+                    .remove_headers
+                    .iter()
+                    .any(|header| header.eq_ignore_ascii_case(DESTINATION_ENDPOINT_HEADER))
+        });
+    if mutates_destination {
+        return Err("ext_proc: endpoint picker request-body response must not mutate the destination header".into());
+    }
+
+    if metadata.is_some_and(|metadata| metadata.fields.contains_key(ENDPOINT_PICKER_METADATA_NAMESPACE)) {
+        return Err("ext_proc: endpoint picker request-body response must not set envoy.lb metadata".into());
+    }
+
+    Ok(())
+}
+
+/// Extract the sole endpoint-picker destination from a header mutation.
+fn endpoint_from_header_mutation(response: &HeadersResponse) -> Result<&str, FilterError> {
+    let mutation = response
+        .response
+        .as_ref()
+        .and_then(|common| common.header_mutation.as_ref())
+        .ok_or_else(|| -> FilterError { "ext_proc: endpoint picker response is missing destination header".into() })?;
+    let header = sole_destination_header(mutation)?;
+    let value = if header.raw_value.is_empty() {
+        header.value.as_str()
+    } else {
+        std::str::from_utf8(&header.raw_value).map_err(|_error| -> FilterError {
+            "ext_proc: endpoint picker destination header is not valid UTF-8".into()
+        })?
+    };
+    if value.is_empty() {
+        return Err("ext_proc: endpoint picker destination header is empty".into());
+    }
+    // A value that cannot be installed as a header would be dropped after its
+    // metadata was already published.
+    if http::HeaderValue::from_str(value).is_err() {
+        return Err("ext_proc: endpoint picker destination is not a valid header value".into());
+    }
+    Ok(value)
+}
+
+/// Find the one destination header that an EPP reply sets unconditionally.
+fn sole_destination_header(mutation: &HeaderMutation) -> Result<&HeaderValue, FilterError> {
+    let mut destinations = mutation
+        .set_headers
+        .iter()
+        .filter_map(|option| option.header.as_ref().map(|header| (option, header)))
+        .filter(|(_option, header)| header.key.eq_ignore_ascii_case(DESTINATION_ENDPOINT_HEADER));
+    let (Some((option, header)), None) = (destinations.next(), destinations.next()) else {
+        return Err("ext_proc: endpoint picker response must set exactly one destination header".into());
+    };
+    // Conditional actions depend on headers already present, so the validated
+    // pick might never be published. llm-d sends the default (append) action.
+    if matches!(
+        mutations::resolve_append_action(option),
+        HeaderAppendAction::OverwriteIfExists | HeaderAppendAction::AddIfAbsent
+    ) {
+        return Err("ext_proc: endpoint picker destination header must be set unconditionally".into());
+    }
+    Ok(header)
+}
+
+/// Extract the destination endpoint from Endpoint Picker dynamic metadata.
+fn endpoint_from_dynamic_metadata(metadata: Option<&prost_wkt_types::Struct>) -> Result<&str, FilterError> {
+    let namespace = metadata
+        .and_then(|values| values.fields.get(ENDPOINT_PICKER_METADATA_NAMESPACE))
+        .and_then(|value| match &value.kind {
+            Some(prost_wkt_types::value::Kind::StructValue(namespace)) => Some(namespace),
+            Some(_) | None => None,
+        })
+        .ok_or_else(|| -> FilterError { "ext_proc: endpoint picker response is missing envoy.lb metadata".into() })?;
+    let value = namespace
+        .fields
+        .get(DESTINATION_ENDPOINT_HEADER)
+        .and_then(|value| match &value.kind {
+            Some(prost_wkt_types::value::Kind::StringValue(endpoint)) if !endpoint.is_empty() => Some(endpoint),
+            Some(_) | None => None,
+        })
+        .ok_or_else(|| -> FilterError {
+            "ext_proc: endpoint picker metadata is missing destination endpoint".into()
+        })?;
+    Ok(value)
+}
+
+/// Build the protocol metadata which tells the EPP which selected endpoint
+/// actually served this response.
+fn served_endpoint_metadata(ctx: &HttpFilterContext<'_>) -> Result<Metadata, FilterError> {
+    let endpoint = ctx
+        .upstream
+        .as_ref()
+        .ok_or_else(|| -> FilterError { "ext_proc: endpoint picker response has no selected upstream".into() })?;
+    let mut values = std::collections::HashMap::new();
+    values.insert(
+        SERVED_ENDPOINT_METADATA_KEY.to_owned(),
+        prost_wkt_types::Value {
+            kind: Some(prost_wkt_types::value::Kind::StringValue(endpoint.address.to_string())),
+        },
+    );
+    let mut filter_metadata = std::collections::HashMap::new();
+    filter_metadata.insert(
+        ENDPOINT_PICKER_METADATA_NAMESPACE.to_owned(),
+        prost_wkt_types::Struct { fields: values },
+    );
+    Ok(Metadata { filter_metadata })
 }
 
 /// Convert a protobuf [`Value`] to a [`serde_json::Value`].
@@ -1306,6 +2122,18 @@ impl HttpFilter for ExtProcFilter {
         }
     }
 
+    fn response_body_access(&self) -> BodyAccess {
+        if self.response_body_mode.is_full_duplex() {
+            BodyAccess::ReadOnly(praxis_filter::BodyRequirement::Optional)
+        } else {
+            BodyAccess::None
+        }
+    }
+
+    fn response_body_mode(&self) -> BodyMode {
+        BodyMode::Stream
+    }
+
     async fn on_request(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
         if self.defer_request_processing {
             return Ok(
@@ -1350,11 +2178,13 @@ impl HttpFilter for ExtProcFilter {
                 let state = ctx
                     .get_filter_state_mut::<ExtProcState>()
                     .ok_or_else(|| -> FilterError { "ext_proc: missing exchange state".into() })?;
-                state
-                    .exchange
-                    .send(request_body_message(body.as_deref().unwrap_or_default(), false))
-                    .await
-                    .map_err(Self::exchange_err)
+                Self::send_with_timeout(
+                    state.exchange_mut()?,
+                    request_body_message(body.clone().unwrap_or_default(), false),
+                    self.message_timeout,
+                )
+                .await
+                .map_err(Self::exchange_err)
             };
             return Ok(self.call_or_reject(send_result.map(|()| FilterAction::Continue)));
         }
@@ -1366,10 +2196,28 @@ impl HttpFilter for ExtProcFilter {
             let state = ctx
                 .get_filter_state_mut::<ExtProcState>()
                 .ok_or_else(|| -> FilterError { "ext_proc: missing exchange state".into() })?;
-            self.finish_request_body(&mut state.exchange).await
+            tokio::time::timeout(self.message_timeout, self.finish_request_body(state.exchange_mut()?))
+                .await
+                .map_err(|_elapsed| ExchangeError::Timeout)
+                .and_then(std::convert::identity)
         };
-        if let Err(e) = eos_result {
-            return Ok(self.call_or_reject(Err(Self::exchange_err(e))));
+        match eos_result {
+            Ok(()) => {},
+            Err(ExchangeError::Closed) => {
+                tracing::debug!(
+                    target = %self.target,
+                    "ext_proc: EOS body send skipped (exchange closed); proceeding to drain"
+                );
+            },
+            Err(ExchangeError::SendFailed) => {
+                tracing::warn!(
+                    target = %self.target,
+                    "ext_proc: EOS body send failed (channel closed); proceeding to drain"
+                );
+            },
+            Err(e) => {
+                return Ok(self.call_or_reject(Err(Self::exchange_err(e))));
+            },
         }
 
         // Drain responses with a bounded lifecycle timeout.
@@ -1410,7 +2258,7 @@ impl HttpFilter for ExtProcFilter {
     }
 
     async fn on_response(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
-        if self.response_header_mode == HeaderSendMode::Skip {
+        if self.response_header_mode == HeaderSendMode::Skip || is_interim_response(ctx) {
             return Ok(FilterAction::Continue);
         }
 
@@ -1424,6 +2272,44 @@ impl HttpFilter for ExtProcFilter {
         Ok(self.call_or_reject(Err(
             "ext_proc: response_header_mode is send but no exchange state from request phase".into(),
         )))
+    }
+
+    fn on_response_body(
+        &self,
+        ctx: &mut HttpFilterContext<'_>,
+        body: &mut Option<Bytes>,
+        end_of_stream: bool,
+    ) -> Result<FilterAction, FilterError> {
+        if !self.response_body_mode.is_full_duplex() {
+            return Ok(FilterAction::Continue);
+        }
+
+        if ctx
+            .get_filter_state::<ExtProcState>()
+            .is_some_and(ExtProcState::is_released)
+        {
+            if end_of_stream {
+                drop(ctx.remove_filter_state::<ExtProcState>());
+            }
+            return Ok(FilterAction::Continue);
+        }
+
+        let handle = match tokio::runtime::Handle::try_current() {
+            Ok(handle) if matches!(handle.runtime_flavor(), tokio::runtime::RuntimeFlavor::MultiThread) => handle,
+            Ok(_) => {
+                return Ok(self.call_or_reject(Err(
+                    "ext_proc: full-duplex response processing requires a multi-thread Tokio runtime".into(),
+                )));
+            },
+            Err(_) => {
+                return Ok(self.call_or_reject(Err(
+                    "ext_proc: full-duplex response processing requires a Tokio runtime".into(),
+                )));
+            },
+        };
+        let result =
+            tokio::task::block_in_place(|| handle.block_on(self.report_response_body(ctx, body, end_of_stream)));
+        Ok(self.call_or_reject(result))
     }
 }
 

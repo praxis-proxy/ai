@@ -54,9 +54,13 @@ class McpStub:
         self.port = _free_port()
         self.requests: list[dict] = []
         self.headers: list[dict] = []
+        self.deletes: list[dict] = []
         tools = WEATHER_TOOLS if tools is None else tools
         captured = self.requests
         captured_headers = self.headers
+        captured_deletes = self.deletes
+        # Keeps each request at the same index in ``requests`` and ``headers``.
+        record = threading.Lock()
 
         class _Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
@@ -77,13 +81,15 @@ class McpStub:
                 self._reply(405, None)
 
             def do_DELETE(self):  # noqa: N802 (http.server API)
+                captured_deletes.append({key.lower(): value for key, value in self.headers.items()})
                 self._reply(200, None)
 
             def do_POST(self):  # noqa: N802 (http.server API)
                 length = int(self.headers.get("Content-Length", "0"))
                 message = json.loads(self.rfile.read(length) or b"{}")
-                captured.append(message)
-                captured_headers.append({key.lower(): value for key, value in self.headers.items()})
+                with record:
+                    captured.append(message)
+                    captured_headers.append({key.lower(): value for key, value in self.headers.items()})
                 method = message.get("method")
                 if "id" not in message:
                     self._reply(202, None)

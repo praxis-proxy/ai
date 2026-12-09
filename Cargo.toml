@@ -43,7 +43,7 @@ http-body-util = "0.1.5"
 hyper = { version = "1.11.1", features = ["http1", "server"] }
 hyper-util = { version = "0.1.20", features = ["tokio"] }
 humantime-serde = "1.1.1"
-jsonschema = { version = "0.63.2", default-features = false }
+jsonschema = { version = "0.64.1", default-features = false }
 nix = { version = "0.32.0", default-features = false, features = ["process", "resource", "signal", "user"] }
 percent-encoding = "2.3.2"
 notify = "9.0.0"
@@ -129,7 +129,7 @@ praxis-filter = { git = "https://github.com/praxis-proxy/praxis", branch = "main
 praxis-protocol = { git = "https://github.com/praxis-proxy/praxis", branch = "main", package = "praxis-proxy-protocol" }
 praxis-tls = { git = "https://github.com/praxis-proxy/praxis", branch = "main", package = "praxis-proxy-tls" }
 praxis = { git = "https://github.com/praxis-proxy/praxis", branch = "main", package = "praxis-proxy", default-features = false, features = ["config-reload", "admin-api", "pingora"] }
-ppe = { version = "0.7.0", package = "praxis-policy" }
+ppe = { version = "0.8.0", package = "praxis-policy" }
 praxis-test-utils = { path = "tests/utils", default-features = false }
 
 # AI-owned llm-d ext_proc compatibility layer

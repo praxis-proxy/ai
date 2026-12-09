@@ -20,6 +20,7 @@ Prereqs (the Makefile target wires these up):
 
 Run: make test-kuadrant-acceptance   (or: uv run <this file> -s)
 """
+import itertools
 import json
 import os
 import re
@@ -30,6 +31,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from urllib.parse import urlparse
 
 import httpx
 import pytest
@@ -116,7 +118,14 @@ def _wait_http(url: str, timeout: float = 30.0) -> None:
 
 # --- per-user minting + request helpers (consume the `stack` fixture) --------
 
+_MINTED = itertools.count()
+
+
 def _mint(stack, sub, resource_access, exp=600, tamper=False):
+    # The broker caches discovery per forwarded identity. Two tokens minted in
+    # the same second would be identical and share that cache, so vary exp to
+    # keep each test's discovery reaching the gateway.
+    exp += next(_MINTED)
     cmd = [
         "uv", "run", "--quiet", str(MINT),
         "--key", stack["KUADRANT_ISSUER_PRIV"], "--kid", stack["KUADRANT_ISSUER_KID"],
@@ -317,7 +326,11 @@ def _full_flow_config(proxy_port, model_port, gateway_url, nemo_port, db_path):
 
     replace_exact('127.0.0.1:8080', f'127.0.0.1:{proxy_port}')
     replace_exact('127.0.0.1:3001', f'127.0.0.1:{model_port}', expected=6)
-    replace_exact('http://127.0.0.1:8001/mcp', gateway_url)
+    # The broker reaches the gateway through the trusted-mcp cluster and keeps
+    # the /mcp path, so only the cluster endpoint changes.
+    gateway = urlparse(gateway_url)
+    assert gateway.path == "/mcp", gateway_url
+    replace_exact('endpoints: ["127.0.0.1:8001"]', f'endpoints: ["{gateway.netloc}"]')
     replace_exact(
         'sqlite://responses.db?mode=rwc',
         f'sqlite://{db_path}?mode=rwc',
@@ -647,10 +660,13 @@ def test_item4a_invalid_bearer_rejected_at_gateway(stack, praxis, scripted_model
     before = len(_ingress_lines(stack))
     r = _responses(praxis, "userA", bad, [MCP_TOOL], stream=False)
     # Praxis forwards the tampered bearer opaquely (no short-circuit): it reaches the
-    # gateway, Authorino rejects it, and discovery fails — surfaced as a connector
-    # resolve failure (502), never a successful invocation.
-    assert r.status_code == 502, r.text
-    assert "trusted-mcp" in r.text and "resolve" in r.text, r.text
+    # gateway, Authorino rejects it, and discovery fails. The broker reports a
+    # failed backend discovery as an empty tool list, so no tool is offered or
+    # invoked.
+    assert r.status_code == 200, r.text
+    j = r.json()
+    assert _discovered_tools(j) == [], j
+    assert not any(o.get("type") == "mcp_call" for o in j.get("output") or []), j
     assert _ingress_since(stack, before, lambda ls: len(ls) > 0), \
         "the bad bearer must reach the gateway (no short-circuit)"
     assert _backend_count(stack, "get_forecast") == 0

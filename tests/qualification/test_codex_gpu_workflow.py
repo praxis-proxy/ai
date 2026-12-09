@@ -29,6 +29,32 @@ def step_script(job, step):
     return "\n".join(line.removeprefix("          ") for line in body.split("        run: |\n", 1)[1].splitlines())
 
 
+def action_step(name):
+    return RUNNER_ACTION.split(f"    - name: {name}\n", 1)[1].split("\n    - ", 1)[0]
+
+
+def action_step_script(name):
+    step = action_step(name)
+    return "\n".join(line.removeprefix("        ") for line in step.split("      run: |\n", 1)[1].splitlines())
+
+
+def published_outputs(path):
+    return dict(line.split("=", 1) for line in path.read_text().splitlines())
+
+
+def aws_dry_run_stub(directory):
+    """Install a fake `aws` that logs its arguments and reports DryRunOperation."""
+    stub = directory / "aws"
+    stub.write_text(
+        '#!/bin/bash\n'
+        'printf "%s\\n" "$*" >> "$AWS_LOG"\n'
+        'echo "An error occurred (DryRunOperation) when calling RunInstances" >&2\n'
+        'exit 254\n'
+    )
+    stub.chmod(0o755)
+    return directory / "aws.log"
+
+
 class CodexGpuScheduleTest(unittest.TestCase):
     def test_opt_in_schedule_only_runs_candidate_lane(self):
         self.assertNotIn(f'- cron: "{CANDIDATE_CRON}"', WORKFLOW)
@@ -49,23 +75,33 @@ class CodexGpuScheduleTest(unittest.TestCase):
             "(github.event_name == 'schedule' ||",
             start,
         )
-        self.assertIn("inputs.scheduled_codex_candidate && 'p5.4xlarge'", start)
+        self.assertIn("inputs.scheduled_codex_candidate && 'g6e.12xlarge'", start)
         self.assertIn("&& vars.AWS_GPU_FALLBACK_SUBNET_IDS || ''", start)
         for job in ("vllm-responses", "vllm-live-cpu", "vllm-responses-postgres"):
             with self.subTest(job=job):
                 self.assertIn("github.event_name != 'schedule'", job_body(job).split("    steps:", 1)[0])
-        for job in ("pins", "vllm-gpu-claude-acceptance", "vllm-gpu-opencode-acceptance",
+        # The pins job MUST still run on scheduled candidate runs because
+        # vllm-gpu-codex-acceptance requires its exported base image and flags.
+        pins_condition = " ".join(job_body("pins").split("    steps:", 1)[0].split())
+        self.assertIn("github.event_name == 'schedule'", pins_condition)
+        self.assertNotIn("!inputs.scheduled_codex_candidate", pins_condition)
+        for job in ("vllm-gpu-claude-acceptance", "vllm-gpu-opencode-acceptance",
                     "vllm-gpu-pi-acceptance", "vllm-gpu-full-suite"):
             with self.subTest(job=job):
                 condition = " ".join(job_body(job).split("    steps:", 1)[0].split())
                 self.assertIn("github.event_name == 'schedule' && !inputs.scheduled_codex_candidate", condition)
         codex = " ".join(job_body(CODEX_JOB).split())
         self.assertIn("needs.gpu-start-runner.result == 'success'", codex)
-        for value in ("openai/gpt-oss-120b", "gpt-oss-120b", "openai", "openai_gptoss"):
+        self.assertIn("timeout-minutes: 90", codex)
+        for value in ("openai/gpt-oss-120b", "gpt-oss-120b", "openai", "openai_gptoss", "4"):
             self.assertIn(f"inputs.scheduled_codex_candidate && '{value}'", codex)
         self.assertIn("CODEX_CANDIDATE: >- ${{ inputs.scheduled_codex_candidate ||", codex)
         self.assertIn("inputs.scheduled_codex_candidate || inputs.codex_skip_translated", codex)
         self.assertIn("env.CODEX_SKIP_TRANSLATED != 'true'", codex)
+        for search_case in ("codex_native_search", "codex_translated_search"):
+            with self.subTest(case=search_case):
+                step = job_body(CODEX_JOB).split(f"        id: {search_case}\n", 1)[1].split("\n      - ", 1)[0]
+                self.assertIn("(env.CODEX_CANDIDATE != 'true' || inputs.codex_search_only)", step)
         for case in ("codex_native", "codex_compaction"):
             with self.subTest(case=case):
                 step = job_body(CODEX_JOB).split(f"        id: {case}\n", 1)[1].split("\n      - ", 1)[0]
@@ -86,9 +122,16 @@ class CodexGpuScheduleTest(unittest.TestCase):
 
     def test_fallback_passes_ordered_same_region_configs_to_pinned_action(self):
         self.assertIn("availability-zones-config: ${{ steps.subnets.outputs.config }}", RUNNER_ACTION)
-        step = RUNNER_ACTION.split("    - name: Build EC2 subnet fallback\n", 1)[1].split("\n    - ", 1)[0]
+        self.assertIn("subnet-id: ${{ steps.validate.outputs.primary }}", RUNNER_ACTION)
+        self.assertNotIn("subnet-id: ${{ inputs.subnet-id }}", RUNNER_ACTION)
+        step = action_step("Build EC2 subnet fallback")
         self.assertIn("if: inputs.fallback-subnet-ids != ''", step)
-        script = "\n".join(line.removeprefix("        ") for line in step.split("      run: |\n", 1)[1].splitlines())
+        # The fallback step consumes the list the validate step published
+        # instead of parsing the raw repository variables a second time.
+        self.assertIn("SUBNET_IDS: ${{ steps.validate.outputs.subnets }}", step)
+        self.assertNotIn("AWS_SUBNET_ID", step)
+        self.assertNotIn("FALLBACK_SUBNET_IDS", step)
+        script = action_step_script("Build EC2 subnet fallback")
         primary, first, second = ("subnet-11111111", "subnet-22222222", "subnet-33333333")
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "output"
@@ -96,9 +139,8 @@ class CodexGpuScheduleTest(unittest.TestCase):
                 **os.environ,
                 "GITHUB_OUTPUT": str(output),
                 "AWS_GPU_AMI_ID": "ami-test",
-                "AWS_SUBNET_ID": primary,
                 "AWS_SECURITY_GROUP_ID": "sg-test",
-                "FALLBACK_SUBNET_IDS": f"{first}\n{second} {primary}",
+                "SUBNET_IDS": f"{primary} {first} {second}",
             }
             result = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -106,15 +148,139 @@ class CodexGpuScheduleTest(unittest.TestCase):
                 {"imageId": "ami-test", "subnetId": subnet, "securityGroupId": "sg-test"}
                 for subnet in (primary, first, second)
             ])
+
+    def validate_env(self, directory):
+        aws_log = aws_dry_run_stub(directory)
+        return {
+            **os.environ,
+            "PATH": f"{directory}:{os.environ['PATH']}",
+            "GITHUB_OUTPUT": str(directory / "output"),
+            "AWS_LOG": str(aws_log),
+            "AWS_REGION": "us-east-2",
+            "AWS_GPU_AMI_ID": "ami-test",
+            "AWS_SUBNET_ID": "subnet-11111111",
+            "AWS_SECURITY_GROUP_ID": "sg-test",
+            "INSTANCE_TYPE": "g6e.12xlarge",
+            "FALLBACK_SUBNET_IDS": "",
+        }, aws_log
+
+    def test_validate_runner_dry_runs_primary_and_fallback_subnets(self):
+        script = action_step_script("Validate EC2 runner configuration")
+        primary, first, second = ("subnet-11111111", "subnet-22222222", "subnet-33333333")
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            base_env, aws_log = self.validate_env(directory)
+            output = Path(base_env["GITHUB_OUTPUT"])
+            base_env["FALLBACK_SUBNET_IDS"] = f"{first}\r\n{second}\n{primary}"
+            result = subprocess.run(
+                ["bash", "-c", script], env=base_env, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("primary + 2 fallback subnet(s) (3 total)", result.stdout)
+            self.assertEqual(published_outputs(output), {
+                "primary": primary, "subnets": f"{primary} {first} {second}",
+            })
+            calls = aws_log.read_text().splitlines()
+            self.assertEqual(len(calls), 3)
+            for subnet, call in zip((primary, first, second), calls, strict=True):
+                self.assertIn(f"--subnet-id {subnet}", call)
+                self.assertIn("--dry-run", call)
+
+            aws_log.unlink()
             output.unlink()
-            for bad in ("not-a-subnet", "subnet-abc", f"{first} {second} subnet-44444444"):
+            result_primary_only = subprocess.run(
+                ["bash", "-c", script], env={**base_env, "FALLBACK_SUBNET_IDS": ""},
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(result_primary_only.returncode, 0, result_primary_only.stderr)
+            self.assertIn("primary subnet only (no fallback subnets configured)", result_primary_only.stdout)
+            self.assertEqual(published_outputs(output), {"primary": primary, "subnets": primary})
+            self.assertEqual(len(aws_log.read_text().splitlines()), 1)
+
+            for bad, message in (
+                ("not-a-subnet", "Malformed EC2 subnet ID: 'not-a-subnet'"),
+                ("subnet-abc", "Malformed EC2 subnet ID: 'subnet-abc'"),
+                (f"{first} {second} subnet-44444444", "Expected at most three EC2 subnet IDs, got 4:"),
+            ):
                 with self.subTest(bad=bad):
-                    result = subprocess.run(
-                        ["bash", "-c", script], env={**env, "FALLBACK_SUBNET_IDS": bad},
-                        capture_output=True, text=True,
+                    output.unlink(missing_ok=True)
+                    bad_result = subprocess.run(
+                        ["bash", "-c", script], env={**base_env, "FALLBACK_SUBNET_IDS": bad},
+                        capture_output=True, text=True, check=False,
                     )
-                    self.assertNotEqual(result.returncode, 0)
+                    self.assertNotEqual(bad_result.returncode, 0)
+                    self.assertIn(message, bad_result.stderr)
                     self.assertFalse(output.exists())
+
+    def test_validate_step_publishes_normalized_primary(self):
+        script = action_step_script("Validate EC2 runner configuration")
+        padded = " subnet-0123456789abcdef0\n"
+        clean, first = "subnet-0123456789abcdef0", "subnet-11111111"
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            base_env, _ = self.validate_env(directory)
+            output = Path(base_env["GITHUB_OUTPUT"])
+            for fallback, expected in (
+                ("", [clean]),
+                (f"{first}\n{clean}", [clean, first]),
+                (f"\t{first}\r\n{clean} ", [clean, first]),
+            ):
+                with self.subTest(fallback=fallback):
+                    output.unlink(missing_ok=True)
+                    result = subprocess.run(
+                        ["bash", "-c", script],
+                        env={**base_env, "AWS_SUBNET_ID": padded, "FALLBACK_SUBNET_IDS": fallback},
+                        capture_output=True, text=True, check=False,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    published = published_outputs(output)
+                    self.assertEqual(published["primary"], clean)
+                    self.assertEqual(published["subnets"].split(), expected)
+                    self.assertEqual(published["subnets"].split().count(clean), 1)
+
+    def test_normalized_subnets_reach_the_launch_config(self):
+        validate = action_step_script("Validate EC2 runner configuration")
+        build = action_step_script("Build EC2 subnet fallback")
+        padded = " subnet-0123456789abcdef0\n"
+        clean, first, second = ("subnet-0123456789abcdef0", "subnet-11111111", "subnet-22222222")
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            base_env, _ = self.validate_env(directory)
+            normalize_output = directory / "normalize"
+            config_output = directory / "config"
+            result = subprocess.run(
+                ["bash", "-c", validate],
+                env={
+                    **base_env,
+                    "GITHUB_OUTPUT": str(normalize_output),
+                    "AWS_SUBNET_ID": padded,
+                    "FALLBACK_SUBNET_IDS": f"{first}\n{clean}\n{second}",
+                },
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            published = published_outputs(normalize_output)
+            self.assertEqual(published["primary"], clean)
+            self.assertEqual(published["subnets"].split(), [clean, first, second])
+
+            # Feed the published list straight into the fallback builder the way
+            # the composite action wires the two steps together.
+            result = subprocess.run(
+                ["bash", "-c", build],
+                env={
+                    **base_env,
+                    "GITHUB_OUTPUT": str(config_output),
+                    "AWS_GPU_AMI_ID": "ami-test",
+                    "AWS_SECURITY_GROUP_ID": "sg-test",
+                    "SUBNET_IDS": published["subnets"],
+                },
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(config_output.read_text().removeprefix("config=")), [
+                {"imageId": "ami-test", "subnetId": subnet, "securityGroupId": "sg-test"}
+                for subnet in (clean, first, second)
+            ])
 
 
 class CodexGpuDispatchTest(unittest.TestCase):
