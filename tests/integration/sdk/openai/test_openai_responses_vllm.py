@@ -8604,19 +8604,18 @@ def test_mcp_connector_inside_irr(tmp_path, nemo_guardrails_server, scenario):
             # This test covers MCP listing inside IRR, not the broker (the Rust
             # full-flow tests cover that), so it uses a URL connector whose
             # outbound chain marks every exchange it sends.
-            anchor = f"                    server_url: http://127.0.0.1:{mcp_port}/mcp\n"
+            anchor = (
+                "                      config_path: examples/configs/openai/responses/mcp-egress.ppe.yaml\n"
+                "                      body_access: read_only\n"
+            )
             assert yaml.count(anchor) == 1
-            yaml = yaml.replace(anchor, anchor + "                outbound_chain: test-mcp-egress\n")
             yaml = yaml.replace(
-                "\nfilter_chains:\n",
-                "\nfilter_chains:\n"
-                "  - name: test-mcp-egress\n"
-                "    filters:\n"
-                "      - filter: headers\n"
-                "        request_set:\n"
-                "          - name: x-mcp-egress\n"
-                "            value: connector\n",
-                1,
+                anchor,
+                anchor
+                + "                    - filter: headers\n"
+                "                      request_set:\n"
+                "                        - name: x-mcp-egress\n"
+                "                          value: connector\n",
             )
             config.write_text(yaml)
             log_path = tmp_path / "praxis.log"

@@ -1026,8 +1026,6 @@ def request_named_stack(request):
     for old, new in [
         ("127.0.0.1:8080", f"127.0.0.1:{proxy_port}"),
         ('endpoints: ["127.0.0.1:3001"]', f'endpoints: ["127.0.0.1:{model_port}"]'),
-        # The stubs listen on loopback.
-        ("  allow_private_endpoints: true", "  allow_private_upstreams: true\n  allow_private_endpoints: true"),
     ]:
         replaced = config.replace(old, new)
         assert replaced != config, f"example drift: {old!r} not found"

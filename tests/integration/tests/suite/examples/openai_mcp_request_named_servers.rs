@@ -257,12 +257,6 @@ fn start_server(tool: &str) -> McpMockServerGuard {
 fn example_config(model_port: u16, docs: &McpMockServerGuard, edit: impl FnOnce(String) -> String) -> Config {
     let yaml = edit(std::fs::read_to_string(example_config_path(EXAMPLE)).unwrap());
     let yaml = replace_once(&yaml, "localhost:8001", &format!("localhost:{}", docs.port()));
-    // The MCP servers listen on loopback.
-    let yaml = replace_once(
-        &yaml,
-        "  allow_private_endpoints: true",
-        "  allow_private_upstreams: true\n  allow_private_endpoints: true",
-    );
     let yaml = patch_yaml(
         &resolve_example_config_paths(&yaml),
         free_port(),

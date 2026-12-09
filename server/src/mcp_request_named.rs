@@ -21,7 +21,7 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 /// connector filter that accepts request-named servers.
 ///
 /// Visits the listener's entries, the steps of each `iterative_request_router`,
-/// and every inline or named branch chain.
+/// every inline or named branch chain, and every entry's `outbound_chain`.
 ///
 /// # Errors
 ///
@@ -51,8 +51,29 @@ fn visit(
             visit(&nested, chains, visited, listener_name)?;
         }
         visit_branches(entry, chains, visited, listener_name)?;
+        visit_outbound_chain(entry, chains, visited, listener_name)?;
     }
     Ok(())
+}
+
+/// Check the filters of `entry`'s `outbound_chain`, each named chain once.
+fn visit_outbound_chain(
+    entry: &FilterEntry,
+    chains: &HashMap<&str, &[FilterEntry]>,
+    visited: &mut HashSet<String>,
+    listener_name: &str,
+) -> Result<(), BoxError> {
+    let Some(outbound) = entry.config.get("outbound_chain") else {
+        return Ok(());
+    };
+    match serde_yaml::from_value::<ChainRef>(outbound.clone())? {
+        ChainRef::Inline { filters, .. } => visit(&filters, chains, visited, listener_name),
+        ChainRef::Named(name) if visited.insert(name.clone()) => {
+            let filters = chains.get(name.as_str()).copied().unwrap_or_default();
+            visit(filters, chains, visited, listener_name)
+        },
+        ChainRef::Named(_) => Ok(()),
+    }
 }
 
 /// The parsed filter entries of each step of an `iterative_request_router`.
@@ -227,6 +248,22 @@ mod tests {
             &[],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn connectors_inside_an_outbound_chain_are_checked() {
+        let inline = "- filter: openai_mcp_connector\n  outbound_chain:\n    name: outer\n    filters:\n      - filter: anthropic_mcp_connector\n        allow_client_servers: true\n";
+        let error = validate(inline, &[]).unwrap_err();
+        assert!(error.contains("anthropic_mcp_connector"), "{error}");
+
+        let named = "- filter: openai_mcp_connector\n  outbound_chain: outer\n";
+        let outer = "- filter: anthropic_mcp_connector\n  allow_client_servers: true\n";
+        let error = validate(named, &[("outer", outer)]).unwrap_err();
+        assert!(error.contains("requires outbound_chain"), "{error}");
+
+        // A named chain that references itself is visited once.
+        let cyclic = "- filter: openai_mcp_connector\n  outbound_chain: loop\n";
+        validate(cyclic, &[("loop", cyclic)]).unwrap();
     }
 
     #[test]

@@ -264,12 +264,6 @@ fn example_config(model_port: u16, docs: &McpMockServerGuard, edit: impl FnOnce(
         "server_url: http://localhost:8001/mcp",
         &format!("server_url: {}", docs_url(docs)),
     );
-    // The MCP servers listen on loopback.
-    let yaml = replace_once(
-        &yaml,
-        "  allow_private_endpoints: true",
-        "  allow_private_upstreams: true\n  allow_private_endpoints: true",
-    );
     let yaml = patch_yaml(
         &resolve_example_config_paths(&yaml),
         free_port(),

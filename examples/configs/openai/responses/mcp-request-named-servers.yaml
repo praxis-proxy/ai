@@ -130,3 +130,6 @@ filter_chains:
 
 insecure_options:
   allow_private_endpoints: true # example proxies to local backends
+  # The example MCP servers run on localhost. Leave this off in production,
+  # where `policy` admits only the hosts your users may name.
+  allow_private_upstreams: true
