@@ -1,0 +1,173 @@
+# MCP Broker Connector with Request-Named Servers
+# Requires `--features openai-agentic-loop,openai-mcp-tools` because these filters are opt-in.
+#
+# One Responses request uses the gateway's `tools` connector, served by the
+# `mcp` broker, and an MCP server it names itself by `server_url`.
+#
+# `require_connector: false` accepts MCP tools with a `server_url`. Those
+# tools run `client_server_chain`, never `outbound_chain`, so the broker and
+# the gateway's credentials stay out of their reach:
+#
+# - `outbound_chain` serves `connector_id` tools. The connector adds the
+#   caller's MCP bearer (`user_credential`), the `x-mcp-authorized` assertion,
+#   and `forward_headers`; the chain's `headers` filter adds `x-gateway-route`.
+#   See mcp-broker-chain.yaml for the broker chain.
+# - `client_server_chain` serves `server_url` tools. Each exchange carries
+#   only what the tool entry gave it (its `authorization` and `headers`), is
+#   dialed at its `server_url` under the proxy's private-address policy, and
+#   carries that URL's host as `Host`. `policy` must be in this chain: here
+#   it admits servers at `localhost` and denies every other host, so the
+#   model receives a tool error for a denied server.
+#
+# Example request:
+#
+#   curl -X POST http://localhost:8080/v1/responses \
+#     -H "Content-Type: application/json" \
+#     -H "x-user-mcp-key: ${MCP_USER_KEY}" \
+#     -H "x-mcp-authorized: ${MCP_AUTHORIZATION_ASSERTION}" \
+#     -H "x-tenant-id: acme" \
+#     -d '{
+#       "model": "gpt-4.1",
+#       "input": "What is the weather in Paris, and what is on my calendar?",
+#       "tools": [
+#         {"type": "mcp", "server_label": "tools", "connector_id": "tools",
+#          "require_approval": "never"},
+#         {"type": "mcp", "server_label": "calendar",
+#          "server_url": "http://localhost:8002/mcp",
+#          "authorization": "calendar-token", "require_approval": "never"}
+#       ]
+#     }'
+
+listeners:
+  - name: ai-gateway
+    address: "127.0.0.1:8080"
+    filter_chains: [responses-pipeline]
+
+clusters:
+  - name: weather-mcp
+    endpoints: ["127.0.0.1:8001"]
+
+filter_chains:
+  - name: responses-pipeline
+    filters:
+      # The trusted authentication boundary must replace any client copy of
+      # these headers before this filter captures them.
+      - filter: callout_credentials
+        credentials:
+          - slot: mcp_gateway
+            source_header: x-user-mcp-key
+        assertions:
+          - slot: mcp_gateway
+            source_header: x-mcp-authorized
+
+      - filter: ai_operation
+
+      - filter: openai_responses_request
+        on_invalid: reject
+        headers:
+          format: x-praxis-ai-format
+          model: x-praxis-ai-model
+          stream: x-praxis-ai-stream
+
+      - filter: openai_tool_parse
+
+      - filter: iterative_request_router
+        initial_step: inference
+        max_iterations: 11
+        max_stream_response_bytes: 67108864
+        timeout_ms: 360000
+        steps:
+          - name: inference
+            filters:
+              - filter: openai_stream_events
+
+              - filter: openai_mcp_connector
+                user_credential: mcp_gateway
+                authorization_assertion: mcp_gateway
+                forward_headers: [x-tenant-id]
+                require_connector: false
+                connectors:
+                  - id: tools
+                    broker_path: /mcp
+                outbound_chain:
+                  name: mcp-gateway
+                  filters:
+                    - filter: mcp
+                      name: mcp-classify
+                      conditions:
+                        - when:
+                            methods: ["POST"]
+
+                    - filter: policy
+                      config_path: examples/configs/openai/responses/mcp-broker-chain.ppe.yaml
+                      body_access: read_only
+                      require_protocol_metadata: false
+
+                    - filter: headers
+                      request_add:
+                        - name: x-gateway-route
+                          value: broker
+
+                    - filter: mcp
+                      name: mcp-broker
+                      path: /mcp
+                      backend_sessions:
+                        handshake_timeout_ms: 5000
+                        forward_headers:
+                          - authorization
+                          - x-mcp-authorized
+                          - x-tenant-id
+                          - x-gateway-route
+                      servers:
+                        - name: weather
+                          cluster: weather-mcp
+                          path: /mcp
+                          tool_prefix: "weather_"
+                          tools:
+                            - name: get_weather
+                              description: Get the weather for a location
+                            - name: delete_forecast
+                              description: Delete a stored forecast
+
+                    - filter: load_balancer
+                      clusters:
+                        - name: weather-mcp
+                client_server_chain:
+                  name: mcp-client-servers
+                  filters:
+                    - filter: mcp
+                      name: mcp-classify
+                      conditions:
+                        - when:
+                            methods: ["POST"]
+
+                    - filter: policy
+                      config_path: examples/configs/openai/responses/mcp-broker-client-servers.ppe.yaml
+                      body_access: read_only
+
+              - filter: openai_agentic_loop
+                max_infer_iters: 10
+
+              - filter: openai_responses_proxy
+
+              - filter: router
+                routes:
+                  - path_prefix: "/"
+                    cluster: "inference-backend"
+
+              - filter: load_balancer
+                clusters:
+                  - name: "inference-backend"
+                    read_timeout_ms: 300000
+                    endpoints:
+                      - "127.0.0.1:3001"
+            on_result:
+              - filter: openai_agentic_loop
+                key: action
+                value: loop
+                next: inference
+              - default: true
+                done: true
+
+insecure_options:
+  allow_private_endpoints: true # example proxies to local backends

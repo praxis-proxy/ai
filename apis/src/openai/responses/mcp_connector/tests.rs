@@ -483,7 +483,7 @@ fn parse_approval_filter_invalid_member_type_fails_closed() {
 #[test]
 fn filter_response_body_access() {
     let config = serde_yaml::from_str::<serde_yaml::Value>("{}").unwrap();
-    let filter = McpConnectorFilter::from_config(&config).unwrap();
+    let filter = McpConnectorFilter::from_unbound_config(&config).unwrap();
     assert_eq!(
         filter.response_body_access(),
         praxis_filter::BodyAccess::ReadOnly(praxis_filter::BodyRequirement::Optional)
@@ -493,7 +493,7 @@ fn filter_response_body_access() {
 #[test]
 fn filter_request_body_access() {
     let config = serde_yaml::from_str::<serde_yaml::Value>("{}").unwrap();
-    let filter = McpConnectorFilter::from_config(&config).unwrap();
+    let filter = McpConnectorFilter::from_unbound_config(&config).unwrap();
     assert_eq!(
         filter.request_body_access(),
         praxis_filter::BodyAccess::ReadWrite(praxis_filter::BodyRequirement::Optional)
@@ -503,7 +503,7 @@ fn filter_request_body_access() {
 #[test]
 fn filter_response_body_mode() {
     let config = serde_yaml::from_str::<serde_yaml::Value>("{}").unwrap();
-    let filter = McpConnectorFilter::from_config(&config).unwrap();
+    let filter = McpConnectorFilter::from_unbound_config(&config).unwrap();
     assert!(
         matches!(filter.response_body_mode(), praxis_filter::BodyMode::Stream),
         "agentic responses must remain stream-compatible"
@@ -513,7 +513,7 @@ fn filter_response_body_mode() {
 #[test]
 fn filter_request_body_mode() {
     let config = serde_yaml::from_str::<serde_yaml::Value>("{}").unwrap();
-    let filter = McpConnectorFilter::from_config(&config).unwrap();
+    let filter = McpConnectorFilter::from_unbound_config(&config).unwrap();
     assert!(
         matches!(
             filter.request_body_mode(),
@@ -992,7 +992,7 @@ async fn on_request_body_publishes_configured_minimum_approval() {
     // approvals in the response phase. A struct field (not step metadata) means a
     // saturated metadata map can never silently drop the security floor.
     let yaml: serde_yaml::Value = serde_yaml::from_str("minimum_approval: always").unwrap();
-    let filter = McpConnectorFilter::from_config(&yaml).unwrap();
+    let filter = McpConnectorFilter::from_unbound_config(&yaml).unwrap();
     let req = make_request(http::Method::POST, "/v1/responses");
     let mut ctx = make_owned_filter_context(&req);
     ctx.extensions.insert(ResponsesState::default());
@@ -1534,7 +1534,7 @@ fn extract_arguments_malformed_string_passes_through() {
 #[test]
 fn from_config_minimal() {
     let config = serde_yaml::from_str::<serde_yaml::Value>("{}").unwrap();
-    let filter = McpConnectorFilter::from_config(&config).unwrap();
+    let filter = McpConnectorFilter::from_unbound_config(&config).unwrap();
     assert_eq!(filter.name(), "openai_mcp_connector");
 }
 
@@ -1544,14 +1544,14 @@ fn from_config_with_all_fields() {
         "call_timeout_ms: 5000\nmax_calls_per_round: 16\nmax_parallel_calls: 4\nmax_result_bytes: 2048\nmax_total_result_bytes: 16384",
     )
     .unwrap();
-    let filter = McpConnectorFilter::from_config(&config).unwrap();
+    let filter = McpConnectorFilter::from_unbound_config(&config).unwrap();
     assert_eq!(filter.name(), "openai_mcp_connector");
 }
 
 #[test]
 fn from_config_rejects_zero_timeout() {
     let config = serde_yaml::from_str::<serde_yaml::Value>("call_timeout_ms: 0").unwrap();
-    assert!(McpConnectorFilter::from_config(&config).is_err());
+    assert!(McpConnectorFilter::from_unbound_config(&config).is_err());
 }
 
 /// Build a one-filter pipeline through Core, which binds `outbound_chain`.
@@ -1560,7 +1560,7 @@ fn build_connector_pipeline(entry: &str) -> Result<praxis_filter::FilterPipeline
     registry
         .register(
             "openai_mcp_connector",
-            praxis_filter::FilterFactory::Http(Arc::new(McpConnectorFilter::from_config)),
+            praxis_filter::FilterFactory::Http(Arc::new(McpConnectorFilter::from_unbound_config)),
         )
         .unwrap();
     let mut entries: Vec<praxis_filter::FilterEntry> = serde_yaml::from_str(entry).unwrap();
@@ -2121,19 +2121,19 @@ fn process_call_result_image_content_is_preserved() {
 
 fn make_dispatch_filter() -> Box<dyn praxis_filter::HttpFilter> {
     let yaml: serde_yaml::Value = serde_yaml::from_str("{}").unwrap();
-    McpConnectorFilter::from_config(&yaml).unwrap()
+    McpConnectorFilter::from_unbound_config(&yaml).unwrap()
 }
 
 fn make_scoped_dispatch_filter() -> Box<dyn praxis_filter::HttpFilter> {
     let yaml: serde_yaml::Value = serde_yaml::from_str("authorization_assertion: mcp_gateway").unwrap();
-    McpConnectorFilter::from_config(&yaml).unwrap()
+    McpConnectorFilter::from_unbound_config(&yaml).unwrap()
 }
 
 /// A dispatch filter whose per-round MCP cap — and therefore the accepted
 /// approval-response batch size — is `max_calls`.
 fn make_dispatch_filter_with_max_calls(max_calls: usize) -> Box<dyn praxis_filter::HttpFilter> {
     let yaml: serde_yaml::Value = serde_yaml::from_str(&format!("max_calls_per_round: {max_calls}")).unwrap();
-    McpConnectorFilter::from_config(&yaml).unwrap()
+    McpConnectorFilter::from_unbound_config(&yaml).unwrap()
 }
 
 /// A dispatch filter whose bound outbound pipeline permits private/loopback
@@ -5068,7 +5068,7 @@ fn extract_approval_responses_filters_only_responses() {
 
 #[test]
 fn broker_connectors_reject_url_connectors_in_the_same_filter() {
-    let Err(error) = McpConnectorFilter::from_config(
+    let Err(error) = McpConnectorFilter::from_unbound_config(
         &serde_yaml::from_str(
             "require_connector: true\nconnectors:\n  - {id: tools, broker_path: /mcp}\n  \
          - {id: drive, server_url: 'https://mcp.example/mcp'}\n",
@@ -5086,11 +5086,25 @@ fn broker_connectors_reject_url_connectors_in_the_same_filter() {
 }
 
 #[test]
-fn broker_connectors_require_require_connector() {
-    let Err(error) = McpConnectorFilter::from_config(
-        &serde_yaml::from_str("connectors:\n  - {id: tools, broker_path: /mcp}\n").unwrap(),
-    ) else {
-        panic!("client server_url entries must not run through the broker's chain");
-    };
-    assert!(error.to_string().contains("require_connector: true"), "{error}");
+fn accepting_request_named_servers_requires_client_server_chain() {
+    for connectors in ["", "connectors:\n  - {id: tools, broker_path: /mcp}\n"] {
+        let Err(error) = McpConnectorFilter::from_unbound_config(
+            &serde_yaml::from_str(&format!("require_connector: false\n{connectors}")).unwrap(),
+        ) else {
+            panic!("request-named servers need their own chain");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("require_connector: false requires client_server_chain"),
+            "{error}"
+        );
+        McpConnectorFilter::from_unbound_config(
+            &serde_yaml::from_str(&format!(
+                "require_connector: false\nclient_server_chain: client-servers\n{connectors}"
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+    }
 }

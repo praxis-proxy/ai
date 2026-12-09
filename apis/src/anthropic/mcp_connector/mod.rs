@@ -36,7 +36,8 @@ use bytes::Bytes;
 use http::header::{ACCEPT_ENCODING, CONTENT_TYPE, HeaderName, HeaderValue};
 use praxis_core::config::InsecureOptions;
 use praxis_filter::{
-    BodyAccess, BodyMode, FilterAction, FilterError, FilterPipeline, HttpFilter, HttpFilterContext, IterationState,
+    BodyAccess, BodyMode, ChainBindingContext, FilterAction, FilterError, FilterPipeline, HttpFilter,
+    HttpFilterContext, IterationState,
     NextIterationBody, Rejection, SubRequestResponseMode, parse_filter_config,
 };
 use serde::Deserialize;
@@ -61,6 +62,7 @@ use crate::{
     mcp_client,
     mcp_core::{
         admission::{McpAdmissionDecisions, McpDenyReason},
+        connector::bind_client_server_chain,
         execute::{McpExecutionOptions, McpToolCall, bounded_fallback_call_id, execute_mcp_calls},
         fingerprint::{
             bind_credential_context, bind_forwarded_header_context, bind_owner_context, is_connector_tool_entry,
@@ -150,10 +152,14 @@ struct StreamEnvelope {
 /// When the model calls MCP tools, the filter runs them and loops; the final
 /// response carries `mcp_tool_use` / `mcp_tool_result` blocks for every call.
 ///
-/// A client server is matched to an operator connector by URL. Unmatched URLs
-/// are rejected unless `allow_client_servers` is set. A `broker_path`
-/// connector is matched by name instead: the `mcp_servers[].name` must equal
-/// the connector `id`, and the entry's `url` is neither matched nor dialed.
+/// A client server is matched to an operator connector by URL. A
+/// `broker_path` connector is matched by name instead: the
+/// `mcp_servers[].name` must equal the connector `id`, and the entry's `url`
+/// is neither matched nor dialed. Unmatched servers are rejected unless
+/// `allow_client_servers` is set; they then run `client_server_chain`, never
+/// `outbound_chain`, and are dialed at their `url`. One request can use a
+/// broker connector and its own servers, and those servers receive only what
+/// the request gave them.
 /// With `stream: true`, model blocks stream as they arrive.
 /// Executed calls produce `mcp_tool_result` blocks and the client receives
 /// one message lifecycle with usage summed across inference rounds.
@@ -165,9 +171,8 @@ struct StreamEnvelope {
 /// `load_balancer` select. Praxis rejects a chain that buffers response
 /// bodies, and, when any connector sets `broker_path`, a chain that can
 /// neither select a destination nor answer locally. A filter with a
-/// `broker_path` connector accepts only `broker_path` connectors and keeps
-/// `allow_client_servers` off, and its calls fail when no `outbound_chain` is
-/// configured. The broker forwards an entry's `authorization_token` to every
+/// `broker_path` connector accepts only `broker_path` connectors, and its
+/// calls fail when no `outbound_chain` is configured. The broker forwards an entry's `authorization_token` to every
 /// server behind it.
 ///
 /// # YAML
@@ -204,14 +209,17 @@ struct StreamEnvelope {
 pub struct AnthropicMcpConnectorFilter {
     /// Validated settings.
     config: ValidatedConfig,
-    /// Outbound filter chain every MCP callout runs through.
+    /// Outbound filter chain every connector callout runs through.
     outbound: Arc<FilterPipeline>,
+    /// Chain that request-named servers run, bound from
+    /// `client_server_chain`. Their exchanges fail without one.
+    client_server_chain: Option<Arc<FilterPipeline>>,
     /// Session-pool namespace unique to this filter instance.
     pool_namespace: mcp_client::McpPoolNamespace,
 }
 
 impl AnthropicMcpConnectorFilter {
-    /// Build from YAML.
+    /// Build from YAML, binding `client_server_chain`.
     ///
     /// Core binds a configured `outbound_chain` to this instance (see
     /// [`HttpFilter::outbound_http_requirements`]). The selector-only pipeline
@@ -219,33 +227,61 @@ impl AnthropicMcpConnectorFilter {
     ///
     /// # Errors
     ///
-    /// Returns [`FilterError`] for an invalid configuration.
-    pub fn from_config(config: &serde_yaml::Value) -> Result<Box<dyn HttpFilter>, FilterError> {
+    /// Returns [`FilterError`] for an invalid configuration, or a
+    /// `client_server_chain` that fails to bind or holds no `policy` filter.
+    pub fn from_config(
+        config: &serde_yaml::Value,
+        ctx: &ChainBindingContext<'_>,
+    ) -> Result<Box<dyn HttpFilter>, FilterError> {
         let raw: AnthropicMcpConnectorConfig = parse_filter_config(FILTER_NAME, config)?;
+        let config = build_config(raw)?;
+        let client_server_chain = config
+            .client_server_chain
+            .as_ref()
+            .map(|chain| bind_client_server_chain(FILTER_NAME, chain, ctx))
+            .transpose()?;
         let outbound = mcp_client::build_bare_outbound_pipeline(false)
             .map_err(|error| FilterError::from(format!("{FILTER_NAME}: {error}")))?;
-        Self::assemble(raw, outbound)
+        Ok(Self::assemble(config, outbound, client_server_chain))
+    }
+
+    /// Build without chain binding. A configured `client_server_chain` runs
+    /// the selector-only pipeline, so tests can dial request-named servers.
+    #[cfg(test)]
+    fn from_unbound_config(config: &serde_yaml::Value) -> Result<Box<dyn HttpFilter>, FilterError> {
+        Self::build_unbound(config, false)
     }
 
     /// Build with an allow-private outbound pipeline for loopback unit tests.
     #[cfg(test)]
     fn from_config_allow_private(config: &serde_yaml::Value) -> Result<Box<dyn HttpFilter>, FilterError> {
-        let raw: AnthropicMcpConnectorConfig = parse_filter_config(FILTER_NAME, config)?;
-        let outbound = mcp_client::build_bare_outbound_pipeline(true)
-            .map_err(|error| FilterError::from(format!("{FILTER_NAME}: {error}")))?;
-        Self::assemble(raw, outbound)
+        Self::build_unbound(config, true)
     }
 
-    /// Validate the configuration and assemble the filter.
+    #[cfg(test)]
+    fn build_unbound(config: &serde_yaml::Value, allow_private: bool) -> Result<Box<dyn HttpFilter>, FilterError> {
+        let raw: AnthropicMcpConnectorConfig = parse_filter_config(FILTER_NAME, config)?;
+        let config = build_config(raw)?;
+        let bare = || {
+            mcp_client::build_bare_outbound_pipeline(allow_private)
+                .map_err(|error| FilterError::from(format!("{FILTER_NAME}: {error}")))
+        };
+        let client_server_chain = config.client_server_chain.as_ref().map(|_chain| bare()).transpose()?;
+        Ok(Self::assemble(config, bare()?, client_server_chain))
+    }
+
+    /// Assemble the filter from a validated configuration.
     fn assemble(
-        raw: AnthropicMcpConnectorConfig,
+        config: ValidatedConfig,
         outbound: Arc<FilterPipeline>,
-    ) -> Result<Box<dyn HttpFilter>, FilterError> {
-        Ok(Box::new(Self {
-            config: build_config(raw)?,
+        client_server_chain: Option<Arc<FilterPipeline>>,
+    ) -> Box<dyn HttpFilter> {
+        Box::new(Self {
+            config,
             outbound,
+            client_server_chain,
             pool_namespace: mcp_client::McpPoolNamespace::new(),
-        }))
+        })
     }
 
     /// Stage connector identity when any resolved server is a connector.
@@ -273,7 +309,7 @@ impl AnthropicMcpConnectorFilter {
 
     /// Acquire the MCP callout or fail closed.
     fn callout(&self, ctx: &HttpFilterContext<'_>) -> Result<mcp_client::McpCallout, Rejection> {
-        mcp_client::McpCallout::from_context(ctx, Arc::clone(&self.outbound))
+        mcp_client::McpCallout::from_context(ctx, Arc::clone(&self.outbound), self.client_server_chain.as_ref())
             .map(|callout| callout.with_broker_connectors(Arc::clone(&self.config.broker_connectors)))
             .ok_or_else(|| {
                 wire::error_rejection(
@@ -808,22 +844,31 @@ impl HttpFilter for AnthropicMcpConnectorFilter {
     }
 
     fn visit_nested_pipelines(&mut self, visitor: &mut dyn FnMut(&mut FilterPipeline)) {
-        if let Some(pipeline) = Arc::get_mut(&mut self.outbound) {
-            visitor(pipeline);
-        } else {
-            debug_assert!(
-                false,
-                "{FILTER_NAME} outbound pipeline must be uniquely owned during configuration"
-            );
+        for pipeline in std::iter::once(&mut self.outbound).chain(self.client_server_chain.as_mut()) {
+            if let Some(pipeline) = Arc::get_mut(pipeline) {
+                visitor(pipeline);
+            } else {
+                debug_assert!(
+                    false,
+                    "{FILTER_NAME} outbound pipeline must be uniquely owned during configuration"
+                );
+            }
         }
     }
 
     fn referenced_files(&self) -> Vec<std::path::PathBuf> {
-        self.outbound.referenced_files()
+        let mut files = self.outbound.referenced_files();
+        if let Some(chain) = &self.client_server_chain {
+            files.extend(chain.referenced_files());
+        }
+        files
     }
 
     fn apply_insecure_options(&self, options: &InsecureOptions) {
         self.outbound.apply_insecure_options(options);
+        if let Some(chain) = &self.client_server_chain {
+            chain.apply_insecure_options(options);
+        }
     }
 
     fn request_body_access(&self) -> BodyAccess {

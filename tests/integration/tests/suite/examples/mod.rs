@@ -126,6 +126,12 @@ mod openai_mcp_approval_floor;
     feature = "policy-engine"
 ))]
 mod openai_mcp_broker_chain;
+#[cfg(all(
+    feature = "openai-agentic-loop",
+    feature = "openai-mcp-tools",
+    feature = "policy-engine"
+))]
+mod openai_mcp_broker_client_servers;
 #[cfg(feature = "openai-mcp-tools")]
 mod openai_mcp_dispatch;
 #[cfg(feature = "openai-mcp-tools")]

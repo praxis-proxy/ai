@@ -390,13 +390,14 @@ fn register_anthropic_filters(registry: &mut FilterRegistry, subrequest_client: 
     register_anthropic_mcp_connector(registry);
 }
 
-/// Register `anthropic_mcp_connector`. Core binds its `outbound_chain`.
+/// Register `anthropic_mcp_connector`. Core binds its `outbound_chain`; the
+/// filter binds its `client_server_chain`.
 #[cfg(feature = "anthropic-mcp-connector-filter")]
+#[expect(clippy::panic, reason = "matches register_filters! macro convention")]
 fn register_anthropic_mcp_connector(registry: &mut FilterRegistry) {
-    praxis_filter::register_filters!(
-        @register registry,
-        http "anthropic_mcp_connector" => praxis_ai_apis::anthropic::AnthropicMcpConnectorFilter::from_config
-    );
+    registry
+        .register_chain_binding("anthropic_mcp_connector", std::sync::Arc::new(praxis_ai_apis::anthropic::AnthropicMcpConnectorFilter::from_config))
+        .unwrap_or_else(|_| panic!("duplicate filter name: 'anthropic_mcp_connector'"));
 }
 
 /// Register Vertex AI translation filters.
@@ -537,13 +538,14 @@ fn register_openai_response_filters(registry: &mut FilterRegistry, subrequest_cl
     register_openai_agentic_filters(registry);
 }
 
-/// Register the Responses MCP connector. Core binds its `outbound_chain`.
+/// Register the Responses MCP connector. Core binds its `outbound_chain`; the
+/// filter binds its `client_server_chain`.
 #[cfg(feature = "openai-mcp-tools")]
+#[expect(clippy::panic, reason = "matches register_filters! macro convention")]
 fn register_openai_mcp_connector(registry: &mut FilterRegistry) {
-    praxis_filter::register_filters!(
-        @register registry,
-        http "openai_mcp_connector" => praxis_ai_apis::openai::McpConnectorFilter::from_config
-    );
+    registry
+        .register_chain_binding("openai_mcp_connector", std::sync::Arc::new(praxis_ai_apis::openai::McpConnectorFilter::from_config))
+        .unwrap_or_else(|_| panic!("duplicate filter name: 'openai_mcp_connector'"));
 }
 
 /// Register the experimental OpenAI agentic loop only when explicitly selected.
