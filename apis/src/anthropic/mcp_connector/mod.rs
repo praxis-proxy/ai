@@ -151,9 +151,13 @@ struct StreamEnvelope {
 /// response carries `mcp_tool_use` / `mcp_tool_result` blocks for every call.
 ///
 /// A client server is matched to an operator connector by URL. Unmatched URLs
-/// are rejected unless `allow_client_servers` is set. A `broker_path`
-/// connector is matched by name instead: the `mcp_servers[].name` must equal
-/// the connector `id`, and the entry's `url` is neither matched nor dialed.
+/// are rejected unless `allow_client_servers` is set; they then run
+/// `outbound_chain`, which must be configured and hold a `policy` filter
+/// (checked at config load), carry the URL's host as `Host` before the chain
+/// runs, and receive only the entry's own `authorization_token`. A
+/// `broker_path` connector is matched by name instead: the
+/// `mcp_servers[].name` must equal the connector `id`, and the entry's `url`
+/// is neither matched nor dialed.
 /// With `stream: true`, model blocks stream as they arrive.
 /// Executed calls produce `mcp_tool_result` blocks and the client receives
 /// one message lifecycle with usage summed across inference rounds.
@@ -169,6 +173,12 @@ struct StreamEnvelope {
 /// `allow_client_servers` off, and its calls fail when no `outbound_chain` is
 /// configured. The broker forwards an entry's `authorization_token` to every
 /// server behind it.
+///
+/// Known limitation: one request cannot use a `broker_path` connector and a
+/// server matched by no connector. A filter with a `broker_path` connector
+/// rejects such servers. To offer both, serve them on two routes: one filter
+/// with broker connectors, one with `allow_client_servers: true`. This can be
+/// revisited if the use case comes up.
 ///
 /// # YAML
 ///

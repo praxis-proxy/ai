@@ -84,12 +84,12 @@ pub(crate) struct McpConnectorConfig {
     #[serde(default)]
     pub authorization_assertion: Option<String>,
 
-    /// Require MCP tool entries to reference an operator-configured connector.
-    ///
-    /// When false, client-selected direct `server_url` entries remain allowed for
-    /// deployments that intentionally mix public direct servers with scoped
-    /// connector traffic.
-    #[serde(default)]
+    /// Require MCP tool entries to reference an operator-configured connector
+    /// (default: true). Set false to also accept MCP tools that name their own
+    /// `server_url`; their calls then run `outbound_chain`, which must be
+    /// configured and hold a `policy` filter. A filter with a `broker_path`
+    /// connector keeps it true.
+    #[serde(default = "default_require_connector")]
     pub require_connector: bool,
 
     /// Trusted request headers forwarded to connector-backed MCP `initialize`
@@ -192,6 +192,11 @@ impl MinimumApproval {
             Self::Always => ApprovalFloor::Always,
         }
     }
+}
+
+/// Default value for `require_connector`: request-named servers are rejected.
+fn default_require_connector() -> bool {
+    true
 }
 
 /// Default value for `timeout_ms`.

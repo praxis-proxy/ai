@@ -130,6 +130,12 @@ mod openai_mcp_broker_chain;
 mod openai_mcp_dispatch;
 #[cfg(feature = "openai-mcp-tools")]
 mod openai_mcp_outbound_chain;
+#[cfg(all(
+    feature = "openai-agentic-loop",
+    feature = "openai-mcp-tools",
+    feature = "policy-engine"
+))]
+mod openai_mcp_request_named_servers;
 #[cfg(all(feature = "openai-agentic-loop", feature = "openai-mcp-tools"))]
 #[cfg(feature = "store-sqlite")]
 mod openai_mcp_streaming;

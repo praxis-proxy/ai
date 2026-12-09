@@ -287,6 +287,19 @@ fn settle_mcp_execution(state: &mut ResponsesState, results: &[McpCallResult]) -
 /// bodies, and, when any connector sets `broker_path`, a chain that can
 /// neither select a destination nor answer locally. A `broker_path` call
 /// fails when no `outbound_chain` is configured.
+///
+/// MCP tools that name their own `server_url` are rejected unless
+/// `require_connector` is false. They then run `outbound_chain`, which must
+/// be configured and hold a `policy` filter (checked at config load). Each
+/// exchange carries the server URL's host as `Host` before the chain runs, so
+/// `policy` can decide by destination host. The server receives only the
+/// tool entry's own `authorization` and `headers`.
+///
+/// Known limitation: one request cannot use a `broker_path` connector and an
+/// MCP tool with its own `server_url`. A filter with a `broker_path`
+/// connector rejects such tools. To offer both, serve them on two routes:
+/// one filter with broker connectors, one with `require_connector: false`.
+/// This can be revisited if the use case comes up.
 pub struct McpConnectorFilter {
     /// Per-filter namespace preventing sessions from crossing dispatcher
     /// configuration boundaries within one logical execution.
