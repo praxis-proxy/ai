@@ -122,8 +122,14 @@ fn codex_http_lane_runs_the_prebuilt_suite_binary() {
     for needle in [
         // The build step resolves the suite executable outside the namespace.
         "--no-run --message-format=json-render-diagnostics",
-        // The isolated step receives it through this variable.
-        "PRAXIS_CODEX_SUITE_BIN",
+        // The handoff: the build exports the path, the isolated step passes it
+        // in as its last argument and binds it to run the prebuilt binary.
+        // Each piece is asserted on its own so removing any one fails here.
+        "PRAXIS_CODEX_SUITE_BIN=$suite_bin",
+        r#""$PRAXIS_CODEX_SUITE_BIN""#,
+        "suite_bin=\"$6\"",
+        r#"\"$suite_bin\" codex_http::"#,
+        r#"\"$suite_bin\" codex_faults::"#,
     ] {
         assert!(job.contains(needle), "the codex-http job must contain {needle:?}");
     }
