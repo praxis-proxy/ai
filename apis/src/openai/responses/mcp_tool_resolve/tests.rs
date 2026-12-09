@@ -105,7 +105,10 @@ fn config_accepts_scoped_connector_slots() {
 #[test]
 fn require_connector_defaults_to_true_and_accepts_false() {
     let default: McpConnectorConfig = serde_yaml::from_str("{}").unwrap();
-    assert!(default.require_connector, "request-named servers are rejected by default");
+    assert!(
+        default.require_connector,
+        "request-named servers are rejected by default"
+    );
 
     let disabled: McpConnectorConfig = serde_yaml::from_str(DIRECT_SERVERS).unwrap();
     assert!(!disabled.require_connector, "require_connector must parse false");
@@ -900,8 +903,10 @@ async fn cache_hit_populates_mcp_tool_map_on_existing_state() {
 /// Uses the cache-hit path so resolution needs no live MCP server.
 #[tokio::test]
 async fn rewritten_body_over_limit_rejected_with_413() {
-    let filter =
-        McpConnectorFilter::from_unbound_config(&serde_yaml::from_str(&format!("{DIRECT_SERVERS}max_rewritten_body_bytes: 10")).unwrap()).unwrap();
+    let filter = McpConnectorFilter::from_unbound_config(
+        &serde_yaml::from_str(&format!("{DIRECT_SERVERS}max_rewritten_body_bytes: 10")).unwrap(),
+    )
+    .unwrap();
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut ctx = crate::test_utils::make_filter_context(&req);
     ctx.record_ai_metadata("openai_tool_parse.has_mcp", "true");
@@ -1604,7 +1609,8 @@ async fn connector_id_entry_without_configured_connectors_rejects_with_400() {
 
 #[tokio::test]
 async fn require_connector_rejects_direct_server_url_before_identity_or_callout() {
-    let filter = McpConnectorFilter::from_unbound_config(&serde_yaml::from_str("require_connector: true").unwrap()).unwrap();
+    let filter =
+        McpConnectorFilter::from_unbound_config(&serde_yaml::from_str("require_connector: true").unwrap()).unwrap();
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut ctx = crate::test_utils::make_filter_context(&req);
     ctx.record_ai_metadata("openai_tool_parse.has_mcp", "true");
@@ -3437,7 +3443,8 @@ async fn duplicate_label_entries_rejected_at_filter_level() {
 
 /// Build a filter with a specific `max_rewritten_body_bytes` limit.
 fn filter_with_max_rewritten_body_bytes(limit: usize) -> Box<dyn HttpFilter> {
-    let yaml: serde_yaml::Value = serde_yaml::from_str(&format!("{DIRECT_SERVERS}max_rewritten_body_bytes: {limit}")).unwrap();
+    let yaml: serde_yaml::Value =
+        serde_yaml::from_str(&format!("{DIRECT_SERVERS}max_rewritten_body_bytes: {limit}")).unwrap();
     McpConnectorFilter::from_unbound_config(&yaml).unwrap()
 }
 

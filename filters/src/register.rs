@@ -396,7 +396,10 @@ fn register_anthropic_filters(registry: &mut FilterRegistry, subrequest_client: 
 #[expect(clippy::panic, reason = "matches register_filters! macro convention")]
 fn register_anthropic_mcp_connector(registry: &mut FilterRegistry) {
     registry
-        .register_chain_binding("anthropic_mcp_connector", std::sync::Arc::new(praxis_ai_apis::anthropic::AnthropicMcpConnectorFilter::from_config))
+        .register_chain_binding(
+            "anthropic_mcp_connector",
+            std::sync::Arc::new(praxis_ai_apis::anthropic::AnthropicMcpConnectorFilter::from_config),
+        )
         .unwrap_or_else(|_| panic!("duplicate filter name: 'anthropic_mcp_connector'"));
 }
 
@@ -544,7 +547,10 @@ fn register_openai_response_filters(registry: &mut FilterRegistry, subrequest_cl
 #[expect(clippy::panic, reason = "matches register_filters! macro convention")]
 fn register_openai_mcp_connector(registry: &mut FilterRegistry) {
     registry
-        .register_chain_binding("openai_mcp_connector", std::sync::Arc::new(praxis_ai_apis::openai::McpConnectorFilter::from_config))
+        .register_chain_binding(
+            "openai_mcp_connector",
+            std::sync::Arc::new(praxis_ai_apis::openai::McpConnectorFilter::from_config),
+        )
         .unwrap_or_else(|_| panic!("duplicate filter name: 'openai_mcp_connector'"));
 }
 

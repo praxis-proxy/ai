@@ -406,7 +406,11 @@ impl McpConnectorFilter {
             mcp_client::build_bare_outbound_pipeline(allow_private)
                 .map_err(|error| FilterError::from(format!("openai_mcp_connector: {error}")))
         };
-        let client_server_chain = validated.client_server_chain.as_ref().map(|_chain| bare()).transpose()?;
+        let client_server_chain = validated
+            .client_server_chain
+            .as_ref()
+            .map(|_chain| bare())
+            .transpose()?;
         Self::assemble(&validated, bare()?, client_server_chain)
     }
 
@@ -1423,8 +1427,7 @@ impl HttpFilter for McpConnectorFilter {
             Arc::clone(&self.outbound_pipeline),
             self.client_server_chain.as_ref(),
         )
-        .map(|callout| callout.with_broker_connectors(Arc::clone(&self.broker_connectors)))
-        else {
+        .map(|callout| callout.with_broker_connectors(Arc::clone(&self.broker_connectors))) else {
             return Ok(Self::no_subrequest_client_action());
         };
 

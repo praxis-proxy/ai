@@ -37,8 +37,7 @@ use http::header::{ACCEPT_ENCODING, CONTENT_TYPE, HeaderName, HeaderValue};
 use praxis_core::config::InsecureOptions;
 use praxis_filter::{
     BodyAccess, BodyMode, ChainBindingContext, FilterAction, FilterError, FilterPipeline, HttpFilter,
-    HttpFilterContext, IterationState,
-    NextIterationBody, Rejection, SubRequestResponseMode, parse_filter_config,
+    HttpFilterContext, IterationState, NextIterationBody, Rejection, SubRequestResponseMode, parse_filter_config,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value};

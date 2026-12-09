@@ -61,7 +61,10 @@ const GATEWAY_HEADERS: [&str; 3] = ["x-mcp-authorized", "x-tenant-id", "x-gatewa
 #[test]
 fn one_request_uses_the_broker_and_a_request_named_server() {
     let model = StatefulCapturingBackend::new(vec![
-        (200, function_call_round(&[("call_1", BROKER_TOOL), ("call_2", CLIENT_TOOL)])),
+        (
+            200,
+            function_call_round(&[("call_1", BROKER_TOOL), ("call_2", CLIENT_TOOL)]),
+        ),
         (200, final_round()),
     ])
     .start_with_shutdown();
@@ -106,7 +109,11 @@ fn one_request_uses_the_broker_and_a_request_named_server() {
         ("x-tenant-id", TENANT.to_owned()),
         ("x-gateway-route", "broker".to_owned()),
     ] {
-        assert_eq!(header(&call.headers, name), Some(value.as_str()), "broker server {name}");
+        assert_eq!(
+            header(&call.headers, name),
+            Some(value.as_str()),
+            "broker server {name}"
+        );
     }
 
     // The request-named server receives only what the client gave it.
@@ -132,7 +139,10 @@ fn one_request_uses_the_broker_and_a_request_named_server() {
             "{method} carries the server's host"
         );
         for name in GATEWAY_HEADERS {
-            assert!(header(&request.headers, name).is_none(), "{method} must not carry {name}");
+            assert!(
+                header(&request.headers, name).is_none(),
+                "{method} must not carry {name}"
+            );
         }
         for (name, value) in &request.headers {
             assert!(
@@ -172,10 +182,7 @@ fn client_server_chain_policy_denies_a_request_named_server_by_host() {
     let denied_url = format!("http://127.0.0.1:{}/mcp", denied.port());
     let raw = http_send(
         proxy.addr(),
-        &with_gateway_headers(&json_post(
-            "/v1/responses",
-            &request_body(&[client_tool(&denied_url)]),
-        )),
+        &with_gateway_headers(&json_post("/v1/responses", &request_body(&[client_tool(&denied_url)]))),
     );
 
     assert_ne!(parse_status(&raw), 200, "the denied server fails the request: {raw}");
@@ -217,9 +224,9 @@ fn request_named_servers_are_rejected_by_default() {
 #[test]
 fn accepting_request_named_servers_without_a_client_server_chain_fails_to_load() {
     let yaml = std::fs::read_to_string(example_config_path(EXAMPLE)).unwrap();
-    let start = yaml.find("                client_server_chain:\n").unwrap();
-    let end = yaml.find("              - filter: openai_agentic_loop").unwrap();
-    let yaml = format!("{}{}", &yaml[..start], &yaml[end..]);
+    let (head, rest) = yaml.split_once("                client_server_chain:\n").unwrap();
+    let (_chain, tail) = rest.split_once("              - filter: openai_agentic_loop").unwrap();
+    let yaml = format!("{head}              - filter: openai_agentic_loop{tail}");
 
     let error = resolve(&yaml).expect_err("the config must fail to load");
     assert!(

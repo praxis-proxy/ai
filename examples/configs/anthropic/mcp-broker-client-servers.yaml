@@ -1,0 +1,167 @@
+# MCP Broker Connector with Request-Named Servers (Anthropic Messages)
+# Requires `--features anthropic-mcp-connector-filter` because the connector is opt-in.
+#
+# One Messages request uses the gateway's `tools` connector, served by the
+# `mcp` broker, and an MCP server it names itself. An `mcp_servers[]` entry
+# whose `name` equals a connector `id` is served by the broker; its `url` is
+# never dialed. Any other entry is dialed at its `url`.
+#
+# `allow_client_servers: true` accepts those other entries. They run
+# `client_server_chain`, never `outbound_chain`, so the broker and the
+# gateway's credentials stay out of their reach:
+#
+# - `outbound_chain` serves the `tools` connector. The connector adds the
+#   caller's MCP bearer (`user_credential`), the `x-mcp-authorized` assertion,
+#   and `forward_headers`; the chain's `headers` filter adds `x-gateway-route`.
+#   See mcp-broker-chain.yaml for the broker chain.
+# - `client_server_chain` serves every other entry. Each exchange carries only
+#   the entry's `authorization_token`, is dialed at its `url` under the
+#   proxy's private-address policy, and carries that URL's host as `Host`.
+#   `policy` must be in this chain: here it admits servers at `localhost` and
+#   denies every other host.
+#
+# Run an MCP server on 127.0.0.1:8001/mcp, your own on localhost:8002/mcp,
+# and a native Messages backend on 127.0.0.1:3001, then:
+#
+#   curl http://127.0.0.1:8080/v1/messages \
+#     -H 'content-type: application/json' \
+#     -H 'anthropic-beta: mcp-client-2025-11-20' \
+#     -H "x-user-mcp-key: ${MCP_USER_KEY}" \
+#     -H "x-mcp-authorized: ${MCP_AUTHORIZATION_ASSERTION}" \
+#     -H 'x-tenant-id: acme' \
+#     -d '{"model":"openai/gpt-oss-20b","max_tokens":1024,"messages":[{"role":"user","content":"What is the weather in Paris, and what is on my calendar?"}],"mcp_servers":[{"type":"url","url":"https://gateway.example.com/mcp","name":"tools"},{"type":"url","url":"http://localhost:8002/mcp","name":"calendar","authorization_token":"calendar-token"}],"tools":[{"type":"mcp_toolset","mcp_server_name":"tools"},{"type":"mcp_toolset","mcp_server_name":"calendar"}]}'
+
+listeners:
+  - name: anthropic-mcp-broker
+    address: "127.0.0.1:8080"
+    filter_chains: [messages-pipeline]
+
+clusters:
+  - name: weather-mcp
+    endpoints: ["127.0.0.1:8001"]
+
+filter_chains:
+  - name: messages-pipeline
+    filters:
+      # The trusted authentication boundary must replace any client copy of
+      # these headers before this filter captures them.
+      - filter: callout_credentials
+        credentials:
+          - slot: mcp_gateway
+            source_header: x-user-mcp-key
+        assertions:
+          - slot: mcp_gateway
+            source_header: x-mcp-authorized
+
+      - filter: anthropic_messages_request
+        on_invalid: reject
+
+      - filter: iterative_request_router
+        initial_step: inference
+        max_iterations: 6
+        timeout_ms: 90000
+        steps:
+          - name: inference
+            filters:
+              # FIRST in the step: rewrites the request before any later
+              # filter and observes the response last.
+              - filter: anthropic_mcp_connector
+                user_credential: mcp_gateway
+                authorization_assertion: mcp_gateway
+                forward_headers: [x-tenant-id]
+                allow_client_servers: true
+                connectors:
+                  - id: tools
+                    broker_path: /mcp
+                timeout_ms: 30000
+                outbound_chain:
+                  name: mcp-gateway
+                  filters:
+                    - filter: mcp
+                      name: mcp-classify
+                      conditions:
+                        - when:
+                            methods: ["POST"]
+
+                    - filter: policy
+                      config_path: examples/configs/anthropic/mcp-broker-chain.ppe.yaml
+                      body_access: read_only
+                      require_protocol_metadata: false
+
+                    - filter: headers
+                      request_add:
+                        - name: x-gateway-route
+                          value: broker
+
+                    - filter: mcp
+                      name: mcp-broker
+                      path: /mcp
+                      backend_sessions:
+                        handshake_timeout_ms: 5000
+                        forward_headers:
+                          - authorization
+                          - x-mcp-authorized
+                          - x-tenant-id
+                          - x-gateway-route
+                      servers:
+                        - name: weather
+                          cluster: weather-mcp
+                          path: /mcp
+                          tool_prefix: "weather_"
+                          tools:
+                            - name: get_weather
+                              description: Get the weather for a location
+                              input_schema:
+                                type: object
+                                properties:
+                                  city: {type: string}
+                                required: [city]
+                            - name: delete_forecast
+                              description: Delete a stored forecast
+                              input_schema:
+                                type: object
+                                properties:
+                                  city: {type: string}
+                                required: [city]
+
+                    - filter: load_balancer
+                      clusters:
+                        - name: weather-mcp
+                client_server_chain:
+                  name: mcp-client-servers
+                  filters:
+                    - filter: mcp
+                      name: mcp-classify
+                      conditions:
+                        - when:
+                            methods: ["POST"]
+
+                    - filter: policy
+                      config_path: examples/configs/anthropic/mcp-broker-client-servers.ppe.yaml
+                      body_access: read_only
+
+              - filter: router
+                routes:
+                  - path_prefix: "/v1/messages"
+                    cluster: messages-backend
+
+              - filter: load_balancer
+                clusters:
+                  - name: messages-backend
+                    http:
+                      application_protocol: anthropic_messages
+                      application_provider: vllm
+                    endpoints: ["127.0.0.1:3001"]
+
+              - filter: anthropic_messages_protocol
+                default_version: "2023-06-01"
+            on_result:
+              - filter: anthropic_mcp_connector
+                key: action
+                value: loop
+                next: inference
+              - default: true
+                done: true
+
+insecure_options:
+  allow_private_endpoints: true # example proxies to local backends

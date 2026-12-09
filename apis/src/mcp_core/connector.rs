@@ -41,11 +41,9 @@ pub(crate) struct ConnectorConfig {
     pub server_url: String,
     /// Path of the `mcp` broker in the filter's `outbound_chain` that serves
     /// this connector, in place of `server_url`; the broker selects the MCP
-    /// server. When one connector sets it, every connector must, and the
-    /// filter must reject client-selected servers: `require_connector: true`
-    /// for `openai_mcp_connector`, `allow_client_servers: false` (the default)
-    /// for `anthropic_mcp_connector`, which then selects the connector by
-    /// `mcp_servers[].name`.
+    /// server. When one connector sets it, every connector must.
+    /// `anthropic_mcp_connector` then selects the connector by
+    /// `mcp_servers[].name`. Request-named servers never run this chain.
     #[serde(default)]
     pub broker_path: Option<String>,
     /// Operator policy for tools from this connector. Defaults to `deny` and is
@@ -344,7 +342,10 @@ mod tests {
         let registry = praxis_filter::FilterRegistry::with_builtins();
         let pipeline = praxis_filter::FilterPipeline::build(&mut [], &registry).unwrap();
         let error = require_client_server_policy("f", &pipeline).unwrap_err().to_string();
-        assert!(error.contains("client_server_chain must hold a `policy` filter"), "{error}");
+        assert!(
+            error.contains("client_server_chain must hold a `policy` filter"),
+            "{error}"
+        );
     }
 
     #[test]
