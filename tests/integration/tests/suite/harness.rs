@@ -23,7 +23,7 @@ pub(crate) mod response_isolation;
 /// of `claude --version`. Kept in sync with
 /// `tests/integration/fixtures/claude-code-cli/pin.toml` by
 /// `claude_code::pin_toml_version_matches_harness_const`.
-pub(crate) const CLAUDE_CODE_PINNED_VERSION: &str = "2.1.332";
+pub(crate) const CLAUDE_CODE_PINNED_VERSION: &str = "2.1.337";
 
 /// Pinned version of the Codex CLI executable used for E2E acceptance tests.
 ///
@@ -31,7 +31,7 @@ pub(crate) const CLAUDE_CODE_PINNED_VERSION: &str = "2.1.332";
 /// compare against that full line, not this bare value. Kept in sync with
 /// `tests/integration/fixtures/codex-cli/pin.toml` by
 /// `codex_pin::pin_toml_version_matches_harness_const`.
-pub(crate) const CODEX_PINNED_VERSION: &str = "0.172.0";
+pub(crate) const CODEX_PINNED_VERSION: &str = "0.174.0";
 
 /// Pinned version of the OpenCode CLI executable used for E2E acceptance tests.
 ///
@@ -49,7 +49,7 @@ pub(crate) const OPENCODE_PINNED_VERSION: &str = "1.19.6";
 /// version check compares against that full line, not this bare value. Kept in
 /// sync with `tests/integration/fixtures/opencode-cli-v2/pin.toml` by
 /// `opencode_v2::pin_toml_version_matches_harness_const`.
-pub(crate) const OPENCODE_V2_PINNED_VERSION: &str = "2.4.3";
+pub(crate) const OPENCODE_V2_PINNED_VERSION: &str = "2.4.5";
 
 /// Pinned version of the pi coding agent executable used for E2E acceptance tests.
 ///
@@ -57,7 +57,7 @@ pub(crate) const OPENCODE_V2_PINNED_VERSION: &str = "2.4.3";
 /// compared for equality against the trimmed output. Kept in sync with
 /// `tests/integration/fixtures/pi-cli/pin.toml` by
 /// `pi::pin_toml_version_matches_harness_const`.
-pub(crate) const PI_PINNED_VERSION: &str = "1.7.0";
+pub(crate) const PI_PINNED_VERSION: &str = "1.8.0";
 
 /// Portable shell fragment that reads bytes on stdin and prints their lowercase
 /// sha256 hex digest (no filename column). GNU coreutils ships `sha256sum`, but
