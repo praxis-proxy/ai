@@ -131,6 +131,21 @@ static ADMITTED_TOOLS: OnceLock<ArcSwap<HashSet<String>>> = OnceLock::new();
 /// Serializes first-time admission.
 static TOOL_ADMISSION_LOCK: Mutex<()> = Mutex::new(());
 
+/// Admit `tool` against `admitted` while below `cap`; tools arriving after
+/// the cap map to [`OTHER_TOOL_LABEL`]. Already-admitted tools keep their
+/// label, so the cap bounds the set without relabeling earlier traffic.
+fn admit_tool_label<'v>(admitted: &mut HashSet<String>, cap: usize, tool: &'v str) -> &'v str {
+    if admitted.contains(tool) {
+        return tool;
+    }
+    if admitted.len() < cap {
+        admitted.insert(tool.to_owned());
+        tool
+    } else {
+        OTHER_TOOL_LABEL
+    }
+}
+
 /// Admit `tool` against the process-wide [`MAX_TOOL_LABELS`] bound.
 ///
 /// Fast path (already-admitted) is a lock-free snapshot load.
@@ -161,9 +176,9 @@ fn admit_tool(tool: &str) -> &str {
         }
         current.clone()
     };
-    updated.insert(tool.to_owned());
+    let label = admit_tool_label(&mut updated, MAX_TOOL_LABELS, tool);
     cell.store(Arc::new(updated));
-    tool
+    label
 }
 
 /// Resolve a tool label, applying control-char rejection, length truncation,
@@ -172,16 +187,19 @@ fn tool_label(tool: &str) -> String {
     if tool.is_empty() || contains_control_chars(tool) {
         return "unknown".to_owned();
     }
-    // Truncate to MAX_TOOL_NAME_LEN, respecting UTF-8 char boundaries.
-    let truncated = if tool.len() > MAX_TOOL_NAME_LEN {
-        match tool.char_indices().nth(MAX_TOOL_NAME_LEN) {
-            Some((idx, _)) => tool.split_at(idx).0,
-            None => tool,
-        }
-    } else {
-        tool
-    };
-    admit_tool(truncated).to_owned()
+    admit_tool(truncate_tool_name(tool)).to_owned()
+}
+
+/// Truncate `tool` to [`MAX_TOOL_NAME_LEN`] characters, respecting UTF-8
+/// char boundaries.
+fn truncate_tool_name(tool: &str) -> &str {
+    if tool.len() <= MAX_TOOL_NAME_LEN {
+        return tool;
+    }
+    match tool.char_indices().nth(MAX_TOOL_NAME_LEN) {
+        Some((idx, _)) => tool.split_at(idx).0,
+        None => tool,
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -439,11 +457,24 @@ mod tests {
     }
 
     #[test]
-    fn tool_label_truncates_long_names() {
+    fn truncate_tool_name_caps_long_names() {
         let long_name = "a".repeat(100);
-        let label = tool_label(&long_name);
-        assert_eq!(label.len(), MAX_TOOL_NAME_LEN);
-        assert_eq!(label, "a".repeat(MAX_TOOL_NAME_LEN));
+        assert_eq!(truncate_tool_name(&long_name), "a".repeat(MAX_TOOL_NAME_LEN));
+        assert_eq!(
+            truncate_tool_name("short"),
+            "short",
+            "names under the cap are unchanged"
+        );
+    }
+
+    #[test]
+    fn truncate_tool_name_respects_char_boundaries() {
+        let long_name = "é".repeat(100);
+        assert_eq!(
+            truncate_tool_name(&long_name),
+            "é".repeat(MAX_TOOL_NAME_LEN),
+            "truncation counts characters and never splits one"
+        );
     }
 
     #[test]
@@ -487,35 +518,25 @@ mod tests {
         assert_eq!(sanitize_protocol_version("2025-11-25"), "unknown");
     }
 
+    // Tests run in parallel and share the process-wide admitted set, so the
+    // cap is exercised on a local set instead of filling the shared one.
     #[test]
-    fn tool_label_overflow_returns_other() {
-        // Fill the global admission set to MAX_TOOL_LABELS with unique names.
-        // Any name admitted after the cap must return "other".
-        let cell = ADMITTED_TOOLS.get_or_init(|| ArcSwap::from_pointee(HashSet::new()));
-        let already_admitted = cell.load().len();
-        let remaining = MAX_TOOL_LABELS.saturating_sub(already_admitted);
-
-        // Admit enough names to fill the set.
-        for i in 0..remaining {
-            let name = format!("overflow_fill_{i}");
-            let label = tool_label(&name);
-            assert!(
-                label == name || label == OTHER_TOOL_LABEL,
-                "unexpected label during fill: {label}"
-            );
-        }
-
-        // Now the set should be at capacity. New names must overflow.
-        let overflow_name = "this_should_overflow_to_other";
-        let label = tool_label(overflow_name);
+    fn admit_tool_label_caps_distinct_values() {
+        let mut admitted = HashSet::new();
+        assert_eq!(admit_tool_label(&mut admitted, 3, "t1"), "t1");
+        assert_eq!(admit_tool_label(&mut admitted, 3, "t2"), "t2");
+        assert_eq!(admit_tool_label(&mut admitted, 3, "t3"), "t3");
         assert_eq!(
-            label, OTHER_TOOL_LABEL,
-            "expected overflow label after filling {MAX_TOOL_LABELS} slots, got: {label}"
+            admit_tool_label(&mut admitted, 3, "t4"),
+            OTHER_TOOL_LABEL,
+            "tools arriving after the cap map to other"
         );
-
-        // A second overflow name also returns "other".
-        let label2 = tool_label("also_overflow");
-        assert_eq!(label2, OTHER_TOOL_LABEL);
+        assert_eq!(
+            admit_tool_label(&mut admitted, 3, "t1"),
+            "t1",
+            "already-admitted tools keep their label"
+        );
+        assert_eq!(admitted.len(), 3, "the cap bounds the admitted set");
     }
 
     #[test]
