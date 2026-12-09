@@ -105,3 +105,31 @@ fn codex_lanes_are_wired_in_ci() {
         );
     }
 }
+
+/// The `codex-http` job must run the prebuilt suite binary inside its
+/// loopback-only namespace, never cargo.
+///
+/// `sudo`'s environment reset drops `CARGO_PROFILE_DEV_DEBUG` inside the
+/// namespace, so a `cargo test` there rebuilds the whole workspace against
+/// different fingerprints. That second full build once pushed the job past its
+/// timeout after every test had already passed. Mirrors the OpenCode and pi
+/// lane-wiring checks.
+#[test]
+fn codex_http_lane_runs_the_prebuilt_suite_binary() {
+    let path = repo_root().join(".github/workflows/integration.yaml");
+    let yaml = std::fs::read_to_string(&path).expect("workflow should be readable");
+    let job = workflow_job(&yaml, "codex-http");
+    for needle in [
+        // The build step resolves the suite executable outside the namespace.
+        "--no-run --message-format=json-render-diagnostics",
+        // The isolated step receives it through this variable.
+        "PRAXIS_CODEX_SUITE_BIN",
+    ] {
+        assert!(job.contains(needle), "the codex-http job must contain {needle:?}");
+    }
+    assert_eq!(
+        job.matches("cargo test ").count(),
+        1,
+        "the codex-http job must invoke cargo exactly once, for the build outside the namespace"
+    );
+}

@@ -648,7 +648,7 @@ jobs:
       always() &&
       (needs.changes.result == 'skipped' || needs.changes.outputs.relevant == 'true')
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 40
     permissions:
       contents: read
     env:
@@ -699,22 +699,30 @@ jobs:
           PRAXIS_TEST_CODEX_BIN: ${{ runner.tool_cache }}/codex/${{ env.CODEX_VERSION }}/x86_64-unknown-linux-musl/${{ env.CODEX_BIN }}
         run: |
           test -x "$PRAXIS_TEST_CODEX_BIN"
-          # store-sqlite compiles the stored-response isolation case.
-          cargo test -p praxis-tests-integration --features openai-all,store-sqlite --test suite --no-run
+          # store-sqlite compiles the stored-response isolation case. Resolve
+          # the suite executable so the isolated step can run it directly:
+          # cargo inside the namespace would rebuild the whole workspace there.
+          suite_bin="$(
+            cargo test -p praxis-tests-integration --features openai-all,store-sqlite --test suite \
+              --no-run --message-format=json-render-diagnostics \
+              | jq -ser '
+                  map(select(.reason == "compiler-artifact" and .target.name == "suite"
+                    and .profile.test == true and .executable != null) | .executable)
+                  | if length == 1 then .[0] else error("expected one suite executable") end
+                '
+          )"
+          test -x "$suite_bin"
+          echo "PRAXIS_CODEX_SUITE_BIN=$suite_bin" >> "$GITHUB_ENV"
           # Fail if feature gates or renamed selectors remove any acceptance case.
-          cargo test -p praxis-tests-integration --features openai-all,store-sqlite --test suite \
-            codex_http::pinned_codex_completes_chat_backend_coding_workflow_over_http -- --list --exact \
+          "$suite_bin" codex_http::pinned_codex_completes_chat_backend_coding_workflow_over_http --list --exact \
             | grep -Fx "codex_http::pinned_codex_completes_chat_backend_coding_workflow_over_http: test"
-          cargo test -p praxis-tests-integration --features openai-all,store-sqlite --test suite \
-            codex_http::pinned_codex_uses_responses_http_through_full_flow -- --list --exact \
+          "$suite_bin" codex_http::pinned_codex_uses_responses_http_through_full_flow --list --exact \
             | grep -Fx "codex_http::pinned_codex_uses_responses_http_through_full_flow: test"
-          cargo test -p praxis-tests-integration --features openai-all,store-sqlite --test suite \
-            codex_http::pinned_codex_isolates_stored_responses_by_api_key -- --list --exact \
+          "$suite_bin" codex_http::pinned_codex_isolates_stored_responses_by_api_key --list --exact \
             | grep -Fx "codex_http::pinned_codex_isolates_stored_responses_by_api_key: test"
           # Turn termination, provider errors and usage accounting run through
           # the native example, whose response store needs sqlite.
-          test "$(cargo test -p praxis-tests-integration --features openai-all,store-sqlite --test suite \
-            codex_faults::pinned_codex_ -- --list | grep -c ': test$')" -eq 6
+          test "$("$suite_bin" codex_faults::pinned_codex_ --list | grep -c ': test$')" -eq 6
 
       - name: Run pinned Codex HTTP acceptance test without external network access
         env:
@@ -723,16 +731,21 @@ jobs:
           runner_uid="$(id -u)"
           runner_gid="$(id -g)"
           runner_home="$HOME"
-          runner_cargo_home="$CARGO_HOME"
           runner_path="$PATH"
 
+          # The suite binary is compiled outside the namespace, where the
+          # network still exists. Invoking cargo here instead would recompile
+          # the whole workspace: `sudo` strips the CARGO_* environment the
+          # outer build used (CARGO_PROFILE_DEV_DEBUG among them), so every
+          # fingerprint looks dirty and the offline rebuild burns the job's
+          # timeout before a single test runs.
           sudo unshare --net -- bash -ceu '
             runner_uid="$1"
             runner_gid="$2"
             runner_home="$3"
-            runner_cargo_home="$4"
-            runner_path="$5"
-            codex_bin="$6"
+            runner_path="$4"
+            codex_bin="$5"
+            suite_bin="$6"
 
             ip link set lo up
             ip -brief link show lo
@@ -751,25 +764,19 @@ jobs:
               --clear-groups \
               -- env \
                 HOME="$runner_home" \
-                CARGO_HOME="$runner_cargo_home" \
-                CARGO_INCREMENTAL=0 \
                 PATH="$runner_path" \
                 PRAXIS_TEST_CODEX_BIN="$codex_bin" \
                 bash -ceuo pipefail "
-                  cargo test --offline -p praxis-tests-integration --features openai-all,store-sqlite --test suite \
-                    codex_http::pinned_codex_completes_chat_backend_coding_workflow_over_http -- --exact \
+                  \"$suite_bin\" codex_http::pinned_codex_completes_chat_backend_coding_workflow_over_http --exact \
                     | tee target/codex-http-chat.log
                   grep -F \"test result: ok. 1 passed; 0 failed; 0 ignored;\" target/codex-http-chat.log
-                  cargo test --offline -p praxis-tests-integration --features openai-all,store-sqlite --test suite \
-                    codex_http::pinned_codex_uses_responses_http_through_full_flow -- --exact \
+                  \"$suite_bin\" codex_http::pinned_codex_uses_responses_http_through_full_flow --exact \
                     | tee target/codex-http-responses.log
                   grep -F \"test result: ok. 1 passed; 0 failed; 0 ignored;\" target/codex-http-responses.log
-                  cargo test --offline -p praxis-tests-integration --features openai-all,store-sqlite --test suite \
-                    codex_http::pinned_codex_isolates_stored_responses_by_api_key -- --exact \
+                  \"$suite_bin\" codex_http::pinned_codex_isolates_stored_responses_by_api_key --exact \
                     | tee target/codex-http-isolation.log
                   grep -F \"test result: ok. 1 passed; 0 failed; 0 ignored;\" target/codex-http-isolation.log
-                  cargo test --offline -p praxis-tests-integration --features openai-all,store-sqlite --test suite \
-                    codex_faults::pinned_codex_ \
+                  \"$suite_bin\" codex_faults::pinned_codex_ \
                     | tee target/codex-http-faults.log
                   grep -F \"test result: ok. 6 passed; 0 failed; 0 ignored;\" target/codex-http-faults.log
                 "
@@ -777,9 +784,9 @@ jobs:
             "$runner_uid" \
             "$runner_gid" \
             "$runner_home" \
-            "$runner_cargo_home" \
             "$runner_path" \
-            "$PRAXIS_TEST_CODEX_BIN"
+            "$PRAXIS_TEST_CODEX_BIN" \
+            "$PRAXIS_CODEX_SUITE_BIN"
 
   # ----------------------------------------------------------------------------
   # Pinned OpenCode CLI acceptance
