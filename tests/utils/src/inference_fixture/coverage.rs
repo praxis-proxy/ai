@@ -1479,11 +1479,9 @@ mod tests {
                 CoverageStatus::SyntheticOnly,
             ]
         );
-        assert_eq!(report.features_total, 116, "manifest feature inventory count");
+        assert_eq!(report.features_total, 118, "manifest feature inventory count");
         assert_eq!(report.scenarios_total, 90, "manifest scenario inventory count");
         assert_eq!(report.recordings_total, 95, "manifest recording inventory count");
-        assert_eq!(report.scenarios_total, 88, "manifest scenario inventory count");
-        assert_eq!(report.recordings_total, 93, "manifest recording inventory count");
         assert_eq!(
             scenarios.keys().collect::<Vec<_>>(),
             vec![
@@ -1579,7 +1577,7 @@ mod tests {
                 "vertex/thought-usage",
             ]
         );
-        assert_eq!(manifest.features.len(), 116, "manifest must declare every feature");
+        assert_eq!(manifest.features.len(), 118, "manifest must declare every feature");
         assert_eq!(manifest.version, 1);
         assert_eq!(
             manifest
