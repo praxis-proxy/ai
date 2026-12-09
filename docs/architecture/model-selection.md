@@ -96,6 +96,15 @@ owns the assembled production order. Run body filters in the main incoming
 chain: branch subchains skip required body hooks. Inspection inherits core's
 configured body limits.
 
+For model-aware `token_rate_limit` rules, align the quota header with selection's
+routing header and use fixed reservations for **every** rule in that limiter
+(`reserved_tokens` or `estimation.strategy: fixed`). Body-dependent estimation
+moves the limiter into pre-read, before the selected header has been applied.
+The `key: model` shorthand reads `X-Model`: set selection's `header: X-Model`
+when using that key. To retain `X-Gateway-Model-Name`, configure the limiter's
+explicit header matcher/key to read it instead. A separate client-supplied
+`X-Model` must not determine quota for a model selected under another header.
+
 The initial endpoint scope is `POST /v1/chat/completions` (query strings do not
 change matching). Other methods, catalog/health requests, Responses, Anthropic,
 MCP, and A2A bypass selection. Configure the filter's existing conditions as in
@@ -136,6 +145,15 @@ owns catalog membership and the required unknown-model 404. This filter validate
 and model identity, not prompts, roles, tools, or backend-specific parameter
 ranges.
 
+The same trust boundary applies to model-keyed quota. For example, with
+`header: X-Model` and `key: model`, a bypassed `POST /v1/responses` can choose
+its quota bucket by sending `X-Model`; rotating the value evades a per-model
+limit. Scope the limiter to requests processed by selection using the same
+filter-level `conditions`, or remove or overwrite the configured model header
+in a separate step **before the limiter runs**. Per-rule `match:` supports header
+values, not method/path conditions. Preventing a route match alone does not
+protect quota identity.
+
 For KServe publisher IDs, [`llmisvc_model_provider_resolver`](../filters/routing/llmisvc_model_provider_resolver.md)
 can follow selection with the same configured header. When its whole-body
 `serde_json::Value` parse succeeds, it translates the backend body model and
@@ -156,7 +174,11 @@ The host's filter factory supplies a shared async `SemanticModelSelector`
 through `ModelSelectionFilter::from_config_with_selector`. It receives a parsed
 JSON object **without top-level model** and request context for
 correlation/trusted identity and publication of classification/degradation
-metadata. It must not recover a model preference from the original request or
+metadata. Selection runs during body pre-read, before ordinary `on_request`
+hooks, so an earlier `basic_auth` filter has not published its identity yet.
+Only identity established before pre-read, such as request-head processing,
+is available to the selector; deployments must establish any identity it needs
+at that earlier stage. It must not recover a model preference from the original request or
 client headers. It returns a published model or client-safe `Rejection`
 carrying the degrade policy's status, body, and headers. It owns transport
 deadlines, cancellation, confidence rules, mappings, entitlement/residency, and

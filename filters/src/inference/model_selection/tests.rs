@@ -218,12 +218,40 @@ fn config_is_strict_and_respect_is_default() {
         "header: authorization",
         "header: x-praxis-ai-format",
         "header: content-length",
+        "header: Content-Encoding",
+        "header: cOnTeNt-EnCoDiNg",
+        "header: x-ext-protocol-session",
+        "header: X-Ext-Agent-Task",
+        "header: x-praxis-ai-effective-model",
     ] {
         assert!(
             ModelSelectionFilter::from_config(&serde_yaml::from_str(yaml).unwrap()).is_err(),
             "{yaml}"
         );
     }
+}
+
+#[tokio::test]
+async fn unchanged_auto_selection_retains_original_storage_and_publishes_identity() {
+    let selector = selector("small", None);
+    let filter = filter("mode: auto_route", &selector);
+    let req = make_request(http::Method::POST, "/v1/chat/completions");
+    let mut ctx = make_filter_context(&req);
+    let raw = Bytes::from_static(br#" { "model": "sm\u0061ll", "messages": [], "stream": true } "#);
+    let pointer = raw.as_ptr();
+    let mut body = Some(raw);
+    assert!(matches!(
+        filter.on_request_body(&mut ctx, &mut body, true).await.unwrap(),
+        FilterAction::Continue
+    ));
+    assert_eq!(
+        body.as_ref().unwrap().as_ptr(),
+        pointer,
+        "matching selection must retain the body allocation"
+    );
+    assert_eq!(selector.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(ctx.filter_metadata.get(EFFECTIVE_MODEL), Some("small"));
+    assert_eq!(ctx.request_headers_to_set[0].1, "small");
 }
 
 #[tokio::test]

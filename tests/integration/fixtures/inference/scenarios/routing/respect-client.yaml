@@ -15,7 +15,7 @@ turns:
       path: /v1/chat/completions
       headers:
         content-type: [application/json]
-        x-gateway-model-name: [reasoning-large, spoof]
+        x-gateway-model-name: [spoof, spoof-again]
       body:
         kind: json
         value:

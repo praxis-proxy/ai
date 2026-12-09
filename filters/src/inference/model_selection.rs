@@ -63,8 +63,11 @@ fn default_header() -> String {
 /// supplied JSON object has no `model` member, so client intent cannot bias selection.
 /// This auto-route boundary uses `serde_json::Value`: its input must fit that
 /// representation's numeric range. Respect-client does not impose this constraint.
-/// The context supplies correlation and trusted identity; implementations may
-/// publish classification/degradation metadata for downstream policy/observability.
+/// Selection runs during request-body pre-read, before ordinary `on_request`
+/// hooks. Use the context for correlation and identity established before pre-read,
+/// for example during request-head processing. An earlier `basic_auth` filter's
+/// `on_request` identity is not yet available. Implementations may publish
+/// classification/degradation metadata for downstream policy and observability.
 /// This filter owns the final body model and routing stamp.
 #[async_trait]
 pub trait SemanticModelSelector: Send + Sync {
@@ -82,6 +85,14 @@ pub trait SemanticModelSelector: Send + Sync {
 /// model, aliases/defaults, authorization/quota, guardrails, and routing. Body
 /// hooks must run in the main chain, not a conditional branch subchain. Pipeline
 /// body limits bound inspection; response bodies (including SSE) are untouched.
+/// For `token_rate_limit` rules that match or key on the model header, use this
+/// filter's configured header and fixed reservations for every rule in that limiter
+/// (`reserved_tokens` or `estimation.strategy: fixed`). A body-dependent rule makes
+/// that limiter run during pre-read, before the selected header is applied.
+/// `key: model` reads `X-Model`, so configure selection's `header: X-Model` for that
+/// key; when keeping the default `X-Gateway-Model-Name`, explicitly use that header
+/// in the limiter's header matcher/key instead. Never use an untrusted client header
+/// as a separate model quota identity.
 /// On responses to chat requests that published an effective model, the configured
 /// model header is replaced with that identity. Other responses retain the upstream header.
 /// Only `POST /v1/chat/completions` is supported initially. All other operations
@@ -99,6 +110,12 @@ pub trait SemanticModelSelector: Send + Sync {
 /// either remove or overwrite the configured header in a separate step, or ensure
 /// the router's routes do not match it; otherwise clients can choose routes by
 /// supplying the header.
+/// Model-keyed quota has the same trust boundary: with `header: X-Model` and
+/// `key: model`, bypassed requests can choose and rotate their quota bucket.
+/// Scope the limiter to requests processed by selection using the same filter-level
+/// `conditions`, or remove or overwrite the model header before the limiter runs.
+/// Per-rule `match:` supports header values, not method/path conditions. Excluding
+/// a header from routing alone does not protect quota identity.
 ///
 /// Respect mode preserves body bytes.
 /// The subsequent fail-closed model router owns catalog validation (unknown = 404).
@@ -190,6 +207,9 @@ impl ModelSelectionFilter {
         let cfg: ModelSelectionConfig = parse_filter_config("model_selection", config)?;
         let header =
             praxis_ai_apis::promotion::parse_dedicated_promotion_header("model_selection", "header", &cfg.header, &[])?;
+        if header == http::header::CONTENT_ENCODING || praxis_core::reserved_headers::is_reserved(header.as_str()) {
+            return Err("model_selection: 'header' cannot be Content-Encoding or a reserved name".into());
+        }
         Ok(Box::new(Self {
             mode: cfg.mode,
             header,
@@ -333,7 +353,11 @@ impl HttpFilter for ModelSelectionFilter {
             Ok(model) => model,
             Err(rejection) => return Ok(FilterAction::Reject(rejection)),
         };
-        replace_model(body, &model, request.is_empty())?;
+        let object_is_empty = request.is_empty();
+        drop(request);
+        if original.as_deref() != Some(model.as_str()) {
+            replace_model(body, &model, object_is_empty)?;
+        }
         self.publish(ctx, model, original)?;
         Ok(FilterAction::Continue)
     }
