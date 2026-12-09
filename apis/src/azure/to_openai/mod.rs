@@ -175,7 +175,7 @@ impl HttpFilter for ChatCompletionsToAzureaiChatCompletionsFilter {
         let translation = ResponseTranslation::for_response(ctx, self.config.max_body_bytes);
 
         if matches!(translation, ResponseTranslation::Error(_)) {
-            normalize_event_stream_error_content_type(ctx);
+            normalize_error_content_type(ctx);
         }
         if !matches!(translation, ResponseTranslation::Sse(_)) {
             ctx.set_response_body_mode(BodyMode::StreamBuffer {
@@ -271,15 +271,24 @@ fn remove_stale_content_length(ctx: &mut HttpFilterContext<'_>) {
     }
 }
 
-/// Correct an erroneous event-stream content type before error body normalization.
-fn normalize_event_stream_error_content_type(ctx: &mut HttpFilterContext<'_>) {
+/// Correct the response content type before the error body is rebuilt.
+///
+/// The rebuilt envelope is JSON regardless of what Azure sent, so any
+/// non-JSON content type — Azure's erroneous `text/event-stream` or an
+/// HTML error page — is replaced with `application/json`.
+fn normalize_error_content_type(ctx: &mut HttpFilterContext<'_>) {
     if let Some(response) = &mut ctx.response_header {
-        let is_event_stream = response
+        let is_json = response
             .headers
             .get(http::header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
-            .is_some_and(crate::is_event_stream_content_type);
-        if is_event_stream {
+            .is_some_and(|value| {
+                value
+                    .split(';')
+                    .next()
+                    .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"))
+            });
+        if !is_json {
             response.headers.insert(
                 http::header::CONTENT_TYPE,
                 http::HeaderValue::from_static("application/json"),

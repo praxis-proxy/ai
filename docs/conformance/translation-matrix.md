@@ -71,7 +71,7 @@ surface section. These facts change what a cell means in a given deployment.
 | Logprobs | `rejected` | `lossy` | `translated` | `passthrough` | `rejected` |
 | Server-side state continuation | `n/a` | [`gap`](#known-gaps) | `n/a` | `n/a` | `n/a` |
 | Unsupported operations on a supported path | `n/a` | [`gap`](#known-gaps) | `n/a` | `n/a` | `n/a` |
-| Error envelope matches the client dialect | `lossy` | `lossy` | `translated` | `translated` | `translated` |
+| Error envelope matches the client dialect | `lossy` | `lossy` | `lossy` | `lossy` | `translated` |
 | Oversized request body | [`gap`](#known-gaps) | [`gap`](#known-gaps) | [`gap`](#known-gaps) | [`gap`](#known-gaps) | [`gap`](#known-gaps) |
 
 ## Known gaps
@@ -212,7 +212,7 @@ defects, not support levels.
 | Logprobs | `translated` |  | `apis/src/vertex/gemini/response.rs:549-584` |
 | Server-side state continuation | `n/a` |  |  |
 | Unsupported operations on a supported path | `n/a` |  |  |
-| Error envelope matches the client dialect | `translated` | Rebuilt through the shared OpenAI error envelope: param is present and null, type and code come from the shared HTTP-status table, and the upstream message is preserved verbatim. | `apis/src/vertex/wire.rs:79-89; apis/src/openai/error_envelope.rs:31-83` |
+| Error envelope matches the client dialect | `lossy` | Rebuilt through the shared OpenAI error envelope: param is present and null, type and code come from the shared HTTP-status table, and the upstream message is preserved verbatim. Upstream provider codes and other error fields are discarded. | `apis/src/vertex/wire.rs:79-89; apis/src/openai/error_envelope.rs:31-83` |
 | Oversized request body | `gap` | See the shared oversized-body gap below. | `praxis-proxy-protocol-0.8.0/src/http/body_limit.rs:28-49; praxis-proxy-protocol-0.8.0/src/http/pingora/handler/request_body_filter.rs:169-213` |
 
 ### OpenAI Chat Completions to Azure AI Chat Completions
@@ -247,7 +247,7 @@ defects, not support levels.
 | Logprobs | `passthrough` |  | `apis/src/azure/to_openai/request.rs:19-26` |
 | Server-side state continuation | `n/a` |  |  |
 | Unsupported operations on a supported path | `n/a` |  |  |
-| Error envelope matches the client dialect | `translated` | Unconditionally rebuilt through the shared OpenAI error envelope: Azure-native codes and innererror disappear by construction and the upstream message is preserved verbatim. | `apis/src/azure/wire.rs:21-34; apis/src/azure/to_openai/mod.rs:297-305; apis/src/openai/error_envelope.rs:31-83` |
+| Error envelope matches the client dialect | `lossy` | Unconditionally rebuilt through the shared OpenAI error envelope: Azure-native codes and innererror disappear by construction and the upstream message is preserved verbatim. | `apis/src/azure/wire.rs:21-34; apis/src/azure/to_openai/mod.rs:297-305; apis/src/openai/error_envelope.rs:31-83` |
 | Oversized request body | `gap` | See the shared oversized-body gap below. | `praxis-proxy-protocol-0.8.0/src/http/body_limit.rs:28-49; praxis-proxy-protocol-0.8.0/src/http/pingora/handler/request_body_filter.rs:169-213` |
 
 ### OpenAI Chat Completions to AWS Bedrock Converse
@@ -283,7 +283,7 @@ defects, not support levels.
 | Logprobs | `rejected` |  | `apis/src/bedrock/converse/request.rs:215` |
 | Server-side state continuation | `n/a` |  |  |
 | Unsupported operations on a supported path | `n/a` |  |  |
-| Error envelope matches the client dialect | `translated` | Rebuilt through the one shared OpenAI error envelope with param present and null (issue #1752); the finite, SSE error, and 400 rejection paths share one member set and status table. | `apis/src/bedrock/wire.rs:60-73; apis/src/bedrock/converse/mod.rs:521-540; apis/src/openai/error_envelope.rs:31-83` |
+| Error envelope matches the client dialect | `translated` | Rebuilt through the one shared OpenAI error envelope with param present and null (issue #1752); the finite and 400 rejection paths use the shared status table, and the SSE error and exception frames carry their own codes inside the same member set. | `apis/src/bedrock/wire.rs:60-73; apis/src/bedrock/converse/mod.rs:521-540; apis/src/bedrock/converse/response.rs:648-677; apis/src/openai/error_envelope.rs:31-83` |
 | Oversized request body | `gap` | See the shared oversized-body gap below. | `praxis-proxy-protocol-0.8.0/src/http/body_limit.rs:28-49; praxis-proxy-protocol-0.8.0/src/http/pingora/handler/request_body_filter.rs:169-213` |
 
 ## Native surfaces

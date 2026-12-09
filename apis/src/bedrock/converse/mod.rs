@@ -1232,5 +1232,16 @@ mod tests {
             1,
             "nothing may follow the exception frame"
         );
+
+        // The exception frame's error member carries the shared member set.
+        let payload = text.strip_prefix("data: ").unwrap().trim();
+        let chunk: Value = serde_json::from_str(payload).unwrap();
+        let members = chunk["error"].as_object().unwrap();
+        let mut keys: Vec<_> = members.keys().collect();
+        keys.sort();
+        assert_eq!(keys, ["code", "message", "param", "type"]);
+        assert!(chunk["error"]["param"].is_null());
+        assert_eq!(chunk["error"]["type"], "server_error");
+        assert_eq!(chunk["error"]["code"], "throttlingException");
     }
 }

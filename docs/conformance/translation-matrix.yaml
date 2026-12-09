@@ -711,11 +711,12 @@ surfaces:
       unsupported-operations:
         status: n-a
       error-envelope:
-        status: translated
+        status: translated-lossy
         note: >-
           Rebuilt through the shared OpenAI error envelope: param is present
           and null, type and code come from the shared HTTP-status table, and
-          the upstream message is preserved verbatim.
+          the upstream message is preserved verbatim. Upstream provider codes
+          and other error fields are discarded.
         evidence: apis/src/vertex/wire.rs:79-89; apis/src/openai/error_envelope.rs:31-83
       oversized-body:
         status: dropped
@@ -780,7 +781,7 @@ surfaces:
       state-continuation: {status: n-a}
       unsupported-operations: {status: n-a}
       error-envelope:
-        status: translated
+        status: translated-lossy
         note: >-
           Unconditionally rebuilt through the shared OpenAI error envelope:
           Azure-native codes and innererror disappear by construction and the
@@ -939,9 +940,10 @@ surfaces:
         status: translated
         note: >-
           Rebuilt through the one shared OpenAI error envelope with param
-          present and null (issue #1752); the finite, SSE error, and 400
-          rejection paths share one member set and status table.
-        evidence: apis/src/bedrock/wire.rs:60-73; apis/src/bedrock/converse/mod.rs:521-540; apis/src/openai/error_envelope.rs:31-83
+          present and null (issue #1752); the finite and 400 rejection paths
+          use the shared status table, and the SSE error and exception frames
+          carry their own codes inside the same member set.
+        evidence: apis/src/bedrock/wire.rs:60-73; apis/src/bedrock/converse/mod.rs:521-540; apis/src/bedrock/converse/response.rs:648-677; apis/src/openai/error_envelope.rs:31-83
       oversized-body:
         status: dropped
         note: See the shared oversized-body gap below.

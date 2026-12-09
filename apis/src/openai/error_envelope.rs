@@ -15,7 +15,7 @@
 //! offending-parameter name from an upstream failure.
 
 use http::StatusCode;
-use serde_json::Value;
+use serde::Serialize;
 
 /// Hardcoded envelope used if serialization ever fails.
 ///
@@ -24,19 +24,41 @@ use serde_json::Value;
 const FALLBACK_BODY: &[u8] =
     br#"{"error":{"message":"internal error","type":"server_error","param":null,"code":"internal_error"}}"#;
 
+/// The shared error envelope, borrowing its fields so serialization makes no
+/// intermediate copies of the message or codes.
+#[derive(Serialize)]
+struct Envelope<'a> {
+    /// The single member: the error object.
+    error: Body<'a>,
+}
+
+/// The error member set required by the pinned Chat Completions contract.
+#[derive(Serialize)]
+struct Body<'a> {
+    /// Human-readable error message.
+    message: &'a str,
+    /// OpenAI error category.
+    #[serde(rename = "type")]
+    error_type: &'a str,
+    /// Request parameter implicated in the error; no translator derives one.
+    param: Option<&'a str>,
+    /// Machine-readable error code.
+    code: &'a str,
+}
+
 /// Serialize the one OpenAI Chat Completions error envelope.
 ///
 /// The member set is exactly `{message, type, param, code}`; `param` is always
 /// null. Falls back to a hardcoded valid body if serialization ever fails.
 pub(crate) fn build_error_body(message: &str, error_type: &str, code: &str) -> Vec<u8> {
-    serde_json::to_vec(&serde_json::json!({
-        "error": {
-            "message": message,
-            "type": error_type,
-            "param": Value::Null,
-            "code": code,
-        }
-    }))
+    serde_json::to_vec(&Envelope {
+        error: Body {
+            message,
+            error_type,
+            param: None,
+            code,
+        },
+    })
     .unwrap_or_else(|_| FALLBACK_BODY.to_vec())
 }
 
@@ -89,6 +111,7 @@ pub(crate) fn error_mapping_for_status(status: StatusCode) -> (&'static str, &'s
 #[expect(clippy::unwrap_used, clippy::indexing_slicing, reason = "tests")]
 mod tests {
     use super::*;
+    use serde_json::Value;
 
     #[test]
     fn member_set_is_exactly_message_type_param_code() {

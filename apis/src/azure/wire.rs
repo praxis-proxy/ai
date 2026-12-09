@@ -19,19 +19,18 @@ use crate::openai::error_envelope::{build_error_body, error_mapping_for_status};
 /// Azure-native codes and `innererror` disappear by construction. A
 /// status-derived message replaces an absent or non-string upstream message.
 pub(crate) fn normalize_error_response(body: &[u8], status: http::StatusCode) -> Vec<u8> {
-    let message = serde_json::from_slice::<serde_json::Value>(body)
-        .ok()
-        .and_then(|value| {
-            value
-                .pointer("/error/message")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned)
-        })
+    // The parsed value stays in scope so the message is borrowed, not copied.
+    let parsed = serde_json::from_slice::<serde_json::Value>(body).ok();
+    let fallback = format!("Azure returned HTTP {status}");
+    let message = parsed
+        .as_ref()
+        .and_then(|value| value.pointer("/error/message"))
+        .and_then(serde_json::Value::as_str)
         .filter(|message| !message.is_empty())
-        .unwrap_or_else(|| format!("Azure returned HTTP {status}"));
+        .unwrap_or(fallback.as_str());
 
     let (error_type, code) = error_mapping_for_status(status);
-    build_error_body(&message, error_type, code)
+    build_error_body(message, error_type, code)
 }
 
 #[cfg(test)]
