@@ -360,6 +360,7 @@ jobs:
         if: matrix.validation == 'embeddings'
         env:
           PRAXIS_LIVE_VLLM_EMBEDDINGS: "1"
+          EMBEDDING_MODEL: ${{ matrix.model }}
         run: uv run --script tests/integration/sdk/openai/test_vllm_embeddings_live.py
 
       - name: vLLM container logs

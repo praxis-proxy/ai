@@ -67,6 +67,7 @@ jobs:
       - name: Qualify embeddings through Praxis
         env:
           PRAXIS_LIVE_VLLM_EMBEDDINGS: "1"
+          EMBEDDING_MODEL: ${{ steps.vllm_image.outputs.model }}
         run: |
           target/debug/praxis-ai -c tests/integration/fixtures/vllm/embeddings-live.yaml >"$RUNNER_TEMP/embeddings-praxis.log" 2>&1 &
           gateway_pid=$!
