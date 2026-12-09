@@ -700,21 +700,35 @@ def render_live(report, lines):
         lines.append("")
 
 
-Capability = namedtuple("Capability", "label assertion native translated proof")
+# `scenarios` names the acceptance case for each route, in route order; `None`
+# means the route has no scenario for the capability. The tuple is parallel to
+# `routes`, so a harness with a third route (or a pass-through lane) declares
+# three entries instead of pretending its routes are `native` and `translated`.
+Capability = namedtuple("Capability", "label assertion scenarios proof")
 # One client's capability table: release report heading, acceptance suite, routes,
 # required setup fields, and the format of one tested-setup line.
 Harness = namedtuple("Harness", "heading suite routes capabilities setup_fields list_fields setup")
 
+
+def scenario_columns(item, harness):
+    """Return the capability's per-route scenarios, failing on a route mismatch."""
+    if len(item.scenarios) != len(harness.routes):
+        raise ValueError(
+            f"capability {item.label!r} declares {len(item.scenarios)} scenarios for "
+            f"{len(harness.routes)} routes"
+        )
+    return item.scenarios
+
 CODEX = Harness(
     "Codex CLI capabilities", "codex_acceptance", ("Native Responses", "Responses → Chat Completions"),
     (
-        Capability("Apply a file patch", "verified file edit", "codex_native", "codex_translated",
+        Capability("Apply a file patch", "verified file edit", ("codex_native", "codex_translated"),
                    "Codex applies the patch, returns tool output through Praxis, and writes the exact expected file."),
-        Capability("Cite a live web search", "cited live search source", "codex_native_search", "codex_translated_search",
+        Capability("Cite a live web search", "cited live search source", ("codex_native_search", "codex_translated_search"),
                    "Codex completes a turn citing an exact source URL from a successful Tavily search through Praxis."),
-        Capability("Compact a session", "client compaction observed", "codex_compaction", None,
+        Capability("Compact a session", "client compaction observed", ("codex_compaction", None),
                    "Codex sends a summarization request and resumes with compacted history."),
-        Capability("Finish a task after compaction", "post-compaction task completion", "codex_compaction", None,
+        Capability("Finish a task after compaction", "post-compaction task completion", ("codex_compaction", None),
                    "Codex finishes the task and verifies the resulting file."),
     ),
     ("client_version", "client_model", "served_model", "checkpoint", "transport", "sandbox", "web_search", "example"),
@@ -728,21 +742,21 @@ CLAUDE = Harness(
     "Claude Code capabilities", "claude_acceptance", ("Native Messages", "Messages → Chat Completions"),
     (
         Capability("Complete the coding task in acceptEdits mode", "verified coding task",
-                   "claude_native_edits", "claude_translated_edits",
+                   ("claude_native_edits", "claude_translated_edits"),
                    "Claude Code reads the input, writes the expected file, and passes the verifier through Praxis."),
         Capability("Complete the coding task in auto mode", "verified coding task",
-                   "claude_native_auto", "claude_translated_auto",
+                   ("claude_native_auto", "claude_translated_auto"),
                    "The same task completes with no preapproved tools after client-side auto-mode classification."),
-        Capability("Finish read-only planning", "converged plan without reasoning leakage", "claude_planning", None,
+        Capability("Finish read-only planning", "converged plan without reasoning leakage", ("claude_planning", None),
                    "Claude Code returns a plan within its turn budget without reasoning-channel text."),
-        Capability("Trigger client self-compaction", "client compaction observed", "claude_compaction", None,
+        Capability("Trigger client self-compaction", "client compaction observed", ("claude_compaction", None),
                    "Claude Code emits its auto-compaction boundary after a marker read through Praxis."),
-        Capability("Make a tool call after compaction", "post-compaction tool call", "claude_compaction", None,
+        Capability("Make a tool call after compaction", "post-compaction tool call", ("claude_compaction", None),
                    "Claude Code requests a tool through Praxis after the compaction boundary."),
-        Capability("Complete the task after compaction", "post-compaction task completion", "claude_compaction", None,
+        Capability("Complete the task after compaction", "post-compaction task completion", ("claude_compaction", None),
                    "Claude Code writes the pre-compaction marker into the expected file and passes the verifier."),
         Capability("Resolve built-in WebSearch and deliver a usable final answer", "server-side web search answer",
-                   None, "claude_web_search",
+                   (None, "claude_web_search"),
                    "Praxis resolves WebSearch through Tavily without a client tool call, and Claude Code answers."),
     ),
     ("client_version", "client_model", "served_model", "checkpoint", "tool_parser", "reasoning_parser",
@@ -757,7 +771,7 @@ CLAUDE = Harness(
 def harness_inventory(harness):
     return table(("Capability", *harness.routes, "What the test verifies"),
                  [(item.label, *("Release report" if scenario else "Outside test scope"
-                                 for scenario in (item.native, item.translated)), item.proof)
+                                 for scenario in scenario_columns(item, harness)), item.proof)
                   for item in harness.capabilities])
 
 
@@ -800,14 +814,16 @@ def render_harness_capabilities(harness, report, lines):
         return "**Verified**" if status == "passed" else "Unverified"
 
     lines += [f"### {harness.heading}", ""]
-    lines += table(("Capability", *harness.routes),
-                   [(item.label, outcome(item.native, item.assertion), outcome(item.translated, item.assertion))
-                    for item in harness.capabilities])
+    rows = []
+    for item in harness.capabilities:
+        scenarios = scenario_columns(item, harness)
+        rows.append((item.label, *(outcome(scenario, item.assertion) for scenario in scenarios)))
+    lines += table(("Capability", *harness.routes), rows)
     lines += ["", "**Unverified** means the release evidence does not establish the capability.",
               "**Outside test scope** means this route has no scenario for the capability.", ""]
     setups = {}
     for item in harness.capabilities:
-        for route, scenario in zip(harness.routes, (item.native, item.translated)):
+        for route, scenario in zip(harness.routes, scenario_columns(item, harness)):
             evidence = evidence_by_scenario.get(scenario)
             if evidence and scenario not in setups:
                 filters = " → ".join(f"`{name}`" for name in evidence.get("gateway_filters") or [])

@@ -80,8 +80,8 @@ use serde_json::Value;
 use super::{
     harness::CLAUDE_CODE_PINNED_VERSION,
     live_vllm::{
-        self, BACKEND_TOKEN_ENV, LISTEN_ADDRESS_ENV, VLLM_BASE_URL_ENV, VLLM_MODEL_ENV, authority_of, env_is_truthy,
-        resolve_ip_binary,
+        self, BACKEND_TOKEN_ENV, LISTEN_ADDRESS_ENV, VLLM_BASE_URL_ENV, VLLM_MODEL_ENV, acceptance_filter_chain,
+        authority_of, env_is_truthy, resolve_ip_binary,
     },
 };
 
@@ -356,7 +356,7 @@ fn gateway_filters_list_each_tested_route_in_execution_order() {
     fn filters(example: &str) -> Vec<String> {
         let path = example_config_path(example);
         let yaml = std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("read {path}: {error}"));
-        gateway_filters(&Config::from_yaml(&yaml).unwrap_or_else(|error| panic!("parse {example}: {error}")))
+        acceptance_filter_chain(&Config::from_yaml(&yaml).unwrap_or_else(|error| panic!("parse {example}: {error}")))
     }
     assert_eq!(
         filters(NATIVE_ROUTE.example),
@@ -386,6 +386,58 @@ fn gateway_filters_list_each_tested_route_in_execution_order() {
         web_search.get(router + 1).map(String::as_str),
         Some("anthropic_web_search"),
         "filters inside the router step must follow the router"
+    );
+}
+
+/// The capability writer is the contract between this harness and the Python
+/// qualification capture, which is hand-fixtured in the Python tests. Pin the
+/// JSON shape here so the two sides cannot drift without a test failing.
+#[test]
+fn capability_writer_persists_the_evidence_contract() {
+    let live = LiveConfig {
+        claude_bin: OsString::from("claude"),
+        vllm_authority: "127.0.0.1:8000".to_owned(),
+        model: "qwen3-8b".to_owned(),
+        listen_address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        netns: None,
+    };
+    let filters = vec!["basic_auth".to_owned(), "iterative_request_router".to_owned()];
+    let outcomes = [
+        ("verified coding task", "passed"),
+        ("post-compaction tool call", "unverified"),
+    ];
+    let directory = tempfile::tempdir().expect("temporary evidence directory should be created");
+    let path = directory.path().join("evidence.json");
+
+    write_claude_capabilities(
+        &path,
+        &capability_evidence(
+            &live,
+            "anthropic/messages-native-vllm.yaml",
+            PermissionScenario::AcceptEdits,
+            &filters,
+            &outcomes,
+        ),
+    )
+    .expect("capability evidence should be written");
+
+    let evidence: Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).expect("capability evidence should be readable"))
+            .expect("capability evidence should be valid JSON");
+    assert_eq!(evidence["example"], "anthropic/messages-native-vllm.yaml");
+    assert_eq!(evidence["client_version"], CLAUDE_CODE_PINNED_VERSION);
+    assert_eq!(evidence["client_model"], "qwen3-8b");
+    assert_eq!(evidence["permission_mode"], PermissionScenario::AcceptEdits.cli_value());
+    assert_eq!(
+        evidence["gateway_filters"],
+        serde_json::json!(["basic_auth", "iterative_request_router"])
+    );
+    assert_eq!(
+        evidence["outcomes"],
+        serde_json::json!([
+            ["verified coding task", "passed"],
+            ["post-compaction tool call", "unverified"]
+        ])
     );
 }
 
@@ -1211,33 +1263,10 @@ fn start_isolated_proxy(
     let mut filters = Vec::new();
     let (proxy, admin_address) = live_vllm::start_isolated_proxy(live.netns.as_deref(), |proxy_port| {
         let config = build_config(live, proxy_port);
-        filters = gateway_filters(&config);
+        filters = acceptance_filter_chain(&config);
         config
     });
     (proxy, admin_address, filters)
-}
-
-/// List filter names in execution order, including filters inside iterative
-/// router steps. Never serialize filter options: they carry live credentials.
-fn gateway_filters(config: &Config) -> Vec<String> {
-    let mut names = Vec::new();
-    for chain in &config.filter_chains {
-        for filter in &chain.filters {
-            names.push(filter.filter_type.clone());
-            let steps = filter.config.get("steps").and_then(|steps| steps.as_sequence());
-            for step in steps.into_iter().flatten() {
-                let inner = step.get("filters").and_then(|filters| filters.as_sequence());
-                names.extend(
-                    inner
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|filter| filter.get("filter").and_then(|name| name.as_str()))
-                        .map(str::to_owned),
-                );
-            }
-        }
-    }
-    names
 }
 
 /// Persist only assertions this invocation reached, with its client and gateway
@@ -1252,17 +1281,35 @@ fn record_claude_capabilities(
     let Some(path) = std::env::var_os(EVIDENCE_ENV) else {
         return;
     };
-    let evidence = serde_json::json!({
+    let evidence = capability_evidence(live, example, permission_scenario, filters, outcomes);
+    if let Err(error) = write_claude_capabilities(Path::new(&path), &evidence) {
+        eprintln!("Could not write Claude Code capability evidence: {error}");
+    }
+}
+
+/// Build the capability evidence. Separated from I/O so a unit test can pin
+/// the JSON contract the qualification capture and report consume.
+fn capability_evidence(
+    live: &LiveConfig,
+    example: &str,
+    permission_scenario: PermissionScenario,
+    filters: &[String],
+    outcomes: &[(&str, &str)],
+) -> Value {
+    serde_json::json!({
         "example": example,
         "client_version": CLAUDE_CODE_PINNED_VERSION,
         "client_model": live.model,
         "permission_mode": permission_scenario.cli_value(),
         "gateway_filters": filters,
         "outcomes": outcomes,
-    });
-    if let Err(error) = std::fs::write(path, evidence.to_string()) {
-        eprintln!("Could not write Claude Code capability evidence: {error}");
-    }
+    })
+}
+
+/// Persist the capability evidence at `path`. Never include filter options:
+/// they carry live credentials.
+fn write_claude_capabilities(path: &Path, evidence: &Value) -> std::io::Result<()> {
+    std::fs::write(path, evidence.to_string())
 }
 
 /// Asserts the pinned client exited on its own rather than being reaped.

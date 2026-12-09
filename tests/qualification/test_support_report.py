@@ -509,6 +509,25 @@ class SupportReportTest(unittest.TestCase):
             self.assertEqual(pins[0]["client"], "Codex")
             self.assertEqual(pins[0]["version"], "0.144.1")
 
+    def test_capability_scenarios_must_match_the_route_count(self):
+        # A third route without a third scenario entry would silently render a
+        # short row, so the mismatch fails loudly instead.
+        broken = support.Harness("Broken capabilities", "codex_acceptance",
+                                 ("Native Responses", "Responses → Chat Completions", "Pass-through"),
+                                 (support.Capability("Only two scenarios", "asserted",
+                                                     ("codex_native", "codex_translated"), "proof"),),
+                                 (), (), "{example}")
+        with self.assertRaises(ValueError):
+            support.render_harness_capabilities(broken, {"live_validation": {}}, [])
+        with self.assertRaises(ValueError):
+            support.harness_inventory(broken)
+
+    def test_scenarios_are_parallel_to_routes_for_every_declared_harness(self):
+        for harness in (support.CODEX, support.CLAUDE):
+            for item in harness.capabilities:
+                self.assertEqual(len(item.scenarios), len(harness.routes),
+                                 f"{harness.heading}: {item.label}")
+
 
 if __name__ == "__main__":
     unittest.main()
