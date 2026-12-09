@@ -333,10 +333,19 @@ class _ChunkedResponsesBackend(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):  # noqa: N802 - BaseHTTPRequestHandler API
         content_length = int(self.headers.get("Content-Length", "0"))
-        self.rfile.read(content_length)
+        request = json.loads(self.rfile.read(content_length) or b"{}")
+        response_body = self.response_body
+        if self.path == "/v1/responses/resp_sdk_chunked/cancel":
+            response_body = json.dumps(
+                dict(json.loads(response_body), status="cancelled", background=True)
+            ).encode()
+        elif request.get("background"):
+            response_body = json.dumps(
+                dict(json.loads(response_body), status="queued", background=True)
+            ).encode()
 
-        split_at = len(self.response_body) // 2
-        chunks = (self.response_body[:split_at], self.response_body[split_at:])
+        split_at = len(response_body) // 2
+        chunks = (response_body[:split_at], response_body[split_at:])
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Transfer-Encoding", "chunked")
@@ -558,7 +567,10 @@ def _write_chunked_response_config(port: int, backend_port: int, db_path: str) -
                     {
                         "filter": "router",
                         "routes": [
-                            {"path": "/v1/responses", "cluster": "responses-backend"}
+                            {
+                                "path_prefix": "/v1/responses",
+                                "cluster": "responses-backend",
+                            }
                         ],
                     },
                     {
@@ -1082,6 +1094,18 @@ def chunked_response_store():
             backend.shutdown()
             backend.server_close()
             backend_thread.join(timeout=5)
+
+
+def test_provider_owned_cancel_reaches_backend(chunked_response_store):
+    client, _, _ = chunked_response_store
+    response = client.responses.create(
+        model="gpt-4.1", input="hello", background=True, store=True
+    )
+    assert response.status == "queued"
+
+    cancelled = client.responses.cancel(response.id)
+    assert cancelled.id == response.id
+    assert cancelled.status == "cancelled"
 
 
 @pytest.fixture

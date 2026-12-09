@@ -233,12 +233,9 @@ impl ResponseStoreFilter {
     /// route's documented empty POST body reaches the handler. Returns `None`
     /// for every other request.
     ///
-    /// This is the **store half** of the cancel contract: it transitions a
-    /// locally persisted gateway-managed record. Provider-owned background
-    /// records (forwarded creates where the provider returned `queued`) are
-    /// rejected — the proxy cannot stop the provider's job. When the
-    /// gateway-owned runtime half lands, it must use a status-guarded write
-    /// to avoid overwriting `cancelled`.
+    /// Gateway-managed records are cancelled through the store. A provider-owned
+    /// background record continues through the configured upstream pipeline after
+    /// the owner-scoped lookup succeeds.
     async fn try_handle_cancel(&self, ctx: &HttpFilterContext<'_>) -> Result<Option<FilterAction>, FilterError> {
         if ctx.request.method != http::Method::POST {
             return Ok(None);
@@ -871,6 +868,12 @@ async fn try_cancel_once(store: &OwnerScopedResponseStore, id: &str) -> Option<F
         Err(action) => return Some(action),
     };
 
+    // The owner-scoped lookup above must succeed before the configured
+    // upstream pipeline can receive a provider-owned cancel.
+    if is_background_record(&record.response_object) && is_provider_owned_record(&record.response_object) {
+        return Some(FilterAction::Continue);
+    }
+
     let Some(status) = record
         .response_object
         .get("status")
@@ -884,7 +887,7 @@ async fn try_cancel_once(store: &OwnerScopedResponseStore, id: &str) -> Option<F
     dispatch_cancel(store, id, &status, record).await
 }
 
-/// Route a cancel to the appropriate handler based on record status and provenance.
+/// Dispatch a local cancel based on record status and background eligibility.
 async fn dispatch_cancel(
     store: &OwnerScopedResponseStore,
     id: &str,
@@ -892,10 +895,6 @@ async fn dispatch_cancel(
     record: ResponseRecord,
 ) -> Option<FilterAction> {
     match (status, is_background_record(&record.response_object)) {
-        ("queued" | "in_progress", true) if is_provider_owned_record(&record.response_object) => {
-            debug!(id, "cancel rejected for a provider-owned background response");
-            Some(FilterAction::Reject(cancel_provider_owned_rejection(id)))
-        },
         ("queued" | "in_progress", true) => try_claim_cancelled(store, id, record).await,
         ("cancelled", _) => {
             debug!(id, "cancel is idempotent for an already-cancelled response");
@@ -1008,19 +1007,6 @@ fn cancel_terminal_rejection(id: &str, status: &str) -> Rejection {
         400,
         "invalid_request_error",
         &format!("Cannot cancel a response with status of '{status}'. (response id: '{id}')"),
-    )
-}
-
-/// Build the 400 rejection for cancelling a provider-owned background response.
-fn cancel_provider_owned_rejection(id: &str) -> Rejection {
-    responses_error_rejection(
-        400,
-        "invalid_request_error",
-        &format!(
-            "Cannot cancel a provider-owned background response locally; \
-             ask your administrator to cancel the response at the provider. \
-             (response id: '{id}')"
-        ),
     )
 }
 

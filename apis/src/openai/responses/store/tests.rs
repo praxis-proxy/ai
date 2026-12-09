@@ -5181,14 +5181,19 @@ async fn init_store_and_seed_owner_object(id: &str, owner: crate::StateOwner, st
 }
 
 /// Run one `POST /v1/responses/{id}/cancel` against `registry` and return the
-/// rejection. Cancels carry no body, so `on_request` decides the exchange.
-async fn run_cancel(registry: &ResponseStoreRegistry, id: &str) -> Rejection {
+/// filter action. Cancels carry no body, so `on_request` decides the exchange.
+async fn cancel_action(registry: &ResponseStoreRegistry, id: &str) -> FilterAction {
     let filter = make_filter();
     let req = crate::test_utils::make_request(http::Method::POST, &format!("/v1/responses/{id}/cancel"));
     let mut ctx = crate::test_utils::make_owned_filter_context(&req);
     ctx.extensions.insert(registry.clone());
 
-    expect_reject(filter.on_request(&mut ctx).await.unwrap())
+    filter.on_request(&mut ctx).await.unwrap()
+}
+
+/// Run a cancel that the store handles locally.
+async fn run_cancel(registry: &ResponseStoreRegistry, id: &str) -> Rejection {
+    expect_reject(cancel_action(registry, id).await)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5273,7 +5278,7 @@ async fn cancel_of_a_foreground_response_is_rejected_without_changing_the_record
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cancel_provider_owned_background_response_is_rejected() {
+async fn cancel_provider_owned_background_response_continues() {
     let (registry, store) = empty_registry().await;
     let owner = crate::test_utils::test_owner("default");
     let record = ResponseRecord {
@@ -5293,21 +5298,10 @@ async fn cancel_provider_owned_background_response_is_rejected() {
     };
     store.upsert_response(&record).await.expect("seed should succeed");
 
-    let rejection = run_cancel(&registry, "resp_provider").await;
-    assert_eq!(
-        rejection.status, 400,
-        "a provider-owned background response cannot be cancelled locally"
-    );
-
-    let body: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().expect("body should be present"))
-        .expect("body should be valid JSON");
-    assert!(
-        body["error"]["message"]
-            .as_str()
-            .is_some_and(|m| m.contains("provider-owned")),
-        "error message should explain the rejection, got: {}",
-        body["error"]["message"]
-    );
+    assert!(matches!(
+        cancel_action(&registry, "resp_provider").await,
+        FilterAction::Continue
+    ));
 
     let scoped = registry.get_scoped("default", &owner).expect("store should resolve");
     let reloaded = scoped
@@ -5317,12 +5311,12 @@ async fn cancel_provider_owned_background_response_is_rejected() {
         .expect("record should still exist");
     assert_eq!(
         reloaded.response_object["status"], "queued",
-        "a rejected provider-owned cancel must not modify the stored response"
+        "a forwarded provider-owned cancel must not modify the stored response"
     );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cancel_legacy_record_without_provenance_is_rejected() {
+async fn cancel_legacy_record_without_provenance_continues() {
     let (registry, store) = empty_registry().await;
     let owner = crate::test_utils::test_owner("default");
     let record = ResponseRecord {
@@ -5341,11 +5335,10 @@ async fn cancel_legacy_record_without_provenance_is_rejected() {
     };
     store.upsert_response(&record).await.expect("seed should succeed");
 
-    let rejection = run_cancel(&registry, "resp_legacy").await;
-    assert_eq!(
-        rejection.status, 400,
-        "a legacy record without provenance should be treated as provider-owned"
-    );
+    assert!(matches!(
+        cancel_action(&registry, "resp_legacy").await,
+        FilterAction::Continue
+    ));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
