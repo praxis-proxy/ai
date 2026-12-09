@@ -6496,6 +6496,8 @@ class TestResponsesToChatCompletionsVLLM:
         client, forwarded = reasoning_capture_client
         for output, expected in [
             ("plain result", "plain result"),
+            ([], ""),
+            ([{"type": "input_text", "text": "result", "prompt_cache_breakpoint": None}], "result"),
             (
                 [
                     {"type": "input_text", "text": "first "},
@@ -6528,7 +6530,64 @@ class TestResponsesToChatCompletionsVLLM:
                 "content": expected,
             }
 
-        assert len(forwarded) == 2
+        assert len(forwarded) == 4
+
+    @pytest.mark.parametrize("stream", [False, True], ids=["finite", "streaming"])
+    @pytest.mark.parametrize("call_id", ["call_1", None, "missing"])
+    @pytest.mark.parametrize("marked_parts", [(0,), (1,), (0, 1)])
+    def test_function_call_output_cache_breakpoints_survive_stored_continuation(
+        self, reasoning_capture_client, stream, call_id, marked_parts
+    ):
+        """Issue #2180: preserve the exact boundary through translation and rehydrate."""
+        client, forwarded = reasoning_capture_client
+        parts = [
+            {"type": "input_text", "text": "first "},
+            {"type": "input_text", "text": "result"},
+        ]
+        for index in marked_parts:
+            parts[index]["prompt_cache_breakpoint"] = {
+                "mode": "explicit", "ttl": "30m" if index == 0 else "12h",
+            }
+        output = {"type": "function_call_output", "output": parts}
+        history = []
+        if call_id != "missing":
+            output["call_id"] = call_id
+        if call_id == "call_1":
+            history.append({
+                "type": "function_call", "call_id": call_id,
+                "name": "lookup", "arguments": "{}",
+            })
+        history.append(output)
+        options = {"mode": "explicit", "ttl": "30m"}
+        fields = dict(
+            model=CHAT_TRANSLATION_MODEL, input=history, store=True,
+            extra_body={"prompt_cache_options": options},
+        )
+        if stream:
+            with client.responses.stream(**fields) as events:
+                list(events)
+                response = events.get_final_response()
+        else:
+            response = client.responses.create(**fields)
+        assert response.status == "completed"
+        continued = client.responses.create(
+            model=CHAT_TRANSLATION_MODEL, previous_response_id=response.id,
+            input="Continue.", store=False,
+            extra_body={"prompt_cache_options": options},
+        )
+        assert continued.status == "completed"
+        assert len(forwarded) == 2, "both inference rounds must reach the Chat backend"
+        expected = {
+            "role": "tool" if call_id == "call_1" else "user",
+            "content": [dict(part, type="text") for part in parts],
+        }
+        if call_id == "call_1":
+            expected["tool_call_id"] = call_id
+        for chat in forwarded:
+            assert chat["prompt_cache_options"] == options
+            assert expected in chat["messages"], (
+                "marked function results must retain each part and TTL, including stored history"
+            )
 
     def test_function_call_output_unsupported_shapes_stop_before_backend(
         self, reasoning_capture_client
@@ -6551,6 +6610,17 @@ class TestResponsesToChatCompletionsVLLM:
             ({"result": 42}, "must be a string or array of input_text parts"),
             (True, "must be a string or array of input_text parts"),
             (None, "must be a string or array of input_text parts"),
+            (
+                [{"type": "input_text", "text": 42,
+                  "prompt_cache_breakpoint": {"mode": "explicit"}}],
+                "input_text requires a string `text` field",
+            ),
+            (
+                [{"type": "input_text", "text": "marked prefix",
+                  "prompt_cache_breakpoint": {"mode": "explicit"}},
+                 {"type": "input_image", "image_url": "data:image/png;base64,AA=="}],
+                "input_image",
+            ),
         ]:
             with pytest.raises(BadRequestError) as exc_info:
                 client.responses.create(

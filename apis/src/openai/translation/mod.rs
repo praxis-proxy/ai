@@ -2083,6 +2083,85 @@ mod tests {
     }
 
     #[test]
+    fn function_call_output_cache_breakpoints_preserve_part_boundaries() {
+        for (first, last) in [(true, false), (false, true), (true, true)] {
+            let mut parts = vec![
+                json!({"type": "input_text", "text": "first "}),
+                json!({"type": "input_text", "text": "result"}),
+            ];
+            if first {
+                parts[0]["prompt_cache_breakpoint"] = json!({"mode": "explicit", "ttl": "30m"});
+            }
+            if last {
+                parts[1]["prompt_cache_breakpoint"] = json!({"mode": "explicit", "ttl": "12h"});
+            }
+            let input = vec![
+                json!({"type": "function_call", "call_id": "c1", "name": "f", "arguments": "{}"}),
+                json!({"type": "function_call_output", "call_id": "c1", "output": parts}),
+            ];
+            let request = json!({
+                "model": "m", "input": input,
+                "prompt_cache_options": {"mode": "explicit", "ttl": "30m"}
+            });
+            let expected: Vec<Value> = parts
+                .into_iter()
+                .map(|mut part| {
+                    part["type"] = json!("text");
+                    part
+                })
+                .collect();
+            for mapped in [map(&request), map_state(&request, &input, &[], &json!("auto"))] {
+                assert_eq!(
+                    mapped["messages"][1],
+                    json!({"role": "tool", "tool_call_id": "c1", "content": expected}),
+                    "both request and canonical-state translation must retain each marked boundary"
+                );
+                assert_eq!(mapped["prompt_cache_options"], request["prompt_cache_options"]);
+            }
+        }
+    }
+
+    #[test]
+    fn function_call_output_null_breakpoints_and_empty_parts_still_collapse() {
+        for (output, expected) in [
+            (json!([]), ""),
+            (
+                json!([
+                    {"type": "input_text", "text": "first ", "prompt_cache_breakpoint": null},
+                    {"type": "input_text", "text": "result"}
+                ]),
+                "first result",
+            ),
+        ] {
+            let mapped = map(&json!({
+                "input": [{"type": "function_call_output", "call_id": "c1", "output": output}]
+            }));
+            assert_eq!(mapped["messages"][0]["content"], expected);
+        }
+    }
+
+    #[test]
+    fn function_call_output_orphan_preserves_empty_marked_part() {
+        for call_id in [None, Some(Value::Null)] {
+            let mut item = json!({"type": "function_call_output", "output": [
+                {"type": "input_text", "text": "", "prompt_cache_breakpoint": {"mode": "explicit"}},
+                {"type": "input_text", "text": "result"}
+            ]});
+            if let Some(call_id) = call_id {
+                item["call_id"] = call_id;
+            }
+            let mapped = map(&json!({"input": [item]}));
+            assert_eq!(
+                mapped["messages"],
+                json!([{"role": "user", "content": [
+                    {"type": "text", "text": "", "prompt_cache_breakpoint": {"mode": "explicit"}},
+                    {"type": "text", "text": "result"}
+                ]}])
+            );
+        }
+    }
+
+    #[test]
     fn function_call_output_unsupported_shapes_fail_closed() {
         for output in [json!(42), json!({"result": 42}), json!(true), Value::Null] {
             let error = map_error(&json!({
@@ -2111,6 +2190,17 @@ mod tests {
             ),
             (json!([{"type": "output_text", "text": "result"}]), "output_text"),
             (json!([null]), "unknown"),
+            (
+                json!([{"type": "input_text", "text": 42, "prompt_cache_breakpoint": {"mode": "explicit"}}]),
+                "input_text requires a string `text` field",
+            ),
+            (
+                json!([
+                    {"type": "input_text", "text": "prefix", "prompt_cache_breakpoint": {"mode": "explicit"}},
+                    {"type": "input_image", "image_url": "data:image/png;base64,AA=="}
+                ]),
+                "input_image",
+            ),
         ] {
             let error = map_error(&json!({
                 "model": "m",

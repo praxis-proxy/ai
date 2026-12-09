@@ -1043,38 +1043,45 @@ fn append_tool_output(messages: &mut Vec<Value>, obj: &Map<String, Value>) -> Re
 }
 
 /// Chat tool messages carry text, so only Responses text output parts can be
-/// lowered. Join their text in order, as for text-only message content.
-fn convert_function_call_output(output: &Value) -> Result<String, TranslationError> {
+/// lowered. Unmarked text stays collapsed; marked parts retain their boundaries.
+fn convert_function_call_output(output: &Value) -> Result<Value, TranslationError> {
     match output {
         // The request history is borrowed; the owned Chat request keeps this text.
-        Value::String(text) => Ok(text.clone()),
+        Value::String(_) => Ok(output.clone()),
         Value::Array(parts) => {
+            let preserve_parts = parts.iter().any(|part| {
+                part.get("prompt_cache_breakpoint")
+                    .is_some_and(|breakpoint| !breakpoint.is_null())
+            });
             let mut content = String::new();
             for part in parts {
-                match part.get("type").and_then(Value::as_str) {
-                    Some("input_text") => {
-                        let text = part.get("text").and_then(Value::as_str).ok_or_else(|| {
-                            TranslationError::UnsupportedFunctionCallOutputPart(
-                                "input_text requires a string `text` field".to_owned(),
-                            )
-                        })?;
-                        content.push_str(text);
-                    },
-                    Some(part_type) => {
-                        return Err(TranslationError::UnsupportedFunctionCallOutputPart(
-                            part_type.to_owned(),
-                        ));
-                    },
-                    None => {
-                        return Err(TranslationError::UnsupportedFunctionCallOutputPart(
-                            "unknown".to_owned(),
-                        ));
-                    },
+                let text = function_output_text(part)?;
+                if !preserve_parts {
+                    content.push_str(text);
                 }
             }
-            Ok(content)
+            if preserve_parts {
+                // Validate the tool-only subset above before reusing the broader
+                // message converter. A string cannot retain these boundaries.
+                convert_input_content_parts(parts)
+            } else {
+                Ok(Value::String(content))
+            }
         },
         _ => Err(TranslationError::InvalidFunctionCallOutput),
+    }
+}
+
+
+/// Validate the text-only subset supported for Responses function results.
+fn function_output_text(part: &Value) -> Result<&str, TranslationError> {
+    match part.get("type").and_then(Value::as_str) {
+        Some("input_text") => part.get("text").and_then(Value::as_str).ok_or_else(|| {
+            TranslationError::UnsupportedFunctionCallOutputPart("input_text requires a string `text` field".to_owned())
+        }),
+        part_type => Err(TranslationError::UnsupportedFunctionCallOutputPart(
+            part_type.unwrap_or("unknown").to_owned(),
+        )),
     }
 }
 
