@@ -16,7 +16,10 @@
 #    `X-Policy-Elicitation-Id: <elicitation_id>`: while the approver has not
 #    answered it gets `-32120` again; after a denial it gets an error and the
 #    call never reaches the server; after an approval the call runs once.
-#    An approval is spent by the call it admits.
+#    The approval's `scope` (`args.instances <= 3`) is checked against the
+#    retried call's arguments, so a retry that asks for more instances is
+#    refused. Any retry that redeems an approved request spends it, whether
+#    the call is admitted or refused by `scope`.
 # 3. `mcp-broker` answers `initialize` and `tools/list`, opens the backend
 #    session on the first admitted `tools/call`, and forwards the call.
 #

@@ -48,6 +48,9 @@ const ELICITATION_HEADER: &str = "X-Policy-Elicitation-Id";
 /// Subject of the caller that asks for the sensitive tool.
 const CALLER: &str = "alice";
 
+/// Arguments within the approval scope (`args.instances <= 3`).
+const IN_SCOPE: &str = r#"{"service":"billing","instances":2}"#;
+
 // -----------------------------------------------------------------------------
 // Tests
 // -----------------------------------------------------------------------------
@@ -81,6 +84,7 @@ fn approved_call_runs_once_on_retry_in_the_same_session() {
         Caller {
             subject: "mallory",
             session: &session,
+            arguments: IN_SCOPE,
         },
         4,
         SENSITIVE_TOOL,
@@ -183,6 +187,84 @@ fn tool_without_approval_runs_directly() {
     assert_eq!(gateway.server.tool_call_count("restart_service"), 0);
 }
 
+#[test]
+fn approval_scope_refuses_a_retry_with_more_instances() {
+    let gateway = Gateway::start();
+    let session = gateway.initialize();
+    let alice = |arguments| Caller {
+        subject: CALLER,
+        session: &session,
+        arguments,
+    };
+
+    let first = gateway.call_as(alice(IN_SCOPE), 2, SENSITIVE_TOOL, None);
+    let elicitation_id = assert_pending(&first);
+    gateway.idp.answer(Answer::Approved);
+
+    let widened = gateway.call_as(
+        alice(r#"{"service":"billing","instances":10}"#),
+        3,
+        SENSITIVE_TOOL,
+        Some(&elicitation_id),
+    );
+    let body = json_body(&widened);
+    assert!(body["result"].is_null(), "no tool result: {body}");
+    assert!(
+        body["error"]["code"].as_i64().is_some_and(|code| code != PENDING),
+        "an approval does not admit arguments outside its scope: {body}"
+    );
+    assert_eq!(
+        gateway.server.method_count("tools/call"),
+        0,
+        "the widened call never reaches the server"
+    );
+
+    let original = gateway.call_as(alice(IN_SCOPE), 4, SENSITIVE_TOOL, Some(&elicitation_id));
+    assert!(
+        json_body(&original)["error"].is_object(),
+        "the refused retry spends the approval: {original}"
+    );
+    assert_eq!(gateway.server.method_count("tools/call"), 0, "{original}");
+}
+
+#[test]
+fn approval_scope_bounds_arguments_without_pinning_them() {
+    let gateway = Gateway::start();
+    let session = gateway.initialize();
+    let alice = |arguments| Caller {
+        subject: CALLER,
+        session: &session,
+        arguments,
+    };
+
+    let first = gateway.call_as(alice(r#"{"service":"billing","instances":1}"#), 2, SENSITIVE_TOOL, None);
+    let elicitation_id = assert_pending(&first);
+    gateway.idp.answer(Answer::Approved);
+
+    let changed = gateway.call_as(
+        alice(r#"{"service":"search","instances":3}"#),
+        3,
+        SENSITIVE_TOOL,
+        Some(&elicitation_id),
+    );
+    assert!(
+        json_body(&changed)["result"].is_object(),
+        "changed arguments inside the scope are admitted: {changed}"
+    );
+    let forwarded: Vec<serde_json::Value> = gateway
+        .server
+        .received_requests()
+        .into_iter()
+        .filter(|request| request.tool_name.as_deref() == Some("restart_service"))
+        .map(|request| serde_json::from_str::<serde_json::Value>(&request.body).unwrap()["params"]["arguments"].clone())
+        .collect();
+    assert_eq!(
+        forwarded,
+        vec![serde_json::json!({ "service": "search", "instances": 3 })],
+        "the server runs the retried arguments, not the ones the approval was requested for"
+    );
+}
+
 // -----------------------------------------------------------------------------
 // Test Utilities
 // -----------------------------------------------------------------------------
@@ -256,6 +338,7 @@ impl Gateway {
         let caller = Caller {
             subject: CALLER,
             session,
+            arguments: IN_SCOPE,
         };
         self.call_as(caller, id, tool, elicitation_id)
     }
@@ -263,7 +346,8 @@ impl Gateway {
     /// Send `tools/call` for `tool` as `caller`, echoing `elicitation_id`.
     fn call_as(&self, caller: Caller<'_>, id: u64, tool: &str, elicitation_id: Option<&str>) -> String {
         let body = format!(
-            r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"{tool}","arguments":{{"service":"billing"}}}}}}"#
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"{tool}","arguments":{arguments}}}}}"#,
+            arguments = caller.arguments,
         );
         http_send(
             self.proxy.addr(),
@@ -296,7 +380,7 @@ impl Gateway {
     }
 }
 
-/// Who sends a `tools/call`, and in which gateway session.
+/// Who sends a `tools/call`, in which gateway session, with which arguments.
 #[derive(Clone, Copy)]
 struct Caller<'a> {
     /// Subject of the caller's token.
@@ -304,6 +388,9 @@ struct Caller<'a> {
 
     /// Gateway `Mcp-Session-Id`.
     session: &'a str,
+
+    /// JSON object sent as `params.arguments`.
+    arguments: &'a str,
 }
 
 /// The approver's answer the identity provider reports on the next poll.

@@ -49,4 +49,7 @@ routes:
   - tool: ops_restart_service
     authorization:
       pre_invocation:
-        - "require_approval(oncall-approver, from: oncall@example.com, purpose: \"Restart a service\", timeout: 5m)"
+        # `scope` is checked against the arguments of the call that redeems
+        # the approval: a sign-off admits a restart of at most 3 instances.
+        # It bounds the arguments; it does not pin them to the first call's.
+        - "require_approval(oncall-approver, from: oncall@example.com, scope: \"args.instances <= 3\", purpose: \"Restart a service\", timeout: 5m)"
