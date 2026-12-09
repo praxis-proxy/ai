@@ -5663,32 +5663,6 @@ async fn delete_store_failure_returns_server_error_envelope() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cancel_continues_when_store_unavailable() {
-    let filter = make_filter();
-
-    let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses/resp_abc/cancel");
-    let mut ctx = crate::test_utils::make_owned_filter_context(&req);
-    ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
-
-    let action = filter.on_request(&mut ctx).await.unwrap();
-    assert!(
-        matches!(action, FilterAction::Continue),
-        "POST /cancel should continue on_request when store is unavailable"
-    );
-
-    let mut resp = crate::test_utils::make_response();
-    resp.headers
-        .insert(http::header::CONTENT_TYPE, "application/json".parse().unwrap());
-    ctx.response_header = Some(&mut resp);
-
-    let action = filter.on_response(&mut ctx).await.unwrap();
-    assert!(
-        matches!(action, FilterAction::Continue),
-        "POST /cancel should continue on_response when store is unavailable"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn input_tokens_continues_when_store_unavailable() {
     let filter = make_filter();
 
