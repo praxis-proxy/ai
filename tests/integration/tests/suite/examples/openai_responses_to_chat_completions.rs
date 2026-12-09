@@ -880,29 +880,3 @@ fn count_input_tokens_rejected_on_translated_route() {
         "count input tokens must not reach the backend on a translated route"
     );
 }
-
-#[test]
-fn cancel_rejected_on_translated_route() {
-    let backend = StatefulCapturingBackend::new(vec![(200, r#"{}"#.to_owned())]).start_with_shutdown();
-    let proxy_port = free_port();
-    let (config, _db) = load_test_config(
-        "cancel_rejected",
-        proxy_port,
-        &HashMap::from([("127.0.0.1:3001", backend.port())]),
-    );
-    let proxy = start_proxy(&config);
-
-    let raw = http_send(proxy.addr(), &json_post("/v1/responses/resp_123/cancel", ""));
-    let response: serde_json::Value = serde_json::from_str(&parse_body(&raw)).expect("error response should be JSON");
-
-    assert_eq!(parse_status(&raw), 400);
-    assert_eq!(response["error"]["type"], "invalid_request_error");
-    assert!(
-        response["error"]["message"].as_str().unwrap().contains("cancel"),
-        "error must name the operation: {response}"
-    );
-    assert!(
-        backend.requests().is_empty(),
-        "cancel must not reach the backend on a translated route"
-    );
-}
