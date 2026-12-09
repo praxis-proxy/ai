@@ -15,6 +15,14 @@ const DEFAULT_REQUEST_BODY_BYTES: usize = 2 * 1024 * 1024;
 /// Default maximum buffered Anthropic JSON response size.
 const DEFAULT_RESPONSE_BODY_BYTES: usize = 1024 * 1024;
 
+/// Operator-approved losses when translating to Anthropic Messages.
+#[derive(Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ChatToAnthropicLossyFeature {
+    /// Return one choice when the Chat Completions client requests several.
+    MultipleChoices,
+}
+
 /// Filter configuration.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -24,6 +32,9 @@ pub(crate) struct OpenaiChatCompletionsToAnthropicConfig {
     /// remains the responsibility of the backend.
     #[serde(default)]
     pub(crate) api_version: AnthropicApiVersion,
+    /// Set `multiple_choices` to return one choice when `n` exceeds one. Empty by default.
+    #[serde(default)]
+    pub(crate) allow_lossy_features: Vec<ChatToAnthropicLossyFeature>,
     /// Compatibility setting for the former shared request/response limit.
     /// A direction-specific limit takes precedence when set.
     pub(crate) max_body_bytes: Option<usize>,
