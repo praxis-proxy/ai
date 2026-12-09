@@ -196,7 +196,7 @@ mod tests {
                 .as_nanos();
             let sequence = NEXT_TABLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let pid = std::process::id();
-            let table = format!("files_svc_{pid}_{nanos}_{sequence}");
+            let table = format!("files_svc_{pid:x}_{nanos:x}_{sequence:x}");
             let tls = PgTlsConfig {
                 ssl_mode: Some(SslMode::Disable),
                 ..PgTlsConfig::default()
