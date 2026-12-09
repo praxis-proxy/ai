@@ -13546,8 +13546,10 @@ def test_native_chat_completions_tool_round_trip(ttft_proxy):
             max_tokens=256,
         )
         choice = first.choices[0]
-        assert choice.finish_reason == "tool_calls"
-        call, = choice.message.tool_calls
+        # vLLM reports "stop" for a forced named tool, even when it returns a call.
+        assert choice.finish_reason == "stop"
+        assert choice.message.tool_calls and len(choice.message.tool_calls) == 1
+        call = choice.message.tool_calls[0]
         assert call.type == "function"
         assert call.function.name == "lookup_code"
         assert json.loads(call.function.arguments) == {}
