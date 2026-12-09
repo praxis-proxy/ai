@@ -843,8 +843,7 @@ fn contain_replay_external_mapping(mapping: &mut serde_yaml::Mapping) -> Result<
     let unsafe_file = mapping.iter().any(|(key, value)| {
         key.as_str().is_some_and(is_file_resource_key)
             && !matches!(value, serde_yaml::Value::Null)
-            && !(key.as_str() == Some("overlay_file") && is_fixture_overlay_path(value))
-            && !(key.as_str() == Some("config_path") && is_checked_in(value, &fixture_policy_path()))
+            && !is_allowed_fixture_file(key.as_str(), value)
     });
     if unsafe_file {
         return Err(runtime_error("scenario local resource is not replay-contained"));
@@ -956,6 +955,15 @@ fn patch_fixture_policy_path(source: &str) -> Result<String, FixtureError> {
         return Ok(source.to_owned());
     }
     Ok(source.replace(FIXTURE_POLICY_RELATIVE_PATH, path))
+}
+
+/// Whether `key: value` names one of the checked-in files replay accepts.
+fn is_allowed_fixture_file(key: Option<&str>, value: &serde_yaml::Value) -> bool {
+    match key {
+        Some("overlay_file") => is_fixture_overlay_path(value),
+        Some("config_path") => is_checked_in(value, &fixture_policy_path()),
+        _ => false,
+    }
 }
 
 /// Whether `value` names exactly the checked-in file at `expected`.
