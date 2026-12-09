@@ -3,11 +3,11 @@
 
 //! MCP protocol filter for body-aware routing and static catalog behavior.
 
-mod broker;
-pub(crate) mod metrics;
 pub(crate) mod audit;
+mod broker;
 pub(crate) mod config;
 pub(crate) mod envelope;
+pub(crate) mod metrics;
 pub(crate) mod protocol;
 
 #[cfg(test)]
@@ -38,15 +38,10 @@ use tracing::{trace, warn};
 
 pub use self::broker::McpBrokerBackendSelectorFilter;
 use self::{
+    audit::{AuditState, emit_completed, emit_non_tool, emit_rejected},
     config::{McpConfig, MismatchBehavior, MissingHeaderBehavior, build_config},
-    envelope::{McpEnvelope, extract_mcp_envelope},
-};
-use self::metrics::{
-    record_mcp_request, record_filter_rejection, record_tool_call_completed,
-};
-use self::envelope::McpMethod;
-use self::audit::{
-    AuditState, emit_completed, emit_non_tool, emit_rejected,
+    envelope::{McpEnvelope, McpMethod, extract_mcp_envelope},
+    metrics::{record_filter_rejection, record_mcp_request, record_tool_call_completed},
 };
 
 // -----------------------------------------------------------------------------
@@ -198,51 +193,21 @@ impl HttpFilter for McpFilter {
         // Recorded before selector/header validation so rejected requests
         // are still counted in praxis_mcp_requests_total.
         let method_str = mcp_envelope.method.as_str();
-        let pv = mcp_envelope
-            .protocol_version
-            .as_deref()
-            .unwrap_or("unknown");
+        let pv = mcp_envelope.protocol_version.as_deref().unwrap_or("unknown");
         record_mcp_request(method_str, pv);
 
-        let tenant_header = ctx.request.headers
-            .get("x-tenant-id")
-            .and_then(|v| v.to_str().ok());
+        let tenant_header = ctx.request.headers.get("x-tenant-id").and_then(|v| v.to_str().ok());
 
         if let Some(action) = reject_missing_required_selector(&mcp_envelope, &parsed.envelope, &self.config) {
             if matches!(&action, FilterAction::Reject(_)) {
-                // Suppress resource URIs from audit name — may contain credentials
-                let audit_name = if mcp_envelope.method.requires_uri() {
-                    None
-                } else {
-                    mcp_envelope.name.as_deref()
-                };
-                emit_rejected(
-                    mcp_envelope.method.as_str(),
-                    audit_name,
-                    mcp_envelope.session_id.as_deref(),
-                    mcp_envelope.protocol_version.as_deref(),
-                    tenant_header,
-                    "invalid_params",
-                );
+                emit_rejected(&mcp_envelope, tenant_header, "invalid_params");
             }
             return Ok(action);
         }
 
         if let Err((action, reason)) = validate_mcp_headers(ctx, &mcp_envelope, &parsed.envelope, &self.config) {
-            // Suppress resource URIs from audit name — may contain credentials
-            let audit_name = if mcp_envelope.method.requires_uri() {
-                None
-            } else {
-                mcp_envelope.name.as_deref()
-            };
-            emit_rejected(
-                mcp_envelope.method.as_str(),
-                audit_name,
-                mcp_envelope.session_id.as_deref(),
-                mcp_envelope.protocol_version.as_deref(),
-                tenant_header,
-                reason,
-            );
+            record_filter_rejection(mcp_envelope.method.as_str(), reason);
+            emit_rejected(&mcp_envelope, tenant_header, reason);
             return Ok(action);
         }
 
@@ -288,23 +253,15 @@ impl HttpFilter for McpFilter {
         Ok(FilterAction::Release)
     }
 
-    async fn on_response(
-        &self,
-        ctx: &mut HttpFilterContext<'_>,
-    ) -> Result<FilterAction, FilterError> {
+    async fn on_response(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
         // ── MCP metrics + audit (response phase) ──────────────────────────
         // AuditState replaced McpMetricsState in the request phase.
         // It carries start time + tool_name (for metrics) plus
         // session, protocol_version, tenant (for audit).
         // We record Prometheus metrics AND emit the audit event from it.
         if let Some(audit) = ctx.get_filter_state::<AuditState>() {
-            let cluster = ctx
-                .cluster_name()
-                .unwrap_or("unknown");
-            let upstream_status = ctx
-                .response_header
-                .as_ref()
-                .map_or(0u16, |r| r.status.as_u16());
+            let cluster = ctx.cluster_name().unwrap_or("unknown");
+            let upstream_status = ctx.response_header.as_ref().map_or(0_u16, |r| r.status.as_u16());
 
             // Prometheus metrics (from PR #2030)
             let duration_seconds = audit.start.elapsed().as_secs_f64();
@@ -314,12 +271,10 @@ impl HttpFilter for McpFilter {
             } else {
                 "ok"
             };
-            record_tool_call_completed(
-                &audit.tool_name, cluster, transport_status, duration_seconds,
-            );
+            record_tool_call_completed(&audit.tool_name, cluster, transport_status, duration_seconds);
 
             // Structured audit log event
-            emit_completed(&audit, cluster, upstream_status);
+            emit_completed(audit, cluster, upstream_status);
         }
         Ok(FilterAction::Continue)
     }
@@ -362,9 +317,9 @@ fn reject_missing_required_selector(
     if requires && mcp.name.is_none() {
         match config.on_invalid {
             OnInvalidBehavior::Reject | OnInvalidBehavior::Error => {
-                    record_filter_rejection(mcp.method.as_str(), "invalid_params");
-                    Some(mcp_invalid_params_rejection(envelope))
-                },
+                record_filter_rejection(mcp.method.as_str(), "invalid_params");
+                Some(mcp_invalid_params_rejection(envelope))
+            },
             OnInvalidBehavior::Continue => Some(FilterAction::Continue),
         }
     } else {
@@ -382,16 +337,14 @@ fn validate_mcp_headers(
     envelope: &praxis_filter::builtins::http::payload_processing::json_rpc::envelope::JsonRpcEnvelope,
     config: &McpConfig,
 ) -> Result<(), (FilterAction, &'static str)> {
-    let method = mcp.method.as_str();
-    validate_single_header(ctx, "mcp-method", method, method, envelope, config)?;
+    validate_single_header(ctx, "mcp-method", mcp.method.as_str(), envelope, config)?;
 
     if let Some(name) = &mcp.name {
-        validate_single_header(ctx, "mcp-name", name, method, envelope, config)?;
+        validate_single_header(ctx, "mcp-name", name, envelope, config)?;
     } else if ctx.request.headers.get("mcp-name").is_some() {
         match config.header_validation.mismatch {
             MismatchBehavior::Reject => {
                 warn!("client sent Mcp-Name header but body method has no name");
-                record_filter_rejection(method, "header_mismatch");
                 return Err((mcp_header_mismatch_rejection(envelope), "header_mismatch"));
             },
             MismatchBehavior::Ignore => {},
@@ -407,7 +360,6 @@ fn validate_single_header(
     ctx: &mut HttpFilterContext<'_>,
     header_name: &str,
     body_value: &str,
-    method: &str,
     envelope: &praxis_filter::builtins::http::payload_processing::json_rpc::envelope::JsonRpcEnvelope,
     config: &McpConfig,
 ) -> Result<(), (FilterAction, &'static str)> {
@@ -417,8 +369,7 @@ fn validate_single_header(
                 match config.header_validation.mismatch {
                     MismatchBehavior::Reject => {
                         warn!(header_name = header_name, "MCP header contains invalid UTF-8");
-                        record_filter_rejection(method, "header_mismatch");
-                return Err((mcp_header_mismatch_rejection(envelope), "header_mismatch"));
+                        return Err((mcp_header_mismatch_rejection(envelope), "header_mismatch"));
                     },
                     MismatchBehavior::Ignore => return Ok(()),
                 }
@@ -432,8 +383,7 @@ fn validate_single_header(
                             body_value = body_value,
                             "MCP header/body mismatch"
                         );
-                        record_filter_rejection(method, "header_mismatch");
-                return Err((mcp_header_mismatch_rejection(envelope), "header_mismatch"));
+                        return Err((mcp_header_mismatch_rejection(envelope), "header_mismatch"));
                     },
                     MismatchBehavior::Ignore => {},
                 }
@@ -441,7 +391,6 @@ fn validate_single_header(
         },
         None => match config.header_validation.missing {
             MissingHeaderBehavior::Reject => {
-                record_filter_rejection(method, "missing_header");
                 return Err((FilterAction::Reject(Rejection::status(400)), "missing_header"));
             },
             MissingHeaderBehavior::Synthesize => {

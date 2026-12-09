@@ -10,11 +10,10 @@
 //! # Label cardinality
 //!
 //! Every label value is drawn from either:
-//! - A closed vocabulary (`method` from [`McpMethod`], `transport_status`
-//!   from HTTP status classification, `error_code` from JSON-RPC error
-//!   codes), or
-//! - Bounded configuration (`tool` from request payloads with first-come
-//!   admission capped at [`MAX_TOOL_LABELS`], `cluster` from proxy config).
+//! - A closed vocabulary (`method` from [`McpMethod`](super::envelope::McpMethod), `transport_status` from HTTP status
+//!   classification, `error_code` from JSON-RPC error codes), or
+//! - Bounded configuration (`tool` from request payloads with first-come admission capped at [`MAX_TOOL_LABELS`],
+//!   `cluster` from proxy config).
 //!
 //! Tool names are additionally capped at [`MAX_TOOL_LABELS`] distinct
 //! values per process lifetime — values arriving after the cap are labeled
@@ -23,16 +22,14 @@
 //!
 //! # Metric rationale
 //!
-//! - `praxis_mcp_requests_total{method, protocol_version}`: request
-//!   volumes by MCP method — capacity planning, method mix visibility.
-//! - `praxis_mcp_tool_calls_total{tool, cluster, transport_status}`:
-//!   per-tool call counts with HTTP transport outcome — error rate
-//!   alerting, usage ranking. Note: reflects HTTP status, not JSON-RPC
-//!   application-level success.
-//! - `praxis_mcp_tool_call_duration_seconds{tool, cluster}`: upstream
-//!   round-trip time per tool — latency SLOs, slow-tool detection.
-//! - `praxis_mcp_filter_rejections_total{method, reason}`: requests
-//!   rejected by the MCP filter itself — misconfiguration, attacks.
+//! - `praxis_mcp_requests_total{method, protocol_version}`: request volumes by MCP method — capacity planning, method
+//!   mix visibility.
+//! - `praxis_mcp_tool_calls_total{tool, cluster, transport_status}`: per-tool call counts with HTTP transport outcome —
+//!   error rate alerting, usage ranking. Note: reflects HTTP status, not JSON-RPC application-level success.
+//! - `praxis_mcp_tool_call_duration_seconds{tool, cluster}`: upstream round-trip time per tool — latency SLOs,
+//!   slow-tool detection.
+//! - `praxis_mcp_filter_rejections_total{method, reason}`: requests rejected by the MCP filter itself —
+//!   misconfiguration, attacks.
 
 use std::{
     collections::HashSet,
@@ -43,9 +40,9 @@ use arc_swap::ArcSwap;
 use metrics::{Unit, counter, describe_histogram, histogram};
 use praxis_ai_apis::promotion::contains_control_chars;
 
-// ---------------------------------------------------------------------------
+// -----------------------------------------------------------------------------
 // Metric names
-// ---------------------------------------------------------------------------
+// -----------------------------------------------------------------------------
 
 /// MCP requests by method and protocol version, cumulative.
 pub const METRIC_MCP_REQUESTS_TOTAL: &str = "praxis_mcp_requests_total";
@@ -67,9 +64,9 @@ pub const METRIC_MCP_TOOL_CALL_DURATION: &str = "praxis_mcp_tool_call_duration_s
 /// Requests rejected by the MCP filter (invalid params, header mismatch, etc.).
 pub const METRIC_MCP_FILTER_REJECTIONS_TOTAL: &str = "praxis_mcp_filter_rejections_total";
 
-// ---------------------------------------------------------------------------
+// -----------------------------------------------------------------------------
 // Per-instance filter state for cross-phase metrics
-// ---------------------------------------------------------------------------
+// -----------------------------------------------------------------------------
 
 /// Per-request metrics state stored in `filter_state` during the request
 /// phase and retrieved in the response phase.
@@ -77,7 +74,10 @@ pub const METRIC_MCP_FILTER_REJECTIONS_TOTAL: &str = "praxis_mcp_filter_rejectio
 /// Using `filter_state` (keyed by `current_filter_id`) instead of shared
 /// `filter_metadata` ensures that two MCP filter instances in the same
 /// pipeline do not overwrite each other's timing or tool name.
-#[expect(dead_code, reason = "retained for independent review of metrics PR #2030; audit.rs uses AuditState instead")]
+#[expect(
+    dead_code,
+    reason = "retained for independent review of metrics PR #2030; audit.rs uses AuditState instead"
+)]
 pub(crate) struct McpMetricsState {
     /// Monotonic start time for duration measurement.
     ///
@@ -89,9 +89,9 @@ pub(crate) struct McpMetricsState {
     pub tool_name: String,
 }
 
-// ---------------------------------------------------------------------------
+// -----------------------------------------------------------------------------
 // Tool-name label bounding
-// ---------------------------------------------------------------------------
+// -----------------------------------------------------------------------------
 
 /// Upper bound on distinct `tool` label values admitted per process.
 ///
@@ -175,7 +175,7 @@ fn tool_label(tool: &str) -> String {
     // Truncate to MAX_TOOL_NAME_LEN, respecting UTF-8 char boundaries.
     let truncated = if tool.len() > MAX_TOOL_NAME_LEN {
         match tool.char_indices().nth(MAX_TOOL_NAME_LEN) {
-            Some((idx, _)) => &tool[..idx],
+            Some((idx, _)) => tool.split_at(idx).0,
             None => tool,
         }
     } else {
@@ -184,9 +184,9 @@ fn tool_label(tool: &str) -> String {
     admit_tool(truncated).to_owned()
 }
 
-// ---------------------------------------------------------------------------
+// -----------------------------------------------------------------------------
 // Recording helpers
-// ---------------------------------------------------------------------------
+// -----------------------------------------------------------------------------
 
 /// Recognized MCP methods. Anything else is mapped to `"other"`.
 const KNOWN_METHODS: &[&str] = &[
@@ -220,11 +220,7 @@ fn sanitize_method(method: &str) -> &str {
 
 /// Recognized MCP specification versions. When a new spec is published,
 /// add one entry here — no regex or pattern matching needed.
-const KNOWN_PROTOCOL_VERSIONS: &[&str] = &[
-    "2024-11-05",
-    "2025-03-26",
-    "2025-06-18",
-];
+const KNOWN_PROTOCOL_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18"];
 
 /// Map a protocol version to a bounded label value.
 /// Accepts recognized version strings; everything else becomes `"unknown"`.
@@ -260,12 +256,7 @@ pub fn record_mcp_request(method: &str, protocol_version: &str) {
 /// application error inside an HTTP 200 is recorded as `"ok"`.
 /// `duration_seconds` is wall-clock time from routing decision to
 /// response headers.
-pub fn record_tool_call_completed(
-    tool: &str,
-    cluster: &str,
-    transport_status: &str,
-    duration_seconds: f64,
-) {
+pub fn record_tool_call_completed(tool: &str, cluster: &str, transport_status: &str, duration_seconds: f64) {
     ensure_described();
     let tool = tool_label(tool);
     let cluster = cluster.to_owned();
@@ -315,9 +306,9 @@ pub fn record_filter_rejection(method: &str, reason: &str) {
     .increment(1);
 }
 
-// ---------------------------------------------------------------------------
+// -----------------------------------------------------------------------------
 // Tests
-// ---------------------------------------------------------------------------
+// -----------------------------------------------------------------------------
 
 #[cfg(test)]
 #[expect(clippy::allow_attributes, reason = "blanket test suppressions")]
@@ -332,6 +323,30 @@ mod tests {
     use metrics_util::debugging::DebuggingRecorder;
 
     use super::*;
+
+    type Snapshot = Vec<(
+        metrics_util::CompositeKey,
+        Option<Unit>,
+        Option<metrics::SharedString>,
+        metrics_util::debugging::DebugValue,
+    )>;
+
+    /// Sum `praxis_mcp_tool_calls_total` for one tool and transport status.
+    fn tool_call_total(snap: &Snapshot, tool: &str, status: &str) -> u64 {
+        snap.iter()
+            .filter(|(k, ..)| {
+                k.key().name() == METRIC_MCP_TOOL_CALLS_TOTAL
+                    && k.key().labels().any(|l| l.key() == "tool" && l.value() == tool)
+                    && k.key()
+                        .labels()
+                        .any(|l| l.key() == "transport_status" && l.value() == status)
+            })
+            .filter_map(|(_, _, _, v)| match v {
+                metrics_util::debugging::DebugValue::Counter(c) => Some(*c),
+                _ => None,
+            })
+            .sum()
+    }
 
     #[test]
     fn record_mcp_request_emits_labeled_counter() {
@@ -377,26 +392,8 @@ mod tests {
 
         let snap = snapshotter.snapshot().into_vec();
 
-        // Counter check
-        let counter_total = |status: &str| -> u64 {
-            snap.iter()
-                .filter(|(k, ..)| {
-                    k.key().name() == METRIC_MCP_TOOL_CALLS_TOTAL
-                        && k.key()
-                            .labels()
-                            .any(|l| l.key() == "tool" && l.value() == "weather_lookup")
-                        && k.key()
-                            .labels()
-                            .any(|l| l.key() == "transport_status" && l.value() == status)
-                })
-                .filter_map(|(_, _, _, v)| match v {
-                    metrics_util::debugging::DebugValue::Counter(c) => Some(*c),
-                    _ => None,
-                })
-                .sum()
-        };
-        assert_eq!(counter_total("ok"), 1);
-        assert_eq!(counter_total("error"), 1);
+        assert_eq!(tool_call_total(&snap, "weather_lookup", "ok"), 1);
+        assert_eq!(tool_call_total(&snap, "weather_lookup", "error"), 1);
 
         // Histogram check — two samples recorded
         let histogram_count: usize = snap
@@ -424,9 +421,7 @@ mod tests {
         let present = |reason: &str| -> bool {
             snap.iter().any(|(k, ..)| {
                 k.key().name() == METRIC_MCP_FILTER_REJECTIONS_TOTAL
-                    && k.key()
-                        .labels()
-                        .any(|l| l.key() == "reason" && l.value() == reason)
+                    && k.key().labels().any(|l| l.key() == "reason" && l.value() == reason)
             })
         };
         assert!(present("invalid_params"));
@@ -456,12 +451,24 @@ mod tests {
         assert_eq!(sanitize_method("tools/call"), "tools/call");
         assert_eq!(sanitize_method("tools/list"), "tools/list");
         assert_eq!(sanitize_method("initialize"), "initialize");
-        assert_eq!(sanitize_method("notifications/initialized"), "notifications/initialized");
+        assert_eq!(
+            sanitize_method("notifications/initialized"),
+            "notifications/initialized"
+        );
         assert_eq!(sanitize_method("logging/setLevel"), "logging/setLevel");
         assert_eq!(sanitize_method("server/discover"), "server/discover");
-        assert_eq!(sanitize_method("notifications/prompts/list_changed"), "notifications/prompts/list_changed");
-        assert_eq!(sanitize_method("notifications/resources/list_changed"), "notifications/resources/list_changed");
-        assert_eq!(sanitize_method("notifications/tools/list_changed"), "notifications/tools/list_changed");
+        assert_eq!(
+            sanitize_method("notifications/prompts/list_changed"),
+            "notifications/prompts/list_changed"
+        );
+        assert_eq!(
+            sanitize_method("notifications/resources/list_changed"),
+            "notifications/resources/list_changed"
+        );
+        assert_eq!(
+            sanitize_method("notifications/tools/list_changed"),
+            "notifications/tools/list_changed"
+        );
         assert_eq!(sanitize_method("evil_method"), "other");
         assert_eq!(sanitize_method(""), "other");
         // "initialized" (without namespace) is NOT in the known set
@@ -528,10 +535,7 @@ mod tests {
                     let name = format!("concurrent_mcp_t{t}_m{i}");
                     let label = tool_label(&name);
                     // Must be either the original name or "other" (if cap hit)
-                    assert!(
-                        label == name || label == OTHER_TOOL_LABEL,
-                        "unexpected label: {label}"
-                    );
+                    assert!(label == name || label == OTHER_TOOL_LABEL, "unexpected label: {label}");
                 }
             }));
         }

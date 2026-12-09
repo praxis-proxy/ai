@@ -5,7 +5,7 @@
 //!
 //! Each MCP request emits one or two structured log events at `INFO` level
 //! with a `log_type = "mcp_audit"` structured field. The dedicated tracing
-//! target `praxis_ai::mcp_audit` lets log collectors (OpenShift Logging /
+//! target `praxis_ai::mcp_audit` lets log collectors (`OpenShift` Logging /
 //! Vector, Loki, Fluentd) route and store audit events independently of
 //! general proxy diagnostic logs.
 //!
@@ -14,16 +14,13 @@
 //! Because filter-level rejections happen before routing, and tool-call
 //! outcomes arrive in the response phase, audit recording is split:
 //!
-//! 1. **Request phase** — [`emit_rejected`] fires immediately for
-//!    filter-level rejections (`outcome: "rejected"`).
-//!    [`emit_non_tool`] fires for non-tool methods (`tools/list`,
-//!    `initialize`, `ping`) that have no response-phase follow-up.
-//!    For `tools/call` requests that pass validation, an [`AuditState`]
-//!    is stored via `filter_state` for the response phase.
+//! 1. **Request phase** — [`emit_rejected`] fires immediately for filter-level rejections (`outcome: "rejected"`).
+//!    [`emit_non_tool`] fires for non-tool methods (`tools/list`, `initialize`, `ping`) that have no response-phase
+//!    follow-up. For `tools/call` requests that pass validation, an [`AuditState`] is stored via `filter_state` for the
+//!    response phase.
 //!
-//! 2. **Response phase** — [`emit_completed`] fires after the upstream
-//!    responds to a `tools/call`, recording outcome, HTTP status, latency,
-//!    and cluster identity in a single complete record.
+//! 2. **Response phase** — [`emit_completed`] fires after the upstream responds to a `tools/call`, recording outcome,
+//!    HTTP status, latency, and cluster identity in a single complete record.
 //!
 //! # Cross-phase state
 //!
@@ -78,9 +75,11 @@
 
 use tracing::info;
 
-// ---------------------------------------------------------------------------
+use super::envelope::McpEnvelope;
+
+// -----------------------------------------------------------------------------
 // Per-request audit state for cross-phase carry-over
-// ---------------------------------------------------------------------------
+// -----------------------------------------------------------------------------
 
 /// Per-request audit state stored in `filter_state` during the request
 /// phase and retrieved in the response phase.
@@ -104,15 +103,15 @@ pub(crate) struct AuditState {
     pub tenant: Option<String>,
 }
 
-// ---------------------------------------------------------------------------
+// -----------------------------------------------------------------------------
 // Outcome vocabulary (closed set — log collectors can filter on these)
-// ---------------------------------------------------------------------------
+// -----------------------------------------------------------------------------
 
-// ---------------------------------------------------------------------------
+// -----------------------------------------------------------------------------
 // Field-length bounds (AGENTS.md § Key Patterns: "bounded classification
 // fields").  Caps prevent body-sized INFO records when an MCP request
 // carries a large `params.name` or unusual header values.
-// ---------------------------------------------------------------------------
+// -----------------------------------------------------------------------------
 
 /// Maximum byte length for the `mcp_name` audit field.
 ///
@@ -127,23 +126,12 @@ const MAX_AUDIT_FIELD_LEN: usize = 128;
 /// Truncate `s` to at most `max_len` bytes at a UTF-8 character boundary.
 /// Returns `None` if the input is `None`.
 fn truncate(s: Option<&str>, max_len: usize) -> Option<&str> {
-    s.map(|v| {
-        if v.len() <= max_len {
-            v
-        } else {
-            // Find the last char boundary at or before max_len
-            let mut end = max_len;
-            while end > 0 && !v.is_char_boundary(end) {
-                end -= 1;
-            }
-            &v[..end]
-        }
-    })
+    s.map(|v| v.split_at(v.floor_char_boundary(max_len)).0)
 }
 
-// ---------------------------------------------------------------------------
+// -----------------------------------------------------------------------------
 // Outcome vocabulary (closed set — log collectors can filter on these)
-// ---------------------------------------------------------------------------
+// -----------------------------------------------------------------------------
 
 /// Request rejected by the filter before reaching any upstream.
 const OUTCOME_REJECTED: &str = "rejected";
@@ -157,29 +145,30 @@ const OUTCOME_OK: &str = "ok";
 /// tools/call upstream responded with a 4xx/5xx status code.
 const OUTCOME_ERROR: &str = "error";
 
-// ---------------------------------------------------------------------------
+// -----------------------------------------------------------------------------
 // Request-phase: rejection
-// ---------------------------------------------------------------------------
+// -----------------------------------------------------------------------------
 
 /// Emit an audit event for an MCP request **rejected** at the filter layer.
 ///
 /// `rejection_reason` is a closed vocabulary: `"invalid_params"`,
 /// `"header_mismatch"`, `"missing_header"`.
-pub(crate) fn emit_rejected(
-    method: &str,
-    name: Option<&str>,
-    session_id: Option<&str>,
-    protocol_version: Option<&str>,
-    tenant: Option<&str>,
-    rejection_reason: &str,
-) {
+///
+/// Resource URIs may carry credentials, so `mcp_name` is omitted for
+/// methods whose name is a URI.
+pub(crate) fn emit_rejected(mcp: &McpEnvelope, tenant: Option<&str>, rejection_reason: &str) {
+    let name = if mcp.method.requires_uri() {
+        None
+    } else {
+        mcp.name.as_deref()
+    };
     info!(
         target: "praxis_ai::mcp_audit",
         log_type             = "mcp_audit",
-        mcp_method           = method,
+        mcp_method           = mcp.method.as_str(),
         mcp_name             = truncate(name, MAX_AUDIT_NAME_LEN),
-        mcp_session_id       = truncate(session_id, MAX_AUDIT_FIELD_LEN),
-        mcp_protocol_version = truncate(protocol_version, MAX_AUDIT_FIELD_LEN),
+        mcp_session_id       = truncate(mcp.session_id.as_deref(), MAX_AUDIT_FIELD_LEN),
+        mcp_protocol_version = truncate(mcp.protocol_version.as_deref(), MAX_AUDIT_FIELD_LEN),
         mcp_outcome          = OUTCOME_REJECTED,
         mcp_rejection_reason = rejection_reason,
         tenant               = tenant,
@@ -187,9 +176,9 @@ pub(crate) fn emit_rejected(
     );
 }
 
-// ---------------------------------------------------------------------------
+// -----------------------------------------------------------------------------
 // Request-phase: non-tool methods (complete event emitted at request time)
-// ---------------------------------------------------------------------------
+// -----------------------------------------------------------------------------
 
 /// Emit an audit event for a **non-`tools/call`** MCP request that passed
 /// all filter checks.
@@ -215,9 +204,9 @@ pub(crate) fn emit_non_tool(
     );
 }
 
-// ---------------------------------------------------------------------------
+// -----------------------------------------------------------------------------
 // Response-phase: completed tool call
-// ---------------------------------------------------------------------------
+// -----------------------------------------------------------------------------
 
 /// Emit a completed audit event for a `tools/call` upstream response.
 ///
@@ -255,9 +244,9 @@ pub(crate) fn emit_completed(state: &AuditState, cluster: &str, upstream_status:
     );
 }
 
-// ---------------------------------------------------------------------------
+// -----------------------------------------------------------------------------
 // Tests
-// ---------------------------------------------------------------------------
+// -----------------------------------------------------------------------------
 
 #[cfg(test)]
 #[expect(clippy::allow_attributes, reason = "blanket test suppressions")]
@@ -269,12 +258,14 @@ pub(crate) fn emit_completed(state: &AuditState, cluster: &str, upstream_status:
     reason = "tests"
 )]
 mod tests {
-    use std::sync::{Arc, Mutex};
-    use std::time::Instant;
+    use std::{
+        sync::{Arc, Mutex},
+        time::Instant,
+    };
 
-    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::layer::SubscriberExt as _;
 
-    use super::*;
+    use super::{super::envelope::McpMethod, *};
 
     // Minimal tracing layer that captures event targets for assertion.
     struct CapturingLayer {
@@ -282,11 +273,7 @@ mod tests {
     }
 
     impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CapturingLayer {
-        fn on_event(
-            &self,
-            event: &tracing::Event<'_>,
-            _ctx: tracing_subscriber::layer::Context<'_, S>,
-        ) {
+        fn on_event(&self, event: &tracing::Event<'_>, _ctx: tracing_subscriber::layer::Context<'_, S>) {
             self.events
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -324,23 +311,14 @@ mod tests {
     struct FieldWriter<'a>(&'a mut String);
 
     impl tracing::field::Visit for FieldWriter<'_> {
-        fn record_debug(
-            &mut self,
-            field: &tracing::field::Field,
-            value: &dyn std::fmt::Debug,
-        ) {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
             use std::fmt::Write as _;
-            write!(self.0, " {}={value:?}", field.name())
-                .expect("writing to a String cannot fail");
+            write!(self.0, " {}={value:?}", field.name()).expect("writing to a String cannot fail");
         }
     }
 
     impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for FieldCapture {
-        fn on_event(
-            &self,
-            event: &tracing::Event<'_>,
-            _ctx: tracing_subscriber::layer::Context<'_, S>,
-        ) {
+        fn on_event(&self, event: &tracing::Event<'_>, _ctx: tracing_subscriber::layer::Context<'_, S>) {
             let mut line = event.metadata().target().to_owned();
             event.record(&mut FieldWriter(&mut line));
             let mut out = self.0.lock().expect("field capture lock");
@@ -357,8 +335,7 @@ mod tests {
     /// in the codebase for content-leak regression tests.
     fn capture_log_output<F: FnOnce()>(f: F) -> String {
         let output = Arc::new(Mutex::new(String::new()));
-        let subscriber =
-            tracing_subscriber::registry().with(FieldCapture(Arc::clone(&output)));
+        let subscriber = tracing_subscriber::registry().with(FieldCapture(Arc::clone(&output)));
         let guard = tracing::subscriber::set_default(subscriber);
         f();
         drop(guard);
@@ -368,26 +345,27 @@ mod tests {
             .unwrap()
     }
 
+    fn envelope(method: &str, name: Option<&str>, session_id: &str) -> McpEnvelope {
+        McpEnvelope {
+            method: McpMethod::from_method_str(method),
+            name: name.map(str::to_owned),
+            protocol_version: Some("2026-11-05".to_owned()),
+            session_id: Some(session_id.to_owned()),
+        }
+    }
+
     #[test]
     fn emit_rejected_uses_audit_target() {
         let targets = with_captured_events(|| {
             emit_rejected(
-                "tools/call",
-                Some("query_database"),
-                Some("sess_abc"),
-                Some("2026-11-05"),
+                &envelope("tools/call", Some("query_database"), "sess_abc"),
                 Some("acme-corp"),
                 "invalid_params",
             );
         });
+        assert!(!targets.is_empty(), "expected at least one tracing event, got none");
         assert!(
-            !targets.is_empty(),
-            "expected at least one tracing event, got none"
-        );
-        assert!(
-            targets
-                .iter()
-                .all(|t| t == "praxis_ai::mcp_audit"),
+            targets.iter().all(|t| t == "praxis_ai::mcp_audit"),
             "every event must use the dedicated audit target, got: {targets:?}"
         );
     }
@@ -397,14 +375,9 @@ mod tests {
         let targets = with_captured_events(|| {
             emit_non_tool("tools/list", Some("sess_xyz"), Some("2026-11-05"), None);
         });
+        assert!(!targets.is_empty(), "expected at least one tracing event, got none");
         assert!(
-            !targets.is_empty(),
-            "expected at least one tracing event, got none"
-        );
-        assert!(
-            targets
-                .iter()
-                .all(|t| t == "praxis_ai::mcp_audit"),
+            targets.iter().all(|t| t == "praxis_ai::mcp_audit"),
             "every event must use the dedicated audit target, got: {targets:?}"
         );
     }
@@ -421,14 +394,9 @@ mod tests {
             };
             emit_completed(&state, "analytics-mcp", 200);
         });
+        assert!(!targets.is_empty(), "expected at least one tracing event, got none");
         assert!(
-            !targets.is_empty(),
-            "expected at least one tracing event, got none"
-        );
-        assert!(
-            targets
-                .iter()
-                .all(|t| t == "praxis_ai::mcp_audit"),
+            targets.iter().all(|t| t == "praxis_ai::mcp_audit"),
             "every event must use the dedicated audit target, got: {targets:?}"
         );
     }
@@ -445,14 +413,9 @@ mod tests {
             };
             emit_completed(&state, "analytics-mcp", 500);
         });
+        assert!(!targets.is_empty(), "expected at least one tracing event, got none");
         assert!(
-            !targets.is_empty(),
-            "expected at least one tracing event, got none"
-        );
-        assert!(
-            targets
-                .iter()
-                .all(|t| t == "praxis_ai::mcp_audit"),
+            targets.iter().all(|t| t == "praxis_ai::mcp_audit"),
             "every event must use the dedicated audit target, got: {targets:?}"
         );
     }
@@ -479,18 +442,12 @@ mod tests {
         let long_name = "a".repeat(300);
         let output = capture_log_output(|| {
             emit_rejected(
-                "tools/call",
-                Some(&long_name),
-                Some("sess"),
-                Some("2026-11-05"),
+                &envelope("tools/call", Some(&long_name), "sess"),
                 Some("acme"),
                 "invalid_params",
             );
         });
-        assert!(
-            output.contains("mcp.call.rejected"),
-            "event must be emitted"
-        );
+        assert!(output.contains("mcp.call.rejected"), "event must be emitted");
         // The full 300-char name must NOT appear
         assert!(
             !output.contains(&long_name),
@@ -498,7 +455,7 @@ mod tests {
         );
         // A truncated prefix MUST appear (first 128 chars)
         assert!(
-            output.contains(&"a".repeat(super::MAX_AUDIT_NAME_LEN)),
+            output.contains(&"a".repeat(MAX_AUDIT_NAME_LEN)),
             "truncated prefix should be present"
         );
     }
@@ -507,27 +464,15 @@ mod tests {
     fn normal_tool_name_is_not_truncated() {
         let name = "query_database";
         let output = capture_log_output(|| {
-            emit_rejected(
-                "tools/call",
-                Some(name),
-                Some("sess"),
-                Some("2026-11-05"),
-                None,
-                "invalid_params",
-            );
+            emit_rejected(&envelope("tools/call", Some(name), "sess"), None, "invalid_params");
         });
-        assert!(
-            output.contains(name),
-            "normal-length tool name must appear in full"
-        );
+        assert!(output.contains(name), "normal-length tool name must appear in full");
     }
 
     // ── Content-leak regression tests ────────────────────────────────
     //
-    // The MCP filter suppresses resource URIs (which may contain
-    // credentials) from the audit `mcp_name` field by passing `None`
-    // when `mcp_envelope.method.requires_uri()` is true.  These tests
-    // prove the suppression works at the emit layer: a credential
+    // `emit_rejected` omits `mcp_name` for methods whose name is a
+    // resource URI, since URIs may contain credentials. A credential
     // marker embedded in a URI must never appear in the captured log
     // output.
     //
@@ -536,20 +481,12 @@ mod tests {
 
     #[test]
     fn rejected_resource_uri_credential_not_logged() {
-        // Simulate a resources/read rejection where the caller (mod.rs)
-        // has already suppressed the URI by passing `name: None`.
         let marker = "AUDIT_SECRET_TOKEN_12345";
-        let uri_with_creds =
-            format!("https://internal.corp/data?token={marker}&page=1");
+        let uri_with_creds = format!("https://internal.corp/data?token={marker}&page=1");
 
         let output = capture_log_output(|| {
-            // The name parameter is None — the URI is suppressed.
-            // Pass the URI nowhere; it must not appear in the output.
             emit_rejected(
-                "resources/read",
-                None, // suppressed — URI with credential not passed
-                Some("sess_resource"),
-                Some("2026-11-05"),
+                &envelope("resources/read", Some(&uri_with_creds), "sess_resource"),
                 Some("acme-corp"),
                 "missing_header",
             );
@@ -572,26 +509,6 @@ mod tests {
         );
     }
 
-    /// Prove that `McpMethod::ResourcesRead` triggers the `requires_uri()`
-    /// guard that causes mod.rs to pass `name: None` to `emit_rejected`.
-    /// Combined with `rejected_resource_uri_credential_not_logged` above,
-    /// this covers both halves of the URI suppression contract:
-    ///   1. `requires_uri()` → true for resources/read (this test)
-    ///   2. `emit_rejected(…, None, …)` → credential absent (test above)
-    #[test]
-    fn resources_read_requires_uri_guard() {
-        use super::super::envelope::McpMethod;
-        assert!(
-            McpMethod::ResourcesRead.requires_uri(),
-            "resources/read must trigger requires_uri() so mod.rs suppresses the URI"
-        );
-        // tools/call must NOT trigger requires_uri — names are safe to log
-        assert!(
-            !McpMethod::ToolsCall.requires_uri(),
-            "tools/call must not trigger requires_uri()"
-        );
-    }
-
     #[test]
     fn rejected_tools_call_name_is_logged() {
         // For tools/call, the tool name IS logged — verify it appears.
@@ -599,10 +516,7 @@ mod tests {
 
         let output = capture_log_output(|| {
             emit_rejected(
-                "tools/call",
-                Some(tool_name),
-                Some("sess_tool"),
-                Some("2026-11-05"),
+                &envelope("tools/call", Some(tool_name), "sess_tool"),
                 Some("acme-corp"),
                 "invalid_params",
             );
