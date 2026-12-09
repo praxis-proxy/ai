@@ -350,6 +350,56 @@ struct SendTransition {
     active_state: Option<ExpectedResponse>,
 }
 
+/// A validated request waiting for capacity in the outbound channel.
+///
+/// This owns the sender, so waiting for its permit does not borrow the
+/// exchange. A response-body session can therefore keep receiving processor
+/// output while outbound flow control delays this request.
+pub(crate) struct PreparedSend {
+    /// Outbound channel whose capacity this request awaits.
+    sender: mpsc::Sender<ProcessingRequest>,
+    /// Validated protocol message to send after reserving capacity.
+    message: ProcessingRequest,
+    /// State-machine transition to apply after sending the message.
+    transition: SendTransition,
+    /// Whether this request must carry the one-time protocol configuration.
+    include_config: bool,
+    /// Processing timeout to begin when the send is committed.
+    timeout: Option<Duration>,
+}
+
+/// A prepared request with an owned outbound-channel permit.
+pub(crate) struct ReservedSend {
+    /// Reserved outbound capacity for the prepared message.
+    permit: mpsc::OwnedPermit<ProcessingRequest>,
+    /// Validated protocol message to commit with the permit.
+    message: ProcessingRequest,
+    /// State-machine transition to apply after the message is committed.
+    transition: SendTransition,
+    /// Whether this request carries the one-time protocol configuration.
+    include_config: bool,
+    /// Processing timeout to begin when the message is committed.
+    timeout: Option<Duration>,
+}
+
+impl PreparedSend {
+    /// Wait for an outbound permit without borrowing the exchange.
+    pub(crate) async fn reserve(self) -> Result<ReservedSend, ExchangeError> {
+        let permit = self
+            .sender
+            .reserve_owned()
+            .await
+            .map_err(|_send_err| ExchangeError::SendFailed)?;
+        Ok(ReservedSend {
+            permit,
+            message: self.message,
+            transition: self.transition,
+            include_config: self.include_config,
+            timeout: self.timeout,
+        })
+    }
+}
+
 // -----------------------------------------------------------------------------
 // Bootstrap State
 // -----------------------------------------------------------------------------
@@ -621,6 +671,66 @@ impl ExtProcExchange {
             self.first_sent = true;
         }
         self.apply_send_transition(&transition, checked_deadline);
+        Ok(())
+    }
+
+    /// Validate and build a request for a response-body session that may need
+    /// to wait for outbound flow-control capacity.
+    ///
+    /// Response-body reporting starts only after the response-header exchange
+    /// has established the gRPC response stream. Keeping that prerequisite
+    /// explicit lets the returned future own only a channel sender, rather
+    /// than borrowing this exchange while it waits for a permit.
+    pub(crate) fn prepare_established_send(
+        &self,
+        request: processing_request::Request,
+    ) -> Result<PreparedSend, ExchangeError> {
+        if self.terminal {
+            return Err(ExchangeError::Closed);
+        }
+        if !matches!(&self.bootstrap, BootstrapState::Ready(_)) {
+            return Err(ExchangeError::OrderingViolation(
+                "response-body send requires an established gRPC response stream".to_owned(),
+            ));
+        }
+
+        let transition = self.compute_send_transition(&request)?;
+        let include_config = !self.first_sent;
+        let message = self.processing_request(request, None, include_config);
+        let sender = self.request_tx.clone().ok_or(ExchangeError::SendFailed)?;
+        let timeout = transition.active_state.map(|_| self.message_timeout);
+
+        Ok(PreparedSend {
+            sender,
+            message,
+            transition,
+            include_config,
+            timeout,
+        })
+    }
+
+    /// Atomically commit a previously reserved outbound request.
+    pub(crate) fn commit_prepared_send(&mut self, send: ReservedSend) -> Result<(), ExchangeError> {
+        if self.terminal {
+            return Err(ExchangeError::Closed);
+        }
+
+        let checked_deadline = send
+            .timeout
+            .map(|dur| {
+                tokio::time::Instant::now()
+                    .checked_add(dur)
+                    .ok_or(ExchangeError::DeadlineOverflow)
+            })
+            .transpose()?;
+
+        send.permit.send(send.message);
+
+        // --- Atomic state commit (no await below) ---
+        if send.include_config {
+            self.first_sent = true;
+        }
+        self.apply_send_transition(&send.transition, checked_deadline);
         Ok(())
     }
 
