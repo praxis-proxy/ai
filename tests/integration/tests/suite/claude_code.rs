@@ -21,11 +21,36 @@ use praxis_test_utils::{StatefulCapturingBackend, free_port, start_proxy};
 
 use super::{
     harness::{CLAUDE_CODE_PINNED_VERSION, TempWorkspace},
-    opencode::{pin_value_in, repo_root, workflow_job},
+    live_vllm::env_is_truthy,
+    opencode::{pin_value_in, repo_root, workflow_job, workflow_trigger},
 };
+
+/// The environment variable holding the pinned Claude Code binary.
+const CLAUDE_CODE_BIN_ENV: &str = "PRAXIS_TEST_CLAUDE_CODE_BIN";
+/// Demands a real client run instead of an early return.
+///
+/// A Rust test that early-returns reports as PASSED, so when a required live
+/// variable is missing the test would otherwise yield a false green. When
+/// truthy (`1`/`true`), a missing [`CLAUDE_CODE_BIN_ENV`] is a hard failure.
+const REQUIRE_LIVE_ENV: &str = "PRAXIS_TEST_CLAUDE_CODE_REQUIRE_LIVE";
 
 /// The Claude Code pin manifest, relative to this crate's `fixtures/` directory.
 const PIN_MANIFEST: &str = "claude-code-cli/pin.toml";
+
+/// The binary under test, or `None` when the test should skip — unless CI
+/// demands a live run ([`REQUIRE_LIVE_ENV`]), in which case a missing binary
+/// is a hard failure, matching the vLLM acceptance suite's gate.
+fn claude_bin() -> Option<String> {
+    if let Some(bin) = std::env::var(CLAUDE_CODE_BIN_ENV).ok().filter(|b| !b.trim().is_empty()) {
+        return Some(bin);
+    }
+    assert!(
+        !env_is_truthy(REQUIRE_LIVE_ENV),
+        "{REQUIRE_LIVE_ENV} is set but {CLAUDE_CODE_BIN_ENV} is missing or blank; the client run must not be skipped when a live run is required"
+    );
+    eprintln!("skipping Claude Code CLI test; set {CLAUDE_CODE_BIN_ENV} to run it");
+    None
+}
 
 #[test]
 fn pin_toml_version_matches_harness_const() {
@@ -78,8 +103,63 @@ fn claude_code_lane_is_wired_in_ci() {
     );
 }
 
+#[test]
+fn every_documented_claude_code_route_runs_on_a_bump() {
+    // The compatibility doc qualifies native Messages and Messages -> Chat
+    // Completions. A Claude Code bump PR must run a real-client scenario for
+    // each: the CPU lane covers the translated route on every PR, and the GPU
+    // lane covers both once the PR carries `vllm-full-suite`.
+    let workflows = repo_root().join(".github/workflows");
+    let read = |name: &str| std::fs::read_to_string(workflows.join(name)).expect("workflow should be readable");
+
+    let integration = read("integration.yaml");
+    let cpu = workflow_step(&workflow_job(&integration, "test-integration"), INTEGRATION_STEP);
+    assert!(
+        cpu.contains("PRAXIS_TEST_CLAUDE_CODE_BIN: claude"),
+        "the `test-integration` job's {INTEGRATION_STEP:?} step must set PRAXIS_TEST_CLAUDE_CODE_BIN: claude"
+    );
+    // A bump PR is a pull_request event; the same paths appear under `push:`,
+    // so the assertion must be scoped to the trigger a bump actually uses.
+    let pull_request = workflow_trigger(&integration, "pull_request");
+    assert!(
+        pull_request.contains("      - \"tests/**\"") && pull_request.contains("      - \"xtask/**\""),
+        "integration.yaml's pull_request paths must trigger on the paths a pin bump rewrites"
+    );
+
+    let vllm = read("vllm-integration.yaml");
+    let gpu = workflow_job(&vllm, "vllm-gpu-claude-acceptance");
+    assert!(
+        gpu.contains("github.event.label.name == 'vllm-full-suite'"),
+        "`vllm-gpu-claude-acceptance` must run when a PR is labeled `vllm-full-suite`"
+    );
+    for scenario in [
+        "claude_code_vllm::pinned_claude_code_drives_native_vllm_through_full_flow",
+        "claude_code_vllm::pinned_claude_code_drives_transformed_vllm_through_full_flow",
+        "claude_code_vllm::pinned_claude_code_auto_mode_drives_native_vllm_through_full_flow",
+        "claude_code_vllm::pinned_claude_code_auto_mode_drives_transformed_vllm_through_full_flow",
+    ] {
+        assert!(
+            gpu.contains(scenario),
+            "`vllm-gpu-claude-acceptance` must run {scenario}"
+        );
+    }
+
+    let latest = read("claude-code-latest.yaml");
+    assert!(
+        latest.contains("claude_code::pinned_claude_code_completes_messages_coding_workflow"),
+        "the latest-stable workflow must run the CPU Claude Code scenario"
+    );
+    assert!(
+        latest.contains("PRAXIS_TEST_CLAUDE_CODE_REQUIRE_LIVE"),
+        "the latest-stable workflow must demand a real client run, not an early return"
+    );
+}
+
 /// The CPU lane's workflow step that installs the pinned Claude Code from npm.
 const INSTALL_STEP: &str = "Install pinned Claude Code CLI";
+
+/// The CPU lane's workflow step that runs the integration suite.
+const INTEGRATION_STEP: &str = "Integration tests";
 
 /// The text of the step named `name` in a workflow job, from its `- name:` line
 /// up to the job's next step.
@@ -99,9 +179,8 @@ fn workflow_step(job: &str, name: &str) -> String {
 
 #[test]
 fn pinned_claude_code_version_check() {
-    let bin = match std::env::var("PRAXIS_TEST_CLAUDE_CODE_BIN") {
-        Ok(b) if !b.trim().is_empty() => b,
-        _ => return,
+    let Some(bin) = claude_bin() else {
+        return;
     };
 
     let output = std::process::Command::new(&bin)
@@ -124,9 +203,8 @@ fn pinned_claude_code_version_check() {
 
 #[tokio::test]
 async fn pinned_claude_code_completes_messages_coding_workflow() {
-    let bin = match std::env::var("PRAXIS_TEST_CLAUDE_CODE_BIN") {
-        Ok(b) if !b.trim().is_empty() => b,
-        _ => return,
+    let Some(bin) = claude_bin() else {
+        return;
     };
 
     let workspace = TempWorkspace::new().expect("failed to create temporary workspace");
@@ -354,6 +432,11 @@ insecure_options:
     );
 
     workspace.assert_successful_completion();
+    // Machine-greppable completion marker for the CI lane: reaching this line
+    // means the client ran against the backend and the task's oracle held.
+    // `.github/workflows/claude-code-latest.yaml` greps for it so the lane
+    // fails rather than passing on a silently skipped client.
+    eprintln!("claude-code-coding-workflow-completed");
 }
 
 #[cfg(unix)]
