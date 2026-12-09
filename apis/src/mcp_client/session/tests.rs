@@ -1681,6 +1681,13 @@ fn session_ids_must_be_visible_ascii_within_bounds() {
         "ok-1",
         "a valid id is kept"
     );
+    let token = "t".repeat(300);
+    headers.insert(MCP_SESSION_ID, HeaderValue::from_str(&token).unwrap());
+    assert_eq!(
+        response_session_id(&headers).unwrap().unwrap(),
+        token.as_str(),
+        "a signed-token id longer than 256 bytes is kept"
+    );
 }
 
 #[test]
