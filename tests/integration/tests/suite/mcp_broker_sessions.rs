@@ -745,6 +745,71 @@ fn current_profile_discovery_follows_a_changed_tool_list() {
 }
 
 #[test]
+fn current_profile_discovery_outage_is_an_error_not_an_empty_list() {
+    // The only server discovers its tools and nothing listens on its port.
+    let proxy_port = free_port();
+    let dead_port = free_port();
+    let yaml = format!(
+        r#"
+listeners:
+  - name: default
+    address: "127.0.0.1:{proxy_port}"
+    filter_chains: [main]
+clusters:
+  - name: weather-mcp
+    endpoints: ["127.0.0.1:{dead_port}"]
+filter_chains:
+  - name: main
+    filters:
+      - filter: mcp
+        path: /mcp
+        discovery: {{}}
+        backend_sessions:
+          handshake_timeout_ms: 2000
+        servers:
+          - name: weather
+            cluster: weather-mcp
+            path: /mcp
+            tool_prefix: "weather_"
+            discover: true
+      - filter: load_balancer
+        clusters:
+          - name: weather-mcp
+insecure_options:
+  allow_private_endpoints: true
+"#
+    );
+    let proxy = start_proxy(&Config::from_yaml(&yaml).unwrap());
+    let gateway = initialize_gateway(proxy.addr());
+
+    let raw = http_send(
+        proxy.addr(),
+        &json_post(
+            "/mcp",
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+            Some(&gateway),
+        ),
+    );
+
+    assert_eq!(parse_status(&raw), 200, "a JSON-RPC error on the session: {raw}");
+    let body: serde_json::Value = serde_json::from_str(&parse_body(&raw)).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "error": {
+                "code": -32603,
+                "message": "tool discovery failed",
+                // The chain answers the refused dial with 502, a rejection.
+                "data": {"servers": [{"server": "weather", "reason": "rejected"}]},
+            },
+        }),
+        "an outage must not read as an empty catalog"
+    );
+}
+
+#[test]
 fn current_profile_discovery_runs_on_the_backend_session_endpoint() {
     // Two replicas behind one cluster, each knowing only the sessions it
     // minted. Round-robin would move the exchanges after `initialize` to the

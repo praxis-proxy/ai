@@ -117,6 +117,18 @@ pub(crate) struct CallerCatalog {
     /// Whether a listing is older than `max_age`, served while its
     /// rediscovery fails.
     stale: bool,
+    /// Every server whose discovery failed, when discovery left the caller
+    /// no tools at all.
+    outage: Option<Box<[ServerFailure]>>,
+}
+
+/// A discovering server whose last discovery for the caller failed.
+#[derive(Clone, Debug)]
+pub(crate) struct ServerFailure {
+    /// Configured server name.
+    pub server: String,
+    /// Stable reason label, as logged and counted.
+    pub reason: &'static str,
 }
 
 impl CallerCatalog {
@@ -149,12 +161,20 @@ impl CallerCatalog {
         Self {
             servers: kept,
             stale: false,
+            outage: None,
         }
     }
 
     /// Whether a listing is older than `max_age`.
     pub(crate) fn is_stale(&self) -> bool {
         self.stale
+    }
+
+    /// The failed servers when every server discovers its tools and each
+    /// one's discovery failed for this caller with no listing left to serve.
+    /// A server answering with an empty list is not a failure.
+    pub(crate) fn outage(&self) -> Option<&[ServerFailure]> {
+        self.outage.as_deref()
     }
 
     /// Every tool, server by server.
@@ -197,6 +217,8 @@ struct CacheEntry {
     /// The last good listing; `None` when no discovery has succeeded or a
     /// backend refused the caller.
     tools: Option<ServerTools>,
+    /// Reason the last discovery failed; `None` after a success.
+    failure: Option<&'static str>,
 }
 
 /// State behind the cache lock.
@@ -217,6 +239,8 @@ pub(crate) struct Cached {
     pub fresh: bool,
     /// Whether `tools` is older than `max_age`.
     pub stale: bool,
+    /// Reason the last discovery failed, when no listing may be served.
+    pub failure: Option<&'static str>,
 }
 
 /// Bounded per-caller listing cache.
@@ -264,6 +288,7 @@ impl DiscoveryCache {
             fresh: entry.retry_at.is_some_and(|retry_at| now < retry_at)
                 || (entry.tools.is_some() && age < self.max_age),
             stale: usable && age >= self.max_age,
+            failure: entry.failure.filter(|_| !usable),
         };
         drop(inner);
         Some(cached)
@@ -280,6 +305,7 @@ impl DiscoveryCache {
                 last_used: now,
                 retry_at: None,
                 tools: Some(tools),
+                failure: None,
             },
         );
     }
@@ -287,7 +313,8 @@ impl DiscoveryCache {
     /// Record a failed discovery and defer the caller's next attempt for
     /// `server`. With `revoked`, the backend refused the caller, so its
     /// listing is dropped; otherwise the last good listing is kept.
-    pub(crate) fn defer(&self, caller: CatalogCaller, server: usize, revoked: bool, now: Instant) {
+    pub(crate) fn defer(&self, caller: CatalogCaller, server: usize, error: &DiscoveryError, now: Instant) {
+        let revoked = error.revokes();
         let retry_at = now.checked_add(FAILURE_RETRY_INTERVAL.min(self.max_age));
         let mut inner = self.lock();
         self.make_room(&mut inner, (caller, server), now);
@@ -296,8 +323,10 @@ impl DiscoveryCache {
             last_used: now,
             retry_at: None,
             tools: None,
+            failure: None,
         });
         entry.retry_at = retry_at;
+        entry.failure = Some(error.reason());
         if revoked {
             entry.tools = None;
         }
@@ -707,6 +736,9 @@ pub(crate) struct CallerListings {
     pub needed: Vec<usize>,
     /// Servers whose listing is older than `max_age`.
     stale: Vec<usize>,
+    /// Each server's last discovery failure while it has no listing, in
+    /// configuration order.
+    failures: Vec<Option<&'static str>>,
 }
 
 impl Discovery {
@@ -773,6 +805,7 @@ impl Discovery {
         let caller = CatalogCaller::from_forwarded(forwarded);
         let now = Instant::now();
         let mut listings = Vec::with_capacity(self.servers.len());
+        let mut failures = Vec::with_capacity(self.servers.len());
         let mut needed = Vec::new();
         let mut stale = Vec::new();
         for (index, settings) in self.servers.iter().enumerate() {
@@ -783,6 +816,7 @@ impl Discovery {
             if cached.as_ref().is_some_and(|cached| cached.stale) {
                 stale.push(index);
             }
+            failures.push(cached.as_ref().and_then(|cached| cached.failure));
             listings.push(cached.and_then(|cached| cached.tools));
         }
         CallerListings {
@@ -790,6 +824,7 @@ impl Discovery {
             listings,
             needed,
             stale,
+            failures,
         }
     }
 
@@ -809,12 +844,14 @@ impl Discovery {
                     if let Some(slot) = listings.listings.get_mut(index) {
                         *slot = Some(tools);
                     }
+                    listings.set_failure(index, None);
                 },
                 Err(error) => {
-                    self.cache.defer(listings.caller, index, error.revokes(), now);
+                    self.cache.defer(listings.caller, index, &error, now);
                     if error.revokes() {
                         listings.drop_listing(index);
                     }
+                    listings.set_failure(index, Some(error.reason()));
                     record_server_failure(view, index, &error);
                 },
             }
@@ -822,12 +859,23 @@ impl Discovery {
     }
 
     /// Log, count, and defer every needed server as failed with `error`.
-    pub(crate) fn fail_needed(&self, view: BrokerView<'_>, listings: &CallerListings, error: &DiscoveryError) {
+    pub(crate) fn fail_needed(&self, view: BrokerView<'_>, listings: &mut CallerListings, error: &DiscoveryError) {
         let now = Instant::now();
-        for index in &listings.needed {
-            self.cache.defer(listings.caller, *index, error.revokes(), now);
-            record_server_failure(view, *index, error);
+        for index in std::mem::take(&mut listings.needed) {
+            self.cache.defer(listings.caller, index, error, now);
+            listings.set_failure(index, Some(error.reason()));
+            record_server_failure(view, index, error);
         }
+    }
+
+    /// The caller's catalog, reporting an outage when every server
+    /// discovers its tools and each one failed with no listing to serve.
+    pub(crate) fn catalog(&self, view: BrokerView<'_>, listings: &CallerListings) -> CallerCatalog {
+        let mut catalog = listings.catalog(view);
+        if self.servers.iter().all(Option::is_some) {
+            catalog.outage = listings.outage(view);
+        }
+        catalog
     }
 
     /// Discover one server's listing.
@@ -923,6 +971,31 @@ impl CallerListings {
     /// Whether any listing in the catalog is older than `max_age`.
     pub(crate) fn has_stale(&self) -> bool {
         !self.stale.is_empty()
+    }
+
+    /// Record the outcome of the latest discovery of `server`.
+    fn set_failure(&mut self, server: usize, reason: Option<&'static str>) {
+        if let Some(slot) = self.failures.get_mut(server) {
+            *slot = reason;
+        }
+    }
+
+    /// Every server's failure, when none has a listing to serve and each
+    /// one's last discovery failed.
+    fn outage(&self, view: BrokerView<'_>) -> Option<Box<[ServerFailure]>> {
+        if self.listings.iter().any(Option::is_some) {
+            return None;
+        }
+        view.servers
+            .iter()
+            .zip(&self.failures)
+            .map(|(server, failure)| {
+                failure.map(|reason| ServerFailure {
+                    server: server.name.clone(),
+                    reason,
+                })
+            })
+            .collect()
     }
 
     /// Stop serving the listing of `server`.
@@ -1241,7 +1314,12 @@ mod tests {
     fn a_failure_defers_the_next_attempt_and_keeps_the_listing_within_the_grace() {
         let cache = DiscoveryCache::new(8, Duration::from_secs(60));
         let start = Instant::now();
-        cache.defer(caller("Bearer a"), 0, false, start);
+        cache.defer(
+            caller("Bearer a"),
+            0,
+            &DiscoveryError::Backend(McpBackendError::Timeout),
+            start,
+        );
         let first = cache
             .get(caller("Bearer a"), 0, start + Duration::from_secs(1))
             .unwrap();
@@ -1254,7 +1332,12 @@ mod tests {
 
         cache.store(caller("Bearer b"), 0, listing(0, "s", &["b"]), start);
         let later = start + Duration::from_secs(61);
-        cache.defer(caller("Bearer b"), 0, false, later);
+        cache.defer(
+            caller("Bearer b"),
+            0,
+            &DiscoveryError::Backend(McpBackendError::Timeout),
+            later,
+        );
         let kept = cache.get(caller("Bearer b"), 0, later).unwrap();
         assert!(kept.fresh && kept.stale);
         assert_eq!(
@@ -1268,7 +1351,12 @@ mod tests {
         assert!(past.tools.is_none(), "a deferred retry does not extend the grace");
 
         let short = DiscoveryCache::new(8, Duration::from_secs(5));
-        short.defer(caller("Bearer a"), 0, false, start);
+        short.defer(
+            caller("Bearer a"),
+            0,
+            &DiscoveryError::Backend(McpBackendError::Timeout),
+            start,
+        );
         assert!(
             short
                 .get(caller("Bearer a"), 0, start + Duration::from_secs(6))
@@ -1282,7 +1370,12 @@ mod tests {
         let cache = DiscoveryCache::new(8, Duration::from_secs(60));
         let start = Instant::now();
         cache.store(caller("Bearer a"), 0, listing(0, "s", &["a"]), start);
-        cache.defer(caller("Bearer a"), 0, true, start + Duration::from_secs(1));
+        cache.defer(
+            caller("Bearer a"),
+            0,
+            &DiscoveryError::Backend(McpBackendError::Rejected { status: 403 }),
+            start + Duration::from_secs(1),
+        );
         let refused = cache
             .get(caller("Bearer a"), 0, start + Duration::from_secs(2))
             .unwrap();
