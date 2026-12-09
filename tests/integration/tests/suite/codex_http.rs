@@ -2628,7 +2628,7 @@ pub(super) fn http_response_script() -> Vec<HttpServerAction> {
 
 /// A single checked-in Responses SSE turn.
 #[expect(clippy::large_stack_frames, reason = "scripted turns are test fixtures")]
-fn http_response_turn() -> HttpServerAction {
+pub(super) fn http_response_turn() -> HttpServerAction {
     let reasoning = serde_json::json!({
         "id": "rs_http_acceptance",
         "type": "reasoning",
@@ -3326,12 +3326,24 @@ pub(super) async fn run_codex_with_client(
     options: CodexRunOptions<'_>,
     client_value: Option<&str>,
 ) -> CodexOutput {
+    run_codex_with_config(codex_bin, options, client_value, "").await
+}
+
+/// Run the isolated client with `extra_config` appended verbatim to its
+/// generated `config.toml`, after the provider table (for example, an
+/// `[mcp_servers.<name>]` table).
+pub(super) async fn run_codex_with_config(
+    codex_bin: &OsStr,
+    options: CodexRunOptions<'_>,
+    client_value: Option<&str>,
+    extra_config: &str,
+) -> CodexOutput {
     let execution_timeout = options.execution_timeout;
     let tolerate_timeout = options.tolerate_timeout;
     let SpawnedCodex {
         child,
         codex_home: _home,
-    } = spawn_codex(codex_bin, options, client_value);
+    } = spawn_codex_with_config(codex_bin, options, client_value, extra_config);
     let captured = capture_child_output(child, execution_timeout).await;
 
     let output = CodexOutput {
@@ -3359,6 +3371,18 @@ pub(super) struct SpawnedCodex {
 
 /// Start an isolated Codex process with an optional synthetic owner value.
 pub(super) fn spawn_codex(codex_bin: &OsStr, options: CodexRunOptions<'_>, client_value: Option<&str>) -> SpawnedCodex {
+    spawn_codex_with_config(codex_bin, options, client_value, "")
+}
+
+/// Start an isolated Codex process with `extra_config` appended verbatim to its
+/// generated `config.toml`, after the provider table (for example, an
+/// `[mcp_servers.<name>]` table).
+pub(super) fn spawn_codex_with_config(
+    codex_bin: &OsStr,
+    options: CodexRunOptions<'_>,
+    client_value: Option<&str>,
+    extra_config: &str,
+) -> SpawnedCodex {
     let CodexRunOptions {
         web_search,
         proxy_base_url,
@@ -3416,7 +3440,7 @@ name = "Praxis test gateway"
 base_url = "{proxy_base_url}/v1"
 wire_api = "responses"
 env_key = "PRAXIS_TEST_API_KEY"
-{mcp_server_keys}"#
+{mcp_server_keys}{extra_config}"#
     );
     std::fs::write(codex_home.path().join("config.toml"), config).expect("test config should be written");
 
@@ -4175,7 +4199,9 @@ async fn collect_pipe(
 
 /// Drain queued observations and assert that every accepted request is a
 /// `POST /v1/responses` carrying the synthetic credential.
-async fn observe_codex_requests(backend: &mut praxis_test_utils::HttpBackendGuard) -> Vec<CapturedHttpRequest> {
+pub(super) async fn observe_codex_requests(
+    backend: &mut praxis_test_utils::HttpBackendGuard,
+) -> Vec<CapturedHttpRequest> {
     let mut requests = Vec::new();
     let first_timeout = Duration::from_secs(10);
     let followup_timeout = Duration::from_secs(5);

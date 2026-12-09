@@ -21,6 +21,31 @@ fn pin_value(key: &str) -> String {
     pin_value_in(PIN_MANIFEST, key)
 }
 
+/// Read `key` from the `[codex.default_profile_fixtures."<fixture>"]` table.
+///
+/// [`pin_value`] returns the first matching line in the whole manifest, and
+/// every fixture table repeats the same keys, so this scopes the scan to one
+/// table.
+fn default_profile_fixture_value(fixture: &str, key: &str) -> String {
+    let manifest = std::fs::read_to_string(fixture_path(PIN_MANIFEST)).expect("pin manifest should be readable");
+    let header = format!("[codex.default_profile_fixtures.\"{fixture}\"]");
+    let needle = format!("{key} =");
+    let line = manifest
+        .lines()
+        .map(str::trim)
+        .skip_while(|line| *line != header)
+        .skip(1)
+        .take_while(|line| !line.starts_with('['))
+        .find(|line| line.starts_with(&needle))
+        .unwrap_or_else(|| panic!("pin manifest should declare {key} under {header}"));
+    line.split_once('=')
+        .expect("a pin line should contain =")
+        .1
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'')
+        .to_owned()
+}
+
 #[test]
 fn pin_toml_version_matches_harness_const() {
     assert_eq!(
@@ -138,4 +163,33 @@ fn codex_http_lane_runs_the_prebuilt_suite_binary() {
         1,
         "the codex-http job must invoke cargo exactly once, for the build outside the namespace"
     );
+}
+
+#[test]
+fn default_profile_fixtures_are_captured_and_recorded() {
+    // Offline client-tool compatibility tests load these captures of the
+    // pinned client's first request. Each must be checked in with provenance
+    // naming the version it came from; recapture with the ignored tests in
+    // `codex_default_profile_capture`.
+    for fixture in [
+        "default-profile-first-request.json",
+        "default-profile-mcp-first-request.json",
+    ] {
+        let relative = format!("codex-cli/{fixture}");
+        assert!(
+            fixture_path(&relative).is_file(),
+            "fixtures/{relative} should exist; capture it with codex_default_profile_capture"
+        );
+        for key in ["captured_with_version", "capture_method"] {
+            assert!(
+                !default_profile_fixture_value(fixture, key).is_empty(),
+                "{fixture} should record {key}"
+            );
+        }
+        assert_eq!(
+            default_profile_fixture_value(fixture, "sanitized"),
+            "true",
+            "{fixture} should be recorded as sanitized"
+        );
+    }
 }
