@@ -85,6 +85,16 @@ pub trait SemanticModelSelector: Send + Sync {
 /// model, aliases/defaults, authorization/quota, guardrails, and routing. Body
 /// hooks must run in the main chain, not a conditional branch subchain. Pipeline
 /// body limits bound inspection; response bodies (including SSE) are untouched.
+/// A later `openai_responses_model_rewrite` can change the provider body model
+/// while selection's header keeps the public effective identity. In respect mode,
+/// rewriting `codex-mini` through a `codex-*` alias to `llama-3.3-70b` leaves the
+/// selection header as `codex-mini`. Routes using that header must match allowed
+/// public aliases, not rewritten backend names. When adapting alias-routing chains,
+/// change only Chat Completions routes to selection's header and public alias values.
+/// Keep `/v1/responses` routes on the rewriter's promotion header (for example,
+/// `x-praxis-ai-effective-model`), since selection bypasses Responses. Selection's
+/// header name must differ from the rewriter's promotion header. Keep unknown chat
+/// aliases unmatched, including by catch-all routes.
 /// For `token_rate_limit` rules that match or key on the model header, use this
 /// filter's configured header and fixed reservations for every rule in that limiter
 /// (`reserved_tokens` or `estimation.strategy: fixed`). A body-dependent rule makes
@@ -96,7 +106,10 @@ pub trait SemanticModelSelector: Send + Sync {
 /// On responses to chat requests that published an effective model, the configured
 /// model header is replaced with that identity. Other responses retain the upstream header.
 /// Only `POST /v1/chat/completions` is supported initially. All other operations
-/// bypass selection. Configure `conditions: [{when: {methods: [POST], path:
+/// bypass selection. The example rejects non-POST requests to the chat path with
+/// 405 and `Allow: POST` before selection or routing. Add equivalent method admission
+/// when composing a chain that routes by this header, since bypassed requests retain
+/// untrusted client values. Configure `conditions: [{when: {methods: [POST], path:
 /// /v1/chat/completions}}]` as in the example: the pinned Core revision excludes
 /// nonmatching method/path conditions before pre-reading. Without those
 /// conditions the endpoint guard still skips selection, but this filter retains
@@ -113,7 +126,10 @@ pub trait SemanticModelSelector: Send + Sync {
 /// Model-keyed quota has the same trust boundary: with `header: X-Model` and
 /// `key: model`, bypassed requests can choose and rotate their quota bucket.
 /// Scope the limiter to requests processed by selection using the same filter-level
-/// `conditions`, or remove or overwrite the model header before the limiter runs.
+/// `conditions`. Requests outside those conditions consume no quota from that
+/// limiter. If bypassed operations still need quota, use a separate limiter for
+/// them, or keep the shared limiter and remove or overwrite the model header
+/// before the limiter runs.
 /// Per-rule `match:` supports header values, not method/path conditions. Excluding
 /// a header from routing alone does not protect quota identity.
 ///
@@ -223,7 +239,7 @@ impl ModelSelectionFilter {
             return Err(error(
                 503,
                 "semantic_unavailable",
-                "Semantic model selection is unavailable.",
+                "Automatic model selection is unavailable. Ask your administrator to configure automatic model selection.",
             ));
         };
         let model = selector.select_model(ctx, request).await?;
@@ -231,7 +247,7 @@ impl ModelSelectionFilter {
             return Err(error(
                 503,
                 "semantic_unavailable",
-                "No valid model selection is available.",
+                "No valid model selection is available. Ask your administrator to repair automatic model selection.",
             ));
         }
         Ok(model)
@@ -263,7 +279,8 @@ impl ModelSelectionFilter {
         original: Option<String>,
     ) -> Result<(), FilterError> {
         self.stamp(ctx, &model)?;
-        ctx.record_ai_metadata(EFFECTIVE_MODEL, model);
+        // Response headers and metrics require this identity; it cannot be best-effort.
+        ctx.filter_metadata.insert(EFFECTIVE_MODEL, model)?;
         if let Some(original) = original {
             ctx.record_ai_metadata("model_selection.original_model", original);
         }

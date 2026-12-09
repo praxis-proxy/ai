@@ -17,7 +17,7 @@ use async_trait::async_trait;
 use praxis_ai_filters::{ModelSelectionFilter, SemanticModelSelector};
 use praxis_filter::{FilterFactory, HttpFilterContext, Rejection};
 use praxis_test_utils::{
-    StatefulCapturingBackend, StatefulCapturingGuard, free_port, http_send, parse_body, parse_status,
+    StatefulCapturingBackend, StatefulCapturingGuard, free_port, http_send, parse_body, parse_header, parse_status,
     start_proxy_with_registry,
 };
 use serde_json::{Map, Value};
@@ -156,6 +156,13 @@ fn model_selection_auto_without_selector_returns_503_and_never_reaches_a_pool() 
         assert_eq!(parse_status(&raw), 503, "{raw}");
         let envelope: Value = serde_json::from_str(&parse_body(&raw)).unwrap();
         assert_eq!(envelope["error"]["code"], "semantic_unavailable");
+        assert!(
+            envelope["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("Ask your administrator to configure automatic model selection."),
+            "{raw}"
+        );
     }
     assert!(backends.small.requests().is_empty());
     assert!(backends.large.requests().is_empty());
@@ -216,12 +223,48 @@ fn model_selection_invalid_identities_fail_before_selection_and_pool_forwarding(
 }
 
 #[test]
+fn model_selection_example_rejects_non_post_chat_requests_before_pool_forwarding() {
+    for mode in ["respect_client", "auto_route"] {
+        let backends = Backends::new();
+        let mut yaml = serde_yaml::to_value(backends.config()).unwrap();
+        configured_filter(&mut yaml, "model_selection")["mode"] = mode.into();
+        let config = praxis_core::config::Config::from_yaml(&serde_yaml::to_string(&yaml).unwrap()).unwrap();
+        let proxy = praxis_test_utils::start_proxy(&config);
+        for method in ["GET", "HEAD", "PUT", "PATCH", "DELETE", "OPTIONS"] {
+            for path in ["/v1/chat/completions", "/v1/chat/completions?stream=true"] {
+                for hints in [
+                    "X-Gateway-Model-Name: small\r\n",
+                    "X-Gateway-Model-Name: reasoning-large\r\n",
+                    "X-Gateway-Model-Name: small\r\nx-gateway-model-name: reasoning-large\r\n",
+                    "",
+                ] {
+                    let request = format!(
+                        "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{hints}Content-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let raw = http_send(proxy.addr(), &request);
+                    assert_eq!(parse_status(&raw), 405, "{mode}, {method}, {path}, {hints:?}: {raw}");
+                    assert_eq!(parse_header(&raw, "allow").as_deref(), Some("POST"));
+                }
+            }
+        }
+        assert!(
+            backends.small.requests().is_empty(),
+            "rejected methods must not reach small"
+        );
+        assert!(
+            backends.large.requests().is_empty(),
+            "rejected methods must not reach large"
+        );
+    }
+}
+
+#[test]
 fn model_selection_non_inference_requests_reach_their_routes_in_both_modes() {
     for mode in ["respect_client", "auto_route"] {
         let backends = Backends::new();
         let mut yaml = serde_yaml::to_value(backends.config()).unwrap();
-        yaml["filter_chains"][0]["filters"][0]["mode"] = mode.into();
-        let routes = yaml["filter_chains"][0]["filters"][1]["routes"]
+        configured_filter(&mut yaml, "model_selection")["mode"] = mode.into();
+        let routes = configured_filter(&mut yaml, "router")["routes"]
             .as_sequence_mut()
             .unwrap();
         for path in ["/health", "/v1/models"] {
@@ -244,10 +287,15 @@ fn model_selection_non_inference_requests_reach_their_routes_in_both_modes() {
 fn model_selection_kserve_translation_preserves_public_routing_identity() {
     let backends = Backends::new();
     let mut yaml = serde_yaml::to_value(backends.config()).unwrap();
+    configured_filter(&mut yaml, "router")["routes"][0]["headers"]["x-gateway-model-name"] =
+        "publishers/ns/models/small".into();
     let filters = yaml["filter_chains"][0]["filters"].as_sequence_mut().unwrap();
-    filters[1]["routes"][0]["headers"]["x-gateway-model-name"] = "publishers/ns/models/small".into();
+    let router = filters
+        .iter()
+        .position(|entry| entry["filter"].as_str() == Some("router"))
+        .unwrap();
     filters.insert(
-        1,
+        router,
         serde_yaml::from_str("filter: llmisvc_model_provider_resolver\nheader: X-Gateway-Model-Name").unwrap(),
     );
     let config = praxis_core::config::Config::from_yaml(&serde_yaml::to_string(&yaml).unwrap()).unwrap();
@@ -269,6 +317,16 @@ fn model_selection_kserve_translation_preserves_public_routing_identity() {
     assert_eq!(serde_json::from_str::<Value>(&request.body).unwrap()["model"], "small");
     assert_stamp_and_length(request, "publishers/ns/models/small");
     assert!(backends.large.requests().is_empty());
+}
+
+/// Find the intended filter independently of endpoint-admission entries in the example.
+fn configured_filter<'a>(yaml: &'a mut serde_yaml::Value, name: &str) -> &'a mut serde_yaml::Value {
+    yaml["filter_chains"][0]["filters"]
+        .as_sequence_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|entry| entry["filter"].as_str() == Some(name))
+        .unwrap()
 }
 
 /// The actual example, with real listeners and two distinguishable capturing pools.

@@ -15,6 +15,16 @@ listeners:
 filter_chains:
   - name: inference
     filters:
+      - filter: static_response
+        conditions:
+          - when:
+              path: /v1/chat/completions
+          - unless:
+              methods: [POST]
+        status: 405
+        headers:
+          - name: Allow
+            value: POST
       - filter: model_selection
         conditions:
           - when:

@@ -96,6 +96,21 @@ owns the assembled production order. Run body filters in the main incoming
 chain: branch subchains skip required body hooks. Inspection inherits core's
 configured body limits.
 
+When a later `openai_responses_model_rewrite` maps an alias, selection's header
+keeps the public effective identity (the client alias in respect mode). For
+example, a `codex-*` rewrite can change the body model from `codex-mini` to
+`llama-3.3-70b` while `X-Gateway-Model-Name` remains `codex-mini`. A router using
+that selection header must match the allowed public aliases, such as
+`codex-mini`, rather than the rewritten backend name. When adapting the
+[model-rewrite example](../../examples/configs/openai/responses/model-rewrite.yaml),
+change only the `POST /v1/chat/completions` routes to selection's header and
+allowed public alias values. Keep `/v1/responses` routes on the rewriter's
+`x-praxis-ai-effective-model` header: selection bypasses Responses and does not
+stamp its header there. Selection's header name must differ from the rewriter's
+promotion header so rewriting cannot overwrite the trusted selection stamp.
+A wildcard rewrite does not create public alias routes; keep unknown chat
+aliases unmatched, including by catch-all routes.
+
 For model-aware `token_rate_limit` rules, align the quota header with selection's
 routing header and use fixed reservations for **every** rule in that limiter
 (`reserved_tokens` or `estimation.strategy: fixed`). Body-dependent estimation
@@ -107,7 +122,11 @@ explicit header matcher/key to read it instead. A separate client-supplied
 
 The initial endpoint scope is `POST /v1/chat/completions` (query strings do not
 change matching). Other methods, catalog/health requests, Responses, Anthropic,
-MCP, and A2A bypass selection. Configure the filter's existing conditions as in
+MCP, and A2A bypass selection. The example rejects non-POST requests to the chat
+path with 405 and `Allow: POST` before selection or routing, so client-supplied
+model headers cannot route those requests to a pool. This method guard belongs
+to the assembled chain; the selection filter itself still bypasses other
+operations. Configure the filter's existing conditions as in
 the example to also exclude its pre-read buffering requirement:
 
 ```yaml
@@ -149,10 +168,13 @@ The same trust boundary applies to model-keyed quota. For example, with
 `header: X-Model` and `key: model`, a bypassed `POST /v1/responses` can choose
 its quota bucket by sending `X-Model`; rotating the value evades a per-model
 limit. Scope the limiter to requests processed by selection using the same
-filter-level `conditions`, or remove or overwrite the configured model header
-in a separate step **before the limiter runs**. Per-rule `match:` supports header
-values, not method/path conditions. Preventing a route match alone does not
-protect quota identity.
+filter-level `conditions`. Requests outside those conditions, including
+`POST /v1/responses`, consume no quota from that limiter. If bypassed operations
+still need quota, use a separate limiter for them, or keep the shared limiter
+and remove or overwrite the configured model header in a separate step
+**before the limiter runs**. Per-rule `match:` supports header values, not
+method/path conditions. Preventing a route match alone does not protect quota
+identity.
 
 For KServe publisher IDs, [`llmisvc_model_provider_resolver`](../filters/routing/llmisvc_model_provider_resolver.md)
 can follow selection with the same configured header. When its whole-body

@@ -533,6 +533,14 @@ async fn missing_selector_returns_503_without_falling_back_to_the_client_model()
         panic!("accepted without selector")
     };
     assert_eq!(rejection.status, 503);
+    let envelope: Value = serde_json::from_slice(rejection.body.as_deref().unwrap()).unwrap();
+    assert_eq!(envelope["error"]["code"], "semantic_unavailable");
+    assert!(
+        envelope["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Ask your administrator to configure automatic model selection.")
+    );
     assert!(
         rejection
             .headers
@@ -597,6 +605,14 @@ async fn rejects_unsafe_selector_results() {
             panic!("accepted unsafe selector result")
         };
         assert_eq!(rejection.status, 503);
+        let envelope: Value = serde_json::from_slice(rejection.body.as_deref().unwrap()).unwrap();
+        assert_eq!(envelope["error"]["code"], "semantic_unavailable");
+        assert!(
+            envelope["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("Ask your administrator to repair automatic model selection.")
+        );
         assert_eq!(body.as_deref(), Some(raw.as_slice()));
         assert_eq!(selector.calls.load(Ordering::SeqCst), 1);
         assert!(ctx.extra_request_headers.is_empty());
@@ -634,6 +650,100 @@ async fn end_of_stream_only_and_single_trusted_header_replaces_spoofs() {
     assert_eq!(ctx.extra_request_headers, [("x-unrelated".into(), "keep".into())]);
     assert_eq!(ctx.request_headers_to_set.len(), 1);
     assert_eq!(ctx.request_headers_to_set[0].1, "large");
+}
+
+#[tokio::test]
+async fn auto_route_propagates_effective_model_metadata_exhaustion_from_selector() {
+    struct FillingSelector;
+
+    #[async_trait]
+    impl SemanticModelSelector for FillingSelector {
+        async fn select_model(
+            &self,
+            ctx: &mut HttpFilterContext<'_>,
+            _: &Map<String, Value>,
+        ) -> Result<String, Rejection> {
+            for index in 0..128 {
+                ctx.filter_metadata
+                    .insert(format!("selector.{index}"), "value")
+                    .unwrap();
+            }
+            Ok("small".to_owned())
+        }
+    }
+
+    let filter = ModelSelectionFilter::from_config_with_selector(
+        &serde_yaml::from_str("mode: auto_route").unwrap(),
+        Arc::new(FillingSelector),
+    )
+    .unwrap();
+    let request = make_request(http::Method::POST, "/v1/chat/completions");
+    let mut ctx = make_filter_context(&request);
+    let mut body = Some(Bytes::from_static(br#"{"messages":[]}"#));
+    let error = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap_err();
+    let rejected = error.downcast_ref::<praxis_filter::MetadataRejected>().unwrap();
+    assert_eq!(rejected.limit(), praxis_filter::MetadataLimit::EntryCount);
+    assert_eq!(rejected.key(), EFFECTIVE_MODEL);
+    assert!(ctx.filter_metadata.get(EFFECTIVE_MODEL).is_none());
+}
+
+#[tokio::test]
+async fn respect_client_propagates_effective_model_metadata_exhaustion() {
+    let selector = selector("large", None);
+    let filter = filter("mode: respect_client", &selector);
+    let request = make_request(http::Method::POST, "/v1/chat/completions");
+    let mut ctx = make_filter_context(&request);
+    for index in 0..128 {
+        ctx.filter_metadata.insert(format!("prior.{index}"), "value").unwrap();
+    }
+    let mut body = Some(Bytes::from_static(br#"{"model":"small","messages":[]}"#));
+    let error = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap_err();
+    let rejected = error.downcast_ref::<praxis_filter::MetadataRejected>().unwrap();
+    assert_eq!(rejected.limit(), praxis_filter::MetadataLimit::EntryCount);
+    assert_eq!(rejected.key(), EFFECTIVE_MODEL);
+    assert_eq!(selector.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "capacity boundaries verify request, metrics, and response identity on the same context"
+)]
+async fn effective_model_remains_available_at_metadata_capacity() {
+    let selector = selector("small", None);
+    let filter = filter("mode: auto_route", &selector);
+    let request = make_request(http::Method::POST, "/v1/chat/completions");
+    for replace_existing in [false, true] {
+        let mut ctx = make_filter_context(&request);
+        for index in 0..127 {
+            ctx.filter_metadata.insert(format!("prior.{index}"), "value").unwrap();
+        }
+        if replace_existing {
+            ctx.filter_metadata.insert(EFFECTIVE_MODEL, "previous").unwrap();
+        }
+        let mut body = Some(Bytes::from_static(br#"{"model":"client","messages":[]}"#));
+        assert!(matches!(
+            filter.on_request_body(&mut ctx, &mut body, true).await.unwrap(),
+            FilterAction::Continue
+        ));
+        assert_eq!(ctx.filter_metadata.len(), 128);
+        assert_eq!(ctx.filter_metadata.get(EFFECTIVE_MODEL), Some("small"));
+        assert_eq!(crate::llm_metrics::resolve_model(&ctx), "small");
+        assert_eq!(ctx.request_headers_to_set[0].1, "small");
+        let mut response = crate::test_utils::make_response();
+        response
+            .headers
+            .insert("x-gateway-model-name", "upstream".parse().unwrap());
+        ctx.response_header = Some(&mut response);
+        assert!(matches!(
+            filter.on_response(&mut ctx).await.unwrap(),
+            FilterAction::Continue
+        ));
+        assert_eq!(
+            ctx.response_header.as_ref().unwrap().headers["x-gateway-model-name"],
+            "small"
+        );
+    }
 }
 
 #[tokio::test]
