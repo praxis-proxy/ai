@@ -9,7 +9,6 @@ use std::{
     time::Duration,
 };
 
-use praxis_core::config::ChainRef;
 use praxis_filter::FilterError;
 use serde::Deserialize;
 
@@ -17,7 +16,7 @@ use crate::{
     json_body::MAX_JSON_BODY_BYTES,
     mcp_core::{
         admission::{ConnectorToolPolicy, McpAdmissionPolicy},
-        connector::{ConnectorConfig, ToolAdmissionConfig, validate_connectors, validate_dial_modes},
+        connector::{ConnectorConfig, ToolAdmissionConfig, validate_broker_dial_mode, validate_connectors},
         execute::MIN_RETAINED_RESULT_BYTES,
     },
 };
@@ -75,22 +74,11 @@ pub(super) struct AnthropicMcpConnectorConfig {
     #[serde(default)]
     pub connectors: Vec<ConnectorConfig>,
 
-    /// Whether client `mcp_servers` entries that match no connector may be
-    /// dialed at their `url`. Off by default: unmatched servers are rejected
-    /// with a 400. Turning it on requires `client_server_chain`.
+    /// Whether client `mcp_servers` URLs that match no connector may be dialed
+    /// directly. Off by default: unmatched servers are rejected with a 400.
+    /// Must stay off when a connector sets `broker_path`.
     #[serde(default)]
     pub allow_client_servers: bool,
-
-    /// Chain that client `mcp_servers` entries matching no connector run, in
-    /// place of `outbound_chain`: an inline chain or a top-level
-    /// `filter_chains` name. Required when `allow_client_servers` is on, and
-    /// must hold a `policy` filter. The connector's `outbound_chain`, its
-    /// broker, credentials, and forwarded headers never reach these servers.
-    /// Each exchange is dialed at the entry's `url` under the proxy's
-    /// private-address policy, and carries that URL's host as `Host`, so
-    /// `policy` can decide by host.
-    #[serde(default)]
-    pub client_server_chain: Option<ChainRef>,
 
     /// Operator metadata admission for MCP tools.
     #[serde(default)]
@@ -234,8 +222,6 @@ pub(super) struct ValidatedConfig {
     pub max_result_bytes: usize,
     /// Per-round retained ceiling.
     pub max_total_result_bytes: usize,
-    /// Chain request-named servers run, bound by the filter constructor.
-    pub client_server_chain: Option<ChainRef>,
 }
 
 /// Validate the raw configuration.
@@ -243,9 +229,8 @@ pub(super) struct ValidatedConfig {
 /// # Errors
 ///
 /// Returns [`FilterError`] for an invalid limit, slot, forwarded header, or
-/// connector, for two connectors sharing one URL, for `broker_path`
-/// connectors mixed with URL connectors, or for `allow_client_servers`
-/// without `client_server_chain`.
+/// connector, for two connectors sharing one URL, or for `broker_path`
+/// connectors mixed with URL connectors or with `allow_client_servers`.
 #[expect(clippy::too_many_lines, reason = "linear validation and connector indexing")]
 pub(super) fn build_config(cfg: AnthropicMcpConnectorConfig) -> Result<ValidatedConfig, FilterError> {
     validate_connectors(FILTER_NAME, &cfg.connectors)?;
@@ -254,12 +239,11 @@ pub(super) fn build_config(cfg: AnthropicMcpConnectorConfig) -> Result<Validated
     let forward_headers = parse_forward_headers(&cfg.forward_headers)?;
     validate_limits(&cfg)?;
 
-    validate_dial_modes(
+    validate_broker_dial_mode(
         FILTER_NAME,
         &cfg.connectors,
         cfg.allow_client_servers,
-        "allow_client_servers: true",
-        cfg.client_server_chain.is_some(),
+        "allow_client_servers: false",
     )?;
     let selection = if cfg.connectors.iter().any(|connector| connector.broker_path.is_some()) {
         ConnectorSelection::ByName
@@ -322,7 +306,6 @@ pub(super) fn build_config(cfg: AnthropicMcpConnectorConfig) -> Result<Validated
         max_parallel_calls: cfg.max_parallel_calls,
         max_result_bytes: cfg.max_result_bytes,
         max_total_result_bytes: cfg.max_total_result_bytes,
-        client_server_chain: cfg.client_server_chain,
     })
 }
 

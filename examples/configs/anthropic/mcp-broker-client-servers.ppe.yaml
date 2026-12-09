@@ -1,9 +1,0 @@
-# Policy for request-named MCP servers in mcp-broker-client-servers.yaml:
-# admit servers at host `localhost`, deny every other host.
-global:
-  authorization:
-    pre_invocation:
-      - cel:
-          expr: "http.host == 'localhost'"
-  pdp:
-    - kind: cel

@@ -34,8 +34,8 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use praxis_core::config::InsecureOptions;
 use praxis_filter::{
-    BodyAccess, BodyMode, ChainBindingContext, FilterAction, FilterError, FilterPipeline, HttpFilter,
-    HttpFilterContext, Rejection, parse_filter_config,
+    BodyAccess, BodyMode, FilterAction, FilterError, FilterPipeline, HttpFilter, HttpFilterContext, Rejection,
+    parse_filter_config,
 };
 use tracing::{debug, warn};
 
@@ -63,7 +63,6 @@ use super::{
 #[cfg(any(feature = "openai-agentic-loop", all(test, feature = "store-sqlite")))]
 use crate::mcp_core::{
     classify::{McpDisposition, classify_mcp},
-    connector::bind_client_server_chain,
     execute::size_limit_fallback,
     fingerprint::target_fingerprint,
 };
@@ -288,11 +287,6 @@ fn settle_mcp_execution(state: &mut ResponsesState, results: &[McpCallResult]) -
 /// bodies, and, when any connector sets `broker_path`, a chain that can
 /// neither select a destination nor answer locally. A `broker_path` call
 /// fails when no `outbound_chain` is configured.
-///
-/// MCP tools that name their own `server_url` are rejected unless
-/// `require_connector` is false. They then run `client_server_chain`, never
-/// `outbound_chain`: one request can use a broker connector and its own
-/// servers, and those servers receive only what the request gave them.
 pub struct McpConnectorFilter {
     /// Per-filter namespace preventing sessions from crossing dispatcher
     /// configuration boundaries within one logical execution.
@@ -305,9 +299,6 @@ pub struct McpConnectorFilter {
     /// Its finalized posture also decides whether private MCP destinations
     /// are permitted.
     pub(super) outbound_pipeline: Arc<FilterPipeline>,
-    /// Chain that request-named MCP servers run, bound from
-    /// `client_server_chain`. Their exchanges fail without one.
-    pub(super) client_server_chain: Option<Arc<FilterPipeline>>,
     /// Trusted request headers explicitly allowed across the MCP boundary.
     pub(super) forward_headers: Vec<http::HeaderName>,
     /// Operator approval floor combined monotonically with each tool's client
@@ -357,7 +348,7 @@ pub struct McpConnectorFilter {
 }
 
 impl McpConnectorFilter {
-    /// Build from parsed YAML config, binding `client_server_chain`.
+    /// Build from parsed YAML config.
     ///
     /// Core binds a configured `outbound_chain` to this instance (see
     /// [`HttpFilter::outbound_http_requirements`]). The selector-only pipeline
@@ -365,53 +356,25 @@ impl McpConnectorFilter {
     ///
     /// # Errors
     ///
-    /// Returns [`FilterError`] if the config is invalid, `client_server_chain`
-    /// fails to bind or holds no `policy` filter, or the selector-only
+    /// Returns [`FilterError`] if the config is invalid or the selector-only
     /// pipeline cannot be built.
-    pub fn from_config(
-        config: &serde_yaml::Value,
-        ctx: &ChainBindingContext<'_>,
-    ) -> Result<Box<dyn HttpFilter>, FilterError> {
+    pub fn from_config(config: &serde_yaml::Value) -> Result<Box<dyn HttpFilter>, FilterError> {
         let cfg: McpConnectorConfig = parse_filter_config("openai_mcp_connector", config)?;
         let validated = build_config(cfg)?;
-        let client_server_chain = validated
-            .client_server_chain
-            .as_ref()
-            .map(|chain| bind_client_server_chain("openai_mcp_connector", chain, ctx))
-            .transpose()?;
         // Posture stays at its safe default until pipeline finalization
         // propagates the operator's global insecure options.
         let outbound_pipeline = mcp_client::build_bare_outbound_pipeline(false)
             .map_err(|error| FilterError::from(format!("openai_mcp_connector: {error}")))?;
-        Self::assemble(&validated, outbound_pipeline, client_server_chain)
-    }
-
-    /// Build without chain binding. A configured `client_server_chain` runs
-    /// the selector-only pipeline, so tests can dial request-named servers.
-    #[cfg(test)]
-    pub(super) fn from_unbound_config(config: &serde_yaml::Value) -> Result<Box<dyn HttpFilter>, FilterError> {
-        Self::build_unbound(config, false)
+        Self::assemble(&validated, outbound_pipeline)
     }
 
     #[cfg(test)]
     pub(super) fn from_config_allow_private(config: &serde_yaml::Value) -> Result<Box<dyn HttpFilter>, FilterError> {
-        Self::build_unbound(config, true)
-    }
-
-    #[cfg(test)]
-    fn build_unbound(config: &serde_yaml::Value, allow_private: bool) -> Result<Box<dyn HttpFilter>, FilterError> {
         let cfg: McpConnectorConfig = parse_filter_config("openai_mcp_connector", config)?;
         let validated = build_config(cfg)?;
-        let bare = || {
-            mcp_client::build_bare_outbound_pipeline(allow_private)
-                .map_err(|error| FilterError::from(format!("openai_mcp_connector: {error}")))
-        };
-        let client_server_chain = validated
-            .client_server_chain
-            .as_ref()
-            .map(|_chain| bare())
-            .transpose()?;
-        Self::assemble(&validated, bare()?, client_server_chain)
+        let outbound_pipeline = mcp_client::build_bare_outbound_pipeline(true)
+            .map_err(|error| FilterError::from(format!("openai_mcp_connector: {error}")))?;
+        Self::assemble(&validated, outbound_pipeline)
     }
 
     /// Assemble the filter from a validated config and a bound outbound pipeline.
@@ -422,7 +385,6 @@ impl McpConnectorFilter {
     fn assemble(
         validated: &McpConnectorConfig,
         outbound_pipeline: Arc<FilterPipeline>,
-        client_server_chain: Option<Arc<FilterPipeline>>,
     ) -> Result<Box<dyn HttpFilter>, FilterError> {
         let connectors = validated
             .connectors
@@ -459,7 +421,6 @@ impl McpConnectorFilter {
             user_credential_slot: validated.user_credential.clone(),
             authorization_assertion_slot: validated.authorization_assertion.clone(),
             outbound_pipeline,
-            client_server_chain,
             forward_headers: validated
                 .forward_headers
                 .iter()
@@ -1186,28 +1147,19 @@ impl HttpFilter for McpConnectorFilter {
         // bound outbound pipeline. It is uniquely owned during configuration, so
         // `Arc::get_mut` succeeds; a shared handle would mean the pipeline was
         // already cloned before finalization, which must not happen.
-        for pipeline in std::iter::once(&mut self.outbound_pipeline).chain(self.client_server_chain.as_mut()) {
-            if let Some(pipeline) = Arc::get_mut(pipeline) {
-                visitor(pipeline);
-            } else {
-                debug_assert!(false, "outbound pipeline must be uniquely owned during configuration");
-            }
+        if let Some(pipeline) = Arc::get_mut(&mut self.outbound_pipeline) {
+            visitor(pipeline);
+        } else {
+            debug_assert!(false, "outbound pipeline must be uniquely owned during configuration");
         }
     }
 
     fn referenced_files(&self) -> Vec<std::path::PathBuf> {
-        let mut files = self.outbound_pipeline.referenced_files();
-        if let Some(chain) = &self.client_server_chain {
-            files.extend(chain.referenced_files());
-        }
-        files
+        self.outbound_pipeline.referenced_files()
     }
 
     fn apply_insecure_options(&self, options: &InsecureOptions) {
         self.outbound_pipeline.apply_insecure_options(options);
-        if let Some(chain) = &self.client_server_chain {
-            chain.apply_insecure_options(options);
-        }
     }
 
     fn request_body_access(&self) -> BodyAccess {
@@ -1422,12 +1374,9 @@ impl HttpFilter for McpConnectorFilter {
         // discovery and `tools/call` execution dial through it. Fail closed if the
         // pipeline exposes no shared sub-request client: an MCP callout cannot dial
         // without it, so reject rather than silently skip MCP work.
-        let Some(callout) = mcp_client::McpCallout::from_context(
-            ctx,
-            Arc::clone(&self.outbound_pipeline),
-            self.client_server_chain.as_ref(),
-        )
-        .map(|callout| callout.with_broker_connectors(Arc::clone(&self.broker_connectors))) else {
+        let Some(callout) = mcp_client::McpCallout::from_context(ctx, Arc::clone(&self.outbound_pipeline))
+            .map(|callout| callout.with_broker_connectors(Arc::clone(&self.broker_connectors)))
+        else {
             return Ok(Self::no_subrequest_client_action());
         };
 

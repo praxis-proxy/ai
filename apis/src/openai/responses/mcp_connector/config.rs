@@ -3,7 +3,6 @@
 
 //! Configuration for the `openai_mcp_connector` filter.
 
-use praxis_core::config::ChainRef;
 use praxis_filter::FilterError;
 use serde::Deserialize;
 
@@ -11,7 +10,7 @@ use crate::{
     json_body::MAX_JSON_BODY_BYTES,
     mcp_core::{
         classify::ApprovalFloor,
-        connector::{ConnectorConfig, ToolAdmissionConfig, validate_connectors, validate_dial_modes},
+        connector::{ConnectorConfig, ToolAdmissionConfig, validate_broker_dial_mode, validate_connectors},
         execute::MIN_RETAINED_RESULT_BYTES,
     },
     openai::responses::body_limits::validate_size_limit,
@@ -85,21 +84,13 @@ pub(crate) struct McpConnectorConfig {
     #[serde(default)]
     pub authorization_assertion: Option<String>,
 
-    /// Require MCP tool entries to reference an operator-configured connector
-    /// (default: true). Set false to also accept MCP tools that name their own
-    /// `server_url`; those run `client_server_chain`, which is then required.
-    #[serde(default = "default_require_connector")]
-    pub require_connector: bool,
-
-    /// Chain that MCP tools naming their own `server_url` run, in place of
-    /// `outbound_chain`: an inline chain or a top-level `filter_chains` name.
-    /// Required when `require_connector` is false, and must hold a `policy`
-    /// filter. The connector's `outbound_chain`, its broker, credentials, and
-    /// forwarded headers never reach these servers. Each exchange is dialed at
-    /// the tool's `server_url` under the proxy's private-address policy, and
-    /// carries that URL's host as `Host`, so `policy` can decide by host.
+    /// Require MCP tool entries to reference an operator-configured connector.
+    ///
+    /// When false, client-selected direct `server_url` entries remain allowed for
+    /// deployments that intentionally mix public direct servers with scoped
+    /// connector traffic.
     #[serde(default)]
-    pub client_server_chain: Option<ChainRef>,
+    pub require_connector: bool,
 
     /// Trusted request headers forwarded to connector-backed MCP `initialize`
     /// and tool requests.
@@ -203,11 +194,6 @@ impl MinimumApproval {
     }
 }
 
-/// Default value for `require_connector`: request-named servers are rejected.
-fn default_require_connector() -> bool {
-    true
-}
-
 /// Default value for `timeout_ms`.
 fn default_call_timeout_ms() -> u64 {
     DEFAULT_CALL_TIMEOUT_MS
@@ -285,12 +271,11 @@ pub(crate) fn build_config(mut cfg: McpConnectorConfig) -> Result<McpConnectorCo
         return Err("openai_mcp_connector: max_tools must be greater than 0".into());
     }
     validate_connectors("openai_mcp_connector", &cfg.connectors)?;
-    validate_dial_modes(
+    validate_broker_dial_mode(
         "openai_mcp_connector",
         &cfg.connectors,
         !cfg.require_connector,
-        "require_connector: false",
-        cfg.client_server_chain.is_some(),
+        "require_connector: true",
     )?;
     if cfg.call_timeout_ms == 0 {
         return Err("openai_mcp_connector: call_timeout_ms must be greater than 0".into());

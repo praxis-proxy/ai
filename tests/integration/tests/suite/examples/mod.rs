@@ -13,8 +13,6 @@ mod anthropic_full_flow_agentic;
 mod anthropic_full_flow_agentic_chat;
 #[cfg(all(feature = "anthropic-mcp-connector-filter", feature = "policy-engine"))]
 mod anthropic_mcp_broker_chain;
-#[cfg(all(feature = "anthropic-mcp-connector-filter", feature = "policy-engine"))]
-mod anthropic_mcp_broker_client_servers;
 #[cfg(feature = "anthropic-mcp-connector-filter")]
 mod anthropic_mcp_connector;
 #[cfg(feature = "openai-responses")]
@@ -128,12 +126,6 @@ mod openai_mcp_approval_floor;
     feature = "policy-engine"
 ))]
 mod openai_mcp_broker_chain;
-#[cfg(all(
-    feature = "openai-agentic-loop",
-    feature = "openai-mcp-tools",
-    feature = "policy-engine"
-))]
-mod openai_mcp_broker_client_servers;
 #[cfg(feature = "openai-mcp-tools")]
 mod openai_mcp_dispatch;
 #[cfg(feature = "openai-mcp-tools")]

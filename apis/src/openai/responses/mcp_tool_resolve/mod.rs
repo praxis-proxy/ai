@@ -384,13 +384,9 @@ impl McpConnectorFilter {
     /// Fails closed if the pipeline exposes no shared sub-request client (an MCP
     /// callout cannot dial without one).
     fn acquire_callout(&self, ctx: &HttpFilterContext<'_>) -> Result<mcp_client::McpCallout, ResolveError> {
-        mcp_client::McpCallout::from_context(
-            ctx,
-            Arc::clone(&self.outbound_pipeline),
-            self.client_server_chain.as_ref(),
-        )
-        .map(|callout| callout.with_broker_connectors(Arc::clone(&self.broker_connectors)))
-        .ok_or(ResolveError::NoSubrequestClient)
+        mcp_client::McpCallout::from_context(ctx, Arc::clone(&self.outbound_pipeline))
+            .map(|callout| callout.with_broker_connectors(Arc::clone(&self.broker_connectors)))
+            .ok_or(ResolveError::NoSubrequestClient)
     }
 
     /// Core resolution: parse MCP entries, check cache, call

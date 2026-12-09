@@ -41,9 +41,11 @@ pub(crate) struct ConnectorConfig {
     pub server_url: String,
     /// Path of the `mcp` broker in the filter's `outbound_chain` that serves
     /// this connector, in place of `server_url`; the broker selects the MCP
-    /// server. When one connector sets it, every connector must.
-    /// `anthropic_mcp_connector` then selects the connector by
-    /// `mcp_servers[].name`. Request-named servers never run this chain.
+    /// server. When one connector sets it, every connector must, and the
+    /// filter must reject client-selected servers: `require_connector: true`
+    /// for `openai_mcp_connector`, `allow_client_servers: false` (the default)
+    /// for `anthropic_mcp_connector`, which then selects the connector by
+    /// `mcp_servers[].name`.
     #[serde(default)]
     pub broker_path: Option<String>,
     /// Operator policy for tools from this connector. Defaults to `deny` and is
@@ -156,32 +158,25 @@ fn validate_single_connector(filter: &str, connector: &ConnectorConfig) -> Resul
     }
 }
 
-/// Check how a filter instance dials its MCP servers.
+/// Keep URL-dialed exchanges out of a chain that holds the `mcp` broker.
 ///
 /// A `broker_path` connector needs an `outbound_chain` holding the broker, and
-/// every connector exchange runs through that chain. A URL connector there
-/// could reach the broker, so connectors set `broker_path` on all or none.
-///
-/// Request-named servers never run that chain: they run the filter's
-/// `client_server_chain`. So a filter that accepts them must configure one;
-/// `client_servers_rule` names the setting that accepts them.
-pub(crate) fn validate_dial_modes(
+/// every MCP exchange of the filter instance runs through that chain. A
+/// URL-dialed exchange there could reach the broker, which would answer it or
+/// add broker session headers to it. So an instance with a `broker_path`
+/// connector accepts only `broker_path` connectors and must reject
+/// client-selected servers; `client_servers_rule` names the setting that does
+/// so in the calling filter.
+pub(crate) fn validate_broker_dial_mode(
     filter: &str,
     connectors: &[ConnectorConfig],
     accepts_client_servers: bool,
     client_servers_rule: &str,
-    has_client_server_chain: bool,
 ) -> Result<(), FilterError> {
-    if accepts_client_servers && !has_client_server_chain {
-        return Err(format!(
-            "{filter}: {client_servers_rule} requires client_server_chain, the chain request-named MCP servers \
-             run; it must hold a `policy` filter"
-        )
-        .into());
+    if connectors.iter().all(|connector| connector.broker_path.is_none()) {
+        return Ok(());
     }
-    if connectors.iter().any(|connector| connector.broker_path.is_some())
-        && let Some(url_connector) = connectors.iter().find(|connector| connector.broker_path.is_none())
-    {
+    if let Some(url_connector) = connectors.iter().find(|connector| connector.broker_path.is_none()) {
         return Err(format!(
             "{filter}: connector \"{}\" sets server_url while another connector sets broker_path; \
              set broker_path on every connector or on none",
@@ -189,39 +184,14 @@ pub(crate) fn validate_dial_modes(
         )
         .into());
     }
-    Ok(())
-}
-
-/// Bind the chain that request-named MCP servers run.
-///
-/// The chain must hold a top-level `policy` filter, so no request-named server
-/// is dialed unauthorized. The MCP transport stages each destination from the
-/// server URL under core's URL resolution policy, so the chain needs no
-/// destination selector.
-#[cfg(any(feature = "openai-mcp-tools", feature = "anthropic-mcp-connector"))]
-pub(crate) fn bind_client_server_chain(
-    filter: &str,
-    chain: &praxis_core::config::ChainRef,
-    ctx: &praxis_filter::ChainBindingContext<'_>,
-) -> Result<std::sync::Arc<praxis_filter::FilterPipeline>, FilterError> {
-    let pipeline = ctx
-        .bind_chain(chain)
-        .map_err(|error| FilterError::from(format!("{filter}: client_server_chain failed to bind: {error}")))?;
-    require_client_server_policy(filter, &pipeline)?;
-    Ok(std::sync::Arc::new(pipeline))
-}
-
-/// Reject a `client_server_chain` without a top-level `policy` filter.
-#[cfg(any(feature = "openai-mcp-tools", feature = "anthropic-mcp-connector"))]
-pub(crate) fn require_client_server_policy(
-    filter: &str,
-    pipeline: &praxis_filter::FilterPipeline,
-) -> Result<(), FilterError> {
-    if pipeline.contains_filter("policy") {
-        Ok(())
-    } else {
-        Err(format!("{filter}: client_server_chain must hold a `policy` filter").into())
+    if accepts_client_servers {
+        return Err(format!(
+            "{filter}: broker_path connectors require {client_servers_rule}, so client-selected servers never \
+             run through the broker's outbound_chain"
+        )
+        .into());
     }
+    Ok(())
 }
 
 /// Validate a broker path: an absolute path with no query or fragment that
@@ -311,41 +281,23 @@ mod tests {
     }
 
     #[test]
-    fn broker_connectors_reject_url_connectors() {
+    fn broker_connectors_reject_url_connectors_and_client_servers() {
         let mixed =
             connectors("[{id: tools, broker_path: /mcp}, {id: web, server_url: 'https://mcp.example.com/mcp'}]");
-        let error = validate_dial_modes("f", &mixed, false, "rule", false)
+        let error = validate_broker_dial_mode("f", &mixed, false, "rule")
             .unwrap_err()
             .to_string();
         assert!(error.contains("connector \"web\" sets server_url"), "{error}");
-    }
 
-    #[test]
-    fn accepting_client_servers_requires_a_client_server_chain() {
         let brokered = connectors("[{id: tools, broker_path: /mcp}]");
-        let urls = connectors("[{id: web, server_url: 'https://mcp.example.com/mcp'}]");
-        for parsed in [&brokered, &urls, &Vec::new()] {
-            let error = validate_dial_modes("f", parsed, true, "the rule", false)
-                .unwrap_err()
-                .to_string();
-            assert!(error.contains("the rule requires client_server_chain"), "{error}");
-            validate_dial_modes("f", parsed, true, "the rule", true).unwrap();
-            // Rejecting client servers needs no chain, and ignores one.
-            validate_dial_modes("f", parsed, false, "the rule", false).unwrap();
-            validate_dial_modes("f", parsed, false, "the rule", true).unwrap();
-        }
-    }
+        let error = validate_broker_dial_mode("f", &brokered, true, "the rule")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("require the rule"), "{error}");
+        validate_broker_dial_mode("f", &brokered, false, "rule").unwrap();
 
-    #[cfg(any(feature = "openai-mcp-tools", feature = "anthropic-mcp-connector"))]
-    #[test]
-    fn client_server_chain_must_hold_policy() {
-        let registry = praxis_filter::FilterRegistry::with_builtins();
-        let pipeline = praxis_filter::FilterPipeline::build(&mut [], &registry).unwrap();
-        let error = require_client_server_policy("f", &pipeline).unwrap_err().to_string();
-        assert!(
-            error.contains("client_server_chain must hold a `policy` filter"),
-            "{error}"
-        );
+        let urls = connectors("[{id: web, server_url: 'https://mcp.example.com/mcp'}]");
+        validate_broker_dial_mode("f", &urls, true, "rule").unwrap();
     }
 
     #[test]

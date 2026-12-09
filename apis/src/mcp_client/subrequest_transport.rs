@@ -393,27 +393,6 @@ enum McpDispatch {
         /// Sub-request nesting depth for callouts issued from this context.
         depth: u8,
     },
-    /// No chain may carry this exchange: a request-named server of a filter
-    /// configured without a `client_server_chain`. Every exchange fails.
-    Refused,
-}
-
-impl McpDispatch {
-    /// How request-named servers run: `chain` as a caller pipeline, or
-    /// [`McpDispatch::Refused`] without one.
-    fn client_servers(
-        chain: Option<&Arc<FilterPipeline>>,
-        client: &SubRequestClient,
-        downstream: &Arc<SubrequestRuntime>,
-        depth: u8,
-    ) -> Arc<Self> {
-        Arc::new(chain.map_or(Self::Refused, |chain| Self::Pipeline {
-            client: client.clone(),
-            downstream: Arc::clone(downstream),
-            pipeline: Arc::clone(chain),
-            depth,
-        }))
-    }
 }
 
 /// The request-scoped resources an MCP callout dials through.
@@ -439,30 +418,11 @@ pub(crate) struct McpCallout {
     /// Whether private/loopback MCP destinations are permitted, taken from the
     /// finalized pipeline posture (never a per-filter opt-in).
     allow_private: bool,
-    /// Which server this callout's entry names, set by
-    /// [`for_entry`](Self::for_entry).
-    route: EntryRoute,
+    /// Whether the outbound chain selects the destination of every exchange,
+    /// set for a connector served by the `mcp` broker in that chain.
+    chain_selects: bool,
     /// Configured connectors served by the `mcp` broker in the bound chain.
     broker_connectors: Option<Arc<HashSet<String>>>,
-    /// How exchanges with a request-named server run: the filter's
-    /// `client_server_chain`, never the chain that holds the broker.
-    /// [`McpDispatch::Refused`] when the filter has none.
-    client_servers: Arc<McpDispatch>,
-}
-
-/// The kind of MCP server a callout's tool entry names.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum EntryRoute {
-    /// A configured URL connector, or no entry yet: dialed by URL through the
-    /// filter's own chain.
-    Connector,
-    /// A connector served by the `mcp` broker: the bound outbound chain
-    /// selects the destination of every exchange.
-    Broker,
-    /// A server the request names itself: dialed by URL through the
-    /// `client_server_chain`. Its exchanges carry the server's `Host`, so
-    /// `policy` there can decide by destination host.
-    ClientServer,
 }
 
 impl McpCallout {
@@ -472,9 +432,6 @@ impl McpCallout {
     /// for that chain. Without one, they run `pipeline` (the filter's
     /// selector-only pipeline) through the executor.
     ///
-    /// Exchanges with a request-named server run `client_server_chain`
-    /// instead (see [`for_entry`](Self::for_entry)); without one they fail.
-    ///
     /// Returns [`None`] when the request has no shared sub-request client
     /// (for example a pipeline built without a server runtime): an MCP callout
     /// cannot proceed without it, so the caller fails closed.
@@ -482,27 +439,20 @@ impl McpCallout {
     /// `allow_private` is read from `pipeline`, which pipeline finalization
     /// sets from the operator's global insecure posture, the same value the
     /// executor's peer builder enforces.
-    pub(crate) fn from_context(
-        ctx: &HttpFilterContext<'_>,
-        pipeline: Arc<FilterPipeline>,
-        client_server_chain: Option<&Arc<FilterPipeline>>,
-    ) -> Option<Self> {
+    pub(crate) fn from_context(ctx: &HttpFilterContext<'_>, pipeline: Arc<FilterPipeline>) -> Option<Self> {
         let client = ctx.subrequest_client?.clone();
         let allow_private = pipeline.allow_private_upstreams();
         let iteration_state = ctx.extensions.get::<IterationState>();
         let parent_deadline = iteration_state.map(IterationState::deadline);
         let trace_context = ctx.extensions.get::<TraceContext>().cloned();
-        let depth = resolve_callout_depth(iteration_state.map(IterationState::depth), &ctx.request.headers);
-        let downstream = Arc::new(SubrequestRuntime::from_context(ctx));
-        let client_servers = McpDispatch::client_servers(client_server_chain, &client, &downstream, depth);
         let dispatch = if let Some(bound) = ctx.outbound_http() {
             McpDispatch::Bound(Arc::new(bound))
         } else {
             McpDispatch::Pipeline {
                 client,
-                downstream,
+                downstream: Arc::new(SubrequestRuntime::from_context(ctx)),
                 pipeline,
-                depth,
+                depth: resolve_callout_depth(iteration_state.map(IterationState::depth), &ctx.request.headers),
             }
         };
         Some(Self {
@@ -510,9 +460,8 @@ impl McpCallout {
             trace_context,
             parent_deadline,
             allow_private,
-            route: EntryRoute::Connector,
+            chain_selects: false,
             broker_connectors: None,
-            client_servers,
         })
     }
 
@@ -541,9 +490,8 @@ impl McpCallout {
             trace_context,
             parent_deadline: Some(deadline),
             allow_private,
-            route: EntryRoute::Connector,
+            chain_selects: false,
             broker_connectors: None,
-            client_servers: Arc::new(McpDispatch::Refused),
         }
     }
 
@@ -560,30 +508,18 @@ impl McpCallout {
     /// An entry of a connector served by the `mcp` broker in the bound chain
     /// is dialed by that chain instead of by URL: the broker answers or routes
     /// each exchange, and the chain's `load_balancer` dials the cluster the
-    /// broker selects. An entry without a connector names its own server: it
-    /// runs the filter's `client_server_chain` and is dialed by URL, so the
-    /// chain that holds the broker, and every credential it adds, never sees
-    /// it. The entry's `connector_id` is trusted because the connector filter
-    /// writes it only for a configured connector.
+    /// broker selects. The entry's `connector_id` is trusted because the
+    /// connector filter writes it only for a configured connector.
     pub(crate) fn for_entry(&self, entry: &serde_json::Value) -> Cow<'_, Self> {
-        let connector_id = entry
-            .get("connector_id")
-            .and_then(serde_json::Value::as_str)
-            .filter(|id| !id.is_empty());
-        let Some(connector_id) = connector_id else {
-            return Cow::Owned(Self {
-                dispatch: McpDispatch::clone(&self.client_servers),
-                route: EntryRoute::ClientServer,
-                ..self.clone()
-            });
-        };
-        let served_by_broker = self
-            .broker_connectors
-            .as_ref()
-            .is_some_and(|connectors| connectors.contains(connector_id));
+        let served_by_broker = self.broker_connectors.as_ref().is_some_and(|connectors| {
+            entry
+                .get("connector_id")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|id| connectors.contains(id))
+        });
         if served_by_broker {
             Cow::Owned(Self {
-                route: EntryRoute::Broker,
+                chain_selects: true,
                 ..self.clone()
             })
         } else {
@@ -613,7 +549,7 @@ impl McpCallout {
     #[cfg(test)]
     pub(crate) fn fabricated(allow_private: bool) -> Result<Self, McpClientError> {
         let pipeline = build_bare_outbound_pipeline(allow_private)?;
-        let mut callout = Self::from_parts(
+        Ok(Self::from_parts(
             crate::subrequest::isolated_client(1),
             SubrequestRuntime::new(None, false, None, Instant::now()),
             pipeline,
@@ -621,10 +557,7 @@ impl McpCallout {
             None,
             Instant::now(),
         )
-        .without_parent_deadline();
-        // Request-named servers run the same bare pipeline in these tests.
-        callout.client_servers = Arc::new(callout.dispatch.clone());
-        Ok(callout)
+        .without_parent_deadline())
     }
 
     /// Drop the parent deadline of a fabricated test callout.
@@ -645,9 +578,6 @@ impl McpCallout {
     #[cfg(test)]
     pub(crate) fn with_pipeline_for_test(mut self, pipeline: Arc<FilterPipeline>) -> Self {
         if let McpDispatch::Pipeline { pipeline: current, .. } = &mut self.dispatch {
-            *current = Arc::clone(&pipeline);
-        }
-        if let McpDispatch::Pipeline { pipeline: current, .. } = Arc::make_mut(&mut self.client_servers) {
             *current = pipeline;
         }
         self
@@ -861,7 +791,7 @@ impl McpSubrequestClient {
         resolution_policy: UrlResolutionPolicy,
         owner: Option<StateOwner>,
     ) -> Self {
-        let target = if callout.route == EntryRoute::Broker {
+        let target = if callout.chain_selects {
             DialTarget::ChainSelects
         } else {
             DialTarget::Url(resolution_policy)
@@ -1035,13 +965,6 @@ impl McpSubrequestClient {
             DialTarget::Chain(stage) => stage.stage(&mut extensions),
         }
         let origin = origin_form(uri).map_err(StreamableHttpError::Client)?;
-        let mut headers = headers;
-        if self.callout.route == EntryRoute::ClientServer && matches!(self.target, DialTarget::Url(_)) {
-            // A request-named server's `Host` is set before its chain runs, so
-            // `policy` there sees the destination host. Core supplies `Host`
-            // only after the chain's request filters.
-            headers.insert(http::header::HOST, url_host(uri).map_err(StreamableHttpError::Client)?);
-        }
 
         let request = SubRequest {
             method,
@@ -1062,8 +985,7 @@ impl McpSubrequestClient {
     #[expect(clippy::large_stack_frames, reason = "executor futures are inherently large")]
     #[expect(
         clippy::too_many_arguments,
-        clippy::too_many_lines,
-        reason = "method/uri/body/headers/limit/mode describe one dial call, one arm per dispatch kind"
+        reason = "method/uri/body/headers/limit/mode describe one dial call"
     )]
     async fn dispatch(
         &self,
@@ -1098,10 +1020,6 @@ impl McpSubrequestClient {
                     self.step_timeout,
                 );
                 Box::pin(executor.run_classified(pipeline, &request, extensions, deadline)).await
-            },
-            McpDispatch::Refused => {
-                tracing::warn!("mcp request-named server refused: the filter has no client_server_chain");
-                return Err(StreamableHttpError::Client(McpTransportError::Setup));
             },
         };
         outcome.map_err(|_error| StreamableHttpError::Client(McpTransportError::Transport))
@@ -1989,18 +1907,6 @@ fn origin_form(url: &str) -> Result<http::Uri, McpTransportError> {
     path_and_query.parse().map_err(|_error| McpTransportError::Target)
 }
 
-/// The `Host` value for an absolute MCP URL: its host and, when present, its
-/// port. Never carries userinfo.
-fn url_host(url: &str) -> Result<HeaderValue, McpTransportError> {
-    let uri: http::Uri = url.parse().map_err(|_error| McpTransportError::Target)?;
-    let host = uri.host().ok_or(McpTransportError::Target)?;
-    let value = match uri.port_u16() {
-        Some(port) => HeaderValue::from_str(&format!("{host}:{port}")),
-        None => HeaderValue::from_str(host),
-    };
-    value.map_err(|_error| McpTransportError::Target)
-}
-
 /// Read back a recorded transport signal as a caller-facing [`McpClientError`],
 /// if one was observed on the callout.
 ///
@@ -2677,7 +2583,7 @@ mod tests {
             .expect("typed trace context")
             .clone();
         let pipeline = build_bare_outbound_pipeline(true).expect("outbound pipeline");
-        let callout = McpCallout::from_context(&context, pipeline, None).expect("MCP callout context");
+        let callout = McpCallout::from_context(&context, pipeline).expect("MCP callout context");
         let client = McpSubrequestClient::control(
             callout,
             Duration::from_secs(5),
@@ -2700,96 +2606,6 @@ mod tests {
         assert_eq!(projected.request_id(), parent.request_id());
         assert_eq!(projected.trace_id(), parent.trace_id());
         assert_eq!(projected.flags(), parent.flags());
-    }
-
-    /// Prepare one control exchange for `callout` without dialing.
-    async fn prepared_request(callout: McpCallout, url: &str) -> SubRequest {
-        let client = McpSubrequestClient::control(
-            callout,
-            Duration::from_secs(5),
-            UrlResolutionPolicy::ClientPerCall,
-            None,
-        );
-        let signal = client.signal_handle();
-        let (request, _extensions, _deadline) = client
-            .prepare_staged_request(Method::POST, url, Bytes::new(), HeaderMap::new(), &signal)
-            .await
-            .expect("request prepares without dialing");
-        request
-    }
-
-    #[tokio::test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one callout, both entry kinds and their prepared exchanges"
-    )]
-    async fn request_named_entry_runs_the_client_server_chain_with_its_host() {
-        let request = make_request(Method::POST, "/v1/responses");
-        let context = make_filter_context(&request);
-        let pipeline = build_bare_outbound_pipeline(true).expect("outbound pipeline");
-        let client_chain = build_bare_outbound_pipeline(true).expect("client server chain");
-        let callout = McpCallout::from_context(&context, Arc::clone(&pipeline), Some(&client_chain))
-            .expect("MCP callout context");
-
-        let direct = callout
-            .for_entry(&serde_json::json!({"server_url": "http://127.0.0.1:8321/mcp"}))
-            .into_owned();
-        assert!(
-            matches!(&direct.dispatch, McpDispatch::Pipeline { pipeline: chain, .. } if Arc::ptr_eq(chain, &client_chain)),
-            "a request-named server runs the client_server_chain"
-        );
-        let sent = prepared_request(direct, "http://127.0.0.1:8321/mcp").await;
-        assert_eq!(
-            sent.headers.get(http::header::HOST).and_then(|v| v.to_str().ok()),
-            Some("127.0.0.1:8321"),
-            "policy in the client_server_chain sees the destination host"
-        );
-
-        let connector = callout
-            .for_entry(&serde_json::json!({"server_url": "http://127.0.0.1:8321/mcp", "connector_id": "tools"}))
-            .into_owned();
-        assert!(
-            matches!(&connector.dispatch, McpDispatch::Pipeline { pipeline: chain, .. } if Arc::ptr_eq(chain, &pipeline)),
-            "a connector keeps the filter's own chain"
-        );
-        let sent = prepared_request(connector, "http://127.0.0.1:8321/mcp").await;
-        assert!(
-            sent.headers.get(http::header::HOST).is_none(),
-            "connector exchanges are unchanged"
-        );
-    }
-
-    #[tokio::test]
-    async fn request_named_entry_without_a_client_server_chain_is_refused() {
-        let request = make_request(Method::POST, "/v1/responses");
-        let context = make_filter_context(&request);
-        let pipeline = build_bare_outbound_pipeline(true).expect("outbound pipeline");
-        let callout = McpCallout::from_context(&context, pipeline, None).expect("MCP callout context");
-        let direct = callout
-            .for_entry(&serde_json::json!({"server_url": "http://127.0.0.1:8321/mcp"}))
-            .into_owned();
-        assert!(matches!(direct.dispatch, McpDispatch::Refused));
-        let client =
-            McpSubrequestClient::control(direct, Duration::from_secs(5), UrlResolutionPolicy::ClientPerCall, None);
-        let signal = client.signal_handle();
-        let result = client
-            .dispatch(
-                Method::POST,
-                "http://127.0.0.1:8321/mcp",
-                Bytes::new(),
-                HeaderMap::new(),
-                1024,
-                SubRequestResponseMode::Buffered,
-                &signal,
-            )
-            .await;
-        assert!(result.is_err(), "no chain carries a request-named server");
-    }
-
-    #[test]
-    fn url_host_keeps_an_explicit_port_and_drops_userinfo() {
-        assert_eq!(url_host("https://mcp.example.com/mcp").unwrap(), "mcp.example.com");
-        assert_eq!(url_host("http://user:pw@127.0.0.1:9000/mcp").unwrap(), "127.0.0.1:9000");
     }
 
     // -- SSRF hook (codex finding: chain propagates real posture) --------------

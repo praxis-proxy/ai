@@ -176,7 +176,7 @@ fn resolved_state() -> ConnectorState {
 
 #[test]
 fn empty_config_builds() {
-    assert!(AnthropicMcpConnectorFilter::from_unbound_config(&serde_yaml::Value::Null).is_ok());
+    assert!(AnthropicMcpConnectorFilter::from_config(&serde_yaml::Value::Null).is_ok());
 }
 
 #[test]
@@ -190,7 +190,7 @@ fn config_rejects_invalid_limits_and_headers() {
         ("user_credential: \"\"", "user_credential"),
         ("unknown_field: 1", "unknown"),
     ] {
-        let Err(error) = AnthropicMcpConnectorFilter::from_unbound_config(&yaml(text)) else {
+        let Err(error) = AnthropicMcpConnectorFilter::from_config(&yaml(text)) else {
             panic!("{text} should be rejected");
         };
         assert!(error.to_string().contains(needle), "{text}: {error}");
@@ -204,7 +204,7 @@ fn build_connector_pipeline(entry: &str) -> Result<FilterPipeline, FilterError> 
     registry
         .register(
             FILTER_NAME,
-            praxis_filter::FilterFactory::Http(Arc::new(AnthropicMcpConnectorFilter::from_unbound_config)),
+            praxis_filter::FilterFactory::Http(Arc::new(AnthropicMcpConnectorFilter::from_config)),
         )
         .unwrap();
     let mut entries: Vec<praxis_filter::FilterEntry> = serde_yaml::from_str(entry).unwrap();
@@ -222,7 +222,7 @@ fn core_binds_the_outbound_chain() {
 
 #[test]
 fn filter_alone_rejects_outbound_chain() {
-    let Err(error) = AnthropicMcpConnectorFilter::from_unbound_config(&yaml("outbound_chain: mcp_out")) else {
+    let Err(error) = AnthropicMcpConnectorFilter::from_config(&yaml("outbound_chain: mcp_out")) else {
         panic!("only Core reads outbound_chain");
     };
     assert!(error.to_string().contains("unknown field `outbound_chain`"), "{error}");
@@ -231,7 +231,7 @@ fn filter_alone_rejects_outbound_chain() {
 #[test]
 fn connectors_sharing_a_url_are_rejected() {
     let text = "connectors:\n  - id: a\n    server_url: https://mcp.example.com/mcp\n  - id: b\n    server_url: https://MCP.example.com/mcp";
-    let Err(error) = AnthropicMcpConnectorFilter::from_unbound_config(&yaml(text)) else {
+    let Err(error) = AnthropicMcpConnectorFilter::from_config(&yaml(text)) else {
         panic!("duplicate connector URLs should be rejected");
     };
     assert!(error.to_string().contains("shares its server_url"), "{error}");
@@ -241,7 +241,7 @@ fn connectors_sharing_a_url_are_rejected() {
 fn broker_connectors_reject_url_connectors_in_the_same_filter() {
     let text =
         "connectors:\n  - id: tools\n    broker_path: /mcp\n  - id: web\n    server_url: https://mcp.example.com/mcp";
-    let Err(error) = AnthropicMcpConnectorFilter::from_unbound_config(&yaml(text)) else {
+    let Err(error) = AnthropicMcpConnectorFilter::from_config(&yaml(text)) else {
         panic!("a filter with a broker_path connector accepts only broker_path connectors");
     };
     assert!(
@@ -253,71 +253,19 @@ fn broker_connectors_reject_url_connectors_in_the_same_filter() {
 }
 
 #[test]
-fn allow_client_servers_requires_client_server_chain() {
-    for connectors in ["", "connectors:\n  - id: tools\n    broker_path: /mcp\n"] {
-        let text = format!("{connectors}allow_client_servers: true");
-        let Err(error) = AnthropicMcpConnectorFilter::from_unbound_config(&yaml(&text)) else {
-            panic!("request-named servers need their own chain");
-        };
-        assert!(
-            error
-                .to_string()
-                .contains("allow_client_servers: true requires client_server_chain"),
-            "{error}"
-        );
-        AnthropicMcpConnectorFilter::from_unbound_config(&yaml(&format!(
-            "{text}\nclient_server_chain: client-servers"
-        )))
-        .unwrap();
-    }
-}
-
-#[test]
-fn client_servers_are_rejected_by_default() {
-    let raw: AnthropicMcpConnectorConfig = serde_yaml::from_value(yaml("{}")).unwrap();
-    assert!(
-        !raw.allow_client_servers,
-        "request-named servers are rejected by default"
-    );
-}
-
-#[test]
-fn broker_connector_and_client_servers_share_one_request() {
-    let config = {
-        let raw: AnthropicMcpConnectorConfig = serde_yaml::from_value(yaml(
-            "connectors:\n  - id: tools\n    broker_path: /mcp\nallow_client_servers: true\nclient_server_chain: client-servers",
-        ))
-        .unwrap();
-        build_config(raw).unwrap()
+fn broker_connectors_reject_client_servers() {
+    let text = "connectors:\n  - id: tools\n    broker_path: /mcp\nallow_client_servers: true";
+    let Err(error) = AnthropicMcpConnectorFilter::from_config(&yaml(text)) else {
+        panic!("client-selected servers must never run through the broker's chain");
     };
-    let broker = ServerDecl {
-        name: "tools".to_owned(),
-        url: "https://gateway.example/mcp".to_owned(),
-        authorization_token: None,
-    };
-    let entry = server_entry(0, &broker, &config).unwrap();
-    assert_eq!(entry["connector_id"], "tools", "the name selects the broker connector");
-    assert_eq!(
-        entry["server_url"], "http://mcp-broker.invalid/mcp",
-        "its url is never dialed"
-    );
-
-    let own = ServerDecl {
-        name: "calendar".to_owned(),
-        url: "https://calendar.example/mcp".to_owned(),
-        authorization_token: Some("calendar-token".to_owned()),
-    };
-    let entry = server_entry(1, &own, &config).unwrap();
-    assert!(entry.get("connector_id").is_none(), "any other name is request-named");
-    assert_eq!(entry["server_url"], "https://calendar.example/mcp");
-    assert_eq!(entry["authorization"], "calendar-token");
+    assert!(error.to_string().contains("allow_client_servers: false"), "{error}");
 }
 
 #[test]
 fn broker_path_must_be_a_plain_absolute_path() {
     for path in ["mcp", "/mcp?x=1", "/a/../mcp", "/a\\\\b"] {
         let text = format!("connectors:\n  - id: tools\n    broker_path: \"{path}\"");
-        let Err(error) = AnthropicMcpConnectorFilter::from_unbound_config(&yaml(&text)) else {
+        let Err(error) = AnthropicMcpConnectorFilter::from_config(&yaml(&text)) else {
             panic!("broker_path {path:?} must be rejected");
         };
         assert!(
@@ -561,10 +509,7 @@ fn unmatched_server_is_rejected_unless_client_servers_are_allowed() {
     );
     assert!(!error.contains("elsewhere"), "{error}");
 
-    let open = config_with_connector(
-        "https://mcp.example.com/mcp",
-        "allow_client_servers: true\nclient_server_chain: client-servers",
-    );
+    let open = config_with_connector("https://mcp.example.com/mcp", "allow_client_servers: true");
     let entry = server_entry(2, &server, &open).unwrap();
     assert_eq!(entry["server_url"], "https://elsewhere.example/mcp");
     assert!(entry.get("connector_id").is_none());
