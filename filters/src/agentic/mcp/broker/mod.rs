@@ -227,7 +227,9 @@ struct ForwardedCall {
 /// with a `-32603` JSON-RPC error whose `data.reason` is `session_expired`,
 /// and reinitializes on the next call. A `404` from a backend that issued no
 /// session is answered with `data.reason` `rejected` instead. The gateway
-/// session stays valid.
+/// session stays valid. The broker answers a request the server sends on an
+/// open response stream, such as `ping`, within that stream's
+/// `max_connections` slot; every other exchange needs a free slot.
 /// Server clusters must be declared in top-level `clusters:`; an undeclared
 /// one fails config load.
 ///
