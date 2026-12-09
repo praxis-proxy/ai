@@ -186,7 +186,7 @@ class _ModelHandler(BaseHTTPRequestHandler):
             if isinstance(m["content"], list) and any(b["type"] == "tool_result" for b in m["content"])
         )
         prompt = request["messages"][0]["content"]
-        self._start_sse(large_headers=prompt == "large round headers")
+        self._start_sse(large_headers=prompt == "large round headers", trailers=prompt == "hold after message stop")
 
         def event(kind, **payload):
             data = json.dumps({"type": kind, **payload})
@@ -243,15 +243,12 @@ class _ModelHandler(BaseHTTPRequestHandler):
         event("message_delta", delta={"stop_reason": "end_turn" if answer or prompt == "mixed end turn" else "tool_use", "stop_sequence": None},
               usage=usage, **metadata)
         event("message_stop")
-        if prompt == "hold after message stop":
-            self.server.release_message_eof.wait(timeout=10)
-            self.close_connection = True
-            return
-        self.wfile.write(b"0\r\n\r\n")
-        self.wfile.flush()
+        self._finish_sse(prompt)
 
-    def _start_sse(self, large_headers=False, identity=False):
+    def _start_sse(self, large_headers=False, identity=False, trailers=False):
         self.send_response(200)
+        if trailers:
+            self.send_header("Trailer", "x-model-complete")
         if identity:
             self.send_header("Content-Encoding", "identity")
         if large_headers:
@@ -266,7 +263,7 @@ class _ModelHandler(BaseHTTPRequestHandler):
         self.wfile.flush()
 
     def _chat_stream(self, request):
-        self._start_sse(identity=True)
+        self._start_sse(identity=True, trailers=request["messages"][0]["content"] == "hold after message stop")
         if any(message["role"] == "tool" for message in request["messages"]):
             final = {"id": "chatcmpl_final", "model": request["model"],
                      "choices": [{"index": 0, "delta": {"content": FINAL_TEXT}, "finish_reason": "stop"}]}
@@ -279,11 +276,14 @@ class _ModelHandler(BaseHTTPRequestHandler):
                 if index == 0 and not self.server.release_first_round.wait(timeout=10):
                     break
         self._chunk("data: [DONE]\n\n")
-        if request["messages"][0]["content"] == "hold after message stop":
+        self._finish_sse(request["messages"][0]["content"])
+
+    def _finish_sse(self, prompt):
+        if prompt == "hold after message stop":
             self.server.release_message_eof.wait(timeout=10)
-            self.close_connection = True
-            return
-        self.wfile.write(b"0\r\n\r\n")
+            self.wfile.write(b"0\r\nx-model-complete: true\r\n\r\n")
+        else:
+            self.wfile.write(b"0\r\n\r\n")
         self.wfile.flush()
 
     def log_message(self, *_args):
@@ -712,7 +712,7 @@ class TestAnthropicMcpConnector:
             conn.close()
 
     @pytest.mark.parametrize("model_name,rounds,calls", [(MODEL, 3, 3), ("Qwen/Qwen3-8B", 2, 1)])
-    def test_message_stop_completes_each_round_while_backend_bodies_remain_open(
+    def test_message_stop_completes_each_round_before_backend_trailers(
         self, stack, client, model_name, rounds, calls
     ):
         params = {**_connector_kwargs(stack), "model": model_name}
