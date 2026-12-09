@@ -340,7 +340,7 @@ jobs:
           nohup target/debug/praxis-ai -c tests/integration/fixtures/vllm/embeddings-live.yaml \
             >"$RUNNER_TEMP/embeddings-praxis.log" 2>&1 &
           echo $! > "$RUNNER_TEMP/embeddings-praxis.pid"
-          for i in $(seq 1 30); do
+          for _ in $(seq 1 30); do
             if ! kill -0 "$(cat "$RUNNER_TEMP/embeddings-praxis.pid")"; then
               echo "::error::praxis-ai exited before serving"
               cat "$RUNNER_TEMP/embeddings-praxis.log"

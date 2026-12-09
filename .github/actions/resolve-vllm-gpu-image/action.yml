@@ -80,6 +80,7 @@ runs:
       run: |
         set -euo pipefail
 
+        CONTAINERFILE="${CONTAINERFILE:-vllm/Containerfile}"
         expected_containerfile="$(sha256sum "$CONTAINERFILE" | awk '{print $1}')"
 
         # podman prints "<no value>" for a label docker reports as empty; treat
