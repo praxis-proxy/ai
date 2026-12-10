@@ -196,21 +196,24 @@ impl HttpFilter for McpFilter {
         let pv = mcp_envelope.protocol_version.as_deref().unwrap_or("unknown");
         record_mcp_request(method_str, pv);
 
-        let tenant = ctx
-            .extensions
-            .get::<praxis_ai_apis::StateOwner>()
-            .map(|o| o.tenant_id().to_owned());
-
         if let Some(action) = reject_missing_required_selector(&mcp_envelope, &parsed.envelope, &self.config) {
             if matches!(&action, FilterAction::Reject(_)) {
-                emit_rejected(&mcp_envelope, tenant.as_deref(), "invalid_params");
+                let tenant = ctx
+                    .extensions
+                    .get::<praxis_ai_apis::StateOwner>()
+                    .map(praxis_ai_apis::StateOwner::tenant_id);
+                emit_rejected(&mcp_envelope, tenant, "invalid_params");
             }
             return Ok(action);
         }
 
         if let Err((action, reason)) = validate_mcp_headers(ctx, &mcp_envelope, &parsed.envelope, &self.config) {
             record_filter_rejection(mcp_envelope.method.as_str(), reason);
-            emit_rejected(&mcp_envelope, tenant.as_deref(), reason);
+            let tenant = ctx
+                .extensions
+                .get::<praxis_ai_apis::StateOwner>()
+                .map(praxis_ai_apis::StateOwner::tenant_id);
+            emit_rejected(&mcp_envelope, tenant, reason);
             return Ok(action);
         }
 
@@ -237,6 +240,10 @@ impl HttpFilter for McpFilter {
         //   tool_name (for metrics) plus session, tenant (for audit).
         // For all other methods: emit the audit event now (no response follows).
         if matches!(mcp_envelope.method, McpMethod::ToolsCall) {
+            let tenant = ctx
+                .extensions
+                .get::<praxis_ai_apis::StateOwner>()
+                .map(|o| o.tenant_id().to_owned());
             ctx.insert_filter_state(AuditState {
                 start: Instant::now(),
                 tool_name: mcp_envelope.name.unwrap_or_default(),
@@ -245,11 +252,15 @@ impl HttpFilter for McpFilter {
                 tenant,
             });
         } else {
+            let tenant = ctx
+                .extensions
+                .get::<praxis_ai_apis::StateOwner>()
+                .map(praxis_ai_apis::StateOwner::tenant_id);
             emit_non_tool(
                 mcp_envelope.method.as_str(),
                 mcp_envelope.session_id.as_deref(),
                 mcp_envelope.protocol_version.as_deref(),
-                tenant.as_deref(),
+                tenant,
             );
         }
 
