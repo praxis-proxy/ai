@@ -292,16 +292,14 @@ async fn pinned_codex_provider_5xx_retries_then_fails_turn_without_metering() {
 
     // Codex prints the same message and makes 30 requests even when `error.code`
     // is missing, so replay its request through Praxis to verify the wire body.
-    let probe_body = String::from_utf8(
-        first_body
-            .expect("backend should have captured Codex's request body")
-            .to_vec(),
-    )
-    .expect("Codex request body should be UTF-8");
+    let first_body = first_body.expect("backend should have captured Codex's request body");
     let proxy_addr = format!("127.0.0.1:{}", fixture.port());
-    let raw = tokio::task::spawn_blocking(move || http_send(&proxy_addr, &json_post("/v1/responses", &probe_body)))
-        .await
-        .expect("503 body probe task should complete");
+    let raw = tokio::task::spawn_blocking(move || {
+        let probe_body = std::str::from_utf8(&first_body).expect("Codex request body should be UTF-8");
+        http_send(&proxy_addr, &json_post("/v1/responses", probe_body))
+    })
+    .await
+    .expect("503 body probe task should complete");
     assert_eq!(
         parse_status(&raw),
         PROVIDER_5XX_STATUS,
