@@ -6966,6 +6966,30 @@ class TestResponsesToChatCompletionsVLLM:
 
     @pytest.mark.critical_vllm
     @requires_vllm_compat
+    def test_responses_client_can_close_stream_and_continue(self, chat_streaming_client):
+        with chat_streaming_client.responses.create(
+            model=CHAT_TRANSLATION_MODEL,
+            input="List the numbers 1 through 20, one per line. /no_think",
+            max_output_tokens=64,
+            store=False,
+            stream=True,
+        ) as stream:
+            first_delta = next(
+                event for event in stream if event.type == "response.output_text.delta"
+            )
+            assert first_delta.delta
+
+        follow_up = chat_streaming_client.responses.create(
+            model=CHAT_TRANSLATION_MODEL,
+            input="Reply with OK. /no_think",
+            max_output_tokens=32,
+            store=False,
+        )
+        assert follow_up.status == "completed"
+        assert follow_up.output_text
+
+    @pytest.mark.critical_vllm
+    @requires_vllm_compat
     def test_streaming_incomplete_round_trip(self, chat_streaming_client):
         stream = chat_streaming_client.responses.create(
             model=CHAT_TRANSLATION_MODEL,
