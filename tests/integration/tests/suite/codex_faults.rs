@@ -26,8 +26,9 @@ use std::{collections::HashMap, ffi::OsStr, net::Ipv4Addr, time::Duration};
 use async_trait::async_trait;
 use praxis_filter::{FilterAction, FilterError, HttpFilter, HttpFilterContext};
 use praxis_test_utils::{
-    HttpBackendEvent, HttpServerAction, example_config_path, free_port, http_get, patch_yaml, registry_with,
-    start_proxy_with_registry, start_scripted_http_backend_turns, wait_for_http,
+    HttpBackendEvent, HttpServerAction, example_config_path, free_port, http_get, http_send, json_post, parse_body,
+    parse_status, patch_yaml, registry_with, start_proxy_with_registry, start_scripted_http_backend_turns,
+    wait_for_http,
 };
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
@@ -75,6 +76,8 @@ const MISSING_MODEL_MESSAGE: &str = "The model `missing-model` does not exist.";
 const PROVIDER_5XX_STATUS: u16 = 503;
 /// Provider message for the 5xx scenario, kept distinct so it can be traced.
 const PROVIDER_5XX_MESSAGE: &str = "synthetic provider outage";
+/// Provider error code for the 5xx scenario.
+const PROVIDER_5XX_CODE: &str = "provider_unavailable";
 /// `openai_stream_events` `timeout_secs` the idle-stream scenario configures.
 const STREAM_TIMEOUT_SECS: u64 = 1;
 /// Wall-clock bound for the idle-stream turn. Strictly below `STALL` so the
@@ -246,7 +249,10 @@ async fn assert_http_error_turn(case: HttpErrorCase) {
 /// Praxis meters nothing because no usage was reported.
 ///
 /// The terminal `turn.failed` message carries the provider's HTTP 503 status
-/// and error message, proving Praxis forwards 5xx responses intact.
+/// and error message. Because Codex prints the same message and makes 30
+/// requests even if `error.code` is stripped, the test also replays Codex's
+/// captured request directly through Praxis and asserts the forwarded 503 JSON
+/// body preserves `error.code == "provider_unavailable"`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pinned_codex_provider_5xx_retries_then_fails_turn_without_metering() {
     let Some(codex_bin) = codex_bin().await else {
@@ -257,7 +263,7 @@ async fn pinned_codex_provider_5xx_retries_then_fails_turn_without_metering() {
             "message": PROVIDER_5XX_MESSAGE,
             "type": "server_error",
             "param": null,
-            "code": "provider_unavailable"
+            "code": PROVIDER_5XX_CODE
         }
     });
     let action = HttpServerAction::Json {
@@ -276,12 +282,44 @@ async fn pinned_codex_provider_5xx_retries_then_fails_turn_without_metering() {
         &output,
         &format!("{PROVIDER_5XX_STATUS} Service Unavailable: {PROVIDER_5XX_MESSAGE}"),
     );
+    let (requests, first_body) = fixture.drain_requests_with_first_body().await;
     assert_eq!(
-        fixture.drain_requests().await,
+        requests,
         PROVIDER_5XX_REQUESTS,
         "a 503 should cost six stream attempts of five request attempts each\n{}",
         describe(&output)
     );
+
+    // Codex prints the same message and makes 30 requests even when `error.code`
+    // is missing, so replay its request through Praxis to verify the wire body.
+    let probe_body = String::from_utf8(
+        first_body
+            .expect("backend should have captured Codex's request body")
+            .to_vec(),
+    )
+    .expect("Codex request body should be UTF-8");
+    let proxy_addr = format!("127.0.0.1:{}", fixture.port());
+    let raw = tokio::task::spawn_blocking(move || http_send(&proxy_addr, &json_post("/v1/responses", &probe_body)))
+        .await
+        .expect("503 body probe task should complete");
+    assert_eq!(
+        parse_status(&raw),
+        PROVIDER_5XX_STATUS,
+        "Praxis should forward the provider 503 status\n{raw}"
+    );
+    let forwarded: serde_json::Value =
+        serde_json::from_str(&parse_body(&raw)).expect("Praxis 503 response body should be JSON");
+    assert_eq!(
+        forwarded["error"]["code"], PROVIDER_5XX_CODE,
+        "Praxis should preserve error.code on forwarded 503 responses: {forwarded}"
+    );
+    assert_eq!(forwarded, body, "Praxis should forward the provider 503 body intact");
+    assert_eq!(
+        fixture.drain_requests().await,
+        1,
+        "direct 503 body probe should reach the backend once"
+    );
+
     fixture.assert_nothing_metered("provider-5xx").await;
 }
 
@@ -630,7 +668,15 @@ impl FaultFixture {
     /// Count the Responses requests the backend received, failing on any
     /// other traffic or an exhausted script.
     async fn drain_requests(&mut self) -> usize {
+        self.drain_requests_with_first_body().await.0
+    }
+
+    /// Count the Responses requests the backend received and return the first
+    /// captured request body, failing on any other traffic or an exhausted
+    /// script.
+    async fn drain_requests_with_first_body(&mut self) -> (usize, Option<bytes::Bytes>) {
         let mut requests = 0;
+        let mut first_body = None;
         let mut wait = Duration::from_secs(10);
         while let Ok(event) = tokio::time::timeout(wait, self.backend.next_event()).await {
             match event.expect("backend event channel should remain open") {
@@ -638,6 +684,9 @@ impl FaultFixture {
                     let body: serde_json::Value =
                         serde_json::from_slice(&request.body).expect("Codex request should be JSON");
                     assert_eq!(body["stream"], true, "Codex should request a streamed response");
+                    if first_body.is_none() {
+                        first_body = Some(request.body);
+                    }
                     requests += 1;
                 },
                 HttpBackendEvent::ScriptExhausted { turn } => {
@@ -647,7 +696,7 @@ impl FaultFixture {
             }
             wait = Duration::from_millis(500);
         }
-        requests
+        (requests, first_body)
     }
 
     /// Wait for Praxis to meter usage for `label` and return it by kind.
