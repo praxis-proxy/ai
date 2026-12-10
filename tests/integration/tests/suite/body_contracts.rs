@@ -89,6 +89,12 @@ const AZURE: &str = "- filter: openai_chat_completions_to_azureai_chat_completio
 const MODEL_REWRITE: &str =
     "- filter: openai_responses_model_rewrite\n  model_aliases:\n    public-model: target-model";
 
+/// Exercise semantic model replacement in the body-contract CI profile as well.
+#[test]
+fn model_selection_changes_only_the_effective_model() {
+    super::examples::model_selection::model_selection_auto_routes_missing_and_explicit_model_in_same_conversation();
+}
+
 /// The loop requires a bounded IRR step even for requests without Responses state.
 #[cfg(feature = "openai-agentic-loop")]
 const AGENTIC_BYPASS: &str = r#"- filter: iterative_request_router

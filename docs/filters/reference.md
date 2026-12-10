@@ -55,6 +55,7 @@ Promote model names and select upstream clusters or provider-local backends.
 | [`intelligent_route`](routing/intelligent_route.md) | Selects an upstream cluster from a site/capability descriptor by matching either an inference model name or MCP tool name. |
 | [`llmisvc_model_provider_resolver`](routing/llmisvc_model_provider_resolver.md) | Rewrites publisher-ID body `model` values to the short model name for `LLMISvc` / `KServe` routing; the routing header is left unchanged. |
 | [`model_catalog`](routing/model_catalog.md) | Serves `GET /v1/models` and `GET /v1/models/{id}` filtered per principal, in the OpenAI or Anthropic format the client speaks. |
+| [`model_selection`](routing/model_selection.md) | Enforces client-model intent before model-aware policy and pool routing. |
 | [`model_to_header`](routing/model_to_header.md) | Promotes the JSON `"model"` field from the request body to a request header. |
 | [`model_to_provider`](routing/model_to_provider.md) | Maps stable client-facing model IDs to existing upstream clusters and provider-specific target models. |
 | [`provider_route`](routing/provider_route.md) | Exact provider-local mapping from an authenticated intelligent routing selection to a private backend cluster. |
