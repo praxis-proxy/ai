@@ -3,17 +3,19 @@
 
 # `openai_files`
 
-Handles the local Files metadata and deletion endpoints.
+Serves Files metadata, downloads, and deletion for the caller's tenant.
 
 ## Configuration Notes
 
-`GET /v1/files`, `GET /v1/files/{file_id}` and `DELETE /v1/files/{file_id}` are answered from the owner-scoped file catalog and never reach upstream. Every other request, including the not yet implemented upload and content operations, continues down the pipeline.
+`GET /v1/files`, `GET /v1/files/{file_id}` and `DELETE /v1/files/{file_id}` use the file catalog. With an injected Files service, `GET /v1/files/{file_id}/content` streams the file as `application/octet-stream` after a catalog lookup, with `X-Content-Type-Options: nosniff` and `Content-Disposition: attachment` using a sanitized catalog filename. Uploads continue down the pipeline, as do downloads when the filter only has a catalog.
+
+To support transfers up to the Files maximum, set the top-level `body_limits.max_response_bytes` to at least the maximum file size. Set `body_limits.max_request_bytes` high enough for the full multipart upload, including the file, form fields, and multipart overhead. Both limits default to 10 MiB. If a stored file exceeds the response limit, its download can be cut off after it starts. See [Praxis body limits](https://praxis.fast/praxis/v0.8.0/operating/configuration/#payload-size-limits).
 
 A delete hides the file at once and marks it for physical deletion. The background cleanup that removes the bytes is not implemented yet. Only the delete that hides the file succeeds.
 
-The three local operations require a trusted owner: place `state_owner` earlier in the chain. Such a request without one is rejected with 401. Missing, expired, pending, failed, deleted and other tenants' files all return the same 404, for retrieve and delete alike. Query errors return 400 and catalog failures a generic 500; catalog error text never reaches the client or the logs.
+Place `state_owner` earlier in the chain to establish a trusted owner. Local requests without one return 401. Missing, expired, pending, failed, deleted and other tenants' files return 404. Invalid request parameters return 400. Catalog and byte-store failures before streaming return a generic 500. A failure during streaming terminates the response.
 
-Not yet available: the filter is not registered, so the pipeline rejects it until catalog provisioning and registration land (#504).
+Production registration and byte-store provisioning are tracked in #504.
 
 Unknown fields are rejected so a misspelled setting fails at pipeline construction.
 
