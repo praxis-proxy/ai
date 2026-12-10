@@ -3031,7 +3031,7 @@ class TestOpenAIResponsesVLLM:
             other_owner_openai_client.responses.input_items.list(response.id)
         with pytest.raises(NotFoundError):
             other_owner_openai_client.responses.delete(response.id)
-        with pytest.raises(BadRequestError):
+        with pytest.raises(NotFoundError):
             other_owner_openai_client.responses.create(
                 model=VLLM_MODEL,
                 input="This must not use another owner's state.",
@@ -3208,14 +3208,14 @@ class TestOpenAIResponsesVLLM:
         assert exc_info.value.status_code == 404, "deleting a missing response must return 404"
 
     def test_invalid_previous_response_id_is_rejected(self, openai_client):
-        with pytest.raises(BadRequestError) as exc_info:
+        with pytest.raises(NotFoundError) as exc_info:
             openai_client.responses.create(
                 model=VLLM_MODEL,
                 input="This request must not reach vLLM.",
                 previous_response_id="resp_missing_sdk_integration",
                 store=True,
             )
-        assert exc_info.value.status_code == 400, "unknown previous_response_id must return 400"
+        assert exc_info.value.status_code == 404, "unknown previous_response_id must return 404"
         assert "resp_missing_sdk_integration" in str(exc_info.value), "error must name the missing previous_response_id"
 
     def test_streaming_validation_failure_returns_json_not_sse(self, openai_client):
@@ -3225,7 +3225,7 @@ class TestOpenAIResponsesVLLM:
         stream -- even when the caller set ``stream: true``.
 
         OpenAI raises the typed error from the JSON body before opening the
-        stream, so the official client surfaces this as a ``BadRequestError``
+        stream, so the official client surfaces this as a ``NotFoundError``
         rather than a live event stream. Praxis matches that transport: locally
         generated pre-commitment rejections always use ``application/json``.
         This is the streaming sibling of
@@ -3235,7 +3235,7 @@ class TestOpenAIResponsesVLLM:
         """
         # The official SDK surfaces the pre-stream failure as a typed error, not
         # a stream object -- proving it parsed a JSON error body, not an SSE one.
-        with pytest.raises(BadRequestError) as exc_info:
+        with pytest.raises(NotFoundError) as exc_info:
             openai_client.responses.create(
                 model=VLLM_MODEL,
                 input="This request must not reach vLLM.",
@@ -3243,7 +3243,7 @@ class TestOpenAIResponsesVLLM:
                 stream=True,
                 store=True,
             )
-        assert exc_info.value.status_code == 400, "stream:true rejection must return 400"
+        assert exc_info.value.status_code == 404, "stream:true rejection must return 404"
         assert "resp_missing_sdk_integration" in str(exc_info.value), "error must name the missing previous_response_id"
 
         # Assert the wire shape precisely: a stream:true rejection must be an
@@ -3260,7 +3260,7 @@ class TestOpenAIResponsesVLLM:
             },
             timeout=10,
         )
-        assert raw.status_code == 400, "stream:true pre-stream rejection must return 400"
+        assert raw.status_code == 404, "stream:true pre-stream rejection must return 404"
         content_type = raw.headers.get("content-type", "")
         assert content_type.startswith("application/json"), (
             "a stream:true pre-stream rejection must use application/json, not "
@@ -3452,7 +3452,7 @@ class TestOpenAIResponsesVLLM:
                 max_retries=0,
             )
             try:
-                with pytest.raises(BadRequestError):
+                with pytest.raises(NotFoundError):
                     foreign_client.responses.create(
                         model="sdk-conversation-stream",
                         input="foreign turn",
@@ -4635,14 +4635,14 @@ class TestOpenAIResponsesVLLM:
             openai_client.conversations.delete(conversation.id)
 
     def test_nonexistent_conversation_is_rejected(self, openai_client):
-        with pytest.raises(BadRequestError) as exc_info:
+        with pytest.raises(NotFoundError) as exc_info:
             openai_client.responses.create(
                 model=VLLM_MODEL,
                 input="This request must not reach vLLM.",
                 conversation="conv_00000000000000000000000000000000",
                 store=True,
             )
-        assert exc_info.value.status_code == 400, "unknown conversation must return 400"
+        assert exc_info.value.status_code == 404, "unknown conversation must return 404"
         assert "conv_00000000000000000000000000000000" in str(exc_info.value), "error must name the missing conversation id"
 
     def test_streaming_rehydrated_response_echoes_previous_response_id(
@@ -8125,6 +8125,156 @@ class TestClientToolCompatVLLM:
             for item in second.output
         ), f"lowered names must not leak on continuation: {[i.type for i in second.output]}"
         assert any(t.type == "custom" for t in second.tools), second.tools
+
+    @requires_real_inference
+    def test_shell_tool_history_survives_native_responses_continuation(
+        self, client_tool_compat_client
+    ):
+        """#2048: a stored ``shell_call`` and its re-entered
+        ``shell_call_output`` must survive replay on a native function-only
+        Responses continuation, lowering to a correlated ``function_call`` /
+        ``function_call_output`` pair for the backend without dropping the prior
+        shell execution context or leaking the private lowered name.
+
+        The turn-1 ``shell_call`` lives only in persisted history, so the
+        continuation exercises the stored replay path. Before the fix the stored
+        call was silently dropped before adapter lowering.
+        """
+        first = client_tool_compat_client.responses.create(
+            model=VLLM_MODEL,
+            input=(
+                "You MUST call the shell tool with the command: echo ok. "
+                "Do not answer directly. /no_think"
+            ),
+            tools=[{"type": "shell", "environment": {"type": "local"}}],
+            tool_choice={"type": "shell"},
+            temperature=0,
+            store=True,
+            max_output_tokens=256,
+        )
+
+        assert first.status == "completed", first
+        shell_calls = [
+            item for item in first.output if item.type == "shell_call"
+        ]
+        assert len(shell_calls) >= 1, (
+            f"first turn must produce a shell_call; got: {[i.type for i in first.output]}"
+        )
+        call_id = shell_calls[0].call_id
+
+        second = client_tool_compat_client.responses.create(
+            model=VLLM_MODEL,
+            input=[
+                {
+                    "type": "shell_call_output",
+                    "call_id": call_id,
+                    "output": [
+                        {
+                            "stdout": "ok",
+                            "stderr": "",
+                            "outcome": {"type": "exit", "exit_code": 0},
+                        }
+                    ],
+                }
+            ],
+            tools=[{"type": "shell", "environment": {"type": "local"}}],
+            previous_response_id=first.id,
+            temperature=0,
+            store=True,
+            max_output_tokens=256,
+        )
+
+        assert second.status == "completed", second
+        assert second.previous_response_id == first.id, second.previous_response_id
+        assert all(
+            item.type not in ("function_call", "function_call_output")
+            for item in second.output
+        ), f"lowered names must not leak on continuation: {[i.type for i in second.output]}"
+        assert any(t.type == "shell" for t in second.tools), second.tools
+
+    @requires_real_inference
+    def test_tool_search_history_survives_native_responses_continuation(
+        self, client_tool_compat_client
+    ):
+        """#2048: pre-populated ``tool_search_call`` / ``tool_search_output``
+        history items must survive stored replay on a native function-only
+        Responses continuation, lowering to correlated ``function_call`` /
+        ``function_call_output`` pairs for the backend.
+
+        The client pre-populates the tool-search history as input (the realistic
+        pattern for client-executed searches), stores the first turn, and
+        continues with ``previous_response_id``. Before the fix the stored
+        search items were silently dropped before adapter lowering, losing the
+        discovered-tool context.
+        """
+        first = client_tool_compat_client.responses.create(
+            model=VLLM_MODEL,
+            input=[
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": (
+                        "You MUST call the apply_patch tool. Do not answer "
+                        "directly. /no_think"
+                    ),
+                },
+                {
+                    "type": "tool_search_call",
+                    "call_id": "call_search_prior",
+                    "execution": "client",
+                    "arguments": {"query": "patch tools"},
+                },
+                {
+                    "type": "tool_search_output",
+                    "call_id": "call_search_prior",
+                    "status": "completed",
+                    "tools": [
+                        {
+                            "type": "custom",
+                            "name": "apply_patch",
+                            "description": "Apply a unified diff to the workspace.",
+                        }
+                    ],
+                },
+            ],
+            tools=[{"type": "tool_search"}],
+            tool_choice={"type": "custom", "name": "apply_patch"},
+            temperature=0,
+            store=True,
+            max_output_tokens=256,
+        )
+
+        assert first.status == "completed", first
+        custom_calls = [
+            item for item in first.output if item.type == "custom_tool_call"
+        ]
+        assert len(custom_calls) >= 1, (
+            f"first turn must produce a custom_tool_call; got: {[i.type for i in first.output]}"
+        )
+        call_id = custom_calls[0].call_id
+
+        second = client_tool_compat_client.responses.create(
+            model=VLLM_MODEL,
+            input=[
+                {
+                    "type": "custom_tool_call_output",
+                    "call_id": call_id,
+                    "output": "Applied the patch successfully.",
+                }
+            ],
+            tools=[{"type": "tool_search"}],
+            previous_response_id=first.id,
+            temperature=0,
+            store=True,
+            max_output_tokens=256,
+        )
+
+        assert second.status == "completed", second
+        assert second.previous_response_id == first.id, second.previous_response_id
+        assert all(
+            item.type not in ("function_call", "function_call_output")
+            for item in second.output
+        ), f"lowered names must not leak on continuation: {[i.type for i in second.output]}"
 
 
 class TestClientToolCompatChatVLLM:

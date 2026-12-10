@@ -722,7 +722,7 @@ fn openai_responses_to_chat_completions_rejects_unknown_previous_response() {
     );
     let response: serde_json::Value = serde_json::from_str(&parse_body(&raw)).expect("error response should be JSON");
 
-    assert_eq!(parse_status(&raw), 400);
+    assert_eq!(parse_status(&raw), 404);
     assert_eq!(response["error"]["type"], "invalid_request_error");
     assert!(
         backend.requests().is_empty(),
