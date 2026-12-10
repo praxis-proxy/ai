@@ -105,8 +105,10 @@ impl Backend {
                 let _written = write!(resp, "{name}: {value}\r\n");
             }
             resp.push_str("\r\n");
-            let _sent = stream.write_all(resp.as_bytes());
-            let _sent = stream.write_all(&body);
+            let mut wire = Vec::with_capacity(resp.len() + body.len());
+            wire.extend_from_slice(resp.as_bytes());
+            wire.extend_from_slice(&body);
+            let _sent = stream.write_all(&wire);
         })
     }
 
@@ -138,8 +140,10 @@ impl Backend {
                 let _written = write!(resp, "{name}: {value}\r\n");
             }
             resp.push_str("\r\n");
-            let _sent = stream.write_all(resp.as_bytes());
-            let _sent = stream.write_all(&body);
+            let mut wire = Vec::with_capacity(resp.len() + body.len());
+            wire.extend_from_slice(resp.as_bytes());
+            wire.extend_from_slice(&body);
+            let _sent = stream.write_all(&wire);
         })
     }
 }
