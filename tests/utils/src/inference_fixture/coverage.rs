@@ -1294,6 +1294,7 @@ mod tests {
                 vec!["openai_responses_to_chat_completions"],
                 vec!["openai_responses_to_chat_completions"],
                 vec!["openai_responses_to_chat_completions"],
+                vec!["openai_responses_to_chat_completions"],
                 vec!["responses_client_tool_compat"],
                 vec!["responses_client_tool_compat"],
                 vec!["responses_client_tool_compat"],
@@ -1427,6 +1428,7 @@ mod tests {
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
                 CoverageStatus::LiveCovered,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::LiveCovered,
@@ -1477,9 +1479,9 @@ mod tests {
                 CoverageStatus::SyntheticOnly,
             ]
         );
-        assert_eq!(report.features_total, 117, "manifest feature inventory count");
-        assert_eq!(report.scenarios_total, 88, "manifest scenario inventory count");
-        assert_eq!(report.recordings_total, 93, "manifest recording inventory count");
+        assert_eq!(report.features_total, 118, "manifest feature inventory count");
+        assert_eq!(report.scenarios_total, 89, "manifest scenario inventory count");
+        assert_eq!(report.recordings_total, 94, "manifest recording inventory count");
         assert_eq!(
             scenarios.keys().collect::<Vec<_>>(),
             vec![
@@ -1541,6 +1543,7 @@ mod tests {
                 "responses/chat-reasoning-stream-malformed",
                 "responses/chat-service-tier-stream",
                 "responses/chat-structured-output-with-tools",
+                "responses/chat-tool-cache-breakpoints",
                 "responses/chat-tool-echo",
                 "responses/chat-tool-text-output",
                 "responses/chat-unrepresentable-parameters",
@@ -1573,7 +1576,7 @@ mod tests {
                 "vertex/thought-usage",
             ]
         );
-        assert_eq!(manifest.features.len(), 117, "manifest must declare every feature");
+        assert_eq!(manifest.features.len(), 118, "manifest must declare every feature");
         assert_eq!(manifest.version, 1);
         assert_eq!(
             manifest
@@ -1852,6 +1855,10 @@ mod tests {
                 (
                     &"responses.chat.tools.text_output".to_owned(),
                     &vec!["responses/chat-tool-text-output".to_owned()]
+                ),
+                (
+                    &"responses.chat.tools.cache_breakpoints".to_owned(),
+                    &vec!["responses/chat-tool-cache-breakpoints".to_owned()]
                 ),
                 (
                     &"responses.chat.null_tool_choice".to_owned(),

@@ -2529,6 +2529,7 @@ def _reasoning_capture_session(
     *,
     pre_routing_filter=True,
     reasoning_dialect=None,
+    translation_only=False,
 ):
     """Start the reasoning example with a capturing mock Chat backend.
 
@@ -2560,13 +2561,25 @@ def _reasoning_capture_session(
     # wiring). Map that param onto the vLLM dialect; "none" disables it.
     param = getattr(request, "param", "vllm")
     dialect = reasoning_dialect or ("vllm" if param == "agentic" else param)
-    config_path = _write_full_flow_config(
-        port,
-        db_path,
-        backend_endpoint=f"127.0.0.1:{backend_port}",
-        chat_translation_model=VLLM_MODEL,
-        reasoning_dialect=dialect,
-    )
+    if translation_only:
+        config = _load_example_config(
+            "examples/configs/openai/responses/responses-to-chat-completions.yaml",
+            port, backend_endpoint=f"127.0.0.1:{backend_port}", db_path=db_path,
+        )
+        anchor = "              - filter: openai_responses_to_chat_completions\n"
+        assert config.count(anchor) == 1, config
+        config = config.replace(
+            anchor, anchor + f"                reasoning:\n                  dialect: {dialect}\n",
+        )
+        config_path = _persist_config(config)
+    else:
+        config_path = _write_full_flow_config(
+            port,
+            db_path,
+            backend_endpoint=f"127.0.0.1:{backend_port}",
+            chat_translation_model=VLLM_MODEL,
+            reasoning_dialect=dialect,
+        )
     if not pre_routing_filter:
         with open(config_path) as config_file:
             config = config_file.read()
@@ -2638,6 +2651,19 @@ def _reasoning_capture_session(
 def reasoning_capture_client(tmp_path_factory, request):
     """Function-scoped reasoning proxy with a capturing mock Chat backend."""
     yield from _reasoning_capture_session(tmp_path_factory, request)
+
+
+@pytest.fixture()
+def cache_breakpoint_capture_client(tmp_path_factory, request, large_output):
+    """Keep 1 MiB results within the translation example's supported limits.
+
+    Small cases retain the full agentic pipeline. Large cases use the checked-in
+    translation/store/rehydration pipeline, which has no hosted-tool admission
+    budget or document-extraction reservations unrelated to these text results.
+    """
+    yield from _reasoning_capture_session(
+        tmp_path_factory, request, translation_only=large_output,
+    )
 
 
 @pytest.mark.parametrize("ending", [b"\n", b"\r", b"\r\n"], ids=["lf", "cr", "crlf"])
@@ -6506,6 +6532,8 @@ class TestResponsesToChatCompletionsVLLM:
         client, forwarded = reasoning_capture_client
         for output, expected in [
             ("plain result", "plain result"),
+            ([], ""),
+            ([{"type": "input_text", "text": "result", "prompt_cache_breakpoint": None}], "result"),
             (
                 [
                     {"type": "input_text", "text": "first "},
@@ -6538,7 +6566,65 @@ class TestResponsesToChatCompletionsVLLM:
                 "content": expected,
             }
 
-        assert len(forwarded) == 2
+        assert len(forwarded) == 4
+
+    @pytest.mark.parametrize("large_output", [False, True], ids=["small", "1mib"])
+    @pytest.mark.parametrize("stream", [False, True], ids=["finite", "streaming"])
+    @pytest.mark.parametrize("call_id", ["call_1", None, "missing"])
+    @pytest.mark.parametrize("marked_parts", [(0,), (1,), (0, 1)])
+    def test_function_call_output_cache_breakpoints_survive_stored_continuation(
+        self, cache_breakpoint_capture_client, stream, call_id, marked_parts, large_output
+    ):
+        """Issue #2180: preserve the exact boundary through translation and rehydrate."""
+        client, forwarded = cache_breakpoint_capture_client
+        parts = [
+            {"type": "input_text", "text": "x" * (512 * 1024) if large_output else "first "},
+            {"type": "input_text", "text": "y" * (512 * 1024) if large_output else "result"},
+        ]
+        for index in marked_parts:
+            parts[index]["prompt_cache_breakpoint"] = {
+                "mode": "explicit", "ttl": "30m" if index == 0 else "12h",
+            }
+        output = {"type": "function_call_output", "output": parts}
+        history = []
+        if call_id != "missing":
+            output["call_id"] = call_id
+        if call_id == "call_1":
+            history.append({
+                "type": "function_call", "call_id": call_id,
+                "name": "lookup", "arguments": "{}",
+            })
+        history.append(output)
+        options = {"mode": "explicit", "ttl": "30m"}
+        fields = dict(
+            model=CHAT_TRANSLATION_MODEL, input=history, store=True,
+            extra_body={"prompt_cache_options": options},
+        )
+        if stream:
+            with client.responses.stream(**fields) as events:
+                list(events)
+                response = events.get_final_response()
+        else:
+            response = client.responses.create(**fields)
+        assert response.status == "completed"
+        continued = client.responses.create(
+            model=CHAT_TRANSLATION_MODEL, previous_response_id=response.id,
+            input="Continue.", store=False,
+            extra_body={"prompt_cache_options": options},
+        )
+        assert continued.status == "completed"
+        assert len(forwarded) == 2, "both inference rounds must reach the Chat backend"
+        expected = {
+            "role": "tool" if call_id == "call_1" else "user",
+            "content": [dict(part, type="text") for part in parts],
+        }
+        if call_id == "call_1":
+            expected["tool_call_id"] = call_id
+        for chat in forwarded:
+            assert chat["prompt_cache_options"] == options
+            assert expected in chat["messages"], (
+                "marked function results must retain each part and TTL, including stored history"
+            )
 
     def test_function_call_output_unsupported_shapes_stop_before_backend(
         self, reasoning_capture_client
@@ -6561,6 +6647,17 @@ class TestResponsesToChatCompletionsVLLM:
             ({"result": 42}, "must be a string or array of input_text parts"),
             (True, "must be a string or array of input_text parts"),
             (None, "must be a string or array of input_text parts"),
+            (
+                [{"type": "input_text", "text": 42,
+                  "prompt_cache_breakpoint": {"mode": "explicit"}}],
+                "input_text requires a string `text` field",
+            ),
+            (
+                [{"type": "input_text", "text": "marked prefix",
+                  "prompt_cache_breakpoint": {"mode": "explicit"}},
+                 {"type": "input_image", "image_url": "data:image/png;base64,AA=="}],
+                "input_image",
+            ),
         ]:
             with pytest.raises(BadRequestError) as exc_info:
                 client.responses.create(
