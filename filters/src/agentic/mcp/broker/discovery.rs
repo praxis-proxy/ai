@@ -241,6 +241,8 @@ pub(crate) struct Cached {
     pub stale: bool,
     /// Reason the last discovery failed, when no listing may be served.
     pub failure: Option<&'static str>,
+    /// When `tools` may no longer be served.
+    pub served_until: Option<Instant>,
 }
 
 /// Bounded per-caller listing cache.
@@ -289,6 +291,13 @@ impl DiscoveryCache {
                 || (entry.tools.is_some() && age < self.max_age),
             stale: usable && age >= self.max_age,
             failure: entry.failure.filter(|_| !usable),
+            served_until: usable
+                .then(|| {
+                    entry
+                        .discovered_at
+                        .checked_add(self.max_age.saturating_add(STALE_GRACE))
+                })
+                .flatten(),
         };
         drop(inner);
         Some(cached)
@@ -739,6 +748,9 @@ pub(crate) struct CallerListings {
     /// Each server's last discovery failure while it has no listing, in
     /// configuration order.
     failures: Vec<Option<&'static str>>,
+    /// When each server's listing may no longer be served, in configuration
+    /// order.
+    served_until: Vec<Option<Instant>>,
 }
 
 impl Discovery {
@@ -806,6 +818,7 @@ impl Discovery {
         let now = Instant::now();
         let mut listings = Vec::with_capacity(self.servers.len());
         let mut failures = Vec::with_capacity(self.servers.len());
+        let mut served_until = Vec::with_capacity(self.servers.len());
         let mut needed = Vec::new();
         let mut stale = Vec::new();
         for (index, settings) in self.servers.iter().enumerate() {
@@ -817,6 +830,7 @@ impl Discovery {
                 stale.push(index);
             }
             failures.push(cached.as_ref().and_then(|cached| cached.failure));
+            served_until.push(cached.as_ref().and_then(|cached| cached.served_until));
             listings.push(cached.and_then(|cached| cached.tools));
         }
         CallerListings {
@@ -825,6 +839,7 @@ impl Discovery {
             needed,
             stale,
             failures,
+            served_until,
         }
     }
 
@@ -848,7 +863,7 @@ impl Discovery {
                 },
                 Err(error) => {
                     self.cache.defer(listings.caller, index, &error, now);
-                    if error.revokes() {
+                    if error.revokes() || listings.expired(index, now) {
                         listings.drop_listing(index);
                     }
                     listings.set_failure(index, Some(error.reason()));
@@ -863,6 +878,9 @@ impl Discovery {
         let now = Instant::now();
         for index in std::mem::take(&mut listings.needed) {
             self.cache.defer(listings.caller, index, error, now);
+            if error.revokes() || listings.expired(index, now) {
+                listings.drop_listing(index);
+            }
             listings.set_failure(index, Some(error.reason()));
             record_server_failure(view, index, error);
         }
@@ -971,6 +989,16 @@ impl CallerListings {
     /// Whether any listing in the catalog is older than `max_age`.
     pub(crate) fn has_stale(&self) -> bool {
         !self.stale.is_empty()
+    }
+
+    /// Whether the listing of `server` read at the start of the request has
+    /// outlived its grace by `now`, while its rediscovery ran.
+    fn expired(&self, server: usize, now: Instant) -> bool {
+        self.served_until
+            .get(server)
+            .copied()
+            .flatten()
+            .is_some_and(|until| now >= until)
     }
 
     /// Record the outcome of the latest discovery of `server`.
@@ -1272,6 +1300,32 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert("authorization", token.parse().unwrap());
         CatalogCaller::from_forwarded(&headers)
+    }
+
+    #[test]
+    fn a_listing_that_outlives_its_grace_during_a_failed_rediscovery_is_dropped() {
+        let max_age = Duration::from_secs(1);
+        let cache = DiscoveryCache::new(8, max_age);
+        let start = Instant::now();
+        cache.store(caller("Bearer a"), 0, listing(0, "s", &[]), start);
+        let read_at = start + max_age + STALE_GRACE - Duration::from_millis(100);
+        let cached = cache.get(caller("Bearer a"), 0, read_at).unwrap();
+        assert!(cached.tools.is_some(), "the empty listing is still served when read");
+        let listings = CallerListings {
+            caller: caller("Bearer a"),
+            listings: vec![cached.tools],
+            needed: Vec::new(),
+            stale: vec![0],
+            failures: vec![None],
+            served_until: vec![cached.served_until],
+        };
+
+        assert!(!listings.expired(0, read_at), "within the grace");
+        let failed_at = start + max_age + STALE_GRACE + Duration::from_millis(900);
+        assert!(
+            listings.expired(0, failed_at),
+            "past the grace when the rediscovery failed, so it cannot hide an outage"
+        );
     }
 
     #[test]
