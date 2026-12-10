@@ -6143,7 +6143,7 @@ class _Chat404BackendHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         self.rfile.read(int(self.headers.get("Content-Length", 0) or 0))
         body = json.dumps(
-            {"error": {"message": "model not found", "type": "not_found_error"}}
+            {"error": {"code": "model_not_found", "message": "fixture model unavailable", "type": "invalid_request_error"}}
         ).encode()
         self.send_response(404)
         self.send_header("Content-Type", "application/json")
@@ -6874,19 +6874,20 @@ class TestResponsesToChatCompletionsVLLM:
         assert terminal.status == "incomplete"
         assert terminal.incomplete_details.reason == "max_output_tokens"
 
-    def test_backend_error_is_sdk_compatible(self, backend_error_client):
-        """A Chat backend 404 surfaces through the translation layer as a
-        status-preserving ``NotFoundError`` so backend error propagation stays
-        covered after the convergence onto full-flow-agentic.yaml."""
+    @pytest.mark.parametrize("stream", [False, True], ids=["buffered", "streamed"])
+    def test_backend_error_is_sdk_compatible(self, backend_error_client, stream):
+        """A finite Chat error remains one parseable Responses error in either mode."""
         with pytest.raises(NotFoundError) as exc_info:
             backend_error_client.responses.create(
                 model=CHAT_TRANSLATION_MODEL,
                 input="This request must fail.",
                 store=False,
+                stream=stream,
             )
-        assert exc_info.value.status_code == 404, (
-            "a Chat backend 404 must surface as a 404 to the SDK"
-        )
+        error = exc_info.value
+        assert error.status_code == 404
+        assert error.code == "invalid_prompt"
+        assert error.response.json()["error"]["message"] == "fixture model unavailable"
 
     @requires_vllm_compat
     def test_web_search_streams_terminal_round_as_one_logical_response(
