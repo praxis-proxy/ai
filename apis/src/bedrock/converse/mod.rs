@@ -58,7 +58,7 @@ use crate::{
         eventstream::{EventStreamDecoder, EventStreamMessage},
         wire::normalize_error_response,
     },
-    openai::error_envelope::build_error_body,
+    openai::error_envelope::{build_error_body, error_mapping_for_status},
 };
 
 // -----------------------------------------------------------------------------
@@ -529,14 +529,11 @@ fn append_sse_error(output: &mut Vec<u8>, message: &str, code: &str) {
 /// Return an OpenAI-shaped 400 response after the complete request body has
 /// been consumed, so malformed input never becomes an internal 500.
 fn invalid_request_action(message: &str) -> FilterAction {
+    let (error_type, code) = error_mapping_for_status(http::StatusCode::BAD_REQUEST);
     FilterAction::Reject(
         Rejection::status(400)
             .with_header("content-type", "application/json")
-            .with_body(Bytes::from(build_error_body(
-                message,
-                "invalid_request_error",
-                "invalid_request",
-            )))
+            .with_body(Bytes::from(build_error_body(message, error_type, code)))
             .preserving_keepalive(),
     )
 }

@@ -110,8 +110,9 @@ pub(crate) fn error_mapping_for_status(status: StatusCode) -> (&'static str, &'s
 #[cfg(test)]
 #[expect(clippy::unwrap_used, clippy::indexing_slicing, reason = "tests")]
 mod tests {
-    use super::*;
     use serde_json::Value;
+
+    use super::*;
 
     #[test]
     fn member_set_is_exactly_message_type_param_code() {

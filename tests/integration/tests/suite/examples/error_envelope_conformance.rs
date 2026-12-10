@@ -17,7 +17,7 @@ use jsonschema::{Draft, Validator};
 use praxis_test_utils::{
     Backend, free_port, http_send, json_post,
     openapi::{component_schema_closure, parse_document},
-    parse_body, parse_status, start_proxy,
+    parse_body, parse_header, parse_status, start_proxy,
 };
 
 use super::load_example_config;
@@ -211,6 +211,48 @@ fn azure_unparseable_error_body_uses_fallback_envelope() {
         serde_json::from_str(&parse_body(&raw)).expect("fallback error body should be JSON");
     assert_shared_envelope(&response, "invalid_request_error", "invalid_request");
     assert_eq!(response["error"]["message"], "Azure returned HTTP 400 Bad Request");
+    assert_eq!(
+        parse_header(&raw, "content-type").as_deref(),
+        Some("application/json"),
+        "the rebuilt envelope must be labeled application/json"
+    );
+}
+
+/// `gzip` of `{"error":{"message":"Upstream gateway returned an invalid
+/// response.","code":"BadGateway"}}` — produced once, offline, so the fixture
+/// carries no runtime compression dependency.
+const GZIPPED_AZURE_ERROR: &[u8] = &[
+    0x1F, 0x8B, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0x25, 0xCB, 0xCD, 0x09, 0x80, 0x30, 0x0C, 0x06, 0xD0,
+    0x55, 0x42, 0xCE, 0xE2, 0x00, 0x3D, 0x7A, 0x71, 0x02, 0x07, 0x08, 0xF6, 0xA3, 0x14, 0xEC, 0x0F, 0x49, 0x55, 0xA4,
+    0x74, 0x77, 0x11, 0xDF, 0xFD, 0x75, 0x86, 0x6A, 0x51, 0x76, 0x9D, 0x13, 0xCC, 0x24, 0x80, 0x1D, 0x6F, 0xD5, 0x9A,
+    0x42, 0x12, 0x05, 0x69, 0xB8, 0xE5, 0x21, 0x45, 0x3B, 0x35, 0xC3, 0x93, 0x64, 0x8A, 0xF9, 0x92, 0x23, 0x7A, 0x52,
+    0x58, 0x2D, 0xD9, 0x30, 0xF3, 0xC4, 0x7B, 0xF1, 0xDF, 0x5B, 0xC4, 0xAF, 0xFF, 0xE0, 0x31, 0x5E, 0xAE, 0x13, 0xD0,
+    0xC7, 0x5A, 0x00, 0x00, 0x00,
+];
+
+#[test]
+fn azure_gzipped_error_body_reaches_client_as_plain_json() {
+    let backend = Backend::status_bytes(502, GZIPPED_AZURE_ERROR.to_vec())
+        .header("content-type", "application/json")
+        .header("content-encoding", "gzip")
+        .start_with_shutdown();
+    let proxy = azure_proxy(backend.port());
+
+    let body = r#"{"messages":[{"role":"user","content":"hi"}]}"#;
+    let raw = http_send(proxy.addr(), &json_post("/v1/chat/completions", body));
+    assert_eq!(parse_status(&raw), 502);
+
+    assert_eq!(
+        parse_header(&raw, "content-encoding"),
+        None,
+        "the stale gzip label must be removed so the client decodes the error as plain JSON"
+    );
+    assert_eq!(parse_header(&raw, "content-type").as_deref(), Some("application/json"));
+
+    let response: serde_json::Value =
+        serde_json::from_str(&parse_body(&raw)).expect("rebuilt error body should be plain JSON");
+    assert_shared_envelope(&response, "server_error", "internal_error");
+    assert_eq!(response["error"]["message"], "Azure returned HTTP 502 Bad Gateway");
 }
 
 // -----------------------------------------------------------------------------

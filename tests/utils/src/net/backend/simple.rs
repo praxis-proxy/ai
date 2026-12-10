@@ -25,7 +25,7 @@ pub struct Backend {
     status: u16,
 
     /// Response body content.
-    body: String,
+    body: Vec<u8>,
 
     /// Extra response headers as `(name, value)` pairs.
     headers: Vec<(String, String)>,
@@ -36,7 +36,7 @@ impl Backend {
     pub fn fixed(body: &str) -> Self {
         Self {
             status: 200,
-            body: body.to_owned(),
+            body: body.as_bytes().to_vec(),
             headers: Vec::new(),
         }
     }
@@ -45,7 +45,17 @@ impl Backend {
     pub fn status(code: u16, body: &str) -> Self {
         Self {
             status: code,
-            body: body.to_owned(),
+            body: body.as_bytes().to_vec(),
+            headers: Vec::new(),
+        }
+    }
+
+    /// Create a backend returning a custom status and a raw body, for
+    /// payloads that are not valid UTF-8 (for example compressed bytes).
+    pub fn status_bytes(code: u16, body: Vec<u8>) -> Self {
+        Self {
+            status: code,
+            body,
             headers: Vec::new(),
         }
     }
@@ -95,8 +105,8 @@ impl Backend {
                 let _written = write!(resp, "{name}: {value}\r\n");
             }
             resp.push_str("\r\n");
-            resp.push_str(&body);
             let _sent = stream.write_all(resp.as_bytes());
+            let _sent = stream.write_all(&body);
         })
     }
 
@@ -128,8 +138,8 @@ impl Backend {
                 let _written = write!(resp, "{name}: {value}\r\n");
             }
             resp.push_str("\r\n");
-            resp.push_str(&body);
             let _sent = stream.write_all(resp.as_bytes());
+            let _sent = stream.write_all(&body);
         })
     }
 }
