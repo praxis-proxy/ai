@@ -7,7 +7,10 @@
 //! session lives on one endpoint, so exchanges on an existing session
 //! (`notifications/initialized`, `tools/list`, `DELETE`) are pinned to the
 //! endpoint that created it, and an `initialize` reports the endpoint it
-//! dialed so the broker can pin those later exchanges.
+//! dialed so the broker can pin those later exchanges. A reply to a request
+//! the server sent on an open response stream shares that stream's
+//! connection slot, so it is admitted when the stream holds the cluster's
+//! last `max_connections` slot.
 
 use std::sync::Arc;
 
@@ -25,6 +28,9 @@ pub(crate) struct ClusterStage {
     cluster: ClusterRef,
     /// Endpoint the exchange must reach, when a session already lives there.
     endpoint: Option<Arc<str>>,
+    /// Destination of the open stream this exchange answers on; it shares
+    /// that stream's connection slot.
+    stream: Option<StagedCluster>,
     /// Receives the endpoint the exchange dialed.
     dialed: DialedEndpoint,
 }
@@ -35,6 +41,7 @@ impl ClusterStage {
         Self {
             cluster: cluster.clone(),
             endpoint,
+            stream: None,
             dialed: DialedEndpoint::default(),
         }
     }
@@ -66,18 +73,22 @@ impl ClusterStage {
 
 impl McpExchangeStage for ClusterStage {
     fn stage(&self, extensions: &mut RequestExtensions) {
-        let staged = StagedCluster::new(&self.cluster);
-        extensions.insert(match &self.endpoint {
-            Some(endpoint) => staged.with_endpoint(Arc::clone(endpoint)),
-            None => staged,
+        extensions.insert(match (&self.stream, &self.endpoint) {
+            (Some(stream), _) => stream.clone(),
+            (None, Some(endpoint)) => StagedCluster::new(&self.cluster).with_endpoint(Arc::clone(endpoint)),
+            (None, None) => StagedCluster::new(&self.cluster),
         });
         extensions.insert(self.dialed.clone());
     }
 
-    /// Pinned to the endpoint this exchange dialed, or to its own pin. With
-    /// neither known the cluster's strategy picks, as for the exchange itself.
+    /// On the open stream's destination when this exchange returned one, so
+    /// the message shares its connection slot. Otherwise pinned to the
+    /// endpoint this exchange dialed, or to its own pin; with neither known
+    /// the cluster's strategy picks, as for the exchange itself.
     fn follow_up(&self) -> Arc<dyn McpExchangeStage> {
-        Arc::new(self.next())
+        let mut next = self.next();
+        next.stream = self.dialed.follow_up();
+        Arc::new(next)
     }
 }
 

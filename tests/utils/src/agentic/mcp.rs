@@ -112,6 +112,10 @@ pub struct McpMockConfig {
     /// `initialize` result until the client POSTs the pong, as MCP permits.
     pub ping_before_initialize_result: bool,
 
+    /// With `ping_before_initialize_result`, keep the `initialize` stream open
+    /// this long after the pong arrives before sending the result.
+    pub initialize_result_delay: Option<Duration>,
+
     /// With `enforce_sessions`, forget each session as soon as its
     /// `notifications/initialized` arrives, so the first request on a freshly
     /// initialized session gets 404.
@@ -141,6 +145,7 @@ impl Default for McpMockConfig {
             oversized_initialize_bytes: None,
             sse_initialize_held_open: false,
             ping_before_initialize_result: false,
+            initialize_result_delay: None,
             expire_sessions_once_initialized: false,
             tools_call_not_found: false,
             tool_call_delay: None,
@@ -666,7 +671,13 @@ fn handle_initialize(
     }
 
     if config.ping_before_initialize_result {
-        write_sse_after_ping(stream, &result.to_string(), session_id.as_deref(), state);
+        write_sse_after_ping(
+            stream,
+            &result.to_string(),
+            session_id.as_deref(),
+            state,
+            config.initialize_result_delay,
+        );
         return;
     }
 
@@ -740,6 +751,7 @@ fn write_sse_after_ping(
     message: &str,
     session_id: Option<&str>,
     state: &Mutex<Vec<McpRecordedRequest>>,
+    result_delay: Option<Duration>,
 ) {
     let mut head = String::from("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n");
     if let Some(session_id) = session_id {
@@ -756,21 +768,31 @@ fn write_sse_after_ping(
     {
         return;
     }
-    let ping_id = Value::String(ping_id);
+    if !wait_for_pong(state, &Value::String(ping_id)) {
+        return;
+    }
+    if let Some(delay) = result_delay {
+        std::thread::sleep(delay);
+    }
+    let _sent = stream
+        .write_all(format!("data: {message}\n\n").as_bytes())
+        .and_then(|()| stream.flush());
+}
+
+/// Wait up to five seconds for the client's answer to `ping_id`.
+fn wait_for_pong(state: &Mutex<Vec<McpRecordedRequest>>, ping_id: &Value) -> bool {
     for _ in 0..100 {
         let answered = state
             .lock()
             .unwrap()
             .iter()
-            .any(|r| r.json_rpc_method.is_none() && r.json_rpc_id.as_ref() == Some(&ping_id));
+            .any(|r| r.json_rpc_method.is_none() && r.json_rpc_id.as_ref() == Some(ping_id));
         if answered {
-            let _sent = stream
-                .write_all(format!("data: {message}\n\n").as_bytes())
-                .and_then(|()| stream.flush());
-            return;
+            return true;
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+    false
 }
 
 /// Write a JSON body with chunked transfer encoding in 4 KiB chunks.

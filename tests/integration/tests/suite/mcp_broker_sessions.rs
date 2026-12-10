@@ -661,6 +661,96 @@ fn current_profile_handshake_answers_backend_ping_before_initialize_result() {
 }
 
 #[test]
+fn current_profile_ping_reply_shares_the_stream_slot_at_max_connections() {
+    // One connection slot. The `initialize` stream holds it while the server
+    // waits for the pong, so the pong must share the stream's slot instead of
+    // claiming a second one.
+    let weather = start_mcp_mock_server_with_config(McpMockConfig {
+        enforce_sessions: true,
+        ping_before_initialize_result: true,
+        tools: vec![McpToolFixture::new("get_weather")],
+        ..McpMockConfig::default()
+    });
+    let calendar = start_session_backend("create_event");
+    let yaml = with_weather_max_connections(&session_broker_yaml(&weather, &calendar, ""), &weather);
+    let proxy = start_proxy(&Config::from_yaml(&yaml).unwrap());
+    let gateway = initialize_gateway(proxy.addr());
+
+    let raw = http_send(proxy.addr(), &tools_call(&gateway, 7, "weather_get_weather"));
+
+    assert_eq!(parse_status(&raw), 200, "tools/call should succeed: {raw}");
+    let body: serde_json::Value = serde_json::from_str(&parse_body(&raw)).unwrap();
+    assert_eq!(
+        body["result"]["content"][0]["text"], "mock result for get_weather",
+        "the handshake must complete once the ping is answered: {body}"
+    );
+    let pongs = weather
+        .received_requests()
+        .into_iter()
+        .filter(|r| r.json_rpc_method.is_none())
+        .count();
+    assert_eq!(
+        pongs, 1,
+        "the pong must reach the server while the stream holds the slot"
+    );
+}
+
+#[test]
+fn current_profile_pinned_exchange_still_counts_against_max_connections() {
+    // One connection slot. While one gateway session's `initialize` stream
+    // holds it, another gateway session's termination is pinned to the same
+    // endpoint but belongs to no open stream, so it is shed.
+    let weather = start_mcp_mock_server_with_config(McpMockConfig {
+        enforce_sessions: true,
+        ping_before_initialize_result: true,
+        initialize_result_delay: Some(std::time::Duration::from_millis(1000)),
+        tools: vec![McpToolFixture::new("get_weather")],
+        ..McpMockConfig::default()
+    });
+    let calendar = start_session_backend("create_event");
+    let yaml = with_weather_max_connections(&session_broker_yaml(&weather, &calendar, ""), &weather);
+    let proxy = start_proxy(&Config::from_yaml(&yaml).unwrap());
+    let ending = initialize_gateway(proxy.addr());
+    let raw = http_send(proxy.addr(), &tools_call(&ending, 3, "weather_get_weather"));
+    assert_eq!(parse_status(&raw), 200, "the first session's call succeeds: {raw}");
+
+    let holding = initialize_gateway(proxy.addr());
+    let addr = proxy.addr().to_owned();
+    let call = tools_call(&holding, 4, "weather_get_weather");
+    let held = std::thread::spawn(move || http_send(&addr, &call));
+    let second_pong = serde_json::json!("mock-ping-mock-mcp-session-2");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !weather
+        .received_requests()
+        .iter()
+        .any(|r| r.json_rpc_method.is_none() && r.json_rpc_id.as_ref() == Some(&second_pong))
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the held handshake's pong must reach the server"
+        );
+        std::thread::yield_now();
+    }
+    let raw = http_send(
+        proxy.addr(),
+        &format!("DELETE /mcp HTTP/1.1\r\nHost: localhost\r\nMcp-Session-Id: {ending}\r\nConnection: close\r\n\r\n"),
+    );
+    let call = held.join().unwrap();
+
+    assert_eq!(parse_status(&raw), 204, "the gateway session ends: {raw}");
+    assert_eq!(parse_status(&call), 200, "the held handshake completes: {call}");
+    let terminations = weather
+        .received_requests()
+        .into_iter()
+        .filter(|r| r.http_method == "DELETE")
+        .count();
+    assert_eq!(
+        terminations, 0,
+        "a pinned exchange outside the open stream must not take its slot"
+    );
+}
+
+#[test]
 fn current_profile_handshake_works_through_a_buffering_outbound_filter() {
     // `json_body` with a response operation buffers response bodies, so the
     // handshake reply is read whole instead of streamed.
@@ -1096,6 +1186,15 @@ fn discovery_broker_yaml(weather: &McpMockServerGuard, calendar: &McpMockServerG
             "            tool_prefix: \"weather_\"\n            tools:\n              - name: get_weather",
             "            tool_prefix: \"weather_\"\n            discover: true",
         )
+}
+
+/// `yaml` with the weather cluster limited to one connection.
+fn with_weather_max_connections(yaml: &str, weather: &McpMockServerGuard) -> String {
+    yaml.replacen(
+        &format!("endpoints: [\"{}\"]\n", weather.endpoint()),
+        &format!("endpoints: [\"{}\"]\n    max_connections: 1\n", weather.endpoint()),
+        1,
+    )
 }
 
 /// `yaml` with the weather cluster served by two replicas, `a` and `b`.
