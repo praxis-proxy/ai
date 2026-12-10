@@ -131,21 +131,13 @@ const SUPPORTED_ENCODINGS: &[&str] = &["cl100k_base", "o200k_base"];
 /// `true`, the cluster or path is invalid, `tiktoken_encoding` is not a
 /// supported encoding name, `timeout_ms` is zero, or
 /// `status_on_error` is out of range.
+#[expect(clippy::too_many_lines, reason = "assemble all validated compact settings together")]
 pub(super) fn build_config(raw: &CompactFilterConfig) -> Result<ValidatedConfig, FilterError> {
     validate_pre_security_callout(raw)?;
     if raw.cluster.trim().is_empty() {
         return Err("openai_responses_compact: cluster must name a top-level cluster".into());
     }
-    let invalid_path = || {
-        FilterError::from(format!(
-            "openai_responses_compact: cluster '{}': path must start with / and contain no query or fragment",
-            raw.cluster
-        ))
-    };
-    if !raw.path.starts_with('/') || raw.path.contains(['?', '#']) {
-        return Err(invalid_path());
-    }
-    let path = raw.path.parse().map_err(|_| invalid_path())?;
+    let path = validate_path(&raw.path, &raw.cluster)?;
 
     if !SUPPORTED_ENCODINGS.contains(&raw.tiktoken_encoding.as_str()) {
         return Err(FilterError::from(format!(
@@ -178,6 +170,19 @@ pub(super) fn build_config(raw: &CompactFilterConfig) -> Result<ValidatedConfig,
             status_on_error,
         },
     })
+}
+
+/// Parse an origin-form request path for the configured cluster.
+fn validate_path(path: &str, cluster: &str) -> Result<http::Uri, FilterError> {
+    let invalid_path = || {
+        FilterError::from(format!(
+            "openai_responses_compact: cluster '{cluster}': path must start with / and contain no query or fragment"
+        ))
+    };
+    if !path.starts_with('/') || path.contains(['?', '#']) {
+        return Err(invalid_path());
+    }
+    path.parse().map_err(|_invalid_uri| invalid_path())
 }
 
 /// Require explicit acknowledgement of the pre-read security boundary.

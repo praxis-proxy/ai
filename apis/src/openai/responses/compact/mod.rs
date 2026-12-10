@@ -132,6 +132,7 @@ struct CompactionParams {
 /// Distinguish budget exhaustion from other callout failures.
 #[derive(Debug)]
 enum SummarizationError {
+    /// The response exceeded the effective byte cap.
     ResponseTooLarge,
     /// The configured timeout could not be represented as a deadline.
     InvalidDeadline,
@@ -240,6 +241,7 @@ impl CompactFilter {
         Ok(Box::new(Self::build(config, binding, client)?))
     }
 
+    /// Validate the configuration and bind the cluster and outbound chain.
     fn build(
         config: &serde_yaml::Value,
         binding: &ChainBindingContext<'_>,
@@ -299,6 +301,7 @@ impl CompactFilter {
     }
 
     /// Stage the configured cluster before running the outbound filters.
+    #[expect(clippy::large_stack_frames, reason = "the executor future is boxed before polling")]
     async fn execute_summarization_callout(
         &self,
         runtime: SubrequestRuntime,
