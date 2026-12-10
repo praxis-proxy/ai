@@ -1275,6 +1275,7 @@ mod tests {
                 vec!["openai_responses_to_chat_completions"],
                 vec!["openai_responses_to_chat_completions"],
                 vec!["openai_responses_to_chat_completions"],
+                vec!["openai_responses_to_chat_completions"],
                 vec!["responses_agentic_loop"],
                 vec!["responses_agentic_loop"],
                 vec!["responses_agentic_loop"],
@@ -1406,6 +1407,7 @@ mod tests {
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
                 CoverageStatus::LiveCovered,
                 CoverageStatus::LiveCovered,
                 CoverageStatus::SyntheticOnly,
@@ -1475,7 +1477,7 @@ mod tests {
                 CoverageStatus::SyntheticOnly,
             ]
         );
-        assert_eq!(report.features_total, 116, "manifest feature inventory count");
+        assert_eq!(report.features_total, 117, "manifest feature inventory count");
         assert_eq!(report.scenarios_total, 88, "manifest scenario inventory count");
         assert_eq!(report.recordings_total, 93, "manifest recording inventory count");
         assert_eq!(
@@ -1571,7 +1573,7 @@ mod tests {
                 "vertex/thought-usage",
             ]
         );
-        assert_eq!(manifest.features.len(), 116, "manifest must declare every feature");
+        assert_eq!(manifest.features.len(), 117, "manifest must declare every feature");
         assert_eq!(manifest.version, 1);
         assert_eq!(
             manifest
@@ -1759,6 +1761,10 @@ mod tests {
                 ),
                 (
                     &"responses.chat.shared_controls".to_owned(),
+                    &vec!["responses/chat-basic-nonstream".to_owned()]
+                ),
+                (
+                    &"responses.chat.text_format_defaults".to_owned(),
                     &vec!["responses/chat-basic-nonstream".to_owned()]
                 ),
                 (
@@ -2516,6 +2522,7 @@ mod tests {
                 "responses.chat.continuation",
                 "responses.chat.auto_tool_choice_without_tools",
                 "responses.chat.shared_controls",
+                "responses.chat.text_format_defaults",
                 "responses.chat.access_programs",
             ]
         );
