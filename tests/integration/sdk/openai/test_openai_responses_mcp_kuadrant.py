@@ -660,15 +660,20 @@ def test_item4a_invalid_bearer_rejected_at_gateway(stack, praxis, scripted_model
     before = len(_ingress_lines(stack))
     r = _responses(praxis, "userA", bad, [MCP_TOOL], stream=False)
     # Praxis forwards the tampered bearer opaquely (no short-circuit): it reaches the
-    # gateway, Authorino rejects it, and discovery fails. The broker reports a
-    # failed backend discovery as an empty tool list, so no tool is offered or
-    # invoked.
-    assert r.status_code == 200, r.text
+    # gateway, Authorino rejects it, and discovery fails. Surface that failure
+    # instead of treating it as a successful discovery with an empty catalog.
+    assert r.status_code == 502, r.text
     j = r.json()
-    assert _discovered_tools(j) == [], j
-    assert not any(o.get("type") == "mcp_call" for o in j.get("output") or []), j
-    assert _ingress_since(stack, before, lambda ls: len(ls) > 0), \
-        "the bad bearer must reach the gateway (no short-circuit)"
+    assert j["error"]["code"] == "server_error", j
+    assert j["error"]["type"] == "server_error", j
+    assert "output" not in j, j
+    bad_digest = _digest("Bearer " + bad)
+    new = _ingress_since(
+        stack, before, lambda ls: any(ln["bearer"] == bad_digest for ln in ls),
+    )
+    forwarded = [ln for ln in new if ln["bearer"] == bad_digest]
+    assert forwarded, "the bad bearer must reach the gateway (no short-circuit)"
+    assert not any(ln["method"] == "tools/call" for ln in forwarded), forwarded
     assert _backend_count(stack, "get_forecast") == 0
 
 
