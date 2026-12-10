@@ -51,7 +51,7 @@ pub use callout::HttpCalloutFilter;
 pub use catalog::ModelCatalogFilter;
 #[cfg(feature = "gcp-adc-filter")]
 pub use gcp::GcpAdcFilter;
-pub use guardrails::AiGuardrailsFilter;
+pub use guardrails::{AiGuardrailsFilter, seed_guardrail_callout_metrics};
 pub use identity_guard::IdentityHeaderGuardFilter;
 pub use inference::{LlmisvcModelProviderResolverFilter, ModelToHeaderFilter, ModelToProviderFilter};
 pub use inflight::InFlightRegistry;

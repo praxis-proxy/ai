@@ -555,6 +555,9 @@ fn build_pingora_server(
 
     if let Some(recorder) = prometheus_recorder {
         health::add_prometheus_upkeep_to_pingora_server(&mut server, recorder);
+        // Mirror boot_server: seed after the recorder is installed so zero
+        // attempt series appear before any NeMo traffic.
+        praxis_ai::seed_guardrail_callout_metrics();
     }
 
     if let Some(metrics_addr) = &config.admin.metrics_address {

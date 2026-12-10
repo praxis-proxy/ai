@@ -44,7 +44,13 @@ pub fn load_example_config(filename: &str, listener_port: u16, port_map: HashMap
     let path = example_config_path(filename);
     let yaml = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {path}: {e}"));
     let patched = allow_loopback_endpoints(&patch_yaml(&yaml, listener_port, &port_map));
-    Config::from_yaml(&patched).unwrap_or_else(|e| panic!("parse {filename}: {e}"))
+    let mut config = Config::from_yaml(&patched).unwrap_or_else(|e| panic!("parse {filename}: {e}"));
+    // Examples that publish `admin.metrics_address` would otherwise collide on
+    // the fixed port when many tests load the same file in one process.
+    if config.admin.metrics_address.is_some() {
+        config.admin.metrics_address = Some(format!("127.0.0.1:{}", crate::net::port::free_port()));
+    }
+    config
 }
 
 /// Enable `allow_private_endpoints` on a patched example config.
