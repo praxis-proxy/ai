@@ -14,9 +14,9 @@ use std::{
 };
 
 use praxis_test_utils::{
-    PraxisProcess, RoutedBackend, allow_loopback_endpoints, collect_responses, concurrent_gets, example_config_path,
-    free_port, http_get, idle_keepalive_connections, is_closed_by_peer, open_requests, own_open_file_limits,
-    patch_yaml, read_raw_responses, start_keepalive_backend,
+    PraxisProcess, allow_loopback_endpoints, collect_responses, concurrent_gets, example_config_path, free_port,
+    http_get, idle_keepalive_connections, is_closed_by_peer, open_requests, own_open_file_limits, patch_yaml,
+    read_raw_responses, start_keepalive_backend,
 };
 
 // -----------------------------------------------------------------------------
@@ -36,9 +36,12 @@ const BALANCE: &str = r#"{"hasAccess": true, "balance": 9000.0}"#;
 #[test]
 fn file_descriptor_limits_example_pins_the_limit_and_meters() {
     let backend = start_keepalive_backend("ok", Duration::ZERO);
-    let metering = granting_metering_service();
+    let metering = start_keepalive_backend(BALANCE, Duration::ZERO);
     let (port, admin) = (free_port(), free_port());
-    let mut proxy = PraxisProcess::spawn(&example_yaml(port, admin, backend.port(), metering, &[]), &addr(port));
+    let mut proxy = PraxisProcess::spawn(
+        &example_yaml(port, admin, backend.port(), metering.port(), &[]),
+        &addr(port),
+    );
     let (_, hard) = own_open_file_limits();
     let pinned = hard.min(65_536);
 
@@ -66,13 +69,13 @@ fn file_descriptor_limits_example_pins_the_limit_and_meters() {
 #[test]
 fn file_descriptor_limits_example_closes_idle_connections() {
     let backend = start_keepalive_backend("ok", Duration::ZERO);
-    let metering = granting_metering_service();
+    let metering = start_keepalive_backend(BALANCE, Duration::ZERO);
     let (port, admin) = (free_port(), free_port());
     let yaml = example_yaml(
         port,
         admin,
         backend.port(),
-        metering,
+        metering.port(),
         &[
             (
                 "downstream_keepalive_timeout_ms: 60000",
@@ -108,13 +111,13 @@ fn file_descriptor_limits_example_closes_idle_connections() {
 #[test]
 fn file_descriptor_limits_example_sheds_near_the_limit() {
     let backend = start_keepalive_backend("ok", Duration::from_secs(1));
-    let metering = granting_metering_service();
+    let metering = start_keepalive_backend(BALANCE, Duration::ZERO);
     let (port, admin) = (free_port(), free_port());
     let yaml = example_yaml(
         port,
         admin,
         backend.port(),
-        metering,
+        metering.port(),
         &[("max_open_files: 65536", "max_open_files: 256")],
     );
     let proxy = PraxisProcess::spawn(&yaml, &addr(port));
@@ -153,13 +156,13 @@ fn file_descriptor_limits_example_sheds_near_the_limit() {
 #[test]
 fn file_descriptor_limits_example_caps_concurrent_requests() {
     let backend = start_keepalive_backend("ok", Duration::from_millis(500));
-    let metering = granting_metering_service();
+    let metering = start_keepalive_backend(BALANCE, Duration::ZERO);
     let (port, admin) = (free_port(), free_port());
     let yaml = example_yaml(
         port,
         admin,
         backend.port(),
-        metering,
+        metering.port(),
         &[("max_connections: 20000", "max_connections: 2")],
     );
     let _proxy = PraxisProcess::spawn(&yaml, &addr(port));
@@ -209,15 +212,6 @@ fn file_descriptor_limits_example_caps_concurrent_callouts() {
 // -----------------------------------------------------------------------------
 // Test Utilities
 // -----------------------------------------------------------------------------
-
-/// A metering service that grants every balance check and accepts every
-/// usage report.
-fn granting_metering_service() -> u16 {
-    RoutedBackend::new()
-        .route("/api/v1/customers", 200, BALANCE)
-        .route("/api/v1/events", 204, "")
-        .start()
-}
 
 /// The example config on test ports with `replacements` applied and a short
 /// shutdown grace period, so stopping it does not wait out the default.
