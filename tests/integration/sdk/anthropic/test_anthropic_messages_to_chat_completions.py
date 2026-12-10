@@ -1565,12 +1565,14 @@ class TestResponseUsage:
 
 
 class TestResponseValidation:
-    def test_unrecognized_upstream_error_type_is_normalized(self, anthropic_client):
+    @pytest.mark.parametrize("stream", [False, True])
+    def test_unrecognized_upstream_error_type_is_normalized(self, anthropic_client, stream):
         RecordingBackend.error_response_once = True
         try:
             with pytest.raises(APIStatusError) as excinfo:
                 anthropic_client.messages.create(
                     model=MODEL,
+                    stream=stream,
                     max_tokens=64,
                     messages=[{"role": "user", "content": "Hi"}],
                 )
@@ -1578,6 +1580,7 @@ class TestResponseValidation:
             RecordingBackend.error_response_once = False
 
         error = excinfo.value
+        assert error.body["error"]["message"] == "stubbed upstream failure"
         assert error.status_code == 500, "an unrecognized upstream error must surface as HTTP 500"
         assert error.body["error"]["type"] == "api_error", "the Anthropic error type must normalize to api_error"
 

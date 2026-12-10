@@ -1275,11 +1275,13 @@ mod tests {
                 vec!["openai_responses_to_chat_completions"],
                 vec!["openai_responses_to_chat_completions"],
                 vec!["openai_responses_to_chat_completions"],
+                vec!["openai_responses_to_chat_completions"],
                 vec!["responses_agentic_loop"],
                 vec!["responses_agentic_loop"],
                 vec!["responses_agentic_loop"],
                 vec!["responses_agentic_loop"],
                 vec!["openai_mcp_connector", "responses_agentic_loop"],
+                vec!["openai_responses_to_chat_completions"],
                 vec!["openai_responses_to_chat_completions"],
                 vec!["openai_responses_to_chat_completions"],
                 vec!["openai_responses_to_chat_completions"],
@@ -1407,8 +1409,10 @@ mod tests {
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
                 CoverageStatus::LiveCovered,
                 CoverageStatus::LiveCovered,
+                CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
@@ -1477,9 +1481,9 @@ mod tests {
                 CoverageStatus::SyntheticOnly,
             ]
         );
-        assert_eq!(report.features_total, 117, "manifest feature inventory count");
-        assert_eq!(report.scenarios_total, 89, "manifest scenario inventory count");
-        assert_eq!(report.recordings_total, 94, "manifest recording inventory count");
+        assert_eq!(report.features_total, 119, "manifest feature inventory count");
+        assert_eq!(report.scenarios_total, 90, "manifest scenario inventory count");
+        assert_eq!(report.recordings_total, 95, "manifest recording inventory count");
         assert_eq!(
             scenarios.keys().collect::<Vec<_>>(),
             vec![
@@ -1542,6 +1546,7 @@ mod tests {
                 "responses/chat-reasoning-stream-malformed",
                 "responses/chat-service-tier-stream",
                 "responses/chat-structured-output-with-tools",
+                "responses/chat-tool-cache-breakpoints",
                 "responses/chat-tool-echo",
                 "responses/chat-tool-text-output",
                 "responses/chat-unrepresentable-parameters",
@@ -1574,7 +1579,7 @@ mod tests {
                 "vertex/thought-usage",
             ]
         );
-        assert_eq!(manifest.features.len(), 117, "manifest must declare every feature");
+        assert_eq!(manifest.features.len(), 119, "manifest must declare every feature");
         assert_eq!(manifest.version, 1);
         assert_eq!(
             manifest
@@ -1765,6 +1770,10 @@ mod tests {
                     &vec!["responses/chat-basic-nonstream".to_owned()]
                 ),
                 (
+                    &"responses.chat.text_format_defaults".to_owned(),
+                    &vec!["responses/chat-basic-nonstream".to_owned()]
+                ),
+                (
                     &"responses.chat.response.text".to_owned(),
                     &vec![
                         "responses/chat-basic-nonstream".to_owned(),
@@ -1849,6 +1858,10 @@ mod tests {
                 (
                     &"responses.chat.tools.text_output".to_owned(),
                     &vec!["responses/chat-tool-text-output".to_owned()]
+                ),
+                (
+                    &"responses.chat.tools.cache_breakpoints".to_owned(),
+                    &vec!["responses/chat-tool-cache-breakpoints".to_owned()]
                 ),
                 (
                     &"responses.chat.null_tool_choice".to_owned(),
@@ -2536,6 +2549,7 @@ mod tests {
                 "responses.chat.continuation",
                 "responses.chat.auto_tool_choice_without_tools",
                 "responses.chat.shared_controls",
+                "responses.chat.text_format_defaults",
                 "responses.chat.access_programs",
             ]
         );

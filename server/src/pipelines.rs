@@ -222,6 +222,8 @@ fn build_listener_pipelines(
         let request_body_limit = agentic_request_body_cap(config.body_limits.max_request_bytes, budget_policy);
         #[cfg(not(feature = "openai-responses"))]
         let request_body_limit = config.body_limits.max_request_bytes;
+        #[cfg(any(feature = "openai-mcp-tools", feature = "anthropic-mcp-connector-filter"))]
+        crate::mcp_request_named::validate_request_named_mcp_servers(&entries, &chains, &listener.name)?;
         #[cfg(feature = "token-rate-limit-filter")]
         validate_shared_token_quota_pipeline(&entries, &chains, &listener.name)?;
         #[cfg(feature = "llmd-ext-proc")]

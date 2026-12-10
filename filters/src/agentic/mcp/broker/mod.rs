@@ -61,12 +61,12 @@ use base64::Engine as _;
 use bytes::Bytes;
 use praxis_ai_apis::{RecordAiMetadata as _, promotion::contains_control_chars};
 use praxis_core::{
-    config::{ChainRef, FilterEntry},
+    config::{ChainRef, FilterEntry, InsecureOptions},
     subrequest::{DEPTH_HEADER, SubRequestClient},
 };
 use praxis_filter::{
-    BodyAccess, BodyMode, ChainBindingContext, FilterAction, FilterError, HttpFilter, HttpFilterContext,
-    IterationState, Rejection, SubrequestRuntime, TraceContext,
+    BodyAccess, BodyMode, ChainBindingContext, FilterAction, FilterError, FilterPipeline, HttpFilter,
+    HttpFilterContext, IterationState, Rejection, SubrequestRuntime, TraceContext,
     builtins::http::payload_processing::json_rpc::{
         config::JsonRpcConfig,
         envelope::{JsonRpcEnvelope, JsonRpcIdKind, JsonRpcKind, parse_json_rpc_value},
@@ -83,7 +83,7 @@ use self::{
     config::{CacheScope, CatalogTool, McpBrokerConfig, McpServerConfig, ValidatedBackendSessions, build_config},
     discovery::{
         BrokerView, CallerCatalog, CalloutSettings, Discovery, DiscoveryError, DiscoveryRun, McpToolPages, RunScope,
-        ServerTools,
+        ServerFailure, ServerTools,
     },
     gateway::GatewaySessions,
     sessions::{
@@ -227,7 +227,9 @@ struct ForwardedCall {
 /// with a `-32603` JSON-RPC error whose `data.reason` is `session_expired`,
 /// and reinitializes on the next call. A `404` from a backend that issued no
 /// session is answered with `data.reason` `rejected` instead. The gateway
-/// session stays valid.
+/// session stays valid. The broker answers a request the server sends on an
+/// open response stream, such as `ping`, within that stream's
+/// `max_connections` slot; every other exchange needs a free slot.
 /// Server clusters must be declared in top-level `clusters:`; an undeclared
 /// one fails config load.
 ///
@@ -249,6 +251,14 @@ struct ForwardedCall {
 /// (`hidden: true`), and never adds a tool. A listing older than
 /// `discovery.max_age_ms` is rediscovered before it is used; a failure keeps
 /// it for at most 30 seconds more, and a backend `401` or `403` drops it.
+///
+/// When every server discovers its tools and none has a listing for the
+/// caller because each discovery failed, `tools/list` answers JSON-RPC
+/// `-32603` `tool discovery failed` instead of an empty list, with HTTP `200`
+/// in the current profile and `502` in the stateless profile.
+/// `error.data.servers` names each failed server with a reason label, such as
+/// `timeout`, `transport`, or `rejected`. A static server, a surviving
+/// listing, or a server that lists no tools keeps the answer a success.
 ///
 /// # YAML
 ///
@@ -348,7 +358,6 @@ impl McpBrokerFilter {
             .unwrap_or_default();
         let servers_cfg = cfg.servers.clone();
         let (validated, catalog) = build_config(cfg)?;
-        let mut pages: Option<Arc<dyn McpToolPages>> = None;
         let backend = match (validated.backend_sessions.as_ref(), handshake_filters) {
             (Some(settings), Some(filters)) => {
                 let Some(binding) = binding else {
@@ -361,8 +370,6 @@ impl McpBrokerFilter {
                     settings.max_response_bytes,
                     settings.handshake_timeout,
                 ));
-                let shared: Arc<dyn McpToolPages> = Arc::<FilteredMcpBackendClient>::clone(&client);
-                pages = Some(shared);
                 Some(BackendSessions::new(
                     client,
                     fallback_client.clone(),
@@ -374,24 +381,28 @@ impl McpBrokerFilter {
         };
         let discovery = match validated.discovery.as_ref() {
             Some(settings) => {
-                let pages = match (pages, settings.stateless.as_ref()) {
-                    (Some(pages), _) => pages,
-                    (None, Some(stateless)) => {
+                // Discovery inside a backend session lists through that
+                // session's client; only the stateless profile binds its own
+                // chain.
+                let stateless_pages = match (backend.is_some(), settings.stateless.as_ref()) {
+                    (true, _) => None,
+                    (false, Some(stateless)) => {
                         let Some(binding) = binding else {
                             return Err("mcp: discover requires chain-binding registration".into());
                         };
                         let (pipeline, clusters) =
                             bind_backend_chain(DISCOVERY_CHAIN_NAME, &servers_cfg, discovery_filters, binding)?;
-                        Arc::new(FilteredMcpBackendClient::new(
+                        let pages: Arc<dyn McpToolPages> = Arc::new(FilteredMcpBackendClient::new(
                             pipeline,
                             clusters,
                             stateless.max_response_bytes,
                             settings.timeout,
-                        ))
+                        ));
+                        Some(pages)
                     },
-                    (None, None) => return Err("mcp: discover requires backend_sessions".into()),
+                    (false, None) => return Err("mcp: discover requires backend_sessions".into()),
                 };
-                Some(Discovery::new(settings, pages, fallback_client))
+                Some(Discovery::new(settings, stateless_pages, fallback_client))
             },
             None => None,
         };
@@ -447,6 +458,14 @@ impl McpBrokerFilter {
         }
     }
 
+    /// The backend chains this broker owns: the session chain, which
+    /// current-profile discovery shares, and the stateless discovery chain.
+    fn backend_chains(&self) -> impl Iterator<Item = &FilterPipeline> {
+        let session = self.backend.as_ref().and_then(|backend| backend.client.chain());
+        let discovery = self.discovery.as_ref().and_then(Discovery::stateless_chain);
+        session.into_iter().chain(discovery)
+    }
+
     // -------------------------------------------------------------------------
     // Method Dispatch
     // -------------------------------------------------------------------------
@@ -488,7 +507,10 @@ impl McpBrokerFilter {
         let action = match method_str {
             "initialize" => self.handle_initialize(ctx, value, envelope),
             "tools/list" => match self.caller_catalog(ctx, envelope, None).await {
-                Ok(catalog) => handle_tools_list(&catalog, envelope)?,
+                Ok(catalog) => match catalog.outage() {
+                    Some(failed) => discovery_outage_action(envelope, 200, failed),
+                    None => handle_tools_list(&catalog, envelope)?,
+                },
                 Err(action) => action,
             },
             "tools/call" => self.handle_current_tools_call(ctx, value, envelope, body).await,
@@ -694,18 +716,22 @@ impl McpBrokerFilter {
             listings.only(owner);
         }
         if listings.needed.is_empty() {
-            return Ok(listings.catalog(view));
+            return Ok(discovery.catalog(view, &listings));
         }
         let Some(callout) = callout else {
-            discovery.fail_needed(view, &listings, &DiscoveryError::Backend(McpBackendError::Transport));
-            return Ok(listings.catalog(view));
+            discovery.fail_needed(
+                view,
+                &mut listings,
+                &DiscoveryError::Backend(McpBackendError::Transport),
+            );
+            return Ok(discovery.catalog(view, &listings));
         };
         let run = DiscoveryRun { callout, scope };
         Box::pin(discovery.discover(view, &run, &mut listings)).await;
         if let RunScope::Session { backend, .. } = run.scope {
             backend.retire(&self.servers, &run.callout);
         }
-        Ok(listings.catalog(view))
+        Ok(discovery.catalog(view, &listings))
     }
 
     /// Where this request's discoveries run, or the action rejecting it.
@@ -1094,6 +1120,9 @@ impl McpBrokerFilter {
             Ok(catalog) => catalog,
             Err(action) => return action,
         };
+        if let Some(failed) = catalog.outage() {
+            return discovery_outage_action(envelope, 502, failed);
+        }
         let tools: Vec<serde_json::Value> = catalog.tools().map(catalog_tool_to_json).collect();
 
         let response = serde_json::json!({
@@ -1122,6 +1151,33 @@ impl McpBrokerFilter {
 impl HttpFilter for McpBrokerFilter {
     fn name(&self) -> &'static str {
         "mcp"
+    }
+
+    /// Install server runtime resources (the endpoint health registry and the
+    /// private-upstream posture among them) in the backend session and
+    /// stateless discovery chains, so their exchanges select and dial
+    /// endpoints the way the main proxy path does.
+    fn visit_nested_pipelines(&mut self, visitor: &mut dyn FnMut(&mut FilterPipeline)) {
+        if let Some(backend) = self.backend.as_mut() {
+            backend.visit_nested_pipelines(visitor);
+        }
+        if let Some(discovery) = self.discovery.as_mut() {
+            discovery.visit_nested_pipelines(visitor);
+        }
+    }
+
+    /// Files the operator's backend `outbound_filters` read, so editing one
+    /// reloads the configuration.
+    fn referenced_files(&self) -> Vec<std::path::PathBuf> {
+        self.backend_chains()
+            .flat_map(FilterPipeline::referenced_files)
+            .collect()
+    }
+
+    fn apply_insecure_options(&self, options: &InsecureOptions) {
+        for chain in self.backend_chains() {
+            chain.apply_insecure_options(options);
+        }
     }
 
     fn selects_cluster(&self) -> bool {
@@ -1302,6 +1358,24 @@ impl BackendSessions {
             store: BackendSessionStore::new(settings.max_sessions, settings.idle_timeout),
             supported_versions,
         })
+    }
+
+    /// The client's `tools/list` pages, for discovery inside a session.
+    fn pages(&self) -> &dyn McpToolPages {
+        &*self.client
+    }
+
+    /// Visit the backend session chain. Discovery inside a session runs
+    /// through it too.
+    fn visit_nested_pipelines(&mut self, visitor: &mut dyn FnMut(&mut FilterPipeline)) {
+        if let Some(client) = Arc::get_mut(&mut self.client) {
+            client.visit_nested_pipelines(visitor);
+        } else {
+            debug_assert!(
+                false,
+                "mcp backend session client must be uniquely owned during configuration"
+            );
+        }
     }
 
     /// Drop the mapping a forwarded call used, if it still holds that session.
@@ -1578,7 +1652,7 @@ fn bind_backend_chain(
     servers: &[McpServerConfig],
     outbound_filters: Vec<FilterEntry>,
     binding: &ChainBindingContext<'_>,
-) -> Result<(Arc<praxis_filter::FilterPipeline>, BackendClusters), FilterError> {
+) -> Result<(Arc<FilterPipeline>, BackendClusters), FilterError> {
     if servers.is_empty() {
         return Err("mcp: backend_sessions requires at least one server".into());
     }
@@ -2108,6 +2182,31 @@ fn initialize_response_body(envelope: &JsonRpcEnvelope, protocol_version: &str) 
             },
         },
     })
+}
+
+/// The `tools/list` answer when discovery left the caller no tools:
+/// `-32603` naming each failed server and its reason label, never a
+/// backend payload, so a client does not cache an outage as an empty list.
+fn discovery_outage_action(envelope: &JsonRpcEnvelope, http_status: u16, failed: &[ServerFailure]) -> FilterAction {
+    warn!(servers = failed.len(), "mcp tool discovery failed for every server");
+    let servers: Vec<serde_json::Value> = failed
+        .iter()
+        .map(|failure| serde_json::json!({ "server": failure.server, "reason": failure.reason }))
+        .collect();
+    let response = serde_json::json!({
+        "jsonrpc": "2.0",
+        "error": {
+            "code": ERR_INTERNAL,
+            "message": "tool discovery failed",
+            "data": { "servers": servers },
+        },
+        "id": id_value(envelope),
+    });
+    FilterAction::Reject(
+        Rejection::status(http_status)
+            .with_header("content-type", "application/json")
+            .with_body(Bytes::from(response.to_string())),
+    )
 }
 
 /// Returns the caller's aggregated catalog.
