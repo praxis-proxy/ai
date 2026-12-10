@@ -382,8 +382,9 @@ impl HttpFilter for TokenCountFilter {
         }
 
         let Some(provider) = self.provider.resolve_for_request(ctx) else {
+            let op = ctx.extensions.get::<AiOperationMatch>();
             trace!(
-                path = ctx.request.uri.path(),
+                operation_id = op.map(|m| m.operation_id),
                 "classified operation has no meterable usage format, skipping token extraction"
             );
             return Ok(FilterAction::Continue);
@@ -399,8 +400,9 @@ impl HttpFilter for TokenCountFilter {
             return Ok(FilterAction::Continue);
         }
 
+        let op = ctx.extensions.get::<AiOperationMatch>();
         debug!(
-            path = ctx.request.uri.path(),
+            operation_id = op.map(|m| m.operation_id),
             provider = ?provider,
             "token_count: selected parser for the classified operation"
         );
