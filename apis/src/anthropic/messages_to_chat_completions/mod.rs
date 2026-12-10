@@ -244,22 +244,21 @@ impl AnthropicMessagesToChatCompletionsFilter {
             return FilterAction::Continue;
         }
 
-        let request_id = ctx.filter_metadata.get(RESPONSE_REQUEST_ID_KEY).map(str::to_owned);
+        let request_id = ctx.filter_metadata.get(RESPONSE_REQUEST_ID_KEY);
         let buffer = ctx.extensions.remove::<StreamingErrorBuffer>().unwrap_or_default();
         if buffer.overflowed {
             *body = Some(Bytes::from(wire::error_body(
                 wire::ErrorType::Api,
                 "Upstream error response exceeds a size limit set by the platform administrator. Ask your platform administrator to check the backend error size and increase the translation response size limit if needed.",
-                request_id.as_deref(),
+                request_id,
             )));
             return FilterAction::Continue;
         }
 
-        let status = error_status(ctx);
         *body = Some(Bytes::from(response::transform_error_response(
             &buffer.buf,
-            status,
-            request_id.as_deref(),
+            error_status(ctx),
+            request_id,
         )));
         FilterAction::Continue
     }
