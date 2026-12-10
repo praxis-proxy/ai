@@ -1,14 +1,74 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Praxis Contributors
 
-use praxis_ai_apis::RecordAiMetadata as _;
+use praxis_ai_apis::{RecordAiMetadata as _, subrequest::SubRequestError};
 
 use super::*;
 use crate::test_utils::{make_filter_context, make_request};
 
+/// Retain the concrete filter for assertions while the registry owns its trait object.
+struct SharedMetering(Arc<ExternalMeteringFilter>);
+
+#[async_trait]
+impl HttpFilter for SharedMetering {
+    fn name(&self) -> &'static str {
+        self.0.name()
+    }
+
+    async fn on_request(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+        self.0.on_request(ctx).await
+    }
+}
+
 /// Build the concrete filter with a private test client.
 fn build_filter(yaml: &serde_yaml::Value) -> Result<ExternalMeteringFilter, FilterError> {
-    ExternalMeteringFilter::build(yaml, crate::isolated_subrequest_client(1))
+    build_filter_at(yaml, "127.0.0.1:1")
+}
+
+/// Register a factory that exposes the built filter for direct hook tests.
+fn capturing_registry(
+    slot: &Arc<std::sync::Mutex<Option<Arc<ExternalMeteringFilter>>>>,
+) -> Result<praxis_filter::FilterRegistry, FilterError> {
+    let capture = Arc::clone(slot);
+    let mut registry = praxis_filter::FilterRegistry::with_builtins();
+    registry.register_chain_binding(
+        "external_metering",
+        Arc::new(move |config: &serde_yaml::Value, binding: &ChainBindingContext<'_>| {
+            let filter = Arc::new(ExternalMeteringFilter::build(
+                config,
+                binding,
+                crate::isolated_subrequest_client(1),
+            )?);
+            *capture.lock().unwrap() = Some(Arc::clone(&filter));
+            let shared: Box<dyn HttpFilter> = Box::new(SharedMetering(filter));
+            Ok(shared)
+        }),
+    )?;
+    Ok(registry)
+}
+
+/// Bind the test metering cluster to the supplied endpoint.
+fn build_filter_at(yaml: &serde_yaml::Value, endpoint: &str) -> Result<ExternalMeteringFilter, FilterError> {
+    use praxis_core::config::{Cluster, InsecureOptions};
+    use praxis_filter::FilterEntry;
+    let slot = Arc::new(std::sync::Mutex::new(None));
+    let registry = capturing_registry(&slot)?;
+    let clusters: Vec<Cluster> = serde_yaml::from_str(&format!("- name: metering\n  endpoints: ['{endpoint}']"))?;
+    let mut entry = yaml.clone();
+    entry["filter"] = "external_metering".into();
+    let mut entries: Vec<FilterEntry> = vec![serde_yaml::from_value(entry)?];
+    let insecure = InsecureOptions {
+        allow_private_endpoints: true,
+        ..Default::default()
+    };
+    FilterPipeline::build_with_chains(
+        &mut entries,
+        &registry,
+        &std::collections::HashMap::new(),
+        &insecure,
+        &clusters,
+    )?;
+    Ok(Arc::into_inner(slot.lock().unwrap().take().unwrap()).unwrap())
 }
 
 // -----------------------------------------------------------------------------
@@ -19,11 +79,11 @@ fn build_filter(yaml: &serde_yaml::Value) -> Result<ExternalMeteringFilter, Filt
 fn valid_config_parses() {
     let yaml: serde_yaml::Value = serde_yaml::from_str(
         r#"
-metering_url: "http://metering:8080"
+cluster: metering
 "#,
     )
     .unwrap();
-    let filter = ExternalMeteringFilter::from_config(&yaml).unwrap();
+    let filter = build_filter(&yaml).unwrap();
     assert_eq!(filter.name(), "external_metering");
 }
 
@@ -31,7 +91,7 @@ metering_url: "http://metering:8080"
 fn config_with_all_fields_parses() {
     let yaml: serde_yaml::Value = serde_yaml::from_str(
         r#"
-metering_url: "http://metering:8080"
+cluster: metering
 timeout_seconds: 10
 feature_key: "custom-tokens"
 source: "my-gateway"
@@ -40,7 +100,7 @@ identity_header_prefix: "x-custom-"
 "#,
     )
     .unwrap();
-    let filter = ExternalMeteringFilter::from_config(&yaml).unwrap();
+    let filter = build_filter(&yaml).unwrap();
     assert_eq!(filter.name(), "external_metering");
 }
 
@@ -48,7 +108,7 @@ identity_header_prefix: "x-custom-"
 fn config_with_fallbacks_parses() {
     let yaml: serde_yaml::Value = serde_yaml::from_str(
         r#"
-metering_url: "http://metering:8080"
+cluster: metering
 default_username: "anonymous"
 default_model: "unknown"
 "#,
@@ -64,7 +124,7 @@ default_model: "unknown"
 fn config_without_fallbacks_leaves_them_unset() {
     let yaml: serde_yaml::Value = serde_yaml::from_str(
         r#"
-metering_url: "http://metering:8080"
+cluster: metering
 "#,
     )
     .unwrap();
@@ -78,7 +138,7 @@ metering_url: "http://metering:8080"
 fn config_parses_identity_claims() {
     let yaml: serde_yaml::Value = serde_yaml::from_str(
         r#"
-metering_url: "http://metering:8080"
+cluster: metering
 identity_username_claim: "preferred_username"
 identity_group_claim: "groups"
 "#,
@@ -94,7 +154,7 @@ identity_group_claim: "groups"
 fn config_without_identity_claims_leaves_them_unset() {
     let yaml: serde_yaml::Value = serde_yaml::from_str(
         r#"
-metering_url: "http://metering:8080"
+cluster: metering
 "#,
     )
     .unwrap();
@@ -105,43 +165,33 @@ metering_url: "http://metering:8080"
 }
 
 #[test]
-fn config_defaults_to_public_only_endpoint_policy() {
-    let yaml: serde_yaml::Value = serde_yaml::from_str(
-        r#"
-metering_url: "http://metering:8080"
-"#,
-    )
-    .unwrap();
-    let filter = build_filter(&yaml).unwrap();
-
-    assert!(
-        !filter.address_policy.allows_private(),
-        "metering callouts must reject non-public addresses unless opted in"
-    );
-}
-
-#[test]
-fn config_allow_private_endpoint_opts_into_private_addresses() {
-    let yaml: serde_yaml::Value = serde_yaml::from_str(
-        r#"
-metering_url: "http://127.0.0.1:9090"
-allow_private_endpoint: true
-"#,
-    )
-    .unwrap();
-    let filter = build_filter(&yaml).unwrap();
-
-    assert!(
-        filter.address_policy.allows_private(),
-        "allow_private_endpoint must permit callouts to non-public addresses"
-    );
+fn config_rejects_invalid_cluster_targets() {
+    for (yaml, expected) in [
+        ("{}", "cluster"),
+        ("metering_url: http://old", "cluster"),
+        (
+            "cluster: metering\nallow_private_endpoint: true",
+            "allow_private_endpoint",
+        ),
+        ("cluster: unknown", "unknown"),
+        ("cluster: metering\npath: relative", "metering"),
+        ("cluster: metering\npath: /a?q", "metering"),
+        ("cluster: metering\npath: '/a#f'", "metering"),
+    ] {
+        let config = serde_yaml::from_str(yaml).unwrap();
+        let error = build_filter(&config).err().unwrap().to_string();
+        assert!(
+            error.contains("external_metering") && error.contains(expected),
+            "{error}"
+        );
+    }
 }
 
 #[test]
 fn config_provider_parses() {
     let yaml: serde_yaml::Value = serde_yaml::from_str(
         r#"
-metering_url: "http://metering:8080"
+cluster: metering
 provider: "openai-prod"
 "#,
     )
@@ -155,7 +205,7 @@ provider: "openai-prod"
 fn config_without_provider_leaves_it_unset() {
     let yaml: serde_yaml::Value = serde_yaml::from_str(
         r#"
-metering_url: "http://metering:8080"
+cluster: metering
 "#,
     )
     .unwrap();
@@ -170,31 +220,30 @@ metering_url: "http://metering:8080"
 
 #[test]
 fn resolve_provider_prefers_configured_value() {
-    let yaml: serde_yaml::Value =
-        serde_yaml::from_str("metering_url: \"http://metering:8080\"\nprovider: \"configured\"\n").unwrap();
+    let yaml: serde_yaml::Value = serde_yaml::from_str("cluster: metering\nprovider: \"configured\"\n").unwrap();
     let filter = build_filter(&yaml).unwrap();
     let req = make_request(http::Method::POST, "/v1/chat/completions");
     let mut ctx = make_filter_context(&req);
     // Even when a cluster is routed, the static config value wins.
-    ctx.cluster = Some(std::sync::Arc::from("routed-cluster"));
+    ctx.cluster = Some(Arc::from("routed-cluster"));
 
     assert_eq!(filter.resolve_provider(&ctx), "configured");
 }
 
 #[test]
 fn resolve_provider_falls_back_to_cluster_name() {
-    let yaml: serde_yaml::Value = serde_yaml::from_str("metering_url: \"http://metering:8080\"\n").unwrap();
+    let yaml: serde_yaml::Value = serde_yaml::from_str("cluster: metering\n").unwrap();
     let filter = build_filter(&yaml).unwrap();
     let req = make_request(http::Method::POST, "/v1/chat/completions");
     let mut ctx = make_filter_context(&req);
-    ctx.cluster = Some(std::sync::Arc::from("routed-cluster"));
+    ctx.cluster = Some(Arc::from("routed-cluster"));
 
     assert_eq!(filter.resolve_provider(&ctx), "routed-cluster");
 }
 
 #[test]
 fn resolve_provider_empty_when_neither_present() {
-    let yaml: serde_yaml::Value = serde_yaml::from_str("metering_url: \"http://metering:8080\"\n").unwrap();
+    let yaml: serde_yaml::Value = serde_yaml::from_str("cluster: metering\n").unwrap();
     let filter = build_filter(&yaml).unwrap();
     let req = make_request(http::Method::POST, "/v1/chat/completions");
     // No configured provider and no routed cluster (the ext-proc data path).
@@ -211,7 +260,7 @@ fn resolve_provider_empty_when_neither_present() {
 async fn default_username_meters_anonymous_request() {
     // Unroutable metering URL makes the balance check fail instantly;
     // fail-open (the default) still admits and stores the metering state.
-    let filter = filter_from_yaml("metering_url: \"http://127.0.0.1:1\"\ndefault_username: \"anonymous\"\n");
+    let filter = filter_from_yaml("cluster: metering\ndefault_username: \"anonymous\"\n");
     let req = make_request(http::Method::POST, "/v1/chat/completions");
     let mut ctx = make_filter_context(&req);
 
@@ -226,7 +275,7 @@ async fn default_username_meters_anonymous_request() {
 
 #[test]
 fn default_model_is_used_when_no_model_was_captured() {
-    let filter = filter_from_yaml("metering_url: \"http://metering:8080\"\ndefault_model: \"unknown\"\n");
+    let filter = filter_from_yaml("cluster: metering\ndefault_model: \"unknown\"\n");
     let req = make_request(http::Method::POST, "/v1/chat/completions");
     let ctx = make_filter_context(&req);
     let state = state_for("alice", "");
@@ -236,7 +285,7 @@ fn default_model_is_used_when_no_model_was_captured() {
 
 #[test]
 fn captured_model_wins_over_default_model() {
-    let filter = filter_from_yaml("metering_url: \"http://metering:8080\"\ndefault_model: \"unknown\"\n");
+    let filter = filter_from_yaml("cluster: metering\ndefault_model: \"unknown\"\n");
     let req = make_request(http::Method::POST, "/v1/chat/completions");
     let mut ctx = make_filter_context(&req);
     ctx.record_ai_metadata(META_METERING_MODEL.to_owned(), "gpt-4".to_owned());
@@ -247,7 +296,7 @@ fn captured_model_wins_over_default_model() {
 
 #[test]
 fn provider_resolved_public_model_wins_over_rewritten_body_model() {
-    let filter = filter_from_yaml("metering_url: \"http://metering:8080\"\ndefault_model: \"unknown\"\n");
+    let filter = filter_from_yaml("cluster: metering\ndefault_model: \"unknown\"\n");
     let req = make_request(http::Method::POST, "/v1/messages");
     let mut ctx = make_filter_context(&req);
     ctx.record_ai_metadata(MODEL_PROVIDER_CLIENT_MODEL_METADATA, "claude-sonnet-4-5");
@@ -259,7 +308,7 @@ fn provider_resolved_public_model_wins_over_rewritten_body_model() {
 
 #[test]
 fn provider_resolved_model_does_not_override_captured_identity_model() {
-    let filter = filter_from_yaml("metering_url: \"http://metering:8080\"\n");
+    let filter = filter_from_yaml("cluster: metering\n");
     let req = make_request(http::Method::POST, "/v1/messages");
     let mut ctx = make_filter_context(&req);
     ctx.record_ai_metadata(MODEL_PROVIDER_CLIENT_MODEL_METADATA, "claude-sonnet-4-5");
@@ -270,9 +319,7 @@ fn provider_resolved_model_does_not_override_captured_identity_model() {
 
 #[tokio::test]
 async fn provider_resolved_public_model_is_used_for_balance_check() {
-    let filter = filter_from_yaml(
-        "metering_url: \"http://127.0.0.1:1\"\ndefault_username: \"alice\"\ndefault_model: \"unknown\"\n",
-    );
+    let filter = filter_from_yaml("cluster: metering\ndefault_username: \"alice\"\ndefault_model: \"unknown\"\n");
     let req = make_request(http::Method::POST, "/v1/messages");
     let mut ctx = make_filter_context(&req);
     ctx.record_ai_metadata(MODEL_PROVIDER_CLIENT_MODEL_METADATA, "claude-sonnet-4-5");
@@ -290,7 +337,7 @@ async fn provider_resolved_public_model_is_used_for_balance_check() {
 
 #[test]
 fn empty_model_without_default_stays_empty() {
-    let filter = filter_from_yaml("metering_url: \"http://metering:8080\"\n");
+    let filter = filter_from_yaml("cluster: metering\n");
     let req = make_request(http::Method::POST, "/v1/chat/completions");
     let ctx = make_filter_context(&req);
     let state = state_for("alice", "");
@@ -302,24 +349,24 @@ fn empty_model_without_default_stays_empty() {
 fn config_empty_prefix_fails() {
     let yaml: serde_yaml::Value = serde_yaml::from_str(
         r#"
-metering_url: "http://metering:8080"
+cluster: metering
 identity_header_prefix: ""
 "#,
     )
     .unwrap();
-    let result = ExternalMeteringFilter::from_config(&yaml);
+    let result = build_filter(&yaml);
     assert!(result.is_err());
 }
 
 #[test]
-fn config_missing_url_fails() {
+fn config_empty_cluster_fails() {
     let yaml: serde_yaml::Value = serde_yaml::from_str(
         r#"
-metering_url: ""
+cluster: ""
 "#,
     )
     .unwrap();
-    let result = ExternalMeteringFilter::from_config(&yaml);
+    let result = build_filter(&yaml);
     assert!(result.is_err());
 }
 
@@ -327,12 +374,12 @@ metering_url: ""
 fn config_zero_timeout_fails() {
     let yaml: serde_yaml::Value = serde_yaml::from_str(
         r#"
-metering_url: "http://metering:8080"
+cluster: metering
 timeout_seconds: 0
 "#,
     )
     .unwrap();
-    let result = ExternalMeteringFilter::from_config(&yaml);
+    let result = build_filter(&yaml);
     assert!(result.is_err());
 }
 
@@ -340,12 +387,12 @@ timeout_seconds: 0
 fn config_prefix_with_invalid_header_chars_fails() {
     let yaml: serde_yaml::Value = serde_yaml::from_str(
         r#"
-metering_url: "http://metering:8080"
+cluster: metering
 identity_header_prefix: "x tenant "
 "#,
     )
     .unwrap();
-    let result = ExternalMeteringFilter::from_config(&yaml);
+    let result = build_filter(&yaml);
     assert!(result.is_err(), "prefix with spaces must be rejected");
 }
 
@@ -353,12 +400,12 @@ identity_header_prefix: "x tenant "
 fn config_empty_namespace_fails() {
     let yaml: serde_yaml::Value = serde_yaml::from_str(
         r#"
-metering_url: "http://metering:8080"
+cluster: metering
 identity_metadata_namespace: ""
 "#,
     )
     .unwrap();
-    let result = ExternalMeteringFilter::from_config(&yaml);
+    let result = build_filter(&yaml);
     assert!(result.is_err(), "empty namespace must be rejected");
 }
 
@@ -366,12 +413,12 @@ identity_metadata_namespace: ""
 fn config_unknown_field_fails() {
     let yaml: serde_yaml::Value = serde_yaml::from_str(
         r#"
-metering_url: "http://metering:8080"
+cluster: metering
 unknown_field: true
 "#,
     )
     .unwrap();
-    let result = ExternalMeteringFilter::from_config(&yaml);
+    let result = build_filter(&yaml);
     assert!(result.is_err());
 }
 
@@ -459,7 +506,7 @@ fn assert_reject(action: FilterAction, status: u16, body: &str) {
 fn model_policy_defaults_to_disabled() {
     let yaml: serde_yaml::Value = serde_yaml::from_str(
         r#"
-metering_url: "http://metering:8080"
+cluster: metering
 "#,
     )
     .unwrap();
@@ -474,7 +521,7 @@ fn model_policy_fail_open_field_is_rejected() {
     // knob must fail config loading rather than silently widen admission.
     let yaml: serde_yaml::Value = serde_yaml::from_str(
         r#"
-metering_url: "http://metering:8080"
+cluster: metering
 model_policy_check: true
 model_policy_fail_open: true
 "#,
@@ -490,7 +537,7 @@ model_policy_fail_open: true
 fn model_policy_fields_parse() {
     let yaml: serde_yaml::Value = serde_yaml::from_str(
         r#"
-metering_url: "http://metering:8080"
+cluster: metering
 model_policy_check: true
 "#,
     )
@@ -587,11 +634,11 @@ fn sub_response(status: u16, body: &str) -> SubResponse {
 }
 
 /// A model-policy filter with the given billing availability policy;
-/// `metering_url` points nowhere because these tests inject the
+/// The metering cluster points to a closed port because these tests inject the
 /// callout result directly.
 fn availability_filter(billing_fail_open: bool) -> ExternalMeteringFilter {
     filter_from_yaml(&format!(
-        "metering_url: \"http://127.0.0.1:1\"\nallow_private_endpoint: true\nfail_open: {billing_fail_open}\nmodel_policy_check: true\n"
+        "cluster: metering\nfail_open: {billing_fail_open}\nmodel_policy_check: true\n"
     ))
 }
 
@@ -601,7 +648,7 @@ fn availability_filter(billing_fail_open: bool) -> ExternalMeteringFilter {
 #[test]
 fn model_gate_fails_closed_on_timeout_despite_billing_fail_open() {
     let filter = availability_filter(true);
-    let action = filter.interpret_balance(Err(SubRequestError::DeadlineExceeded));
+    let action = filter.interpret_balance(Err(SubRequestError::DeadlineExceeded.into()));
     assert_reject(action, 503, "metering system unavailable");
 }
 
@@ -621,7 +668,8 @@ fn model_gate_fails_closed_on_oversized_response_despite_billing_fail_open() {
     let action = filter.interpret_balance(Err(SubRequestError::ResponseTooLarge {
         actual: MAX_CALLOUT_RESPONSE_BYTES + 1,
         limit: MAX_CALLOUT_RESPONSE_BYTES,
-    }));
+    }
+    .into()));
     assert_reject(action, 503, "metering system unavailable");
 }
 
@@ -630,11 +678,12 @@ fn transport_failures_reject_under_the_model_gate_regardless_of_billing() {
     // The model gate is always fail-closed, so a shared callout failure
     // rejects with 503 no matter how the billing gate is configured.
     let make_failure = |case: usize| match case {
-        0 => Err(SubRequestError::DeadlineExceeded),
+        0 => Err(SubRequestError::DeadlineExceeded.into()),
         1 => Err(SubRequestError::ResponseTooLarge {
             actual: MAX_CALLOUT_RESPONSE_BYTES + 1,
             limit: MAX_CALLOUT_RESPONSE_BYTES,
-        }),
+        }
+        .into()),
         _ => Ok(sub_response(503, "overloaded")),
     };
     for case in 0..3 {
@@ -797,16 +846,9 @@ fn balance_response_duplicate_model_allowed_rejects_despite_billing_fail_open() 
 // -----------------------------------------------------------------------------
 
 fn model_policy_filter_yaml(extra: &str) -> serde_yaml::Value {
-    model_policy_filter_yaml_at("http://127.0.0.1:1", extra)
-}
-
-/// Like [`model_policy_filter_yaml`], but pointing the metering callout at
-/// the given URL instead of a dead port.
-fn model_policy_filter_yaml_at(metering_url: &str, extra: &str) -> serde_yaml::Value {
     serde_yaml::from_str(&format!(
         r#"
-metering_url: "{metering_url}"
-allow_private_endpoint: true
+cluster: metering
 fail_open: true
 identity_header_prefix: "x-tenant-"
 default_username: "anonymous"
@@ -871,7 +913,7 @@ async fn model_policy_rejects_unresolvable_model() {
 #[tokio::test]
 async fn model_policy_resolves_model_from_buffered_body() {
     let port = spawn_admitting_metering();
-    let filter = build_filter(&model_policy_filter_yaml_at(&format!("http://127.0.0.1:{port}"), "")).unwrap();
+    let filter = build_filter_at(&model_policy_filter_yaml(""), &format!("127.0.0.1:{port}")).unwrap();
     let mut req = make_request(http::Method::POST, "/v1/chat/completions");
     req.headers
         .insert("x-tenant-username", http::HeaderValue::from_static("alice"));
@@ -1015,7 +1057,7 @@ async fn model_policy_allows_absent_body_model_alongside_identity_model() {
     // member at all is genuinely absent, so the identity model alone
     // authorizes (here through the admitting metering service).
     let port = spawn_admitting_metering();
-    let filter = build_filter(&model_policy_filter_yaml_at(&format!("http://127.0.0.1:{port}"), "")).unwrap();
+    let filter = build_filter_at(&model_policy_filter_yaml(""), &format!("127.0.0.1:{port}")).unwrap();
     let req = make_request(http::Method::POST, "/v1/chat/completions");
     let mut ctx = make_filter_context(&req);
     ctx.filter_metadata
@@ -1092,7 +1134,7 @@ async fn model_policy_allows_body_at_pre_read_bound() {
     // Control: a body exactly at the bound is within the documented cap and
     // must flow through the admitting metering service, not reject.
     let port = spawn_admitting_metering();
-    let filter = build_filter(&model_policy_filter_yaml_at(&format!("http://127.0.0.1:{port}"), "")).unwrap();
+    let filter = build_filter_at(&model_policy_filter_yaml(""), &format!("127.0.0.1:{port}")).unwrap();
     let req = make_request(http::Method::POST, "/v1/chat/completions");
     let mut ctx = make_filter_context(&req);
     ctx.filter_metadata
@@ -1125,7 +1167,7 @@ async fn model_policy_ignores_body_once_client_model_is_recorded() {
     // a client-facing model exists: the preflight must authorize the
     // client-facing alias — the model the provider rewrite preserves.
     let port = spawn_admitting_metering();
-    let filter = build_filter(&model_policy_filter_yaml_at(&format!("http://127.0.0.1:{port}"), "")).unwrap();
+    let filter = build_filter_at(&model_policy_filter_yaml(""), &format!("127.0.0.1:{port}")).unwrap();
     let req = make_request(http::Method::POST, "/v1/messages");
     let mut ctx = make_filter_context(&req);
     ctx.filter_metadata
@@ -1164,7 +1206,7 @@ async fn model_policy_agreeing_model_sources_authorize_the_requested_model() {
     // the body's model is a comparison source alongside the identity claim
     // (the preceding test is the control for a completed rewrite).
     let port = spawn_admitting_metering();
-    let filter = build_filter(&model_policy_filter_yaml_at(&format!("http://127.0.0.1:{port}"), "")).unwrap();
+    let filter = build_filter_at(&model_policy_filter_yaml(""), &format!("127.0.0.1:{port}")).unwrap();
     let req = make_request(http::Method::POST, "/v1/chat/completions");
     let mut ctx = make_filter_context(&req);
     ctx.filter_metadata
@@ -1195,9 +1237,7 @@ async fn model_policy_agreeing_model_sources_authorize_the_requested_model() {
 async fn model_policy_disabled_preserves_identity_model_precedence_for_reporting() {
     // Legacy contract: without enforcement, a conflicting identity model
     // still wins for metering attribution — no rejection, no comparison.
-    let filter = filter_from_yaml(
-        "metering_url: \"http://127.0.0.1:1\"\nallow_private_endpoint: true\nfail_open: true\nidentity_header_prefix: \"x-tenant-\"\n",
-    );
+    let filter = filter_from_yaml("cluster: metering\nfail_open: true\nidentity_header_prefix: \"x-tenant-\"\n");
     let req = make_request(http::Method::POST, "/v1/chat/completions");
     let mut ctx = make_filter_context(&req);
     ctx.filter_metadata
@@ -1229,7 +1269,7 @@ async fn model_policy_disabled_preserves_identity_model_precedence_for_reporting
 #[tokio::test]
 async fn model_policy_verified_identity_model_wins_over_forged_header() {
     let port = spawn_admitting_metering();
-    let filter = build_filter(&model_policy_filter_yaml_at(&format!("http://127.0.0.1:{port}"), "")).unwrap();
+    let filter = build_filter_at(&model_policy_filter_yaml(""), &format!("127.0.0.1:{port}")).unwrap();
     let mut req = make_request(http::Method::POST, "/v1/chat/completions");
     // Forged raw header, lower trust tier than verified metadata.
     req.headers
@@ -1280,7 +1320,7 @@ fn request_body_mode_is_stream_buffer_when_model_policy_enabled() {
 fn request_body_mode_is_stream_when_model_policy_disabled() {
     let yaml: serde_yaml::Value = serde_yaml::from_str(
         r#"
-metering_url: "http://metering:8080"
+cluster: metering
 "#,
     )
     .unwrap();
@@ -1294,7 +1334,7 @@ metering_url: "http://metering:8080"
 
 #[test]
 fn balance_url_encodes_special_chars() {
-    let url = build_balance_url("http://metering:8080", "user@example.com", "inference-tokens", "gpt-4o");
+    let url = build_balance_path("/billing", "user@example.com", "inference-tokens", "gpt-4o");
     assert!(url.contains("user%40example.com"), "@ should be encoded: {url}");
     assert!(url.contains("inference-tokens"), "hyphens should not be encoded: {url}");
     assert!(url.contains("gpt-4o"), "hyphens in model should not be encoded: {url}");
@@ -1302,8 +1342,8 @@ fn balance_url_encodes_special_chars() {
 
 #[test]
 fn balance_url_strips_trailing_slash() {
-    let url = build_balance_url("http://metering:8080/", "testuser", "tokens", "llama");
-    assert!(url.starts_with("http://metering:8080/api/"));
+    let url = build_balance_path("/billing/", "testuser", "tokens", "llama");
+    assert!(url.starts_with("/billing/api/"));
     assert!(!url.contains("//api/"));
 }
 
@@ -2092,7 +2132,7 @@ fn filter_from_yaml(yaml: &str) -> ExternalMeteringFilter {
 
 #[tokio::test]
 async fn skips_metering_when_no_identity_and_no_fallback() {
-    let filter = filter_from_yaml("metering_url: \"http://metering:8080\"\n");
+    let filter = filter_from_yaml("cluster: metering\n");
     let req = make_request(http::Method::POST, "/v1/chat/completions");
     let mut ctx = make_filter_context(&req);
 
@@ -2104,7 +2144,7 @@ async fn skips_metering_when_no_identity_and_no_fallback() {
 
 #[tokio::test]
 async fn request_body_records_model_in_metadata() {
-    let filter = filter_from_yaml("metering_url: \"http://metering:8080\"\n");
+    let filter = filter_from_yaml("cluster: metering\n");
     let req = make_request(http::Method::POST, "/v1/chat/completions");
     let mut ctx = make_filter_context(&req);
     let mut body = Some(Bytes::from_static(br#"{"model":"gpt-4","stream":true}"#));
@@ -2117,7 +2157,7 @@ async fn request_body_records_model_in_metadata() {
 
 #[tokio::test]
 async fn request_body_does_not_override_identity_model() {
-    let filter = filter_from_yaml("metering_url: \"http://metering:8080\"\n");
+    let filter = filter_from_yaml("cluster: metering\n");
     let req = make_request(http::Method::POST, "/v1/chat/completions");
     let mut ctx = make_filter_context(&req);
     ctx.record_ai_metadata(META_METERING_MODEL.to_owned(), "from-header".to_owned());
@@ -2134,7 +2174,7 @@ async fn request_body_does_not_override_identity_model() {
 
 #[test]
 fn response_body_is_noop_before_end_of_stream() {
-    let filter = filter_from_yaml("metering_url: \"http://metering:8080\"\n");
+    let filter = filter_from_yaml("cluster: metering\n");
     let req = make_request(http::Method::POST, "/v1/chat/completions");
     let mut ctx = make_filter_context(&req);
     store_state(&mut ctx, state_for("alice", "gpt-4"));
@@ -2149,7 +2189,7 @@ fn response_body_is_noop_before_end_of_stream() {
 
 #[test]
 fn response_body_without_state_is_noop() {
-    let filter = filter_from_yaml("metering_url: \"http://metering:8080\"\n");
+    let filter = filter_from_yaml("cluster: metering\n");
     let req = make_request(http::Method::POST, "/v1/chat/completions");
     let mut ctx = make_filter_context(&req);
     let mut body = None;
@@ -2165,7 +2205,7 @@ fn response_body_without_state_is_noop() {
 
 #[test]
 fn internal_auth_token_value_builds_authenticated_filter() {
-    let filter = filter_from_yaml("metering_url: \"http://metering:8080\"\ninternal_auth_token:\n  value: mtoken\n");
+    let filter = filter_from_yaml("cluster: metering\ninternal_auth_token:\n  value: mtoken\n");
     assert!(
         filter.auth_token.is_some(),
         "a configured internal_auth_token must publish an auth handle"
@@ -2174,7 +2214,7 @@ fn internal_auth_token_value_builds_authenticated_filter() {
 
 #[test]
 fn no_internal_auth_token_leaves_callouts_unauthenticated() {
-    let filter = filter_from_yaml("metering_url: \"http://metering:8080\"\n");
+    let filter = filter_from_yaml("cluster: metering\n");
     assert!(filter.auth_token.is_none());
     assert!(
         matches!(filter.auth_header(), AuthOutcome::Unauthenticated),
@@ -2184,7 +2224,7 @@ fn no_internal_auth_token_leaves_callouts_unauthenticated() {
 
 #[test]
 fn internal_auth_token_resolves_to_sensitive_bearer_header() {
-    let filter = filter_from_yaml("metering_url: \"http://metering:8080\"\ninternal_auth_token:\n  value: mtoken\n");
+    let filter = filter_from_yaml("cluster: metering\ninternal_auth_token:\n  value: mtoken\n");
     let AuthOutcome::Header(value) = filter.auth_header() else {
         panic!("a configured token must resolve to an authenticated header outcome");
     };
@@ -2245,7 +2285,7 @@ fn authed_headers_unavailable_fails_closed() {
 
 #[test]
 fn balance_callout_fail_open_admits_on_unavailable_token() {
-    let filter = filter_from_yaml("metering_url: \"http://metering:8080\"\nfail_open: true\n");
+    let filter = filter_from_yaml("cluster: metering\nfail_open: true\n");
     assert!(
         matches!(
             filter.balance_callout_headers(AuthOutcome::Unavailable),
@@ -2257,7 +2297,7 @@ fn balance_callout_fail_open_admits_on_unavailable_token() {
 
 #[test]
 fn balance_callout_fail_closed_rejects_on_unavailable_token() {
-    let filter = filter_from_yaml("metering_url: \"http://metering:8080\"\nfail_open: false\n");
+    let filter = filter_from_yaml("cluster: metering\nfail_open: false\n");
     assert!(
         matches!(
             filter.balance_callout_headers(AuthOutcome::Unavailable),
@@ -2269,7 +2309,7 @@ fn balance_callout_fail_closed_rejects_on_unavailable_token() {
 
 #[test]
 fn balance_callout_attaches_authorization_when_available() {
-    let filter = filter_from_yaml("metering_url: \"http://metering:8080\"\n");
+    let filter = filter_from_yaml("cluster: metering\n");
     match filter.balance_callout_headers(AuthOutcome::Header(http::HeaderValue::from_static("Bearer tok"))) {
         Ok(headers) => assert_eq!(headers.get(http::header::AUTHORIZATION).unwrap(), "Bearer tok"),
         Err(_) => panic!("an available token must produce authenticated balance headers"),
@@ -2278,7 +2318,7 @@ fn balance_callout_attaches_authorization_when_available() {
 
 #[test]
 fn balance_callout_unauthenticated_when_no_token() {
-    let filter = filter_from_yaml("metering_url: \"http://metering:8080\"\n");
+    let filter = filter_from_yaml("cluster: metering\n");
     match filter.balance_callout_headers(AuthOutcome::Unauthenticated) {
         Ok(headers) => assert!(
             headers.is_empty(),
@@ -2307,21 +2347,19 @@ fn report_callout_attaches_authorization_when_available() {
 #[test]
 fn internal_auth_token_empty_value_fails_build() {
     let yaml: serde_yaml::Value =
-        serde_yaml::from_str("metering_url: \"http://metering:8080\"\ninternal_auth_token:\n  value: \"\"\n").unwrap();
+        serde_yaml::from_str("cluster: metering\ninternal_auth_token:\n  value: \"\"\n").unwrap();
     assert!(
-        ExternalMeteringFilter::from_config(&yaml).is_err(),
+        build_filter(&yaml).is_err(),
         "an empty internal_auth_token must fail loud at startup"
     );
 }
 
 #[test]
 fn internal_auth_token_invalid_header_value_fails_build() {
-    let yaml: serde_yaml::Value = serde_yaml::from_str(
-        "metering_url: \"http://metering:8080\"\ninternal_auth_token:\n  value: \"bad\\nvalue\"\n",
-    )
-    .unwrap();
+    let yaml: serde_yaml::Value =
+        serde_yaml::from_str("cluster: metering\ninternal_auth_token:\n  value: \"bad\\nvalue\"\n").unwrap();
     assert!(
-        ExternalMeteringFilter::from_config(&yaml).is_err(),
+        build_filter(&yaml).is_err(),
         "a token that cannot form a legal header value must fail at startup"
     );
 }
@@ -2329,11 +2367,11 @@ fn internal_auth_token_invalid_header_value_fails_build() {
 #[test]
 fn internal_auth_token_missing_file_fails_build() {
     let yaml: serde_yaml::Value = serde_yaml::from_str(
-        "metering_url: \"http://metering:8080\"\ninternal_auth_token:\n  file: \"/nonexistent/praxis-metering-token-xyz\"\n",
+        "cluster: metering\ninternal_auth_token:\n  file: \"/nonexistent/praxis-metering-token-xyz\"\n",
     )
     .unwrap();
     assert!(
-        ExternalMeteringFilter::from_config(&yaml).is_err(),
+        build_filter(&yaml).is_err(),
         "an unreadable token file must fail loud at startup"
     );
 }
@@ -2341,8 +2379,7 @@ fn internal_auth_token_missing_file_fails_build() {
 #[test]
 fn internal_auth_token_debug_redacts_inline_value() {
     let yaml: serde_yaml::Value =
-        serde_yaml::from_str("metering_url: \"http://metering:8080\"\ninternal_auth_token:\n  value: top-secret-xyz\n")
-            .unwrap();
+        serde_yaml::from_str("cluster: metering\ninternal_auth_token:\n  value: top-secret-xyz\n").unwrap();
     let cfg = parse_filter_config::<ExternalMeteringConfig>("external_metering", &yaml).unwrap();
     let rendered = format!("{cfg:?}");
     assert!(
@@ -2374,7 +2411,7 @@ fn state_for(username: &str, model: &str) -> MeteringState {
         cost_center: "cc-42".into(),
         model: model.into(),
         user_agent: "test/1.0".into(),
-        request_start: std::time::Instant::now(),
+        request_start: Instant::now(),
         is_error: false,
         response_status: 200,
     }

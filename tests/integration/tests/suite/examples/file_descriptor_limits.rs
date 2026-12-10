@@ -222,7 +222,7 @@ fn granting_metering_service() -> u16 {
 /// The example config on test ports with `replacements` applied and a short
 /// shutdown grace period, so stopping it does not wait out the default.
 ///
-/// The metering URL keeps its `localhost` hostname so callouts resolve it.
+/// The metering cluster endpoint keeps its `localhost` hostname so callouts resolve it.
 fn example_yaml(port: u16, admin: u16, backend: u16, metering: u16, replacements: &[(&str, &str)]) -> String {
     let yaml = std::fs::read_to_string(example_config_path(EXAMPLE)).expect("read example");
     let ports = HashMap::from([("127.0.0.1:9901", admin), ("127.0.0.1:3000", backend)]);
