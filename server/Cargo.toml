@@ -51,10 +51,11 @@ store-postgres-cert-auth = ["store", "_store-backend", "praxis-ai-filters/store-
 store-sqlite = ["store", "_store-backend", "praxis-ai-filters/store-sqlite"]
 store-all = ["store-postgres", "store-sqlite"]
 openai-conversations = ["store", "praxis-ai-filters/openai-conversations"]
+openai-files = ["store", "praxis-ai-filters/openai-files"]
 openai-compact = ["store", "praxis-ai-filters/openai-compact"]
 openai-mcp-tools = ["store", "praxis-ai-filters/openai-mcp-tools"]
 # Every OpenAI group, including experimental capabilities, without a backend.
-openai-all = ["openai-agentic-loop", "openai-file-resolve-filter", "openai-conversations", "openai-compact", "openai-mcp-tools"]
+openai-all = ["openai-agentic-loop", "openai-file-resolve-filter", "openai-conversations", "openai-files", "openai-compact", "openai-mcp-tools"]
 # Every non-experimental filter. Experimental OpenAI groups stay opt-in.
 full = ["standard"]
 # Experimental: the generic http_callout filter (see praxis-ai-filters).
@@ -77,6 +78,8 @@ token-quota-filter = ["praxis-ai-filters/token-quota-filter", "experimental"]
 token-ceiling-filter = ["praxis-ai-filters/token-ceiling-filter", "experimental"]
 # Experimental: the inflight_tracker filter (see praxis-ai-filters).
 inflight-tracker-filter = ["praxis-ai-filters/inflight-tracker-filter", "experimental"]
+# Experimental: the model_catalog filter (see praxis-ai-filters).
+model-catalog-filter = ["praxis-ai-filters/model-catalog-filter", "experimental"]
 # Marker feature activated transitively by any experimental feature.
 experimental = ["praxis-ai-filters/experimental"]
 opentelemetry = ["praxis-ai-filters/opentelemetry"]

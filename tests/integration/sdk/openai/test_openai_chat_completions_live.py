@@ -155,6 +155,16 @@ def test_responses_reports_text_and_usage(client):
     assert response.usage.output_tokens > 0
 
 
+def test_responses_unknown_model_returns_sdk_error(client):
+    missing = "praxis-qualification-nonexistent-model"
+    with pytest.raises(NotFoundError) as caught:
+        client.responses.create(model=missing, input="Hello.", store=False)
+    backend = os.getenv("PRAXIS_LIVE_RESPONSES_BACKEND", "responses")
+    expected_code = {"responses": "model_not_found", "chat-completions": "invalid_prompt"}[backend]
+    assert caught.value.code == expected_code
+    assert missing in caught.value.message
+
+
 def test_responses_stream_reports_text_and_completion(client):
     with client.responses.create(
         model=MODEL, input="Reply with OK.", max_output_tokens=32,
@@ -163,6 +173,26 @@ def test_responses_stream_reports_text_and_completion(client):
         event_types = [event.type for event in stream]
     assert "response.output_text.delta" in event_types
     assert event_types[-1] == "response.completed"
+
+
+def test_responses_client_can_close_stream_and_continue(client):
+    with client.responses.create(
+        model=MODEL,
+        input="List the numbers 1 through 20, one per line.",
+        max_output_tokens=64,
+        store=False,
+        stream=True,
+    ) as stream:
+        first_delta = next(
+            event for event in stream if event.type == "response.output_text.delta"
+        )
+        assert first_delta.delta
+
+    follow_up = client.responses.create(
+        model=MODEL, input="Reply with OK.", max_output_tokens=32, store=False,
+    )
+    assert follow_up.status == "completed"
+    assert follow_up.output_text
 
 
 def test_responses_function_result_continues_without_storage(client):

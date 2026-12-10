@@ -334,7 +334,7 @@ jobs:
           cache-suffix: vllm-cpu-cargo
 
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           # Persist uv's wheel/download cache across runs so the multi-GB OGX
           # closure (torch, CUDA, faiss, transformers) is not re-downloaded every
@@ -521,6 +521,7 @@ jobs:
       contents: read
     env:
       VLLM_DECISIONS_MODEL: Qwen/Qwen3-0.6B
+      VLLM_DECISIONS_IMAGE: docker.io/vllm/vllm-openai-cpu:v0.34.0@sha256:1640fdc27ae499572f611ffd4dc55e0b07ce97608f33566d5834c98671b115d4
       PRAXIS_DECISIONS_URL: http://127.0.0.1:8080
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -533,7 +534,7 @@ jobs:
           cache-suffix: vllm-decisions-cargo
 
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
       - name: Build Praxis
         run: cargo build --locked -p praxis-ai-proxy
@@ -542,18 +543,66 @@ jobs:
       - name: Start vLLM CPU with Qwen3-0.6B
         uses: ./.github/actions/start-vllm
         with:
-          image: docker.io/vllm/vllm-openai-cpu:v0.34.0@sha256:1640fdc27ae499572f611ffd4dc55e0b07ce97608f33566d5834c98671b115d4
+          image: ${{ env.VLLM_DECISIONS_IMAGE }}
           model: ${{ env.VLLM_DECISIONS_MODEL }}
           model-path: ${{ env.VLLM_DECISIONS_MODEL }}
-          device-args: --shm-size=2g --cap-add=SYS_NICE
+          device-args: --shm-size=4g --cap-add=SYS_NICE
           tool-call-parser: ""
           reasoning-parser: ""
           max-model-len: "2048"
+          # vLLM on CPU reserves --gpu-memory-utilization of the host RAM for
+          # the worker: 0.5 of the runner's 15.61 GiB left 2.9 GiB of KV cache
+          # after the worker's 4.88 GiB of weights and compiled graph. 0.4
+          # reserves 6.2 GiB, so KV falls to ~1.4 GiB (still far more than two
+          # 2048-token requests need) and 1.6 GiB stays unreserved while the
+          # worker compiles. Below ~0.32 the reservation no longer covers the
+          # worker's own footprint and vLLM refuses to start.
+          gpu-memory-utilization: "0.4"
+          # The failing boot shows no Python traceback, so the worker either
+          # faulted or was killed. Faulthandler prints a traceback for the
+          # first case and keeps the second distinguishable from it.
+          env-args: -e PYTHONFAULTHANDLER=1
+          # No --enforce-eager here: the compiled kernels are what keep the
+          # Decisions test inside its 60s client timeout, and eager mode moved
+          # that cost into the first request.
           extra-args: --revision c1899de289a04d12100db370d81485cdf75e47ca --dtype float32
 
       - name: Wait for vLLM
         id: wait-vllm
         uses: ./.github/actions/wait-vllm
+        # Continue so the merge queue can restart a container that died during
+        # boot; "Require vLLM to be serving" still fails the job everywhere else.
+        continue-on-error: true
+
+      - name: Remove failed vLLM container for the merge queue retry
+        if: ${{ !cancelled() && github.event_name == 'merge_group' && steps.wait-vllm.outcome == 'failure' }}
+        run: docker rm -f vllm || true
+
+      - name: Restart vLLM once for the merge queue
+        if: ${{ !cancelled() && github.event_name == 'merge_group' && steps.wait-vllm.outcome == 'failure' }}
+        uses: ./.github/actions/start-vllm
+        with:
+          image: ${{ env.VLLM_DECISIONS_IMAGE }}
+          model: ${{ env.VLLM_DECISIONS_MODEL }}
+          model-path: ${{ env.VLLM_DECISIONS_MODEL }}
+          device-args: --shm-size=4g --cap-add=SYS_NICE
+          tool-call-parser: ""
+          reasoning-parser: ""
+          max-model-len: "2048"
+          gpu-memory-utilization: "0.4"
+          env-args: -e PYTHONFAULTHANDLER=1
+          extra-args: --revision c1899de289a04d12100db370d81485cdf75e47ca --dtype float32
+
+      - name: Wait for vLLM after the merge queue retry
+        id: wait-vllm-retry
+        if: ${{ !cancelled() && github.event_name == 'merge_group' && steps.wait-vllm.outcome == 'failure' }}
+        uses: ./.github/actions/wait-vllm
+
+      - name: Require vLLM to be serving
+        if: ${{ !cancelled() && steps.wait-vllm.outcome == 'failure' && steps.wait-vllm-retry.outcome != 'success' }}
+        run: |
+          echo "::error::vLLM never became ready; see the container logs above"
+          exit 1
 
       - name: Start Praxis with the Decisions example
         run: |
@@ -579,10 +628,32 @@ jobs:
         run: uv run tests/integration/sdk/openai/test_openai_decisions_vllm.py -k test_system_one
 
       - name: Collect vLLM startup diagnostics
-        if: failure() && steps.wait-vllm.outcome == 'failure'
+        if: failure() && (steps.wait-vllm.outcome == 'failure' || steps.wait-vllm-retry.outcome == 'failure')
         run: |
           docker inspect --format '{{json .State}}' vllm || true
-          sudo dmesg | grep -Ei 'oom-kill|out of memory|killed process' || true
+          # The container exited with OOMKilled:false after its worker vanished,
+          # so an OOM kill by the host or the container cgroup has to be read
+          # from the counters rather than inferred from the container state.
+          container_id="$(docker inspect --format '{{.Id}}' vllm 2>/dev/null || true)"
+          for scope in \
+            "/sys/fs/cgroup/system.slice/docker-${container_id}.scope" \
+            "/sys/fs/cgroup/memory/docker/${container_id}"; do
+            [ -d "$scope" ] || continue
+            echo "----- $scope -----"
+            for file in memory.events memory.peak memory.oom_control memory.max_usage_in_bytes; do
+              if [ -f "$scope/$file" ]; then
+                echo "# $file"
+                cat "$scope/$file"
+              fi
+            done
+          done
+          echo "----- host cgroup -----"
+          cat /sys/fs/cgroup/memory.events 2>/dev/null || true
+          cat /sys/fs/cgroup/memory.peak 2>/dev/null || true
+          free -m || true
+          docker stats --no-stream || true
+          sudo dmesg | grep -Ei 'oom-kill|out of memory|killed process|segfault|traps' || true
+          sudo journalctl -k --no-pager -n 50 || true
 
       - name: Collect logs and stop services
         if: always()
@@ -622,7 +693,7 @@ jobs:
           cache-suffix: vllm-cpu-cargo
 
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: |
@@ -708,7 +779,7 @@ jobs:
   pins:
     name: Load Claude Code + Codex + OpenCode + pi + vLLM acceptance pins
     if: >-
-      (github.event_name == 'schedule' && !inputs.scheduled_codex_candidate) ||
+      github.event_name == 'schedule' ||
       github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'pull_request' &&
        github.event.action == 'labeled' &&
@@ -872,7 +943,7 @@ jobs:
 
       - name: Install uv for Anthropic SDK acceptance
         id: anthropic_sdk_uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: "3.12"
           enable-cache: true
@@ -1516,14 +1587,14 @@ jobs:
         )
       )
     runs-on: ${{ needs.gpu-start-runner.outputs.label }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     permissions:
       contents: read
       packages: read
     env:
       CODEX_ARCHIVE: codex-x86_64-unknown-linux-musl.tar.gz
       CODEX_BIN: codex-x86_64-unknown-linux-musl
-      CODEX_VERSION: "0.172.0"
+      CODEX_VERSION: "0.174.0"
       CODEX_VLLM_BASE_IMAGE: ${{ needs.pins.outputs.codex_vllm_base_image }}
       CODEX_VLLM_BAKED_IMAGE: ${{ needs.pins.outputs.codex_vllm_baked_image }}
       CODEX_VLLM_FLAGS: ${{ needs.pins.outputs.codex_vllm_flags }}
@@ -1545,7 +1616,9 @@ jobs:
           || inputs.codex_reasoning_parser || 'deepseek_r1' }}
       CODEX_SKIP_TRANSLATED: >-
         ${{ inputs.scheduled_codex_candidate || inputs.codex_skip_translated }}
-      CODEX_TENSOR_PARALLEL_SIZE: ${{ inputs.codex_tensor_parallel_size || '1' }}
+      CODEX_TENSOR_PARALLEL_SIZE: >-
+        ${{ (inputs.scheduled_codex_candidate && '4')
+          || inputs.codex_tensor_parallel_size || '1' }}
       CODEX_MAX_MODEL_LEN: ${{ inputs.codex_max_model_len }}
       GPU_HF_CACHE_DIR: /tmp/praxis-huggingface
     steps:
@@ -1925,7 +1998,7 @@ jobs:
 
       - name: Run Codex live web search (native)
         id: codex_native_search
-        if: ${{ always() && !cancelled() && !inputs.run_compaction_only && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && steps.codex_vllm_preflight.outcome == 'success' && steps.codex_namespace.outcome == 'success' && steps.codex_test_binary.outcome == 'success' }}
+        if: ${{ always() && !cancelled() && !inputs.run_compaction_only && (env.CODEX_CANDIDATE != 'true' || inputs.codex_search_only) && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && steps.codex_vllm_preflight.outcome == 'success' && steps.codex_namespace.outcome == 'success' && steps.codex_test_binary.outcome == 'success' }}
         env:
           TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
           PRAXIS_TEST_CODEX_VLLM_BASE_URL: http://127.0.0.1:8000
@@ -1939,7 +2012,7 @@ jobs:
 
       - name: Run Codex live web search (translated)
         id: codex_translated_search
-        if: ${{ always() && !cancelled() && !inputs.run_compaction_only && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && steps.codex_vllm_preflight.outcome == 'success' && steps.codex_namespace.outcome == 'success' && steps.codex_test_binary.outcome == 'success' && env.CODEX_SKIP_TRANSLATED != 'true' }}
+        if: ${{ always() && !cancelled() && !inputs.run_compaction_only && (env.CODEX_CANDIDATE != 'true' || inputs.codex_search_only) && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && steps.codex_vllm_preflight.outcome == 'success' && steps.codex_namespace.outcome == 'success' && steps.codex_test_binary.outcome == 'success' && env.CODEX_SKIP_TRANSLATED != 'true' }}
         env:
           TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
           PRAXIS_TEST_CODEX_VLLM_BASE_URL: http://127.0.0.1:8000
@@ -3044,6 +3117,7 @@ jobs:
     outputs:
       label: ${{ steps.start.outputs.label }}
       ec2-instance-id: ${{ steps.start.outputs.ec2-instance-id }}
+      ec2-instance-region: ${{ steps.start.outputs.ec2-instance-region }}
       instance-type: ${{ steps.runner-config.outputs.instance-type }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -3091,7 +3165,7 @@ jobs:
         id: runner-config
         env:
           RUNNER_INSTANCE_TYPE: >-
-            ${{ (inputs.scheduled_codex_candidate && 'p5.4xlarge')
+            ${{ (inputs.scheduled_codex_candidate && 'g6e.12xlarge')
               || inputs.gpu_instance_type || env.GPU_INSTANCE_TYPE }}
         run: |
           printf 'instance-type=%s\n' "$RUNNER_INSTANCE_TYPE" \
@@ -3101,16 +3175,8 @@ jobs:
         id: start
         uses: ./.github/actions/start-ec2-runner
         with:
-          aws-region: ${{ vars.AWS_REGION || 'us-east-2' }}
+          launch-config: ${{ vars.AWS_GPU_LAUNCH_CONFIG }}
           aws-role-arn: ${{ vars.AWS_ROLE_ARN }}
-          ami-id: ${{ vars.AWS_GPU_AMI_ID }}
-          subnet-id: ${{ vars.AWS_SUBNET_ID || vars.US_EAST_2A_SUBNET_ID }}
-          fallback-subnet-ids: >-
-            ${{ (inputs.scheduled_codex_candidate ||
-              (github.event_name == 'workflow_dispatch' &&
-                inputs.codex_model != '')) && vars.AWS_GPU_FALLBACK_SUBNET_IDS
-              || '' }}
-          security-group-id: ${{ vars.AWS_SECURITY_GROUP_ID || vars.US_EAST_2_SG_ID }}
           instance-type: ${{ steps.runner-config.outputs.instance-type }}
           github-token: ${{ secrets.PRAXIS_RUNNER_PAT }}
 
@@ -3214,7 +3280,7 @@ jobs:
           done
 
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           # The GPU AMI ships Python 3.9; ogx[starter] needs >=3.12, so pin the
           # interpreter setup-uv provisions. Cache is repo-scoped (GH cache
@@ -3557,7 +3623,7 @@ jobs:
       - name: Stop EC2 GPU runner
         uses: ./.github/actions/stop-ec2-runner
         with:
-          aws-region: ${{ vars.AWS_REGION || 'us-east-2' }}
+          aws-region: ${{ needs.gpu-start-runner.outputs.ec2-instance-region }}
           aws-role-arn: ${{ vars.AWS_ROLE_ARN }}
           github-token: ${{ secrets.PRAXIS_RUNNER_PAT }}
           label: ${{ needs.gpu-start-runner.outputs.label }}
@@ -3605,7 +3671,7 @@ jobs:
         uses: praxis-proxy/conventions/.github/actions/setup-rust@4c5423e4197eadfe606d0397bed190e65ad86cf2 # v0.7.0
 
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           # Persist uv's wheel/download cache across runs so the multi-GB OGX
           # closure (torch, CUDA, faiss, transformers) is not re-downloaded every

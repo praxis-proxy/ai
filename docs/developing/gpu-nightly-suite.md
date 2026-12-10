@@ -35,6 +35,37 @@ to force the main suite on a PR.
   `:<tag>-<commit sha>` tag. The nightlies pull these instead of rebuilding
   them; see [Reusing published images](#reusing-published-images).
 
+### Runner launch config
+
+Every GPU workflow launches its runner from the Actions variable
+`AWS_GPU_LAUNCH_CONFIG`, an ordered JSON list:
+
+```json
+[
+  {"region": "us-east-2", "subnetId": "subnet-…", "imageId": "ami-…", "securityGroupId": "sg-…"},
+  {"region": "us-east-2", "subnetId": "subnet-…", "imageId": "ami-…", "securityGroupId": "sg-…"},
+  {"region": "us-east-1", "subnetId": "subnet-…", "imageId": "ami-…", "securityGroupId": "sg-…"}
+]
+```
+
+List order is launch order. Put each subnet in a distinct availability zone.
+Before launching, the start job dry-runs every entry in its own region. A
+permission error or an invalid AMI, subnet, or security group fails the job.
+An entry whose availability zone does not offer the requested instance type
+is skipped with a warning, so one list serves `g5.xlarge` and `p5.4xlarge`
+callers. The runner then launches in the first entry with capacity, and
+teardown terminates it in the region it launched in. The instance type never
+changes during fallback.
+
+Before adding an entry in a new region, a maintainer must create in that
+region:
+
+- a copy of the GPU AMI (AMI IDs are region-specific)
+- a VPC, subnets, and a security group with the same egress as `us-east-2`
+- IAM policy on the OIDC role (`AWS_ROLE_ARN`) allowing `ec2:RunInstances`,
+  `ec2:CreateTags`, `ec2:DescribeInstances`, and `ec2:TerminateInstances` in
+  that region
+
 For verified CLI edits, permission modes and compaction outcomes by model and API route, see [Coding harness compatibility](../conformance/coding-harness-compatibility.md).
 
 ## Use cases: the client-path matrix
@@ -206,8 +237,9 @@ The native test requires a completed `apply_patch` edit through
 `openai_client_tool_compat` and positive reasoning-token usage in a completed
 Codex turn. The compaction test requires Codex's own compaction request,
 continued traffic through Praxis, and a correct result that passes
-verification. `codex_skip_translated=true` skips only the translated Chat case
-and its preflight; both native gates still run.
+verification. Candidate dispatches skip live Tavily web search unless
+`codex_search_only=true`. `codex_skip_translated=true` skips only the
+translated Chat case and its preflight; both native gates still run.
 
 Download `qualification.json` from the `vllm-qualification` artifact. Under
 `suites.codex_acceptance`, `cases` holds the scenario results and
@@ -220,24 +252,16 @@ not the Codex cases.
 
 #### Opt in to weekly gpt-oss-120b qualification
 
-A repository maintainer can set the Actions variable
-`AWS_GPU_FALLBACK_SUBNET_IDS` to up to two whitespace-separated subnet IDs in
-launch order. Use approved subnets in distinct availability zones, in the same
-region and VPC as the primary subnet, reachable with the configured runner
-role and security group. Codex candidate runs try the primary subnet first,
-then the fallbacks if EC2 rejects the launch. Unset, the runner uses only the
-primary subnet. The instance type does not change during fallback.
-
 Set `CODEX_GPT_OSS_120B_SCHEDULE=true` to enable the **Codex Candidate GPU
 Qualification** workflow on `main` in `praxis-proxy/ai`, Mondays at 07:42
-UTC. It runs `openai/gpt-oss-120b` on `p5.4xlarge` with tensor parallel size
-1 and a 16,384-token context, native Responses and compaction only. It shares
+UTC. It runs `openai/gpt-oss-120b` on `g6e.12xlarge` with tensor parallel size
+4 and a 16,384-token context, native Responses and compaction only. It shares
 the runner cleanup and qualification artifact of a manual run, but does not
 count as a Qwen nightly or release Responses qualification. In
 `qualification.json`, check that `suites.codex_acceptance` records success for
 both `codex_native` and `codex_compaction` for the intended checkpoint. If the
-launch fails in every configured subnet, the candidate stays unqualified and
-the next scheduled run tries again. Unset the variable when weekly runs are no
+launch fails in every [launch config](#runner-launch-config) entry, the
+candidate stays unqualified and the next scheduled run tries again. Unset the variable when weekly runs are no
 longer needed.
 
 ### Known model limitation: server-side web search on Qwen3-8B

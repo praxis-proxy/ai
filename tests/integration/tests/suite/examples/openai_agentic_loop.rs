@@ -172,7 +172,8 @@ fn retained_budget_preserves_responses_with_chat_prompt_enrichment_filter() {
     assert_ne!(yaml, original, "insert the chat prompt filter before Responses parsing");
     let yaml = patch_yaml(&yaml, free_port(), &HashMap::from([("127.0.0.1:3001", model.port())]));
     let yaml = patch_web_search_api_key(&yaml);
-    let config = praxis_core::config::Config::from_yaml(&yaml).expect("parse bounded agentic config");
+    let config = praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml))
+        .expect("parse bounded agentic config");
     let proxy = start_proxy(&config);
 
     let raw = http_send(
@@ -1435,7 +1436,10 @@ fn combined_agentic_guardrail_config(model_port: u16, nemo_port: u16) -> Box<pra
         free_port(),
         &HashMap::from([("127.0.0.1:3001", model_port), ("127.0.0.1:3002", nemo_port)]),
     );
-    Box::new(praxis_core::config::Config::from_yaml(&yaml).expect("parse combined guardrail phases"))
+    Box::new(
+        praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml))
+            .expect("parse combined guardrail phases"),
+    )
 }
 
 #[expect(
@@ -1621,7 +1625,8 @@ fn layered_agentic_guardrails_each_check_the_local_mcp_result() {
             ("127.0.0.1:3003", second_nemo.port()),
         ]),
     );
-    let config = praxis_core::config::Config::from_yaml(&config).expect("two-policy config should parse");
+    let config = praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&config))
+        .expect("two-policy config should parse");
     let proxy = start_proxy(&config);
     let request = serde_json::json!({
         "model": "gpt-4.1",
@@ -8035,7 +8040,8 @@ fn load_web_search_config(proxy_port: u16, model_port: u16, search_port: u16) ->
     // agentic-loop.yaml already declares `allow_private_upstreams: true` in its
     // `insecure_options`, which is the operator opt-in the executor's SSRF check
     // requires for the loopback provider callout — no test-time injection needed.
-    praxis_core::config::Config::from_yaml(&yaml).expect("parse web search config")
+    praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml))
+        .expect("parse web search config")
 }
 
 /// Unified dispatch config (#1046 boundary test 3): the single agentic-loop
@@ -8076,18 +8082,23 @@ fn load_unified_dispatch_config(
     // outbound pipeline), not a per-filter opt-in, so no `allow_loopback` field
     // is injected.
     let yaml = yaml.replacen(
-        "              - filter: openai_mcp_connector\n                connectors:\n                  - id: corp_drive\n                    server_url: https://drive-mcp.internal:8443/mcp\n",
+        "                connectors:\n                  - id: corp_drive\n                    server_url: https://drive-mcp.internal:8443/mcp\n",
         &format!(
-            "              - filter: openai_mcp_connector\n                forward_headers: [x-tenant-id]\n                connectors:\n                  - id: trusted-mcp\n                    server_url: http://127.0.0.1:{mcp_port}/mcp\n"
+            "                forward_headers: [x-tenant-id]\n                connectors:\n                  - id: trusted-mcp\n                    server_url: http://127.0.0.1:{mcp_port}/mcp\n"
         ),
         1,
+    );
+    assert!(
+        !yaml.contains("drive-mcp.internal"),
+        "expected to retarget the example connector"
     );
     let yaml = yaml.replacen(
         "              - filter: openai_mcp_connector\n",
         "              - filter: project_state_owner_headers\n                tenant_header: x-tenant-id\n                subject_header: x-user-id\n              - filter: openai_mcp_connector\n",
         1,
     );
-    praxis_core::config::Config::from_yaml(&yaml).expect("parse unified dispatch config")
+    praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml))
+        .expect("parse unified dispatch config")
 }
 
 // -----------------------------------------------------------------------------
@@ -9630,7 +9641,8 @@ fn load_approval_floor_config(proxy_port: u16, model_port: u16, db_url: &str) ->
         floored, yaml,
         "expected to inject minimum_approval into the openai_mcp_connector block; its config may have changed"
     );
-    praxis_core::config::Config::from_yaml(&floored).expect("parse approval-floor config")
+    praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&floored))
+        .expect("parse approval-floor config")
 }
 
 /// Like [`load_approval_floor_config`] but also rewrites the example's
@@ -9662,7 +9674,8 @@ fn load_approval_floor_connector_config(
         floored, yaml,
         "expected to inject minimum_approval into openai_mcp_connector"
     );
-    praxis_core::config::Config::from_yaml(&floored).expect("parse approval-floor connector config")
+    praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&floored))
+        .expect("parse approval-floor connector config")
 }
 
 /// The same MCP tool as [`approval_tools`] but with the client policy set to
@@ -10279,7 +10292,8 @@ fn load_agentic_config(proxy_port: u16, model_port: u16) -> praxis_core::config:
     let yaml = std::fs::read_to_string(path).expect("read agentic-loop example");
     let yaml = patch_yaml(&yaml, proxy_port, &HashMap::from([("127.0.0.1:3001", model_port)]));
     let yaml = patch_web_search_api_key(&yaml);
-    praxis_core::config::Config::from_yaml(&yaml).expect("parse agentic-loop config")
+    praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml))
+        .expect("parse agentic-loop config")
 }
 
 fn load_agentic_config_with_model_rewrite(proxy_port: u16, model_port: u16) -> praxis_core::config::Config {
@@ -10303,7 +10317,8 @@ fn load_agentic_config_with_model_rewrite(proxy_port: u16, model_port: u16) -> p
     );
     let yaml = patch_yaml(&yaml, proxy_port, &HashMap::from([("127.0.0.1:3001", model_port)]));
     let yaml = patch_web_search_api_key(&yaml);
-    praxis_core::config::Config::from_yaml(&yaml).expect("parse agentic-loop config with model rewrite")
+    praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml))
+        .expect("parse agentic-loop config with model rewrite")
 }
 
 fn load_agentic_config_with_budget(
@@ -10321,7 +10336,8 @@ fn load_agentic_config_with_budget(
     assert_ne!(yaml, original, "expected the example's retained-payload limit");
     let yaml = patch_yaml(&yaml, proxy_port, &HashMap::from([("127.0.0.1:3001", model_port)]));
     let yaml = patch_web_search_api_key(&yaml);
-    praxis_core::config::Config::from_yaml(&yaml).expect("parse bounded agentic-loop config")
+    praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml))
+        .expect("parse bounded agentic-loop config")
 }
 
 fn load_agentic_config_with_budget_and_store(
@@ -10345,7 +10361,8 @@ fn load_agentic_config_with_budget_and_store(
         &HashMap::from([("127.0.0.1:3001", model_port)]),
     );
     let yaml = patch_web_search_api_key(&yaml);
-    praxis_core::config::Config::from_yaml(&yaml).expect("parse bounded agentic-loop config with Store")
+    praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml))
+        .expect("parse bounded agentic-loop config with Store")
 }
 
 /// Agentic-loop example with a temporary Store and the model and vector-store
@@ -10367,7 +10384,8 @@ fn load_file_search_store_config(
         &HashMap::from([("127.0.0.1:3001", model_port), ("127.0.0.1:8001", vector_port)]),
     );
     let yaml = patch_web_search_api_key(&yaml);
-    praxis_core::config::Config::from_yaml(&yaml).expect("parse file-search agentic-loop config with Store")
+    praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml))
+        .expect("parse file-search agentic-loop config with Store")
 }
 
 fn load_agentic_config_without_stream_events(proxy_port: u16, model_port: u16) -> praxis_core::config::Config {
@@ -10388,7 +10406,8 @@ fn load_agentic_config_without_stream_events(proxy_port: u16, model_port: u16) -
         patched, yaml,
         "expected to remove openai_stream_events from agentic-loop.yaml; its inference step may have changed"
     );
-    praxis_core::config::Config::from_yaml(&patched).expect("parse agentic-loop config without openai_stream_events")
+    praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&patched))
+        .expect("parse agentic-loop config without openai_stream_events")
 }
 
 fn load_agentic_rejection_config(proxy_port: u16, model_port: u16) -> praxis_core::config::Config {
@@ -10405,7 +10424,8 @@ fn load_agentic_rejection_config(proxy_port: u16, model_port: u16) -> praxis_cor
         patched, yaml,
         "expected to inject the loop action into agentic-loop-fixture.yaml; its on_result block may have changed"
     );
-    praxis_core::config::Config::from_yaml(&patched).expect("parse agentic-loop rejection config")
+    praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&patched))
+        .expect("parse agentic-loop rejection config")
 }
 
 fn load_loopback_mcp_config(proxy_port: u16, model_port: u16) -> praxis_core::config::Config {
@@ -10427,7 +10447,8 @@ fn load_loopback_mcp_config_with_budget(
     assert_ne!(yaml, original, "expected the example's retained-payload limit");
     let yaml = patch_yaml(&yaml, proxy_port, &HashMap::from([("127.0.0.1:3001", model_port)]));
     let yaml = patch_web_search_api_key(&yaml);
-    praxis_core::config::Config::from_yaml(&yaml).expect("parse bounded loopback MCP config")
+    praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml))
+        .expect("parse bounded loopback MCP config")
 }
 
 fn load_agentic_guardrails_config(proxy_port: u16, model_port: u16, nemo_port: u16) -> praxis_core::config::Config {
@@ -10438,7 +10459,8 @@ fn load_agentic_guardrails_config(proxy_port: u16, model_port: u16, nemo_port: u
         proxy_port,
         &HashMap::from([("127.0.0.1:3001", model_port), ("127.0.0.1:3002", nemo_port)]),
     );
-    praxis_core::config::Config::from_yaml(&yaml).expect("parse guarded agentic-loop config")
+    praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml))
+        .expect("parse guarded agentic-loop config")
 }
 
 fn load_loopback_mcp_config_inner(
@@ -10459,7 +10481,8 @@ fn load_loopback_mcp_config_inner(
     } else {
         yaml
     };
-    praxis_core::config::Config::from_yaml(&yaml).expect("parse loopback MCP config")
+    praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml))
+        .expect("parse loopback MCP config")
 }
 
 fn load_loopback_mcp_config_with_connector(
@@ -10485,15 +10508,16 @@ fn load_loopback_mcp_config_with_connectors(
         .map(|(id, url)| format!("                  - id: {id}\n                    server_url: {url}\n"))
         .collect();
     let yaml = yaml.replacen(
-        "              - filter: openai_mcp_connector\n                connectors:\n                  - id: corp_drive\n                    server_url: https://drive-mcp.internal:8443/mcp\n",
-        &format!("              - filter: openai_mcp_connector\n                connectors:\n{connector_yaml}"),
+        "                connectors:\n                  - id: corp_drive\n                    server_url: https://drive-mcp.internal:8443/mcp\n",
+        &format!("                connectors:\n{connector_yaml}"),
         1,
     );
     assert!(
-        connectors.iter().all(|(id, _)| yaml.contains(&format!("id: {id}"))),
+        !yaml.contains("drive-mcp.internal") && connectors.iter().all(|(id, _)| yaml.contains(&format!("id: {id}"))),
         "expected to rewrite example connector config for {connectors:?}"
     );
-    praxis_core::config::Config::from_yaml(&yaml).expect("parse loopback MCP connector config")
+    praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml))
+        .expect("parse loopback MCP connector config")
 }
 
 fn load_loopback_mcp_config_without_rehydrate(proxy_port: u16, model_port: u16) -> praxis_core::config::Config {
@@ -10517,7 +10541,8 @@ fn load_loopback_mcp_config_without_rehydrate(proxy_port: u16, model_port: u16) 
         !yaml.contains("      - filter: openai_responses_rehydrate\n"),
         "expected to remove rehydration from the agentic-loop config"
     );
-    praxis_core::config::Config::from_yaml(&yaml).expect("parse loopback MCP config without rehydration")
+    praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml))
+        .expect("parse loopback MCP config without rehydration")
 }
 
 /// Loopback MCP config backed by a real (file) SQLite store so the approval
@@ -10528,7 +10553,8 @@ fn load_approval_config(proxy_port: u16, model_port: u16, db_url: &str) -> praxi
     let yaml = yaml.replace("sqlite://responses.db?mode=rwc", db_url);
     let yaml = patch_yaml(&yaml, proxy_port, &HashMap::from([("127.0.0.1:3001", model_port)]));
     let yaml = patch_web_search_api_key(&yaml);
-    praxis_core::config::Config::from_yaml(&yaml).expect("parse approval round-trip config")
+    praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml))
+        .expect("parse approval round-trip config")
 }
 
 /// Like [`load_approval_config`] but with the `openai_responses_store` backend
@@ -10546,5 +10572,6 @@ fn load_approval_config_without_store(proxy_port: u16, model_port: u16) -> praxi
         without_store, yaml,
         "expected to remove the openai_responses_store block from agentic-loop.yaml; its config may have changed"
     );
-    praxis_core::config::Config::from_yaml(&without_store).expect("parse store-less approval config")
+    praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&without_store))
+        .expect("parse store-less approval config")
 }

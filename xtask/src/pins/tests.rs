@@ -522,6 +522,19 @@ mod bump {
         }
     }
 
+    #[test]
+    fn claude_checklist_names_every_route_lane() {
+        let items = checklist(Pin::Claude, "2.1.0", "2.1.1");
+        for lane in ["`test-integration`", "`vllm-gpu-claude-acceptance`"] {
+            assert!(
+                items
+                    .iter()
+                    .any(|item| item.starts_with(&format!("Check that {lane} passes"))),
+                "{lane} missing: {items:#?}"
+            );
+        }
+    }
+
     /// The pinned Codex version, its recording, and that recording carried
     /// to `9.9.9`.
     fn carried_pinned_recording() -> (String, String, String) {

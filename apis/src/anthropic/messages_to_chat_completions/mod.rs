@@ -22,6 +22,7 @@ use std::sync::{Arc, LazyLock};
 use async_trait::async_trait;
 use bytes::Bytes;
 use metrics::counter;
+use praxis_core::config::InputModality;
 use praxis_filter::{
     BodyAccess, BodyMode, FilterAction, FilterError, HttpFilter, HttpFilterContext, Rejection,
     SelectedUpstreamBodyOutcome, SubRequestResponseMode, parse_filter_config,
@@ -52,18 +53,8 @@ pub(crate) const RESPONSE_RAW_BYTES_KEY: &str = "anthropic_messages_to_chat_comp
 
 /// Per-request accumulator for a streaming request's non-2xx error round body.
 ///
-/// A streaming request whose round returns a non-2xx status must still be
-/// normalized to a single Anthropic error. The buffered path ratchets the
-/// response body mode to [`BodyMode::StreamBuffer`] in [`on_response`], but a
-/// streaming-composed IRR pipeline (for example the managed `anthropic_web_search`
-/// loop) ignores that per-request ratchet and delivers the error round as raw
-/// `BodyMode::Stream` chunks. Passing those chunks through and then transforming
-/// an empty body at end of stream would emit the raw upstream error followed by a
-/// second, generic Anthropic error — two concatenated JSON objects. Instead the
-/// filter accumulates the raw bytes here, suppresses passthrough, and transforms
-/// the whole body exactly once at end of stream.
-///
-/// [`on_response`]: AnthropicMessagesToChatCompletionsFilter::on_response
+/// A managed streaming round keeps raw chunk delivery so the translator can
+/// emit a single JSON error even when the upstream error exceeds its limit.
 #[derive(Default)]
 struct StreamingErrorBuffer {
     /// Raw upstream error bytes accumulated so far.
@@ -105,6 +96,11 @@ const DEGRADED_FEATURES_KEY: &str = "anthropic_messages_to_chat_completions.degr
 /// headers from the client-bound response, so a reserved name would never reach
 /// the client.
 const DEGRADED_FEATURES_HEADER: &str = "x-degraded-features";
+
+/// Client-facing message when the selected backend is not configured for images.
+const IMAGE_INPUT_REJECTION: &str = "Image content is not supported by the selected backend. Remove the image \
+                                     blocks from your request, or contact your platform administrator to enable \
+                                     image input for this backend.";
 
 // -----------------------------------------------------------------------------
 // AnthropicMessagesToChatCompletionsFilter
@@ -154,6 +150,11 @@ const DEGRADED_FEATURES_HEADER: &str = "x-degraded-features";
 /// in-array `system` messages itself: it preserves them in their original
 /// positions (Chat Completions represents them directly) and the backend
 /// decides whether to accept that ordering.
+///
+/// Message `image` blocks are translated only when the selected cluster
+/// declares `image`, and images nested in `tool_result` content are always
+/// rejected; see
+/// [image input and cluster profiles](../../anthropic-messages.md#image-input-and-cluster-profiles).
 ///
 /// Translation ends the Anthropic wire contract, so the filter removes
 /// `anthropic-version` and both Anthropic credential forms (`x-api-key` from
@@ -228,12 +229,13 @@ impl AnthropicMessagesToChatCompletionsFilter {
         if let Some(chunk) = body.take() {
             let buffer = ctx.extensions.get_or_insert_with(StreamingErrorBuffer::default);
             if !buffer.overflowed {
-                buffer.buf.extend_from_slice(&chunk);
-                if buffer.buf.len() > self.config.max_body_bytes {
+                if chunk.len() > self.config.max_body_bytes.saturating_sub(buffer.buf.len()) {
                     // Free the accumulated bytes and defer the JSON error to end of
                     // stream; further chunks stay suppressed via `body.take()`.
                     buffer.overflowed = true;
                     buffer.buf = Vec::new();
+                } else {
+                    buffer.buf.extend_from_slice(&chunk);
                 }
             }
         }
@@ -242,22 +244,21 @@ impl AnthropicMessagesToChatCompletionsFilter {
             return FilterAction::Continue;
         }
 
-        let request_id = ctx.filter_metadata.get(RESPONSE_REQUEST_ID_KEY).map(str::to_owned);
+        let request_id = ctx.filter_metadata.get(RESPONSE_REQUEST_ID_KEY);
         let buffer = ctx.extensions.remove::<StreamingErrorBuffer>().unwrap_or_default();
         if buffer.overflowed {
             *body = Some(Bytes::from(wire::error_body(
                 wire::ErrorType::Api,
                 "Upstream error response exceeds a size limit set by the platform administrator. Ask your platform administrator to check the backend error size and increase the translation response size limit if needed.",
-                request_id.as_deref(),
+                request_id,
             )));
             return FilterAction::Continue;
         }
 
-        let status = error_status(ctx);
         *body = Some(Bytes::from(response::transform_error_response(
             &buffer.buf,
-            status,
-            request_id.as_deref(),
+            error_status(ctx),
+            request_id,
         )));
         FilterAction::Continue
     }
@@ -308,9 +309,14 @@ impl HttpFilter for AnthropicMessagesToChatCompletionsFilter {
             ctx.record_ai_metadata(RESPONSE_REQUEST_ID_KEY, request_id);
         }
 
-        ctx.set_response_body_mode(BodyMode::StreamBuffer {
-            max_bytes: Some(self.config.max_body_bytes),
-        });
+        // A managed streaming error needs the translator's JSON overflow response.
+        // Core buffering would terminate the stream before the translator sees the oversized chunk.
+        if transform != RESPONSE_TRANSFORM_ERROR || ctx.subrequest_response_mode() != SubRequestResponseMode::Streaming
+        {
+            ctx.set_response_body_mode(BodyMode::StreamBuffer {
+                max_bytes: Some(self.config.max_body_bytes),
+            });
+        }
         prepare_transformed_response_headers(ctx);
 
         Ok(FilterAction::Continue)
@@ -350,6 +356,14 @@ impl HttpFilter for AnthropicMessagesToChatCompletionsFilter {
         let transformed = match serde_json::from_slice::<serde_json::Value>(bytes) {
             Ok(value) => {
                 extract_request_metadata(ctx, Some(&value));
+                let image_declared = ctx.selected_input_modality_declared(InputModality::Image);
+                if request::contains_message_image(&value) && !image_declared {
+                    debug!(
+                        cluster = ctx.cluster.as_deref(),
+                        "selected cluster does not declare image input"
+                    );
+                    return Ok(transform_request_body(body, Err(IMAGE_INPUT_REJECTION.to_owned())));
+                }
                 match request::transform_request_degrading(value, allow) {
                     Ok(output) => {
                         record_degraded_features(ctx, output.degraded);
@@ -379,18 +393,11 @@ impl HttpFilter for AnthropicMessagesToChatCompletionsFilter {
             _ => return Ok(FilterAction::Continue),
         };
 
-        // Accumulate manually only when the error round is physically delivered as
-        // raw `Stream` chunks. That happens under a managed streaming IRR (for
-        // example the `anthropic_web_search` loop), which selects
-        // `SubRequestResponseMode::Streaming` and ignores this filter's per-request
-        // `StreamBuffer` ratchet. Gating on the client's `stream` flag alone would
-        // be wrong: a standalone streaming request keeps the ratchet, so the
-        // framework already buffers the round and re-presents the complete body at
-        // end of stream. Accumulating in that case appends the framework's frozen
-        // full body on top of the mid-stream chunks — a doubled, unparseable body
-        // that degrades to a generic fallback error. There the buffered path below
-        // transforms the framework's body exactly once.
-        if transform_error && ctx.subrequest_response_mode() == SubRequestResponseMode::Streaming {
+        // If another filter requested buffering, Core supplies the full body at EOF.
+        if transform_error
+            && ctx.subrequest_response_mode() == SubRequestResponseMode::Streaming
+            && !matches!(ctx.response_body_mode, BodyMode::StreamBuffer { .. })
+        {
             return Ok(self.accumulate_streaming_error_body(ctx, body, end_of_stream));
         }
 
@@ -841,11 +848,6 @@ mod tests {
 
     #[tokio::test]
     async fn streaming_error_round_accumulates_chunks_into_single_error() {
-        // A streaming-composed pipeline (for example the managed web-search IRR
-        // loop) ignores the per-request `StreamBuffer` ratchet and delivers a
-        // non-2xx round as raw `Stream` chunks. The filter must suppress those raw
-        // chunks and emit exactly one transformed Anthropic error at end of stream,
-        // never the raw body followed by a second empty-input transform.
         let yaml: serde_yaml::Value = serde_yaml::from_str("{}").unwrap();
         let filter = AnthropicMessagesToChatCompletionsFilter::from_config(&yaml).unwrap();
         let request = make_request(Method::POST, "/v1/messages");
@@ -858,6 +860,7 @@ mod tests {
         // round arrives as raw `Stream` chunks that this filter must accumulate.
         ctx.set_subrequest_response_mode(SubRequestResponseMode::Streaming);
         drop(filter.on_response(&mut ctx).await.unwrap());
+        assert_eq!(ctx.response_body_mode, BodyMode::Stream);
         // The IRR clears the response header before the streaming body phase.
         ctx.response_header = None;
 
@@ -891,52 +894,48 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn standalone_streaming_error_streambuffer_delivery_yields_single_error() {
-        // A standalone streaming request (no managed IRR) keeps the response body
-        // in `StreamBuffer` mode via the `on_response` ratchet, so the framework
-        // presents each raw chunk mid-stream AND re-presents the frozen full body
-        // at end of stream. `subrequest_response_mode` stays `Buffered` (the
-        // default), so this filter must NOT accumulate the chunks itself: doing so
-        // would append the body twice and corrupt the JSON. It transforms the
-        // framework's buffered body exactly once.
-        let yaml: serde_yaml::Value = serde_yaml::from_str("{}").unwrap();
-        let filter = AnthropicMessagesToChatCompletionsFilter::from_config(&yaml).unwrap();
-        let request = make_request(Method::POST, "/v1/messages");
-        let mut ctx = make_filter_context(&request);
-        assert_eq!(
-            ctx.subrequest_response_mode(),
-            SubRequestResponseMode::Buffered,
-            "a standalone request has no managed IRR, so the transport is buffered"
-        );
-        let mut response = make_response();
-        response.status = StatusCode::TOO_MANY_REQUESTS;
-        ctx.response_header = Some(&mut response);
-        ctx.record_ai_metadata("anthropic_messages_to_chat_completions.streaming", "true");
-        drop(filter.on_response(&mut ctx).await.unwrap());
-        ctx.response_header = None;
+    async fn streambuffer_delivery_yields_single_error() {
+        for transport in [SubRequestResponseMode::Buffered, SubRequestResponseMode::Streaming] {
+            let yaml: serde_yaml::Value = serde_yaml::from_str("{}").unwrap();
+            let filter = AnthropicMessagesToChatCompletionsFilter::from_config(&yaml).unwrap();
+            let request = make_request(Method::POST, "/v1/messages");
+            let mut ctx = make_filter_context(&request);
+            ctx.set_subrequest_response_mode(transport);
+            if transport == SubRequestResponseMode::Streaming {
+                // Another filter on this subrequest requested buffered delivery.
+                ctx.set_response_body_mode(BodyMode::StreamBuffer { max_bytes: Some(4096) });
+            }
+            let mut response = make_response();
+            response.status = StatusCode::TOO_MANY_REQUESTS;
+            ctx.response_header = Some(&mut response);
+            ctx.record_ai_metadata("anthropic_messages_to_chat_completions.streaming", "true");
+            drop(filter.on_response(&mut ctx).await.unwrap());
+            assert!(matches!(ctx.response_body_mode, BodyMode::StreamBuffer { .. }));
+            ctx.response_header = None;
 
-        // `StreamBuffer` delivery: the raw upstream error is presented split across
-        // two mid-stream chunks, then the complete frozen buffer is re-presented at
-        // end of stream — exactly as praxis `StreamBuffer` mode drives the hook.
-        let raw = br#"{"error":{"message":"rate limited: retry in 60 seconds","type":"rate_limit_error"}}"#;
-        let (head, tail) = raw.split_at(30);
-        let mut first = Some(Bytes::copy_from_slice(head));
-        drop(filter.on_response_body(&mut ctx, &mut first, false).unwrap());
-        let mut second = Some(Bytes::copy_from_slice(tail));
-        drop(filter.on_response_body(&mut ctx, &mut second, false).unwrap());
-        let mut terminal = Some(Bytes::copy_from_slice(raw));
-        drop(filter.on_response_body(&mut ctx, &mut terminal, true).unwrap());
+            // `StreamBuffer` delivery: the raw upstream error is presented split across
+            // two mid-stream chunks, then the complete frozen buffer is re-presented at
+            // end of stream — exactly as praxis `StreamBuffer` mode drives the hook.
+            let raw = br#"{"error":{"message":"rate limited: retry in 60 seconds","type":"rate_limit_error"}}"#;
+            let (head, tail) = raw.split_at(30);
+            let mut first = Some(Bytes::copy_from_slice(head));
+            drop(filter.on_response_body(&mut ctx, &mut first, false).unwrap());
+            let mut second = Some(Bytes::copy_from_slice(tail));
+            drop(filter.on_response_body(&mut ctx, &mut second, false).unwrap());
+            let mut terminal = Some(Bytes::copy_from_slice(raw));
+            drop(filter.on_response_body(&mut ctx, &mut terminal, true).unwrap());
 
-        let bytes = terminal.unwrap();
-        // A clean parse proves the body was not appended twice: a doubled body is
-        // invalid JSON and falls back to a generic "upstream request failed".
-        let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(parsed["type"], "error");
-        assert_eq!(parsed["error"]["type"], "rate_limit_error");
-        assert_eq!(
-            parsed["error"]["message"], "rate limited: retry in 60 seconds",
-            "the real upstream message survives; the body is transformed once, not doubled"
-        );
+            let bytes = terminal.unwrap();
+            // A clean parse proves the body was not appended twice: a doubled body is
+            // invalid JSON and falls back to a generic "upstream request failed".
+            let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(parsed["type"], "error");
+            assert_eq!(parsed["error"]["type"], "rate_limit_error");
+            assert_eq!(
+                parsed["error"]["message"], "rate limited: retry in 60 seconds",
+                "the real upstream message survives; the body is transformed once, not doubled"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1314,6 +1313,174 @@ mod tests {
         assert_eq!(parsed["error"]["type"], "invalid_request_error");
         assert!(parsed.get("request_id").is_some());
         assert!(parsed["request_id"].is_null());
+    }
+
+    // --- selected-cluster image policy ---
+
+    /// Message image blocks for both supported Anthropic source types.
+    const MESSAGE_IMAGE_BODIES: [(&str, &str); 2] = [
+        (
+            "base64 message image",
+            r#"{"model":"m","max_tokens":8,"messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo"}},{"type":"text","text":"What is this?"}]}]}"#,
+        ),
+        (
+            "url message image",
+            r#"{"model":"m","max_tokens":8,"messages":[{"role":"user","content":[{"type":"image","source":{"type":"url","url":"https://images.example.test/cat.png"}},{"type":"text","text":"What is this?"}]}]}"#,
+        ),
+    ];
+
+    /// `tool_result` blocks nesting images of both supported source types.
+    const TOOL_RESULT_IMAGE_BODIES: [(&str, &str); 2] = [
+        (
+            "base64 tool_result image",
+            r#"{"model":"m","max_tokens":8,"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"call_1","name":"render","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":[{"type":"text","text":"chart"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo"}}]}]}]}"#,
+        ),
+        (
+            "url tool_result image",
+            r#"{"model":"m","max_tokens":8,"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"call_1","name":"render","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":[{"type":"text","text":"chart"},{"type":"image","source":{"type":"url","url":"https://images.example.test/chart.png"}}]}]}]}"#,
+        ),
+    ];
+
+    /// Selected-cluster `http` blocks that do not declare `image`.
+    const IMAGE_UNDECLARED_CLUSTERS: [&str; 4] = [
+        "",
+        "{application_provider: vllm}",
+        "{application_provider: vllm, input_modalities: []}",
+        "{application_provider: vllm, input_modalities: [text]}",
+    ];
+
+    /// A selected-cluster `http` block that declares `image`.
+    const IMAGE_DECLARED_CLUSTER: &str = "{application_provider: vllm, input_modalities: [text, image]}";
+
+    #[test]
+    fn image_policy_rejects_message_images_when_selected_cluster_does_not_declare_image() {
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        for http in IMAGE_UNDECLARED_CLUSTERS {
+            for (case, raw) in MESSAGE_IMAGE_BODIES {
+                let (outcome, body) = runtime.block_on(run_image_policy(http, raw));
+                let SelectedUpstreamBodyOutcome::Reject(rejection) = outcome else {
+                    panic!("{case} must be rejected for cluster http {http:?}");
+                };
+                assert_eq!(rejection.status, 400, "{case}");
+                let error: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().unwrap()).unwrap();
+                assert_eq!(error["type"], "error", "{case}");
+                assert_eq!(error["error"]["type"], "invalid_request_error", "{case}");
+                assert_eq!(error["error"]["message"], IMAGE_INPUT_REJECTION, "{case}");
+                assert_eq!(
+                    body.as_deref(),
+                    Some(raw.as_bytes()),
+                    "{case}: a rejected request must not be translated"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn image_policy_rejects_tool_result_images_for_every_cluster() {
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        for http in IMAGE_UNDECLARED_CLUSTERS.into_iter().chain([IMAGE_DECLARED_CLUSTER]) {
+            for (case, raw) in TOOL_RESULT_IMAGE_BODIES {
+                let (outcome, body) = runtime.block_on(run_image_policy(http, raw));
+                let SelectedUpstreamBodyOutcome::Reject(rejection) = outcome else {
+                    panic!("{case} must be rejected for cluster http {http:?}");
+                };
+                assert_eq!(rejection.status, 400, "{case}");
+                let error: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().unwrap()).unwrap();
+                assert_eq!(error["error"]["type"], "invalid_request_error", "{case}");
+                let message = error["error"]["message"].as_str().unwrap();
+                assert!(message.contains("tool_result"), "{case}: {message}");
+                assert!(message.contains("image"), "{case}: {message}");
+                assert_ne!(message, IMAGE_INPUT_REJECTION, "{case}");
+                assert_eq!(
+                    body.as_deref(),
+                    Some(raw.as_bytes()),
+                    "{case}: a rejected request must not be translated"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn image_policy_translates_message_images_when_selected_cluster_declares_image() {
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        for ((case, raw), expected_url) in MESSAGE_IMAGE_BODIES.iter().zip([
+            "data:image/png;base64,iVBORw0KGgo",
+            "https://images.example.test/cat.png",
+        ]) {
+            let (outcome, body) = runtime.block_on(run_image_policy(IMAGE_DECLARED_CLUSTER, raw));
+            assert!(
+                matches!(outcome, SelectedUpstreamBodyOutcome::Continue),
+                "{case} must be translated for an image-declaring cluster"
+            );
+            let chat: serde_json::Value = serde_json::from_slice(body.as_deref().unwrap()).unwrap();
+            let part = &chat["messages"][0]["content"][0];
+            assert_eq!(part["type"], "image_url", "{case}");
+            assert_eq!(part["image_url"]["url"], expected_url, "{case}");
+        }
+    }
+
+    #[test]
+    fn image_policy_ignores_text_only_requests_without_declared_modalities() {
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let raw = r#"{"model":"m","max_tokens":8,"messages":[{"role":"user","content":"Describe an image."}]}"#;
+        for http in IMAGE_UNDECLARED_CLUSTERS {
+            let (outcome, body) = runtime.block_on(run_image_policy(http, raw));
+            assert!(
+                matches!(outcome, SelectedUpstreamBodyOutcome::Continue),
+                "text must not depend on declared modalities: {http:?}"
+            );
+            let chat: serde_json::Value = serde_json::from_slice(body.as_deref().unwrap()).unwrap();
+            assert_eq!(chat["messages"][0]["content"], "Describe an image.");
+        }
+    }
+
+    #[test]
+    fn image_policy_rejection_logs_no_image_content() {
+        let marker = "https://marker-7f3a.example.test/secret.png";
+        let raw = format!(
+            r#"{{"model":"m","max_tokens":8,"messages":[{{"role":"user","content":[{{"type":"image","source":{{"type":"url","url":"{marker}"}}}}]}}]}}"#
+        );
+        let logs = crate::test_utils::capture_log_output(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+            let (outcome, _) = runtime.block_on(run_image_policy("{input_modalities: [text]}", &raw));
+            assert!(matches!(outcome, SelectedUpstreamBodyOutcome::Reject(_)));
+        });
+        assert!(
+            logs.contains(r#"cluster="target""#),
+            "rejection should log the bounded cluster name: {logs}"
+        );
+        assert!(
+            !logs.contains("marker-7f3a"),
+            "image content must not be logged: {logs}"
+        );
+    }
+
+    /// Run the selected-upstream body phase after a real load balancer selects
+    /// a cluster with the given inline `http` block (empty for none).
+    async fn run_image_policy(http: &str, raw: &str) -> (SelectedUpstreamBodyOutcome, Option<Bytes>) {
+        let yaml: serde_yaml::Value = serde_yaml::from_str("{}").unwrap();
+        let filter = AnthropicMessagesToChatCompletionsFilter::from_config(&yaml).unwrap();
+        let request = make_request(Method::POST, "/v1/messages");
+        let mut ctx = make_filter_context(&request);
+        let http = if http.is_empty() {
+            String::new()
+        } else {
+            format!("\n    http: {http}")
+        };
+        let balancer_config = serde_yaml::from_str(&format!(
+            "clusters:\n  - name: target{http}\n    endpoints: [127.0.0.1:3000]"
+        ))
+        .unwrap();
+        let balancer = praxis_filter::LoadBalancerFilter::from_config(&balancer_config).unwrap();
+        ctx.cluster = Some("target".into());
+        drop(balancer.on_request(&mut ctx).await.unwrap());
+
+        let mut body = Some(Bytes::from(raw.to_owned()));
+        let outcome = filter
+            .on_selected_upstream_request_body(&mut ctx, &mut body)
+            .await
+            .unwrap();
+        (outcome, body)
     }
 
     // --- should_transform_response ---

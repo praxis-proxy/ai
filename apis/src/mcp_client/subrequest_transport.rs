@@ -35,8 +35,9 @@ use praxis_core::{
 };
 use praxis_filter::{
     CalloutOutcome, CalloutResponse, FilterEntry, FilterPipeline, FilterRegistry, FilteredSubrequestExecutor,
-    HttpFilterContext, IterationState, OutboundHttpClient, RequestExtensions, StagedUpstream, StagedUpstreamFallback,
-    StreamingResponseBody, SubRequest, SubRequestResponseMode, SubResponse, SubrequestRuntime, TraceContext,
+    HttpFilterContext, IterationState, OutboundHttpClient, RequestExtensions, StagedResponseMode, StagedUpstream,
+    StagedUpstreamFallback, StreamingResponseBody, SubRequest, SubRequestResponseMode, SubResponse, SubrequestRuntime,
+    TraceContext,
 };
 use rmcp::{
     model::{ClientJsonRpcMessage, ClientRequest, JsonRpcMessage, ServerJsonRpcMessage},
@@ -964,6 +965,12 @@ impl McpSubrequestClient {
             DialTarget::Chain(stage) => stage.stage(&mut extensions),
         }
         let origin = origin_form(uri).map_err(StreamableHttpError::Client)?;
+        let mut headers = headers;
+        if matches!(self.target, DialTarget::Url(_)) {
+            // Core supplies `Host` only after the outbound chain's request
+            // filters; set it first so `policy` sees the destination host.
+            headers.insert(http::header::HOST, url_host(uri).map_err(StreamableHttpError::Client)?);
+        }
 
         let request = SubRequest {
             method,
@@ -1010,9 +1017,7 @@ impl McpSubrequestClient {
                 pipeline,
                 depth,
             } => {
-                if mode == SubRequestResponseMode::Streaming {
-                    extensions.insert(McpStreamingRequested);
-                }
+                stage_pipeline_mode(pipeline, mode, &mut extensions);
                 let executor = FilteredSubrequestExecutor::for_callout(
                     client.clone(),
                     downstream.as_ref().clone(),
@@ -1730,6 +1735,31 @@ fn classify_buffered_post_response(
     }
 }
 
+/// Stage the response mode for one exchange through a bound pipeline.
+///
+/// Core applies the staged mode, so the chain needs no selector. A chain that
+/// buffers response bodies reads every reply whole, since core fails a
+/// streaming callout on such a chain.
+fn stage_pipeline_mode(
+    pipeline: &FilterPipeline,
+    requested: SubRequestResponseMode,
+    extensions: &mut RequestExtensions,
+) {
+    let buffers = matches!(
+        pipeline.body_capabilities().response_body_mode,
+        praxis_filter::BodyMode::StreamBuffer { .. }
+    );
+    let mode = if buffers {
+        SubRequestResponseMode::Buffered
+    } else {
+        requested
+    };
+    extensions.insert(StagedResponseMode(mode));
+    if mode == SubRequestResponseMode::Streaming {
+        extensions.insert(McpStreamingRequested);
+    }
+}
+
 /// Drain a streaming body to completion, discarding all chunks.
 async fn drain_body(body: &mut Box<dyn StreamingResponseBody>) {
     while let Ok(Some(_chunk)) = body.next_chunk().await {}
@@ -1881,6 +1911,18 @@ fn origin_form(url: &str) -> Result<http::Uri, McpTransportError> {
     let uri: http::Uri = url.parse().map_err(|_error| McpTransportError::Target)?;
     let path_and_query = uri.path_and_query().map_or("/", http::uri::PathAndQuery::as_str);
     path_and_query.parse().map_err(|_error| McpTransportError::Target)
+}
+
+/// The `Host` value for an absolute MCP URL: its host and, when present, its
+/// port. Never carries userinfo.
+fn url_host(url: &str) -> Result<HeaderValue, McpTransportError> {
+    let uri: http::Uri = url.parse().map_err(|_error| McpTransportError::Target)?;
+    let host = uri.host().ok_or(McpTransportError::Target)?;
+    let value = match uri.port_u16() {
+        Some(port) => HeaderValue::from_str(&format!("{host}:{port}")),
+        None => HeaderValue::from_str(host),
+    };
+    value.map_err(|_error| McpTransportError::Target)
 }
 
 /// Read back a recorded transport signal as a caller-facing [`McpClientError`],
@@ -2584,6 +2626,39 @@ mod tests {
         assert_eq!(projected.flags(), parent.flags());
     }
 
+    #[tokio::test]
+    async fn url_dialed_exchange_carries_its_host_before_the_chain_runs() {
+        let callout = McpCallout::fabricated(true).expect("callout");
+        let client = McpSubrequestClient::control(
+            callout,
+            Duration::from_secs(5),
+            UrlResolutionPolicy::ClientPerCall,
+            None,
+        );
+        let signal = client.signal_handle();
+        let (request, _extensions, _deadline) = client
+            .prepare_staged_request(
+                Method::POST,
+                "http://127.0.0.1:8321/mcp",
+                Bytes::new(),
+                HeaderMap::new(),
+                &signal,
+            )
+            .await
+            .expect("request prepares without dialing");
+        assert_eq!(
+            request.headers.get(http::header::HOST).and_then(|v| v.to_str().ok()),
+            Some("127.0.0.1:8321"),
+            "policy in the outbound chain sees the destination host"
+        );
+    }
+
+    #[test]
+    fn url_host_keeps_an_explicit_port_and_drops_userinfo() {
+        assert_eq!(url_host("https://mcp.example.com/mcp").unwrap(), "mcp.example.com");
+        assert_eq!(url_host("http://user:pw@127.0.0.1:9000/mcp").unwrap(), "127.0.0.1:9000");
+    }
+
     // -- SSRF hook (codex finding: chain propagates real posture) --------------
 
     fn addr(literal: &str) -> SocketAddr {
@@ -2781,6 +2856,7 @@ mod tests {
             status,
             version: http::Version::HTTP_11,
             headers,
+            trailers: None,
             body: Bytes::from_static(body),
         }
     }

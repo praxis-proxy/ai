@@ -17,11 +17,13 @@ Writes `mcp.*` and `json_rpc.*` entries to the filter result set for branch chai
 
 In the stateless profile, `tools/call` routes to the configured backend cluster by exposed tool name, stripping the public prefix from `params.name` and repairing the forwarded `Mcp-Name` header before forwarding.
 
-In the current profile, `tools/call` returns `-32601` unless `backend_sessions` is configured. With it, the broker lazily runs the backend `initialize` / `notifications/initialized` handshake once per `(Mcp-Session-Id, server)` pair through a generated outbound chain that dials the server's top-level cluster, then forwards the call to that cluster with the backend `Mcp-Session-Id`. A backend `404` means that backend session expired: the broker drops the mapping, answers the call with a `-32603` JSON-RPC error whose `data.reason` is `session_expired`, and reinitializes on the next call. A `404` from a backend that issued no session is answered with `data.reason` `rejected` instead. The gateway session stays valid. Server clusters must be declared in top-level `clusters:` so the handshake chain can reference them.
+In the current profile, `tools/call` returns `-32601` unless `backend_sessions` is configured. With it, the broker lazily runs the backend `initialize` / `notifications/initialized` handshake once per `(Mcp-Session-Id, server)` pair at the server's top-level cluster, keeping every later exchange on the endpoint `initialize` reached, then forwards the call to that cluster with the backend `Mcp-Session-Id`. A backend `404` means that backend session expired: the broker drops the mapping, answers the call with a `-32603` JSON-RPC error whose `data.reason` is `session_expired`, and reinitializes on the next call. A `404` from a backend that issued no session is answered with `data.reason` `rejected` instead. The gateway session stays valid. The broker answers a request the server sends on an open response stream, such as `ping`, within that stream's `max_connections` slot; every other exchange needs a free slot. Server clusters must be declared in top-level `clusters:`; an undeclared one fails config load.
 
 With `backend_sessions`, `initialize` issues signed gateway session ids, and a request carrying a well-formed id the broker did not issue, or one a `DELETE` ended, gets HTTP `404` on every method; the client sends a new `initialize` without the header. A malformed header (empty, too long, or with characters outside visible ASCII) gets `400`. A `DELETE` that would end a session still holding backend sessions created with other credentials answers `409` and leaves it usable. Ownership follows the forwarded credential, so a caller whose token was refreshed or re-minted gets `409` on its own session until the older backend sessions expire.
 
 A server with `discover: true` contributes the tools its own `tools/list` returns instead of `tools:`, cached per caller. In the current profile the listing runs inside the caller's backend session (which needs `backend_sessions`); the stateless profile forwards no client header. A `tool_overrides` entry replaces a listed tool's description or hides it (`hidden: true`), and never adds a tool. A listing older than `discovery.max_age_ms` is rediscovered before it is used; a failure keeps it for at most 30 seconds more, and a backend `401` or `403` drops it.
+
+When every server discovers its tools and none has a listing for the caller because each discovery failed, `tools/list` answers JSON-RPC `-32603` `tool discovery failed` instead of an empty list, with HTTP `200` in the current profile and `502` in the stateless profile. `error.data.servers` names each failed server with a reason label, such as `timeout`, `transport`, or `rejected`. A static server, a surviving listing, or a server that lists no tools keeps the answer a success.
 
 Supports two protocol profiles: `current` (session-based, default) and `stateless` (MCP 2026-07-28, configurable). Version and cache fields are derived from the selected profile when omitted.
 
@@ -46,7 +48,7 @@ Supports two protocol profiles: `current` (session-based, default) and `stateles
 | `backend_sessions.handshake_timeout_ms` | integer | no | Budget for one whole handshake, in milliseconds: waiting for a concurrent handshake, `initialize`, and `notifications/initialized` share it, and a parent deadline can shorten it. |
 | `backend_sessions.max_sessions` | integer | no | Maximum retained backend session mappings. |
 | `backend_sessions.max_response_bytes` | integer | no | Response body ceiling for each handshake exchange, in bytes. |
-| `backend_sessions.outbound_filters` | FilterEntry[] | no | Extra filters run on each handshake subrequest before the broker's generated `load_balancer` (for example credential injection). |
+| `backend_sessions.outbound_filters` | FilterEntry[] | no | Filters run on each handshake subrequest to the server's cluster (for example credential injection). Must not contain `load_balancer`. |
 | `cache_scope` | `public` \| `private` | no | Cache scope for stateless responses. Requires `protocol_profile: stateless`. |
 | `cache_ttl_ms` | integer | no | Cache TTL in milliseconds for stateless responses. Requires `protocol_profile: stateless`. |
 | `default_version` | string | no | Fallback MCP protocol version. When omitted, derived from the profile. |
@@ -55,7 +57,7 @@ Supports two protocol profiles: `current` (session-based, default) and `stateles
 | `discovery.max_entries` | integer | no | Maximum cached `(caller, server)` tool listings. |
 | `discovery.max_response_bytes` | integer | no | Response body ceiling for each `tools/list` page, in bytes. Stateless profile only. |
 | `discovery.max_tools` | integer | no | Maximum tools one server may list. |
-| `discovery.outbound_filters` | FilterEntry[] | no | Extra filters run on each discovery subrequest before the broker's generated `load_balancer`. Stateless profile only. |
+| `discovery.outbound_filters` | FilterEntry[] | no | Filters run on each discovery subrequest to the server's cluster. Must not contain `load_balancer`. Stateless profile only. |
 | `discovery.timeout_ms` | integer | no | Deadline for one request's discovery of every server it needs, in milliseconds. Servers are discovered at once. |
 | `invalid_tool_policy` | `reject_server` \| `filter_out` | no | Behavior when a tool has an invalid schema. |
 | `path` | string | no | Public MCP path handled by Praxis. |

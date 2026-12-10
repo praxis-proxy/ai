@@ -55,6 +55,7 @@ jobs:
     outputs:
       label: ${{ steps.start.outputs.label }}
       ec2-instance-id: ${{ steps.start.outputs.ec2-instance-id }}
+      ec2-instance-region: ${{ steps.start.outputs.ec2-instance-region }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -63,11 +64,8 @@ jobs:
         id: start
         uses: ./.github/actions/start-ec2-runner
         with:
-          aws-region: ${{ vars.AWS_REGION || 'us-east-2' }}
+          launch-config: ${{ vars.AWS_GPU_LAUNCH_CONFIG }}
           aws-role-arn: ${{ vars.AWS_ROLE_ARN }}
-          ami-id: ${{ vars.AWS_GPU_AMI_ID }}
-          subnet-id: ${{ vars.AWS_SUBNET_ID || vars.US_EAST_2A_SUBNET_ID }}
-          security-group-id: ${{ vars.AWS_SECURITY_GROUP_ID || vars.US_EAST_2_SG_ID }}
           instance-type: ${{ inputs.gpu_instance_type || 'g5.xlarge' }}
           github-token: ${{ secrets.PRAXIS_RUNNER_PAT }}
 
@@ -153,7 +151,7 @@ jobs:
         uses: praxis-proxy/conventions/.github/actions/setup-rust@4c5423e4197eadfe606d0397bed190e65ad86cf2 # v0.7.0
 
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: "3.12"
           enable-cache: true
@@ -236,7 +234,13 @@ jobs:
   gpu-stop-runner:
     name: Stop vision GPU runner
     needs: [gpu-start-runner, anthropic-sdk-vision]
-    if: always() && needs.gpu-start-runner.result != 'skipped'
+    # A failed launch with no runner identifiers has nothing to stop.
+    # Keep partial outputs visible as cleanup errors.
+    if: >-
+      always() &&
+      (needs.gpu-start-runner.result == 'success' ||
+       needs.gpu-start-runner.outputs.ec2-instance-id != '' ||
+       needs.gpu-start-runner.outputs.label != '')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -249,7 +253,7 @@ jobs:
       - name: Stop EC2 GPU runner
         uses: ./.github/actions/stop-ec2-runner
         with:
-          aws-region: ${{ vars.AWS_REGION || 'us-east-2' }}
+          aws-region: ${{ needs.gpu-start-runner.outputs.ec2-instance-region }}
           aws-role-arn: ${{ vars.AWS_ROLE_ARN }}
           github-token: ${{ secrets.PRAXIS_RUNNER_PAT }}
           label: ${{ needs.gpu-start-runner.outputs.label }}

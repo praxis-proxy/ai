@@ -398,6 +398,66 @@ fn mcp_stateless_server_discover_returns_200() {
 }
 
 #[test]
+fn mcp_stateless_discovery_outage_returns_502() {
+    // The only server discovers its tools and nothing listens on its port.
+    let proxy_port = free_port();
+    let dead_port = free_port();
+    let yaml = format!(
+        r#"
+listeners:
+  - name: default
+    address: "127.0.0.1:{proxy_port}"
+    filter_chains: [main]
+clusters:
+  - name: weather-mcp
+    endpoints: ["127.0.0.1:{dead_port}"]
+filter_chains:
+  - name: main
+    filters:
+      - filter: mcp
+        path: /mcp
+        protocol_profile: stateless
+        discovery:
+          timeout_ms: 2000
+        servers:
+          - name: weather
+            cluster: weather-mcp
+            path: /mcp
+            tool_prefix: "weather_"
+            discover: true
+      - filter: load_balancer
+        clusters:
+          - name: weather-mcp
+insecure_options:
+  allow_private_endpoints: true
+"#
+    );
+    let proxy = start_proxy(&Config::from_yaml(&yaml).unwrap());
+
+    let raw = http_send(
+        proxy.addr(),
+        &stateless_post("/mcp", &stateless_rpc_body(9, "tools/list", None), "tools/list", None),
+    );
+
+    assert_eq!(parse_status(&raw), 502, "every upstream failed: {raw}");
+    let body: serde_json::Value = serde_json::from_str(&parse_body(&raw)).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "error": {
+                "code": -32603,
+                "message": "tool discovery failed",
+                // The chain answers the refused dial with 502, a rejection.
+                "data": {"servers": [{"server": "weather", "reason": "rejected"}]},
+            },
+        }),
+        "an outage must not read as an empty catalog"
+    );
+}
+
+#[test]
 fn mcp_stateless_tools_list_returns_catalog_with_cache_metadata() {
     let backend_guard = start_backend_with_shutdown("not-reachable-backend");
     let proxy_port = free_port();

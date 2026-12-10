@@ -15,7 +15,7 @@ Can a developer edit a file through Praxis on a self-hosted model? The November 
 
 | Developer capability | Native Responses | Responses → Chat | What the CLI demonstrated or what remains open |
 | --- | --- | --- | --- |
-| Start a session and receive a usable tool call | Supported | Supported | The pinned CLI starts the edit with its grammar-based patch tool. Exhaustive first-request coverage of namespace, shell, tool search and developer-configured MCP declarations together is unvalidated. |
+| Start a session and receive a usable tool call | Supported | Supported | The pinned CLI starts the edit with its grammar-based patch tool. Exhaustive first-request coverage of namespace, shell, and tool search declarations together is unvalidated. |
 | Apply a patch, send the tool result and run a shell verifier | Supported | Supported | Codex created the exact expected file, sent the patch output through Praxis and verified the workspace. This exercises a client-owned tool loop. |
 | Replay full history with `store:false`; obey developer instructions across turns | Not validated | Not validated | The edit includes multiple exchanges. Independent assertions on replayed history and instruction retention are needed for these claims. |
 | Return reasoning usage on an edit | Supported | Not validated | The native edit requires positive reasoning-token usage on a completed turn. |
@@ -23,7 +23,8 @@ Can a developer edit a file through Praxis on a self-hosted model? The November 
 | Continue sending requests after compaction | Supported | Not validated | Native requires continued traffic with compacted history. |
 | Finish and verify the task after compaction | Not validated | Not validated | On this Qwen3-8B nightly the native test permits skipping the final file and verifier assertions. |
 | Use stored continuation with `previous_response_id` | Not validated | Not validated | The [Responses parameter table](openai-responses-state-conformance.md#responses-support-and-qualification) covers gateway storage and SDK evidence. |
-| Invoke developer-configured MCP; edit inside OpenShell | Not validated | Not validated | Each needs its own client scenario: consume the MCP result, or run the edit and verifier inside the sandbox. |
+| Invoke a developer-configured MCP tool | Not validated | Not validated | A deterministic test runs the repository's pinned Codex CLI (`tests/integration/fixtures/codex-cli/pin.toml`, distinct from the 0.170.0 GPU run card above) against a local Streamable HTTP MCP server through `openai_client_tool_compat`. It asserts the CLI's own `tool_search` discovery, the lowered `mcp__{server}` namespace member on the backend wire, and the returned marker in both the backend conversation and a completed client turn. The backend is scripted and no model is involved, so this qualifies the client and gateway contract rather than a GPU configuration. |
+| Edit inside OpenShell | Not validated | Not validated | Requires a client scenario that runs the edit and verifier inside the sandbox. |
 | Hosted web search from Codex | Supported | Supported | The [November 26 GPU run](https://github.com/praxis-proxy/ai/actions/runs/45806924447) completed authenticated Tavily searches on both routes. Each CLI answer cited an exact returned source URL. Native enables native_tool_compat. Search uses read-only sandbox mode and live web search. |
 | Image input or WebSocket sessions | Not validated | Not validated | The edit used text and HTTP. The vision workflow exercises SDK image input. |
 
@@ -46,14 +47,32 @@ Can a developer edit a file through Praxis on a self-hosted model? The November 
 
 ## Faults, accounting and deployment
 
-These outcomes are **Not validated** by the cited harness baseline for either client. A deterministic fault test can supplement a qualified configuration when it uses the same pinned CLI and gateway build and observes the client-visible outcome.
+A deterministic fault test can supplement a qualified configuration when it uses a pinned CLI, names the gateway build it ran against, and observes the client-visible outcome.
+
+### Codex turn termination, provider errors and accounting
+
+The fixture-pinned Codex CLI 0.172.0 runs against a scripted provider through the [current native configuration][codex-native-current], with `token_count` and `token_usage_metrics` added. That CLI and gateway build differ from the 0.170.0 GPU baseline above. Accounting is the per-tenant `praxis_ai_tokens_total` counter. The `codex-http` CI job runs these scenarios on every change in [`codex_faults.rs`](../../tests/integration/tests/suite/codex_faults.rs).
+
+| Turn | Native Responses: what Codex shows | Gateway-metered usage |
+| --- | --- | --- |
+| Completed | Exit 0, `turn.completed` with the provider's usage | Equals the usage on `response.completed` |
+| HTTP 400 `context_length_exceeded` | Exit 1, `turn.failed` with Codex's context-window message, no retry | None; the provider reported no usage |
+| HTTP 404 `model_not_found` | Exit 1, `turn.failed` with the provider message, no retry | None |
+| HTTP 429 `insufficient_quota` | Exit 1, `turn.failed` with Codex's quota message, no retry | None |
+| `response.failed` with `context_length_exceeded` | Exit 1, `turn.failed` with Codex's context-window message, no retry | Equals the usage on `response.failed` |
+| Interrupted with SIGINT mid-stream | Exit 1 within 5 seconds, no terminal turn event | None; the provider never reported usage |
+
+**Responses → Chat:** Not supported for provider errors on streaming requests, which Codex always sends. The client receives the provider body followed by a second error document, so Codex cannot read the code. It reports context-length and quota errors as generic failures and retries a missing model five times ([#1905](https://github.com/praxis-proxy/ai/issues/1905)).
+
+### Other fault and deployment outcomes
+
+These outcomes are **Not validated** for either client, except where the Codex table above records a result.
 
 | Capability | Evidence needed |
 | --- | --- |
-| Normal stream completion | Observe the protocol's terminal event and successful client exit. |
-| Failed stream or provider error | Inject 4xx, 5xx and mid-stream failure. Record the CLI-visible code, terminal behavior and time to exit. Include context-length, model and quota errors. |
-| Interrupted or idle stream | Cancel or stall a request. Verify bounded termination and the configured idle timeout. |
-| Usage accounting | Compare gateway-metered usage with the known provider usage separately for completed, failed and interrupted calls. |
+| Failed stream or provider error | Codex native is covered above. Remaining: 5xx and truncated streams for Codex, and every case for Claude Code. |
+| Idle stream | Stall a request and verify the configured idle timeout. |
+| Usage accounting | Codex native is covered above. Remaining: Claude Code, and the translated routes once their provider errors parse. |
 | Oversized requests | Exceed the configured body limit and capture the error the CLI receives. |
 | Guardrails and isolation | Exercise allow, block and guardrail failure; check that separate API keys cannot retrieve each other's stored responses. |
 | Release and version drift | Run the pinned CLI and checkpoint against the Praxis release build, record direct and OpenShell results separately, and track latest-stable CLI runs separately from pinned results. |
@@ -66,6 +85,7 @@ The [upstream run][run] publishes qualification.json. Inspect the individual cas
 [build]: https://github.com/praxis-proxy/ai/tree/55e32bae0ed0f6e4b7e1a8cf38a8ad033be9ac19
 [claude-pin]: https://github.com/praxis-proxy/ai/blob/55e32bae0ed0f6e4b7e1a8cf38a8ad033be9ac19/tests/integration/fixtures/claude-code-cli/pin.toml
 [codex-native]: https://github.com/praxis-proxy/ai/blob/55e32bae0ed0f6e4b7e1a8cf38a8ad033be9ac19/examples/configs/openai/responses/client-tool-compat.yaml
+[codex-native-current]: https://github.com/praxis-proxy/ai/blob/main/examples/configs/openai/responses/client-tool-compat.yaml
 [codex-chat]: https://github.com/praxis-proxy/ai/blob/55e32bae0ed0f6e4b7e1a8cf38a8ad033be9ac19/examples/configs/openai/responses/client-tool-compat-chat-completions.yaml
 [claude-native]: https://github.com/praxis-proxy/ai/blob/55e32bae0ed0f6e4b7e1a8cf38a8ad033be9ac19/examples/configs/anthropic/messages-native-vllm.yaml
 [claude-chat]: https://github.com/praxis-proxy/ai/blob/55e32bae0ed0f6e4b7e1a8cf38a8ad033be9ac19/examples/configs/anthropic/messages-to-openai-vllm.yaml

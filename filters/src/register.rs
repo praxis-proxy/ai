@@ -14,6 +14,8 @@ use crate::GcpAdcFilter;
 use crate::HttpCalloutFilter;
 #[cfg(feature = "inflight-tracker-filter")]
 use crate::InFlightTrackerFilter;
+#[cfg(feature = "model-catalog-filter")]
+use crate::ModelCatalogFilter;
 #[cfg(feature = "aws-sigv4-filter")]
 use crate::Sigv4SignFilter;
 #[cfg(feature = "token-ceiling-filter")]
@@ -52,6 +54,8 @@ pub fn register_ai_filters(registry: &mut FilterRegistry, subrequest_client: Opt
     #[cfg(feature = "gcp-adc-filter")]
     register_gcp_filters(registry, subrequest_client);
     register_general_ai_filters(registry);
+    #[cfg(feature = "model-catalog-filter")]
+    register_model_catalog(registry, subrequest_client);
     register_ai_guardrails(registry, subrequest_client);
     register_external_metering(registry, subrequest_client);
     register_anthropic_filters(registry, subrequest_client);
@@ -123,10 +127,8 @@ pub fn build_ai_registry() -> FilterRegistry {
 
 /// Register agentic protocol filters (A2A, MCP).
 ///
-/// `mcp` is chain-binding so the static catalog broker can bind its
-/// `backend_sessions` handshake chain against top-level clusters. The
-/// generated chain starts with `mcp_broker_backend`, which is registered as a
-/// plain filter so the chain can instantiate it.
+/// `mcp` is chain-binding so the broker can resolve its servers' top-level
+/// clusters and bind the outbound chain its backend callouts run through.
 #[expect(clippy::panic, reason = "matches register_filters! macro convention")]
 fn register_agentic_filters(registry: &mut FilterRegistry, subrequest_client: Option<&SubRequestClient>) {
     praxis_filter::register_filters!(
@@ -142,10 +144,6 @@ fn register_agentic_filters(registry: &mut FilterRegistry, subrequest_client: Op
             }),
         )
         .unwrap_or_else(|_| panic!("duplicate filter name: 'mcp'"));
-    praxis_filter::register_filters!(
-        @register registry,
-        http "mcp_broker_backend" => crate::agentic::mcp::McpBrokerBackendSelectorFilter::from_config
-    );
 }
 
 /// Register AWS-specific filters.
@@ -259,6 +257,24 @@ fn register_inference_filters(registry: &mut FilterRegistry) {
         @register registry,
         http "llmisvc_model_provider_resolver" => LlmisvcModelProviderResolverFilter::from_config
     );
+}
+
+/// Register `model_catalog` as a chain-binding filter so upstream model list
+/// requests are staged at top-level clusters and run through its
+/// `outbound_chain`. The shared sub-request client is captured when available.
+#[cfg(feature = "model-catalog-filter")]
+#[expect(clippy::panic, reason = "duplicate filter registration is a fatal configuration bug")]
+fn register_model_catalog(registry: &mut FilterRegistry, subrequest_client: Option<&SubRequestClient>) {
+    let shared = subrequest_client.cloned();
+    registry
+        .register_chain_binding(
+            "model_catalog",
+            std::sync::Arc::new(move |config: &serde_yaml::Value, ctx: &ChainBindingContext<'_>| {
+                let client = shared.clone().unwrap_or_else(|| crate::isolated_subrequest_client(4));
+                ModelCatalogFilter::from_config_with_binding(config, ctx, client)
+            }),
+        )
+        .unwrap_or_else(|_| panic!("duplicate filter name: 'model_catalog'"));
 }
 
 /// Register token counting/usage/rate-limiting filters.
@@ -941,6 +957,7 @@ provider:
         assert_experimental_registration(&names, "token_rate_limit", cfg!(feature = "token-rate-limit-filter"));
         assert_experimental_registration(&names, "token_ceiling", cfg!(feature = "token-ceiling-filter"));
         assert_experimental_registration(&names, "inflight_tracker", cfg!(feature = "inflight-tracker-filter"));
+        assert_experimental_registration(&names, "model_catalog", cfg!(feature = "model-catalog-filter"));
     }
 
     /// Every opt-in filter paired with whether its cargo feature is enabled.
