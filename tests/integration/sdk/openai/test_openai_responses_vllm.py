@@ -2820,12 +2820,19 @@ def _set_search_completion(backend, arguments, finish_reason):
             "function": {"name": "web_search", "arguments": arguments},
         }]}
     backend.finite_choices = [{"index": 0, "message": message, "finish_reason": finish_reason}]
-    delta = json.loads(json.dumps(message))
+    deltas = [message]
     if arguments is not None:
-        delta["tool_calls"][0]["index"] = 0
+        # Classify from name-only fragments, then retain that classification
+        # while consuming argument-only fragments (including empty arguments).
+        deltas = [{"tool_calls": [{"index": 0, "id": "call_search", "type": "function",
+                                   "function": {"name": "web_"}}]},
+                  {"tool_calls": [{"index": 0, "function": {"name": "search"}}]}]
+        midpoint = len(arguments) // 2
+        deltas.extend({"tool_calls": [{"index": 0, "function": {"arguments": part}}]}
+                      for part in (arguments[:midpoint], arguments[midpoint:]))
     frames = [{"id": "chatcmpl_search", "object": "chat.completion.chunk", "model": VLLM_MODEL,
                "choices": [{"index": 0, "delta": part, "finish_reason": reason}]}
-              for part, reason in [(delta, None), ({}, finish_reason)]]
+              for part, reason in [*((delta, None) for delta in deltas), ({}, finish_reason)]]
     backend.raw_stream = ("".join("data: " + json.dumps(frame) + "\n\n" for frame in frames)
                           + "data: [DONE]\n\n").encode()
 
