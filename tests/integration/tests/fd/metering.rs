@@ -142,26 +142,27 @@ fn metering_callouts_share_the_dns_cache() {
     let addr = format!("127.0.0.1:{port}");
     let mut process = PraxisProcess::spawn(&config(port, admin_port, &setup), &addr);
 
-    // Core logs the DNS cause at the transport, then metering observes its
-    // synthetic 502. Run one request at a time to attribute each cache hit.
+    // Wait for each detached usage report before sending the next request.
+    // Count complete log messages since snapshots combine stdout and stderr.
+    let cached_failures = |logs: &str| {
+        logs.lines()
+            .filter(|line| {
+                line.contains("filtered sub-request buffered transport failure") && line.contains("recently failed")
+            })
+            .count()
+    };
     let mut both_cached = false;
     for index in 0..5 {
-        let start = process.logs().len();
+        let before = process.logs();
+        let reports_before = before.matches("metering usage report rejected").count();
+        let cached_before = cached_failures(&before);
         let report = concurrent_gets(&addr, "/", 1, 1, false);
         assert!(report.only(&[200]), "request {index} must fail open: {report:?}");
         let reported = wait_until(Duration::from_secs(10), || {
-            process.logs()[start..].contains("metering usage report rejected")
+            process.logs().matches("metering usage report rejected").count() > reports_before
         });
         assert!(reported, "usage report must complete:\n{}", process.logs());
-        let logs = process.logs();
-        let (balance, usage) = logs[start..]
-            .split_once("balance check returned a non-2xx status")
-            .unwrap();
-        both_cached = [balance, usage].iter().all(|phase| {
-            phase.lines().any(|line| {
-                line.contains("filtered sub-request buffered transport failure") && line.contains("recently failed")
-            })
-        });
+        both_cached = cached_failures(&process.logs()) >= cached_before + 2;
         if both_cached {
             break;
         }
