@@ -825,8 +825,8 @@ fn build_test_filter(fields: &str) -> Result<CompactFilter, FilterError> {
     FilterPipeline::build_with_chains(
         &mut entries,
         &registry,
-        &Default::default(),
-        &Default::default(),
+        &std::collections::HashMap::new(),
+        &praxis_core::config::InsecureOptions::default(),
         &clusters,
     )?;
     Ok(slot.lock().unwrap().take().unwrap())
