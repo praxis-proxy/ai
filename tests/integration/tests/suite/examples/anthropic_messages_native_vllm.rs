@@ -1007,7 +1007,7 @@ fn native_mcp_connector_passes_through_to_anthropic_and_untagged_clusters() {
 
 /// vLLM cannot return `safeguard_results`, so the gateway refuses Claude Code's
 /// server-side classifier review with a 400 naming the field and beta value,
-/// which is what Claude Code needs to fall back to its own classifier requests.
+/// which Claude Code recognizes and retries without the pair.
 #[test]
 fn native_vllm_rejects_server_side_classifier_review() {
     // A forwarded request would come back 200 with the echoed path, so a 400

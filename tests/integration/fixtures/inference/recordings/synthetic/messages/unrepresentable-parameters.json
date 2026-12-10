@@ -181,7 +181,7 @@
             "kind": "json",
             "value": {
               "error": {
-                "message": "server-side classifier review (the `safeguards` field and the `dangerous-tool-use-2026-09-03` anthropic-beta value) is not supported by the selected backend, which cannot return `safeguard_results`. Send the request without `safeguards` and `dangerous-tool-use-2026-09-03`; Claude Code then makes its own classifier requests. capability_rejected: beta_header:dangerous-tool-use-2026-09-03",
+                "message": "server-side classifier review (the `safeguards` field and the `dangerous-tool-use-2026-09-03` anthropic-beta value) is not supported by the selected backend, which cannot return `safeguard_results`. Send the request without `safeguards` and `dangerous-tool-use-2026-09-03`. In Claude Code, set CLAUDE_CODE_AUTO_MODE_SERVER=0 so auto mode classifies actions with its own model requests. capability_rejected: beta_header:dangerous-tool-use-2026-09-03",
                 "type": "invalid_request_error"
               },
               "request_id": null,

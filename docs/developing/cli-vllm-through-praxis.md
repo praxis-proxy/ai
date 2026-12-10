@@ -613,9 +613,10 @@ larger window needs `--rope-scaling` on `vllm serve`.
 Praxis refuses Anthropic's server-side auto-mode classifier review for vLLM
 (see [Server-side classifier review](../anthropic-messages.md#server-side-classifier-review)).
 `CLAUDE_CODE_AUTO_MODE_SERVER=0` makes Claude Code send the classifier model
-requests through Praxis from the start instead of after the first refusal. It
-affects only the `auto` permission mode, and the classifier still consumes
-model inference; it is not an on-device check. See
+requests through Praxis. Without it, a client with nonessential traffic
+disabled denies every action auto mode needs to review. It affects only the
+`auto` permission mode, and the classifier still consumes model inference; it
+is not an on-device check. See
 [Anthropic's auto-mode classifier documentation](https://code.claude.com/docs/en/auto-mode-classifier-billing).
 
 ### Using a Claude Code settings file

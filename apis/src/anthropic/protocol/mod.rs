@@ -88,8 +88,8 @@ const MCP_CONNECTOR_UNSUPPORTED: &str =
 /// body field, as published by `anthropic_messages_request`, or a
 /// `dangerous-tool-use-*` `anthropic-beta` value — is rejected on the same
 /// condition, with a message that names both and carries a
-/// `capability_rejected: beta_header:` token so Claude Code falls back to its
-/// own classifier requests.
+/// `capability_rejected: beta_header:` token so Claude Code retries without the
+/// pair.
 ///
 /// # YAML
 ///

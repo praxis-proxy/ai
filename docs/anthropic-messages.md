@@ -138,12 +138,17 @@ sends the `safeguards` body field with the `dangerous-tool-use-*`
 Only Anthropic's API performs that review. When the selected cluster's
 `application_provider` is anything other than `anthropic`,
 `anthropic_messages_protocol` refuses a request that carries either half of
-the pair with a 400 `invalid_request_error`. The message names the field and
-the beta value and carries `capability_rejected: beta_header:<value>`, so
-Claude Code falls back to its own classifier requests. As with the MCP
-connector, the filter must run after `load_balancer`, and a cluster tagged
-`anthropic` or left untagged forwards the pair unchanged. The Chat
-Completions translation always refuses it.
+the pair with a 400 `invalid_request_error`. As with the MCP connector, the
+filter must run after `load_balancer`, and a cluster tagged `anthropic` or
+left untagged forwards the pair unchanged. The Chat Completions translation
+always refuses it.
+
+Set `CLAUDE_CODE_AUTO_MODE_SERVER=0` for every Claude Code client that uses
+auto mode through these routes. Without it, Claude Code retries without the
+pair after the refusal. If feature-flag fetching is off, for example because
+`DISABLE_TELEMETRY` or `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` is set, it
+then denies every action that needs the review rather than classifying the
+action itself.
 
 ### Committed example with credential isolation
 
@@ -257,12 +262,11 @@ host-side veth address, which Praxis then binds) to run the client in a Linux
 network namespace that can reach only Praxis, which proves it cannot bypass
 the proxy.
 
-Set `CLAUDE_CODE_AUTO_MODE_SERVER=0` so Claude Code sends its classifier
-requests through Praxis from the start. Anthropic calls this the "local"
-classifier path, but it still makes model requests; nothing runs on the
-device. Without it, Praxis refuses the server-side review (see
-[Server-side classifier review](#server-side-classifier-review)) and Claude
-Code falls back to the same path after the first refusal. See
+The auto-mode scenarios set `CLAUDE_CODE_AUTO_MODE_SERVER=0` so Claude Code
+sends its classifier requests through Praxis (see
+[Server-side classifier review](#server-side-classifier-review)). Anthropic
+calls this the "local" classifier path, but it still makes model requests;
+nothing runs on the device. See
 [Auto mode classifier billing](https://code.claude.com/docs/en/auto-mode-classifier-billing).
 
 The Claude Code version and launch setup, vLLM image digest, served model,

@@ -11,9 +11,12 @@
 //! must refuse the pair rather than accept it and answer without a verdict.
 //!
 //! The refusal names the field and the beta value and carries a
-//! `capability_rejected: beta_header:` token, which is what Claude Code
-//! recognizes before falling back to its own classifier requests. See
+//! `capability_rejected: beta_header:` token, which Claude Code recognizes and
+//! retries without the pair. See
 //! <https://code.claude.com/docs/en/llm-gateway-protocol#beta-header-and-body-field-pairs>.
+//! Whether the client then classifies actions itself depends on the client:
+//! Claude Code 2.1.337 with feature-flag fetching off denies every action that
+//! needs the review instead, so operators set `CLAUDE_CODE_AUTO_MODE_SERVER=0`.
 
 use http::HeaderMap;
 use serde_json::{Map, Value};
@@ -76,7 +79,8 @@ pub(crate) fn rejection_message(beta: Option<&str>) -> String {
     format!(
         "server-side classifier review (the `{SAFEGUARDS_FIELD}` field and the `{beta}` anthropic-beta value) is not \
          supported by the selected backend, which cannot return `safeguard_results`. Send the request without \
-         `{SAFEGUARDS_FIELD}` and `{beta}`; Claude Code then makes its own classifier requests. \
+         `{SAFEGUARDS_FIELD}` and `{beta}`. In Claude Code, set CLAUDE_CODE_AUTO_MODE_SERVER=0 so auto mode \
+         classifies actions with its own model requests. \
          capability_rejected: beta_header:{beta}"
     )
 }
@@ -130,6 +134,7 @@ mod tests {
         assert!(message.contains("`safeguards`"), "{message}");
         assert!(message.contains("`dangerous-tool-use-2027-01-01`"), "{message}");
         assert!(message.contains("safeguard_results"), "{message}");
+        assert!(message.contains("CLAUDE_CODE_AUTO_MODE_SERVER=0"), "{message}");
         assert!(
             message.ends_with("capability_rejected: beta_header:dangerous-tool-use-2027-01-01"),
             "{message}"

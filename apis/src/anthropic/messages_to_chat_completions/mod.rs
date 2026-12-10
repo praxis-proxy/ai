@@ -122,7 +122,7 @@ const IMAGE_INPUT_REJECTION: &str = "Image content is not supported by the selec
 /// Anthropic's server-side classifier review (a `safeguards` field or a
 /// `dangerous-tool-use-*` `anthropic-beta` value) is rejected with a 400 that
 /// names both, because no Chat Completions backend returns
-/// `safeguard_results`; Claude Code then makes its own classifier requests.
+/// `safeguard_results`.
 /// Unsupported semantic content is rejected because Chat Completions cannot
 /// represent it faithfully.
 ///
