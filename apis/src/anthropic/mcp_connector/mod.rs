@@ -152,8 +152,8 @@ struct StreamEnvelope {
 ///
 /// A client server is matched to an operator connector by URL. Unmatched URLs
 /// are rejected unless `allow_client_servers` is set; they then run
-/// `outbound_chain`, which must be configured and hold a `policy` filter
-/// (checked at config load), carry the URL's host as `Host` before the chain
+/// `outbound_chain`, which must be configured and hold a `policy` filter with
+/// no conditions and `failure_mode: closed` (checked at config load), carry the URL's host as `Host` before the chain
 /// runs, and receive only the entry's own `authorization_token`. A
 /// `broker_path` connector is matched by name instead: the
 /// `mcp_servers[].name` must equal the connector `id`, and the entry's `url`

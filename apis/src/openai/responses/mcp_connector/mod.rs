@@ -240,7 +240,8 @@ fn settle_mcp_execution(state: &mut ResponsesState, results: &[McpCallResult]) -
 ///
 /// MCP tools that name their own `server_url` are rejected unless
 /// `require_connector` is false. They then run `outbound_chain`, which must
-/// be configured and hold a `policy` filter (checked at config load). Each
+/// be configured and hold a `policy` filter with no conditions and
+/// `failure_mode: closed` (checked at config load). Each
 /// exchange carries the server URL's host as `Host` before the chain runs, so
 /// `policy` can decide by destination host. The server receives only the
 /// tool entry's own `authorization` and `headers`.

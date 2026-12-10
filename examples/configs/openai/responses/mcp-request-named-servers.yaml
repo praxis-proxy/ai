@@ -1,38 +1,29 @@
 # MCP Request-Named Servers
 # Requires `--features openai-agentic-loop,openai-mcp-tools` because these filters are opt-in.
 #
-# Lets a Responses request name its own MCP server with `server_url`, next to
-# the operator's `docs` connector. Request-named servers are rejected by
-# default; `require_connector: false` accepts them.
+# Lets a Responses request name its own MCP server with `server_url`.
+# Request-named servers are rejected by default; `require_connector: false`
+# accepts them. A filter that accepts them has no `broker_path` connector:
+# offer broker connectors on a separate route.
 #
 # Every MCP call runs `outbound_chain`, so it must be configured and hold a
-# `policy` filter; the config fails to load otherwise. Each exchange carries
-# the server URL's host as `Host` before the chain runs. Here `policy`
-# admits servers at `localhost` and denies every other host; the request
-# fails before the denied server is contacted.
+# `policy` filter with no conditions that fails closed; the config fails to
+# load otherwise. Each exchange carries the server URL's host as `Host`
+# before the chain runs. Here `policy` admits servers at `localhost` and
+# denies every other host; the request fails before the denied server is
+# contacted.
 #
-# The connector adds the caller's MCP bearer (`user_credential`), the
-# `x-mcp-authorized` assertion, and `forward_headers` to `docs` calls only. A
-# request-named server receives only the tool entry's own `authorization` and
-# `headers`.
-#
-# A filter with a `broker_path` connector cannot accept request-named servers;
-# offer the two on separate routes.
+# A request-named server receives only the tool entry's own `authorization`
+# and `headers`, never the request's own headers.
 #
 # Example request:
 #
 #   curl -X POST http://localhost:8080/v1/responses \
 #     -H "Content-Type: application/json" \
-#     -H "x-user-mcp-key: ${MCP_USER_KEY}" \
-#     -H "x-mcp-authorized: ${MCP_AUTHORIZATION_ASSERTION}" \
-#     -H "x-auth-tenant: acme" \
-#     -H "x-auth-user: alice" \
 #     -d '{
 #       "model": "gpt-4.1",
 #       "input": "What is on my calendar?",
 #       "tools": [
-#         {"type": "mcp", "server_label": "docs", "connector_id": "docs",
-#          "require_approval": "never"},
 #         {"type": "mcp", "server_label": "calendar",
 #          "server_url": "http://localhost:8002/mcp",
 #          "authorization": "calendar-token", "require_approval": "never"}
@@ -47,21 +38,6 @@ listeners:
 filter_chains:
   - name: responses-pipeline
     filters:
-      # The trusted authentication boundary must replace any client copy of
-      # these headers before these filters read them.
-      - filter: state_owner
-        mode: trusted_headers
-        tenant: {header: x-auth-tenant}
-        issuer: {static: urn:example:gateway}
-        subject: {header: x-auth-user}
-      - filter: callout_credentials
-        credentials:
-          - slot: mcp_gateway
-            source_header: x-user-mcp-key
-        assertions:
-          - slot: mcp_gateway
-            source_header: x-mcp-authorized
-
       - filter: ai_operation
 
       - filter: openai_responses_request
@@ -83,20 +59,8 @@ filter_chains:
             filters:
               - filter: openai_stream_events
 
-              # Emit the validated owner as x-tenant-id for `forward_headers`.
-              - filter: project_state_owner_headers
-                tenant_header: x-tenant-id
-                subject_header: x-user-id
-
               - filter: openai_mcp_connector
-                user_credential: mcp_gateway
-                authorization_assertion: mcp_gateway
-                forward_headers: [x-tenant-id]
                 require_connector: false
-                connectors:
-                  - id: docs
-                    server_url: http://localhost:8001/mcp
-                    tool_policy: allow_all
                 outbound_chain:
                   name: mcp-egress
                   filters:

@@ -977,8 +977,8 @@ class TestAnthropicMcpBrokerChain:
 REQUEST_NAMED_CONFIG_PATH = "examples/configs/anthropic/mcp-request-named-servers.yaml"
 REQUEST_NAMED_TOKEN = "sdk-calendar-token"
 REQUEST_NAMED_TOOL = "calendar__get_weather"
-GATEWAY_KEY = "sdk-gateway-key"
-GATEWAY_ASSERTION = "sdk-gateway-assertion"
+AMBIENT_KEY = "sdk-ambient-key"
+AMBIENT_ASSERTION = "sdk-ambient-assertion"
 
 
 class _RequestNamedModelHandler(BaseHTTPRequestHandler):
@@ -1069,12 +1069,11 @@ def request_named_client(request_named_stack):
         api_key="test-anthropic-key",
         max_retries=0,
         timeout=60,
-        # What the trusted authentication boundary sets in front of Praxis.
+        # Headers sent to Praxis itself, which a request-named server must not receive.
         default_headers={
-            "x-user-mcp-key": GATEWAY_KEY,
-            "x-mcp-authorized": GATEWAY_ASSERTION,
-            "x-auth-tenant": "acme",
-            "x-auth-user": "alice",
+            "x-user-mcp-key": AMBIENT_KEY,
+            "x-mcp-authorized": AMBIENT_ASSERTION,
+            "x-tenant-id": "acme",
         },
     )
 
@@ -1109,9 +1108,9 @@ class TestAnthropicMcpRequestNamedServers:
         for headers in mcp.headers:
             assert headers.get("authorization") == f"Bearer {REQUEST_NAMED_TOKEN}"
             assert headers.get("host") == f"localhost:{mcp.port}"
-            for name in ("x-mcp-authorized", "x-tenant-id", "x-user-id"):
+            for name in ("x-user-mcp-key", "x-mcp-authorized", "x-tenant-id"):
                 assert name not in headers, f"{name} must not reach a request-named server"
-            assert GATEWAY_KEY not in json.dumps(headers) and GATEWAY_ASSERTION not in json.dumps(headers)
+            assert AMBIENT_KEY not in json.dumps(headers) and AMBIENT_ASSERTION not in json.dumps(headers)
 
     def test_policy_denies_a_request_named_server_by_host(self, request_named_client, request_named_stack):
         mcp = request_named_stack["mcp"]

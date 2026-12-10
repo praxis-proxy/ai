@@ -3,9 +3,9 @@
 
 //! Functional tests for the mcp-request-named-servers example config.
 //!
-//! One Responses request uses the `docs` URL connector and an MCP server named
-//! by `server_url`. Both run `outbound_chain`, whose `policy` admits servers by
-//! host. The request-named server receives only what the client gave it.
+//! A Responses request names its own MCP server with `server_url`. Its calls
+//! run `outbound_chain`, whose `policy` admits servers by host. The server
+//! receives only what the tool entry gives it, none of the request's headers.
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -24,14 +24,13 @@ use serde_json::{Value, json};
 /// Example under test.
 const EXAMPLE: &str = "openai/responses/mcp-request-named-servers.yaml";
 
-/// Per-user MCP bearer captured by `callout_credentials`.
-const USER_KEY: &str = "gateway-user-key";
-
-/// Authorization assertion captured by `callout_credentials`.
-const ASSERTION: &str = "gateway-assertion";
-
-/// Tenant header the connector forwards to its connectors.
-const TENANT: &str = "acme";
+/// Headers the client sends to Praxis, which a request-named server must not
+/// receive.
+const AMBIENT_HEADERS: [(&str, &str); 3] = [
+    ("x-user-mcp-key", "ambient-user-key"),
+    ("x-mcp-authorized", "ambient-assertion"),
+    ("x-tenant-id", "acme"),
+];
 
 /// Credential the client gives its own MCP server.
 const CLIENT_TOKEN: &str = "calendar-token";
@@ -39,77 +38,47 @@ const CLIENT_TOKEN: &str = "calendar-token";
 /// Header the client sets for its own MCP server.
 const CLIENT_HEADER: (&str, &str) = ("x-calendar-account", "work");
 
-/// Function name of the `docs` connector's tool.
-const CONNECTOR_TOOL: &str = "docs__search_docs";
-
 /// Function name of the request-named server's tool.
 const CLIENT_TOOL: &str = "calendar__list_events";
-
-/// Request headers the gateway adds only to connector exchanges.
-const GATEWAY_HEADERS: [&str; 2] = ["x-mcp-authorized", "x-tenant-id"];
 
 // -----------------------------------------------------------------------------
 // Tests
 // -----------------------------------------------------------------------------
 
 #[test]
-fn one_request_uses_a_connector_and_a_request_named_server() {
+fn request_named_server_receives_only_what_the_tool_entry_gives_it() {
     let model = StatefulCapturingBackend::new(vec![
-        (
-            200,
-            function_call_round(&[("call_1", CONNECTOR_TOOL), ("call_2", CLIENT_TOOL)]),
-        ),
+        (200, function_call_round(&[("call_1", CLIENT_TOOL)])),
         (200, final_round()),
     ])
     .start_with_shutdown();
-    let docs = start_server("search_docs");
     let calendar = start_server("list_events");
-    let proxy = start_proxy(&example_config(model.port(), &docs, |yaml| yaml));
+    let proxy = start_proxy(&example_config(model.port(), |yaml| yaml));
 
     let calendar_url = format!("http://localhost:{}/mcp", calendar.port());
     let raw = http_send(
         proxy.addr(),
-        &with_gateway_headers(&json_post(
+        &with_ambient_headers(&json_post(
             "/v1/responses",
-            &request_body(&[connector_tool(), client_tool(&calendar_url)]),
+            &request_body(&[client_tool(&calendar_url)]),
         )),
     );
 
     assert_eq!(parse_status(&raw), 200, "the request should succeed: {raw}");
     let response: Value = serde_json::from_str(&parse_body(&raw)).unwrap();
-    let outputs: Vec<&str> = response["output"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|item| item["type"] == "mcp_call")
-        .map(|item| item["output"].as_str().unwrap_or_default())
-        .collect();
     assert!(
-        outputs.iter().any(|out| out.contains("mock result for search_docs"))
-            && outputs.iter().any(|out| out.contains("mock result for list_events")),
-        "both servers answer their call: {response:#}"
+        response["output"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["type"] == "mcp_call"
+                && item["output"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("mock result for list_events")),
+        "the request-named server answers the call: {response:#}"
     );
 
-    // The connector's server receives the gateway's identity.
-    assert_eq!(docs.tool_call_count("search_docs"), 1);
-    let call = docs
-        .received_requests()
-        .into_iter()
-        .find(|request| request.json_rpc_method.as_deref() == Some("tools/call"))
-        .unwrap();
-    for (name, value) in [
-        ("authorization", format!("Bearer {USER_KEY}")),
-        ("x-mcp-authorized", ASSERTION.to_owned()),
-        ("x-tenant-id", TENANT.to_owned()),
-    ] {
-        assert_eq!(
-            header(&call.headers, name),
-            Some(value.as_str()),
-            "connector server {name}"
-        );
-    }
-
-    // The request-named server receives only what the client gave it.
     assert_eq!(calendar.tool_call_count("list_events"), 1);
     let requests = calendar.received_requests();
     assert!(!requests.is_empty(), "the request-named server is dialed");
@@ -118,28 +87,23 @@ fn one_request_uses_a_connector_and_a_request_named_server() {
         assert_eq!(
             header(&request.headers, "authorization"),
             Some(format!("Bearer {CLIENT_TOKEN}").as_str()),
-            "{method} carries the client's own credential"
+            "{method} carries the tool entry's credential"
         );
         assert_eq!(
             header(&request.headers, CLIENT_HEADER.0),
             Some(CLIENT_HEADER.1),
-            "{method} carries the client's own header"
+            "{method} carries the tool entry's header"
         );
         assert_eq!(
             header(&request.headers, "host"),
             Some(format!("localhost:{}", calendar.port()).as_str()),
             "{method} carries the server's host"
         );
-        for name in GATEWAY_HEADERS {
+        for (name, value) in AMBIENT_HEADERS {
             assert!(
-                header(&request.headers, name).is_none(),
-                "{method} must not carry {name}"
-            );
-        }
-        for (name, value) in &request.headers {
-            assert!(
-                !value.contains(USER_KEY) && !value.contains(ASSERTION),
-                "{method} header {name} must not carry a gateway credential"
+                header(&request.headers, name).is_none()
+                    && request.headers.iter().all(|(_, sent)| !sent.contains(value)),
+                "{method} must not carry the request's {name}"
             );
         }
     }
@@ -149,31 +113,24 @@ fn one_request_uses_a_connector_and_a_request_named_server() {
     );
 
     for request in model.requests() {
-        for (credential, secret) in [
-            ("the user MCP key", USER_KEY),
-            ("the authorization assertion", ASSERTION),
-            ("the client's MCP token", CLIENT_TOKEN),
-        ] {
-            assert!(
-                !request.body.contains(secret) && !request.headers.contains(secret),
-                "the inference backend must not receive {credential}"
-            );
-        }
+        assert!(
+            !request.body.contains(CLIENT_TOKEN) && !request.headers.contains(CLIENT_TOKEN),
+            "the inference backend must not receive the tool entry's credential"
+        );
     }
 }
 
 #[test]
 fn outbound_chain_policy_denies_a_request_named_server_by_host() {
     let model = StatefulCapturingBackend::new(vec![(200, final_round())]).start_with_shutdown();
-    let docs = start_server("search_docs");
     let denied = start_server("list_events");
-    let proxy = start_proxy(&example_config(model.port(), &docs, |yaml| yaml));
+    let proxy = start_proxy(&example_config(model.port(), |yaml| yaml));
 
     // Same server, addressed by a host the policy does not admit.
     let denied_url = format!("http://127.0.0.1:{}/mcp", denied.port());
     let raw = http_send(
         proxy.addr(),
-        &with_gateway_headers(&json_post("/v1/responses", &request_body(&[client_tool(&denied_url)]))),
+        &with_ambient_headers(&json_post("/v1/responses", &request_body(&[client_tool(&denied_url)]))),
     );
 
     assert_ne!(parse_status(&raw), 200, "the denied server fails the request: {raw}");
@@ -187,26 +144,25 @@ fn outbound_chain_policy_denies_a_request_named_server_by_host() {
 #[test]
 fn request_named_servers_are_rejected_by_default() {
     let model = StatefulCapturingBackend::new(vec![(200, final_round())]).start_with_shutdown();
-    let docs = start_server("search_docs");
     let calendar = start_server("list_events");
     // Without `require_connector: false`, the default rejects them.
-    let proxy = start_proxy(&example_config(model.port(), &docs, |yaml| {
+    let proxy = start_proxy(&example_config(model.port(), |yaml| {
         replace_once(&yaml, "                require_connector: false\n", "")
     }));
 
     let calendar_url = format!("http://localhost:{}/mcp", calendar.port());
     let raw = http_send(
         proxy.addr(),
-        &with_gateway_headers(&json_post(
+        &with_ambient_headers(&json_post(
             "/v1/responses",
-            &request_body(&[connector_tool(), client_tool(&calendar_url)]),
+            &request_body(&[client_tool(&calendar_url)]),
         )),
     );
 
     assert_eq!(parse_status(&raw), 400, "request-named servers are rejected: {raw}");
     assert!(
         parse_body(&raw).contains("Direct MCP server URLs are disabled by your administrator"),
-        "the client learns to use a connector_id: {raw}"
+        "the client learns direct servers are disabled: {raw}"
     );
     assert!(calendar.received_requests().is_empty());
     assert!(model.requests().is_empty());
@@ -255,12 +211,10 @@ fn start_server(tool: &str) -> McpMockServerGuard {
     })
 }
 
-/// The example config with `edit` applied, pointed at the test backends and
-/// the policy document resolved from the repository root. The `docs` connector keeps host `localhost`,
-/// which the policy admits.
-fn example_config(model_port: u16, docs: &McpMockServerGuard, edit: impl FnOnce(String) -> String) -> Config {
+/// The example config with `edit` applied, pointed at the test model and the
+/// policy document resolved from the repository root.
+fn example_config(model_port: u16, edit: impl FnOnce(String) -> String) -> Config {
     let yaml = edit(std::fs::read_to_string(example_config_path(EXAMPLE)).unwrap());
-    let yaml = replace_once(&yaml, "localhost:8001", &format!("localhost:{}", docs.port()));
     let yaml = patch_yaml(
         &resolve_example_config_paths(&yaml),
         free_port(),
@@ -292,23 +246,13 @@ fn replace_once(yaml: &str, from: &str, to: &str) -> String {
     yaml.replacen(from, to, 1)
 }
 
-/// `request` with the headers the trusted boundary sets.
-fn with_gateway_headers(request: &str) -> String {
-    request.replacen(
-        "\r\n\r\n",
-        &format!("\r\nx-user-mcp-key: {USER_KEY}\r\nx-mcp-authorized: {ASSERTION}\r\nx-auth-tenant: {TENANT}\r\nx-auth-user: alice\r\n\r\n"),
-        1,
-    )
-}
-
-/// The `docs` connector.
-fn connector_tool() -> Value {
-    json!({
-        "type": "mcp",
-        "server_label": "docs",
-        "connector_id": "docs",
-        "require_approval": "never"
-    })
+/// `request` with headers the client sends to Praxis itself.
+fn with_ambient_headers(request: &str) -> String {
+    let headers: String = AMBIENT_HEADERS
+        .iter()
+        .map(|(name, value)| format!("\r\n{name}: {value}"))
+        .collect();
+    request.replacen("\r\n\r\n", &format!("{headers}\r\n\r\n"), 1)
 }
 
 /// The client's own MCP server at `url`.
@@ -327,7 +271,7 @@ fn client_tool(url: &str) -> Value {
 fn request_body(tools: &[Value]) -> String {
     json!({
         "model": "gpt-4.1",
-        "input": "Find the onboarding doc, and what is on my calendar?",
+        "input": "What is on my calendar?",
         "parallel_tool_calls": false,
         "tools": tools
     })

@@ -87,7 +87,8 @@ pub(crate) struct McpConnectorConfig {
     /// Require MCP tool entries to reference an operator-configured connector
     /// (default: true). Set false to also accept MCP tools that name their own
     /// `server_url`; their calls then run `outbound_chain`, which must be
-    /// configured and hold a `policy` filter. A filter with a `broker_path`
+    /// configured and hold a `policy` filter with no conditions and
+    /// `failure_mode: closed`. A filter with a `broker_path`
     /// connector keeps it true.
     #[serde(default = "default_require_connector")]
     pub require_connector: bool,

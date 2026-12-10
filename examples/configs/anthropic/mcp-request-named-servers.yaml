@@ -1,36 +1,28 @@
 # MCP Request-Named Servers (Anthropic Messages)
 # Requires `--features anthropic-mcp-connector-filter` because the connector is opt-in.
 #
-# Lets a Messages request name its own MCP servers in `mcp_servers[]`, next
-# to the operator's `docs` connector. An entry whose `url` matches a
-# connector's `server_url` uses that connector; any other entry is
-# request-named. Request-named servers are rejected by default;
-# `allow_client_servers: true` accepts them.
+# Lets a Messages request name its own MCP servers in `mcp_servers[]`.
+# Request-named servers are rejected by default; `allow_client_servers: true`
+# accepts them. A filter that accepts them has no `broker_path` connector:
+# offer broker connectors on a separate route.
 #
 # Every MCP call runs `outbound_chain`, so it must be configured and hold a
-# `policy` filter; the config fails to load otherwise. Each exchange carries
-# the server URL's host as `Host` before the chain runs. Here `policy`
-# admits servers at `localhost` and denies every other host; the request
-# fails before the denied server is contacted.
+# `policy` filter with no conditions that fails closed; the config fails to
+# load otherwise. Each exchange carries the server URL's host as `Host`
+# before the chain runs. Here `policy` admits servers at `localhost` and
+# denies every other host; the request fails before the denied server is
+# contacted.
 #
-# The connector adds the caller's MCP bearer (`user_credential`), the
-# `x-mcp-authorized` assertion, and `forward_headers` to `docs` calls only. A
-# request-named server receives only the entry's own `authorization_token`.
+# A request-named server receives only the entry's own
+# `authorization_token`, never the request's own headers.
 #
-# A filter with a `broker_path` connector cannot accept request-named servers;
-# offer the two on separate routes.
-#
-# Run an MCP server on localhost:8001/mcp, your own on localhost:8002/mcp,
-# and a native Messages backend on 127.0.0.1:3001, then:
+# Run your MCP server on localhost:8002/mcp and a native Messages backend on
+# 127.0.0.1:3001, then:
 #
 #   curl http://127.0.0.1:8080/v1/messages \
 #     -H 'content-type: application/json' \
 #     -H 'anthropic-beta: mcp-client-2025-11-20' \
-#     -H "x-user-mcp-key: ${MCP_USER_KEY}" \
-#     -H "x-mcp-authorized: ${MCP_AUTHORIZATION_ASSERTION}" \
-#     -H 'x-auth-tenant: acme' \
-#     -H 'x-auth-user: alice' \
-#     -d '{"model":"openai/gpt-oss-20b","max_tokens":1024,"messages":[{"role":"user","content":"Find the onboarding doc, and what is on my calendar?"}],"mcp_servers":[{"type":"url","url":"http://localhost:8001/mcp","name":"docs"},{"type":"url","url":"http://localhost:8002/mcp","name":"calendar","authorization_token":"calendar-token"}],"tools":[{"type":"mcp_toolset","mcp_server_name":"docs"},{"type":"mcp_toolset","mcp_server_name":"calendar"}]}'
+#     -d '{"model":"openai/gpt-oss-20b","max_tokens":1024,"messages":[{"role":"user","content":"What is on my calendar?"}],"mcp_servers":[{"type":"url","url":"http://localhost:8002/mcp","name":"calendar","authorization_token":"calendar-token"}],"tools":[{"type":"mcp_toolset","mcp_server_name":"calendar"}]}'
 
 listeners:
   - name: anthropic-mcp
@@ -40,21 +32,6 @@ listeners:
 filter_chains:
   - name: messages-pipeline
     filters:
-      # The trusted authentication boundary must replace any client copy of
-      # these headers before these filters read them.
-      - filter: state_owner
-        mode: trusted_headers
-        tenant: {header: x-auth-tenant}
-        issuer: {static: urn:example:gateway}
-        subject: {header: x-auth-user}
-      - filter: callout_credentials
-        credentials:
-          - slot: mcp_gateway
-            source_header: x-user-mcp-key
-        assertions:
-          - slot: mcp_gateway
-            source_header: x-mcp-authorized
-
       - filter: anthropic_messages_request
         on_invalid: reject
 
@@ -65,22 +42,10 @@ filter_chains:
         steps:
           - name: inference
             filters:
-              # Emit the validated owner as x-tenant-id for `forward_headers`.
-              - filter: project_state_owner_headers
-                tenant_header: x-tenant-id
-                subject_header: x-user-id
-
-              # The first body filter in the step: rewrites the request before
-              # any later filter and observes the response last.
+              # FIRST in the step: rewrites the request before any later
+              # filter and observes the response last.
               - filter: anthropic_mcp_connector
-                user_credential: mcp_gateway
-                authorization_assertion: mcp_gateway
-                forward_headers: [x-tenant-id]
                 allow_client_servers: true
-                connectors:
-                  - id: docs
-                    server_url: http://localhost:8001/mcp
-                    tool_policy: allow_all
                 timeout_ms: 30000
                 outbound_chain:
                   name: mcp-egress

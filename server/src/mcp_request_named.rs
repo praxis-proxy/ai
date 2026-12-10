@@ -12,7 +12,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use praxis_core::config::{ChainRef, FilterEntry};
+use praxis_core::config::{ChainRef, FailureMode, FilterEntry};
 
 /// Error type returned by pipeline validation.
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -136,7 +136,10 @@ fn accepted_request_named_switch(entry: &FilterEntry) -> Option<&'static str> {
     }
 }
 
-/// Require `entry`'s `outbound_chain` to exist and hold a top-level `policy`.
+/// Require `entry`'s `outbound_chain` to exist and hold a top-level `policy`
+/// that runs on every exchange: no request or response conditions, and
+/// `failure_mode: closed` (the default), so neither a skipped condition nor a
+/// policy error lets a request-named call through.
 fn check_outbound_chain(
     entry: &FilterEntry,
     chains: &HashMap<&str, &[FilterEntry]>,
@@ -144,7 +147,7 @@ fn check_outbound_chain(
 ) -> Result<(), BoxError> {
     let Some(outbound) = entry.config.get("outbound_chain") else {
         return Err(format!(
-            "{switch} requires outbound_chain, the chain request-named MCP servers run; it must hold a `policy` filter"
+            "{switch} requires outbound_chain, the chain request-named MCP servers run; it must hold a `policy` filter without conditions and with failure_mode: closed"
         )
         .into());
     };
@@ -154,11 +157,22 @@ fn check_outbound_chain(
         // Core reports an unknown chain name when it binds the reference.
         ChainRef::Named(name) => chains.get(name.as_str()).copied().unwrap_or_default(),
     };
-    if filters.iter().any(|filter| filter.filter_type == "policy") {
+    if filters.iter().any(runs_on_every_exchange) {
         Ok(())
     } else {
-        Err(format!("{switch} requires a `policy` filter in outbound_chain").into())
+        Err(format!(
+            "{switch} requires a `policy` filter in outbound_chain without conditions and with failure_mode: closed"
+        )
+        .into())
     }
+}
+
+/// Whether `filter` is a `policy` that no condition or error can skip.
+fn runs_on_every_exchange(filter: &FilterEntry) -> bool {
+    filter.filter_type == "policy"
+        && filter.conditions.is_empty()
+        && filter.response_conditions.is_empty()
+        && filter.failure_mode == FailureMode::Closed
 }
 
 #[cfg(test)]
@@ -226,6 +240,28 @@ mod tests {
             &[],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn a_policy_that_can_be_skipped_does_not_count() {
+        for skippable in [
+            "conditions:\n                  - when:\n                      methods: [POST]\n",
+            "response_conditions:\n                  - when:\n                      status: [200]\n",
+            "failure_mode: open\n",
+        ] {
+            let chain = format!(
+                "          outbound_chain:\n            name: out\n            filters:\n              - filter: policy\n                config_path: p.yaml\n                {skippable}"
+            );
+            let error = validate(
+                &in_irr(
+                    "openai_mcp_connector",
+                    &format!("          require_connector: false\n{chain}"),
+                ),
+                &[],
+            )
+            .unwrap_err();
+            assert!(error.contains("without conditions"), "{skippable}: {error}");
+        }
     }
 
     #[test]
