@@ -30,7 +30,10 @@ use praxis_filter::{
 use tracing::{debug, warn};
 
 use self::config::{AnthropicMessagesToChatCompletionsConfig, build_config};
-use crate::{RecordAiMetadata as _, anthropic::wire};
+use crate::{
+    RecordAiMetadata as _,
+    anthropic::{safeguards, wire},
+};
 
 /// Metadata key selecting success or error response transformation.
 const RESPONSE_TRANSFORM_KEY: &str = "anthropic_messages_to_chat_completions.response_transform";
@@ -116,6 +119,10 @@ const IMAGE_INPUT_REJECTION: &str = "Image content is not supported by the selec
 /// not report truthfully (`service_tier`, `container`, `inference_geo`,
 /// `mcp_servers`, and Chat Completions fields such as `n` or `logprobs` whose
 /// output the translated response would discard) are rejected with a 400.
+/// Anthropic's server-side classifier review (a `safeguards` field or a
+/// `dangerous-tool-use-*` `anthropic-beta` value) is rejected with a 400 that
+/// names both, because no Chat Completions backend returns
+/// `safeguard_results`; Claude Code then makes its own classifier requests.
 /// Unsupported semantic content is rejected because Chat Completions cannot
 /// represent it faithfully.
 ///
@@ -356,13 +363,8 @@ impl HttpFilter for AnthropicMessagesToChatCompletionsFilter {
         let transformed = match serde_json::from_slice::<serde_json::Value>(bytes) {
             Ok(value) => {
                 extract_request_metadata(ctx, Some(&value));
-                let image_declared = ctx.selected_input_modality_declared(InputModality::Image);
-                if request::contains_message_image(&value) && !image_declared {
-                    debug!(
-                        cluster = ctx.cluster.as_deref(),
-                        "selected cluster does not declare image input"
-                    );
-                    return Ok(transform_request_body(body, Err(IMAGE_INPUT_REJECTION.to_owned())));
+                if let Some(reason) = backend_capability_rejection(ctx, &value) {
+                    return Ok(transform_request_body(body, Err(reason)));
                 }
                 match request::transform_request_degrading(value, allow) {
                     Ok(output) => {
@@ -578,6 +580,27 @@ fn apply_degraded_features_header(ctx: &mut HttpFilterContext<'_>) {
     if modified {
         ctx.response_headers_modified = true;
     }
+}
+
+/// Reason to refuse a request the selected Chat backend cannot serve, checked
+/// before translation.
+///
+/// Claude Code's server-side classifier review needs `safeguard_results`, which
+/// no Chat backend returns. Message images need a cluster that declares image
+/// input.
+fn backend_capability_rejection(ctx: &HttpFilterContext<'_>, value: &serde_json::Value) -> Option<String> {
+    let beta = safeguards::beta_value(&ctx.request.headers);
+    if beta.is_some() || value.as_object().is_some_and(safeguards::body_requests_review) {
+        return Some(safeguards::rejection_message(beta));
+    }
+    if request::contains_message_image(value) && !ctx.selected_input_modality_declared(InputModality::Image) {
+        debug!(
+            cluster = ctx.cluster.as_deref(),
+            "selected cluster does not declare image input"
+        );
+        return Some(IMAGE_INPUT_REJECTION.to_owned());
+    }
+    None
 }
 
 /// Install a translated request body, or reject when translation failed.
@@ -1481,6 +1504,83 @@ mod tests {
             .await
             .unwrap();
         (outcome, body)
+    }
+
+    // --- server-side classifier review ---
+
+    /// Run `raw` through the request-body hook with an optional `anthropic-beta` header.
+    async fn run_safeguards(raw: &'static str, beta: Option<&'static str>) -> SelectedUpstreamBodyOutcome {
+        let yaml: serde_yaml::Value = serde_yaml::from_str("{}").unwrap();
+        let filter = AnthropicMessagesToChatCompletionsFilter::from_config(&yaml).unwrap();
+        let mut request = make_request(Method::POST, "/v1/messages");
+        if let Some(beta) = beta {
+            request
+                .headers
+                .insert("anthropic-beta", http::HeaderValue::from_static(beta));
+        }
+        let mut ctx = make_filter_context(&request);
+        let mut body = Some(Bytes::from_static(raw.as_bytes()));
+        filter
+            .on_selected_upstream_request_body(&mut ctx, &mut body)
+            .await
+            .unwrap()
+    }
+
+    /// Assert `outcome` is the classifier-review refusal naming `beta`.
+    fn assert_safeguards_rejection(outcome: SelectedUpstreamBodyOutcome, beta: &str) {
+        let SelectedUpstreamBodyOutcome::Reject(rejection) = outcome else {
+            panic!("the classifier review must be refused on the translated route");
+        };
+        assert_eq!(rejection.status, 400);
+        let parsed: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().unwrap()).unwrap();
+        assert_eq!(parsed["error"]["type"], "invalid_request_error");
+        let message = parsed["error"]["message"].as_str().unwrap();
+        assert!(message.contains("`safeguards`"), "must name the field: {message}");
+        assert!(
+            message.contains(&format!("`{beta}`")),
+            "must name the beta value: {message}"
+        );
+        assert!(
+            message.contains(&format!("capability_rejected: beta_header:{beta}")),
+            "must carry the token Claude Code recognizes: {message}"
+        );
+    }
+
+    const SAFEGUARDS_BODY: &str =
+        r#"{"model":"m","max_tokens":16,"messages":[{"role":"user","content":"Hi"}],"safeguards":{}}"#;
+    const PLAIN_BODY: &str = r#"{"model":"m","max_tokens":16,"messages":[{"role":"user","content":"Hi"}]}"#;
+
+    #[tokio::test]
+    async fn rejects_safeguards_pair() {
+        let outcome = run_safeguards(SAFEGUARDS_BODY, Some("dangerous-tool-use-2026-09-03")).await;
+        assert_safeguards_rejection(outcome, "dangerous-tool-use-2026-09-03");
+    }
+
+    #[tokio::test]
+    async fn rejects_safeguards_field_alone() {
+        assert_safeguards_rejection(
+            run_safeguards(SAFEGUARDS_BODY, None).await,
+            "dangerous-tool-use-2026-09-03",
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_safeguards_beta_alone() {
+        let outcome = run_safeguards(PLAIN_BODY, Some("effort-2025-11-24, dangerous-tool-use-2027-01-01")).await;
+        assert_safeguards_rejection(outcome, "dangerous-tool-use-2027-01-01");
+    }
+
+    #[tokio::test]
+    async fn translates_null_safeguards_without_rejecting() {
+        const NULL_BODY: &str =
+            r#"{"model":"m","max_tokens":16,"messages":[{"role":"user","content":"Hi"}],"safeguards":null}"#;
+        assert!(
+            matches!(
+                run_safeguards(NULL_BODY, Some("effort-2025-11-24")).await,
+                SelectedUpstreamBodyOutcome::Continue
+            ),
+            "a null field and unrelated beta values ask for no review"
+        );
     }
 
     // --- should_transform_response ---

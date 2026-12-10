@@ -191,8 +191,11 @@ native_surfaces:
     note: >-
       A head-based registry declares 8 operations: create-message is
       inspected, count_tokens and the 6 batch operations pass through with
-      their bodies untouched. The protocol filter only injects
-      anthropic-version and preserves anthropic-beta. No conformance gate.
+      their bodies untouched. The protocol filter injects anthropic-version,
+      preserves anthropic-beta, and, for a cluster whose application_provider
+      is not anthropic, rejects 400 the MCP connector and Claude Code's
+      server-side classifier review (safeguards or a dangerous-tool-use-*
+      beta value). No conformance gate.
     evidence: apis/src/anthropic/protocol/mod.rs:76-113; apis/src/anthropic/routes.rs:195-260; apis/src/anthropic/messages_request/mod.rs:216-239
 
 conformance_claim_caveat: >-
@@ -220,7 +223,11 @@ surfaces:
       top_logprobs, audio, modalities, functions, function_call,
       web_search_options, moderation) and three Anthropic-only fields
       (thinking, context_management, cache_control) unless
-      allow_lossy_features opts them in. Any other unrecognized top-level
+      allow_lossy_features opts them in. Claude Code's server-side
+      classifier review (a safeguards field or a dangerous-tool-use-*
+      anthropic-beta value) is rejected 400 with a message naming both and a
+      capability_rejected token, because no Chat backend returns
+      safeguard_results. Any other unrecognized top-level
       field is forwarded verbatim to the Chat backend
       (forward_unmapped_fields); a translated key wins over a forwarded one.
     cells:

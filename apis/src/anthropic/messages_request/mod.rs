@@ -66,7 +66,7 @@ use crate::{
     RecordAiMetadata as _,
     anthropic::{
         routes::{AnthropicMessagesOperation, match_route},
-        wire,
+        safeguards, wire,
     },
     classifier::{AiRequestFormat, ClassifiedRequest, classify_object},
     model_field::{self, DUPLICATE_MODEL_MESSAGE, ParseError},
@@ -88,6 +88,13 @@ pub(crate) const MCP_CONNECTOR_METADATA_KEY: &str = "anthropic_messages_request.
 /// `anthropic_mcp_connector` rewrites the connector into plain tools, so the
 /// backend no longer receives it and the protocol filter must not refuse it.
 pub(crate) const MCP_CONNECTOR_RESOLVED: &str = "resolved";
+
+/// Metadata key set to `"true"` when the body asks for Anthropic's
+/// server-side classifier review (a non-null `safeguards` field).
+///
+/// Read by `anthropic_messages_protocol` after upstream selection to refuse
+/// the review on backends that cannot return `safeguard_results`.
+pub(crate) const SAFEGUARDS_METADATA_KEY: &str = "anthropic_messages_request.safeguards";
 
 /// Processes an Anthropic create-message body once and publishes its facts.
 ///
@@ -156,10 +163,14 @@ impl AnthropicMessagesRequestFilter {
     ) -> Result<(), FilterError> {
         let classified = classify_object(object, AiRequestFormat::AnthropicMessages);
         let mcp_connector = uses_mcp_connector(object);
+        let safeguards = safeguards::body_requests_review(object);
 
-        debug!(model = ?classified.model, mcp_connector, "processed anthropic create-message body");
+        debug!(model = ?classified.model, mcp_connector, safeguards, "processed anthropic create-message body");
 
         write_metadata(ctx, &classified, mcp_connector);
+        if safeguards {
+            ctx.record_ai_metadata(SAFEGUARDS_METADATA_KEY, "true");
+        }
         promote_headers(ctx, &classified, &self.config);
         promote_filter_results(ctx, &classified, mcp_connector)?;
         insert_state(ctx, &classified, mcp_connector);
