@@ -312,14 +312,15 @@ surfaces:
         blocker: https://github.com/praxis-proxy/ai/issues/2044
         evidence: apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:539-541; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:965-982; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:344-372
       upstream-error-midstream:
-        status: dropped
+        status: translated
         note: >-
-          A `data: {"error":{...}}` chunk after a 200 parses as a valid JSON
-          object, matches neither choices nor usage, and is discarded. The
-          client sees a short clean completion for a failed generation. Only
-          non-JSON and non-object data fails the stream.
-        blocker: https://github.com/praxis-proxy/ai/issues/2045
-        evidence: apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:559-575; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:583-645
+          A `data: {"error":{...}}` chunk after a 200 becomes a terminal
+          Anthropic `error` event and suppression of later events, with no
+          message_stop. The category comes from the upstream `type` or, failing
+          that, the HTTP error status in `code` (400-599; provider-specific
+          codes fall back), falling back to api_error; the upstream message
+          reaches the client and is never logged.
+        evidence: apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:648-772
       content-filter-signal:
         status: translated-lossy
         note: >-
@@ -328,7 +329,7 @@ surfaces:
           streaming emits a terminal Anthropic error and suppresses subsequent
           deltas and message_stop. It does not silently map the outcome to
           end_turn.
-        evidence: apis/src/anthropic/messages_to_chat_completions/response.rs:123-126; apis/src/anthropic/messages_to_chat_completions/mod.rs:408-419; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:624-645; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1323-1365
+        evidence: apis/src/anthropic/messages_to_chat_completions/response.rs:123-126; apis/src/anthropic/messages_to_chat_completions/mod.rs:408-419; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:624-645; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1375-1417
       usage-accounting:
         status: translated-lossy
         note: >-
@@ -342,14 +343,14 @@ surfaces:
           on every chunk including the first), message_start reports 0
           because the pinned Anthropic schema requires non-nullable integer
           token counts.
-        evidence: apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:679-689; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:746-764; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1166-1172
+        evidence: apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:687-697; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:798-816; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1218-1224
       cache-accounting:
         status: translated-lossy
         note: >-
           cache_read_input_tokens maps correctly; cache_creation_input_tokens
           is hardcoded null because Chat Completions has no cache-write
           counter, so cache-write billing is invisible.
-        evidence: apis/src/anthropic/wire.rs:200-214; apis/src/anthropic/messages_to_chat_completions/response.rs:285-309; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1022-1042
+        evidence: apis/src/anthropic/wire.rs:200-214; apis/src/anthropic/messages_to_chat_completions/response.rs:285-309; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1074-1094
       reasoning-content:
         status: translated-lossy
         note: >-
@@ -362,7 +363,7 @@ surfaces:
           without requiring an opt-in. The finite path rejects
           non-string reasoning and non-null `refusal` fields with a 500. A non-null
           streaming `delta.refusal` emits a terminal Anthropic error.
-        evidence: apis/src/anthropic/messages_to_chat_completions/request.rs:991-995; apis/src/anthropic/messages_to_chat_completions/request.rs:1526-1548; apis/src/anthropic/messages_to_chat_completions/request.rs:1674-1702; apis/src/anthropic/messages_to_chat_completions/response.rs:110-121; apis/src/anthropic/messages_to_chat_completions/response.rs:186-209; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:806-830; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1160-1240
+        evidence: apis/src/anthropic/messages_to_chat_completions/request.rs:991-995; apis/src/anthropic/messages_to_chat_completions/request.rs:1526-1548; apis/src/anthropic/messages_to_chat_completions/request.rs:1674-1702; apis/src/anthropic/messages_to_chat_completions/response.rs:110-121; apis/src/anthropic/messages_to_chat_completions/response.rs:186-209; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:858-882; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1212-1292
       request-reasoning-cache-controls:
         status: rejected
         note: >-

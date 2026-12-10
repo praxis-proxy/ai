@@ -1127,3 +1127,12 @@ features:
     providers:
       synthetic:
         status: synthetic_only
+  - id: messages.error.upstream_midstream
+    scopes:
+      - messages_to_chat_completions
+    status: synthetic_only
+    scenarios:
+      - messages/upstream-error-midstream
+    providers:
+      synthetic:
+        status: synthetic_only

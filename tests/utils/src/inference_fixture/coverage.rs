@@ -1352,6 +1352,7 @@ mod tests {
                 vec!["messages_to_chat_completions"],
                 vec!["messages_to_chat_completions"],
                 vec!["openai_chat_completions_to_anthropic_messages"],
+                vec!["messages_to_chat_completions"],
             ]
         );
         assert_eq!(
@@ -1480,11 +1481,12 @@ mod tests {
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
             ]
         );
-        assert_eq!(report.features_total, 119, "manifest feature inventory count");
-        assert_eq!(report.scenarios_total, 90, "manifest scenario inventory count");
-        assert_eq!(report.recordings_total, 95, "manifest recording inventory count");
+        assert_eq!(report.features_total, 120, "manifest feature inventory count");
+        assert_eq!(report.scenarios_total, 91, "manifest scenario inventory count");
+        assert_eq!(report.recordings_total, 96, "manifest recording inventory count");
         assert_eq!(
             scenarios.keys().collect::<Vec<_>>(),
             vec![
@@ -1521,6 +1523,7 @@ mod tests {
                 "messages/typed-server-tools",
                 "messages/unrepresentable-parameters",
                 "messages/upstream-error",
+                "messages/upstream-error-midstream",
                 "messages/upstream-error-stream",
                 "messages/upstream-error-unknown-type",
                 "openai_legacy/anthropic-json-sse-error",
@@ -1580,7 +1583,7 @@ mod tests {
                 "vertex/thought-usage",
             ]
         );
-        assert_eq!(manifest.features.len(), 119, "manifest must declare every feature");
+        assert_eq!(manifest.features.len(), 120, "manifest must declare every feature");
         assert_eq!(manifest.version, 1);
         assert_eq!(
             manifest
@@ -2113,6 +2116,10 @@ mod tests {
                     &"external_model.anthropic.request.multiple_choices".to_owned(),
                     &vec!["openai_legacy/anthropic-version-sampling".to_owned()]
                 ),
+                (
+                    &"messages.error.upstream_midstream".to_owned(),
+                    &vec!["messages/upstream-error-midstream".to_owned()]
+                ),
             ]
         );
         // Every feature is synthetic-only unless it is listed here by id, so
@@ -2333,6 +2340,19 @@ mod tests {
             BodyKind::Json,
             500,
             &[],
+        );
+        let upstream_error_midstream =
+            InferenceScenario::load(&root.join("scenarios/messages/upstream-error-midstream.yaml")).unwrap();
+        assert_scenario(
+            &upstream_error_midstream,
+            "messages/upstream-error-midstream",
+            "Streaming 200 SSE with partial content, then a terminal in-band upstream error and no message_stop.",
+            &["messages.error.upstream_midstream"],
+            "What is 2+2? Reply with just the number.",
+            true,
+            BodyKind::Sse,
+            200,
+            &["message_start", "content_block_start", "content_block_delta", "error"],
         );
 
         let native_nonstream =
