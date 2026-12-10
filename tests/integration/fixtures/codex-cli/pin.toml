@@ -57,7 +57,13 @@ digest = "d6367f4826ed608c424b0a308f3d6163527df63c22513d089b91863552f8bfeb"
 # double-quoted `version = "{v}"` would collide with the `cargo xtask
 # check-pins` text anchor that enforces a single `[codex].version` occurrence
 # for the automated weekly pin bump.
-reviewed_against_version = '0.172.0'
+#
+# Reviewed against 0.174.0: fetched codex-rs/core/assets/tools/apply_patch.lark
+# at tag rust-v0.174.0 (the grammar moved there from the src/tools/handlers path
+# above at some point after rust-v0.144.1) and confirmed it is still 578 bytes
+# with digest d6367f4826ed608c424b0a308f3d6163527df63c22513d089b91863552f8bfeb,
+# byte-identical to the vendored copy — no re-vendor needed.
+reviewed_against_version = '0.174.0'
 
 # Sanitized first Responses requests from the pinned client's shipped default
 # tool profile (config.toml sets only the model and test provider; no feature
