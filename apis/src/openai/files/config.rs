@@ -119,6 +119,9 @@ pub(crate) struct S3StoreConfig {
     /// the filter is built: a rotated secret file or an expired session token
     /// has no effect until the pipeline is rebuilt, so byte-store requests can
     /// fail until the configuration reloads or the proxy restarts.
+    // TEMPORARY: inline credentials stand in for cluster-level SigV4 signing,
+    // which core lacks. They become optional once it lands:
+    // https://github.com/praxis-proxy/praxis/issues/1786
     pub credentials: S3Credentials,
 }
 
