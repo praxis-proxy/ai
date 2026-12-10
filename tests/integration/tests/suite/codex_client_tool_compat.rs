@@ -469,27 +469,61 @@ async fn default_profile_first_request_restores_losslessly_streaming() {
         Some("text/event-stream"),
         "streaming response keeps the SSE content type"
     );
+    // Parse out the actual `response.output_item.done` finalizations and assert per
+    // item, rather than loose substring checks against the whole body — a
+    // `custom_tool_call`-typed placeholder legitimately opens the lifecycle at
+    // `output_item.added` before arguments arrive (see the malformed-streaming
+    // sibling test), and flat substrings could pass even if the two restored
+    // items' identities got cross-wired (e.g. tool_search's call_id attributed to
+    // apply_patch's item).
     let body = parse_body(&raw);
-    assert!(
-        body.contains(r#""type":"custom_tool_call""#),
-        "the streamed apply_patch call is restored to a custom_tool_call: {body}"
+    let events = sse_events(&body);
+    let done_items: Vec<&Value> = events
+        .iter()
+        .filter(|(name, _)| *name == "response.output_item.done")
+        .map(|(_, payload)| &payload["item"])
+        .collect();
+    assert_eq!(
+        done_items.len(),
+        2,
+        "both restored output items should finalize via output_item.done: {body}"
     );
-    assert!(
-        body.contains("Begin Patch"),
-        "the restored custom input carries the patch text: {body}"
+
+    let apply_patch_done = done_items
+        .iter()
+        .find(|item| item["call_id"] == "call_ap1")
+        .unwrap_or_else(|| panic!("apply_patch's output_item.done should be streamed: {body}"));
+    assert_eq!(
+        apply_patch_done["type"], "custom_tool_call",
+        "the finalized apply_patch call is restored to a custom_tool_call: {body}"
     );
-    assert!(
-        body.contains(r#""type":"tool_search_call""#),
-        "the streamed tool_search call is restored to a tool_search_call: {body}"
+    assert_eq!(
+        apply_patch_done["name"], "apply_patch",
+        "restored custom tool name: {body}"
     );
-    assert!(
-        body.contains(r#""execution":"client""#),
-        "the restored tool_search call is marked client-executed: {body}"
+    assert_eq!(
+        apply_patch_done["input"], VALID_PATCH,
+        "the exact patch bytes are restored on the finalized call: {body}"
     );
-    assert!(
-        body.contains(r#""query":"apply a patch""#),
-        "the restored tool_search arguments reach the client: {body}"
+
+    let tool_search_done = done_items
+        .iter()
+        .find(|item| item["call_id"] == "call_ts1")
+        .unwrap_or_else(|| panic!("tool_search's output_item.done should be streamed: {body}"));
+    assert_eq!(
+        tool_search_done["type"], "tool_search_call",
+        "the finalized tool_search call is restored to a tool_search_call: {body}"
     );
+    assert_eq!(
+        tool_search_done["execution"], "client",
+        "the finalized tool_search call is marked client-executed: {body}"
+    );
+    assert_eq!(
+        tool_search_done["arguments"],
+        json!({"query": "apply a patch"}),
+        "tool_search arguments parsed back to a structured object on the finalized call: {body}"
+    );
+
     assert!(
         !body.contains(r#""type":"function_call""#),
         "no lowered function_call may reach the client on the stream: {body}"
