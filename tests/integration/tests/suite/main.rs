@@ -43,6 +43,9 @@ mod anthropic_messages;
 mod body_contracts;
 mod claude_code;
 mod claude_code_vllm;
+#[cfg(feature = "openai-agentic-loop")]
+#[cfg(feature = "store-sqlite")]
+mod codex_client_tool_compat;
 // Reuses the `codex_http` spawn helpers, so it shares that module's gate.
 #[cfg(all(feature = "openai-agentic-loop", feature = "store"))]
 mod codex_default_profile_capture;
