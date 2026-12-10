@@ -11,19 +11,20 @@ Place it first in the inference step of an `iterative_request_router`, so it rew
 
 On the first round it validates `mcp_servers` and `mcp_toolset` tools, lists each server's tools, keeps the ones the toolset enables, and replaces the connector with plain custom tools named `{server}__{tool}`. Replayed `mcp_tool_use` / `mcp_tool_result` history becomes ordinary tool turns. When the model calls MCP tools, the filter runs them and loops; the final response carries `mcp_tool_use` / `mcp_tool_result` blocks for every call.
 
-A client server is matched to an operator connector by URL. Unmatched URLs are rejected unless `allow_client_servers` is set. With `stream: true`, model blocks stream as they arrive. Executed calls produce `mcp_tool_result` blocks and the client receives one message lifecycle with usage summed across inference rounds.
+A client server is matched to an operator connector by URL. Unmatched URLs are rejected unless `allow_client_servers` is set. A `broker_path` connector is matched by name instead: the `mcp_servers[].name` must equal the connector `id`, and the entry's `url` is neither matched nor dialed. With `stream: true`, model blocks stream as they arrive. Executed calls produce `mcp_tool_result` blocks and the client receives one message lifecycle with usage summed across inference rounds.
 
-`outbound_chain` (an inline chain or a top-level `filter_chains` name) runs around every MCP exchange; Praxis binds it to this filter instance and rejects a chain that buffers response bodies.
+`outbound_chain` (an inline chain or a top-level `filter_chains` name) runs around every MCP exchange; Praxis binds it to this filter instance. The transport stages and validates each destination first, except for a `broker_path` connector, whose destination the chain's `mcp` broker and `load_balancer` select. Praxis rejects a chain that buffers response bodies, and, when any connector sets `broker_path`, a chain that can neither select a destination nor answer locally. A filter with a `broker_path` connector accepts only `broker_path` connectors and keeps `allow_client_servers` off, and its calls fail when no `outbound_chain` is configured. The broker forwards an entry's `authorization_token` to every server behind it.
 
 ## Configuration
 
 | Field | Type | Required | Description |
 |-------|------|---------|-------------|
-| `connectors` | object[] | no | Operator-configured MCP servers. A client `mcp_servers` entry whose `url` equals a connector's `server_url` is executed through that connector, with operator identity and tool policy. |
+| `connectors` | object[] | no | Operator-configured MCP servers. A client `mcp_servers` entry is executed through a connector, with operator identity and tool policy, when its `url` equals the connector's `server_url`, or, for `broker_path` connectors, when its `name` equals the connector's `id`. A `broker_path` connector's requests never dial the entry's `url`. |
 | `connectors[].id` | string | yes | Connector identifier referenced in requests. |
-| `connectors[].server_url` | string | yes | MCP server URL for this connector. |
+| `connectors[].server_url` | string | no | MCP server URL for this connector. Required unless `broker_path` is set. |
+| `connectors[].broker_path` | string | no | Path of the `mcp` broker in the filter's `outbound_chain` that serves this connector, in place of `server_url`; the broker selects the MCP server. When one connector sets it, every connector must, and the filter must reject client-selected servers: `require_connector: true` for `openai_mcp_connector`, `allow_client_servers: false` (the default) for `anthropic_mcp_connector`, which then selects the connector by `mcp_servers[].name`. |
 | `connectors[].tool_policy` | `deny` \| `allow_all` \| `read_only` | no | Operator policy for tools from this connector. Defaults to `deny` and is enforced in protected mode: `allow_all` admits every tool, while `read_only` admits only tools the service affirmatively classifies as read-only. This classification does not itself prevent side effects; enforce write restrictions at the service or with scoped credentials. |
-| `allow_client_servers` | bool | no | Whether client `mcp_servers` URLs that match no connector may be dialed directly. Off by default: unmatched servers are rejected with a 400. |
+| `allow_client_servers` | bool | no | Whether client `mcp_servers` URLs that match no connector may be dialed directly. Off by default: unmatched servers are rejected with a 400. Must stay off when a connector sets `broker_path`. |
 | `tool_admission` | object | no | Operator metadata admission for MCP tools. |
 | `tool_admission.mode` | `advisory` \| `protected` | no | Admission mode (`advisory` default, or `protected`). |
 | `forward_headers` | string[] | no | Trusted request headers forwarded to configured connectors only. |

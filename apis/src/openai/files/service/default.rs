@@ -173,6 +173,9 @@ mod tests {
         FileUploadMetadata, UploadPurpose, store::object_store_adapter::ObjectStoreFileStore,
     };
 
+    /// Distinguish fixtures created in the same clock tick.
+    static NEXT_TABLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
     /// Per-tenant quota, far above anything the tests store.
     const LIMIT: u64 = 1_000_000;
 
@@ -197,9 +200,13 @@ mod tests {
 
         async fn with_max_file_bytes(max_file_bytes: u64) -> Self {
             let url = std::env::var("DATABASE_URL").expect("disposable test database");
-            let mut suffix = [0; 16];
-            crate::hash::random_bytes(&mut suffix).unwrap();
-            let table = format!("files_svc_{:032x}", u128::from_be_bytes(suffix));
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let sequence = NEXT_TABLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let pid = std::process::id();
+            let table = format!("files_svc_{pid:x}_{nanos:x}_{sequence:x}");
             let tls = PgTlsConfig {
                 ssl_mode: Some(SslMode::Disable),
                 ..PgTlsConfig::default()

@@ -54,13 +54,28 @@ jobs:
               'action_required', 'startup_failure', 'stale',
             ]);
 
+            const retryDelaysMs = [1000, 2000, 4000];
+            let socketRetries = 0;
             while (true) {
-              const checkRuns = await github.paginate(github.rest.checks.listForRef, {
-                owner,
-                repo,
-                ref: sha,
-                per_page: 100,
-              });
+              let checkRuns;
+              try {
+                checkRuns = await github.paginate(github.rest.checks.listForRef, {
+                  owner,
+                  repo,
+                  ref: sha,
+                  per_page: 100,
+                });
+                socketRetries = 0;
+              } catch (error) {
+                // Octokit wraps the fetch socket error as the request error's cause.
+                if (error.cause?.code !== 'UND_ERR_SOCKET' || socketRetries >= retryDelaysMs.length) {
+                  throw error;
+                }
+                const delayMs = retryDelaysMs[socketRetries++];
+                core.warning(`Checks API connection closed. Retrying in ${delayMs / 1000}s.`);
+                await new Promise(resolve => setTimeout(resolve, delayMs));
+                continue;
+              }
 
               // Only include GitHub Actions checks, excluding ourselves
               const filtered = checkRuns.filter(cr => {

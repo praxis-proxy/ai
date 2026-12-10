@@ -53,18 +53,8 @@ pub(crate) const RESPONSE_RAW_BYTES_KEY: &str = "anthropic_messages_to_chat_comp
 
 /// Per-request accumulator for a streaming request's non-2xx error round body.
 ///
-/// A streaming request whose round returns a non-2xx status must still be
-/// normalized to a single Anthropic error. The buffered path ratchets the
-/// response body mode to [`BodyMode::StreamBuffer`] in [`on_response`], but a
-/// streaming-composed IRR pipeline (for example the managed `anthropic_web_search`
-/// loop) ignores that per-request ratchet and delivers the error round as raw
-/// `BodyMode::Stream` chunks. Passing those chunks through and then transforming
-/// an empty body at end of stream would emit the raw upstream error followed by a
-/// second, generic Anthropic error — two concatenated JSON objects. Instead the
-/// filter accumulates the raw bytes here, suppresses passthrough, and transforms
-/// the whole body exactly once at end of stream.
-///
-/// [`on_response`]: AnthropicMessagesToChatCompletionsFilter::on_response
+/// A managed streaming round keeps raw chunk delivery so the translator can
+/// emit a single JSON error even when the upstream error exceeds its limit.
 #[derive(Default)]
 struct StreamingErrorBuffer {
     /// Raw upstream error bytes accumulated so far.
@@ -239,12 +229,13 @@ impl AnthropicMessagesToChatCompletionsFilter {
         if let Some(chunk) = body.take() {
             let buffer = ctx.extensions.get_or_insert_with(StreamingErrorBuffer::default);
             if !buffer.overflowed {
-                buffer.buf.extend_from_slice(&chunk);
-                if buffer.buf.len() > self.config.max_body_bytes {
+                if chunk.len() > self.config.max_body_bytes.saturating_sub(buffer.buf.len()) {
                     // Free the accumulated bytes and defer the JSON error to end of
                     // stream; further chunks stay suppressed via `body.take()`.
                     buffer.overflowed = true;
                     buffer.buf = Vec::new();
+                } else {
+                    buffer.buf.extend_from_slice(&chunk);
                 }
             }
         }
@@ -253,22 +244,21 @@ impl AnthropicMessagesToChatCompletionsFilter {
             return FilterAction::Continue;
         }
 
-        let request_id = ctx.filter_metadata.get(RESPONSE_REQUEST_ID_KEY).map(str::to_owned);
+        let request_id = ctx.filter_metadata.get(RESPONSE_REQUEST_ID_KEY);
         let buffer = ctx.extensions.remove::<StreamingErrorBuffer>().unwrap_or_default();
         if buffer.overflowed {
             *body = Some(Bytes::from(wire::error_body(
                 wire::ErrorType::Api,
                 "Upstream error response exceeds a size limit set by the platform administrator. Ask your platform administrator to check the backend error size and increase the translation response size limit if needed.",
-                request_id.as_deref(),
+                request_id,
             )));
             return FilterAction::Continue;
         }
 
-        let status = error_status(ctx);
         *body = Some(Bytes::from(response::transform_error_response(
             &buffer.buf,
-            status,
-            request_id.as_deref(),
+            error_status(ctx),
+            request_id,
         )));
         FilterAction::Continue
     }
@@ -319,9 +309,14 @@ impl HttpFilter for AnthropicMessagesToChatCompletionsFilter {
             ctx.record_ai_metadata(RESPONSE_REQUEST_ID_KEY, request_id);
         }
 
-        ctx.set_response_body_mode(BodyMode::StreamBuffer {
-            max_bytes: Some(self.config.max_body_bytes),
-        });
+        // A managed streaming error needs the translator's JSON overflow response.
+        // Core buffering would terminate the stream before the translator sees the oversized chunk.
+        if transform != RESPONSE_TRANSFORM_ERROR || ctx.subrequest_response_mode() != SubRequestResponseMode::Streaming
+        {
+            ctx.set_response_body_mode(BodyMode::StreamBuffer {
+                max_bytes: Some(self.config.max_body_bytes),
+            });
+        }
         prepare_transformed_response_headers(ctx);
 
         Ok(FilterAction::Continue)
@@ -398,18 +393,11 @@ impl HttpFilter for AnthropicMessagesToChatCompletionsFilter {
             _ => return Ok(FilterAction::Continue),
         };
 
-        // Accumulate manually only when the error round is physically delivered as
-        // raw `Stream` chunks. That happens under a managed streaming IRR (for
-        // example the `anthropic_web_search` loop), which selects
-        // `SubRequestResponseMode::Streaming` and ignores this filter's per-request
-        // `StreamBuffer` ratchet. Gating on the client's `stream` flag alone would
-        // be wrong: a standalone streaming request keeps the ratchet, so the
-        // framework already buffers the round and re-presents the complete body at
-        // end of stream. Accumulating in that case appends the framework's frozen
-        // full body on top of the mid-stream chunks — a doubled, unparseable body
-        // that degrades to a generic fallback error. There the buffered path below
-        // transforms the framework's body exactly once.
-        if transform_error && ctx.subrequest_response_mode() == SubRequestResponseMode::Streaming {
+        // If another filter requested buffering, Core supplies the full body at EOF.
+        if transform_error
+            && ctx.subrequest_response_mode() == SubRequestResponseMode::Streaming
+            && !matches!(ctx.response_body_mode, BodyMode::StreamBuffer { .. })
+        {
             return Ok(self.accumulate_streaming_error_body(ctx, body, end_of_stream));
         }
 
@@ -860,11 +848,6 @@ mod tests {
 
     #[tokio::test]
     async fn streaming_error_round_accumulates_chunks_into_single_error() {
-        // A streaming-composed pipeline (for example the managed web-search IRR
-        // loop) ignores the per-request `StreamBuffer` ratchet and delivers a
-        // non-2xx round as raw `Stream` chunks. The filter must suppress those raw
-        // chunks and emit exactly one transformed Anthropic error at end of stream,
-        // never the raw body followed by a second empty-input transform.
         let yaml: serde_yaml::Value = serde_yaml::from_str("{}").unwrap();
         let filter = AnthropicMessagesToChatCompletionsFilter::from_config(&yaml).unwrap();
         let request = make_request(Method::POST, "/v1/messages");
@@ -877,6 +860,7 @@ mod tests {
         // round arrives as raw `Stream` chunks that this filter must accumulate.
         ctx.set_subrequest_response_mode(SubRequestResponseMode::Streaming);
         drop(filter.on_response(&mut ctx).await.unwrap());
+        assert_eq!(ctx.response_body_mode, BodyMode::Stream);
         // The IRR clears the response header before the streaming body phase.
         ctx.response_header = None;
 
@@ -910,52 +894,48 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn standalone_streaming_error_streambuffer_delivery_yields_single_error() {
-        // A standalone streaming request (no managed IRR) keeps the response body
-        // in `StreamBuffer` mode via the `on_response` ratchet, so the framework
-        // presents each raw chunk mid-stream AND re-presents the frozen full body
-        // at end of stream. `subrequest_response_mode` stays `Buffered` (the
-        // default), so this filter must NOT accumulate the chunks itself: doing so
-        // would append the body twice and corrupt the JSON. It transforms the
-        // framework's buffered body exactly once.
-        let yaml: serde_yaml::Value = serde_yaml::from_str("{}").unwrap();
-        let filter = AnthropicMessagesToChatCompletionsFilter::from_config(&yaml).unwrap();
-        let request = make_request(Method::POST, "/v1/messages");
-        let mut ctx = make_filter_context(&request);
-        assert_eq!(
-            ctx.subrequest_response_mode(),
-            SubRequestResponseMode::Buffered,
-            "a standalone request has no managed IRR, so the transport is buffered"
-        );
-        let mut response = make_response();
-        response.status = StatusCode::TOO_MANY_REQUESTS;
-        ctx.response_header = Some(&mut response);
-        ctx.record_ai_metadata("anthropic_messages_to_chat_completions.streaming", "true");
-        drop(filter.on_response(&mut ctx).await.unwrap());
-        ctx.response_header = None;
+    async fn streambuffer_delivery_yields_single_error() {
+        for transport in [SubRequestResponseMode::Buffered, SubRequestResponseMode::Streaming] {
+            let yaml: serde_yaml::Value = serde_yaml::from_str("{}").unwrap();
+            let filter = AnthropicMessagesToChatCompletionsFilter::from_config(&yaml).unwrap();
+            let request = make_request(Method::POST, "/v1/messages");
+            let mut ctx = make_filter_context(&request);
+            ctx.set_subrequest_response_mode(transport);
+            if transport == SubRequestResponseMode::Streaming {
+                // Another filter on this subrequest requested buffered delivery.
+                ctx.set_response_body_mode(BodyMode::StreamBuffer { max_bytes: Some(4096) });
+            }
+            let mut response = make_response();
+            response.status = StatusCode::TOO_MANY_REQUESTS;
+            ctx.response_header = Some(&mut response);
+            ctx.record_ai_metadata("anthropic_messages_to_chat_completions.streaming", "true");
+            drop(filter.on_response(&mut ctx).await.unwrap());
+            assert!(matches!(ctx.response_body_mode, BodyMode::StreamBuffer { .. }));
+            ctx.response_header = None;
 
-        // `StreamBuffer` delivery: the raw upstream error is presented split across
-        // two mid-stream chunks, then the complete frozen buffer is re-presented at
-        // end of stream — exactly as praxis `StreamBuffer` mode drives the hook.
-        let raw = br#"{"error":{"message":"rate limited: retry in 60 seconds","type":"rate_limit_error"}}"#;
-        let (head, tail) = raw.split_at(30);
-        let mut first = Some(Bytes::copy_from_slice(head));
-        drop(filter.on_response_body(&mut ctx, &mut first, false).unwrap());
-        let mut second = Some(Bytes::copy_from_slice(tail));
-        drop(filter.on_response_body(&mut ctx, &mut second, false).unwrap());
-        let mut terminal = Some(Bytes::copy_from_slice(raw));
-        drop(filter.on_response_body(&mut ctx, &mut terminal, true).unwrap());
+            // `StreamBuffer` delivery: the raw upstream error is presented split across
+            // two mid-stream chunks, then the complete frozen buffer is re-presented at
+            // end of stream — exactly as praxis `StreamBuffer` mode drives the hook.
+            let raw = br#"{"error":{"message":"rate limited: retry in 60 seconds","type":"rate_limit_error"}}"#;
+            let (head, tail) = raw.split_at(30);
+            let mut first = Some(Bytes::copy_from_slice(head));
+            drop(filter.on_response_body(&mut ctx, &mut first, false).unwrap());
+            let mut second = Some(Bytes::copy_from_slice(tail));
+            drop(filter.on_response_body(&mut ctx, &mut second, false).unwrap());
+            let mut terminal = Some(Bytes::copy_from_slice(raw));
+            drop(filter.on_response_body(&mut ctx, &mut terminal, true).unwrap());
 
-        let bytes = terminal.unwrap();
-        // A clean parse proves the body was not appended twice: a doubled body is
-        // invalid JSON and falls back to a generic "upstream request failed".
-        let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(parsed["type"], "error");
-        assert_eq!(parsed["error"]["type"], "rate_limit_error");
-        assert_eq!(
-            parsed["error"]["message"], "rate limited: retry in 60 seconds",
-            "the real upstream message survives; the body is transformed once, not doubled"
-        );
+            let bytes = terminal.unwrap();
+            // A clean parse proves the body was not appended twice: a doubled body is
+            // invalid JSON and falls back to a generic "upstream request failed".
+            let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(parsed["type"], "error");
+            assert_eq!(parsed["error"]["type"], "rate_limit_error");
+            assert_eq!(
+                parsed["error"]["message"], "rate limited: retry in 60 seconds",
+                "the real upstream message survives; the body is transformed once, not doubled"
+            );
+        }
     }
 
     #[tokio::test]

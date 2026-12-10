@@ -82,6 +82,10 @@ const NON_REQUEST_MUTATORS: &[(&str, &str)] = &[
         "serves a local resource API rather than forwarding a mutated request",
     ),
     (
+        "model_catalog",
+        "serves a local Models API; does not rewrite the forwarded request body",
+    ),
+    (
         "openai_responses_compact",
         "serves a local compaction API; does not rewrite the forwarded request body",
     ),

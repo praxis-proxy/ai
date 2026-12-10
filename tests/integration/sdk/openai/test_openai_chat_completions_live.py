@@ -155,6 +155,16 @@ def test_responses_reports_text_and_usage(client):
     assert response.usage.output_tokens > 0
 
 
+def test_responses_unknown_model_returns_sdk_error(client):
+    missing = "praxis-qualification-nonexistent-model"
+    with pytest.raises(NotFoundError) as caught:
+        client.responses.create(model=missing, input="Hello.", store=False)
+    backend = os.getenv("PRAXIS_LIVE_RESPONSES_BACKEND", "responses")
+    expected_code = {"responses": "model_not_found", "chat-completions": "invalid_prompt"}[backend]
+    assert caught.value.code == expected_code
+    assert missing in caught.value.message
+
+
 def test_responses_stream_reports_text_and_completion(client):
     with client.responses.create(
         model=MODEL, input="Reply with OK.", max_output_tokens=32,

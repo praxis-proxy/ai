@@ -336,10 +336,19 @@ class _ChunkedResponsesBackend(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):  # noqa: N802 - BaseHTTPRequestHandler API
         content_length = int(self.headers.get("Content-Length", "0"))
-        self.rfile.read(content_length)
+        request = json.loads(self.rfile.read(content_length) or b"{}")
+        response_body = self.response_body
+        if self.path == "/v1/responses/resp_sdk_chunked/cancel":
+            response_body = json.dumps(
+                dict(json.loads(response_body), status="cancelled", background=True)
+            ).encode()
+        elif request.get("background"):
+            response_body = json.dumps(
+                dict(json.loads(response_body), status="queued", background=True)
+            ).encode()
 
-        split_at = len(self.response_body) // 2
-        chunks = (self.response_body[:split_at], self.response_body[split_at:])
+        split_at = len(response_body) // 2
+        chunks = (response_body[:split_at], response_body[split_at:])
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Transfer-Encoding", "chunked")
@@ -561,7 +570,10 @@ def _write_chunked_response_config(port: int, backend_port: int, db_path: str) -
                     {
                         "filter": "router",
                         "routes": [
-                            {"path": "/v1/responses", "cluster": "responses-backend"}
+                            {
+                                "path_prefix": "/v1/responses",
+                                "cluster": "responses-backend",
+                            }
                         ],
                     },
                     {
@@ -1228,6 +1240,18 @@ def chunked_response_store():
             backend_thread.join(timeout=5)
 
 
+def test_provider_owned_cancel_reaches_backend(chunked_response_store):
+    client, _, _ = chunked_response_store
+    response = client.responses.create(
+        model="gpt-4.1", input="hello", background=True, store=True
+    )
+    assert response.status == "queued"
+
+    cancelled = client.responses.cancel(response.id)
+    assert cancelled.id == response.id
+    assert cancelled.status == "cancelled"
+
+
 @pytest.fixture
 def chunked_response_client(chunked_response_store):
     """Return the SDK client from the composed response-store fixture."""
@@ -1632,6 +1656,97 @@ class TestOpenAIConversations:
         )
 
         malformed_response_client.conversations.delete(conversation.id)
+
+    @staticmethod
+    def _set_stored_status(db_path, table, response_id, status):
+        """Overwrite the stored response object's status directly in SQLite.
+
+        Marks the record as a background response, which the OpenAI cancel
+        contract requires, alongside the requested status.
+        """
+        database = sqlite3.connect(db_path)
+        try:
+            row = database.execute(
+                f'SELECT response_object FROM "{table}" WHERE id = ?',
+                (response_id,),
+            ).fetchone()
+            assert row is not None, "the created response must be persisted"
+            stored = json.loads(row[0])
+            stored["background"] = True
+            stored["status"] = status
+            stored["_praxis_provenance"] = "gateway_managed"
+            database.execute(
+                f'UPDATE "{table}" SET response_object = ? WHERE id = ?',
+                (json.dumps(stored, separators=(",", ":")), response_id),
+            )
+            database.commit()
+        finally:
+            database.close()
+
+    @pytest.mark.skipif(
+        DATABASE_URL.startswith("postgres"),
+        reason="queued-status seeding rewrites the SQLite row directly",
+    )
+    def test_response_cancel_transitions_queued_to_cancelled(
+        self, chunked_response_store
+    ):
+        """Cancelling a queued response atomically transitions it."""
+        client, db_path, table = chunked_response_store
+        response = client.responses.create(model="gpt-4.1", input="Hello")
+        self._set_stored_status(db_path, table, response.id, "queued")
+
+        cancelled = client.responses.cancel(response.id)
+
+        assert cancelled.id == response.id
+        assert cancelled.status == "cancelled", (
+            "cancel must return the response object with status cancelled"
+        )
+        retrieved = client.responses.retrieve(response.id)
+        assert retrieved.status == "cancelled", (
+            "polling must observe the cancelled status"
+        )
+
+    @pytest.mark.skipif(
+        DATABASE_URL.startswith("postgres"),
+        reason="queued-status seeding rewrites the SQLite row directly",
+    )
+    def test_response_cancel_is_idempotent(self, chunked_response_store):
+        """Repeated cancellation returns the stored response unchanged."""
+        client, db_path, table = chunked_response_store
+        response = client.responses.create(model="gpt-4.1", input="Hello")
+        self._set_stored_status(db_path, table, response.id, "queued")
+
+        first = client.responses.cancel(response.id)
+        second = client.responses.cancel(response.id)
+
+        assert first.status == "cancelled"
+        assert second.status == "cancelled", (
+            "a second cancel must return the stored response, not an error"
+        )
+
+    def test_response_cancel_completed_returns_400(self, chunked_response_store):
+        """A terminal response can no longer be cancelled."""
+        client, _, _ = chunked_response_store
+        response = client.responses.create(model="gpt-4.1", input="Hello")
+        assert response.status == "completed"
+
+        with pytest.raises(BadRequestError) as exc_info:
+            client.responses.cancel(response.id)
+
+        assert exc_info.value.status_code == 400
+        message = exc_info.value.response.json()["error"]["message"]
+        assert "Cannot cancel a response with status of 'completed'" in message
+        retrieved = client.responses.retrieve(response.id)
+        assert retrieved.status == "completed", (
+            "a rejected cancel must not modify the stored response"
+        )
+
+    def test_response_cancel_unknown_id_returns_404(self, chunked_response_client):
+        """Cancelling a missing response is indistinguishable from no access."""
+        with pytest.raises(NotFoundError) as exc_info:
+            chunked_response_client.responses.cancel("resp_cancel_missing")
+
+        assert exc_info.value.status_code == 404
 
     def test_conversation_create_no_metadata(self, openai_client):
         conversation = openai_client.conversations.create()
@@ -3609,6 +3724,88 @@ def test_linked_output_after_a_later_call_block_stays_with_its_call(conversation
         assert input_items[1].get("call_id") is None, "the orphan item must pass through without a call_id"
         assert input_items[3]["call_id"] == "call_first", "the first linked output must keep its call_id"
         assert input_items[4]["call_id"] == "call_second", "the second linked output must keep its call_id"
+
+
+def test_large_parallel_tool_call_history_translates_in_order(conversation_backend):
+    """A 1000-call parallel tool history must translate with every answer adjacent.
+
+    The calls are stored as one block of k adjacent function_call items and
+    the answers in reverse call order, so the translated lane must batch the
+    calls into a single assistant message and reorder all k tool answers
+    directly behind it in tool_calls order. This canonical parallel shape is
+    the worst case for the per-answer scan that used to run per translated
+    request, so it also covers the linear answer-pull planning end to end.
+    The native lane verifies passthrough only.
+    """
+    client, captured, _, translated = conversation_backend
+    k = 1000
+    # conversations.items.create accepts at most 20 items per request.
+    chunk = 20
+    call_items = [
+        {
+            "type": "function_call",
+            "call_id": f"call_{i}",
+            "name": "lookup",
+            "arguments": "{}",
+        }
+        for i in range(k)
+    ]
+    output_items = [
+        {
+            "type": "function_call_output",
+            "call_id": f"call_{i}",
+            "output": f"result_{i}",
+        }
+        for i in reversed(range(k))
+    ]
+    conversation = client.conversations.create()
+    for start in range(0, k, chunk):
+        client.conversations.items.create(
+            conversation.id, items=call_items[start:start + chunk]
+        )
+    for start in range(0, k, chunk):
+        client.conversations.items.create(
+            conversation.id, items=output_items[start:start + chunk]
+        )
+
+    response = client.responses.create(
+        model="test-model", conversation=conversation.id, input="final turn"
+    )
+    assert response.status == "completed", "a large tool history must not fail either lane"
+    assert len(captured) == 1, "the turn must reach the backend exactly once"
+    path, body = captured[0]
+    if translated:
+        assert path == "/v1/chat/completions", "translated lane must forward Chat Completions"
+        messages = body["messages"]
+        block_index = next(
+            i
+            for i, m in enumerate(messages)
+            if m.get("role") == "assistant" and m.get("tool_calls")
+        )
+        tool_calls = messages[block_index]["tool_calls"]
+        assert len(tool_calls) == k, "adjacent calls must batch into one assistant message"
+        assert [call["id"] for call in tool_calls] == [
+            f"call_{i}" for i in range(k)
+        ], "tool_calls must keep call order"
+        trailing = messages[block_index + 1 : block_index + 1 + k]
+        assert all(m.get("role") == "tool" for m in trailing), (
+            "nothing may sit between the block and its answers"
+        )
+        assert [m["tool_call_id"] for m in trailing] == [
+            f"call_{i}" for i in range(k)
+        ], "every answer must sit adjacent to its block in call order"
+        assert messages[block_index + 1 + k]["content"] == "final turn", (
+            "the turn input follows the repaired history"
+        )
+    else:
+        assert path == "/v1/responses", "native lane must forward Responses"
+        calls = [i for i in body["input"] if i.get("type") == "function_call"]
+        outputs = [
+            i for i in body["input"] if i.get("type") == "function_call_output"
+        ]
+        assert len(calls) == k and len(outputs) == k, (
+            "native passthrough must retain every stored item"
+        )
 
 
 def test_structured_mcp_failure_append_back(conversation_backend):

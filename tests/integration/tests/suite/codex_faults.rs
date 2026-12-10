@@ -289,7 +289,7 @@ async fn pinned_codex_interrupted_turn_exits_promptly_without_metering() {
     let SpawnedCodex {
         child,
         codex_home: _home,
-    } = spawn_codex(&codex_bin, codex_options(&base_url, workspace.path()));
+    } = spawn_codex(&codex_bin, codex_options(&base_url, workspace.path()), None);
     assert_eq!(
         fixture.drain_requests().await,
         1,
@@ -675,6 +675,7 @@ fn codex_options<'a>(base_url: &'a str, working_dir: &'a std::path::Path) -> Cod
         reasoning_effort: None,
         tolerate_timeout: false,
         compaction_limits: None,
+        mcp_servers: &[],
     }
 }
 

@@ -896,6 +896,7 @@ fn non_2xx_response_open_mode_skips_compaction() {
         status: 503,
         version: http::Version::HTTP_11,
         headers: http::HeaderMap::new(),
+        trailers: None,
         body: Bytes::from_static(b"service unavailable"),
     };
     let result = filter.handle_subrequest_result(Ok(resp));
@@ -910,6 +911,7 @@ fn non_2xx_response_closed_mode_rejects_request() {
         status: 429,
         version: http::Version::HTTP_11,
         headers: http::HeaderMap::new(),
+        trailers: None,
         body: Bytes::from_static(b"rate limited"),
     };
     let result = filter.handle_subrequest_result(Ok(resp));

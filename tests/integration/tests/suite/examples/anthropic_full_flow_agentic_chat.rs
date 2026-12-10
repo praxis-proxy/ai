@@ -442,13 +442,6 @@ fn web_search_loop_translates_chat_completions_round_trip() {
 fn streaming_non2xx_round_yields_single_anthropic_error() {
     // Regression: a streaming request whose first model round returns a non-2xx
     // JSON error must reach the client as exactly one Anthropic error object.
-    //
-    // The buffered translator ratchets the response body mode to `StreamBuffer`,
-    // but this streaming-composed IRR pipeline ignores that per-request ratchet
-    // and delivers the error round as raw `Stream` chunks. Before the fix the raw
-    // upstream error streamed through and a second, empty-input transform was
-    // appended -- two concatenated JSON objects, invalid for the client. The
-    // translator now accumulates the error round and transforms it once.
     let model = StatefulCapturingBackend::new(vec![(
         429,
         json!({"error": {"message": "rate limited", "type": "rate_limit_error", "code": "rate_limit_exceeded"}})
