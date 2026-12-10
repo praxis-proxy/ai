@@ -6,10 +6,10 @@
 //! buffered and streaming mode, and fails closed on unsupported or malformed backend
 //! output.
 //!
-//! Task 3 captured two sanitized Codex 0.172.0 first-turn requests directly off the
-//! wire: `fixtures/codex-cli/default-profile-first-request.json` and
-//! `default-profile-mcp-first-request.json`. Of the tools Codex actually declares in
-//! those captures, exactly two are the "rich" client-owned shapes
+//! `codex_default_profile_capture` captured two sanitized Codex 0.172.0 first-turn
+//! requests directly off the wire: `fixtures/codex-cli/default-profile-first-request.json`
+//! and `default-profile-mcp-first-request.json`. Of the tools Codex actually declares
+//! in those captures, exactly two are the "rich" client-owned shapes
 //! `openai_client_tool_compat` lowers and restores — the `custom` `apply_patch` tool
 //! and the client-executed `tool_search` tool — identically in both fixtures. Every
 //! other declared tool (`exec_command`, `write_stdin`, `request_user_input`,
@@ -20,6 +20,18 @@
 //! `namespace`-type tool and no rich `shell`-type tool in Codex's real default
 //! profile; that coverage lives in `openai_client_tool_compat/tests.rs`'s synthetic
 //! unit tests, not here.
+//!
+//! The MCP fixture's configured `weather` server does not change this: Codex 0.172.0
+//! *defers* that server's `get_weather` tool rather than declaring it up front — the
+//! request's `tools` array never contains it, and the only trace is a developer-message
+//! line listing `mcp__weather` under "Deferred tool namespaces". The real MCP tool only
+//! reaches the model on a later turn, once a client-executed `tool_search` call returns
+//! a `tool_search_output` that `openai_client_tool_compat` hoists into a namespace
+//! (`collect_discovered_tools`/`tool_search_output_is_hoistable`/`merge_discovered_tools`
+//! in `openai_client_tool_compat/mod.rs`). Neither fixture's first request exercises
+//! that hoist-and-restore path, so namespace-tool lowering/restoration is not covered
+//! here; it remains covered only by the synthetic unit tests in
+//! `openai_client_tool_compat/tests.rs`.
 //!
 //! These tests POST the captured fixture bodies through a pipeline built from the
 //! shipped example config, with a scripted backend standing in for the model. They
@@ -54,9 +66,9 @@ const VALID_PATCH: &str = "*** Begin Patch\n*** Add File: hello.txt\n+hello worl
 const MALFORMED_PATCH: &str = "this is not a patch";
 
 /// The exact buffered lossy-restore rejection text for a malformed `apply_patch`
-/// backend call (Task 1 names the client's declared tool, not the private lowered
-/// wire name — which happens to be the same string here, since a top-level custom
-/// tool's lowered name is its own declared name).
+/// backend call (the buffered rejection names the client's declared tool, not the
+/// private lowered wire name — which happens to be the same string here, since a
+/// top-level custom tool's lowered name is its own declared name).
 const LOSSY_RESTORE_MESSAGE: &str =
     "backend returned a custom_tool_call function call for tool 'apply_patch' that cannot be restored losslessly";
 
@@ -64,7 +76,7 @@ const LOSSY_RESTORE_MESSAGE: &str =
 // Fixture and config loading
 // -----------------------------------------------------------------------------
 
-/// Load a Task 3 Codex capture fixture as a mutable JSON value.
+/// Load a Codex capture fixture (see `codex_default_profile_capture`) as a mutable JSON value.
 fn load_fixture(name: &str) -> Value {
     let path = fixture_path(&format!("codex-cli/{name}"));
     let text = std::fs::read_to_string(&path).unwrap_or_else(|err| panic!("read fixture {}: {err}", path.display()));
@@ -271,9 +283,11 @@ async fn default_profile_first_request_restores_losslessly_buffered() {
 
 /// Codex's real MCP-profile first request restores the same way: `apply_patch` and
 /// `tool_search` restore identically, and the MCP-resource plain functions
-/// (`list_mcp_resources`, etc.) pass through unlowered alongside the others. This
-/// fixture's only structural difference from the non-MCP one is additional plain
-/// pass-through functions, not a different rich-tool shape.
+/// (`list_mcp_resources`, etc.) pass through unlowered alongside the others. The
+/// configured MCP server's own tool (`get_weather`) is deferred by Codex rather than
+/// declared in this first request (see the module doc), so this test does not
+/// exercise namespace-tool lowering/restoration — that remains covered only by the
+/// synthetic unit tests in `openai_client_tool_compat/tests.rs`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_profile_first_request_restores_losslessly() {
     assert_fixture_restores_losslessly_buffered(
@@ -522,6 +536,59 @@ async fn default_profile_first_request_restores_losslessly_streaming() {
         tool_search_done["arguments"],
         json!({"query": "apply a patch"}),
         "tool_search arguments parsed back to a structured object on the finalized call: {body}"
+    );
+
+    // The terminal `response.completed` snapshot must carry the same two restored
+    // items as the `output_item.done` events, not just omit the raw lowered shape —
+    // a snapshot that dropped or mistyped an item while merely avoiding the literal
+    // `function_call` substring would otherwise pass unnoticed.
+    let completed_response = events
+        .iter()
+        .find(|(name, _)| *name == "response.completed")
+        .map(|(_, payload)| &payload["response"])
+        .unwrap_or_else(|| panic!("a terminal response.completed event should be streamed: {body}"));
+    let completed_output = completed_response["output"]
+        .as_array()
+        .unwrap_or_else(|| panic!("response.completed should carry an output array: {body}"));
+    assert_eq!(
+        completed_output.len(),
+        2,
+        "both restored output items should appear in the terminal snapshot: {body}"
+    );
+
+    let apply_patch_completed = completed_output
+        .iter()
+        .find(|item| item["call_id"] == "call_ap1")
+        .unwrap_or_else(|| panic!("apply_patch should appear in the terminal snapshot: {body}"));
+    assert_eq!(
+        apply_patch_completed["type"], "custom_tool_call",
+        "the terminal snapshot restores apply_patch to a custom_tool_call: {body}"
+    );
+    assert_eq!(
+        apply_patch_completed["name"], "apply_patch",
+        "restored custom tool name in the terminal snapshot: {body}"
+    );
+    assert_eq!(
+        apply_patch_completed["input"], VALID_PATCH,
+        "the exact patch bytes are restored in the terminal snapshot: {body}"
+    );
+
+    let tool_search_completed = completed_output
+        .iter()
+        .find(|item| item["call_id"] == "call_ts1")
+        .unwrap_or_else(|| panic!("tool_search should appear in the terminal snapshot: {body}"));
+    assert_eq!(
+        tool_search_completed["type"], "tool_search_call",
+        "the terminal snapshot restores tool_search to a tool_search_call: {body}"
+    );
+    assert_eq!(
+        tool_search_completed["execution"], "client",
+        "the terminal snapshot marks tool_search as client-executed: {body}"
+    );
+    assert_eq!(
+        tool_search_completed["arguments"],
+        json!({"query": "apply a patch"}),
+        "tool_search arguments parsed back to a structured object in the terminal snapshot: {body}"
     );
 
     assert!(

@@ -27,12 +27,13 @@
 //!
 //! ## Provenance
 //!
-//! `apply_patch.lark` is vendored verbatim from `openai/codex@rust-v0.144.1`
-//! (`codex-rs/core/src/tools/handlers/apply_patch.lark`, Apache-2.0),
-//! sha256 `d6367f4826ed608c424b0a308f3d6163527df63c22513d089b91863552f8bfeb`.
-//! The Environment-ID variant is derived with the exact substitution Codex
-//! performs in `apply_patch_spec.rs`, so it is byte-identical to what a client
-//! that sets `include_environment_id` sends.
+//! `apply_patch.lark` is vendored verbatim from upstream `codex-rs/core/src/tools/handlers/apply_patch.lark`
+//! (Apache-2.0). See `[codex.apply_patch_grammar]` in
+//! `tests/integration/fixtures/codex-cli/pin.toml` for the exact source tag and sha256
+//! digest — that table is the single source of truth, enforced by the
+//! `apply_patch_grammar_digest_matches_pin_toml` test below. The Environment-ID variant
+//! is derived with the exact substitution Codex performs in `apply_patch_spec.rs`, so it
+//! is byte-identical to what a client that sets `include_environment_id` sends.
 
 use std::sync::LazyLock;
 
