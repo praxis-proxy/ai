@@ -43,9 +43,9 @@ pub(crate) mod mcp_core;
 #[cfg(feature = "mcp-client")]
 pub mod mcp_session {
     pub use crate::mcp_client::{
-        MAX_LISTING_RESPONSE_BYTES, MAX_PAGES, McpExchangeStage, McpInitializeError, McpListingError, McpListingLimits,
-        McpListingScope, McpSessionCallout, McpSessionClient, McpSessionError, McpSessionInit, McpStreamingRequested,
-        McpToolPage, paginate_tools,
+        DISCOVERY_FAILURES_META_KEY, MAX_LISTING_RESPONSE_BYTES, MAX_PAGES, McpExchangeStage, McpInitializeError,
+        McpListingError, McpListingLimits, McpListingScope, McpSessionCallout, McpSessionClient, McpSessionError,
+        McpSessionInit, McpStreamingRequested, McpToolPage, paginate_tools,
     };
 }
 pub mod model_field;

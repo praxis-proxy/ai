@@ -659,14 +659,9 @@ def test_item4a_invalid_bearer_rejected_at_gateway(stack, praxis, scripted_model
     _reset_backend(stack)
     before = len(_ingress_lines(stack))
     r = _responses(praxis, "userA", bad, [MCP_TOOL], stream=False)
-    # Praxis forwards the tampered bearer opaquely (no short-circuit): it reaches the
-    # gateway, Authorino rejects it, and discovery fails. The broker reports a
-    # failed backend discovery as an empty tool list, so no tool is offered or
-    # invoked.
-    assert r.status_code == 200, r.text
-    j = r.json()
-    assert _discovered_tools(j) == [], j
-    assert not any(o.get("type") == "mcp_call" for o in j.get("output") or []), j
+    # Authorino rejects the forwarded bearer and the broker reports a discovery error.
+    assert r.status_code == 502, r.text
+    assert "trusted-mcp" in r.text and "resolve" in r.text, r.text
     assert _ingress_since(stack, before, lambda ls: len(ls) > 0), \
         "the bad bearer must reach the gateway (no short-circuit)"
     assert _backend_count(stack, "get_forecast") == 0
