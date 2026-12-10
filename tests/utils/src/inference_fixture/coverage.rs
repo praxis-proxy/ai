@@ -1211,6 +1211,7 @@ mod tests {
         assert_eq!(
             manifest.scope,
             vec![
+                "model_selection",
                 "chat_completions_to_bedrock_converse",
                 "messages_to_chat_completions",
                 "messages_native_passthrough",
@@ -1232,6 +1233,7 @@ mod tests {
                 .map(|feature| feature.scopes.iter().map(String::as_str).collect::<Vec<_>>())
                 .collect::<Vec<_>>(),
             vec![
+                vec!["model_selection"],
                 vec!["chat_completions_to_bedrock_converse"],
                 vec!["chat_completions_to_bedrock_converse"],
                 vec!["chat_completions_to_bedrock_converse"],
@@ -1366,6 +1368,7 @@ mod tests {
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
                 CoverageStatus::LiveCovered,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
@@ -1483,9 +1486,9 @@ mod tests {
                 CoverageStatus::SyntheticOnly,
             ]
         );
-        assert_eq!(report.features_total, 118, "manifest feature inventory count");
-        assert_eq!(report.scenarios_total, 89, "manifest scenario inventory count");
-        assert_eq!(report.recordings_total, 94, "manifest recording inventory count");
+        assert_eq!(report.features_total, 119, "manifest feature inventory count");
+        assert_eq!(report.scenarios_total, 90, "manifest scenario inventory count");
+        assert_eq!(report.recordings_total, 95, "manifest recording inventory count");
         assert_eq!(
             scenarios.keys().collect::<Vec<_>>(),
             vec![
@@ -1574,6 +1577,7 @@ mod tests {
                 "responses/native-tool-call",
                 "responses/object-document-input",
                 "responses/responses-to-chat-completions-reasoning-agentic",
+                "routing/respect-client",
                 "vertex/anthropic-wire-translation",
                 "vertex/bounded-stream-limits",
                 "vertex/cached-usage",
@@ -1582,7 +1586,7 @@ mod tests {
                 "vertex/thought-usage",
             ]
         );
-        assert_eq!(manifest.features.len(), 118, "manifest must declare every feature");
+        assert_eq!(manifest.features.len(), 119, "manifest must declare every feature");
         assert_eq!(manifest.version, 1);
         assert_eq!(
             manifest
@@ -1591,6 +1595,10 @@ mod tests {
                 .map(|feature| (&feature.id, &feature.scenarios))
                 .collect::<Vec<_>>(),
             vec![
+                (
+                    &"model_selection.respect_client".to_owned(),
+                    &vec!["routing/respect-client".to_owned()]
+                ),
                 (
                     &"bedrock.converse.request.text".to_owned(),
                     &vec!["bedrock/basic-nonstream".to_owned()]
@@ -2221,6 +2229,9 @@ mod tests {
             let expected_reason = match feature.id.as_str() {
                 "responses.chat.web_search" => Some(
                     "Replay covers the private Chat tool shape. You.com optional result fields are covered by tests/integration/sdk/test_you_web_search.py through buffered and streaming OpenAI and Anthropic proxy loops; independent search callouts are outside the one-exchange replay model.",
+                ),
+                "model_selection.respect_client" => Some(
+                    "This replay covers stock respect-client behavior. Controlled HTTP tests verify respect-client forwarding of unrepresentable numeric extensions and auto-route token preservation with an injected selector; parsed JSON fixture comparisons cannot establish these properties.",
                 ),
                 "responses.native.request" => Some(
                     "Native request ordering also has controlled local Files API and SDK evidence; independent file callouts are outside the one-exchange replay model.",

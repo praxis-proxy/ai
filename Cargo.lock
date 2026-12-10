@@ -4215,6 +4215,7 @@ dependencies = [
  "jsonschema",
  "nix 0.32.0",
  "openssl",
+ "praxis-ai-filters",
  "praxis-ai-proxy",
  "praxis-proxy-core",
  "praxis-proxy-filter",

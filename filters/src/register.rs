@@ -24,9 +24,9 @@ use crate::TokenCeilingFilter;
 use crate::TokenRateLimitFilter;
 use crate::{
     A2aFilter, AiGuardrailsFilter, CredentialInjectFilter, ExternalMeteringFilter, IdentityHeaderGuardFilter,
-    InFlightRegistry, IntelligentRouteFilter, LlmisvcModelProviderResolverFilter, McpFilter, ModelToHeaderFilter,
-    ModelToProviderFilter, PromptEnrichFilter, ProviderRouteFilter, StreamUsageInjectFilter, TimeToFirstTokenFilter,
-    TokenCountFilter, TokenUsageHeadersFilter, TokenUsageMetricsFilter,
+    InFlightRegistry, IntelligentRouteFilter, LlmisvcModelProviderResolverFilter, McpFilter, ModelSelectionFilter,
+    ModelToHeaderFilter, ModelToProviderFilter, PromptEnrichFilter, ProviderRouteFilter, StreamUsageInjectFilter,
+    TimeToFirstTokenFilter, TokenCountFilter, TokenUsageHeadersFilter, TokenUsageMetricsFilter,
 };
 
 /// Register all in-tree AI HTTP filters into `registry`.
@@ -245,6 +245,10 @@ fn register_request_metadata_filters(registry: &mut FilterRegistry) {
 
 /// Register request-model extraction and provider-resolution filters.
 fn register_inference_filters(registry: &mut FilterRegistry) {
+    praxis_filter::register_filters!(
+        @register registry,
+        http "model_selection" => ModelSelectionFilter::from_config
+    );
     praxis_filter::register_filters!(
         @register registry,
         http "model_to_header" => ModelToHeaderFilter::from_config
