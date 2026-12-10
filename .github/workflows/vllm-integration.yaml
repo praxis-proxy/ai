@@ -550,22 +550,16 @@ jobs:
           tool-call-parser: ""
           reasoning-parser: ""
           max-model-len: "2048"
-          # vLLM on CPU reserves --gpu-memory-utilization of the host RAM for
-          # the worker: 0.5 of the runner's 15.61 GiB left 2.9 GiB of KV cache
-          # after the worker's 4.88 GiB of weights and compiled graph. 0.4
-          # reserves 6.2 GiB, so KV falls to ~1.4 GiB (still far more than two
-          # 2048-token requests need) and 1.6 GiB stays unreserved while the
-          # worker compiles. Below ~0.32 the reservation no longer covers the
-          # worker's own footprint and vLLM refuses to start.
+          # Retain the bounded CPU worker reservation; size KV explicitly below.
           gpu-memory-utilization: "0.4"
-          # The failing boot shows no Python traceback, so the worker either
-          # faulted or was killed. Faulthandler prints a traceback for the
-          # first case and keeps the second distinguishable from it.
-          env-args: -e PYTHONFAULTHANDLER=1
-          # No --enforce-eager here: the compiled kernels are what keep the
-          # Decisions test inside its 60s client timeout, and eager mode moved
-          # that cost into the first request.
-          extra-args: --revision c1899de289a04d12100db370d81485cdf75e47ca --dtype float32
+          # Triton 3.8.0 can emit AVX-512 on VMs that hide that CPU feature.
+          # Use its interpreter until https://github.com/triton-lang/triton-cpu/pull/350 ships in this image.
+          env-args: -e PYTHONFAULTHANDLER=1 -e TRITON_INTERPRET=1
+          # Bound cold CPU startup and KV allocation before proxy acceptance.
+          extra-args: >-
+            --revision c1899de289a04d12100db370d81485cdf75e47ca --dtype float32
+            --enforce-eager --kv-cache-memory-bytes 1073741824
+            --max-num-seqs 4 --max-num-batched-tokens 512
 
       - name: Wait for vLLM
         id: wait-vllm
@@ -590,8 +584,11 @@ jobs:
           reasoning-parser: ""
           max-model-len: "2048"
           gpu-memory-utilization: "0.4"
-          env-args: -e PYTHONFAULTHANDLER=1
-          extra-args: --revision c1899de289a04d12100db370d81485cdf75e47ca --dtype float32
+          env-args: -e PYTHONFAULTHANDLER=1 -e TRITON_INTERPRET=1
+          extra-args: >-
+            --revision c1899de289a04d12100db370d81485cdf75e47ca --dtype float32
+            --enforce-eager --kv-cache-memory-bytes 1073741824
+            --max-num-seqs 4 --max-num-batched-tokens 512
 
       - name: Wait for vLLM after the merge queue retry
         id: wait-vllm-retry
@@ -603,6 +600,14 @@ jobs:
         run: |
           echo "::error::vLLM never became ready; see the container logs above"
           exit 1
+
+      # Health/model discovery do not execute inference. Give the first real
+      # native inference its own startup budget, retaining 60s proxy deadlines.
+      - name: Warm up native Decisions inference
+        id: warmup-decisions
+        env:
+          PRAXIS_DECISIONS_URL: http://127.0.0.1:8000
+        run: uv run tests/integration/sdk/openai/test_openai_decisions_vllm.py --warmup
 
       - name: Start Praxis with the Decisions example
         run: |
@@ -628,7 +633,7 @@ jobs:
         run: uv run tests/integration/sdk/openai/test_openai_decisions_vllm.py -k test_system_one
 
       - name: Collect vLLM startup diagnostics
-        if: failure() && (steps.wait-vllm.outcome == 'failure' || steps.wait-vllm-retry.outcome == 'failure')
+        if: failure() && (steps.wait-vllm.outcome == 'failure' || steps.wait-vllm-retry.outcome == 'failure' || steps.warmup-decisions.outcome == 'failure')
         run: |
           docker inspect --format '{{json .State}}' vllm || true
           # The container exited with OOMKilled:false after its worker vanished,
@@ -1603,7 +1608,7 @@ jobs:
     env:
       CODEX_ARCHIVE: codex-x86_64-unknown-linux-musl.tar.gz
       CODEX_BIN: codex-x86_64-unknown-linux-musl
-      CODEX_VERSION: "0.172.0"
+      CODEX_VERSION: "0.174.0"
       CODEX_VLLM_BASE_IMAGE: ${{ needs.pins.outputs.codex_vllm_base_image }}
       CODEX_VLLM_BAKED_IMAGE: ${{ needs.pins.outputs.codex_vllm_baked_image }}
       CODEX_VLLM_FLAGS: ${{ needs.pins.outputs.codex_vllm_flags }}
@@ -3126,6 +3131,7 @@ jobs:
     outputs:
       label: ${{ steps.start.outputs.label }}
       ec2-instance-id: ${{ steps.start.outputs.ec2-instance-id }}
+      ec2-instance-region: ${{ steps.start.outputs.ec2-instance-region }}
       instance-type: ${{ steps.runner-config.outputs.instance-type }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -3183,16 +3189,8 @@ jobs:
         id: start
         uses: ./.github/actions/start-ec2-runner
         with:
-          aws-region: ${{ vars.AWS_REGION || 'us-east-2' }}
+          launch-config: ${{ vars.AWS_GPU_LAUNCH_CONFIG }}
           aws-role-arn: ${{ vars.AWS_ROLE_ARN }}
-          ami-id: ${{ vars.AWS_GPU_AMI_ID }}
-          subnet-id: ${{ vars.AWS_SUBNET_ID || vars.US_EAST_2A_SUBNET_ID }}
-          fallback-subnet-ids: >-
-            ${{ (inputs.scheduled_codex_candidate ||
-              (github.event_name == 'workflow_dispatch' &&
-                inputs.codex_model != '')) && vars.AWS_GPU_FALLBACK_SUBNET_IDS
-              || '' }}
-          security-group-id: ${{ vars.AWS_SECURITY_GROUP_ID || vars.US_EAST_2_SG_ID }}
           instance-type: ${{ steps.runner-config.outputs.instance-type }}
           github-token: ${{ secrets.PRAXIS_RUNNER_PAT }}
 
@@ -3639,7 +3637,7 @@ jobs:
       - name: Stop EC2 GPU runner
         uses: ./.github/actions/stop-ec2-runner
         with:
-          aws-region: ${{ vars.AWS_REGION || 'us-east-2' }}
+          aws-region: ${{ needs.gpu-start-runner.outputs.ec2-instance-region }}
           aws-role-arn: ${{ vars.AWS_ROLE_ARN }}
           github-token: ${{ secrets.PRAXIS_RUNNER_PAT }}
           label: ${{ needs.gpu-start-runner.outputs.label }}

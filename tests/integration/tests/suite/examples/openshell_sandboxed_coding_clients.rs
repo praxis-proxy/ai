@@ -1170,7 +1170,7 @@ fn sandboxed_container_config_binds_responses_listener_non_loopback() {
     let _pipeline = build_pipeline(&config);
 }
 
-/// Prove that pinned Codex 0.172.0 edits a file and runs its verifier inside a
+/// Prove that the pinned Codex CLI edits a file and runs its verifier inside a
 /// real NVIDIA OpenShell container through `openshell/sandboxed-coding-clients.yaml`.
 ///
 /// Gated by `PRAXIS_TEST_OPENSHELL_BIN` so plain `cargo test` stays green when

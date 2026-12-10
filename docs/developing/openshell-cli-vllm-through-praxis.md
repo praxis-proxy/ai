@@ -343,11 +343,11 @@ gateway, the provider's credential substitution, `openai_client_tool_compat`
 lowering and restoring the patch tool, the file edit, and the verifier output
 coming back. It says nothing about model quality.
 
-Build the image with the pinned Codex release, then run the test:
+Build the image with the pinned Codex release (from `tests/integration/fixtures/codex-cli/pin.toml`), then run the test:
 
 ```console
 podman build -f examples/openshell/Containerfile.harnesses -t localhost/praxis-harness:local \
-  --build-arg HARNESS_PACKAGES="@openai/codex@0.172.0" examples/openshell
+  --build-arg HARNESS_PACKAGES="@openai/codex@<pin>" examples/openshell
 
 PRAXIS_TEST_OPENSHELL_BIN="$(command -v openshell)" \
   cargo test -p praxis-tests-integration --features openai-agentic-loop,store-sqlite \

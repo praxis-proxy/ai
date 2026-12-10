@@ -675,6 +675,7 @@ fn codex_options<'a>(base_url: &'a str, working_dir: &'a std::path::Path) -> Cod
         reasoning_effort: None,
         tolerate_timeout: false,
         compaction_limits: None,
+        mcp_servers: &[],
     }
 }
 

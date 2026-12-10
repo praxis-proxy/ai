@@ -63,6 +63,9 @@ impl tracing::field::Visit for WarnMessageVisitor {
 // Config Parsing
 // =========================================================================
 
+/// Accept request-named servers.
+const DIRECT_SERVERS: &str = "require_connector: false\n";
+
 #[test]
 fn default_config_parses() {
     let yaml: serde_yaml::Value = serde_yaml::from_str("{}").unwrap();
@@ -99,19 +102,22 @@ fn config_accepts_scoped_connector_slots() {
 }
 
 #[test]
-fn require_connector_defaults_to_false_and_accepts_true() {
+fn require_connector_defaults_to_true_and_accepts_false() {
     let default: McpConnectorConfig = serde_yaml::from_str("{}").unwrap();
-    assert!(!default.require_connector, "require_connector must default to false");
+    assert!(
+        default.require_connector,
+        "request-named servers are rejected by default"
+    );
 
-    let enabled: McpConnectorConfig = serde_yaml::from_str("require_connector: true").unwrap();
-    assert!(enabled.require_connector, "require_connector must parse true");
+    let disabled: McpConnectorConfig = serde_yaml::from_str(DIRECT_SERVERS).unwrap();
+    assert!(!disabled.require_connector, "require_connector must parse false");
 }
 
 #[test]
 fn scoped_connector_context_without_require_connector_warns() {
     for yaml in ["user_credential: mcp_gateway", "authorization_assertion: mcp_gateway"] {
         let warnings = capture_warn_messages(|| {
-            let cfg: McpConnectorConfig = serde_yaml::from_str(yaml).unwrap();
+            let cfg: McpConnectorConfig = serde_yaml::from_str(&format!("{DIRECT_SERVERS}{yaml}")).unwrap();
             assert!(build_config(cfg).is_ok());
         });
         assert_eq!(warnings.len(), 1, "expected one warning for {yaml:?}: {warnings:?}");
@@ -162,7 +168,7 @@ async fn budgeted_mcp_resolve_requires_shared_budget_before_discovery() {
 #[tokio::test]
 async fn budgeted_eager_mcp_discovery_rewrites_tools_and_settles_reservation() {
     let (server_url, ct) = start_single_tool_mcp_server().await;
-    let filter = McpConnectorFilter::from_config_allow_private(&serde_yaml::Value::Null).unwrap();
+    let filter = McpConnectorFilter::from_config_allow_private(&serde_yaml::from_str(DIRECT_SERVERS).unwrap()).unwrap();
     let request = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut ctx = crate::test_utils::make_filter_context(&request);
     ctx.record_ai_metadata("openai_tool_parse.has_mcp", "true");
@@ -861,7 +867,7 @@ fn mcp_body(server_url: &str) -> serde_json::Value {
 /// without corrupting `request_body`.
 #[tokio::test]
 async fn cache_hit_populates_mcp_tool_map_on_existing_state() {
-    let filter = McpConnectorFilter::from_config(&serde_yaml::from_str("{}").unwrap()).unwrap();
+    let filter = McpConnectorFilter::from_config(&serde_yaml::from_str(DIRECT_SERVERS).unwrap()).unwrap();
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut ctx = crate::test_utils::make_filter_context(&req);
     ctx.record_ai_metadata("openai_tool_parse.has_mcp", "true");
@@ -896,8 +902,10 @@ async fn cache_hit_populates_mcp_tool_map_on_existing_state() {
 /// Uses the cache-hit path so resolution needs no live MCP server.
 #[tokio::test]
 async fn rewritten_body_over_limit_rejected_with_413() {
-    let filter =
-        McpConnectorFilter::from_config(&serde_yaml::from_str("max_rewritten_body_bytes: 10").unwrap()).unwrap();
+    let filter = McpConnectorFilter::from_config(
+        &serde_yaml::from_str(&format!("{DIRECT_SERVERS}max_rewritten_body_bytes: 10")).unwrap(),
+    )
+    .unwrap();
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut ctx = crate::test_utils::make_filter_context(&req);
     ctx.record_ai_metadata("openai_tool_parse.has_mcp", "true");
@@ -924,7 +932,7 @@ async fn rewritten_body_over_limit_rejected_with_413() {
 /// rewriting the `mcp` entry into a `function` tool.
 #[tokio::test]
 async fn rewritten_body_under_limit_committed() {
-    let filter = McpConnectorFilter::from_config(&serde_yaml::from_str("{}").unwrap()).unwrap();
+    let filter = McpConnectorFilter::from_config(&serde_yaml::from_str(DIRECT_SERVERS).unwrap()).unwrap();
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut ctx = crate::test_utils::make_filter_context(&req);
     ctx.record_ai_metadata("openai_tool_parse.has_mcp", "true");
@@ -1028,7 +1036,7 @@ async fn connector_id_entry_without_configured_connectors_rejected() {
 
 #[tokio::test]
 async fn missing_server_label_skips_resolution() {
-    let filter = McpConnectorFilter::from_config(&serde_yaml::from_str("{}").unwrap()).unwrap();
+    let filter = McpConnectorFilter::from_config(&serde_yaml::from_str(DIRECT_SERVERS).unwrap()).unwrap();
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut ctx = crate::test_utils::make_filter_context(&req);
     ctx.record_ai_metadata("openai_tool_parse.has_mcp", "true");
@@ -1048,7 +1056,7 @@ async fn missing_server_label_skips_resolution() {
 
 #[tokio::test]
 async fn defer_loading_true_skips_eager_resolution() {
-    let filter = McpConnectorFilter::from_config(&serde_yaml::from_str("{}").unwrap()).unwrap();
+    let filter = McpConnectorFilter::from_config(&serde_yaml::from_str(DIRECT_SERVERS).unwrap()).unwrap();
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut ctx = crate::test_utils::make_filter_context(&req);
     ctx.record_ai_metadata("openai_tool_parse.has_mcp", "true");
@@ -1999,7 +2007,7 @@ connectors:
 
 #[tokio::test]
 async fn deferred_entries_not_counted_against_max_servers() {
-    let yaml: serde_yaml::Value = serde_yaml::from_str("max_servers: 1").unwrap();
+    let yaml: serde_yaml::Value = serde_yaml::from_str(&format!("{DIRECT_SERVERS}max_servers: 1")).unwrap();
     let filter = McpConnectorFilter::from_config(&yaml).unwrap();
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut ctx = crate::test_utils::make_filter_context(&req);
@@ -3397,7 +3405,7 @@ fn duplicate_label_reports_offending_label() {
 
 #[tokio::test]
 async fn duplicate_label_entries_rejected_at_filter_level() {
-    let filter = McpConnectorFilter::from_config(&serde_yaml::from_str("{}").unwrap()).unwrap();
+    let filter = McpConnectorFilter::from_config(&serde_yaml::from_str(DIRECT_SERVERS).unwrap()).unwrap();
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut ctx = crate::test_utils::make_filter_context(&req);
     ctx.record_ai_metadata("openai_tool_parse.has_mcp", "true");
@@ -3433,7 +3441,8 @@ async fn duplicate_label_entries_rejected_at_filter_level() {
 
 /// Build a filter with a specific `max_rewritten_body_bytes` limit.
 fn filter_with_max_rewritten_body_bytes(limit: usize) -> Box<dyn HttpFilter> {
-    let yaml: serde_yaml::Value = serde_yaml::from_str(&format!("max_rewritten_body_bytes: {limit}")).unwrap();
+    let yaml: serde_yaml::Value =
+        serde_yaml::from_str(&format!("{DIRECT_SERVERS}max_rewritten_body_bytes: {limit}")).unwrap();
     McpConnectorFilter::from_config(&yaml).unwrap()
 }
 
@@ -4063,6 +4072,7 @@ async fn connector_entry_rejected_when_no_connectors_configured() {
 async fn connector_mutual_exclusivity_rejected_at_filter_level() {
     let yaml: serde_yaml::Value = serde_yaml::from_str(
         "
+require_connector: false
 connectors:
   - id: c1
     server_url: https://a.example.com/mcp
@@ -4996,7 +5006,7 @@ async fn start_single_tool_mcp_server() -> (String, tokio_util::sync::Cancellati
 async fn zero_permitted_tools_does_not_leak_credentials_to_backend() {
     let (server_url, ct) = start_single_tool_mcp_server().await;
 
-    let yaml: serde_yaml::Value = serde_yaml::from_str("{}").unwrap();
+    let yaml: serde_yaml::Value = serde_yaml::from_str(DIRECT_SERVERS).unwrap();
     let filter = McpConnectorFilter::from_config_allow_private(&yaml).unwrap();
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut ctx = crate::test_utils::make_filter_context(&req);
@@ -5046,7 +5056,7 @@ async fn streaming_list_failure_emits_conformant_mcp_failure_lifecycle() {
     let server_url = format!("http://{}/mcp", listener.local_addr().unwrap());
     drop(listener);
 
-    let yaml: serde_yaml::Value = serde_yaml::from_str("discovery_timeout_ms: 1000").unwrap();
+    let yaml: serde_yaml::Value = serde_yaml::from_str(&format!("{DIRECT_SERVERS}discovery_timeout_ms: 1000")).unwrap();
     let filter = McpConnectorFilter::from_config_allow_private(&yaml).unwrap();
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut ctx = crate::test_utils::make_filter_context(&req);
@@ -6121,7 +6131,7 @@ fn cached_weather_listing(server_url: &str) -> serde_json::Value {
 /// executed so `openai_stream_events` synthesizes its lifecycle.
 #[tokio::test]
 async fn cache_hit_seeds_mcp_list_tools_output_item() {
-    let filter = McpConnectorFilter::from_config(&serde_yaml::from_str("{}").unwrap()).unwrap();
+    let filter = McpConnectorFilter::from_config(&serde_yaml::from_str(DIRECT_SERVERS).unwrap()).unwrap();
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut ctx = crate::test_utils::make_filter_context(&req);
     ctx.record_ai_metadata("openai_tool_parse.has_mcp", "true");

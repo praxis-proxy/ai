@@ -31,7 +31,8 @@ fn load_mcp_streaming_config(proxy_port: u16, model_port: u16, db_url: &str) -> 
         proxy_port,
         &HashMap::from([("127.0.0.1:3001", model_port)]),
     ));
-    praxis_core::config::Config::from_yaml(&patched).expect("parse mcp-streaming config")
+    praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&patched))
+        .expect("parse mcp-streaming config")
 }
 
 /// Poll the mock's recorded requests until `pred` matches or the deadline
@@ -580,6 +581,7 @@ filter_chains:
       - filter: openai_tool_parse
       - filter: openai_mcp_connector
         discovery_timeout_ms: 5000
+        require_connector: false
         outbound_chain: mcp-egress
       - filter: openai_responses_proxy
       - filter: router
@@ -597,6 +599,9 @@ filter_chains:
   # Named chain: Praxis binds it and requests streamed replies itself.
   - name: mcp-egress
     filters:
+      - filter: policy
+        config_path: examples/configs/openai/responses/mcp-egress.ppe.yaml
+        body_access: read_only
       - filter: headers
         request_set:
           - name: X-MCP-Client
@@ -609,8 +614,8 @@ insecure_options:
         backend_port = model.port()
     );
 
-    let config =
-        praxis_core::config::Config::from_yaml(&yaml).expect("config with a named outbound chain should parse");
+    let config = praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml))
+        .expect("config with a named outbound chain should parse");
     let proxy = start_proxy(&config);
 
     // `initialize` answers on an SSE stream the server keeps open. A chain
@@ -733,7 +738,7 @@ insecure_options:
         free_port()
     );
 
-    let config = praxis_core::config::Config::from_yaml(&yaml)
+    let config = praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml))
         .expect("config parsing should succeed; bind-time validation happens at start_proxy");
     let registry = registry_with("test_response_stream_buffer", || {
         Box::new(praxis_test_utils::filters::ResponseStreamBufferFilter)

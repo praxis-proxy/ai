@@ -1,0 +1,55 @@
+# Policy for mcp-broker-human-approval.yaml: routes match the broker's tool
+# names. `ops_restart_service` waits for an out-of-band OIDC CIBA approval
+# from `oncall@example.com`; `ops_get_status` needs none. CIBA binds each
+# approval to the caller's subject, so callers authenticate with a JWT.
+plugins:
+  - name: caller-jwt
+    kind: identity/jwt
+    hooks: [identity.resolve]
+    mode: sequential
+    on_error: fail
+    config:
+      header: Authorization
+      trusted_issuers:
+        - issuer: "https://idp.example.com"
+          audiences: ["mcp-gateway"]
+          algorithms: ["RS256"]
+          decoding_key:
+            kind: pem_file
+            path: /etc/praxis/idp-public.pem
+      claim_mapper: standard
+
+  - name: oncall-approver
+    kind: elicitation/ciba
+    hooks: [elicit]
+    capabilities: [perform_http]
+    mode: sequential
+    on_error: fail
+    config:
+      backchannel_endpoint: "http://127.0.0.1:8090/ciba/auth"
+      token_endpoint: "http://127.0.0.1:8090/token"
+      insecure_http: true # local example identity provider only
+      client_id: praxis-gateway
+      client_secret_source:
+        kind: env_var
+        name: CIBA_CLIENT_SECRET
+      approver_claim: preferred_username
+      default_requested_expiry_seconds: 300
+      store:
+        kind: memory
+
+global:
+  authentication:
+    - caller-jwt
+
+routes:
+  - tool: ops_get_status
+    authorization:
+      pre_invocation: ["allow"]
+  - tool: ops_restart_service
+    authorization:
+      pre_invocation:
+        # `scope` is checked against the arguments of the call that redeems
+        # the approval: a sign-off admits a restart of at most 3 instances.
+        # It bounds the arguments; it does not pin them to the first call's.
+        - "require_approval(oncall-approver, from: oncall@example.com, scope: \"args.instances <= 3\", purpose: \"Restart a service\", timeout: 5m)"
