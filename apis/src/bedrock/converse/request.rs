@@ -28,12 +28,18 @@
 //! Fields outside the mapping are rejected with an error naming them rather
 //! than dropped. Per message, that allowlist is `role` and `content`, plus
 //! `tool_calls` on an assistant turn and `tool_call_id` on a tool turn; each
-//! `tool_calls[].type` must be `function`.
+//! `tool_calls[].type` must be `function`. An administrator can instead opt
+//! in to discarding unrepresentable per-message metadata (`name`, `refusal`,
+//! `annotations`, `audio`, and the deprecated `function_call`) with
+//! `allow_lossy_features: [message_metadata]`.
 
 use std::sync::LazyLock;
 
 use regex::Regex;
 use serde_json::{Map, Value};
+
+use super::config::BedrockConverseLossyFeature;
+use crate::lossy_translation::require_opt_in;
 
 /// Maximum Bedrock model ID length.
 const MAX_MODEL_ID_LEN: usize = 2048;
@@ -87,9 +93,15 @@ pub(crate) struct TransformResult {
 /// JSON, and return the translated bytes alongside the model and streaming
 /// options.
 ///
+/// `allow_lossy_features` names operator-approved losses; anything else that
+/// Bedrock Converse cannot represent is rejected.
+///
 /// Returns `Err(message)` when the request is malformed or cannot be
 /// represented by Bedrock Converse.
-pub(crate) fn transform_request(body: &[u8]) -> Result<TransformResult, String> {
+pub(crate) fn transform_request(
+    body: &[u8],
+    allow_lossy_features: &[BedrockConverseLossyFeature],
+) -> Result<TransformResult, String> {
     let mut obj: Map<String, Value> = match serde_json::from_slice(body).map_err(|e| format!("invalid JSON: {e}"))? {
         Value::Object(map) => map,
         _ => return Err("request body is not a JSON object".to_owned()),
@@ -108,7 +120,7 @@ pub(crate) fn transform_request(body: &[u8]) -> Result<TransformResult, String> 
     // Split the message array in one consuming pass: system/developer
     // content is hoisted to the top-level `system` array and the remaining
     // roles become Converse `messages`, moving values instead of copying.
-    let (system_parts, translated) = translate_messages(&mut obj)?;
+    let (system_parts, translated) = translate_messages(&mut obj, allow_lossy_features)?;
     if !system_parts.is_empty() {
         converse.insert("system".to_owned(), Value::Array(system_parts));
     }
@@ -278,7 +290,10 @@ fn validate_model_id_for_path(model: &str) -> Result<(), String> {
     clippy::too_many_lines,
     reason = "two passes over one array (system hoisting, then role translation); splitting would duplicate the walking logic"
 )]
-fn translate_messages(obj: &mut Map<String, Value>) -> Result<(Vec<Value>, Vec<Value>), String> {
+fn translate_messages(
+    obj: &mut Map<String, Value>,
+    allow_lossy_features: &[BedrockConverseLossyFeature],
+) -> Result<(Vec<Value>, Vec<Value>), String> {
     let Value::Array(mut messages) = obj
         .remove("messages")
         .ok_or("missing required array field `messages`")?
@@ -295,7 +310,7 @@ fn translate_messages(obj: &mut Map<String, Value>) -> Result<(Vec<Value>, Vec<V
             continue;
         }
         let role = if is_developer { "developer" } else { "system" };
-        validate_message_fields(msg, role)?;
+        validate_message_fields(msg, role, allow_lossy_features)?;
         let Some(content) = msg.get_mut("content") else {
             return Err(format!("{role} message is missing `content`"));
         };
@@ -307,7 +322,7 @@ fn translate_messages(obj: &mut Map<String, Value>) -> Result<(Vec<Value>, Vec<V
     for msg in &mut messages {
         let role = msg.get("role").and_then(Value::as_str).unwrap_or_default();
         if !matches!(role, "system" | "developer") {
-            validate_message_fields(msg, role)?;
+            validate_message_fields(msg, role, allow_lossy_features)?;
         }
 
         match role {
@@ -355,17 +370,28 @@ fn message_field_allowlist(role: &str) -> Option<&'static [&'static str]> {
 /// the top-level allowlist.
 ///
 /// A `null` value and the empty `annotations` array carry no content, so they
-/// are accepted like the top-level no-op defaults.
-fn validate_message_fields(msg: &Value, role: &str) -> Result<(), String> {
+/// are accepted like the top-level no-op defaults. An administrator approves
+/// discarding the remaining unrepresentable metadata with
+/// `allow_lossy_features: [message_metadata]`.
+fn validate_message_fields(
+    msg: &Value,
+    role: &str,
+    allow_lossy_features: &[BedrockConverseLossyFeature],
+) -> Result<(), String> {
     let Some((fields, allowlist)) = msg.as_object().zip(message_field_allowlist(role)) else {
         return Ok(());
     };
     if let Some((field, _)) = fields.iter().find(|(field, value)| {
         !allowlist.contains(&field.as_str()) && !value.is_null() && !is_noop_message_field(field, value)
     }) {
-        return Err(format!(
-            "`messages[].{field}` on a `{role}` message is not supported by the Bedrock Converse translator. Omit it from the request."
-        ));
+        require_opt_in(
+            allow_lossy_features,
+            &BedrockConverseLossyFeature::MessageMetadata,
+            &format!(
+                "`messages[].{field}` on a `{role}` message is not supported by the Bedrock Converse translator. \
+                 Omit it from the request or ask your administrator to enable lossy translation for message metadata."
+            ),
+        )?;
     }
     Ok(())
 }
@@ -844,12 +870,12 @@ mod tests {
     use super::*;
 
     fn translate(json: &str) -> Value {
-        let result = transform_request(json.as_bytes()).unwrap();
+        let result = transform_request(json.as_bytes(), &[]).unwrap();
         serde_json::from_slice(&result.body).unwrap()
     }
 
     fn translate_result(json: &str) -> TransformResult {
-        transform_request(json.as_bytes()).unwrap()
+        transform_request(json.as_bytes(), &[]).unwrap()
     }
 
     // ── Model extraction ──────────────────────────────────────────────────
@@ -865,7 +891,7 @@ mod tests {
 
     #[test]
     fn missing_model_returns_error() {
-        let err = transform_request(br#"{"messages":[]}"#).unwrap_err();
+        let err = transform_request(br#"{"messages":[]}"#, &[]).unwrap_err();
         assert!(err.contains("model"), "error must mention `model`");
     }
 
@@ -889,7 +915,7 @@ mod tests {
 
         for model in models {
             let request = format!(r#"{{"model":"{model}","messages":[]}}"#);
-            assert_eq!(transform_request(request.as_bytes()).unwrap().model, model);
+            assert_eq!(transform_request(request.as_bytes(), &[]).unwrap().model, model);
         }
     }
 
@@ -916,7 +942,7 @@ mod tests {
 
         for model in models {
             let request = format!(r#"{{"model":"{model}","messages":[]}}"#);
-            let error = transform_request(request.as_bytes()).unwrap_err();
+            let error = transform_request(request.as_bytes(), &[]).unwrap_err();
             assert!(error.contains("model"), "unexpected error for {model}: {error}");
         }
     }
@@ -925,11 +951,11 @@ mod tests {
     fn model_id_length_is_validated() {
         let maximum = "a".repeat(MAX_MODEL_ID_LEN);
         let request = format!(r#"{{"model":"{maximum}","messages":[]}}"#);
-        assert_eq!(transform_request(request.as_bytes()).unwrap().model, maximum);
+        assert_eq!(transform_request(request.as_bytes(), &[]).unwrap().model, maximum);
 
         let over_limit = "a".repeat(MAX_MODEL_ID_LEN + 1);
         let request = format!(r#"{{"model":"{over_limit}","messages":[]}}"#);
-        let error = transform_request(request.as_bytes()).unwrap_err();
+        let error = transform_request(request.as_bytes(), &[]).unwrap_err();
         assert!(error.contains("between 1 and 2048"));
     }
 
@@ -974,7 +1000,7 @@ mod tests {
                 "messages": [],
                 field: value,
             });
-            let error = transform_request(request.to_string().as_bytes()).unwrap_err();
+            let error = transform_request(request.to_string().as_bytes(), &[]).unwrap_err();
             assert!(error.contains(field), "rejection must name `{field}`: {error}");
         }
     }
@@ -985,7 +1011,7 @@ mod tests {
             serde_json::json!({"model": "m"}),
             serde_json::json!({"model": "m", "messages": {}}),
         ] {
-            let error = transform_request(request.to_string().as_bytes()).unwrap_err();
+            let error = transform_request(request.to_string().as_bytes(), &[]).unwrap_err();
             assert!(error.contains("messages"));
         }
     }
@@ -1016,7 +1042,7 @@ mod tests {
                 "messages": [],
                 field: value,
             });
-            let error = transform_request(request.to_string().as_bytes()).unwrap_err();
+            let error = transform_request(request.to_string().as_bytes(), &[]).unwrap_err();
             assert!(error.contains(field), "rejection must name `{field}`: {error}");
         }
     }
@@ -1041,7 +1067,7 @@ mod tests {
             "seed": null,
         });
 
-        assert!(transform_request(request.to_string().as_bytes()).is_ok());
+        assert!(transform_request(request.to_string().as_bytes(), &[]).is_ok());
     }
 
     #[test]
@@ -1053,7 +1079,7 @@ mod tests {
             "stream_options": {"include_usage": true},
         });
 
-        let result = transform_request(request.to_string().as_bytes()).unwrap();
+        let result = transform_request(request.to_string().as_bytes(), &[]).unwrap();
         assert!(result.stream);
         assert!(result.include_usage);
     }
@@ -1071,7 +1097,7 @@ mod tests {
                 request["stream_options"] = options;
             }
 
-            let result = transform_request(request.to_string().as_bytes()).unwrap();
+            let result = transform_request(request.to_string().as_bytes(), &[]).unwrap();
             assert!(!result.include_usage);
         }
     }
@@ -1084,7 +1110,7 @@ mod tests {
             "stream_options": {"include_usage": true},
         });
 
-        let error = transform_request(request.to_string().as_bytes()).unwrap_err();
+        let error = transform_request(request.to_string().as_bytes(), &[]).unwrap_err();
         assert!(error.contains("stream_options"));
     }
 
@@ -1097,7 +1123,7 @@ mod tests {
             "stream_options": {"include_obfuscation": true},
         });
 
-        let error = transform_request(request.to_string().as_bytes()).unwrap_err();
+        let error = transform_request(request.to_string().as_bytes(), &[]).unwrap_err();
         assert!(error.contains("stream_options.include_obfuscation"));
     }
 
@@ -1110,7 +1136,7 @@ mod tests {
             "stream_options": {"include_usage": "true"},
         });
 
-        let error = transform_request(request.to_string().as_bytes()).unwrap_err();
+        let error = transform_request(request.to_string().as_bytes(), &[]).unwrap_err();
         assert!(error.contains("stream_options.include_usage"));
     }
 
@@ -1122,7 +1148,7 @@ mod tests {
             "reasoning_effort": "medium",
         });
 
-        let error = transform_request(request.to_string().as_bytes()).unwrap_err();
+        let error = transform_request(request.to_string().as_bytes(), &[]).unwrap_err();
         assert!(error.contains("reasoning_effort"));
     }
 
@@ -1227,6 +1253,7 @@ mod tests {
                 {"type":"text","text":"describe this"},
                 {"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}
             ]}]}"#,
+            &[],
         )
         .unwrap_err();
         assert!(err.contains("image_url"));
@@ -1295,6 +1322,7 @@ mod tests {
                     {"id":"tc1","type":"function","function":{"name":"f","arguments":"{"}}
                 ]}
             ]}"#,
+            &[],
         )
         .unwrap_err();
         assert!(err.contains("not valid JSON"));
@@ -1384,6 +1412,7 @@ mod tests {
             br#"{"model":"m","messages":[
                 {"role":"tool","tool_call_id":"t1","content":[{"type":"image_url","image_url":{}}]}
             ]}"#,
+            &[],
         )
         .unwrap_err();
         assert!(error.contains("tool content part type"));
@@ -1431,12 +1460,57 @@ mod tests {
 
         for (message, field) in cases {
             let body = serde_json::json!({"model": "m", "messages": [message]});
-            let error = transform_request(body.to_string().as_bytes()).unwrap_err();
+            let error = transform_request(body.to_string().as_bytes(), &[]).unwrap_err();
             assert!(
                 error.contains(&format!("`messages[].{field}`")),
                 "rejection must name `{field}`: {error}"
             );
+            assert!(
+                error.contains("ask your administrator to enable lossy translation for message metadata"),
+                "rejection must name the opt-in: {error}"
+            );
         }
+    }
+
+    #[test]
+    fn message_metadata_opt_in_drops_unsupported_fields() {
+        let allowed = [BedrockConverseLossyFeature::MessageMetadata];
+        let result = transform_request(
+            br#"{"model":"m","messages":[
+                {"role":"user","content":"hi","name":"alice"},
+                {"role":"assistant","content":"hello",
+                    "refusal":"no","annotations":[{"type":"url_citation"}],"audio":{"id":"a"},
+                    "function_call":{"name":"f","arguments":"{}"}}
+            ]}"#,
+            &allowed,
+        )
+        .unwrap();
+
+        let upstream: Value = serde_json::from_slice(&result.body).unwrap();
+        assert_eq!(
+            upstream,
+            serde_json::json!({
+                "messages": [
+                    {"role": "user", "content": [{"text": "hi"}]},
+                    {"role": "assistant", "content": [{"text": "hello"}]},
+                ]
+            }),
+            "opted-in metadata must be discarded, not forwarded"
+        );
+    }
+
+    #[test]
+    fn message_metadata_opt_in_still_rejects_non_function_tool_calls() {
+        let allowed = [BedrockConverseLossyFeature::MessageMetadata];
+        let body = serde_json::json!({"model": "m", "messages": [
+            {"role": "assistant", "content": null,
+             "tool_calls": [{"id": "t1", "type": "custom", "function": {"name": "f", "arguments": "{}"}}]}
+        ]});
+        let error = transform_request(body.to_string().as_bytes(), &allowed).unwrap_err();
+        assert!(
+            error.contains("tool_calls[].type"),
+            "the opt-in only covers metadata; the rejected tool-call type must still fail: {error}"
+        );
     }
 
     #[test]
@@ -1467,7 +1541,7 @@ mod tests {
             let body = serde_json::json!({"model": "m", "messages": [
                 {"role": "assistant", "content": null, "tool_calls": [call]}
             ]});
-            let error = transform_request(body.to_string().as_bytes()).unwrap_err();
+            let error = transform_request(body.to_string().as_bytes(), &[]).unwrap_err();
             assert!(
                 error.contains("tool_calls[].type"),
                 "rejection must name the field: {error}"
@@ -1527,7 +1601,7 @@ mod tests {
             ),
         ] {
             let body = serde_json::json!({"model": "m", "messages": [request]});
-            let error = transform_request(body.to_string().as_bytes()).unwrap_err();
+            let error = transform_request(body.to_string().as_bytes(), &[]).unwrap_err();
             assert!(error.contains(expected), "{error}");
         }
     }
@@ -1796,13 +1870,13 @@ mod tests {
 
     #[test]
     fn invalid_json_returns_error() {
-        let err = transform_request(b"not json").unwrap_err();
+        let err = transform_request(b"not json", &[]).unwrap_err();
         assert!(err.contains("invalid JSON"));
     }
 
     #[test]
     fn non_object_body_returns_error() {
-        let err = transform_request(b"[1,2,3]").unwrap_err();
+        let err = transform_request(b"[1,2,3]", &[]).unwrap_err();
         assert!(err.contains("not a JSON object"));
     }
 

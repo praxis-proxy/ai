@@ -237,11 +237,15 @@ class BedrockSimulatorHandler(BaseHTTPRequestHandler):
         ]
 
 
-def _write_config(proxy_port: int, backend_port: int) -> str:
+def _write_config(proxy_port: int, backend_port: int, *, allow_message_metadata: bool = False) -> str:
     with open(CONFIG_PATH, encoding="utf-8") as config_file:
         config = config_file.read()
     config = config.replace("0.0.0.0:8080", f"127.0.0.1:{proxy_port}")
     config = config.replace("127.0.0.1:3000", f"127.0.0.1:{backend_port}")
+    if allow_message_metadata:
+        marker = "# allow_lossy_features: [message_metadata]"
+        assert marker in config
+        config = config.replace(marker, "allow_lossy_features: [message_metadata]")
     fd, path = tempfile.mkstemp(suffix=".yaml")
     with os.fdopen(fd, "w", encoding="utf-8") as config_file:
         config_file.write(config)
@@ -259,14 +263,16 @@ def _wait_for_proxy(port: int, timeout: float = 10.0) -> None:
     raise TimeoutError(f"proxy did not start within {timeout}s")
 
 
-@pytest.fixture(scope="session")
-def bedrock_gateway():
+def _launch_gateway(*, allow_message_metadata: bool = False):
+    """Run the example config against a strict local Bedrock simulator."""
     backend = ThreadingHTTPServer(("127.0.0.1", 0), BedrockSimulatorHandler)
     backend_thread = threading.Thread(target=backend.serve_forever, daemon=True)
     backend_thread.start()
 
     proxy_port = _free_port()
-    config_path = _write_config(proxy_port, backend.server_port)
+    config_path = _write_config(
+        proxy_port, backend.server_port, allow_message_metadata=allow_message_metadata
+    )
     log_file = tempfile.NamedTemporaryFile(prefix="praxis-bedrock-", suffix=".log")
     env = os.environ.copy()
     env["AWS_ACCESS_KEY_ID"] = "TESTACCESSKEY"
@@ -295,10 +301,30 @@ def bedrock_gateway():
 
 
 @pytest.fixture(scope="session")
+def bedrock_gateway():
+    yield from _launch_gateway()
+
+
+@pytest.fixture(scope="session")
+def bedrock_lossy_gateway():
+    yield from _launch_gateway(allow_message_metadata=True)
+
+
+@pytest.fixture(scope="session")
 def openai_client(bedrock_gateway):
     return OpenAI(
         api_key="client-key-must-not-reach-bedrock",
         base_url=f"http://127.0.0.1:{bedrock_gateway}/v1",
+        max_retries=0,
+        timeout=10.0,
+    )
+
+
+@pytest.fixture(scope="session")
+def lossy_openai_client(bedrock_lossy_gateway):
+    return OpenAI(
+        api_key="client-key-must-not-reach-bedrock",
+        base_url=f"http://127.0.0.1:{bedrock_lossy_gateway}/v1",
         max_retries=0,
         timeout=10.0,
     )
@@ -332,6 +358,10 @@ def test_unsupported_message_field_is_rejected_by_name(openai_client: OpenAI) ->
     error = raised.value.response.json()["error"]
     assert error["type"] == "invalid_request_error"
     assert "`messages[].name`" in error["message"]
+    assert (
+        "ask your administrator to enable lossy translation for message metadata"
+        in error["message"]
+    )
 
 
 def test_non_function_tool_call_type_is_rejected(openai_client: OpenAI) -> None:
@@ -357,6 +387,56 @@ def test_non_function_tool_call_type_is_rejected(openai_client: OpenAI) -> None:
     assert raised.value.status_code == 400
     error = raised.value.response.json()["error"]
     assert error["type"] == "invalid_request_error"
+    assert "`messages[].tool_calls[].type`" in error["message"]
+
+
+def test_message_metadata_opt_in_discards_metadata(
+    lossy_openai_client: OpenAI,
+) -> None:
+    """With `allow_lossy_features: [message_metadata]`, metadata is dropped.
+
+    The simulator asserts the exact translated upstream shape, so a 200 here
+    also proves `messages[].name` never reached Bedrock.
+    """
+    response = lossy_openai_client.chat.completions.create(
+        model=MODEL,
+        messages=[
+            {
+                "role": "user",
+                "content": "What is the capital of France?",
+                "name": "alice",
+            }
+        ],
+    )
+
+    assert response.choices[0].message.content == "Paris is the capital of France."
+
+
+def test_non_function_tool_call_type_is_rejected_even_with_opt_in(
+    lossy_openai_client: OpenAI,
+) -> None:
+    """The metadata opt-in must not admit an unrepresentable tool-call type."""
+    with pytest.raises(BadRequestError) as raised:
+        lossy_openai_client.chat.completions.create(
+            model=MODEL,
+            messages=[
+                {"role": "user", "content": "Find a hotel."},
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "type": "custom",
+                            "function": {"name": "lookup", "arguments": "{}"},
+                        }
+                    ],
+                },
+            ],
+        )
+
+    assert raised.value.status_code == 400
+    error = raised.value.response.json()["error"]
     assert "`messages[].tool_calls[].type`" in error["message"]
 
 

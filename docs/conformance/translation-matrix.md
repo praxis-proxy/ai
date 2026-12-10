@@ -255,22 +255,22 @@ defects, not support levels.
 
 - Filters: openai_chat_completions_to_bedrock_converse
 - Dialect-shaped rejection: emitted by the translator itself.
-- Unrecognized fields: Strict hand-written top-level allowlist plus a per-message allowlist and the same no-op-default escape hatch at both levels.
+- Unrecognized fields: Strict hand-written top-level allowlist plus a per-message allowlist, with the same no-op-default escape hatch at both levels. Per-message metadata (name, refusal, annotations, audio, and the deprecated function_call) is rejected 400 by name unless the operator opts in with allow_lossy_features: [message_metadata], which discards it.
 - Documentation gap: docs/filters/openai_chat_completions_to_bedrock_converse.md does not exist and the filter is absent from docs/filters/reference.md, despite being registered at filters/src/register.rs:140.
 
 | Feature | Status | Notes | Evidence |
 | --- | --- | --- | --- |
-| Plain text completion | `translated` |  | `apis/src/bedrock/converse/request.rs:441-452` |
-| System / developer instructions | `translated` |  | `apis/src/bedrock/converse/request.rs:264-341` |
-| Multi-turn history | `translated` | Per-message fields outside the role allowlist are rejected 400 by name instead of dropped, and a tool_calls[] entry must declare type function. Roles, tool results and client tool_call ids round-trip. An assistant turn with no content gets a synthetic empty-string block, which Converse requires. | `apis/src/bedrock/converse/request.rs:281-341; apis/src/bedrock/converse/request.rs:345-379; apis/src/bedrock/converse/request.rs:499-575` |
-| Image input | `rejected` | Rejected 400 — a translator limitation, not a provider one. Bedrock Converse supports images natively. | `apis/src/bedrock/converse/request.rs:468-470` |
-| Audio input | `rejected` |  | `apis/src/bedrock/converse/request.rs:472-476` |
-| Document / file input | `rejected` |  | `apis/src/bedrock/converse/request.rs:468-476` |
-| Client function tools | `lossy` | strict is forwarded as toolSpec.strict, a documented Converse ToolSpecification field. Whether the model behind the endpoint honours or rejects it is up to Bedrock; no test asserts either. | `apis/src/bedrock/converse/request.rs:739-783` |
-| Tool choice | `lossy` | "none" omits the entire toolConfig, which also drops every tools[] definition — the model loses all tool schema awareness instead of merely being told not to call. | `apis/src/bedrock/converse/request.rs:707-710; apis/src/bedrock/converse/request.rs:811-833` |
-| Parallel tool calls | `rejected` |  | `apis/src/bedrock/converse/request.rs:143-153; apis/src/bedrock/converse/request.rs:225` |
-| Provider-hosted tools (web search, file search, MCP, code interpreter) | `rejected` |  | `apis/src/bedrock/converse/request.rs:743-754` |
-| Structured output / JSON schema | `rejected` | response_format json_object and json_schema are rejected 400 — a translator limitation. Converse supports structured output through outputConfig.textFormat. | `apis/src/bedrock/converse/request.rs:143-153; apis/src/bedrock/converse/request.rs:224` |
+| Plain text completion | `translated` |  | `apis/src/bedrock/converse/request.rs:466-481` |
+| System / developer instructions | `translated` |  | `apis/src/bedrock/converse/request.rs:277-355` |
+| Multi-turn history | `translated` | Per-message fields outside the role allowlist are rejected 400 by name instead of dropped unless the operator enables allow_lossy_features: [message_metadata], which discards name, refusal, annotations, audio and the deprecated function_call. A tool_calls[] entry must declare type function in every configuration. Roles, tool results and client tool_call ids round-trip. An assistant turn with no content gets a synthetic empty-string block, which Converse requires. | `apis/src/bedrock/converse/request.rs:293-355; apis/src/bedrock/converse/request.rs:360-406; apis/src/bedrock/converse/request.rs:525-611` |
+| Image input | `rejected` | Rejected 400 — a translator limitation, not a provider one. Bedrock Converse supports images natively. | `apis/src/bedrock/converse/request.rs:494-496` |
+| Audio input | `rejected` |  | `apis/src/bedrock/converse/request.rs:497-501` |
+| Document / file input | `rejected` |  | `apis/src/bedrock/converse/request.rs:494-501` |
+| Client function tools | `lossy` | strict is forwarded as toolSpec.strict, a documented Converse ToolSpecification field. Whether the model behind the endpoint honours or rejects it is up to Bedrock; no test asserts either. | `apis/src/bedrock/converse/request.rs:765-809` |
+| Tool choice | `lossy` | "none" omits the entire toolConfig, which also drops every tools[] definition — the model loses all tool schema awareness instead of merely being told not to call. | `apis/src/bedrock/converse/request.rs:733-736; apis/src/bedrock/converse/request.rs:837-859` |
+| Parallel tool calls | `rejected` |  | `apis/src/bedrock/converse/request.rs:155-165; apis/src/bedrock/converse/request.rs:237` |
+| Provider-hosted tools (web search, file search, MCP, code interpreter) | `rejected` |  | `apis/src/bedrock/converse/request.rs:769-779` |
+| Structured output / JSON schema | `rejected` | response_format json_object and json_schema are rejected 400 — a translator limitation. Converse supports structured output through outputConfig.textFormat. | `apis/src/bedrock/converse/request.rs:155-165; apis/src/bedrock/converse/request.rs:236` |
 | Streaming | `translated` |  | `apis/src/bedrock/converse/response.rs:388-421; apis/src/bedrock/converse/response.rs:426-640` |
 | Streaming terminates correctly | `translated` | [DONE] is appended only on a clean end of stream; truncation and decode failures become in-band SSE error frames instead. | `apis/src/bedrock/converse/mod.rs:414-442` |
 | Mid-stream upstream failure is surfaced | `translated` | Exception and truncated frames become an in-band SSE error frame with a typed code and no [DONE]. | `apis/src/bedrock/converse/mod.rs:414-438; apis/src/bedrock/converse/mod.rs:461-519; apis/src/bedrock/converse/response.rs:642-685` |
@@ -278,10 +278,10 @@ defects, not support levels.
 | Token usage accounting | `lossy` | Missing token fields default to 0 rather than erroring. | `apis/src/bedrock/converse/response.rs:314-350` |
 | Prompt-cache token accounting | `translated` | cacheReadInputTokens and cacheWriteInputTokens are added to prompt_tokens and carried as prompt_tokens_details.cached_tokens and cache_write_tokens on finite responses and on the trailing include_usage chunk. The details object carries only the counters Bedrock reported. | `apis/src/bedrock/converse/response.rs:314-350; apis/src/bedrock/converse/response.rs:148; apis/src/bedrock/converse/response.rs:621-625` |
 | Reasoning / thinking content | `lossy` | Reasoning text is surfaced in the vLLM `reasoning` field on both the finite message and streaming deltas. Lossy because reasoning signatures and redactedContent have no Chat Completions field and are omitted, so extended-thinking tool loops cannot be replayed to Bedrock. Malformed or unknown reasoningContent variants are rejected. Citation, toolResult and image content is rejected on both paths. A finite rejection returns HTTP 500 only when it fails before the upstream success headers reach the client; otherwise the proxy aborts the body and the client sees a connection error or an incomplete HTTP 200. A streaming rejection ends with an in-band error frame, and no later frame or [DONE] follows it. | `apis/src/bedrock/converse/response.rs:153-158; apis/src/bedrock/converse/response.rs:181-287; apis/src/bedrock/converse/response.rs:493-582; apis/src/bedrock/converse/mod.rs:401-422; apis/src/bedrock/converse/mod.rs:377-398` |
-| Request-side thinking / prompt-cache controls | `rejected` | reasoning_effort (even at OpenAI's default "medium") and prompt_cache_key are outside the allowlist and rejected 400. | `apis/src/bedrock/converse/request.rs:143-177` |
-| Stop sequences | `translated` |  | `apis/src/bedrock/converse/request.rs:680-694` |
-| Sampling parameters | `translated` | temperature, top_p and max_tokens translate with type validation. seed, user and top_logprobs are rejected 400. | `apis/src/bedrock/converse/request.rs:143-177; apis/src/bedrock/converse/request.rs:218-225; apis/src/bedrock/converse/request.rs:655-678` |
-| Logprobs | `rejected` |  | `apis/src/bedrock/converse/request.rs:222` |
+| Request-side thinking / prompt-cache controls | `rejected` | reasoning_effort (even at OpenAI's default "medium") and prompt_cache_key are outside the allowlist and rejected 400. | `apis/src/bedrock/converse/request.rs:155-186` |
+| Stop sequences | `translated` |  | `apis/src/bedrock/converse/request.rs:706-720` |
+| Sampling parameters | `translated` | temperature, top_p and max_tokens translate with type validation. seed, user and top_logprobs are rejected 400. | `apis/src/bedrock/converse/request.rs:155-186; apis/src/bedrock/converse/request.rs:230-237; apis/src/bedrock/converse/request.rs:677-704` |
+| Logprobs | `rejected` |  | `apis/src/bedrock/converse/request.rs:234` |
 | Server-side state continuation | `n/a` |  |  |
 | Unsupported operations on a supported path | `n/a` |  |  |
 | Error envelope matches the client dialect | `lossy` | OpenAI-shaped but omits `param` and uses code "invalid_request". Differs from the Vertex filter's envelope — see the cross-surface gap below. | `apis/src/bedrock/wire.rs:61-72; apis/src/bedrock/wire.rs:113-126` |
