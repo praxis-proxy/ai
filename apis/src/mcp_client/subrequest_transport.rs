@@ -965,6 +965,12 @@ impl McpSubrequestClient {
             DialTarget::Chain(stage) => stage.stage(&mut extensions),
         }
         let origin = origin_form(uri).map_err(StreamableHttpError::Client)?;
+        let mut headers = headers;
+        if matches!(self.target, DialTarget::Url(_)) {
+            // Core supplies `Host` only after the outbound chain's request
+            // filters; set it first so `policy` sees the destination host.
+            headers.insert(http::header::HOST, url_host(uri).map_err(StreamableHttpError::Client)?);
+        }
 
         let request = SubRequest {
             method,
@@ -1907,6 +1913,18 @@ fn origin_form(url: &str) -> Result<http::Uri, McpTransportError> {
     path_and_query.parse().map_err(|_error| McpTransportError::Target)
 }
 
+/// The `Host` value for an absolute MCP URL: its host and, when present, its
+/// port. Never carries userinfo.
+fn url_host(url: &str) -> Result<HeaderValue, McpTransportError> {
+    let uri: http::Uri = url.parse().map_err(|_error| McpTransportError::Target)?;
+    let host = uri.host().ok_or(McpTransportError::Target)?;
+    let value = match uri.port_u16() {
+        Some(port) => HeaderValue::from_str(&format!("{host}:{port}")),
+        None => HeaderValue::from_str(host),
+    };
+    value.map_err(|_error| McpTransportError::Target)
+}
+
 /// Read back a recorded transport signal as a caller-facing [`McpClientError`],
 /// if one was observed on the callout.
 ///
@@ -2606,6 +2624,39 @@ mod tests {
         assert_eq!(projected.request_id(), parent.request_id());
         assert_eq!(projected.trace_id(), parent.trace_id());
         assert_eq!(projected.flags(), parent.flags());
+    }
+
+    #[tokio::test]
+    async fn url_dialed_exchange_carries_its_host_before_the_chain_runs() {
+        let callout = McpCallout::fabricated(true).expect("callout");
+        let client = McpSubrequestClient::control(
+            callout,
+            Duration::from_secs(5),
+            UrlResolutionPolicy::ClientPerCall,
+            None,
+        );
+        let signal = client.signal_handle();
+        let (request, _extensions, _deadline) = client
+            .prepare_staged_request(
+                Method::POST,
+                "http://127.0.0.1:8321/mcp",
+                Bytes::new(),
+                HeaderMap::new(),
+                &signal,
+            )
+            .await
+            .expect("request prepares without dialing");
+        assert_eq!(
+            request.headers.get(http::header::HOST).and_then(|v| v.to_str().ok()),
+            Some("127.0.0.1:8321"),
+            "policy in the outbound chain sees the destination host"
+        );
+    }
+
+    #[test]
+    fn url_host_keeps_an_explicit_port_and_drops_userinfo() {
+        assert_eq!(url_host("https://mcp.example.com/mcp").unwrap(), "mcp.example.com");
+        assert_eq!(url_host("http://user:pw@127.0.0.1:9000/mcp").unwrap(), "127.0.0.1:9000");
     }
 
     // -- SSRF hook (codex finding: chain propagates real posture) --------------

@@ -286,15 +286,25 @@ def _load_example_config(
 
 def _use_url_connector(config: str, server_url: str) -> str:
     """Replace the example's broker connector and its outbound chain with a URL
-    connector.
+    connector and a chain that holds only ``policy``.
 
     Tests of client-selected ``server_url`` targets need
-    ``require_connector: false``, which a ``broker_path`` connector rejects.
+    ``require_connector: false``, which a ``broker_path`` connector rejects and
+    which requires an ``outbound_chain`` holding ``policy``.
     """
     start = config.index("                    broker_path: /mcp\n")
     end_anchor = "                        - name: trusted-mcp\n"
     end = config.index(end_anchor, start) + len(end_anchor)
-    return config[:start] + f"                    server_url: {server_url}\n" + config[end:]
+    chain = (
+        f"                    server_url: {server_url}\n"
+        "                outbound_chain:\n"
+        "                  name: mcp-egress\n"
+        "                  filters:\n"
+        "                    - filter: policy\n"
+        "                      config_path: examples/configs/openai/responses/mcp-egress.ppe.yaml\n"
+        "                      body_access: read_only\n"
+    )
+    return config[:start] + chain + config[end:]
 
 
 def _write_full_flow_config(
@@ -2519,6 +2529,7 @@ def _reasoning_capture_session(
     *,
     pre_routing_filter=True,
     reasoning_dialect=None,
+    translation_only=False,
 ):
     """Start the reasoning example with a capturing mock Chat backend.
 
@@ -2550,13 +2561,25 @@ def _reasoning_capture_session(
     # wiring). Map that param onto the vLLM dialect; "none" disables it.
     param = getattr(request, "param", "vllm")
     dialect = reasoning_dialect or ("vllm" if param == "agentic" else param)
-    config_path = _write_full_flow_config(
-        port,
-        db_path,
-        backend_endpoint=f"127.0.0.1:{backend_port}",
-        chat_translation_model=VLLM_MODEL,
-        reasoning_dialect=dialect,
-    )
+    if translation_only:
+        config = _load_example_config(
+            "examples/configs/openai/responses/responses-to-chat-completions.yaml",
+            port, backend_endpoint=f"127.0.0.1:{backend_port}", db_path=db_path,
+        )
+        anchor = "              - filter: openai_responses_to_chat_completions\n"
+        assert config.count(anchor) == 1, config
+        config = config.replace(
+            anchor, anchor + f"                reasoning:\n                  dialect: {dialect}\n",
+        )
+        config_path = _persist_config(config)
+    else:
+        config_path = _write_full_flow_config(
+            port,
+            db_path,
+            backend_endpoint=f"127.0.0.1:{backend_port}",
+            chat_translation_model=VLLM_MODEL,
+            reasoning_dialect=dialect,
+        )
     if not pre_routing_filter:
         with open(config_path) as config_file:
             config = config_file.read()
@@ -2628,6 +2651,19 @@ def _reasoning_capture_session(
 def reasoning_capture_client(tmp_path_factory, request):
     """Function-scoped reasoning proxy with a capturing mock Chat backend."""
     yield from _reasoning_capture_session(tmp_path_factory, request)
+
+
+@pytest.fixture()
+def cache_breakpoint_capture_client(tmp_path_factory, request, large_output):
+    """Keep 1 MiB results within the translation example's supported limits.
+
+    Small cases retain the full agentic pipeline. Large cases use the checked-in
+    translation/store/rehydration pipeline, which has no hosted-tool admission
+    budget or document-extraction reservations unrelated to these text results.
+    """
+    yield from _reasoning_capture_session(
+        tmp_path_factory, request, translation_only=large_output,
+    )
 
 
 @pytest.mark.parametrize("ending", [b"\n", b"\r", b"\r\n"], ids=["lf", "cr", "crlf"])
@@ -6143,7 +6179,7 @@ class _Chat404BackendHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         self.rfile.read(int(self.headers.get("Content-Length", 0) or 0))
         body = json.dumps(
-            {"error": {"message": "model not found", "type": "not_found_error"}}
+            {"error": {"code": "model_not_found", "message": "fixture model unavailable", "type": "invalid_request_error"}}
         ).encode()
         self.send_response(404)
         self.send_header("Content-Type", "application/json")
@@ -6304,6 +6340,98 @@ class TestResponsesToChatCompletionsVLLM:
         }, "prompt_cache_options must reach the Chat backend"
         assert chat["verbosity"] == "high", "text.verbosity must map to Chat verbosity"
 
+    @pytest.mark.parametrize("stream", [False, True], ids=["finite", "streaming"])
+    @pytest.mark.parametrize(
+        "options, expected_text",
+        [
+            pytest.param({}, {"format": {"type": "text"}}, id="omitted"),
+            pytest.param({"text": None}, {"format": {"type": "text"}}, id="null-text"),
+            pytest.param({"text": {}}, {"format": {"type": "text"}}, id="empty-text"),
+            *[
+                pytest.param(
+                    {"text": {"verbosity": verbosity}},
+                    {"format": {"type": "text"}, "verbosity": verbosity},
+                    id=f"verbosity-{verbosity}",
+                )
+                for verbosity in ("low", "medium", "high")
+            ],
+            pytest.param(
+                {"text": {"format": None, "verbosity": "low"}},
+                {"format": {"type": "text"}, "verbosity": "low"},
+                id="null-format",
+            ),
+            *[
+                pytest.param(
+                    {"text": {"format": text_format, "verbosity": "low"}},
+                    {"format": text_format, "verbosity": "low"},
+                    id=text_format["type"],
+                )
+                for text_format in (
+                    {"type": "text"},
+                    {"type": "json_object"},
+                    {
+                        "type": "json_schema",
+                        "name": "answer",
+                        "description": "An answer",
+                        "strict": True,
+                        "schema": {
+                            "type": "object",
+                            "properties": {"answer": {"type": "string"}},
+                            "required": ["answer"],
+                            "additionalProperties": False,
+                        },
+                    },
+                )
+            ],
+        ],
+    )
+    def test_text_format_defaults_through_sdk(
+        self, reasoning_capture_client, options, expected_text, stream
+    ):
+        client, forwarded = reasoning_capture_client
+        answer = '{"answer":"fixture-answer"}'
+        ChatCaptureHandler.finite_choices = [{
+            "index": 0,
+            "finish_reason": "stop",
+            "message": {"role": "assistant", "content": answer},
+        }]
+        ChatCaptureHandler.stream_deltas = [{"role": "assistant", "content": answer}]
+        if stream:
+            with client.responses.stream(
+                model=CHAT_TRANSLATION_MODEL, input="hello", store=True, extra_body=options
+            ) as response_stream:
+                events = list(response_stream)
+                response = response_stream.get_final_response()
+            snapshots = [event.response for event in events if hasattr(event, "response")]
+            assert snapshots, "the SDK must receive response lifecycle snapshots"
+            for snapshot in snapshots:
+                assert snapshot.text.model_dump(by_alias=True, exclude_none=True) == expected_text
+        else:
+            response = client.responses.create(
+                model=CHAT_TRANSLATION_MODEL, input="hello", store=True, extra_body=options
+            )
+        assert response.status == "completed"
+        assert response.output_text == answer
+        assert response.text.model_dump(by_alias=True, exclude_none=True) == expected_text
+        assert len(forwarded) == 1, forwarded
+        assert forwarded[0].get("verbosity") == expected_text.get("verbosity")
+        expected_format = expected_text["format"]
+        if expected_format["type"] == "text":
+            assert "response_format" not in forwarded[0]
+        elif expected_format["type"] == "json_object":
+            assert forwarded[0]["response_format"] == expected_format
+        else:
+            assert forwarded[0]["response_format"] == {
+                "type": "json_schema",
+                "json_schema": {
+                    key: value for key, value in expected_format.items() if key != "type"
+                },
+            }
+        stored = _retrieve_with_retry(client, response.id)
+        assert stored.text.model_dump(by_alias=True, exclude_none=True) == expected_text
+        assert stored.output_text == answer
+        assert len(forwarded) == 1, "retrieval must not trigger inference"
+
     def test_multiple_choice_finite_response_fails_closed(self, reasoning_capture_client):
         """Issue #1141: a finite multi-choice Chat completion must fail closed.
 
@@ -6404,6 +6532,8 @@ class TestResponsesToChatCompletionsVLLM:
         client, forwarded = reasoning_capture_client
         for output, expected in [
             ("plain result", "plain result"),
+            ([], ""),
+            ([{"type": "input_text", "text": "result", "prompt_cache_breakpoint": None}], "result"),
             (
                 [
                     {"type": "input_text", "text": "first "},
@@ -6436,7 +6566,65 @@ class TestResponsesToChatCompletionsVLLM:
                 "content": expected,
             }
 
-        assert len(forwarded) == 2
+        assert len(forwarded) == 4
+
+    @pytest.mark.parametrize("large_output", [False, True], ids=["small", "1mib"])
+    @pytest.mark.parametrize("stream", [False, True], ids=["finite", "streaming"])
+    @pytest.mark.parametrize("call_id", ["call_1", None, "missing"])
+    @pytest.mark.parametrize("marked_parts", [(0,), (1,), (0, 1)])
+    def test_function_call_output_cache_breakpoints_survive_stored_continuation(
+        self, cache_breakpoint_capture_client, stream, call_id, marked_parts, large_output
+    ):
+        """Issue #2180: preserve the exact boundary through translation and rehydrate."""
+        client, forwarded = cache_breakpoint_capture_client
+        parts = [
+            {"type": "input_text", "text": "x" * (512 * 1024) if large_output else "first "},
+            {"type": "input_text", "text": "y" * (512 * 1024) if large_output else "result"},
+        ]
+        for index in marked_parts:
+            parts[index]["prompt_cache_breakpoint"] = {
+                "mode": "explicit", "ttl": "30m" if index == 0 else "12h",
+            }
+        output = {"type": "function_call_output", "output": parts}
+        history = []
+        if call_id != "missing":
+            output["call_id"] = call_id
+        if call_id == "call_1":
+            history.append({
+                "type": "function_call", "call_id": call_id,
+                "name": "lookup", "arguments": "{}",
+            })
+        history.append(output)
+        options = {"mode": "explicit", "ttl": "30m"}
+        fields = dict(
+            model=CHAT_TRANSLATION_MODEL, input=history, store=True,
+            extra_body={"prompt_cache_options": options},
+        )
+        if stream:
+            with client.responses.stream(**fields) as events:
+                list(events)
+                response = events.get_final_response()
+        else:
+            response = client.responses.create(**fields)
+        assert response.status == "completed"
+        continued = client.responses.create(
+            model=CHAT_TRANSLATION_MODEL, previous_response_id=response.id,
+            input="Continue.", store=False,
+            extra_body={"prompt_cache_options": options},
+        )
+        assert continued.status == "completed"
+        assert len(forwarded) == 2, "both inference rounds must reach the Chat backend"
+        expected = {
+            "role": "tool" if call_id == "call_1" else "user",
+            "content": [dict(part, type="text") for part in parts],
+        }
+        if call_id == "call_1":
+            expected["tool_call_id"] = call_id
+        for chat in forwarded:
+            assert chat["prompt_cache_options"] == options
+            assert expected in chat["messages"], (
+                "marked function results must retain each part and TTL, including stored history"
+            )
 
     def test_function_call_output_unsupported_shapes_stop_before_backend(
         self, reasoning_capture_client
@@ -6459,6 +6647,17 @@ class TestResponsesToChatCompletionsVLLM:
             ({"result": 42}, "must be a string or array of input_text parts"),
             (True, "must be a string or array of input_text parts"),
             (None, "must be a string or array of input_text parts"),
+            (
+                [{"type": "input_text", "text": 42,
+                  "prompt_cache_breakpoint": {"mode": "explicit"}}],
+                "input_text requires a string `text` field",
+            ),
+            (
+                [{"type": "input_text", "text": "marked prefix",
+                  "prompt_cache_breakpoint": {"mode": "explicit"}},
+                 {"type": "input_image", "image_url": "data:image/png;base64,AA=="}],
+                "input_image",
+            ),
         ]:
             with pytest.raises(BadRequestError) as exc_info:
                 client.responses.create(
@@ -6767,6 +6966,30 @@ class TestResponsesToChatCompletionsVLLM:
 
     @pytest.mark.critical_vllm
     @requires_vllm_compat
+    def test_responses_client_can_close_stream_and_continue(self, chat_streaming_client):
+        with chat_streaming_client.responses.create(
+            model=CHAT_TRANSLATION_MODEL,
+            input="List the numbers 1 through 20, one per line. /no_think",
+            max_output_tokens=64,
+            store=False,
+            stream=True,
+        ) as stream:
+            first_delta = next(
+                event for event in stream if event.type == "response.output_text.delta"
+            )
+            assert first_delta.delta
+
+        follow_up = chat_streaming_client.responses.create(
+            model=CHAT_TRANSLATION_MODEL,
+            input="Reply with OK. /no_think",
+            max_output_tokens=32,
+            store=False,
+        )
+        assert follow_up.status == "completed"
+        assert follow_up.output_text
+
+    @pytest.mark.critical_vllm
+    @requires_vllm_compat
     def test_streaming_incomplete_round_trip(self, chat_streaming_client):
         stream = chat_streaming_client.responses.create(
             model=CHAT_TRANSLATION_MODEL,
@@ -6782,19 +7005,20 @@ class TestResponsesToChatCompletionsVLLM:
         assert terminal.status == "incomplete"
         assert terminal.incomplete_details.reason == "max_output_tokens"
 
-    def test_backend_error_is_sdk_compatible(self, backend_error_client):
-        """A Chat backend 404 surfaces through the translation layer as a
-        status-preserving ``NotFoundError`` so backend error propagation stays
-        covered after the convergence onto full-flow-agentic.yaml."""
+    @pytest.mark.parametrize("stream", [False, True], ids=["buffered", "streamed"])
+    def test_backend_error_is_sdk_compatible(self, backend_error_client, stream):
+        """A finite Chat error remains one parseable Responses error in either mode."""
         with pytest.raises(NotFoundError) as exc_info:
             backend_error_client.responses.create(
                 model=CHAT_TRANSLATION_MODEL,
                 input="This request must fail.",
                 store=False,
+                stream=stream,
             )
-        assert exc_info.value.status_code == 404, (
-            "a Chat backend 404 must surface as a 404 to the SDK"
-        )
+        error = exc_info.value
+        assert error.status_code == 404
+        assert error.code == "invalid_prompt"
+        assert error.response.json()["error"]["message"] == "fixture model unavailable"
 
     @requires_vllm_compat
     def test_web_search_streams_terminal_round_as_one_logical_response(
@@ -8594,19 +8818,18 @@ def test_mcp_connector_inside_irr(tmp_path, nemo_guardrails_server, scenario):
             # This test covers MCP listing inside IRR, not the broker (the Rust
             # full-flow tests cover that), so it uses a URL connector whose
             # outbound chain marks every exchange it sends.
-            anchor = f"                    server_url: http://127.0.0.1:{mcp_port}/mcp\n"
+            anchor = (
+                "                      config_path: examples/configs/openai/responses/mcp-egress.ppe.yaml\n"
+                "                      body_access: read_only\n"
+            )
             assert yaml.count(anchor) == 1
-            yaml = yaml.replace(anchor, anchor + "                outbound_chain: test-mcp-egress\n")
             yaml = yaml.replace(
-                "\nfilter_chains:\n",
-                "\nfilter_chains:\n"
-                "  - name: test-mcp-egress\n"
-                "    filters:\n"
-                "      - filter: headers\n"
-                "        request_set:\n"
-                "          - name: x-mcp-egress\n"
-                "            value: connector\n",
-                1,
+                anchor,
+                anchor
+                + "                    - filter: headers\n"
+                "                      request_set:\n"
+                "                        - name: x-mcp-egress\n"
+                "                          value: connector\n",
             )
             config.write_text(yaml)
             log_path = tmp_path / "praxis.log"

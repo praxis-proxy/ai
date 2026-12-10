@@ -843,7 +843,7 @@ fn contain_replay_external_mapping(mapping: &mut serde_yaml::Mapping) -> Result<
     let unsafe_file = mapping.iter().any(|(key, value)| {
         key.as_str().is_some_and(is_file_resource_key)
             && !matches!(value, serde_yaml::Value::Null)
-            && !(key.as_str() == Some("overlay_file") && is_fixture_overlay_path(value))
+            && !is_allowed_fixture_file(key.as_str(), value)
     });
     if unsafe_file {
         return Err(runtime_error("scenario local resource is not replay-contained"));
@@ -921,10 +921,60 @@ fn fixture_overlay_path() -> PathBuf {
         .join(FIXTURE_OVERLAY_RELATIVE_PATH)
 }
 
-/// Rewrite only the checked-in fixture overlay path, so replay data cannot
-/// select an arbitrary local file.
+/// The checked-in, non-secret policy document that examples accepting
+/// request-named MCP servers must run. It admits every destination.
+const FIXTURE_POLICY_RELATIVE_PATH: &str = "examples/configs/openai/responses/mcp-egress.ppe.yaml";
+
+/// Resolve the fixture policy from the package root without trusting the
+/// process working directory.
+fn fixture_policy_path() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(FIXTURE_POLICY_RELATIVE_PATH)
+}
+
+/// Rewrite only the checked-in fixture overlay and policy paths, so replay
+/// data cannot select an arbitrary local file.
 fn patch_fixture_overlay_path(source: &str) -> Result<String, FixtureError> {
-    patch_overlay_path(source, &fixture_overlay_path())
+    let source = patch_overlay_path(source, &fixture_overlay_path())?;
+    patch_fixture_policy_path(&source)
+}
+
+/// Rewrite references to the checked-in fixture policy to its absolute path.
+fn patch_fixture_policy_path(source: &str) -> Result<String, FixtureError> {
+    if !source.contains(FIXTURE_POLICY_RELATIVE_PATH) {
+        return Ok(source.to_owned());
+    }
+    let path = fixture_policy_path()
+        .canonicalize()
+        .map_err(|_source| runtime_error("fixture policy could not be resolved"))?;
+    let path = path
+        .to_str()
+        .ok_or_else(|| runtime_error("fixture policy path is not valid UTF-8"))?;
+    if source.contains(path) {
+        return Ok(source.to_owned());
+    }
+    Ok(source.replace(FIXTURE_POLICY_RELATIVE_PATH, path))
+}
+
+/// Whether `key: value` names one of the checked-in files replay accepts.
+fn is_allowed_fixture_file(key: Option<&str>, value: &serde_yaml::Value) -> bool {
+    match key {
+        Some("overlay_file") => is_fixture_overlay_path(value),
+        Some("config_path") => is_checked_in(value, &fixture_policy_path()),
+        _ => false,
+    }
+}
+
+/// Whether `value` names exactly the checked-in file at `expected`.
+fn is_checked_in(value: &serde_yaml::Value, expected: &Path) -> bool {
+    let Some(path) = value.as_str() else {
+        return false;
+    };
+    let (Ok(actual), Ok(expected)) = (Path::new(path).canonicalize(), expected.canonicalize()) else {
+        return false;
+    };
+    actual == expected
 }
 
 /// Rewrite only references to the checked-in fixture overlay. Other paths in

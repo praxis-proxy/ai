@@ -289,7 +289,7 @@ test-integration-experimental:
 	PRAXIS_AI_BIN=$(abspath $(or $(CARGO_TARGET_DIR),target)/debug/praxis-ai) \
 	cargo test -p praxis-tests-integration --features openai-all,store-all,$(INTEGRATION_EXPERIMENTAL_FEATURES) --test suite \
 		-- examples::azure_ad examples::gcp_adc examples::lakera_guard examples::token_rate_limit examples::token_quota examples::token_ceiling examples::inflight_tracking \
-		examples::model_catalog examples::vertex_anthropic examples::anthropic_mcp_connector body_contracts \
+		examples::model_catalog examples::vertex_anthropic examples::anthropic_mcp_connector examples::anthropic_mcp_request_named_servers body_contracts \
 		$(if $(V),--nocapture)
 
 test-inference-fixtures: test-inference-fixtures-core test-inference-xtask

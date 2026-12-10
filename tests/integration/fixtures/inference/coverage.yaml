@@ -398,6 +398,15 @@ features:
     providers:
       synthetic:
         status: synthetic_only
+  - id: responses.chat.text_format_defaults
+    scopes:
+      - openai_responses_to_chat_completions
+    status: synthetic_only
+    scenarios:
+      - responses/chat-basic-nonstream
+    providers:
+      synthetic:
+        status: synthetic_only
   - id: responses.chat.response.text
     scopes:
       - openai_responses_to_chat_completions
@@ -572,6 +581,15 @@ features:
     status: synthetic_only
     scenarios:
       - responses/chat-tool-text-output
+    providers:
+      synthetic:
+        status: synthetic_only
+  - id: responses.chat.tools.cache_breakpoints
+    scopes:
+      - openai_responses_to_chat_completions
+    status: synthetic_only
+    scenarios:
+      - responses/chat-tool-cache-breakpoints
     providers:
       synthetic:
         status: synthetic_only

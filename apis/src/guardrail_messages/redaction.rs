@@ -6,18 +6,40 @@
 use serde_json::Value;
 
 use super::{
-    GuardrailMessageDirection, GuardrailMessageExtractError, extract_parsed_guardrail_messages, parse_guardrail_body,
+    GuardrailMessageDirection, GuardrailMessageExtractError, ReasoningKind, extract_parsed_guardrail_messages,
+    parse_guardrail_body,
 };
 use crate::{
     anthropic::routes::is_create_message, openai::responses::routes::is_create_response,
     operation_classifier::AiOperationMatch,
 };
 
+/// Mutation policy for one canonical message.
+#[derive(Debug)]
+pub(super) enum TextTarget {
+    /// A single safe native rewrite path, if one exists.
+    Answer(Option<String>),
+    /// Visible provider reasoning is always screen-only.
+    Reasoning(ReasoningKind),
+}
+
+impl TextTarget {
+    /// A native field eligible for replacement.
+    fn writable_path(&self) -> Option<&str> {
+        match self {
+            Self::Answer(path) => path.as_deref(),
+            Self::Reasoning(_) => None,
+        }
+    }
+}
+
 /// Original native locations indexed by the corresponding checked message.
 #[derive(Debug)]
 pub struct GuardrailTextLocations {
-    /// Native JSON paths indexed by canonical message index.
-    paths: Vec<Option<String>>,
+    /// Screening and rewrite policies indexed by canonical message index.
+    pub(super) targets: Vec<TextTarget>,
+    /// Whether the native response contains reasoning, including opaque state.
+    pub(super) contains_reasoning: bool,
     /// Whether the operation uses the Responses protocol.
     is_responses: bool,
     /// Direction of the checked body.
@@ -25,11 +47,41 @@ pub struct GuardrailTextLocations {
 }
 
 impl GuardrailTextLocations {
+    /// Initialize the locations for the selected operation and direction.
+    pub(super) fn new(operation: AiOperationMatch, direction: GuardrailMessageDirection) -> Self {
+        Self {
+            targets: Vec::new(),
+            contains_reasoning: false,
+            is_responses: is_create_response(operation.application_protocol, operation.operation_id),
+            direction,
+        }
+    }
+
+    /// Whether the native response contains any reasoning state.
+    pub fn contains_reasoning(&self) -> bool {
+        self.contains_reasoning
+    }
+
+    /// Whether any output check contains readable reasoning.
+    pub fn has_visible_reasoning(&self) -> bool {
+        self.targets
+            .iter()
+            .any(|target| matches!(target, TextTarget::Reasoning(_)))
+    }
+
+    /// Reasoning policy for the original canonical message index.
+    pub fn reasoning_kind(&self, index: usize) -> Option<ReasoningKind> {
+        match self.targets.get(index) {
+            Some(TextTarget::Reasoning(kind)) => Some(*kind),
+            _ => None,
+        }
+    }
+
     /// Whether a checked message is a native Responses refusal.
     pub fn is_refusal(&self, index: usize) -> bool {
-        self.paths
+        self.targets
             .get(index)
-            .and_then(Option::as_deref)
+            .and_then(TextTarget::writable_path)
             .is_some_and(|path| path.ends_with("/refusal"))
     }
 }
@@ -42,59 +94,68 @@ impl GuardrailTextLocations {
 ///
 /// # Errors
 /// Returns an error if extraction or native location verification fails.
-#[expect(
-    clippy::too_many_lines,
-    reason = "validates native locations against canonical messages"
-)]
 pub fn extract_with_locations(
     operation: AiOperationMatch,
     direction: GuardrailMessageDirection,
     body: &[u8],
 ) -> Result<(Vec<Value>, GuardrailTextLocations), GuardrailMessageExtractError> {
     let mut json = parse_guardrail_body(operation, direction, body)?;
-    let messages = extract_parsed_guardrail_messages(operation, direction, &mut json)?;
-    let responses = is_create_response(operation.application_protocol, operation.operation_id);
+    let mut locations = GuardrailTextLocations::new(operation, direction);
     let anthropic = is_create_message(operation.application_protocol, operation.operation_id);
-    let mut paths = vec![None; messages.len()];
-    if responses || anthropic {
-        let candidates = native_candidates(&json, direction, responses);
-        let role = match direction {
-            GuardrailMessageDirection::Request => "user",
-            GuardrailMessageDirection::Response => "assistant",
-        };
-        let mut candidates = candidates.into_iter();
-        for (index, message) in messages.iter().enumerate() {
-            if message.get("role").and_then(Value::as_str) != Some(role) {
-                continue;
-            }
-            let path = candidates
-                .next()
-                .ok_or(GuardrailMessageExtractError::InvalidShape("guardrail text locations"))?;
-            if let Some(path) = &path {
-                let text = json.pointer(path).and_then(Value::as_str);
-                if text != canonical_text(message) {
-                    return Err(GuardrailMessageExtractError::InvalidShape(
-                        "guardrail text location mismatch",
-                    ));
-                }
-            }
-            let slot = paths
-                .get_mut(index)
-                .ok_or(GuardrailMessageExtractError::InvalidShape("guardrail text locations"))?;
-            *slot = path;
+    let messages = extract_parsed_guardrail_messages(operation, direction, &mut json, &mut locations)?;
+    if locations.is_responses || anthropic {
+        if direction == GuardrailMessageDirection::Request {
+            locations.targets = request_targets(&json, locations.is_responses, &messages)?;
         }
-        if candidates.next().is_some() {
-            return Err(GuardrailMessageExtractError::InvalidShape("guardrail text locations"));
+        verify_targets(&json, &messages, &locations.targets)?;
+    }
+    Ok((messages, locations))
+}
+
+/// Match native user locations to the canonical request conversation.
+fn request_targets(
+    json: &Value,
+    responses: bool,
+    messages: &[Value],
+) -> Result<Vec<TextTarget>, GuardrailMessageExtractError> {
+    let mut candidates = request_candidates(json, responses).into_iter();
+    let mut targets = Vec::with_capacity(messages.len());
+    for message in messages {
+        let path = if message.get("role").and_then(Value::as_str) == Some("user") {
+            candidates
+                .next()
+                .ok_or(GuardrailMessageExtractError::InvalidShape("guardrail text locations"))?
+        } else {
+            None
+        };
+        targets.push(TextTarget::Answer(path));
+    }
+    if candidates.next().is_some() {
+        return Err(GuardrailMessageExtractError::InvalidShape("guardrail text locations"));
+    }
+    Ok(targets)
+}
+
+/// Verify writable targets against the original document before screening.
+fn verify_targets(
+    json: &Value,
+    messages: &[Value],
+    targets: &[TextTarget],
+) -> Result<(), GuardrailMessageExtractError> {
+    if targets.len() != messages.len() {
+        return Err(GuardrailMessageExtractError::InvalidShape("guardrail target count"));
+    }
+    for (target, message) in targets.iter().zip(messages) {
+        let Some(path) = target.writable_path() else {
+            continue;
+        };
+        if json.pointer(path).and_then(Value::as_str) != canonical_text(message) {
+            return Err(GuardrailMessageExtractError::InvalidShape(
+                "guardrail text location mismatch",
+            ));
         }
     }
-    Ok((
-        messages,
-        GuardrailTextLocations {
-            paths,
-            is_responses: responses,
-            direction,
-        },
-    ))
+    Ok(())
 }
 
 /// Return text from a canonical message, including a single cached text part.
@@ -108,13 +169,9 @@ fn canonical_text(message: &Value) -> Option<&str> {
 
 /// Identify native targets in their original order. A `None` entry represents
 /// a selected message that cannot be rewritten, such as a multi-block message.
-#[expect(
-    clippy::too_many_lines,
-    reason = "dispatches all native operation and direction combinations"
-)]
-fn native_candidates(json: &Value, direction: GuardrailMessageDirection, responses: bool) -> Vec<Option<String>> {
-    match (responses, direction) {
-        (true, GuardrailMessageDirection::Request) => match json.get("input") {
+fn request_candidates(json: &Value, responses: bool) -> Vec<Option<String>> {
+    if responses {
+        match json.get("input") {
             Some(Value::String(_)) => vec![Some("/input".to_owned())],
             Some(Value::Array(items)) => items
                 .iter()
@@ -126,37 +183,9 @@ fn native_candidates(json: &Value, direction: GuardrailMessageDirection, respons
                 vec![responses_request_candidate(item, "/input/content")]
             },
             _ => vec![],
-        },
-        (true, GuardrailMessageDirection::Response) => json
-            .get("output")
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, item)| {
-                        match item.get("type").and_then(Value::as_str) {
-                            Some("function_call") => Some(None),
-                            Some("message") => {
-                                let parts = item.get("content").and_then(Value::as_array)?;
-                                // The extractor omits messages with empty concatenated text.
-                                let nonempty = parts.iter().any(|part| {
-                                    part.get("text")
-                                        .or_else(|| part.get("refusal"))
-                                        .and_then(Value::as_str)
-                                        .is_some_and(|s| !s.is_empty())
-                                });
-                                nonempty
-                                    .then(|| content_path(item.get("content"), &format!("/output/{i}/content"), false))
-                            },
-                            _ => None,
-                        }
-                    })
-                    .collect()
-            })
-            .unwrap_or_default(),
-        (false, GuardrailMessageDirection::Request) => json
-            .get("messages")
+        }
+    } else {
+        json.get("messages")
             .and_then(Value::as_array)
             .map(|items| {
                 items
@@ -166,8 +195,7 @@ fn native_candidates(json: &Value, direction: GuardrailMessageDirection, respons
                     .map(|(i, item)| content_path(item.get("content"), &format!("/messages/{i}/content"), true))
                     .collect()
             })
-            .unwrap_or_default(),
-        (false, GuardrailMessageDirection::Response) => vec![content_path(json.get("content"), "/content", false)],
+            .unwrap_or_default()
     }
 }
 
@@ -190,7 +218,7 @@ fn responses_request_candidate(item: &Value, path: &str) -> Option<String> {
 }
 
 /// Resolve one native string or one supported text block to its JSON path.
-fn content_path(content: Option<&Value>, base: &str, allow_string: bool) -> Option<String> {
+pub(super) fn content_path(content: Option<&Value>, base: &str, allow_string: bool) -> Option<String> {
     match content? {
         Value::String(_) if allow_string => Some(base.to_owned()),
         Value::Array(parts) if parts.len() == 1 => {
@@ -243,9 +271,9 @@ pub fn redact_native_body(
     for (index, replacement) in replacements {
         count += 1;
         let path = locations
-            .paths
+            .targets
             .get(index)
-            .and_then(Option::as_deref)
+            .and_then(TextTarget::writable_path)
             .ok_or("unsupported text location")?;
         if !seen.insert(path.to_owned()) {
             return Err("duplicate text location");
@@ -760,5 +788,296 @@ mod tests {
         let bytes = serde_json::to_vec(&body).unwrap();
         let (_, locations) = extract_with_locations(responses(), GuardrailMessageDirection::Request, &bytes).unwrap();
         assert!(redact_native_body(&bytes, &locations, [(0, "masked".into())]).is_err());
+    }
+
+    #[test]
+    fn responses_answer_mutation_respects_every_reasoning_prefix() {
+        let msg = json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"answer"}]});
+        for reasoning in [
+            json!({"type":"reasoning","encrypted_content":"opaque"}),
+            json!({"type":"reasoning","summary":[{"type":"summary_text","text":"think"}]}),
+        ] {
+            let doc = json!({"output":[msg,reasoning,msg]});
+            let bytes = serde_json::to_vec(&doc).unwrap();
+            let (msgs, loc) = extract_with_locations(responses(), GuardrailMessageDirection::Response, &bytes).unwrap();
+            let last = msgs.len() - 1;
+            assert!(redact_native_body(&bytes, &loc, [(last, "ok".into()), (0, "unsafe".into())]).is_err());
+            let updated = redact_native_body(&bytes, &loc, [(last, "masked".into())]).unwrap();
+            assert_eq!(updated["output"][0], msg);
+            assert_eq!(updated["output"][1], reasoning);
+            assert_eq!(updated["output"][2]["content"][0]["text"], "masked");
+        }
+    }
+
+    #[test]
+    fn anthropic_answer_path_counts_only_text_and_respects_later_state() {
+        let answer = json!({"type":"text","text":"answer"});
+        let empty = json!({"type":"thinking","thinking":"","signature":"signature"});
+        let opaque = json!({"type":"redacted_thinking","data":"opaque"});
+        let thinking = json!({"type":"thinking","thinking":"think","signature":"signed"});
+        for (blocks, allowed) in [
+            (json!([empty, opaque, thinking, answer]), true),
+            (json!([answer, empty]), false),
+            (json!([answer, opaque]), false),
+            (json!([answer, thinking]), false),
+            (json!([thinking, answer, answer]), false),
+        ] {
+            let body = serde_json::to_vec(&json!({"role":"assistant","content":blocks})).unwrap();
+            let (msgs, loc) = extract_with_locations(anthropic(), GuardrailMessageDirection::Response, &body).unwrap();
+            let updated = redact_native_body(&body, &loc, [(msgs.len() - 1, "masked".into())]);
+            assert_eq!(updated.is_ok(), allowed);
+            if let Ok(doc) = updated {
+                assert_eq!(
+                    doc["content"],
+                    json!([empty,opaque,thinking,{"type":"text","text":"masked","citations":null}])
+                );
+                assert!(redact_native_body(&body, &loc, [(0, "changed thought".into())]).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn reasoning_only_requires_at_least_one_readable_target() {
+        for (op, doc, expected) in [
+            (
+                responses(),
+                json!({"output":[{"type":"reasoning","summary":[{"type":"summary_text","text":"one"},{"type":"summary_text","text":"two"}],"content":[{"type":"reasoning_text","text":"three"}]}]}),
+                vec!["one", "two", "three"],
+            ),
+            (
+                anthropic(),
+                json!({"role":"assistant","content":[{"type":"thinking","signature":"s","thinking":"one"},{"type":"thinking","signature":"t","thinking":"two"}]}),
+                vec!["one", "two"],
+            ),
+        ] {
+            let body = serde_json::to_vec(&doc).unwrap();
+            let (msgs, loc) = extract_with_locations(op, GuardrailMessageDirection::Response, &body).unwrap();
+            assert_eq!(
+                msgs.iter().map(|m| m["content"].as_str().unwrap()).collect::<Vec<_>>(),
+                expected
+            );
+            for index in 0..msgs.len() {
+                assert!(loc.reasoning_kind(index).is_some());
+                assert!(redact_native_body(&body, &loc, [(index, "replacement".into())]).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn responses_function_calls_keep_their_opaque_reasoning_contract() {
+        let tool = json!({"type":"function_call","name":"lookup","arguments":"{}","call_id":"call1"});
+        for (summary, supported) in [
+            (json!([]), true),
+            (json!([{"type":"summary_text","text":""}]), false),
+            (json!([{"type":"summary_text","text":"readable reasoning"}]), false),
+        ] {
+            let doc = json!({"output":[{"type":"reasoning","summary":summary,"encrypted_content":"opaque"},tool]});
+            let bytes = serde_json::to_vec(&doc).unwrap();
+            let result = extract_with_locations(responses(), GuardrailMessageDirection::Response, &bytes);
+            assert_eq!(
+                result.is_ok(),
+                supported,
+                "unexpected function-call policy for {summary}"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_responses_reasoning_rejects_the_entire_document() {
+        let msg = json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"safe"}]});
+        for item in [
+            json!({"type":"reasoning","extra":"more"}),
+            json!({"type":"reasoning","summary":[null]}),
+            json!({"type":"reasoning","content":[{"text":"missing type"}]}),
+            json!({"type":"reasoning","encrypted_content":{"text":"more"}}),
+            json!({"type":"reasoning","summary":[{"type":"reasoning_text","text":"more"}]}),
+            json!({"type":"reasoning","content":[{"type":"reasoning_text","text":"ok","extra":"more"}]}),
+            json!({"type":"reasoning","summary":[{"type":"summary_text","text":42}]}),
+        ] {
+            let bytes = serde_json::to_vec(&json!({"output":[msg,item]})).unwrap();
+            assert!(extract_with_locations(responses(), GuardrailMessageDirection::Response, &bytes).is_err());
+        }
+    }
+
+    #[test]
+    fn malformed_anthropic_thinking_rejects_the_entire_document() {
+        for block in [
+            json!({"type":"thinking","thinking":"ok"}),
+            json!({"type":"thinking","signature":"","thinking":"ok"}),
+            json!({"type":"thinking","signature":"s","thinking":null}),
+            json!({"type":"thinking","signature":"s","thinking":"ok","extra":"more"}),
+            json!({"type":"redacted_thinking","data":""}),
+            json!({"type":"redacted_thinking","data":"opaque","extra":"more"}),
+        ] {
+            let bytes =
+                serde_json::to_vec(&json!({"role":"assistant","content":[{"type":"text","text":"safe"},block]}))
+                    .unwrap();
+            assert!(extract_with_locations(anthropic(), GuardrailMessageDirection::Response, &bytes).is_err());
+        }
+    }
+
+    #[test]
+    fn opaque_only_responses_have_no_checkable_target() {
+        for (op, doc) in [
+            (
+                responses(),
+                json!({"output":[{"type":"reasoning","encrypted_content":"opaque","content":[]}]}),
+            ),
+            (
+                anthropic(),
+                json!({"role":"assistant","content":[{"type":"thinking","thinking":"","signature":"s"},{"type":"redacted_thinking","data":"opaque"}]}),
+            ),
+        ] {
+            assert!(
+                extract_with_locations(
+                    op,
+                    GuardrailMessageDirection::Response,
+                    &serde_json::to_vec(&doc).unwrap()
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn request_location_mapping_requires_one_candidate_per_user_message() {
+        let doc = json!({"input":"first"});
+        let user = json!({"role":"user","content":"second"});
+        let messages = std::slice::from_ref(&user);
+        assert!(
+            matches!(
+                request_targets(&doc, true, &[]),
+                Err(GuardrailMessageExtractError::InvalidShape("guardrail text locations"))
+            ),
+            "an unmatched native input cannot be forwarded"
+        );
+        assert!(
+            matches!(
+                request_targets(&json!({"input":[]}), true, messages),
+                Err(GuardrailMessageExtractError::InvalidShape("guardrail text locations"))
+            ),
+            "every canonical user message needs a native candidate"
+        );
+    }
+
+    #[test]
+    fn checked_text_must_match_the_count_and_location_of_native_targets() {
+        let doc = json!({"text":"original"});
+        let messages = &[json!({"role":"assistant","content":"other text"})];
+        assert!(
+            matches!(
+                verify_targets(&doc, messages, &[]),
+                Err(GuardrailMessageExtractError::InvalidShape("guardrail target count"))
+            ),
+            "a missing policy entry must reject the full check list"
+        );
+        assert!(
+            matches!(
+                verify_targets(&doc, messages, &[TextTarget::Answer(Some("/text".into()))]),
+                Err(GuardrailMessageExtractError::InvalidShape(
+                    "guardrail text location mismatch"
+                ))
+            ),
+            "a writable target must refer to the exact text submitted to NeMo"
+        );
+    }
+
+    #[test]
+    fn responses_rejects_unsupported_output_alongside_readable_reasoning() {
+        let reasoning = json!({"type":"reasoning","summary":[{"type":"summary_text","text":"safe"}]});
+        let wrong_role =
+            json!({"type":"message","role":"user","content":[{"type":"output_text","text":"wrong author"}]});
+        let check = |sibling: Value| {
+            let bytes = serde_json::to_vec(&json!({"output":[reasoning,sibling]})).unwrap();
+            extract_with_locations(responses(), GuardrailMessageDirection::Response, &bytes).unwrap_err()
+        };
+        assert!(
+            matches!(
+                check(wrong_role),
+                GuardrailMessageExtractError::InvalidShape("OpenAI Responses output message role")
+            ),
+            "wrong output authorship must reject the entire response"
+        );
+        assert!(
+            matches!(
+                check(json!({"type":"unknown_output","text":"unscreened"})),
+                GuardrailMessageExtractError::UnsupportedContent("OpenAI Responses output")
+            ),
+            "an unknown sibling must reject the entire response"
+        );
+    }
+
+    #[test]
+    fn anthropic_plain_string_response_is_screened_and_has_no_block_to_rewrite() {
+        let body = br#"{"role":"assistant","content":"answer"}"#;
+        let (messages, locations) =
+            extract_with_locations(anthropic(), GuardrailMessageDirection::Response, body).unwrap();
+        assert_eq!(
+            messages,
+            [json!({"role":"assistant","content":"answer"})],
+            "the legacy string response must be checked"
+        );
+        assert!(
+            redact_native_body(body, &locations, [(0, "masked".into())]).is_err(),
+            "only a native response text block can be rewritten"
+        );
+    }
+
+    #[test]
+    fn anthropic_thinking_with_a_tool_block_rejects_the_whole_response() {
+        let bytes = br#"{"role":"assistant","content":[{"type":"thinking","thinking":"safe","signature":"s"},{"type":"tool_use","id":"t","name":"lookup","input":{}}]}"#;
+        let error = extract_with_locations(anthropic(), GuardrailMessageDirection::Response, bytes).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                GuardrailMessageExtractError::UnsupportedContent("Anthropic message")
+            ),
+            "tool input cannot be forwarded on the strength of the thinking verdict"
+        );
+    }
+
+    /// Require the extractor to reject the specified native field before any checks can be scheduled.
+    fn assert_invalid_response_shape(op: AiOperationMatch, doc: &Value, expected: &str) {
+        let bytes = serde_json::to_vec(doc).unwrap();
+        let error = extract_with_locations(op, GuardrailMessageDirection::Response, &bytes).unwrap_err();
+        assert!(
+            matches!(error, GuardrailMessageExtractError::InvalidShape(shape) if shape == expected),
+            "expected {expected} to be rejected, got {error}"
+        );
+    }
+
+    #[test]
+    fn responses_rejects_incomplete_message_and_function_items() {
+        let call = json!({"type":"function_call","call_id":"c","name":"lookup","arguments":"{}"});
+        for field in ["call_id", "name", "arguments"] {
+            let mut item = call.clone();
+            item.as_object_mut().unwrap().remove(field);
+            assert_invalid_response_shape(responses(), &json!({"output":[item]}), "OpenAI Responses function call");
+        }
+        assert_invalid_response_shape(responses(), &json!({"output":null}), "OpenAI Responses response output");
+        assert_invalid_response_shape(
+            responses(),
+            &json!({"output":[{"type":"message","content":[]}]}),
+            "OpenAI Responses output message role",
+        );
+    }
+
+    #[test]
+    fn anthropic_rejects_malformed_response_envelopes_and_text_blocks() {
+        for (doc, label) in [
+            (json!({"content":[]}), "Anthropic response role"),
+            (json!({"role":"assistant"}), "Anthropic response content"),
+            (json!({"role":"assistant","content":42}), "Anthropic response content"),
+            (
+                json!({"role":"assistant","content":[{"text":"no type"}]}),
+                "Anthropic content block",
+            ),
+            (
+                json!({"role":"assistant","content":[{"type":"text","text":null}]}),
+                "Anthropic text block",
+            ),
+        ] {
+            assert_invalid_response_shape(anthropic(), &doc, label);
+        }
     }
 }
