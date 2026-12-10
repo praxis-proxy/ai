@@ -2751,6 +2751,155 @@ def compact_client(compact_proxy):
     )
 
 
+@pytest.fixture()
+def interrupted_web_search_client(tmp_path, request, monkeypatch):
+    """Run the hosted-search example against isolated Chat and search servers."""
+    class Backend(ChatCaptureHandler):
+        captured_bodies = []
+        raw_stream = None
+        finite_choices = None
+
+        def do_POST(self):
+            if self.captured_bodies:
+                _set_search_completion(type(self), None, "stop")
+            super().do_POST()
+
+    class Search(BaseHTTPRequestHandler):
+        calls = []
+
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            self.calls.append(self.path)
+            payload = b'{"web":{"results":[{"title":"Local result","url":"https://example.com/","description":"fixture-answer"}]}}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    servers = []
+    for handler in (Backend, Search):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        request.addfinalizer(server.server_close)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        request.addfinalizer(server.shutdown)
+        servers.append(server)
+    port = _free_port()
+    config = Path("examples/configs/openai/responses/web-search-chat-completions.yaml").read_text()
+    config = config.replace("127.0.0.1:8080", f"127.0.0.1:{port}")
+    config = config.replace("127.0.0.1:3001", f"127.0.0.1:{servers[0].server_port}")
+    config = config.replace("provider: brave", "provider: brave\n" +
+                            f'                base_url: "http://127.0.0.1:{servers[1].server_port}"')
+    monkeypatch.setenv("WEB_SEARCH_API_KEY", "local-fixture")
+    config_path = _persist_config(config)
+    request.addfinalizer(lambda: os.unlink(config_path))
+    log_path = tmp_path / "praxis.log"
+    with log_path.open("w") as log_file:
+        proc = subprocess.Popen([_find_binary(), "-c", config_path],
+                                stdout=log_file, stderr=subprocess.STDOUT)
+        try:
+            _wait_for_proxy(port, proc, str(log_path))
+            with _make_openai_client(port, timeout=15) as client:
+                yield client, Backend, Search.calls
+        finally:
+            proc.send_signal(signal.SIGINT)
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+
+
+def _set_search_completion(backend, arguments, finish_reason):
+    message = {"role": "assistant", "content": "fixture-answer"}
+    if arguments is not None:
+        message = {"role": "assistant", "content": None, "tool_calls": [{
+            "id": "call_search", "type": "function",
+            "function": {"name": "web_search", "arguments": arguments},
+        }]}
+    backend.finite_choices = [{"index": 0, "message": message, "finish_reason": finish_reason}]
+    delta = json.loads(json.dumps(message))
+    if arguments is not None:
+        delta["tool_calls"][0]["index"] = 0
+    frames = [{"id": "chatcmpl_search", "object": "chat.completion.chunk", "model": VLLM_MODEL,
+               "choices": [{"index": 0, "delta": part, "finish_reason": reason}]}
+              for part, reason in [(delta, None), ({}, finish_reason)]]
+    backend.raw_stream = ("".join("data: " + json.dumps(frame) + "\n\n" for frame in frames)
+                          + "data: [DONE]\n\n").encode()
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["finite", "streaming"])
+@pytest.mark.parametrize("finish_reason,reason", [("length", "max_output_tokens"),
+                                                 ("content_filter", "content_filter")])
+@pytest.mark.parametrize("arguments", ['{"queries":["par', "", '{"queries":["complete"]}'],
+                         ids=["truncated", "empty", "complete-json"])
+def test_interrupted_web_search_preserves_incomplete(
+    interrupted_web_search_client, stream, finish_reason, reason, arguments,
+):
+    client, backend, searches = interrupted_web_search_client
+    _set_search_completion(backend, arguments, finish_reason)
+    response = client.responses.create(model=VLLM_MODEL, input="Search", store=False,
+                                       stream=stream, tools=[{"type": "web_search"}],
+                                       max_output_tokens=16)
+    if stream:
+        events = _collect_stream(response)
+        terminals = [event for event in events if event.type in TERMINAL_RESPONSE_EVENTS]
+        assert [event.type for event in terminals] == ["response.incomplete"]
+        response = terminals[0].response
+        done = [event.item.model_dump(exclude_none=True) for event in events
+                if event.type == "response.output_item.done"]
+        assert done == [item.model_dump(exclude_none=True) for item in response.output]
+        assert [event.output_index for event in events if event.type == "response.output_item.done"] == [0]
+        assert not any(event.type.startswith("response.web_search_call.") for event in events), (
+            "an interrupted argument string must not claim search execution progress"
+        )
+    assert response.status == "incomplete"
+    assert response.incomplete_details.reason == reason
+    item, = response.output
+    assert item.type == "web_search_call"
+    assert item.status == "failed"
+    assert item.model_dump(exclude_none=True).get("action") is None
+    assert searches == [], "an interrupted call must never reach the search provider"
+    assert len(backend.captured_bodies) == 1, "an interrupted response must not resume inference"
+    assert backend.captured_bodies[0]["max_completion_tokens"] == 16
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["finite", "streaming"])
+def test_completed_web_search_still_executes(interrupted_web_search_client, stream):
+    client, backend, searches = interrupted_web_search_client
+    _set_search_completion(backend, '{"queries":["complete"]}', "tool_calls")
+    response = client.responses.create(model=VLLM_MODEL, input="Search", store=False,
+                                       stream=stream, tools=[{"type": "web_search"}])
+    if stream:
+        events = _collect_stream(response)
+        assert events[-1].type == "response.completed"
+        response = events[-1].response
+    assert response.status == "completed"
+    assert response.output_text == "fixture-answer"
+    assert len(searches) == 1
+    assert len(backend.captured_bodies) == 2
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["finite", "streaming"])
+def test_malformed_completed_web_search_still_fails(interrupted_web_search_client, stream):
+    client, backend, searches = interrupted_web_search_client
+    _set_search_completion(backend, '{"queries":["par', "tool_calls")
+    options = dict(model=VLLM_MODEL, input="Search", store=False,
+                   stream=stream, tools=[{"type": "web_search"}])
+    if stream:
+        events = _collect_stream(client.responses.create(**options))
+        assert events[-1].type == "response.failed"
+        assert events[-1].response.error.code == "server_error"
+    else:
+        with pytest.raises(APIStatusError) as error:
+            client.responses.create(**options)
+        assert error.value.status_code == 500
+    assert searches == []
+    assert len(backend.captured_bodies) == 1
+
+
 @pytest.fixture(scope="session")
 def web_search_chat_streaming_proxy(
     tmp_path_factory, request, search_server, backend_endpoint, nemo_guardrails_server

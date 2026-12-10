@@ -1631,6 +1631,37 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_private_web_search_preserves_incomplete_without_an_action() {
+        for tool_type in ["web_search", "web_search_preview"] {
+            let request = json!({"model": "m", "tools": [{"type": tool_type}]});
+            let context =
+                super::chat_completions::ResponseContext::from_responses_request(&request, "resp_ws".to_owned(), 0);
+            for (finish_reason, reason) in [("length", "max_output_tokens"), ("content_filter", "content_filter")] {
+                for arguments in ["", "{\"queries\":[\"par", "{\"queries\":[\"complete\"]}"] {
+                    let response = json!({"id": "c1", "object": "chat.completion", "model": "m", "choices": [{
+                        "finish_reason": finish_reason,
+                        "message": {"role": "assistant", "content": "Before search", "tool_calls": [{
+                            "id": "call_ws", "type": "function",
+                            "function": {"name": "web_search", "arguments": arguments}
+                        }]}
+                    }]});
+                    let mapped =
+                        super::chat_completions::chat_response_to_response_resource(&response, &context).unwrap();
+                    assert_eq!(mapped["status"], "incomplete");
+                    assert_eq!(mapped["incomplete_details"], json!({"reason": reason}));
+                    assert_eq!(mapped["output"][0]["content"][0]["text"], "Before search");
+                    assert_eq!(
+                        mapped["output"][1],
+                        json!({
+                            "id": "call_ws", "type": "web_search_call", "status": "failed"
+                        })
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn malformed_private_web_search_arguments_are_rejected() {
         let request = json!({"model": "m", "tools": [{"type": "web_search"}]});
         let context =

@@ -1,0 +1,38 @@
+version: 1
+id: responses/chat-web-search-interrupted
+description: A token limit interrupts hosted search arguments without losing the incomplete response.
+protocol: openai_responses
+example_config: openai/responses/web-search-chat-completions-fixture.yaml
+upstream_authority: 127.0.0.1:3001
+features:
+  - responses.chat.web_search_interrupted
+turns:
+  - name: initial
+    request:
+      method: POST
+      path: /v1/responses
+      headers:
+        content-type:
+          - application/json
+      body:
+        kind: json
+        value:
+          model: ${MODEL}
+          input: Find the latest Praxis Proxy release.
+          max_output_tokens: 16
+          store: false
+          stream: false
+          tools:
+            - type: web_search
+              external_web_access: true
+              search_content_types: [text, image]
+              search_context_size: high
+          tool_choice:
+            type: web_search
+    expect:
+      client_status: 200
+      client_body_kind: json
+      upstream_path: /v1/chat/completions
+      upstream_body_kind: json
+      client_sse_events: []
+      upstream_sse_events: []

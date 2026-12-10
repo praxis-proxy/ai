@@ -1135,12 +1135,12 @@ impl StreamConverter {
             self.charge_bytes(name.len())?;
             self.tool_calls[position].name.push_str(name);
         }
+        let context = self.response_context(inputs, None);
+        let is_web_search = self.tool_calls[position].name == "web_search" && context_has_web_search(&context);
+        self.tool_calls[position].is_web_search = is_web_search;
         if let Some(arguments) = function.arguments.as_deref()
             && !arguments.is_empty()
         {
-            let context = self.response_context(inputs, None);
-            let is_web_search = self.tool_calls[position].name == "web_search" && context_has_web_search(&context);
-            self.tool_calls[position].is_web_search = is_web_search;
             if is_web_search {
                 // The private Chat function's arguments are not a public
                 // Responses function call. Accumulate them until the query is
@@ -1476,10 +1476,13 @@ impl StreamConverter {
                 let name = self.tool_calls[position].name.clone();
                 let arguments = self.tool_calls[position].arguments.clone();
                 let item = if self.tool_calls[position].is_web_search {
-                    web_search_call_output_item_from_parts(&call_id, &arguments, "in_progress").map_err(|error| {
-                        tracing::trace!(%error, "web-search call could not form a canonical output item");
-                        ConvertError::InvalidTerminalResource
-                    })?
+                    let mut item =
+                        web_search_call_output_item_from_parts(&call_id, &arguments, status).map_err(|error| {
+                            tracing::trace!(%error, "web-search call could not form a canonical output item");
+                            ConvertError::InvalidTerminalResource
+                        })?;
+                    item["status"] = json!("in_progress");
+                    item
                 } else {
                     function_call_output_item_from_parts(&call_id, &name, "", "in_progress")
                 };
