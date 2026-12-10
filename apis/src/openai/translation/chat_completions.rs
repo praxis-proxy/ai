@@ -2357,7 +2357,7 @@ fn append_tool_call_outputs(
     };
 
     for tool_call in tool_calls {
-        if context_has_web_search(context) && tool_call_function_name(tool_call) == Some("web_search") {
+        if tools_have_web_search(context.tools) && tool_call_function_name(tool_call) == Some("web_search") {
             output.push(web_search_call_output_item(tool_call, status)?);
         } else {
             output.push(function_call_output_item(tool_call, status));
@@ -2366,9 +2366,9 @@ fn append_tool_call_outputs(
     Ok(())
 }
 
-/// Return whether the original request declared hosted web search.
-pub(crate) fn context_has_web_search(context: &ResponseContext<'_>) -> bool {
-    context.tools.iter().any(|tool| {
+/// Return whether the borrowed tool declarations include hosted web search.
+pub(crate) fn tools_have_web_search(tools: &[Value]) -> bool {
+    tools.iter().any(|tool| {
         tool.get("type")
             .and_then(Value::as_str)
             .is_some_and(is_web_search_tool_type)
@@ -2405,12 +2405,18 @@ pub(crate) fn web_search_call_output_item_from_parts(
     if call_id.is_empty() {
         return Err(TranslationError::InvalidWebSearchCall("missing call id"));
     }
+    // Token and content-filter limits can interrupt the JSON argument string.
+    // No search action was taken, so preserve the response-level interruption
+    // without requiring or inventing a complete action. Retain the existing
+    // failed item status for interrupted hosted calls.
+    if status == "incomplete" {
+        return Ok(json!({
+            "id": call_id,
+            "type": "web_search_call",
+            "status": "failed"
+        }));
+    }
     let action = web_search_action(arguments)?;
-    // The response can be incomplete because generation hit a token or content
-    // filter limit, but WebSearchToolCall has no `incomplete` item status.
-    // Preserve the response-level status and represent the interrupted hosted
-    // call with the schema's fail-closed `failed` status.
-    let status = if status == "incomplete" { "failed" } else { status };
 
     Ok(json!({
         "id": call_id,

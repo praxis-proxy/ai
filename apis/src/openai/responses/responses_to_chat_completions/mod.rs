@@ -128,6 +128,9 @@ struct ChatStreamOutputHandoff(usize);
 /// Streaming Chat Completions SSE responses are translated incrementally into
 /// Responses SSE events by an internal state machine that reuses the finite
 /// translation builders for the terminal snapshot.
+/// A token or content-filter limit preserves the response's `incomplete`
+/// status even when search arguments are unfinished. The interrupted search
+/// item has status `failed` and no action, and is never dispatched.
 ///
 /// Configure `path_rewrite` after this filter when the upstream endpoint must
 /// change from `/v1/responses` to `/v1/chat/completions`.

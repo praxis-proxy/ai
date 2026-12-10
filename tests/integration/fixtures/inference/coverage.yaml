@@ -1116,3 +1116,14 @@ features:
     providers:
       synthetic:
         status: synthetic_only
+  - id: responses.chat.web_search_interrupted
+    scopes:
+      - openai_responses_to_chat_completions
+    status: synthetic_only
+    scenarios:
+      - responses/chat-web-search-interrupted
+      - responses/chat-web-search-interrupted-stream
+    providers:
+      synthetic:
+        status: synthetic_only
+    reason: Controlled truncated arguments with a length terminal on both transports. The SDK tests also exercise the full hosted-search pipeline, content-filter interruptions, empty arguments, and no-dispatch behavior.
