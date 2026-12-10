@@ -303,8 +303,8 @@
           "feature": "upstream-error-midstream",
           "label": "Mid-stream upstream failure is surfaced",
           "status": "translated",
-          "note": "A `data: {\"error\":{...}}` chunk after a 200 becomes a terminal Anthropic `error` event and suppression of later events, with no message_stop. The category comes from the upstream `type` or, failing that, the HTTP status in `code`, falling back to api_error; the upstream message reaches the client and is never logged.",
-          "evidence": "apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:648-769",
+          "note": "A `data: {\"error\":{...}}` chunk after a 200 becomes a terminal Anthropic `error` event and suppression of later events, with no message_stop. The category comes from the upstream `type` or, failing that, the HTTP error status in `code` (400-599; provider-specific codes fall back), falling back to api_error; the upstream message reaches the client and is never logged.",
+          "evidence": "apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:648-772",
           "blocker": null
         },
         {

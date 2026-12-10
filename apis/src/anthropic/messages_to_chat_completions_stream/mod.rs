@@ -749,7 +749,9 @@ fn reject_upstream_error(state: &mut StreamState, error: &Value, output: &mut Ve
 /// Map an upstream error object to the nearest pinned Anthropic category.
 ///
 /// Backends either name a category in `type` or report the HTTP status in
-/// `code`; anything unrecognized becomes `api_error`.
+/// `code`. A `code` outside the HTTP error range 400–599 is a
+/// provider-specific code such as 1001, not a status, and falls back with
+/// everything else to `api_error`.
 fn upstream_error_type(error: &Value) -> crate::anthropic::wire::ErrorType {
     use crate::anthropic::wire::ErrorType;
 
@@ -762,6 +764,7 @@ fn upstream_error_type(error: &Value) -> crate::anthropic::wire::ErrorType {
                 .get("code")
                 .and_then(Value::as_u64)
                 .and_then(|code| u16::try_from(code).ok())
+                .filter(|code| (400..=599).contains(code))
                 .map(ErrorType::from_status)
         })
         .unwrap_or(ErrorType::Api)
@@ -1991,6 +1994,12 @@ mod tests {
                 r#"{"message":"bad request","type":"BadRequestError","code":400}"#,
                 "invalid_request_error",
                 "bad request",
+            ),
+            (
+                "provider-specific code",
+                r#"{"message":"vendor failure","code":1001}"#,
+                "api_error",
+                "vendor failure",
             ),
             (
                 "unknown category",
