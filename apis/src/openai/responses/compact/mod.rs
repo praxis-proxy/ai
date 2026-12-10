@@ -50,8 +50,9 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use bytes::Bytes;
 use praxis_filter::{
-    BodyAccess, BodyMode, BoundUpstreamBodyOutcome, FilterAction, FilterError, HttpFilter, HttpFilterContext,
-    parse_filter_config,
+    BodyAccess, BodyMode, BoundUpstreamBodyOutcome, CalloutOutcome, CalloutResponse, ChainBindingContext, ClusterRef,
+    FilterAction, FilterError, FilterPipeline, FilteredSubrequestExecutor, HttpFilter, HttpFilterContext,
+    RequestExtensions, StagedCluster, SubrequestRuntime, parse_filter_config,
 };
 use serde_json::Value;
 use tracing::{debug, warn};
@@ -128,6 +129,20 @@ struct CompactionParams {
     compaction_model: Option<String>,
 }
 
+/// Distinguish budget exhaustion from other callout failures.
+#[derive(Debug)]
+enum SummarizationError {
+    ResponseTooLarge,
+    /// The configured timeout could not be represented as a deadline.
+    InvalidDeadline,
+    /// The outbound chain or executor returned an error.
+    ExecutorError,
+    /// The outbound chain selected streaming for a buffered callout.
+    StreamingResponse,
+    /// The executor returned an outcome this callout does not handle.
+    UnsupportedOutcome,
+}
+
 /// Result of a successful summarization callout.
 struct Summarization {
     /// The generated summary text.
@@ -182,8 +197,7 @@ struct Summarization {
 /// ```yaml
 /// filter: openai_responses_compact
 /// allow_pre_security_callout: true
-/// inference_url: "http://localhost:11434/v1/chat/completions"
-/// allow_private_inference_url: true
+/// cluster: inference-backend
 /// default_model: llama3.2:1b
 /// ```
 ///
@@ -192,8 +206,8 @@ struct Summarization {
 /// ```yaml
 /// filter: openai_responses_compact
 /// allow_pre_security_callout: true
-/// inference_url: "http://localhost:11434/v1/chat/completions"
-/// allow_private_inference_url: true
+/// cluster: inference-backend
+/// path: /v1/chat/completions
 /// default_model: gpt-4o-mini
 /// tiktoken_encoding: cl100k_base
 /// summary_prefix: "[Previous conversation summary]\n\n"
@@ -204,6 +218,10 @@ struct Summarization {
 pub struct CompactFilter {
     /// HTTP client for the summarization inference call.
     client: SubRequestClient,
+    /// Bound summarization cluster.
+    cluster: ClusterRef,
+    /// Per-instance outbound filters.
+    outbound: std::sync::Arc<FilterPipeline>,
     /// Validated filter configuration.
     config: ValidatedConfig,
 }
@@ -214,37 +232,41 @@ impl CompactFilter {
     /// # Errors
     ///
     /// Returns [`FilterError`] if config validation fails.
-    pub fn from_config(config: &serde_yaml::Value) -> Result<Box<dyn HttpFilter>, FilterError> {
-        let client = subrequest::isolated_client(4);
-        Self::build(config, client)
-    }
-
-    /// Create a filter from parsed YAML config using a shared sub-request client.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`FilterError`] if config validation fails.
-    pub fn from_config_with_client(
+    pub fn from_config_with_binding(
         config: &serde_yaml::Value,
+        binding: &ChainBindingContext<'_>,
         client: SubRequestClient,
     ) -> Result<Box<dyn HttpFilter>, FilterError> {
-        Self::build(config, client)
+        Ok(Box::new(Self::build(config, binding, client)?))
     }
 
-    /// Shared constructor: parse config, validate, eager-init tiktoken, and box.
-    fn build(config: &serde_yaml::Value, client: SubRequestClient) -> Result<Box<dyn HttpFilter>, FilterError> {
+    fn build(
+        config: &serde_yaml::Value,
+        binding: &ChainBindingContext<'_>,
+        client: SubRequestClient,
+    ) -> Result<Self, FilterError> {
+        for removed in ["inference_url", "allow_private_inference_url"] {
+            if config.get(removed).is_some() {
+                return Err(format!("openai_responses_compact: {removed} was removed; configure a top-level cluster and reference it with cluster").into());
+            }
+        }
         let cfg: CompactFilterConfig = parse_filter_config("openai_responses_compact", config)?;
         let validated = build_config(&cfg)?;
         eager_init_tiktoken(&validated.tiktoken_encoding);
-        Ok(Box::new(Self {
+        Ok(Self {
+            cluster: binding
+                .cluster(&cfg.cluster)
+                .map_err(|err| format!("openai_responses_compact: cluster '{}': {err}", cfg.cluster))?,
+            outbound: std::sync::Arc::new(binding.bind_chain(&cfg.outbound_chain)?),
             client,
             config: validated,
-        }))
+        })
     }
 
     /// Run the summarization callout and return the summary text.
     async fn execute_compaction(
         &self,
+        runtime: SubrequestRuntime,
         state: &mut ResponsesState,
         params: &CompactionParams,
         conversation_text: &str,
@@ -255,7 +277,7 @@ impl CompactFilter {
         let timeout = Duration::from_millis(self.config.callout.timeout_ms);
         let response_limit = compaction_response_limit(state.simple_budget)?;
         let result = self
-            .execute_summarization_callout(request, response_limit, timeout)
+            .execute_summarization_callout(runtime, request, response_limit, timeout)
             .await;
         if let Some(budget) = state.simple_budget.as_mut() {
             match &result {
@@ -267,9 +289,7 @@ impl CompactFilter {
                         return Err(reject_compaction_budget());
                     }
                 },
-                Err(subrequest::SubRequestError::ResponseTooLarge { .. })
-                    if response_limit < MAX_SUMMARIZATION_RESPONSE_BYTES =>
-                {
+                Err(SummarizationError::ResponseTooLarge) if response_limit < MAX_SUMMARIZATION_RESPONSE_BYTES => {
                     return Err(reject_compaction_budget());
                 },
                 _ => {},
@@ -278,39 +298,37 @@ impl CompactFilter {
         Ok(self.handle_subrequest_result(result)?.map(|s| s.content))
     }
 
-    /// Dial the operator-configured inference endpoint for a summarization.
-    ///
-    /// The destination is `inference_url` from the filter config, so it resolves
-    /// through the shared DNS cache ([`UrlResolutionPolicy::OperatorCached`]).
-    /// The result is mapped back to [`SubRequestError`] so both callout callers
-    /// share [`handle_subrequest_result`](Self::handle_subrequest_result).
-    ///
-    /// [`UrlResolutionPolicy::OperatorCached`]: subrequest::UrlResolutionPolicy::OperatorCached
-    /// [`SubRequestError`]: subrequest::SubRequestError
+    /// Stage the configured cluster before running the outbound filters.
     async fn execute_summarization_callout(
         &self,
-        request: SubRequest,
+        runtime: SubrequestRuntime,
+        mut request: SubRequest,
         response_limit: usize,
         timeout: Duration,
-    ) -> Result<subrequest::SubResponse, subrequest::SubRequestError> {
-        self.client
-            .execute_url(
-                &self.config.inference_url,
-                request,
-                subrequest::address_policy_hook(self.config.address_policy),
-                subrequest::UrlResolutionPolicy::OperatorCached,
-                timeout,
-                response_limit,
-                None,
-            )
-            .await
-            .map_err(subrequest::map_url_error)
+    ) -> Result<subrequest::SubResponse, SummarizationError> {
+        request.uri = self.config.path.clone();
+        let mut extensions = RequestExtensions::default();
+        extensions.insert(StagedCluster::new(&self.cluster));
+        let executor =
+            FilteredSubrequestExecutor::for_callout(self.client.clone(), runtime, 0, response_limit, timeout);
+        let deadline = std::time::Instant::now()
+            .checked_add(timeout)
+            .ok_or(SummarizationError::InvalidDeadline)?;
+        match Box::pin(executor.run_classified(&self.outbound, &request, extensions, deadline)).await {
+            Ok(CalloutOutcome::Response(CalloutResponse::Buffered(response))) => Ok(response),
+            Ok(CalloutOutcome::ResponseTooLarge { .. }) => Err(SummarizationError::ResponseTooLarge),
+            Ok(CalloutOutcome::Response(CalloutResponse::Streaming { .. })) => {
+                Err(SummarizationError::StreamingResponse)
+            },
+            Ok(_) => Err(SummarizationError::UnsupportedOutcome),
+            Err(_) => Err(SummarizationError::ExecutorError),
+        }
     }
 
     /// Map a subrequest result to a parsed summarization or a filter action.
     fn handle_subrequest_result(
         &self,
-        result: Result<subrequest::SubResponse, subrequest::SubRequestError>,
+        result: Result<subrequest::SubResponse, SummarizationError>,
     ) -> Result<Option<Summarization>, FilterAction> {
         match result {
             Ok(resp) if (200..300).contains(&(resp.status as usize)) => {
@@ -324,7 +342,7 @@ impl CompactFilter {
                 self.on_callout_error("summarization callout rejected")
             },
             Err(e) => {
-                warn!(error = %e, "summarization callout failed");
+                warn!(cluster = self.cluster.name(), failure = ?e, "summarization callout failed");
                 self.on_callout_error("summarization callout failed")
             },
         }
@@ -333,6 +351,7 @@ impl CompactFilter {
     /// Run a summarization callout for an explicit compact request.
     async fn summarize_messages(
         &self,
+        runtime: SubrequestRuntime,
         req: &ExplicitCompactRequest,
         messages: &[Value],
         budget: &mut Option<SimpleBudget>,
@@ -342,14 +361,12 @@ impl CompactFilter {
         let timeout = Duration::from_millis(self.config.callout.timeout_ms);
         let response_limit = compaction_response_limit(*budget)?;
         let result = self
-            .execute_summarization_callout(request, response_limit, timeout)
+            .execute_summarization_callout(runtime, request, response_limit, timeout)
             .await;
         if let Some(budget) = budget.as_mut() {
             match &result {
                 Ok(response) => reserve_compact_bytes(budget, response.body.len(), COMPACTION_RESPONSE_MULTIPLIER)?,
-                Err(subrequest::SubRequestError::ResponseTooLarge { .. })
-                    if response_limit < MAX_SUMMARIZATION_RESPONSE_BYTES =>
-                {
+                Err(SummarizationError::ResponseTooLarge) if response_limit < MAX_SUMMARIZATION_RESPONSE_BYTES => {
                     return Err(reject_compaction_budget());
                 },
                 _ => {},
@@ -386,7 +403,11 @@ impl CompactFilter {
     }
 
     /// Check the threshold and run summarization if it is exceeded.
-    async fn check_and_summarize(&self, state: &mut ResponsesState) -> Result<Option<String>, FilterAction> {
+    async fn check_and_summarize(
+        &self,
+        runtime: SubrequestRuntime,
+        state: &mut ResponsesState,
+    ) -> Result<Option<String>, FilterAction> {
         let config = extract_compaction_config(&state.context_management)
             .map_err(|message| reject_compact(400, "invalid_request_error", &message))?;
         let Some(config) = config else {
@@ -412,7 +433,8 @@ impl CompactFilter {
             return Ok(None);
         };
         validate_reactive_compaction_source(state)?;
-        self.execute_compaction(state, &params, &conversation_text).await
+        self.execute_compaction(runtime, state, &params, &conversation_text)
+            .await
     }
 
     /// Handle an explicit `POST /v1/responses/compact` request.
@@ -510,7 +532,13 @@ impl CompactFilter {
             debug!("explicit compact of an empty conversation; persisting no-op compaction");
             None
         } else {
-            Box::pin(self.summarize_messages(writer.req, writer.messages, budget)).await?
+            Box::pin(self.summarize_messages(
+                SubrequestRuntime::from_context(writer.ctx),
+                writer.req,
+                writer.messages,
+                budget,
+            ))
+            .await?
         };
         if let Some(summary) = summary {
             writer.persist_compacted(&summary, budget).await
@@ -588,6 +616,22 @@ fn reject_compaction_budget() -> FilterAction {
 
 #[async_trait]
 impl HttpFilter for CompactFilter {
+    fn visit_nested_pipelines(&mut self, visitor: &mut dyn FnMut(&mut FilterPipeline)) {
+        if let Some(chain) = std::sync::Arc::get_mut(&mut self.outbound) {
+            visitor(chain);
+        } else {
+            debug_assert!(false, "outbound pipeline must be uniquely owned during configuration");
+        }
+    }
+
+    fn referenced_files(&self) -> Vec<std::path::PathBuf> {
+        self.outbound.referenced_files()
+    }
+
+    fn apply_insecure_options(&self, options: &praxis_core::config::InsecureOptions) {
+        self.outbound.apply_insecure_options(options);
+    }
+
     fn name(&self) -> &'static str {
         "openai_responses_compact"
     }
@@ -646,6 +690,7 @@ impl HttpFilter for CompactFilter {
         if !ensure_compactable_state(ctx) {
             return Ok(FilterAction::Release);
         }
+        let runtime = SubrequestRuntime::from_context(ctx);
         let budgeted = ctx.extensions.get::<AgenticBudgetPolicy>().is_some();
         let Some(state) = ctx.extensions.get_mut::<ResponsesState>() else {
             warn!("ResponsesState missing after ensure_compactable_state");
@@ -658,7 +703,7 @@ impl HttpFilter for CompactFilter {
                 "retained-payload budget state is missing",
             ));
         }
-        let summary = match self.check_and_summarize(state).await {
+        let summary = match self.check_and_summarize(runtime, state).await {
             Ok(Some(summary)) => summary,
             Ok(None) | Err(FilterAction::Release) => return Ok(FilterAction::Release),
             Err(action) => return Ok(action),

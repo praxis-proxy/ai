@@ -400,14 +400,23 @@ def _write_full_flow_config(
         # deterministic mock while the shared inference backend keeps serving real
         # model turns, so the mock records summarizer callouts alone. The 3001
         # cluster was already rewritten to ``resolved_backend`` by the loader.
-        compact_anchor = (
-            f'inference_url: "http://{resolved_backend}/v1/chat/completions"'
-        )
+        compact_anchor = "        cluster: chat-completions-backend\n        # Summarizer"
         assert config.count(compact_anchor) == 1, config
         config = config.replace(
             compact_anchor,
-            f'inference_url: "http://127.0.0.1:{compact_inference_port}'
-            '/v1/chat/completions"',
+            "        cluster: compact-mock\n"
+            "        path: /summary\n"
+            "        outbound_chain:\n"
+            "          name: compact-outbound\n"
+            "          filters:\n"
+            "            - filter: headers\n"
+            "              request_set: [{name: x-summarizer, value: compact}]\n"
+            "        # Summarizer",
+        )
+        config = config.replace(
+            "\nclusters:\n",
+            f'\nclusters:\n  - name: compact-mock\n    endpoints: ["127.0.0.1:{compact_inference_port}"]\n',
+            1,
         )
     if compact_default_model is not None:
         # The summarizer callout body's model defaults to the compact filter's
@@ -1185,8 +1194,13 @@ class CompactionHandler(BaseHTTPRequestHandler):
 
     requests: ClassVar[list[dict]] = []
 
+    transports: ClassVar[list[tuple[str, str | None, str | None]]] = []
+
     def do_POST(self):
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        type(self).transports.append(
+            (self.path, self.headers.get("x-summarizer"), self.headers.get("Authorization"))
+        )
         type(self).requests.append(json.loads(body))
         payload = json.dumps(
             {
@@ -6011,6 +6025,7 @@ class TestResponsesCompactionVLLM:
         assert len(CompactionHandler.requests) == before + 1, (
             "a valid explicit compact must make exactly one summarization callout"
         )
+        assert CompactionHandler.transports[-1] == ("/summary", "compact", None)
         conversation = CompactionHandler.requests[-1]["messages"][1]["content"]
         assert safe_summary in conversation, "the reasoning summary must reach the summarizer"
         assert raw_reasoning not in conversation, (

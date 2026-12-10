@@ -3,13 +3,11 @@
 
 //! Configuration for the `openai_responses_compact` filter.
 
+use praxis_core::config::ChainRef;
 use praxis_filter::FilterError;
 use serde::Deserialize;
 
-use crate::{
-    callout_policy::{self, CalloutSettings, OnFailure},
-    callout_target::{AddressPolicy, validate_configured_http_target},
-};
+use crate::callout_policy::{self, CalloutSettings, OnFailure};
 
 /// Default callout timeout (30 seconds — summarization can be slow).
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
@@ -34,14 +32,18 @@ pub(super) struct CompactFilterConfig {
     #[serde(default)]
     pub allow_pre_security_callout: bool,
 
-    /// URL of the inference backend for summarization calls.
-    /// E.g., `"http://localhost:11434/v1/chat/completions"`
-    pub inference_url: String,
+    /// Top-level cluster serving Chat Completions summarization requests.
+    pub cluster: String,
 
-    /// Allow the inference target to resolve to non-public addresses. Cloud
-    /// metadata, unspecified, and multicast addresses remain blocked.
-    #[serde(default)]
-    pub allow_private_inference_url: bool,
+    /// Absolute request path on the summarization cluster, without a query or fragment. Defaults to
+    /// `/v1/chat/completions`.
+    #[serde(default = "default_path")]
+    pub path: String,
+
+    /// Inline filter chain or named chain applied to the anonymous summarization request. Use credential injection
+    /// here for operator authentication.
+    #[serde(default = "default_outbound_chain")]
+    pub outbound_chain: ChainRef,
 
     /// Default model for summarization when not overridden
     /// in the request's `context_management`.
@@ -72,6 +74,19 @@ pub(super) struct CompactFilterConfig {
     pub status_on_error: Option<u16>,
 }
 
+/// Default Chat Completions endpoint on the cluster.
+fn default_path() -> String {
+    "/v1/chat/completions".to_owned()
+}
+
+/// Run the cluster callout even when no outbound filters are configured.
+fn default_outbound_chain() -> ChainRef {
+    ChainRef::Inline {
+        name: "openai_responses_compact_outbound".to_owned(),
+        filters: Vec::new(),
+    }
+}
+
 /// Default summarization model when not overridden per-request.
 fn default_model() -> String {
     "gpt-4o-mini".to_owned()
@@ -89,11 +104,8 @@ fn default_tiktoken_encoding() -> String {
 /// Validated configuration with defaults applied.
 #[derive(Debug)]
 pub(super) struct ValidatedConfig {
-    /// URL of the inference backend for summarization calls.
-    pub inference_url: String,
-
-    /// Connect-time policy for the inference target.
-    pub address_policy: AddressPolicy,
+    /// Validated origin-form path on the cluster.
+    pub path: http::Uri,
 
     /// Default model for summarization.
     pub default_model: String,
@@ -116,20 +128,24 @@ const SUPPORTED_ENCODINGS: &[&str] = &["cl100k_base", "o200k_base"];
 /// # Errors
 ///
 /// Returns [`FilterError`] if `allow_pre_security_callout` is not
-/// `true`, `inference_url` is empty, `tiktoken_encoding` is not a
+/// `true`, the cluster or path is invalid, `tiktoken_encoding` is not a
 /// supported encoding name, `timeout_ms` is zero, or
 /// `status_on_error` is out of range.
-#[expect(
-    clippy::too_many_lines,
-    reason = "the validation flow keeps all compact callout invariants together"
-)]
 pub(super) fn build_config(raw: &CompactFilterConfig) -> Result<ValidatedConfig, FilterError> {
     validate_pre_security_callout(raw)?;
-    if raw.inference_url.is_empty() {
-        return Err(FilterError::from("openai_responses_compact: inference_url is empty"));
+    if raw.cluster.trim().is_empty() {
+        return Err("openai_responses_compact: cluster must name a top-level cluster".into());
     }
-    let address_policy = AddressPolicy::from_allow_private(raw.allow_private_inference_url);
-    validate_configured_http_target("openai_responses_compact", &raw.inference_url, address_policy)?;
+    let invalid_path = || {
+        FilterError::from(format!(
+            "openai_responses_compact: cluster '{}': path must start with / and contain no query or fragment",
+            raw.cluster
+        ))
+    };
+    if !raw.path.starts_with('/') || raw.path.contains(['?', '#']) {
+        return Err(invalid_path());
+    }
+    let path = raw.path.parse().map_err(|_| invalid_path())?;
 
     if !SUPPORTED_ENCODINGS.contains(&raw.tiktoken_encoding.as_str()) {
         return Err(FilterError::from(format!(
@@ -149,8 +165,7 @@ pub(super) fn build_config(raw: &CompactFilterConfig) -> Result<ValidatedConfig,
     )?;
 
     Ok(ValidatedConfig {
-        inference_url: raw.inference_url.clone(),
-        address_policy,
+        path,
         default_model: raw.default_model.clone(),
         tiktoken_encoding: raw.tiktoken_encoding.clone(),
         summary_prefix: raw
@@ -185,30 +200,26 @@ mod yaml_tests {
     #[test]
     fn on_failure_open_deserializes_from_yaml() {
         let cfg: CompactFilterConfig =
-            serde_yaml::from_str("inference_url: http://localhost/v1/chat/completions\non_failure: open")
-                .expect("should deserialize");
+            serde_yaml::from_str("cluster: inference\non_failure: open").expect("should deserialize");
         assert_eq!(cfg.on_failure, Some(OnFailure::Open));
     }
 
     #[test]
     fn on_failure_closed_deserializes_from_yaml() {
         let cfg: CompactFilterConfig =
-            serde_yaml::from_str("inference_url: http://localhost/v1/chat/completions\non_failure: closed")
-                .expect("should deserialize");
+            serde_yaml::from_str("cluster: inference\non_failure: closed").expect("should deserialize");
         assert_eq!(cfg.on_failure, Some(OnFailure::Closed));
     }
 
     #[test]
     fn on_failure_absent_defaults_to_none() {
-        let cfg: CompactFilterConfig =
-            serde_yaml::from_str("inference_url: http://localhost/v1/chat/completions").expect("should deserialize");
+        let cfg: CompactFilterConfig = serde_yaml::from_str("cluster: inference").expect("should deserialize");
         assert_eq!(cfg.on_failure, None);
     }
 
     #[test]
     fn pre_security_callout_defaults_to_false() {
-        let cfg: CompactFilterConfig =
-            serde_yaml::from_str("inference_url: http://localhost/v1/chat/completions").expect("should deserialize");
+        let cfg: CompactFilterConfig = serde_yaml::from_str("cluster: inference").expect("should deserialize");
         assert!(
             !cfg.allow_pre_security_callout,
             "pre-security callouts must be disabled until explicitly acknowledged"

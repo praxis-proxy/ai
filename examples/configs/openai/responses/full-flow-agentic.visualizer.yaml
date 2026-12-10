@@ -971,12 +971,11 @@ pipeline:
     filter_type: openai_responses_compact
     phase: request-phase pre-security summarization callout in the bound-body managed-responses chain, after rehydrate and file_resolve/doc_extract; fires only when a request carries context_management compaction and its token count exceeds the threshold; declares the experimental bound-upstream request-body phase (bound_upstream_request_body_access) so it can carry managed-responses' inherited bound_upstream condition; OpenAI-bound requests skip it with the rest of the chain
     config:
-      inference_url: http://127.0.0.1:3001/v1/chat/completions
-      allow_private_inference_url: true
+      cluster: chat-completions-backend
       allow_pre_security_callout: true
       default_model: gpt-4o-mini
       timeout_ms: 60000
-    promotes: summarizes prior history via an anonymous Chat callout to inference_url when context_management compaction is present and the token budget is exceeded, preserving the rewritten current-turn tail; transparent passthrough on requests without context_management
+    promotes: summarizes prior history via an anonymous Chat callout to chat-completions-backend when context_management compaction is present and the token budget is exceeded, preserving the rewritten current-turn tail; transparent passthrough on requests without context_management
     scenarios:
       S1:
         state: passthrough
