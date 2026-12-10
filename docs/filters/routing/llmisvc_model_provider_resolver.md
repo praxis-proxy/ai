@@ -7,9 +7,11 @@ Rewrites publisher-ID body `model` values to the short model name for `LLMISvc` 
 
 ## Configuration Notes
 
-Reads the model name from the configured request header (default `X-Model`, typically set by an earlier `model_to_header`). When that value is a publisher ID (`publishers/.../models/<name>`), rewrite the body `"model"` field to `<name>` only. The routing header is never modified -- `KServe` routes on the publisher ID.
+Reads the model name from the configured request header (default `X-Model`, typically set by an earlier `model_to_header`). When that value is a publisher ID (`publishers/.../models/<name>`), rewrite the body `"model"` field to `<name>` only. The routing header is never modified -- `KServe` routes on the publisher ID. Pending trusted mutations override the original client header. Explicit removals and ambiguous mutations never fall back to that client value.
 
-If the header is absent/empty, or the body has no `"model"` field, this filter is a no-op (it does not invent a body `"model"`). It relies on the earlier `model_to_header` to refuse a body that repeats its top-level `"model"`, so it rewrites a single, unambiguous field.
+If the header is absent/empty, or the body has no `"model"` field, this filter is a no-op (it does not invent a body `"model"`). It relies on an earlier validation owner to refuse repeated top-level `"model"` members, so it rewrites a single, unambiguous field. `model_selection` supplies this guarantee only for `POST /v1/chat/completions`. Other paths require `model_to_header` or another documented validation owner.
+
+Translation requires the entire body to parse as `serde_json::Value`. Valid JSON with an out-of-range number such as an unrelated `1e400` is forwarded unchanged. In a respect-client pipeline, selection accepts that request, but the backend receives `publishers/ns/models/small` rather than `small`; the routing header retains the public publisher ID.
 
 Does **not** resolve `ExternalModel` / `ExternalProvider` CRDs, perform weighted provider selection, rewrite `Host`, or inject credentials.
 

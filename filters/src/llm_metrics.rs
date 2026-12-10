@@ -103,7 +103,8 @@ fn ensure_described() {
 pub fn resolve_model(ctx: &HttpFilterContext<'_>) -> String {
     let model = ctx
         .filter_metadata
-        .get("openai_responses_request.model")
+        .get(crate::inference::EFFECTIVE_MODEL)
+        .or_else(|| ctx.filter_metadata.get("openai_responses_request.model"))
         .or_else(|| ctx.filter_metadata.get("openai_chat_completions_request.model"))
         .or_else(|| ctx.filter_metadata.get("anthropic_messages_request.model"))
         .or_else(|| ctx.filter_metadata.get("anthropic_messages_to_chat_completions.model"))
