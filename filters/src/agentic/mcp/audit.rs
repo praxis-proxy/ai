@@ -165,7 +165,7 @@ pub(crate) fn emit_rejected(mcp: &McpEnvelope, tenant: Option<&str>, rejection_r
     info!(
         target: "praxis_ai::mcp_audit",
         log_type             = "mcp_audit",
-        mcp_method           = mcp.method.as_str(),
+        mcp_method           = super::metrics::sanitize_method(mcp.method.as_str()),
         mcp_name             = truncate(name, MAX_AUDIT_NAME_LEN),
         mcp_session_id       = truncate(mcp.session_id.as_deref(), MAX_AUDIT_FIELD_LEN),
         mcp_protocol_version = truncate(mcp.protocol_version.as_deref(), MAX_AUDIT_FIELD_LEN),
@@ -195,7 +195,7 @@ pub(crate) fn emit_non_tool(
     info!(
         target: "praxis_ai::mcp_audit",
         log_type             = "mcp_audit",
-        mcp_method           = method,
+        mcp_method           = super::metrics::sanitize_method(method),
         mcp_session_id       = truncate(session_id, MAX_AUDIT_FIELD_LEN),
         mcp_protocol_version = truncate(protocol_version, MAX_AUDIT_FIELD_LEN),
         mcp_outcome          = OUTCOME_INITIATED,
@@ -213,7 +213,7 @@ pub(crate) fn emit_non_tool(
 /// Called from `on_response` after retrieving the [`AuditState`] stored
 /// during the request phase. Computes latency from the stored `Instant`.
 pub(crate) fn emit_completed(state: &AuditState, cluster: &str, upstream_status: u16) {
-    let outcome = if upstream_status >= 400 {
+    let outcome = if upstream_status == 0 || upstream_status >= 400 {
         OUTCOME_ERROR
     } else {
         OUTCOME_OK

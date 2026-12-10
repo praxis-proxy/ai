@@ -228,7 +228,7 @@ const KNOWN_METHODS: &[&str] = &[
 ];
 
 /// Map an MCP method to a bounded label value.
-fn sanitize_method(method: &str) -> &str {
+pub(crate) fn sanitize_method(method: &str) -> &str {
     if KNOWN_METHODS.contains(&method) {
         method
     } else {
@@ -238,7 +238,7 @@ fn sanitize_method(method: &str) -> &str {
 
 /// Recognized MCP specification versions. When a new spec is published,
 /// add one entry here — no regex or pattern matching needed.
-const KNOWN_PROTOCOL_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18"];
+const KNOWN_PROTOCOL_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"];
 
 /// Map a protocol version to a bounded label value.
 /// Accepts recognized version strings; everything else becomes `"unknown"`.
@@ -515,7 +515,8 @@ mod tests {
         assert_eq!(sanitize_protocol_version("evil"), "unknown");
         assert_eq!(sanitize_protocol_version(""), "unknown");
         assert_eq!(sanitize_protocol_version("99999-99-99"), "unknown");
-        assert_eq!(sanitize_protocol_version("2025-11-25"), "unknown");
+        assert_eq!(sanitize_protocol_version("2025-11-25"), "2025-11-25");
+        assert_eq!(sanitize_protocol_version("2026-07-28"), "2026-07-28");
     }
 
     // Tests run in parallel and share the process-wide admitted set, so the
