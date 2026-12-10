@@ -1,0 +1,192 @@
+name: Claude Code Latest Stable
+
+# ------------------------------------------------------------------------------
+# Weekly Claude Code run against the latest stable npm release
+#
+# Every other Claude Code lane runs the pinned version from
+# tests/integration/fixtures/claude-code-cli/pin.toml. This workflow installs
+# npm's `latest` dist-tag instead and runs the CPU Messages -> Chat Completions
+# scenario, so a release that breaks it shows up here even while the weekly
+# `Bump Pins` PR is held or unmerged. Its result is reported apart from the
+# pinned lanes: in this run's summary, and in its own tracking issue when a
+# scheduled run fails.
+#
+# The Bump Pins flow stays within the manifest's `major_series`, so this lane
+# does too: when npm's `latest` dist-tag crosses the series, the run records
+# the skip in the summary instead of installing a major the pinned launch
+# contract was not validated for. The series check here is a shell copy of the
+# dist-tag half of `npm_latest` (xtask/src/pins/upstream.rs); it stays separate
+# because version resolution must run before any Rust build — reusing xtask
+# would tax every no-op week with a cold compile — and this lane does not
+# reimplement the packument fallback, since a crossed dist-tag is a
+# re-validation event for the bump flow, not a release it can carry.
+#
+# When latest stable is the pin, the pinned lanes already cover it and the run
+# only records that. Native Messages has no CPU scenario; it runs against a new
+# release in `vllm-gpu-claude-acceptance` on the bump PR (`vllm-full-suite`).
+# The scenario runs with the same `openai-all,store-all` features as the pinned
+# CPU lane, keeping the two results comparable.
+# ------------------------------------------------------------------------------
+
+on:
+  schedule:
+    # Mondays, after the weekly Bump Pins run.
+    - cron: "53 6 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  latest-stable:
+    if: github.repository_owner == 'praxis-proxy'
+    runs-on: ubuntu-24.04
+    # A cold store-all compile with no target/ cache can be tight against the
+    # pinned CPU lane's 45m; a weekly dispatch after merge confirms.
+    timeout-minutes: 75
+    permissions:
+      contents: read
+    outputs:
+      latest: ${{ steps.versions.outputs.latest }}
+      pinned: ${{ steps.versions.outputs.pinned }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Resolve latest stable and pinned versions
+        id: versions
+        run: |
+          set -euo pipefail
+          pin=tests/integration/fixtures/claude-code-cli/pin.toml
+          latest=$(npm view @anthropic-ai/claude-code dist-tags.latest)
+          pinned=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$pin")
+          major=$(sed -n 's/^major_series = \([0-9][0-9]*\)$/\1/p' "$pin")
+          for value in "$latest" "$pinned"; do
+            if [[ ! "$value" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::expected a stable version, got '$value'"
+              exit 1
+            fi
+          done
+          if [[ ! "$major" =~ ^[0-9]+$ ]]; then
+            echo "::error::expected major_series to be an integer, got '$major'"
+            exit 1
+          fi
+          {
+            echo "latest=$latest"
+            echo "pinned=$pinned"
+            echo "major=$major"
+            # The bump flow stays within `major_series`; a `latest` outside it is
+            # not a release it can carry, so this lane does not install it.
+            if [[ "${latest%%.*}" == "$major" && "$latest" != "$pinned" ]]; then
+              echo "run=true"
+            else
+              echo "run=false"
+            fi
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Setup Rust
+        if: steps.versions.outputs.run == 'true'
+        uses: praxis-proxy/conventions/.github/actions/setup-rust@4c5423e4197eadfe606d0397bed190e65ad86cf2 # v0.7.0
+        with:
+          # Registry-only, shared with the CI split jobs: a weekly cold compile
+          # does not justify another target/ cache family.
+          cache-suffix: ci-split-registry
+          cache-target: "false"
+
+      - name: Install latest stable Claude Code CLI
+        if: steps.versions.outputs.run == 'true'
+        env:
+          LATEST: ${{ steps.versions.outputs.latest }}
+        run: |
+          npm install -g "@anthropic-ai/claude-code@${LATEST}"
+          claude --version | grep -F "$LATEST"
+
+      - name: Run the Messages to Chat Completions scenario
+        id: translated
+        if: steps.versions.outputs.run == 'true'
+        env:
+          # Without a binary the test returns early, and passes; require a real run.
+          PRAXIS_TEST_CLAUDE_CODE_BIN: claude
+          PRAXIS_TEST_CLAUDE_CODE_REQUIRE_LIVE: "1"
+        run: |
+          # GitHub's bash already runs -e -o pipefail: a failing cargo pipeline
+          # fails the step before these guards, and each grep fails it loudly.
+          set -euo pipefail
+          cargo test -p praxis-tests-integration --features openai-all,store-all --test suite -- \
+            claude_code::pinned_claude_code_completes_messages_coding_workflow \
+            --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/latest.log"
+          # `--exact` on a renamed test matches nothing and reports success; the
+          # completion marker pins the guard to a client that actually ran.
+          grep -q '^test result: ok\. 1 passed' "$RUNNER_TEMP/latest.log" || {
+            echo "::error::the Claude Code scenario did not run; update the test name in this workflow"
+            exit 1
+          }
+          grep -q 'claude-code-coding-workflow-completed' "$RUNNER_TEMP/latest.log" || {
+            echo "::error::the Claude Code client did not run; the lane must not pass on a skipped client"
+            exit 1
+          }
+
+      - name: Report latest stable result
+        if: always()
+        env:
+          LATEST: ${{ steps.versions.outputs.latest }}
+          PINNED: ${{ steps.versions.outputs.pinned }}
+          MAJOR: ${{ steps.versions.outputs.major }}
+          RUN: ${{ steps.versions.outputs.run }}
+          OUTCOME: ${{ steps.translated.outcome }}
+        run: |
+          {
+            echo "## Claude Code latest stable (not the pin)"
+            echo
+            if [ -z "$LATEST" ]; then
+              echo "Version resolution failed; nothing ran."
+            elif [ "$LATEST" = "$PINNED" ]; then
+              echo "Latest stable \`$LATEST\` is the pin. The pinned lanes cover it; nothing ran here."
+            elif [ "$RUN" != "true" ]; then
+              echo "npm's \`latest\` is \`$LATEST\`, outside the pinned major series (\`$MAJOR.x\` in pin.toml). Bump Pins stays on \`$MAJOR.x\`, so this lane did not install \`$LATEST\`. Re-validate the manifest for the new major before bumping."
+            else
+              echo "| Client | Route | Backend | Result |"
+              echo "|---|---|---|---|"
+              echo "| Claude Code \`$LATEST\` (pinned: \`$PINNED\`) | Messages → Chat Completions | Scripted CPU backend | ${OUTCOME:-unexecuted} |"
+              echo
+              echo "Native Messages runs against \`$LATEST\` in \`vllm-gpu-claude-acceptance\` once the Bump Pins PR carries it."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # Keep latest-stable failures out of the pinned lanes' status: one open issue,
+  # commented on for each failed scheduled run.
+  report-failure:
+    needs: latest-stable
+    if: failure() && github.event_name == 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update the failure issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TITLE: "ci(claude-code-latest): latest stable Claude Code is failing"
+          LATEST: ${{ needs.latest-stable.outputs.latest }}
+          PINNED: ${{ needs.latest-stable.outputs.pinned }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -o pipefail
+          body="The scheduled [latest stable Claude Code run]($RUN_URL) failed for Claude Code \`${LATEST:-unresolved}\` (pinned: \`${PINNED:-unresolved}\`). The pinned lanes are unaffected. Open the run to find the failing step."
+          issue=$(gh issue list --state open --search "\"$TITLE\" in:title" --json number,title |
+            jq -r --arg title "$TITLE" '.[] | select(.title == $title) | .number' | head -n1)
+          if [ -n "$issue" ]; then
+            gh issue comment "$issue" --body "$body"
+          else
+            gh issue create --title "$TITLE" --label triage/needs-triage --body "$body
+
+          Close this issue once a scheduled run succeeds or the pin moves past the failing release."
+          fi

@@ -2805,6 +2805,7 @@ mod tests {
             status,
             version: http::Version::HTTP_11,
             headers,
+            trailers: None,
             body: Bytes::from_static(body),
         }
     }

@@ -581,6 +581,7 @@ fn sub_response(status: u16, body: &str) -> SubResponse {
         status,
         version: http::Version::HTTP_11,
         headers: http::HeaderMap::new(),
+        trailers: None,
         body: Bytes::copy_from_slice(body.as_bytes()),
     }
 }

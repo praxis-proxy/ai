@@ -514,15 +514,23 @@ const CODEX_CHECKLIST: &[&str] = &[
      in the qualification report. The default model can pass with post-compaction task completion unverified.",
 ];
 
+/// Claude Code re-validation items: the hand-checked pins, then every lane
+/// that drives a documented Claude Code route against the new build.
+const CLAUDE_CHECKLIST: &[&str] = &[
+    "Re-validate `[claude_code.launch]` (exposed tools, permission modes, flags) against the new build.",
+    "Re-measure the 15,048-token compaction reserve (`CLAUDE_COMPACTION_RESERVE` in `xtask/src/pins/check.rs` and \
+     the manifest comment).",
+    "Check that `test-integration` passes: its npm build must report the new version, and it drives Messages → \
+     Chat Completions against a scripted backend.",
+    "Check that `vllm-gpu-claude-acceptance` passes under `vllm-full-suite`: it drives native Messages and Messages \
+     → Chat Completions on real vLLM in acceptEdits and auto mode. Inspect `suites.claude_acceptance` in the \
+     qualification report. The default model can pass with post-compaction steps unverified.",
+];
+
 /// The fixed checklist items for each pin.
 const fn checklist_items(pin: Pin) -> &'static [&'static str] {
     match pin {
-        Pin::Claude => &[
-            "Re-validate `[claude_code.launch]` (exposed tools, permission modes, flags) against the new build.",
-            "Re-measure the 15,048-token compaction reserve (`CLAUDE_COMPACTION_RESERVE` in `xtask/src/pins/check.rs` \
-             and the manifest comment).",
-            "Check the CPU lane: the npm build must report the same version.",
-        ],
+        Pin::Claude => CLAUDE_CHECKLIST,
         Pin::Opencode => &[
             "Re-capture `[opencode.tools] registered` from the new build.",
             "Re-check exit-code semantics (`exit_code_meaningful`) and stdin behavior.",

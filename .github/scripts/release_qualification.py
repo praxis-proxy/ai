@@ -41,6 +41,7 @@ WORKFLOWS = (
     ("documentation.yaml", "Documentation", "Rustdoc checks"),
     ("unicode-safety.yaml", "Unicode safety", "Hidden Unicode checks"),
     ("nightly.yaml", "Nightly", "Scheduled lint, documentation, tests, and audit"),
+    ("claude-code-latest.yaml", "Claude Code Latest Stable", "Weekly CPU Messages -> Chat Completions run against npm latest within the pinned major series; translated route only"),
 )
 FAILURES = {"failure", "cancelled", "timed_out", "action_required", "startup_failure", "stale"}
 # pull_request runs may check out a synthetic merge rather than head_sha.
