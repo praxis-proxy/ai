@@ -51,7 +51,7 @@ A deterministic fault test can supplement a qualified configuration when it uses
 
 ### Codex turn termination, provider errors and accounting
 
-The fixture-pinned Codex CLI 0.172.0 runs against a scripted provider through the [current native configuration][codex-native-current], with `token_count` and `token_usage_metrics` added. That CLI and gateway build differ from the 0.170.0 GPU baseline above. Accounting is the per-tenant `praxis_ai_tokens_total` counter. The `codex-http` CI job runs these scenarios on every change in [`codex_faults.rs`](../../tests/integration/tests/suite/codex_faults.rs).
+The fixture-pinned Codex CLI 0.174.0 runs against a scripted provider through the [current native configuration][codex-native-current], with `token_count` and `token_usage_metrics` added. That CLI and gateway build differ from the 0.170.0 GPU baseline above. Accounting is the per-tenant `praxis_ai_tokens_total` counter. The idle-stream scenario additionally sets `openai_stream_events: timeout_secs: 1`; every other scenario keeps the example default. The `codex-http` CI job runs these scenarios on every change in [`codex_faults.rs`](../../tests/integration/tests/suite/codex_faults.rs).
 
 | Turn | Native Responses: what Codex shows | Gateway-metered usage |
 | --- | --- | --- |
@@ -60,7 +60,12 @@ The fixture-pinned Codex CLI 0.172.0 runs against a scripted provider through th
 | HTTP 404 `model_not_found` | Exit 1, `turn.failed` with the provider message, no retry | None |
 | HTTP 429 `insufficient_quota` | Exit 1, `turn.failed` with Codex's quota message, no retry | None |
 | `response.failed` with `context_length_exceeded` | Exit 1, `turn.failed` with Codex's context-window message, no retry | Equals the usage on `response.failed` |
+| HTTP 503 provider error | Exit 1 within 60 seconds, `turn.failed` with the provider status and message, after six stream attempts of five request attempts each | None; the provider reported no usage |
+| Truncated stream, no terminal event | Exit 1 within 60 seconds, `turn.failed` with the CLI's transport error, after six requests | None; the provider reported no usage |
+| Idle stream past `timeout_secs` | Exit 1 within 30 seconds, `turn.failed` with the CLI's stream-closed message, after six requests | None; the provider reported no usage |
 | Interrupted with SIGINT mid-stream | Exit 1 within 5 seconds, no terminal turn event | None; the provider never reported usage |
+
+Codex reports its own transport wording for both terminated streams instead of the incomplete-stream message `openai_stream_events` records.
 
 **Responses → Chat:** Not supported for provider errors on streaming requests, which Codex always sends. The client receives the provider body followed by a second error document, so Codex cannot read the code. It reports context-length and quota errors as generic failures and retries a missing model five times ([#1905](https://github.com/praxis-proxy/ai/issues/1905)).
 
@@ -70,8 +75,8 @@ These outcomes are **Not validated** for either client, except where the Codex t
 
 | Capability | Evidence needed |
 | --- | --- |
-| Failed stream or provider error | Codex native is covered above. Remaining: 5xx and truncated streams for Codex, and every case for Claude Code. |
-| Idle stream | Stall a request and verify the configured idle timeout. |
+| Failed stream or provider error | Codex native covers 5xx and truncated streams in the table above. Remaining: every case for Claude Code. |
+| Idle stream | Codex native covers the configured stream timeout in the table above. Remaining: Claude Code. |
 | Usage accounting | Codex native is covered above. Remaining: Claude Code, and the translated routes once their provider errors parse. |
 | Oversized requests | Exceed the configured body limit and capture the error the CLI receives. |
 | Guardrails and isolation | Exercise allow, block and guardrail failure; check that separate API keys cannot retrieve each other's stored responses. |
