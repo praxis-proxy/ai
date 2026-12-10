@@ -286,15 +286,25 @@ def _load_example_config(
 
 def _use_url_connector(config: str, server_url: str) -> str:
     """Replace the example's broker connector and its outbound chain with a URL
-    connector.
+    connector and a chain that holds only ``policy``.
 
     Tests of client-selected ``server_url`` targets need
-    ``require_connector: false``, which a ``broker_path`` connector rejects.
+    ``require_connector: false``, which a ``broker_path`` connector rejects and
+    which requires an ``outbound_chain`` holding ``policy``.
     """
     start = config.index("                    broker_path: /mcp\n")
     end_anchor = "                        - name: trusted-mcp\n"
     end = config.index(end_anchor, start) + len(end_anchor)
-    return config[:start] + f"                    server_url: {server_url}\n" + config[end:]
+    chain = (
+        f"                    server_url: {server_url}\n"
+        "                outbound_chain:\n"
+        "                  name: mcp-egress\n"
+        "                  filters:\n"
+        "                    - filter: policy\n"
+        "                      config_path: examples/configs/openai/responses/mcp-egress.ppe.yaml\n"
+        "                      body_access: read_only\n"
+    )
+    return config[:start] + chain + config[end:]
 
 
 def _write_full_flow_config(
@@ -8687,19 +8697,18 @@ def test_mcp_connector_inside_irr(tmp_path, nemo_guardrails_server, scenario):
             # This test covers MCP listing inside IRR, not the broker (the Rust
             # full-flow tests cover that), so it uses a URL connector whose
             # outbound chain marks every exchange it sends.
-            anchor = f"                    server_url: http://127.0.0.1:{mcp_port}/mcp\n"
+            anchor = (
+                "                      config_path: examples/configs/openai/responses/mcp-egress.ppe.yaml\n"
+                "                      body_access: read_only\n"
+            )
             assert yaml.count(anchor) == 1
-            yaml = yaml.replace(anchor, anchor + "                outbound_chain: test-mcp-egress\n")
             yaml = yaml.replace(
-                "\nfilter_chains:\n",
-                "\nfilter_chains:\n"
-                "  - name: test-mcp-egress\n"
-                "    filters:\n"
-                "      - filter: headers\n"
-                "        request_set:\n"
-                "          - name: x-mcp-egress\n"
-                "            value: connector\n",
-                1,
+                anchor,
+                anchor
+                + "                    - filter: headers\n"
+                "                      request_set:\n"
+                "                        - name: x-mcp-egress\n"
+                "                          value: connector\n",
             )
             config.write_text(yaml)
             log_path = tmp_path / "praxis.log"

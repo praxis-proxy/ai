@@ -278,6 +278,9 @@ filter_chains:
               # Discover MCP tools before inference and execute the loop
               # owner's assignments on re-entry.
               - filter: openai_mcp_connector
+                # Accept MCP tools that name their own `server_url`. Their
+                # calls run `outbound_chain`, which must hold `policy`.
+                require_connector: false
                 connectors:
                   - id: corp_drive
                     server_url: https://drive-mcp.internal:8443/mcp
@@ -293,6 +296,9 @@ filter_chains:
                 outbound_chain:
                   name: mcp-dispatch-outbound
                   filters:
+                    - filter: policy
+                      config_path: examples/configs/openai/responses/mcp-egress.ppe.yaml
+                      body_access: read_only
                     - filter: headers
                       request_set:
                         - name: X-MCP-Client
