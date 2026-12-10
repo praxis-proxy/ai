@@ -2390,26 +2390,27 @@ fn expected_phase_events(item: &Value) -> Vec<&'static str> {
             };
             vec!["response.mcp_call.in_progress", outcome]
         },
-        // An interrupted private call has no executable action. Its item is
-        // already terminal; waiting for search progress would lose its done
-        // event, and synthesizing those phases would claim a search occurred.
-        Some("web_search_call")
-            if item.get("status").and_then(Value::as_str) == Some("failed") && item.get("action").is_none() =>
-        {
-            Vec::new()
-        },
-        Some("web_search_call") => {
-            let mut events = vec![
-                "response.web_search_call.in_progress",
-                "response.web_search_call.searching",
-            ];
-            if item.get("status").and_then(Value::as_str) == Some("completed") {
-                events.push("response.web_search_call.completed");
-            }
-            events
-        },
+        Some("web_search_call") => web_search_phase_events(item),
         _ => Vec::new(),
     }
+}
+
+/// Build the hosted-search lifecycle, including calls interrupted before execution.
+fn web_search_phase_events(item: &Value) -> Vec<&'static str> {
+    // An interrupted private call has no executable action. Its item is
+    // already terminal; waiting for search progress would lose its done
+    // event, and synthesizing those phases would claim a search occurred.
+    if item.get("status").and_then(Value::as_str) == Some("failed") && item.get("action").is_none() {
+        return Vec::new();
+    }
+    let mut events = vec![
+        "response.web_search_call.in_progress",
+        "response.web_search_call.searching",
+    ];
+    if item.get("status").and_then(Value::as_str) == Some("completed") {
+        events.push("response.web_search_call.completed");
+    }
+    events
 }
 
 /// Normalize response identity, sequence numbers, and output indices.
