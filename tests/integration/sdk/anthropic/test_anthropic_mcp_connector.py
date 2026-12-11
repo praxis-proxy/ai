@@ -37,6 +37,7 @@ Environment variables:
 import gzip
 import json
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -1003,7 +1004,7 @@ class TestAnthropicMcpBrokerChain:
         assert response.content[-1].text == FINAL_TEXT
         assert len(broker_stack["mcp"].calls("tools/list")) == 1
         assert [call["params"]["name"] for call in broker_stack["mcp"].calls("tools/call")] == ["get_weather"]
-        logs = broker_stack["log"].read_text()
+        logs = re.sub(r"\x1b\[[0-9;]*m", "", broker_stack["log"].read_text())
         assert any(
             "MCP broker discovery incomplete" in line
             and "server=unavailable" in line
