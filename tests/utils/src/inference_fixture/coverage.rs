@@ -1327,6 +1327,7 @@ mod tests {
                 vec!["openai_chat_completions_to_vertexai_gemini"],
                 vec!["openai_chat_completions_to_vertexai_gemini"],
                 vec!["openai_chat_completions_to_vertexai_gemini"],
+                vec!["openai_chat_completions_to_vertexai_gemini"],
                 vec!["messages_to_chat_completions"],
                 vec!["anthropic_messages_to_vertexai_anthropic"],
                 vec!["anthropic_messages_to_vertexai_anthropic"],
@@ -1482,11 +1483,12 @@ mod tests {
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
             ]
         );
-        assert_eq!(report.features_total, 120, "manifest feature inventory count");
-        assert_eq!(report.scenarios_total, 91, "manifest scenario inventory count");
-        assert_eq!(report.recordings_total, 96, "manifest recording inventory count");
+        assert_eq!(report.features_total, 121, "manifest feature inventory count");
+        assert_eq!(report.scenarios_total, 92, "manifest scenario inventory count");
+        assert_eq!(report.recordings_total, 97, "manifest recording inventory count");
         assert_eq!(
             scenarios.keys().collect::<Vec<_>>(),
             vec![
@@ -1580,10 +1582,11 @@ mod tests {
                 "vertex/cached-usage",
                 "vertex/fallback-response-id",
                 "vertex/invalid-content",
+                "vertex/prompt-block",
                 "vertex/thought-usage",
             ]
         );
-        assert_eq!(manifest.features.len(), 120, "manifest must declare every feature");
+        assert_eq!(manifest.features.len(), 121, "manifest must declare every feature");
         assert_eq!(manifest.version, 1);
         assert_eq!(
             manifest
@@ -2000,6 +2003,10 @@ mod tests {
                 (
                     &"vertex.gemini.response.cached_usage".to_owned(),
                     &vec!["vertex/cached-usage".to_owned()]
+                ),
+                (
+                    &"vertex.gemini.response.prompt_block".to_owned(),
+                    &vec!["vertex/prompt-block".to_owned()]
                 ),
                 (
                     &"vertex.gemini.response.reasoning_usage".to_owned(),
