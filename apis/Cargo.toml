@@ -48,7 +48,7 @@ store-all = ["store-postgres", "store-sqlite"]
 openai-conversations = ["store", "dep:jsonschema", "dep:utoipa"]
 # Files API contract, service-layer traits and the `openai_files` filter. It
 # needs `store`: the catalog is provisioned through the store registry.
-openai-files = ["store", "experimental", "dep:utoipa"]
+openai-files = ["store", "experimental", "dep:utoipa", "dep:tokio-util"]
 # Streaming S3 byte storage for Files with OpenSSL signing and caller-supplied
 # HTTP transport.
 openai-files-s3 = ["openai-files", "dep:object_store", "object_store/aws-base"]
@@ -123,6 +123,7 @@ sse-stream = { workspace = true, optional = true }
 thiserror = { workspace = true }
 tiktoken-rs = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["rt", "sync", "time", "net"] }
+tokio-util = { workspace = true, optional = true }
 tracing = { workspace = true }
 url = { workspace = true }
 utoipa = { workspace = true, optional = true }

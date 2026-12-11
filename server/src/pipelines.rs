@@ -92,7 +92,8 @@ pub fn validate_pipelines_with_store_wiring(
     inflight_registry: &praxis_ai_filters::InFlightRegistry,
     subrequest_client: &praxis_core::subrequest::SubRequestClient,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let (store_registries, _service, _reload, _readiness) = crate::store_provision::build_store_wiring(config)?;
+    let (store_registries, _service, _reload, _readiness) =
+        crate::store_provision::build_store_wiring(config, subrequest_client)?;
     resolve_pipelines_with_stores(
         config,
         registry,
