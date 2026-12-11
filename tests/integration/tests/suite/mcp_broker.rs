@@ -458,6 +458,120 @@ insecure_options:
 }
 
 #[test]
+fn mcp_stateless_tools_list_merges_paginated_discovery() {
+    use praxis_test_utils::start_body_aware_backend;
+    use serde_json::{Value, json};
+
+    let start_paged_backend = |first_tool: &'static str, second_tool: &'static str, next_cursor: &'static str| {
+        start_body_aware_backend(move |body| {
+            let request: Value = serde_json::from_str(body).unwrap();
+            assert_eq!(request["method"], "tools/list");
+
+            let cursor = request["params"].get("cursor");
+            let tool = if let Some(cursor) = cursor {
+                assert_eq!(cursor, next_cursor);
+                second_tool
+            } else {
+                first_tool
+            };
+            let mut result = json!({
+                "resultType": "complete",
+                "tools": [{"name": tool, "inputSchema": {"type": "object"}}],
+            });
+            if cursor.is_none() {
+                result["nextCursor"] = json!(next_cursor);
+            }
+            (
+                200,
+                json!({"jsonrpc": "2.0", "id": request["id"], "result": result}).to_string(),
+            )
+        })
+    };
+
+    let weather = start_paged_backend("alerts", "forecast", "weather-page-2");
+    let calendar = start_paged_backend("create_event", "list_events", "calendar-page-2");
+    let yaml = format!(
+        r#"
+listeners:
+  - name: default
+    address: "127.0.0.1:{proxy_port}"
+    filter_chains: [main]
+clusters:
+  - name: weather-mcp
+    endpoints: ["127.0.0.1:{weather_port}"]
+  - name: calendar-mcp
+    endpoints: ["127.0.0.1:{calendar_port}"]
+filter_chains:
+  - name: main
+    filters:
+      - filter: mcp
+        path: /mcp
+        protocol_profile: stateless
+        servers:
+          - name: weather
+            cluster: weather-mcp
+            path: /mcp
+            tool_prefix: "weather_"
+            discover: true
+          - name: calendar
+            cluster: calendar-mcp
+            path: /mcp
+            tool_prefix: "cal_"
+            discover: true
+      - filter: load_balancer
+        clusters:
+          - name: weather-mcp
+          - name: calendar-mcp
+insecure_options:
+  allow_private_endpoints: true
+"#,
+        proxy_port = free_port(),
+        weather_port = weather.port(),
+        calendar_port = calendar.port(),
+    );
+    let proxy = start_proxy(&Config::from_yaml(&yaml).unwrap());
+    let raw = http_send(
+        proxy.addr(),
+        &stateless_post("/mcp", &stateless_rpc_body(1, "tools/list", None), "tools/list", None),
+    );
+
+    assert_eq!(parse_status(&raw), 200, "tools/list: {raw}");
+    let body: Value = serde_json::from_str(&parse_body(&raw)).unwrap();
+    let result = &body["result"];
+    assert!(result.get("nextCursor").is_none(), "client listing: {body}");
+    let mut names: Vec<_> = result["tools"]
+        .as_array()
+        .unwrap_or_else(|| panic!("missing tools: {body}"))
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        [
+            "cal_create_event",
+            "cal_list_events",
+            "weather_alerts",
+            "weather_forecast"
+        ]
+    );
+
+    for (backend, next_cursor) in [(&weather, "weather-page-2"), (&calendar, "calendar-page-2")] {
+        let requests: Vec<Value> = backend
+            .requests()
+            .into_iter()
+            .filter(|request| request.method == "POST")
+            .map(|request| serde_json::from_str(&request.body).unwrap())
+            .collect();
+        assert_eq!(requests.len(), 2, "expected two requests for {next_cursor}");
+        assert_eq!(requests[0]["method"], "tools/list");
+        assert_eq!(requests[1]["method"], "tools/list");
+        assert!(requests[0]["params"].get("cursor").is_none());
+        assert_eq!(requests[1]["params"]["cursor"], next_cursor);
+    }
+}
+
+#[test]
 fn mcp_stateless_tools_list_returns_catalog_with_cache_metadata() {
     let backend_guard = start_backend_with_shutdown("not-reachable-backend");
     let proxy_port = free_port();
