@@ -652,22 +652,16 @@ fn register_file_resolve(registry: &mut FilterRegistry, subrequest_client: Optio
 #[cfg(feature = "openai-compact")]
 #[expect(clippy::panic, reason = "matches register_filters! macro convention")]
 fn register_compact(registry: &mut FilterRegistry, subrequest_client: Option<&SubRequestClient>) {
-    if let Some(client) = subrequest_client {
-        let client = client.clone();
-        registry
-            .register(
-                "openai_responses_compact",
-                praxis_filter::FilterFactory::Http(std::sync::Arc::new(move |config| {
-                    praxis_ai_apis::openai::CompactFilter::from_config_with_client(config, client.clone())
-                })),
-            )
-            .unwrap_or_else(|_| panic!("duplicate filter name: 'openai_responses_compact'"));
-    } else {
-        praxis_filter::register_filters!(
-            @register registry,
-            http "openai_responses_compact" => praxis_ai_apis::openai::CompactFilter::from_config
-        );
-    }
+    let shared = subrequest_client.cloned();
+    registry
+        .register_chain_binding(
+            "openai_responses_compact",
+            std::sync::Arc::new(move |config, binding| {
+                let client = shared.clone().unwrap_or_else(|| crate::isolated_subrequest_client(4));
+                praxis_ai_apis::openai::CompactFilter::from_config_with_binding(config, binding, client)
+            }),
+        )
+        .unwrap_or_else(|_| panic!("duplicate filter name: 'openai_responses_compact'"));
 }
 
 /// Register `openai_file_search_dispatch` as a chain-binding filter.

@@ -164,6 +164,11 @@ listeners:
     address: "127.0.0.1:8080"
     filter_chains: [agentic-pipeline]
 
+clusters:
+  - name: "inference-backend"
+    endpoints:
+      - "127.0.0.1:3001"
+
 filter_chains:
   - name: agentic-pipeline
     filters:
@@ -216,8 +221,7 @@ filter_chains:
 
       - filter: openai_responses_compact
         allow_pre_security_callout: true
-        inference_url: "http://127.0.0.1:3001/v1/chat/completions"
-        allow_private_inference_url: true
+        cluster: inference-backend
         default_model: gpt-4.1
 
 
@@ -346,13 +350,11 @@ filter_chains:
                     cluster: "inference-backend"
               - filter: load_balancer
                 clusters:
-                  - name: "inference-backend"
+                  - name: inference-backend
                     # Cap silent upstream reads. IRR also applies a 30s
                     # streaming idle timeout; the effective idle deadline is
                     # the minimum of this value and that idle budget.
                     read_timeout_ms: 300000
-                    endpoints:
-                      - "127.0.0.1:3001"
             on_result:
               # openai_agentic_loop is the sole loop authority (issue #1046): it
               # parses each model response, records assignments for the
