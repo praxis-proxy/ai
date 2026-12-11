@@ -33,6 +33,7 @@ Unlike `model_to_header` (permissive field promotion) and `openai_responses_mode
 
 | Field | Type | Required | Description |
 |-------|------|---------|-------------|
+| `complexity_policy` | ComplexityPolicyConfig | no | Complexity-only mapping over typed classifier evidence and the published routing overlay. Requires the experimental complexity-policy feature and `auto_route` mode. |
 | `mode` | `respect_client` \| `auto_route` | no | `respect_client` (default) or `auto_route`. Set on the inference filter chain. |
 | `header` | string | no | Trusted routing header. Defaults to `X-Gateway-Model-Name`. |
 

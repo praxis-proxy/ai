@@ -14,6 +14,10 @@ scope:
   - anthropic_messages_to_vertexai_anthropic
   - openai_chat_completions_to_anthropic_messages
 features:
+  # Complexity policy reuses the model_selection wire transformation. Automatic
+  # selection is deliberately excluded from this replay harness; policy/routing
+  # composition has controlled HTTP tests, not a live classifier recording.
+  # See docs/architecture/complexity-policy.md for the 512/514 acceptance boundary.
   - id: model_selection.respect_client
     scopes:
       - model_selection
