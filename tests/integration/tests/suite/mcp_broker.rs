@@ -1076,13 +1076,13 @@ mod stateless_policy {
         let first = call("alice", &request);
         assert_eq!(parse_status(&first), 200, "initial call: {first}");
         assert_eq!(parse_header(&first, "Mcp-Session-Id"), None);
-        let first: Value = serde_json::from_str(&parse_body(&first)).unwrap();
+        let mut first: Value = serde_json::from_str(&parse_body(&first)).unwrap();
         assert_eq!(first["id"], request["id"]);
         assert_eq!(first["result"], input_required);
         assert_eq!(tool_calls(&weather).len(), 1, "only the initial call reached weather");
 
         request["params"]["inputResponses"] = json!({"city": {"action": "accept", "content": {"name": "Dublin"}}});
-        request["params"]["requestState"] = first["result"]["requestState"].clone();
+        request["params"]["requestState"] = first["result"]["requestState"].take();
         request["id"] = json!(2);
         let weather_requests = weather.requests().len();
         let calendar_requests = calendar.requests().len();
