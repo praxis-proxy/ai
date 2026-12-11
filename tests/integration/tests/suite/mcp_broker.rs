@@ -914,8 +914,26 @@ mod stateless_policy {
         let config = stateless_policy_config(
             free_port(),
             &dir.path().join("policy.yaml"),
-            weather.port(),
-            calendar.port(),
+            &[("weather-mcp", weather.port()), ("calendar-mcp", calendar.port())],
+            r#"      - filter: mcp
+        name: mcp-broker
+        path: /mcp
+        protocol_profile: stateless
+        servers:
+          - name: weather
+            cluster: weather-mcp
+            path: /mcp
+            tool_prefix: "weather_"
+            tools:
+              - name: get_weather
+                description: Get current weather
+          - name: calendar
+            cluster: calendar-mcp
+            path: /mcp
+            tool_prefix: "cal_"
+            tools:
+              - name: create_event
+                description: Create a calendar event"#,
         );
         let proxy = start_proxy(&config);
         let call = |caller, body: &Value| {
@@ -973,6 +991,131 @@ mod stateless_policy {
             "calendar should receive no tool calls"
         );
     }
+
+    #[test]
+    fn discovered_tools_are_visible_and_callable_per_host() {
+        const TOOL: &str = "weather_forecast";
+
+        let weather = start_body_aware_backend(|body| {
+            let request: Value = serde_json::from_str(body).unwrap();
+            let result = match request["method"].as_str() {
+                Some("tools/list") => json!({
+                    "resultType": "complete",
+                    "tools": [
+                        {"name": "alerts", "inputSchema": {"type": "object"}},
+                        {"name": "forecast", "inputSchema": {"type": "object"}}
+                    ]
+                }),
+                Some("tools/call") => json!({
+                    "resultType": "complete",
+                    "content": [{"type": "text", "text": "Dublin: cloudy"}]
+                }),
+                _ => panic!("unexpected weather request: {request}"),
+            };
+            (
+                200,
+                json!({"jsonrpc": "2.0", "id": request["id"], "result": result}).to_string(),
+            )
+        });
+        let dir = tempfile::tempdir().unwrap();
+        write_policy(
+            dir.path(),
+            r#"routes:
+  - tool: weather_forecast
+    authorization:
+      pre_invocation:
+        - "require(subject.id == 'alice')"
+"#,
+        );
+        let proxy = start_proxy(&stateless_policy_config(
+            free_port(),
+            &dir.path().join("policy.yaml"),
+            &[("weather-mcp", weather.port())],
+            PER_HOST_BROKERS,
+        ));
+        let post = |host, caller, body: &str, method, tool| {
+            let raw = http_send(proxy.addr(), &policy_post(host, caller, body, method, tool));
+            (
+                parse_status(&raw),
+                serde_json::from_str::<Value>(&parse_body(&raw)).unwrap(),
+            )
+        };
+        let list = stateless_rpc_body(1, "tools/list", None);
+        for (host, has_forecast) in [("alerts.test", false), ("weather.test", true)] {
+            let (status, body) = post(host, "alice", &list, "tools/list", None);
+            assert_eq!(status, 200, "{host} tools/list: {body}");
+            let tools = body["result"]["tools"].as_array().unwrap();
+            assert!(
+                tools.iter().any(|tool| tool["name"] == "weather_alerts"),
+                "{host}: {body}"
+            );
+            assert_eq!(
+                tools.iter().any(|tool| tool["name"] == TOOL),
+                has_forecast,
+                "{host}: {body}"
+            );
+        }
+
+        let call = |id, host, caller| {
+            let body = stateless_rpc_body(id, "tools/call", Some(r#""name":"weather_forecast","arguments":{}"#));
+            post(host, caller, &body, "tools/call", Some(TOOL))
+        };
+        let (status, body) = call(2, "alerts.test", "alice");
+        assert_eq!(status, 400, "hidden forecast: {body}");
+        assert_eq!(body["error"]["code"], -32602, "hidden forecast: {body}");
+        assert!(
+            tool_calls(&weather).is_empty(),
+            "the hidden tool must not reach weather"
+        );
+
+        let (status, body) = call(3, "weather.test", "alice");
+        assert_eq!(status, 200, "Alice's forecast: {body}");
+        assert_eq!(body["id"], 3);
+        assert_eq!(body["result"]["resultType"], "complete");
+        assert_eq!(body["result"]["content"][0]["text"], "Dublin: cloudy");
+        let calls = tool_calls(&weather);
+        assert_eq!(calls.len(), 1, "only Alice's visible forecast should reach weather");
+        assert_eq!(calls[0]["params"]["name"], "forecast");
+
+        let (status, body) = call(4, "weather.test", "bob");
+        assert_eq!(status, 200, "policy denial: {body}");
+        assert_eq!(body["error"]["code"], -32001, "policy should deny Bob: {body}");
+        assert_eq!(
+            tool_calls(&weather).len(),
+            calls.len(),
+            "Bob's call must not reach weather"
+        );
+    }
+
+    const PER_HOST_BROKERS: &str = r#"      - filter: mcp
+        name: alerts-broker
+        conditions:
+          - when:
+              headers: {host: alerts.test}
+        path: /mcp
+        protocol_profile: stateless
+        servers:
+          - name: weather
+            cluster: weather-mcp
+            path: /mcp
+            tool_prefix: "weather_"
+            discover: true
+            tool_overrides:
+              - name: forecast
+                hidden: true
+      - filter: mcp
+        name: weather-broker
+        conditions:
+          - when:
+              headers: {host: weather.test}
+        path: /mcp
+        protocol_profile: stateless
+        servers:
+          - name: weather
+            cluster: weather-mcp
+            path: /mcp
+            tool_prefix: "weather_"
+            discover: true"#;
 
     /// Answer with the final result once the client supplies the city and echoes the state.
     fn start_elicitation_backend(input_required: Value, complete: Value) -> StatefulCapturingGuard {
@@ -1045,7 +1188,17 @@ global:
     }
 
     /// Put the classifier and read-only policy in front of the stateless broker.
-    fn stateless_policy_config(proxy_port: u16, policy_path: &Path, weather_port: u16, calendar_port: u16) -> Config {
+    fn stateless_policy_config(proxy_port: u16, policy_path: &Path, clusters: &[(&str, u16)], brokers: &str) -> Config {
+        let mut cluster_config = String::new();
+        let mut cluster_refs = String::new();
+        for (name, port) in clusters {
+            writeln!(
+                cluster_config,
+                "  - name: {name}\n    endpoints: [\"127.0.0.1:{port}\"]"
+            )
+            .unwrap();
+            writeln!(cluster_refs, "          - name: {name}").unwrap();
+        }
         let yaml = format!(
             r#"
 listeners:
@@ -1053,10 +1206,7 @@ listeners:
     address: "127.0.0.1:{proxy_port}"
     filter_chains: [main]
 clusters:
-  - name: weather-mcp
-    endpoints: ["127.0.0.1:{weather_port}"]
-  - name: calendar-mcp
-    endpoints: ["127.0.0.1:{calendar_port}"]
+{cluster_config}
 filter_chains:
   - name: main
     filters:
@@ -1068,33 +1218,16 @@ filter_chains:
       - filter: policy
         config_path: "{policy_path}"
         body_access: read_only
-      - filter: mcp
-        name: mcp-broker
-        path: /mcp
-        protocol_profile: stateless
-        servers:
-          - name: weather
-            cluster: weather-mcp
-            path: /mcp
-            tool_prefix: "weather_"
-            tools:
-              - name: get_weather
-                description: Get current weather
-          - name: calendar
-            cluster: calendar-mcp
-            path: /mcp
-            tool_prefix: "cal_"
-            tools:
-              - name: create_event
-                description: Create a calendar event
+{brokers}
       - filter: load_balancer
         clusters:
-          - name: weather-mcp
-          - name: calendar-mcp
+{cluster_refs}
 insecure_options:
   allow_private_endpoints: true
 "#,
             policy_path = policy_path.display(),
+            cluster_config = cluster_config.trim_end(),
+            cluster_refs = cluster_refs.trim_end(),
         );
         Config::from_yaml(&yaml).unwrap()
     }
