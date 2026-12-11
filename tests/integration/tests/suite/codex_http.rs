@@ -1703,12 +1703,11 @@ pub(super) struct CodexRunOptions<'a> {
     pub(super) netns: Option<&'a str>,
     /// Optional pinned-Codex reasoning effort for the native candidate test.
     pub(super) reasoning_effort: Option<&'a str>,
-    /// When `true`, a child that exceeds `execution_timeout` is reported via
-    /// [`CodexOutput::timed_out`] instead of panicking. Only the compaction
-    /// acceptance test opts in: on Qwen3-8B the model can loop past the deadline
-    /// after it has already self-compacted, and that lane treats the unfinished
-    /// downstream task as an expected (XFAIL) model limitation rather than a proxy
-    /// failure. Every other run keeps the strict panic-on-timeout contract.
+    /// When `true`, report a deadline overrun via [`CodexOutput::timed_out`].
+    /// The compaction acceptance test uses this to classify an unfinished task
+    /// after Qwen3-8B self-compacts as an expected model limitation (XFAIL).
+    /// The live web-search test fails on timeout without logging the transcript.
+    /// When `false`, the runner panics on timeout.
     pub(super) tolerate_timeout: bool,
     /// Optional advertised context window and auto-compaction token limit.
     ///
