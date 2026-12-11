@@ -11,8 +11,9 @@
 //!
 //! Streaming (SSE) responses are parsed per-chunk through the shared
 //! [`SseFrameParser`]; each completed frame's `data:` payload is parsed
-//! once, stripped of Azure-specific fields when present, and re-emitted
-//! as standard SSE.
+//! once, stripped of Azure-specific fields when present (or kept when
+//! `preserve_content_filter_metadata` is set), and re-emitted as standard
+//! SSE.
 
 mod config;
 pub(crate) mod request;
@@ -68,12 +69,21 @@ impl ResponseTranslation {
 /// Chat Completions-compatible form and normalizes responses back.
 ///
 /// Azure OpenAI accepts Chat Completions bodies as-is; this filter
-/// handles the `api-version` query parameter, strips Azure-specific
-/// response fields (`prompt_filter_results`, `content_filter_results`,
-/// `content_filter_offsets`), drops Azure async-filter annotation SSE
-/// chunks with no Chat payload or metadata, keeps usage and metadata in
-/// chunks with empty choices, and normalizes error
+/// handles the `api-version` query parameter and normalizes error
 /// responses where Azure omits the `type` field.
+///
+/// By default it strips Azure content-filter metadata from responses:
+/// `prompt_filter_results`, and per-choice `content_filter_results`,
+/// `content_filter_offsets`, and `content_filter_raw`. It drops Azure
+/// async-filter annotation SSE chunks with no Chat payload or metadata,
+/// and keeps usage and metadata from annotation chunks in chunks with
+/// empty choices.
+///
+/// Set `preserve_content_filter_metadata: true` to keep that metadata in
+/// both JSON and SSE responses. Annotation chunks are then
+/// forwarded, not dropped, and a choice carrying annotations without a
+/// `delta` gains an empty `delta` object so OpenAI SDKs can parse it.
+/// Clients read the Azure fields as extra, non-standard fields.
 ///
 /// # YAML
 ///
@@ -87,6 +97,7 @@ impl ResponseTranslation {
 /// filter: openai_chat_completions_to_azureai_chat_completions
 /// api_version: "2024-10-21"
 /// max_body_bytes: 1048576
+/// preserve_content_filter_metadata: false
 /// ```
 pub struct ChatCompletionsToAzureaiChatCompletionsFilter {
     /// Parsed and validated configuration.
@@ -173,6 +184,10 @@ impl HttpFilter for ChatCompletionsToAzureaiChatCompletionsFilter {
 
     async fn on_response(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
         let translation = ResponseTranslation::for_response(ctx, self.config.max_body_bytes);
+        if self.config.preserve_content_filter_metadata && matches!(translation, ResponseTranslation::Success) {
+            // The JSON body is forwarded unchanged, so it is neither buffered nor resized.
+            return Ok(FilterAction::Continue);
+        }
 
         if matches!(translation, ResponseTranslation::Error(_)) {
             normalize_event_stream_error_content_type(ctx);
@@ -198,7 +213,12 @@ impl HttpFilter for ChatCompletionsToAzureaiChatCompletionsFilter {
             return Ok(FilterAction::Continue);
         };
         let translated = match translation {
-            ResponseTranslation::Sse(parser) => strip_sse_chunk(parser, body, end_of_stream),
+            ResponseTranslation::Sse(parser) => strip_sse_chunk(
+                parser,
+                body,
+                end_of_stream,
+                self.config.preserve_content_filter_metadata,
+            ),
             ResponseTranslation::Error(status) if end_of_stream => {
                 transform_error_body(*status, body);
                 Ok(())
@@ -321,12 +341,13 @@ fn transform_success_body(body: &mut Option<Bytes>) {
 // SSE Helpers
 // -----------------------------------------------------------------------------
 
-/// Process an SSE chunk: parse frames via [`SseFrameParser`], strip
-/// Azure-specific fields from each frame's data, and re-emit as SSE.
+/// Process an SSE chunk: parse frames via [`SseFrameParser`], strip or
+/// preserve Azure-specific fields in each frame's data, and re-emit as SSE.
 fn strip_sse_chunk(
     parser: &mut SseFrameParser,
     body: &mut Option<Bytes>,
     end_of_stream: bool,
+    preserve_metadata: bool,
 ) -> Result<(), FilterError> {
     let frames = match body.as_ref() {
         Some(bytes) => match parser.parse_chunk(bytes) {
@@ -347,32 +368,37 @@ fn strip_sse_chunk(
     }
 
     if body.is_some() || end_of_stream {
-        *body = Some(Bytes::from(rebuild_sse_frames(&frames)));
+        *body = Some(Bytes::from(rebuild_sse_frames(&frames, preserve_metadata)));
     }
 
     Ok(())
 }
 
-/// Serialize parsed [`SseFrame`]s back to SSE wire format, stripping
-/// Azure-specific fields from each data payload.
-fn rebuild_sse_frames(frames: &[SseFrame]) -> Vec<u8> {
+/// Serialize parsed [`SseFrame`]s back to SSE wire format, stripping or
+/// preserving Azure-specific fields in each data payload.
+fn rebuild_sse_frames(frames: &[SseFrame], preserve_metadata: bool) -> Vec<u8> {
     let mut output = Vec::new();
     for frame in frames {
-        append_sse_frame(&mut output, frame);
+        append_sse_frame(&mut output, frame, preserve_metadata);
     }
     output
 }
 
 /// Append one SSE frame.
 ///
-/// Filter-only payloads drop the whole frame, including its event type.
-fn append_sse_frame(output: &mut Vec<u8>, frame: &SseFrame) {
+/// When stripping, filter-only payloads drop the whole frame, including its
+/// event type. When preserving, every frame is forwarded.
+fn append_sse_frame(output: &mut Vec<u8>, frame: &SseFrame, preserve_metadata: bool) {
     if frame.data.starts_with(DONE_SENTINEL) {
         output.extend_from_slice(b"data: [DONE]\n\n");
         return;
     }
 
-    let payload = response::normalize_sse_payload(&frame.data);
+    let payload = if preserve_metadata {
+        response::preserve_sse_payload(&frame.data)
+    } else {
+        response::normalize_sse_payload(&frame.data)
+    };
     if matches!(payload, response::SsePayloadAction::Drop) {
         debug!("dropping Azure async-filter annotation SSE chunk");
         return;
@@ -701,7 +727,7 @@ mod tests {
             event_type: None,
             data: br#"{"id":"chatcmpl-abc","choices":[{"delta":{"content":"Hi"},"content_filter_results":{"hate":{"filtered":false}}}]}"#.to_vec(),
         }];
-        let rebuilt = rebuild_sse_frames(&frames);
+        let rebuilt = rebuild_sse_frames(&frames, false);
         let output = std::str::from_utf8(&rebuilt).unwrap();
 
         assert!(output.starts_with("data: "));
@@ -717,7 +743,7 @@ mod tests {
             event_type: None,
             data: b"[DONE]".to_vec(),
         }];
-        let output = rebuild_sse_frames(&frames);
+        let output = rebuild_sse_frames(&frames, false);
         assert_eq!(output, b"data: [DONE]\n\n");
     }
 
@@ -727,7 +753,7 @@ mod tests {
             event_type: Some("message".to_owned()),
             data: b"[DONE]".to_vec(),
         }];
-        let output = rebuild_sse_frames(&frames);
+        let output = rebuild_sse_frames(&frames, false);
         assert_eq!(
             output, b"data: [DONE]\n\n",
             "[DONE] must ignore event: and emit the same bytes as a bare sentinel"
@@ -741,7 +767,7 @@ mod tests {
             event_type: None,
             data: data.to_vec(),
         }];
-        let rebuilt = rebuild_sse_frames(&frames);
+        let rebuilt = rebuild_sse_frames(&frames, false);
         let output = std::str::from_utf8(&rebuilt).unwrap();
 
         assert!(output.starts_with("data: "));
@@ -756,7 +782,7 @@ mod tests {
             event_type: Some("message".to_owned()),
             data: data.to_vec(),
         }];
-        let rebuilt = rebuild_sse_frames(&frames);
+        let rebuilt = rebuild_sse_frames(&frames, false);
         let output = std::str::from_utf8(&rebuilt).unwrap();
 
         assert!(
@@ -772,7 +798,7 @@ mod tests {
             event_type: None,
             data: data.to_vec(),
         }];
-        let rebuilt = rebuild_sse_frames(&frames);
+        let rebuilt = rebuild_sse_frames(&frames, false);
         assert_eq!(
             rebuilt, b"data: not json {\n\n",
             "malformed JSON must be forwarded unchanged"
@@ -786,7 +812,7 @@ mod tests {
             event_type: Some("message".to_owned()),
             data: data.to_vec(),
         }];
-        let rebuilt = rebuild_sse_frames(&frames);
+        let rebuilt = rebuild_sse_frames(&frames, false);
         let output = std::str::from_utf8(&rebuilt).unwrap();
         assert!(
             output.starts_with("event: message\ndata: "),
@@ -805,7 +831,7 @@ mod tests {
             event_type: Some("message".to_owned()),
             data: data.to_vec(),
         }];
-        let rebuilt = rebuild_sse_frames(&frames);
+        let rebuilt = rebuild_sse_frames(&frames, false);
         assert_eq!(rebuilt, b"", "filter-only named events must emit no bytes");
     }
 
@@ -816,7 +842,7 @@ mod tests {
             event_type: None,
             data: data.to_vec(),
         }];
-        let rebuilt = rebuild_sse_frames(&frames);
+        let rebuilt = rebuild_sse_frames(&frames, false);
         assert_eq!(rebuilt, b"", "filter-only chunks without event: must emit no bytes");
     }
 
@@ -834,7 +860,7 @@ mod tests {
                 data: content.to_vec(),
             },
         ];
-        let rebuilt = rebuild_sse_frames(&frames);
+        let rebuilt = rebuild_sse_frames(&frames, false);
         let mut expected = Vec::new();
         expected.extend_from_slice(b"data: ");
         expected.extend_from_slice(content);
@@ -854,7 +880,7 @@ mod tests {
         }];
 
         assert_eq!(
-            rebuild_sse_frames(&frames),
+            rebuild_sse_frames(&frames, false),
             b"data: {\ndata:   \"message\": \"hello\"\ndata: }\n\n",
             "every logical SSE data line needs its own data prefix"
         );
@@ -867,7 +893,7 @@ mod tests {
         let chunk = b"data: {\"choices\":[{\"delta\":{\"content\":\"A\"},\"content_filter_results\":{}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"B\"},\"content_filter_results\":{}}]}\n\n";
         let mut body = Some(Bytes::from(chunk.to_vec()));
 
-        strip_sse_chunk(&mut parser, &mut body, false).unwrap();
+        strip_sse_chunk(&mut parser, &mut body, false, false).unwrap();
 
         let bytes = body.unwrap();
         let output = std::str::from_utf8(bytes.as_ref()).unwrap();
@@ -941,10 +967,10 @@ mod tests {
 
         let chunk = b"data: {\"choices\":[{\"delta\":{\"con";
         let mut body = Some(Bytes::from(chunk.to_vec()));
-        strip_sse_chunk(&mut parser, &mut body, false).unwrap();
+        strip_sse_chunk(&mut parser, &mut body, false, false).unwrap();
 
         let mut eof_body = None;
-        let err = strip_sse_chunk(&mut parser, &mut eof_body, true).unwrap_err();
+        let err = strip_sse_chunk(&mut parser, &mut eof_body, true, false).unwrap_err();
         assert!(
             err.to_string().contains("incomplete SSE frame at end of stream"),
             "incomplete trailing frame at EOF should return FilterError, got: {err}"
@@ -960,10 +986,10 @@ mod tests {
         let split_at = full_bytes.len() / 2;
 
         let mut body1 = Some(Bytes::from(full_bytes[..split_at].to_vec()));
-        strip_sse_chunk(&mut parser, &mut body1, false).unwrap();
+        strip_sse_chunk(&mut parser, &mut body1, false, false).unwrap();
 
         let mut body2 = Some(Bytes::from(full_bytes[split_at..].to_vec()));
-        strip_sse_chunk(&mut parser, &mut body2, false).unwrap();
+        strip_sse_chunk(&mut parser, &mut body2, false, false).unwrap();
 
         let bytes2 = body2.unwrap();
         let output = std::str::from_utf8(bytes2.as_ref()).unwrap();
@@ -985,7 +1011,7 @@ mod tests {
         );
         let mut body = Some(Bytes::from(chunk.as_bytes().to_vec()));
 
-        strip_sse_chunk(&mut parser, &mut body, false).unwrap();
+        strip_sse_chunk(&mut parser, &mut body, false, false).unwrap();
 
         let output_bytes = body.unwrap();
         let output = std::str::from_utf8(output_bytes.as_ref()).unwrap();
@@ -1010,7 +1036,7 @@ mod tests {
         let chunk = "data: {\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"content_filter_results\":{\"hate\":{\"filtered\":false}}}]}\n\n";
         let mut body = Some(Bytes::from(chunk.as_bytes().to_vec()));
 
-        strip_sse_chunk(&mut parser, &mut body, false).unwrap();
+        strip_sse_chunk(&mut parser, &mut body, false, false).unwrap();
 
         let output_bytes = body.unwrap();
         let output = std::str::from_utf8(output_bytes.as_ref()).unwrap();
@@ -1019,6 +1045,130 @@ mod tests {
             "finish_reason chunk must be forwarded, got: {output}"
         );
         assert!(!output.contains("content_filter_results"));
+    }
+
+    // -------------------------------------------------------------------------
+    // preserve_content_filter_metadata
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn preserve_content_filter_metadata_defaults_to_false_and_parses() {
+        let default_cfg: ChatCompletionsToAzureaiChatCompletionsConfig = serde_yaml::from_str("{}").unwrap();
+        assert!(!default_cfg.preserve_content_filter_metadata);
+
+        let cfg: ChatCompletionsToAzureaiChatCompletionsConfig =
+            serde_yaml::from_str("preserve_content_filter_metadata: true").unwrap();
+        assert!(cfg.preserve_content_filter_metadata);
+    }
+
+    #[tokio::test]
+    async fn preserve_mode_forwards_json_success_body_unchanged() {
+        let filter = preserving_filter();
+        let request = make_request(Method::POST, "/chat/completions");
+        let mut ctx = make_filter_context(&request);
+        ctx.current_filter_id = Some(0);
+        let mut response = make_response();
+        response
+            .headers
+            .insert(http::header::CONTENT_LENGTH, http::HeaderValue::from_static("128"));
+        ctx.response_header = Some(&mut response);
+
+        let action = filter.on_response(&mut ctx).await.unwrap();
+
+        assert!(matches!(action, FilterAction::Continue));
+        assert!(
+            ctx.get_filter_state::<ResponseTranslation>().is_none(),
+            "an unchanged JSON body needs no translation state"
+        );
+        assert!(
+            ctx.response_header
+                .as_ref()
+                .unwrap()
+                .headers
+                .contains_key(http::header::CONTENT_LENGTH),
+            "Content-Length stays valid for an unchanged body"
+        );
+
+        let original = azure_success_body();
+        let mut body = Some(original.clone());
+        let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+        assert!(matches!(action, FilterAction::Continue));
+        assert_eq!(body, Some(original), "Azure metadata must reach the client unchanged");
+    }
+
+    #[tokio::test]
+    async fn preserve_mode_still_normalizes_error_bodies() {
+        let filter = preserving_filter();
+        let request = make_request(Method::POST, "/chat/completions");
+        let mut ctx = make_filter_context(&request);
+        ctx.current_filter_id = Some(0);
+        let mut response = make_response();
+        response.status = StatusCode::NOT_FOUND;
+        ctx.response_header = Some(&mut response);
+
+        let action = filter.on_response(&mut ctx).await.unwrap();
+        assert!(matches!(action, FilterAction::Continue));
+        let mut body = Some(Bytes::from_static(
+            br#"{"error":{"message":"missing","type":null,"code":"DeploymentNotFound"}}"#,
+        ));
+        let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+        assert!(matches!(action, FilterAction::Continue));
+
+        let parsed: serde_json::Value = serde_json::from_slice(body.unwrap().as_ref()).unwrap();
+        assert!(parsed["error"]["type"].is_string(), "error type must still be filled");
+    }
+
+    #[test]
+    fn preserve_mode_forwards_annotation_only_frames_with_empty_delta() {
+        let mut parser = SseFrameParser::new(65_536);
+        let chunk = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"},\"content_filter_results\":{}}],\"prompt_filter_results\":[{\"prompt_index\":0}]}\n\n",
+            "event: annotation\n",
+            "data: {\"choices\":[{\"index\":0,\"finish_reason\":null,\"content_filter_results\":{\"hate\":{\"filtered\":false}},\"content_filter_offsets\":{\"check_offset\":2,\"start_offset\":0,\"end_offset\":2}}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let mut body = Some(Bytes::from_static(chunk.as_bytes()));
+
+        strip_sse_chunk(&mut parser, &mut body, true, true).unwrap();
+
+        let output_bytes = body.unwrap();
+        let output = std::str::from_utf8(output_bytes.as_ref()).unwrap();
+        let mut frames = output.split("\n\n").filter(|frame| !frame.is_empty());
+        assert_eq!(
+            frames.next().unwrap(),
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"},\"content_filter_results\":{}}],\"prompt_filter_results\":[{\"prompt_index\":0}]}",
+            "a content frame with metadata must be forwarded byte for byte"
+        );
+        let annotation = frames.next().unwrap();
+        let data = annotation.strip_prefix("event: annotation\ndata: ").unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(data).unwrap();
+        assert_eq!(parsed["choices"][0]["delta"], serde_json::json!({}));
+        assert_eq!(
+            parsed["choices"][0]["content_filter_results"]["hate"]["filtered"],
+            false
+        );
+        assert_eq!(parsed["choices"][0]["content_filter_offsets"]["end_offset"], 2);
+        assert_eq!(frames.next().unwrap(), "data: [DONE]");
+        assert!(frames.next().is_none());
+    }
+
+    #[test]
+    fn preserve_mode_handles_annotation_frame_split_across_chunks() {
+        let mut parser = SseFrameParser::new(65_536);
+        let mut first = Some(Bytes::from_static(
+            b"data: {\"choices\":[{\"index\":0,\"finish_reason\":null,\"content_fil",
+        ));
+        strip_sse_chunk(&mut parser, &mut first, false, true).unwrap();
+        assert_eq!(first.unwrap(), Bytes::new(), "an incomplete frame is held back");
+
+        let mut second = Some(Bytes::from_static(b"ter_results\":{}}]}\n\n"));
+        strip_sse_chunk(&mut parser, &mut second, true, true).unwrap();
+        let output_bytes = second.unwrap();
+        let output = std::str::from_utf8(output_bytes.as_ref()).unwrap();
+        let parsed: serde_json::Value =
+            serde_json::from_str(output.strip_prefix("data: ").unwrap().trim_end()).unwrap();
+        assert_eq!(parsed["choices"][0]["content_filter_results"], serde_json::json!({}));
+        assert_eq!(parsed["choices"][0]["delta"], serde_json::json!({}));
     }
 
     #[tokio::test]
@@ -1063,5 +1213,31 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_slice(body.unwrap().as_ref()).unwrap();
         assert_eq!(parsed["error"]["type"], "invalid_request_error");
         assert_eq!(parsed["error"]["message"], "deployment not found");
+    }
+
+    // -------------------------------------------------------------------------
+    // Test Utilities
+    // -------------------------------------------------------------------------
+
+    /// Build a filter that forwards Azure content-filter metadata.
+    fn preserving_filter() -> Box<dyn HttpFilter> {
+        let yaml: serde_yaml::Value = serde_yaml::from_str("preserve_content_filter_metadata: true").unwrap();
+        ChatCompletionsToAzureaiChatCompletionsFilter::from_config(&yaml).unwrap()
+    }
+
+    /// Azure JSON success body carrying prompt and choice content-filter metadata.
+    fn azure_success_body() -> Bytes {
+        Bytes::from(
+            serde_json::json!({
+                "id": "chatcmpl-abc",
+                "choices": [{
+                    "message": {"role": "assistant", "content": "Paris"},
+                    "finish_reason": "stop",
+                    "content_filter_results": {"hate": {"filtered": false, "severity": "safe"}}
+                }],
+                "prompt_filter_results": [{"prompt_index": 0, "content_filter_results": {}}]
+            })
+            .to_string(),
+        )
     }
 }

@@ -96,10 +96,13 @@ The deployment in the upstream URL selects the model. The adapter removes the
 body's `model` field and forwards other request parameters for Azure to
 validate. The live tool check accepts a finish reason of `stop` when Azure
 returns the expected tool call. The adapter normalizes the error envelope
-and strips Azure content-filter annotations. Use the
+and, by default, strips Azure content-filter annotations. To forward them to
+clients, enable `preserve_content_filter_metadata` as in the
+[content-filter example](../../../examples/configs/azure/chat-completions-preserve-content-filter.yaml).
+Use the
 [translation matrix](../../conformance/translation-matrix.md#openai-chat-completions-to-azure-ai-chat-completions)
-for parameter and response details, including the limits of safety metadata
-and error normalization.
+for parameter and response details, including safety metadata and error
+normalization.
 
 The SDK ran with retries disabled. The gateway fixture configured no
 backend retry policy, so the evidence covers the initial attempt.

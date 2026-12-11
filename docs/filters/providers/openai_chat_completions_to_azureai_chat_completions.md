@@ -7,7 +7,11 @@ Transforms requests targeting Azure OpenAI deployments into standard Chat Comple
 
 ## Configuration Notes
 
-Azure OpenAI accepts Chat Completions bodies as-is; this filter handles the `api-version` query parameter, strips Azure-specific response fields (`prompt_filter_results`, `content_filter_results`, `content_filter_offsets`), drops Azure async-filter annotation SSE chunks with no Chat payload or metadata, keeps usage and metadata in chunks with empty choices, and normalizes error responses where Azure omits the `type` field.
+Azure OpenAI accepts Chat Completions bodies as-is; this filter handles the `api-version` query parameter and normalizes error responses where Azure omits the `type` field.
+
+By default it strips Azure content-filter metadata from responses: `prompt_filter_results`, and per-choice `content_filter_results`, `content_filter_offsets`, and `content_filter_raw`. It drops Azure async-filter annotation SSE chunks with no Chat payload or metadata, and keeps usage and metadata from annotation chunks in chunks with empty choices.
+
+Set `preserve_content_filter_metadata: true` to keep that metadata in both JSON and SSE responses. Annotation chunks are then forwarded, not dropped, and a choice carrying annotations without a `delta` gains an empty `delta` object so OpenAI SDKs can parse it. Clients read the Azure fields as extra, non-standard fields.
 
 ## Configuration
 
@@ -15,6 +19,7 @@ Azure OpenAI accepts Chat Completions bodies as-is; this filter handles the `api
 |-------|------|---------|-------------|
 | `api_version` | string | no | Azure API version query parameter injected on every upstream request. |
 | `max_body_bytes` | integer | no | Maximum body size in bytes for `StreamBuffer` mode. |
+| `preserve_content_filter_metadata` | bool | no | Forward Azure content-filter metadata (`prompt_filter_results`, `content_filter_results`, `content_filter_offsets`, `content_filter_raw`) to the client instead of stripping it. |
 
 ## Examples
 
@@ -30,4 +35,5 @@ filter: openai_chat_completions_to_azureai_chat_completions
 filter: openai_chat_completions_to_azureai_chat_completions
 api_version: "2024-10-21"
 max_body_bytes: 1048576
+preserve_content_filter_metadata: false
 ```

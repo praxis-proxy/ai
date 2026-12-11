@@ -118,6 +118,7 @@ for how these are authored and regenerated.
 
 | File | Description |
 | ------ | ------------- |
+| [chat-completions-preserve-content-filter.yaml](configs/azure/chat-completions-preserve-content-filter.yaml) | Proxies standard Chat Completions requests to an Azure OpenAI deployment and forwards Azure content-filter metadata to clients. `preserve_content_filter_metadata: true` keeps `prompt_filter_results` and per-choice `content_filter_results`, `content_filter_offsets`, and `content_filter_raw` in JSON and streaming responses |
 | [chat-completions-to-openai-fixture.yaml](configs/azure/chat-completions-to-openai-fixture.yaml) | Proxies Chat Completions requests to a local Azure replay backend at 127.0.0.1:3000 |
 | [chat-completions-to-openai.yaml](configs/azure/chat-completions-to-openai.yaml) | Proxies standard Chat Completions requests to an Azure OpenAI deployment |
 
