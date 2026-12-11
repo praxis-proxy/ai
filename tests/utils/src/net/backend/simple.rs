@@ -6,6 +6,7 @@
 use std::{
     io::{Read as _, Write as _},
     net::{TcpListener, TcpStream},
+    sync::Arc,
     time::Duration,
 };
 
@@ -78,36 +79,41 @@ impl Backend {
         self
     }
 
+    /// Serialize the fixed response into wire bytes, built once before
+    /// connections are accepted so each handler clones only an `Arc`
+    /// to the finished response.
+    fn wire_bytes(&self) -> Vec<u8> {
+        let reason = reason_phrase(self.status);
+        let mut resp = format!(
+            "HTTP/1.1 {} {reason}\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\
+             Server: praxis-test-backend\r\n",
+            self.status,
+            self.body.len()
+        );
+        for (name, value) in &self.headers {
+            use std::fmt::Write as _;
+            let _written = write!(resp, "{name}: {value}\r\n");
+        }
+        resp.push_str("\r\n");
+        let mut wire = Vec::with_capacity(resp.len() + self.body.len());
+        wire.extend_from_slice(resp.as_bytes());
+        wire.extend_from_slice(&self.body);
+        wire
+    }
+
     /// Start the backend and return the port.
     ///
     /// # Panics
     ///
     /// Panics if the server fails to bind or accept connections.
     pub fn start(self) -> u16 {
-        let status = self.status;
-        let reason = reason_phrase(status);
-        let body = self.body;
-        let headers = self.headers;
+        let wire = Arc::new(self.wire_bytes());
 
         spawn_tcp_server(move |mut stream| {
             stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             let _headers = read_until_headers_complete(&mut stream);
-
-            let mut resp = format!(
-                "HTTP/1.1 {status} {reason}\r\n\
-                 Content-Length: {}\r\n\
-                 Connection: close\r\n\
-                 Server: praxis-test-backend\r\n",
-                body.len()
-            );
-            for (name, value) in &headers {
-                use std::fmt::Write as _;
-                let _written = write!(resp, "{name}: {value}\r\n");
-            }
-            resp.push_str("\r\n");
-            let mut wire = Vec::with_capacity(resp.len() + body.len());
-            wire.extend_from_slice(resp.as_bytes());
-            wire.extend_from_slice(&body);
             let _sent = stream.write_all(&wire);
         })
     }
@@ -119,30 +125,11 @@ impl Backend {
     ///
     /// Panics if the server fails to bind.
     pub fn start_with_shutdown(self) -> BackendGuard {
-        let status = self.status;
-        let reason = reason_phrase(status);
-        let body = self.body;
-        let headers = self.headers;
+        let wire = Arc::new(self.wire_bytes());
 
         spawn_tcp_server_with_shutdown(move |mut stream| {
             stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             let _headers = read_until_headers_complete(&mut stream);
-
-            let mut resp = format!(
-                "HTTP/1.1 {status} {reason}\r\n\
-                 Content-Length: {}\r\n\
-                 Connection: close\r\n\
-                 Server: praxis-test-backend\r\n",
-                body.len()
-            );
-            for (name, value) in &headers {
-                use std::fmt::Write as _;
-                let _written = write!(resp, "{name}: {value}\r\n");
-            }
-            resp.push_str("\r\n");
-            let mut wire = Vec::with_capacity(resp.len() + body.len());
-            wire.extend_from_slice(resp.as_bytes());
-            wire.extend_from_slice(&body);
             let _sent = stream.write_all(&wire);
         })
     }
@@ -433,7 +420,7 @@ pub struct StatefulCapturingGuard {
     /// Inner backend guard that shuts down the listener on drop.
     guard: BackendGuard,
     /// All captured requests in order.
-    requests: std::sync::Arc<std::sync::Mutex<Vec<CapturedRequest>>>,
+    requests: Arc<std::sync::Mutex<Vec<CapturedRequest>>>,
 }
 
 impl StatefulCapturingGuard {
