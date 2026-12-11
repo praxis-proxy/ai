@@ -3311,7 +3311,31 @@ fn reject_lossy_restore(failure: &LossyRestore) -> FilterAction {
         "server_error",
         &format!(
             "backend returned a {} function call for tool '{}' that cannot be restored losslessly",
-            failure.item_type, failure.original_name
+            failure.item_type,
+            bounded_display_name(&failure.original_name)
         ),
     ))
+}
+
+/// Bound a client-declared tool name for display in a client-visible error message.
+///
+/// A top-level tool's name is already bounded by [`is_valid_function_name`]
+/// ([`MAX_FUNCTION_NAME_LEN`]), but a `namespace` member's declared name has no
+/// such limit ([`ClientToolCompatFilter::lower_namespace_custom_member`] only
+/// requires it non-empty) — only the synthesized wire name
+/// ([`namespace_member_name`]) is bounded. Truncating here, at the one place
+/// that renders a declared name into a 502, keeps that unbounded client input
+/// from reaching the response body unbounded.
+fn bounded_display_name(name: &str) -> String {
+    if name.len() <= MAX_FUNCTION_NAME_LEN {
+        return name.to_owned();
+    }
+    let mut end = MAX_FUNCTION_NAME_LEN.min(name.len());
+    while end > 0 && !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut truncated = name.to_owned();
+    truncated.truncate(end);
+    truncated.push('…');
+    truncated
 }

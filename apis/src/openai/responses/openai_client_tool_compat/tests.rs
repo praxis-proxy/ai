@@ -6866,6 +6866,59 @@ fn buffered_lossy_restore_never_leaks_the_private_lowered_name() {
 }
 
 #[test]
+fn buffered_lossy_restore_bounds_a_long_namespaced_member_name() {
+    // A namespace member's declared name has no upper bound (lower_namespace_custom_member
+    // only requires it non-empty); only the synthesized wire name is truncated/hashed. The
+    // 502 must not echo that unbounded client-declared name verbatim.
+    let long_member = "m".repeat(500);
+    let mut state = ResponsesState::from_request_body(json!({
+        "tools": [{
+            "type": "namespace",
+            "name": "git",
+            "description": "Git version control operations.",
+            "tools": [{
+                "type": "custom",
+                "name": long_member,
+                "description": "Apply a patch.",
+                "format": {"type": "grammar", "syntax": "lark", "definition": custom_input::APPLY_PATCH_LARK_BASE},
+            }]
+        }],
+    }));
+    filter()
+        .lower_request(&mut state, false, false)
+        .expect("lowering succeeds");
+    let flat = state
+        .client_tool_lowering
+        .keys()
+        .next()
+        .cloned()
+        .expect("exactly one lowered tool");
+    let response = json!({
+        "object": "response",
+        "output": [{
+            "type": "function_call", "id": "fc_1", "call_id": "call_1",
+            "name": flat,
+            "arguments": json!({"input": "not a patch at all"}).to_string(),
+            "status": "completed"
+        }],
+    });
+    let action = filter()
+        .restore_response(&state, response.to_string().as_bytes())
+        .expect_err("a grammar-violating namespaced custom call fails closed");
+    let (status, body) = reject_parts(&action);
+    assert_eq!(status, 502);
+    assert!(
+        body.len() < long_member.len(),
+        "the rejection must not echo the full unbounded declared name: {} bytes: {body}",
+        body.len()
+    );
+    assert!(
+        body.contains('…'),
+        "a truncated declared name is marked with an ellipsis: {body}"
+    );
+}
+
+#[test]
 fn apply_patch_history_item_preserves_multiline_patch_bytes() {
     // A stored apply_patch custom_tool_call carries the raw multi-line patch; history
     // lowering must re-wrap it into the `{"input":...}` envelope byte-for-byte
