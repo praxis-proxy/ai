@@ -66,7 +66,7 @@ pub struct RankedComplexity {
     pub score: f32,
 }
 
-/// Consumer projection of 512's validated, correlated complexity evidence.
+/// Provisional consumer projection of #2338’s validated, correlated complexity evidence.
 ///
 /// The classifier adapter inserts this into `ctx.extensions` only for the
 /// current request. It must qualify supported input/completeness and validate
@@ -113,7 +113,7 @@ pub enum DegradeReason {
     InvalidEvidence,
     /// Scores came from a different classifier/model/tokenizer/taxonomy tuple.
     RevisionMismatch,
-    /// Top label is outside the supported taxonomy.
+    /// A received label is outside the supported taxonomy.
     UnknownLabel,
     /// A known top label has no configured mapping.
     UnmappedLabel,

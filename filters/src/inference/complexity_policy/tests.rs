@@ -103,7 +103,13 @@ fn fixture() -> (tempfile::NamedTempFile, serde_yaml::Value) {
     let file = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(file.path(), OVERLAY).unwrap();
     let example: serde_yaml::Value = serde_yaml::from_str(EXAMPLE).unwrap();
-    let mut config = example["filter_chains"][0]["filters"][0].clone();
+    let mut config = example["filter_chains"][0]["filters"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .find(|filter| filter["filter"] == "model_selection")
+        .unwrap()
+        .clone();
     config["complexity_policy"]["overlay_file"] = file.path().to_str().unwrap().into();
     (file, config)
 }
@@ -227,6 +233,11 @@ fn complexity_policy_checks_all_destinations_and_complete_scope() {
     assert!(
         policy.config.validate(&catalog).is_err(),
         "a second forbidden pool must not slip through"
+    );
+    catalog.candidates[2].admission_state = crate::routing::descriptor::AdmissionState::ExistingOnly;
+    assert!(
+        policy.config.validate(&catalog).is_err(),
+        "draining affinity candidates must also be permitted"
     );
     let mut changed = config;
     changed["complexity_policy"]["expected_overlay_scope"] = serde_yaml::from_str("{}").unwrap();
@@ -354,4 +365,196 @@ async fn complexity_policy_requires_verified_pool_route_before_forwarding() {
             .unwrap(),
         SelectedUpstreamBodyOutcome::Reject(_)
     ));
+}
+
+
+#[test]
+fn complexity_policy_targets_reuse_the_merged_model_identity_contract() {
+    let (_file, config) = fixture();
+    for model in [
+        "",
+        " small-model",
+        "small-model ",
+        "modèle",
+        "small\u{7f}",
+        &"m".repeat(257),
+    ] {
+        let mut policy = policy(&config);
+        let mut catalog = RouteSnapshot::from_overlay(OVERLAY.as_bytes()).unwrap();
+        catalog.candidates[0].name = Arc::from(model);
+        policy.config.mappings.get_mut(&Complexity::Simple).unwrap().model = model.into();
+        let error = policy.config.validate(&catalog).unwrap_err();
+        assert!(error.to_string().contains("model identity contract"), "{error}");
+
+        policy.config.mappings.remove(&Complexity::Simple);
+        policy.config.on_failure.clear();
+        policy.config.on_failure.insert(
+            DegradeReason::LowMargin,
+            FailureAction::Fallback { model: model.into() },
+        );
+        let error = policy.config.validate(&catalog).unwrap_err();
+        assert!(
+            error.to_string().contains("model identity contract"),
+            "fallback: {error}"
+        );
+    }
+}
+
+#[test]
+fn complexity_policy_accepts_raw_scores_and_rejects_unknown_runners_up() {
+    let (_file, config) = fixture();
+    let policy = policy(&config);
+    for scores in [[-2.0, -3.0], [20.0, 19.0], [0.75, 0.5]] {
+        let evidence = evidence(&policy, &[("REASONING", scores[0]), ("SIMPLE", scores[1])]);
+        assert_eq!(
+            policy.evaluate(Some(&evidence)),
+            Ok(("reasoning-model", Complexity::Reasoning))
+        );
+    }
+    let unknown = evidence(&policy, &[("REASONING", 0.9), ("private-new-label", 0.1)]);
+    assert_eq!(policy.evaluate(Some(&unknown)), Err(DegradeReason::UnknownLabel));
+    let tied = evidence(&policy, &[("REASONING", 1.0), ("SIMPLE", 1.0)]);
+    assert_eq!(policy.evaluate(Some(&tied)), Err(DegradeReason::LowMargin));
+}
+
+#[test]
+fn complexity_policy_maps_all_four_labels_when_explicitly_configured() {
+    let (_file, config) = fixture();
+    let mut policy = policy(&config);
+    for label in [Complexity::Medium, Complexity::Complex] {
+        policy.config.mappings.insert(
+            label,
+            config::Mapping {
+                model: "small-model".into(),
+                min_margin: None,
+            },
+        );
+        assert_eq!(
+            policy.evaluate(Some(&evidence(&policy, &[(label.as_str(), 1.0)]))),
+            Ok(("small-model", label))
+        );
+    }
+}
+
+#[test]
+fn complexity_policy_rejects_invalid_publication_before_activation() {
+    let (file, config) = fixture();
+    let mut changed = config.clone();
+    changed["complexity_policy"]["expected_overlay_scope"]["gateway"] = "another-gateway".into();
+    assert!(ModelSelectionFilter::from_config(&changed).is_err());
+    std::fs::write(file.path(), OVERLAY.replace("small-model", "other-model")).unwrap();
+    assert!(
+        ModelSelectionFilter::from_config(&config).is_err(),
+        "altered content must not pass the stored digest"
+    );
+}
+
+#[test]
+#[ignore = "manual policy evaluation microbenchmark; excludes classifier, transport and routing"]
+#[expect(
+    clippy::print_stderr,
+    reason = "report the explicitly requested microbenchmark result"
+)]
+fn complexity_policy_evaluation_benchmark() {
+    let (_file, config) = fixture();
+    let policy = policy(&config);
+    let evidence = evidence(
+        &policy,
+        &[("REASONING", 1.0), ("COMPLEX", 0.6), ("MEDIUM", 0.3), ("SIMPLE", 0.1)],
+    );
+    let iterations = 1_000_000_u32;
+    let started = std::time::Instant::now();
+    for _ in 0..iterations {
+        assert!(
+            std::hint::black_box(&policy)
+                .evaluate(Some(std::hint::black_box(&evidence)))
+                .is_ok()
+        );
+    }
+    let nanos = started.elapsed().as_nanos() / u128::from(iterations);
+    eprintln!(
+        "complexity_policy: {iterations} four-label, revision-qualified margin evaluations; {nanos} ns/evaluation"
+    );
+}
+
+#[test]
+fn complexity_policy_binding_rejects_pending_identity_changes() {
+    let mut request = make_request(Method::POST, "/v1/chat/completions");
+    let header = http::HeaderName::from_static("x-gateway-model-name");
+    request.headers.insert(header.clone(), "small-model".parse().unwrap());
+    let mut ctx = make_filter_context(&request);
+    assert!(identity_matches(&ctx, &header, "small-model"));
+    ctx.request_headers_to_set
+        .push((header.clone(), "small-model".parse().unwrap()));
+    assert!(identity_matches(&ctx, &header, "small-model"));
+    ctx.request_headers_to_set
+        .push((header.clone(), "remote-model".parse().unwrap()));
+    assert!(!identity_matches(&ctx, &header, "small-model"));
+    ctx.request_headers_to_set.clear();
+    ctx.request_headers_to_remove.push(header.clone());
+    assert!(!identity_matches(&ctx, &header, "small-model"));
+    ctx.request_headers_to_remove.clear();
+    ctx.extra_request_headers
+        .push(("x-gateway-model-name".into(), "remote-model".into()));
+    assert!(!identity_matches(&ctx, &header, "small-model"));
+}
+
+
+#[test]
+fn complexity_policy_rejects_control_characters_in_promoted_identities() {
+    let (_file, config) = fixture();
+    for revision in ["release-2026.12", &"r".repeat(256), &"é".repeat(128)] {
+        let mut changed = config.clone();
+        changed["complexity_policy"]["revision"] = revision.into();
+        assert!(ModelSelectionFilter::from_config(&changed).is_ok());
+    }
+    for revision in [
+        "a\tb",
+        "a\nb",
+        "a\0b",
+        "a\u{7f}b",
+        "a\u{85}b",
+        "",
+        "  ",
+        &"r".repeat(257),
+    ] {
+        let mut changed = config.clone();
+        changed["complexity_policy"]["revision"] = revision.into();
+        assert!(ModelSelectionFilter::from_config(&changed).is_err(), "{revision:?}");
+    }
+    for field in [
+        "classifier_id",
+        "model_revision",
+        "tokenizer_revision",
+        "taxonomy_revision",
+    ] {
+        let mut changed = config.clone();
+        changed["complexity_policy"]["classifier"][field] = "a\tb".into();
+        assert!(ModelSelectionFilter::from_config(&changed).is_err(), "{field}");
+    }
+}
+
+#[test]
+fn complexity_policy_zero_margin_still_requires_two_scores() {
+    let (_file, config) = fixture();
+    let mut policy = policy(&config);
+    let top_only = evidence(&policy, &[("REASONING", 0.75)]);
+    let tied = evidence(&policy, &[("REASONING", 0.75), ("SIMPLE", 0.75)]);
+    let mapping = policy.config.mappings.get_mut(&Complexity::Reasoning).unwrap();
+    mapping.min_margin = Some(0.0);
+    assert_eq!(policy.evaluate(Some(&top_only)), Err(DegradeReason::MissingMargin));
+    assert_eq!(
+        policy.evaluate(Some(&tied)),
+        Ok(("reasoning-model", Complexity::Reasoning))
+    );
+    policy
+        .config
+        .mappings
+        .get_mut(&Complexity::Reasoning)
+        .unwrap()
+        .min_margin = None;
+    assert_eq!(
+        policy.evaluate(Some(&top_only)),
+        Ok(("reasoning-model", Complexity::Reasoning))
+    );
 }
