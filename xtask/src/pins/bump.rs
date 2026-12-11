@@ -39,7 +39,10 @@ use super::{
 /// CLI arguments for `cargo xtask bump-pins`.
 #[derive(Parser)]
 pub(crate) struct BumpArgs {
-    /// Pin to bump; repeat for several. Every pin when omitted.
+    /// Pin to bump; repeat for several. Every pin when omitted. The two vLLM
+    /// image pins (`vllm` and `vllm-cpu`) move as one pair: selecting either
+    /// bumps both, and a release lacking either Docker Hub image skips the
+    /// pair without touching it.
     #[arg(long = "pin", value_enum)]
     pins: Vec<Pin>,
 
@@ -111,19 +114,57 @@ fn write_reports(args: &BumpArgs, repo: &Repo, outcomes: &[Outcome]) -> Result<(
 }
 
 /// Check every selected pin (all when `pins` is empty) and stage each bump.
+///
+/// The GPU and CPU vLLM images are selected and staged as one pair: see
+/// [`discover_vllm_pair`].
 fn stage_all(repo: &mut Repo, pins: &[Pin]) -> Result<Vec<Outcome>, String> {
     let before = Manifests::load(repo)?;
     let upstream = Upstream::new()?;
+    let selected = |pin: Pin| pins.is_empty() || pins.contains(&pin);
     let mut outcomes = Vec::new();
-    for pin in Pin::ALL.into_iter().filter(|pin| pins.is_empty() || pins.contains(pin)) {
-        eprintln!("checking {}...", pin.name());
-        let outcome = discover(pin, &before, &upstream).unwrap_or_else(|e| Outcome::Skipped(pin, e));
-        if let Outcome::Bump(update) = &outcome {
-            stage(repo, update)?;
+    for pin in Pin::ALL {
+        match pin {
+            // One discovery covers both vLLM pins, whether one or both were
+            // selected, so the pair stays in report order.
+            Pin::Vllm if selected(Pin::Vllm) || selected(Pin::VllmCpu) => {
+                outcomes.extend(stage_vllm_pair(repo, &before, &upstream)?);
+            },
+            // The pair was handled with `Pin::Vllm` above.
+            Pin::VllmCpu => {},
+            pin if !selected(pin) => {},
+            pin => {
+                eprintln!("checking {}...", pin.name());
+                let outcome = discover(pin, &before, &upstream).unwrap_or_else(|e| Outcome::Skipped(pin, e));
+                if let Outcome::Bump(update) = &outcome {
+                    stage(repo, update)?;
+                }
+                outcomes.push(outcome);
+            },
         }
-        outcomes.push(outcome);
     }
     Ok(outcomes)
+}
+
+/// Discover and stage the GPU/CPU vLLM image pair, returning both outcomes.
+///
+/// Discovery problems skip the pair (as they skipped each pin before the
+/// pair existed) instead of failing the run; staging problems still fail it.
+fn stage_vllm_pair(repo: &mut Repo, before: &Manifests, upstream: &Upstream) -> Result<Vec<Outcome>, String> {
+    eprintln!("checking {} and {}...", Pin::Vllm.name(), Pin::VllmCpu.name());
+    let old_gpu = Pin::Vllm.current(before)?.to_owned();
+    let old_cpu = Pin::VllmCpu.current(before)?.to_owned();
+    let pair = discover_vllm_pair(&old_gpu, &old_cpu, upstream).unwrap_or_else(|e| {
+        vec![
+            Outcome::Skipped(Pin::Vllm, e.clone()),
+            Outcome::Skipped(Pin::VllmCpu, e),
+        ]
+    });
+    for outcome in &pair {
+        if let Outcome::Bump(update) = outcome {
+            stage(repo, update)?;
+        }
+    }
+    Ok(pair)
 }
 
 // -----------------------------------------------------------------------------
@@ -131,7 +172,7 @@ fn stage_all(repo: &mut Repo, pins: &[Pin]) -> Result<Vec<Outcome>, String> {
 // -----------------------------------------------------------------------------
 
 /// The result of checking one pin against upstream.
-enum Outcome {
+pub(crate) enum Outcome {
     /// Already at the newest eligible release.
     Current(Pin, String),
 
@@ -143,20 +184,20 @@ enum Outcome {
 }
 
 /// A pin moving from `old` to `new`.
-struct Update {
+pub(crate) struct Update {
     /// Which pin.
-    pin: Pin,
+    pub(crate) pin: Pin,
 
     /// Current value.
-    old: String,
+    pub(crate) old: String,
 
     /// New value.
-    new: String,
+    pub(crate) new: String,
 
     /// sha256 of the new artifact (the Claude Code manifest's inline checksum
     /// or the checksum fixture's digest); `None` for the vLLM image, whose
     /// digest is part of the value.
-    sha256: Option<String>,
+    pub(crate) sha256: Option<String>,
 }
 
 /// A discovered release: the new value and its artifact's sha256.
@@ -171,7 +212,12 @@ fn discover(pin: Pin, manifests: &Manifests, upstream: &Upstream) -> Result<Outc
         Pin::OpencodeV2 => discover_opencode(&manifests.opencode_v2.opencode, &old, upstream),
         Pin::Pi => discover_pi(manifests, upstream),
         Pin::Codex => discover_codex(manifests, upstream),
-        Pin::Vllm => discover_vllm(&old, upstream),
+        // The GPU and CPU vLLM images are bumped as one pair through
+        // `discover_vllm_pair`; a per-pin path would let the two drift out
+        // of the release lockstep `check-pins` enforces.
+        Pin::Vllm | Pin::VllmCpu => {
+            return Err(format!("{} is discovered as part of the vLLM image pair", pin.name()));
+        },
     };
     Ok(match discovered? {
         Err(reason) => Outcome::Skipped(pin, reason),
@@ -236,26 +282,115 @@ fn discover_codex(manifests: &Manifests, upstream: &Upstream) -> Result<Result<D
     Ok(Ok((release.version, Some(sha256))))
 }
 
-/// The newest vLLM release's image reference, or a reason to skip it.
+/// Discover the GPU and CPU vLLM image bumps as one pair.
 ///
-/// The repository part of the current reference is kept; only the tag and
-/// digest move. A release whose image is not on Docker Hub yet is skipped, not
-/// failed: the next scheduled run picks it up.
-fn discover_vllm(old: &str, upstream: &Upstream) -> Result<Result<Discovered, String>, String> {
+/// The two pins are one update: `check-pins` requires both Containerfiles to
+/// carry the same upstream release tag, so a release that has published only
+/// one of the two Docker Hub images cannot be staged as a half-update — the
+/// lockstep check would fail the whole run, blocking unrelated client bumps.
+/// A release missing either digest therefore skips the pair, and the next
+/// scheduled run picks it up.
+fn discover_vllm_pair(old_gpu: &str, old_cpu: &str, upstream: &Upstream) -> Result<Vec<Outcome>, String> {
+    let (gpu_name, gpu_hub) = vllm_image_parts(old_gpu)?;
+    let (cpu_name, cpu_hub) = vllm_image_parts(old_cpu)?;
+    let Some(release) = upstream.github_newest("vllm-project/vllm", "v", None)? else {
+        let reason = "no stable vLLM release among the recent ones".to_owned();
+        return Ok(vec![
+            Outcome::Skipped(Pin::Vllm, reason.clone()),
+            Outcome::Skipped(Pin::VllmCpu, reason),
+        ]);
+    };
+    let sides = [
+        VllmSide {
+            pin: Pin::Vllm,
+            old: old_gpu.to_owned(),
+            name: gpu_name,
+            digest: upstream.docker_hub_digest(&gpu_hub, &release.tag)?,
+        },
+        VllmSide {
+            pin: Pin::VllmCpu,
+            old: old_cpu.to_owned(),
+            name: cpu_name,
+            digest: upstream.docker_hub_digest(&cpu_hub, &release.tag)?,
+        },
+    ];
+    Ok(vllm_pair_outcomes(sides, &release.tag))
+}
+
+/// One side (GPU or CPU) of the vLLM image pair.
+pub(crate) struct VllmSide {
+    /// Which pin this is.
+    pub(crate) pin: Pin,
+
+    /// The pinned value today, e.g.
+    /// `docker.io/vllm/vllm-openai:v0.34.0@sha256:<digest>`.
+    pub(crate) old: String,
+
+    /// Repository part of that value, e.g. `docker.io/vllm/vllm-openai`.
+    pub(crate) name: String,
+
+    /// Docker Hub digest of the discovered release's image, if it is
+    /// published.
+    pub(crate) digest: Option<String>,
+}
+
+/// Decide the pair's outcomes from one discovered release.
+///
+/// Split from [`discover_vllm_pair`] because the decision is pure: tests pin
+/// the contract that a release missing either digest skips both sides, while
+/// the discovery half needs the network.
+pub(crate) fn vllm_pair_outcomes(sides: [VllmSide; 2], tag: &str) -> Vec<Outcome> {
+    let missing = sides
+        .iter()
+        .filter(|side| side.digest.is_none())
+        .map(|side| format!("`{}:{tag}`", side.name))
+        .collect::<Vec<_>>();
+    if !missing.is_empty() {
+        let reason = format!(
+            "{} not published on Docker Hub yet; the GPU and CPU vLLM images move as one \
+             pair, so neither was staged",
+            missing.join(" and ")
+        );
+        return vec![
+            Outcome::Skipped(sides[0].pin, reason.clone()),
+            Outcome::Skipped(sides[1].pin, reason),
+        ];
+    }
+    sides.map(|side| side.into_outcome(tag)).into()
+}
+
+impl VllmSide {
+    /// The outcome for this side at the discovered release.
+    fn into_outcome(self, tag: &str) -> Outcome {
+        // `vllm_pair_outcomes` only calls this once both digests are present.
+        let digest = self.digest.expect("the pair was checked for missing digests");
+        let new = format!("{}:{}@{digest}", self.name, tag);
+        if new == self.old {
+            Outcome::Current(self.pin, self.old)
+        } else {
+            Outcome::Bump(Update {
+                pin: self.pin,
+                old: self.old,
+                new,
+                sha256: None,
+            })
+        }
+    }
+}
+
+/// The repository (`docker.io/<repo>`) and Docker Hub (`<repo>`) parts of a
+/// pinned image reference, rejecting references that are not Docker Hub
+/// `<name>:<tag>@sha256:<digest>` pins. The repository part is kept; only the
+/// tag and digest move on a bump.
+fn vllm_image_parts(old: &str) -> Result<(String, String), String> {
     let (name, _) = old
         .split_once('@')
         .and_then(|(name_tag, _)| name_tag.rsplit_once(':'))
         .ok_or_else(|| format!("vLLM image `{old}` is not `<repo>:<tag>@sha256:<digest>`"))?;
     let Some(hub_repository) = name.strip_prefix("docker.io/") else {
-        return Ok(Err(format!("{name} is not a Docker Hub image")));
+        return Err(format!("{name} is not a Docker Hub image"));
     };
-    let Some(release) = upstream.github_newest("vllm-project/vllm", "v", None)? else {
-        return Ok(Err("no stable release among the recent ones".to_owned()));
-    };
-    Ok(match upstream.docker_hub_digest(hub_repository, &release.tag)? {
-        Some(digest) => Ok((format!("{name}:{}@{digest}", release.tag), None)),
-        None => Err(format!("{name}:{} is not published on Docker Hub yet", release.tag)),
-    })
+    Ok((name.to_owned(), hub_repository.to_owned()))
 }
 
 // -----------------------------------------------------------------------------
@@ -468,7 +603,7 @@ fn render_checklist(out: &mut String, repo: &Repo, update: &Update) {
 
 /// The bare version a pin's value names (the vLLM image's tag without `v`).
 pub(crate) fn display_version(pin: Pin, value: &str) -> String {
-    if pin != Pin::Vllm {
+    if !matches!(pin, Pin::Vllm | Pin::VllmCpu) {
         return value.to_owned();
     }
     value
@@ -487,7 +622,7 @@ fn release_link(pin: Pin, value: &str) -> String {
         Pin::OpencodeV2 => format!("https://www.npmjs.com/package/@opencode/cli/v/{version}"),
         Pin::Pi => format!("https://github.com/earendil-works/pi/releases/tag/v{version}"),
         Pin::Codex => format!("https://github.com/openai/codex/releases/tag/rust-v{version}"),
-        Pin::Vllm => format!("https://github.com/vllm-project/vllm/releases/tag/v{version}"),
+        Pin::Vllm | Pin::VllmCpu => format!("https://github.com/vllm-project/vllm/releases/tag/v{version}"),
     }
 }
 
@@ -551,6 +686,12 @@ const fn checklist_items(pin: Pin) -> &'static [&'static str] {
             "Review version-conditioned xfails and skips in the live SDK and suite tests.",
             "Re-check the client guide's vLLM claims and the CUDA image notes in `vllm-integration.yaml`.",
             "Rebuild the baked-model image (`vllm-gpu-container.yaml`).",
+        ],
+        Pin::VllmCpu => &[
+            "Review version-conditioned xfails and skips in the live SDK and suite tests.",
+            "Re-check the CPU lanes (`vllm-live-cpu`, `vllm-decisions-cpu`, `vllm-embeddings.yaml`, \
+             `openresponses-conformance.yaml`) against the new build.",
+            "Rebuild the baked-model images (`vllm-cpu-container.yaml`).",
         ],
     }
 }

@@ -1,16 +1,22 @@
-# vLLM GPU Container
+# vLLM Containers
 
-Pre-built [vLLM](https://docs.vllm.ai/) GPU container image with an
-inference model baked in at build time, eliminating runtime download
-latency.
+Pre-built [vLLM](https://docs.vllm.ai/) container images with an inference
+model baked in at build time, eliminating runtime download latency. Two
+registries, one flow:
 
-Published to `ghcr.io/praxis-proxy/vllm-gpu`.
+- **GPU** — published to `ghcr.io/praxis-proxy/vllm-gpu` from
+  [`Containerfile`](Containerfile), described by [`images.json`](images.json),
+  built and published by `.github/workflows/vllm-gpu-container.yaml`.
+- **CPU** — published to `ghcr.io/praxis-proxy/vllm-cpu` from
+  [`Containerfile.cpu`](Containerfile.cpu), described by
+  [`images-cpu.json`](images-cpu.json), built and published by
+  `.github/workflows/vllm-cpu-container.yaml`. See [CPU images](#cpu-images).
 
-Every image this repository publishes is described by
-[`images.json`](images.json), which is the single source of truth for each
-one's tag, model, and pinned model revision. `vllm-gpu-container.yaml` expands
-that manifest into its build matrix, and the consuming workflows read their
-entry from it rather than keeping their own copy of the pins.
+Every image this repository publishes is described by the manifest next to its
+Containerfile, which is the single source of truth for each one's tag, model,
+and pinned model revision. The container workflow expands that manifest into
+its build matrix, and the consuming workflows read their entry from it rather
+than keeping their own copy of the pins.
 
 | Key | Tag | Model | Consumed by |
 | --- | --- | --- | --- |
@@ -191,7 +197,7 @@ Each image publishes the same three coordinates:
 | Tag | Mutability | Purpose |
 | --- | --- | --- |
 | `:<tag>` (e.g. `:Qwen3-8B`) | moves | Newest validated build. What the consuming workflows resolve. |
-| `:<tag>-<commit sha>` | immutable | Keeps one exact build addressable after `:<tag>` moves — qualification evidence and bisects need to name a specific image. |
+| `:<tag>-<commit sha>` | immutable | Keeps one exact build addressable after `:<tag>` moves — qualification evidence and bisects need to name a specific image. Write-once: a rerun of the same commit republishes the moving `:<tag>` but never replaces it. |
 | `:latest` | moves | Push to `main` only, and only for the manifest's default (`text`) image, so two models cannot race to clobber it. |
 
 The tag is derived from the model ID with the org prefix stripped
@@ -261,3 +267,93 @@ A base bump changes the Containerfile hash, so every consumer's provenance check
 stops matching the published images until `vllm-gpu-container.yaml` republishes
 them — consumers build from source in the meantime rather than serving a stale
 base.
+
+## CPU images
+
+The CPU lanes serve model-baked images built `FROM` the official CPU wheel
+image, `docker.io/vllm/vllm-openai-cpu`, pinned to the same upstream vLLM
+release as the GPU `FROM` — `cargo xtask bump-pins` moves both in one change,
+and `check-pins` fails if the two Containerfiles stop agreeing on the release
+tag. `vllm/images-cpu.json` is the single source of truth for the CPU baked
+images (tag, model, revision) and carries the upstream `base_image` pin, which
+is why the manifest is one of the pin sites.
+
+Published to `ghcr.io/praxis-proxy/vllm-cpu`. Gated models are not needed, so
+no token is required beyond the public `hf download` the build performs.
+
+| Key | Tag | Model | Consumed by |
+| --- | --- | --- | --- |
+| `chat` | `:Qwen3-0.6B` | `Qwen/Qwen3-0.6B` (revision-pinned) | `vllm-integration.yaml` (`vllm-live-cpu`, `vllm-decisions-cpu`), `openresponses-conformance.yaml` |
+| `embeddings` | `:granite-embedding-125m-english` | `ibm-granite/granite-embedding-125m-english` (revision-pinned) | `vllm-embeddings.yaml` |
+
+Building mirrors the GPU flow:
+
+```console
+docker build \
+  --build-arg INFERENCE_MODEL=Qwen/Qwen3-0.6B \
+  --build-arg INFERENCE_REVISION=c1899de289a04d12100db370d81485cdf75e47ca \
+  --tag vllm-cpu:Qwen3-0.6B \
+  --file vllm/Containerfile.cpu \
+  .
+```
+
+No NVIDIA toolchain is involved; the publisher and the consumers all run on
+hosted `ubuntu-24.04` runners. The official CPU image's worker needs
+`--shm-size=4g --cap-add=SYS_NICE` and a ~0.4 RAM reservation
+(`--gpu-memory-utilization` is a RAM fraction on CPU); the consuming
+workflows pass those, along with `--dtype float32` for the Decisions. The
+manifest's `chat` entry also carries eager-boot flags (`--enforce-eager`
+with a bounded KV cache) as `extra_serve_args`, because the CPU inductor
+compile can outlast any readiness window on a contended hosted runner; the
+consuming lanes read them from the manifest rather than repeating them. A
+failing worker boot is otherwise indistinguishable from a crash — keep
+`-e PYTHONFAULTHANDLER=1` in place when debugging it.
+
+### CI
+
+The `.github/workflows/vllm-cpu-container.yaml` workflow is the **sole
+publisher** of `ghcr.io/praxis-proxy/vllm-cpu`, mirroring
+`vllm-gpu-container.yaml`: expand `images-cpu.json` into a matrix, build,
+validate live, publish — in that order, so an image is never published
+untested. Triggers:
+
+- **Push to `main`** (when `Containerfile.cpu`, `images-cpu.json`, the shared
+  vLLM actions, or the workflow changes) — builds, tests, and pushes.
+- **Same-repository pull request** / **merge queue** — builds and tests only;
+  nothing is pushed.
+- **Manual (`workflow_dispatch`)** — an `images` input selects `both`
+  (default), `chat`, or `embeddings`.
+
+The validation gate is the repository's own live coverage, run against the
+freshly built image:
+
+- **chat** — starts the image, builds Praxis, starts OGX, and runs
+  `tests/integration/sdk/openai/test_openai_responses_vllm.py -m critical_vllm`
+  with `VLLM_TEST_BACKEND=live`, exactly as `vllm-live-cpu` runs it.
+- **embeddings** — serves the image with `--runner pooling` behind a Praxis
+  gateway and runs `tests/integration/sdk/openai/test_vllm_embeddings_live.py`,
+  exactly as `vllm-embeddings.yaml` serves it.
+
+Published tags follow the GPU scheme: `:<tag>` moves, `:<tag>-<commit sha>` is
+immutable, and `:latest` is claimed only by `chat` on pushes to `main`.
+
+### How consumers reuse a published image
+
+Same contract as the GPU images, through the same actions with their
+`manifest` and `containerfile` inputs (defaults are unchanged, so the GPU
+call sites behave exactly as before): pull `:<tag>`, keep it only when the
+`praxis.vllm.*` provenance labels match the checkout's `Containerfile.cpu`
+sha256, model, and pinned revision, else build from source. A base bump
+changes that sha256, so a vLLM bump republishes `vllm-cpu` on the merge to
+`main`; until then, consumers build from source rather than serve a stale
+base.
+
+### Base image updates
+
+A base bump changes two files in one change: `FROM` in `Containerfile.cpu`
+and `base_image` in `images-cpu.json`, rewritten by `cargo xtask bump-pins`
+(`--pin vllm` or `--pin vllm-cpu` — either selector moves both images as one
+pair, because `check-pins` fails if the two Containerfiles carry different
+release tags; a release missing either Docker Hub image skips the pair), and
+`check-pins` fails if either site drifts. The weekly run's report lists the
+CPU revalidation checklist alongside the GPU one.

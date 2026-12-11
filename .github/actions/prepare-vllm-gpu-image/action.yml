@@ -1,17 +1,26 @@
 name: Prepare vLLM GPU image
 description: >-
-  Make one model-baked image from vllm/images.json available on this runner:
+  Make one model-baked image from the image manifest available on this runner:
   reuse a matching image an earlier job on the runner already prepared, else
-  pull the matching published build, else build it from vllm/Containerfile.
-  Every GPU job that serves a baked model goes through this one path, so a job
-  that runs without the full suite (an acceptance-only dispatch, or a vLLM bump
-  whose image is not published yet) gets the same image the suite would have
-  used. The tag is local afterwards; start the container with `--pull=never`.
-  The Hugging Face token reaches only the build, never a serving container.
+  pull the matching published build, else build it from the Containerfile.
+  Every GPU and CPU job that serves a baked model goes through this one path,
+  so a job that runs without the full suite (an acceptance-only dispatch, or a
+  vLLM bump whose image is not published yet) gets the same image the suite
+  would have used. The tag is local afterwards; start the container with
+  `--pull=never`. The Hugging Face token reaches only the build, never a
+  serving container.
 inputs:
   key:
-    description: Key under `images` in vllm/images.json (for example "text").
+    description: Key under `images` in the manifest (for example "text", "chat").
     required: true
+  manifest:
+    description: Path to the image manifest (for example vllm/images.json or vllm/images-cpu.json).
+    required: false
+    default: vllm/images.json
+  containerfile:
+    description: Containerfile the image is built from when the registry has no match.
+    required: false
+    default: vllm/Containerfile
   runtime:
     description: Container runtime binary (docker or podman).
     required: true
@@ -48,6 +57,15 @@ outputs:
   served-model-name:
     description: Default name the model is served under.
     value: ${{ steps.spec.outputs.served-model-name }}
+  max-model-len:
+    description: Default maximum served context length from the manifest.
+    value: ${{ steps.spec.outputs.max-model-len }}
+  gpu-memory-utilization:
+    description: Default value for vLLM's --gpu-memory-utilization flag.
+    value: ${{ steps.spec.outputs.gpu-memory-utilization }}
+  extra-serve-args:
+    description: Default additional `vllm serve` flags from the manifest.
+    value: ${{ steps.spec.outputs.extra-serve-args }}
   tool-call-parser:
     description: Default vLLM tool-call parser.
     value: ${{ steps.spec.outputs.tool-call-parser }}
@@ -68,6 +86,7 @@ runs:
       uses: ./.github/actions/vllm-image-spec
       with:
         key: ${{ inputs.key }}
+        manifest: ${{ inputs.manifest }}
 
     - name: Resolve image
       id: resolve
@@ -80,9 +99,10 @@ runs:
         reuse-local: "true"
         registry-username: ${{ inputs.registry-username }}
         registry-token: ${{ inputs.registry-token }}
+        containerfile: ${{ inputs.containerfile }}
 
     # Only reached when neither the runner nor GHCR holds an image matching this
-    # checkout: the vllm-full-suite label on a PR that edits vllm/Containerfile,
+    # checkout: the vllm-full-suite label on a PR that edits the Containerfile,
     # or a publish that has not landed yet. Building here keeps such a run
     # validated against the image the checkout describes.
     - name: Build image
@@ -94,6 +114,7 @@ runs:
         image: ${{ steps.spec.outputs.image }}
         runtime: ${{ inputs.runtime }}
         hugging-face-token: ${{ inputs.hugging-face-token }}
+        containerfile: ${{ inputs.containerfile }}
 
     - name: Record prepared image
       if: inputs.record != ''

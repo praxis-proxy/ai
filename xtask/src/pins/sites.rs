@@ -35,6 +35,12 @@ const VLLM_DEV_ENDPOINT: &str = ".github/workflows/vllm-dev-endpoint.yaml";
 /// Baked-model GPU image.
 const CONTAINERFILE: &str = "vllm/Containerfile";
 
+/// Baked-model CPU image.
+const CONTAINERFILE_CPU: &str = "vllm/Containerfile.cpu";
+
+/// Baked-model CPU image manifest; carries the upstream CPU base image pin.
+const IMAGES_CPU: &str = "vllm/images-cpu.json";
+
 /// Client setup guide.
 const GUIDE: &str = "docs/developing/cli-vllm-through-praxis.md";
 
@@ -57,17 +63,23 @@ pub(crate) enum Pin {
     Codex,
     /// Upstream vLLM base image reference (`tag@sha256:digest`).
     Vllm,
+    /// Upstream vLLM CPU base image reference (`tag@sha256:digest`).
+    ///
+    /// Same upstream release as the GPU pin; only the repository and digest
+    /// differ. Kept in lockstep by `check-pins`.
+    VllmCpu,
 }
 
 impl Pin {
     /// Every pin, in report order.
-    pub(crate) const ALL: [Self; 6] = [
+    pub(crate) const ALL: [Self; 7] = [
         Self::Claude,
         Self::Opencode,
         Self::OpencodeV2,
         Self::Pi,
         Self::Codex,
         Self::Vllm,
+        Self::VllmCpu,
     ];
 
     /// Human-readable name.
@@ -79,6 +91,7 @@ impl Pin {
             Self::Pi => "pi",
             Self::Codex => "Codex",
             Self::Vllm => "vLLM image",
+            Self::VllmCpu => "vLLM CPU image",
         }
     }
 
@@ -98,6 +111,11 @@ impl Pin {
                     .ok_or_else(|| format!("{}: must declare [vllm]", manifest::OPENCODE))?
                     .base_image
             },
+            Self::VllmCpu => manifests
+                .images_cpu
+                .base_image
+                .as_deref()
+                .ok_or_else(|| format!("{}: must carry `base_image`", manifest::IMAGES_CPU))?,
         })
     }
 
@@ -110,6 +128,7 @@ impl Pin {
             Self::Pi => PI_SITES,
             Self::Codex => CODEX_SITES,
             Self::Vllm => VLLM_SITES,
+            Self::VllmCpu => VLLM_CPU_SITES,
         }
     }
 }
@@ -230,6 +249,16 @@ const VLLM_SITES: &[Site] = &[
     site(CONTAINERFILE, "FROM {v}\n", 1),
 ];
 
+/// vLLM CPU base image sites.
+///
+/// The CPU lanes serve the model-baked image built `FROM` this one. The
+/// manifest carries the pin so one file is the source of truth; the
+/// Containerfile must agree with it.
+const VLLM_CPU_SITES: &[Site] = &[
+    site(IMAGES_CPU, "\"base_image\": \"{v}\",\n", 1),
+    site(CONTAINERFILE_CPU, "FROM {v}\n", 1),
+];
+
 // -----------------------------------------------------------------------------
 // Checksum Fixtures
 // -----------------------------------------------------------------------------
@@ -291,7 +320,9 @@ fn fixture(pin: Pin, version: &str, platform: &str, artifact: String) -> Fixture
         Pin::OpencodeV2 => "tests/integration/fixtures/opencode-cli-v2",
         Pin::Pi => "tests/integration/fixtures/pi-cli",
         Pin::Codex => "tests/integration/fixtures/codex-cli",
-        Pin::Claude | Pin::Vllm => unreachable!("{} has no checksum fixture", pin.name()),
+        Pin::Claude | Pin::Vllm | Pin::VllmCpu => {
+            unreachable!("{} has no checksum fixture", pin.name())
+        },
     };
     Fixture {
         pin,

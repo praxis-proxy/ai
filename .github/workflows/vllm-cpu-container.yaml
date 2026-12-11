@@ -1,0 +1,465 @@
+name: vLLM CPU Container
+
+# ------------------------------------------------------------------------------
+# Build every model-baked vLLM CPU image described by vllm/images-cpu.json,
+# prove each one serves Praxis traffic on a CPU, and only then publish it.
+#
+# This workflow is the sole publisher of ghcr.io/praxis-proxy/vllm-cpu, the
+# CPU sibling of ghcr.io/praxis-proxy/vllm-gpu (vllm-gpu-container.yaml). The
+# consuming workflows (vllm-integration.yaml, openresponses-conformance.yaml,
+# vllm-embeddings.yaml) reuse what it publishes and only fall back to building
+# when the registry does not already hold an image matching their checkout --
+# so this is also where a Containerfile or model-pin change gets its live
+# coverage. Unlike the GPU workflow this needs no EC2 runner: everything runs
+# on hosted ubuntu-24.04 runners.
+#
+# The gate is the repository's own live coverage, run against the freshly built
+# image, and it is model-appropriate:
+#
+#   chat       -- the `critical_vllm` subset of
+#                 tests/integration/sdk/openai/test_openai_responses_vllm.py
+#                 with VLLM_TEST_BACKEND=live, exactly as the vllm-live-cpu job
+#                 in vllm-integration.yaml runs it. That drives real Responses
+#                 API traffic through Praxis into the image (including the OGX
+#                 file_search / file_resolve paths), rather than curling the
+#                 backend directly.
+#   embeddings -- the official embeddings live test in
+#                 tests/integration/sdk/openai/test_vllm_embeddings_live.py,
+#                 served with --runner pooling behind a Praxis gateway, exactly
+#                 as the vllm-embeddings.yaml workflow serves it.
+#
+# The builds serialize nothing here: separate hosted runners, different
+# weights, no shared device. fail-fast is off so one model's failure does not
+# withhold the other's build.
+# ------------------------------------------------------------------------------
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "vllm/Containerfile.cpu"
+      - "vllm/images-cpu.json"
+      - ".github/actions/build-vllm-gpu/**"
+      - ".github/actions/resolve-vllm-gpu-image/**"
+      - ".github/actions/prepare-vllm-gpu-image/**"
+      - ".github/actions/vllm-image-spec/**"
+      - ".github/actions/start-vllm/**"
+      - ".github/actions/wait-vllm/**"
+      - "tests/integration/fixtures/vllm/embeddings-live.yaml"
+      - ".github/workflows/vllm-cpu-container.yaml"
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened]
+    paths:
+      - "vllm/Containerfile.cpu"
+      - "vllm/images-cpu.json"
+      - ".github/actions/build-vllm-gpu/**"
+      - ".github/actions/resolve-vllm-gpu-image/**"
+      - ".github/actions/prepare-vllm-gpu-image/**"
+      - ".github/actions/vllm-image-spec/**"
+      - ".github/actions/start-vllm/**"
+      - ".github/actions/wait-vllm/**"
+      - "tests/integration/fixtures/vllm/embeddings-live.yaml"
+      - ".github/workflows/vllm-cpu-container.yaml"
+  merge_group:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      images:
+        description: >-
+          Which image(s) from vllm/images-cpu.json to build and publish. Target a
+          single one to republish it without paying for the other.
+        required: false
+        default: both
+        type: choice
+        options:
+          - both
+          - chat
+          - embeddings
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: always
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ghcr.io/praxis-proxy/vllm-cpu
+  # --shm-size and --cap-add=SYS_NICE are what the Decisions lane runs against
+  # the official CPU image; the worker dies without the shared-memory headroom.
+  CPU_DEVICE_ARGS: "--shm-size=4g --cap-add=SYS_NICE"
+  OGX_CONSTRAINTS: "tests/integration/ogx-constraints.txt"
+
+jobs:
+  changes:
+    if: github.event_name == 'merge_group'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      relevant: ${{ steps.filter.outputs.relevant }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Detect relevant path changes
+        id: filter
+        env:
+          BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          HEAD_SHA: ${{ github.event.merge_group.head_sha }}
+        run: |
+          CHANGED=$(git diff --name-only "$BASE_SHA" "$HEAD_SHA" -- \
+            'vllm/Containerfile.cpu' \
+            'vllm/images-cpu.json' \
+            '.github/actions/build-vllm-gpu/' \
+            '.github/actions/resolve-vllm-gpu-image/' \
+            '.github/actions/prepare-vllm-gpu-image/' \
+            '.github/actions/vllm-image-spec/' \
+            '.github/actions/start-vllm/' \
+            '.github/actions/wait-vllm/' \
+            'tests/integration/fixtures/vllm/embeddings-live.yaml' \
+            '.github/workflows/vllm-cpu-container.yaml')
+          if [ -n "$CHANGED" ]; then
+            echo "relevant=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "relevant=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  # Expand vllm/images-cpu.json into the build matrix. Same pattern as the GPU
+  # workflow: a job-level `if` cannot see the `matrix` context, so selecting a
+  # subset of images on dispatch is only expressible by computing the matrix up
+  # front.
+
+  plan:
+    name: Select images to build
+    needs: [changes]
+    if: |
+      always() &&
+      (needs.changes.result == 'skipped' || needs.changes.outputs.relevant == 'true') &&
+      (github.event_name != 'pull_request' ||
+        (github.event.pull_request.head.repo.full_name == github.repository &&
+         github.event.pull_request.user.login != 'dependabot[bot]'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      matrix: ${{ steps.select.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Expand image manifest into a build matrix
+        id: select
+        env:
+          SELECTION: ${{ inputs.images || 'both' }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os, sys
+
+          selection = os.environ["SELECTION"]
+          manifest = json.load(open("vllm/images-cpu.json", encoding="utf-8"))
+          images, registry = manifest["images"], manifest["registry"]
+
+          keys = list(images) if selection == "both" else [selection]
+          unknown = [key for key in keys if key not in images]
+          if unknown:
+              sys.exit(f"vllm/images-cpu.json has no image(s): {', '.join(unknown)}")
+
+          include = [{
+              "key": key,
+              "image": f"{registry}:{images[key]['tag']}",
+              "tag": images[key]["tag"],
+              "model": images[key]["model"],
+              "revision": images[key]["revision"],
+              # The Containerfile bakes weights to $MODEL_CACHE_DIR/$INFERENCE_MODEL.
+              "model_path": f"/opt/vllm/models/{images[key]['model']}",
+              "served_model_name": images[key]["served_model_name"],
+              "max_model_len": images[key]["max_model_len"],
+              "gpu_memory_utilization": images[key]["gpu_memory_utilization"],
+              "tool_call_parser": images[key]["tool_call_parser"],
+              "reasoning_parser": images[key]["reasoning_parser"],
+              "extra_serve_args": images[key]["extra_serve_args"],
+              "require_api_key": images[key]["require_api_key"],
+              "validation": images[key]["validation"],
+              "praxis_build_args": images[key]["praxis_build_args"],
+              "publish_latest": images[key]["publish_latest"],
+          } for key in keys]
+
+          print("matrix=" + json.dumps({"include": include}))
+          PY
+
+      - name: Summarize selection
+        env:
+          MATRIX: ${{ steps.select.outputs.matrix }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json, os
+          legs = json.loads(os.environ["MATRIX"])["include"]
+          print("### vLLM CPU images selected\n")
+          print("| key | image | model | revision |")
+          print("| --- | --- | --- | --- |")
+          for leg in legs:
+              print(f"| {leg['key']} | `{leg['image']}` | `{leg['model']}` "
+                    f"| `{leg['revision'] or 'unpinned'}` |")
+          PY
+
+  build-test:
+    name: Build, test and publish ${{ matrix.tag }}
+    needs: [plan]
+    if: |
+      !cancelled() &&
+      needs.plan.result == 'success'
+    strategy:
+      # Publish whichever image passes; one model's failure must not withhold
+      # the other's build. Hosted runners are independent, unlike the GPU leg.
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Verify container runtime
+        run: |
+          set -euo pipefail
+          if command -v docker > /dev/null 2>&1 && docker info > /dev/null 2>&1; then
+            echo "CONTAINER_RUNTIME=docker" >> "$GITHUB_ENV"
+          elif command -v podman > /dev/null 2>&1 && podman info > /dev/null 2>&1; then
+            echo "CONTAINER_RUNTIME=podman" >> "$GITHUB_ENV"
+          else
+            echo "::error::neither docker nor podman is usable on this runner"
+            exit 1
+          fi
+
+      - name: Setup Rust
+        uses: praxis-proxy/conventions/.github/actions/setup-rust@4c5423e4197eadfe606d0397bed190e65ad86cf2 # v0.7.0
+        with:
+          cache-suffix: vllm-cpu-container-cargo
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: |
+            tests/integration/ogx-constraints.txt
+
+      - name: Build image
+        uses: ./.github/actions/build-vllm-gpu
+        with:
+          model: ${{ matrix.model }}
+          revision: ${{ matrix.revision }}
+          image: ${{ matrix.image }}
+          runtime: ${{ env.CONTAINER_RUNTIME }}
+          hugging-face-token: ${{ secrets.HUGGING_FACE_HUB_TOKEN }}
+          containerfile: vllm/Containerfile.cpu
+
+      - name: Start vLLM on CPU
+        uses: ./.github/actions/start-vllm
+        with:
+          image: ${{ matrix.image }}
+          model: ${{ matrix.served_model_name }}
+          model-path: ${{ matrix.model_path }}
+          runtime: ${{ env.CONTAINER_RUNTIME }}
+          # Built locally in the step above; there is nothing to pull.
+          pull: "false"
+          device-args: ${{ env.CPU_DEVICE_ARGS }}
+          # Faulthandler keeps a worker fault distinguishable from a kill. No
+          # TRITON_INTERPRET here: the interpreter crashes in vLLM 0.34's
+          # sampling kernels, which the responses leg's sampled requests hit;
+          # the pooling embeddings runner does not run generation either way.
+          env-args: -e PYTHONFAULTHANDLER=1
+          gpu-memory-utilization: ${{ matrix.gpu_memory_utilization }}
+          max-model-len: ${{ matrix.max_model_len }}
+          tool-call-parser: ${{ matrix.tool_call_parser }}
+          reasoning-parser: ${{ matrix.reasoning_parser }}
+          extra-args: ${{ matrix.extra_serve_args }}
+
+      - name: Pre-install OGX dependencies
+        if: matrix.validation == 'responses'
+        run: |
+          # Resolve + download the full OGX closure synchronously and OFF the
+          # readiness clock, so it never races the "Wait for OGX readiness"
+          # window under network variance.
+          uv run --with-requirements "$OGX_CONSTRAINTS" ogx --help > /dev/null
+
+      - name: Start OGX
+        if: matrix.validation == 'responses'
+        run: |
+          uv run --with-requirements "$OGX_CONSTRAINTS" ogx run starter --insecure > /tmp/ogx.log 2>&1 &
+          echo $! > /tmp/ogx.pid
+
+      - name: Build Praxis
+        run: cargo build -p praxis-ai-proxy ${{ matrix.praxis_build_args }}
+
+      - name: Wait for vLLM readiness
+        uses: ./.github/actions/wait-vllm
+        with:
+          runtime: ${{ env.CONTAINER_RUNTIME }}
+          timeout: "600"
+
+      - name: Wait for OGX readiness
+        if: matrix.validation == 'responses'
+        run: |
+          dump_ogx_log() {
+            echo "----- /tmp/ogx.log (tail -n 200) -----"
+            tail -n 200 /tmp/ogx.log 2>/dev/null || echo "No OGX log found"
+          }
+          OGX_PID="$(cat /tmp/ogx.pid)"
+          deadline=$((SECONDS + 300))
+          until curl -sf http://127.0.0.1:8321/v1/files > /dev/null 2>&1; do
+            if ! kill -0 "$OGX_PID" 2>/dev/null; then
+              echo "::error::OGX process (pid $OGX_PID) exited before binding port 8321"
+              dump_ogx_log
+              exit 1
+            fi
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              echo "::error::OGX did not become ready within 300s"
+              dump_ogx_log
+              exit 1
+            fi
+            sleep 2
+          done
+          echo "OGX is ready"
+
+      - name: Run critical live vLLM tests against the CPU image
+        if: matrix.validation == 'responses'
+        env:
+          VLLM_TEST_BACKEND: live
+          VLLM_MODEL: ${{ matrix.served_model_name }}
+        run: |
+          uv run --with "openai>=3,<4" tests/integration/sdk/openai/test_openai_responses_vllm.py \
+            -s -m "critical_vllm" --sdk-version=3.x
+
+      - name: Serve embeddings behind Praxis
+        if: matrix.validation == 'embeddings'
+        run: |
+          nohup target/debug/praxis-ai -c tests/integration/fixtures/vllm/embeddings-live.yaml \
+            >"$RUNNER_TEMP/embeddings-praxis.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/embeddings-praxis.pid"
+          for _ in $(seq 1 30); do
+            if ! kill -0 "$(cat "$RUNNER_TEMP/embeddings-praxis.pid")"; then
+              echo "::error::praxis-ai exited before serving"
+              cat "$RUNNER_TEMP/embeddings-praxis.log"
+              exit 1
+            fi
+            if curl -s -o /dev/null --max-time 1 http://127.0.0.1:8080/; then
+              echo "praxis-ai is serving"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "::error::praxis-ai did not become ready within 30s"
+          cat "$RUNNER_TEMP/embeddings-praxis.log"
+          exit 1
+
+      - name: Run embeddings live test against the CPU image
+        if: matrix.validation == 'embeddings'
+        env:
+          PRAXIS_LIVE_VLLM_EMBEDDINGS: "1"
+          # vLLM serves the image under the manifest's served-model-name;
+          # that is the name the API requests must use.
+          EMBEDDING_MODEL: ${{ matrix.served_model_name }}
+        run: uv run --script tests/integration/sdk/openai/test_vllm_embeddings_live.py
+
+      - name: vLLM container logs
+        if: failure()
+        run: |
+          "$CONTAINER_RUNTIME" logs vllm 2>&1 || echo "(no vllm container)"
+
+      - name: OGX logs
+        if: failure() && matrix.validation == 'responses'
+        run: cat /tmp/ogx.log 2>/dev/null || echo "No OGX log found"
+
+      - name: Praxis logs
+        if: failure() && matrix.validation == 'embeddings'
+        run: cat "$RUNNER_TEMP/embeddings-praxis.log" 2>/dev/null || echo "No praxis log found"
+
+      - name: Stop vLLM
+        if: always()
+        run: |
+          "$CONTAINER_RUNTIME" rm -f vllm || true
+
+      - name: Stop OGX
+        if: always() && matrix.validation == 'responses'
+        run: |
+          if [ -f /tmp/ogx.pid ]; then
+            kill "$(cat /tmp/ogx.pid)" 2>/dev/null || true
+            rm -f /tmp/ogx.pid
+          fi
+
+      - name: Stop Praxis
+        if: always() && matrix.validation == 'embeddings'
+        run: |
+          if [ -f "$RUNNER_TEMP/embeddings-praxis.pid" ]; then
+            kill "$(cat "$RUNNER_TEMP/embeddings-praxis.pid")" 2>/dev/null || true
+            rm -f "$RUNNER_TEMP/embeddings-praxis.pid"
+          fi
+
+      # Publishing runs only after the live suite passed: these steps carry the
+      # implicit success() condition, so a failed test skips the push.
+      - name: Log in to GHCR (docker)
+        if: contains(fromJSON('["push", "workflow_dispatch"]'), github.event_name) && env.CONTAINER_RUNTIME == 'docker'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Log in to GHCR (podman)
+        if: contains(fromJSON('["push", "workflow_dispatch"]'), github.event_name) && env.CONTAINER_RUNTIME == 'podman'
+        env:
+          # docker/login-action shells out to the docker CLI, which a
+          # podman-only runner does not have.
+          GHCR_USERNAME: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          echo "$GHCR_TOKEN" | podman login "$REGISTRY" \
+            --username "$GHCR_USERNAME" --password-stdin
+
+      - name: Push image
+        if: contains(fromJSON('["push", "workflow_dispatch"]'), github.event_name)
+        env:
+          TAG: ${{ matrix.tag }}
+          PUBLISH_LATEST: ${{ matrix.publish_latest }}
+        run: |
+          set -euo pipefail
+          # Three coordinates, same strategy as the GPU images:
+          #
+          #   :<tag>            moving pointer at the newest validated build.
+          #                     What the consuming workflows resolve.
+          #   :<tag>-<sha>      write-once, so a specific build stays addressable
+          #                     at one digest after :<tag> moves -- qualification
+          #                     evidence and bisects need to name one exact image.
+          #                     A rerun of the same commit republishes the moving
+          #                     :tag but never overwrites the build it validated
+          #                     first.
+          #   :latest           only the manifest's default image claims it, so
+          #                     two models cannot race to clobber it.
+          "$CONTAINER_RUNTIME" push "${IMAGE_NAME}:${TAG}"
+          if "$CONTAINER_RUNTIME" manifest inspect "${IMAGE_NAME}:${TAG}-${GITHUB_SHA}" > /dev/null 2>&1; then
+            echo "### Kept \`${IMAGE_NAME}:${TAG}-${GITHUB_SHA}\` (rerun: keeping the first validated build)"
+            echo
+          else
+            "$CONTAINER_RUNTIME" tag "${IMAGE_NAME}:${TAG}" "${IMAGE_NAME}:${TAG}-${GITHUB_SHA}"
+            "$CONTAINER_RUNTIME" push "${IMAGE_NAME}:${TAG}-${GITHUB_SHA}"
+          fi
+          if [ "$GITHUB_EVENT_NAME" = "push" ] && [ "$PUBLISH_LATEST" = "true" ]; then
+            "$CONTAINER_RUNTIME" tag "${IMAGE_NAME}:${TAG}" "${IMAGE_NAME}:latest"
+            "$CONTAINER_RUNTIME" push "${IMAGE_NAME}:latest"
+          fi
+          {
+            echo "### Published \`${TAG}\`"
+            echo
+            echo "- \`${IMAGE_NAME}:${TAG}\`"
+            echo "- \`${IMAGE_NAME}:${TAG}-${GITHUB_SHA}\`"
+          } >> "$GITHUB_STEP_SUMMARY"

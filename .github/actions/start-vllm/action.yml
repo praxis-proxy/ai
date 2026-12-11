@@ -1,5 +1,5 @@
 name: Start vLLM
-description: Launch a pinned vLLM container in the background (optional image pull + start container). Pair with the wait-vllm action to block until it is serving, so the pull and model load overlap other work (e.g. cargo build). Defaults target the CPU image; the GPU container workflow overrides runtime, device, and model-path.
+description: Launch a pinned vLLM container in the background (optional image pull + start container). Pair with the wait-vllm action to block until it is serving, so the pull and model load overlap other work (e.g. cargo build). Defaults target the baked CPU image (vllm/Containerfile.cpu); the GPU container workflow overrides runtime, device, and model-path.
 inputs:
   image:
     description: vLLM container image (pinned by digest, or a locally built tag).
@@ -8,9 +8,9 @@ inputs:
     description: Served model name / id.
     required: true
   model-path:
-    description: Path to the model weights inside the container. The CPU image bakes them at /root/.cache; the GPU image bakes them under /opt/vllm/models.
+    description: Path to the model weights inside the container. Both the Praxis CPU and GPU images bake weights under /opt/vllm/models.
     required: false
-    default: /root/.cache/Qwen/Qwen3-0.6B
+    default: /opt/vllm/models/Qwen/Qwen3-0.6B
   runtime:
     description: Container runtime binary (docker or podman).
     required: false
