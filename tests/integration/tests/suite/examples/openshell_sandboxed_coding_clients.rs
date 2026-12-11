@@ -20,7 +20,8 @@
 //! ```console
 //! PRAXIS_TEST_OPENSHELL_BIN=/path/to/openshell \
 //!   cargo test -p praxis-tests-integration --features openai-agentic-loop,store-sqlite \
-//!   --test suite openshell_sandboxed_coding_clients::pinned_codex_edits_and_verifies_file_inside_openshell_sandbox \
+//!   --test suite \
+//!   examples::openshell_sandboxed_coding_clients::pinned_codex_edits_and_verifies_file_inside_openshell_sandbox \
 //!   -- --exact --nocapture
 //! ```
 //!
@@ -647,7 +648,10 @@ impl OpenShellHarness {
                 false,
             )
         } else {
-            drop(child.kill().await);
+            // `kill()` awaits an unbounded reap, which would stop this deadline
+            // path from ever reporting `timed_out: true`. Signal, then keep the
+            // bounded wait so a stuck child still yields `status: None`.
+            drop(child.start_kill());
             let reaped = tokio::time::timeout(Duration::from_secs(5), child.wait())
                 .await
                 .ok()
