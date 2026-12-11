@@ -16,14 +16,15 @@ Makes an outbound HTTP request during request processing, optionally forwarding 
 | Field | Type | Required | Description |
 |-------|------|---------|-------------|
 | `target` | object | yes | Callout target configuration. |
-| `target.url` | string | yes | Absolute HTTP(S) URL to call. |
-| `target.allow_private_addresses` | bool | no | Allow the target to resolve to a private, loopback, or link-local address. Defaults to `false`. Set to `true` explicitly when a trusted loopback/sidecar or private service is the intended destination. When disabled, the callout is rejected at request time if any resolved peer address is private/loopback/link-local. Cloud metadata, unspecified, and multicast addresses remain blocked when this option is enabled. |
+| `target.cluster` | string | yes | Name of the top-level cluster supplying endpoints, TLS and address policy. |
+| `target.path` | string | no | Request path beginning with `/`, without a query or fragment. Defaults to `/`. |
 | `target.timeout` | Duration | no | Request timeout (e.g. `"2s"`, `"500ms"`). |
 | `target.headers` | object[] | no | Static headers to send with every callout. |
 | `target.headers[].name` | string | yes | Header name. |
 | `target.headers[].value` | string | yes | Header value. Supports `${VAR}` env-var expansion. |
 | `target.forward_headers` | string[] | no | Headers to copy from the downstream request. |
 | `target.body` | object<string, string> | no | Reshape the downstream request body for the callout. Each key becomes a field in the callout JSON body; each value is a `JSONPath` expression evaluated against the downstream body. When set, only the listed fields are sent — the downstream body goes to upstream untouched. When absent, the downstream body is forwarded verbatim. |
+| `outbound_chain` | string \| object | no | Filters to run around the request to the target cluster. Defaults to an empty chain. |
 | `request` | object | no | Request phase and body forwarding options. |
 | `request.phase` | `request_headers` \| `request_body` | no | Phase at which the callout executes. |
 | `request.max_body_bytes` | integer | no | Maximum body bytes to buffer. Caps both the forwarded request body and the accepted callout response body. |
