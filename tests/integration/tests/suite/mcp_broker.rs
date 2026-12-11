@@ -1080,6 +1080,8 @@ mod stateless_policy {
         request["params"]["inputResponses"] = json!({"city": {"action": "accept", "content": {"name": "Dublin"}}});
         request["params"]["requestState"] = first["result"]["requestState"].clone();
         request["id"] = json!(2);
+        let weather_requests = weather.requests().len();
+        let calendar_requests = calendar.requests().len();
         let denied = call("bob", &request);
         assert_eq!(parse_status(&denied), 200, "policy denial: {denied}");
         let denied: Value = serde_json::from_str(&parse_body(&denied)).unwrap();
@@ -1088,7 +1090,16 @@ mod stateless_policy {
             "policy should deny Bob's retry: {denied}"
         );
         assert_eq!(denied["id"], request["id"]);
-        assert_eq!(tool_calls(&weather).len(), 1, "Bob's retry must not reach weather");
+        assert_eq!(
+            weather.requests().len(),
+            weather_requests,
+            "Bob's retry must not reach weather"
+        );
+        assert_eq!(
+            calendar.requests().len(),
+            calendar_requests,
+            "Bob's retry must not reach calendar"
+        );
 
         request["id"] = json!(3);
         let reply = call("alice", &request);
@@ -1184,12 +1195,14 @@ mod stateless_policy {
             let body = stateless_rpc_body(id, "tools/call", Some(r#""name":"weather_forecast","arguments":{}"#));
             post(host, caller, &body, "tools/call", Some(TOOL))
         };
+        let requests_before_hidden_call = weather.requests().len();
         let (status, body) = call(2, "alerts.test", "alice");
         assert_eq!(status, 400, "hidden forecast: {body}");
         assert_eq!(body["error"]["code"], -32602, "hidden forecast: {body}");
-        assert!(
-            tool_calls(&weather).is_empty(),
-            "the hidden tool must not reach weather"
+        assert_eq!(
+            weather.requests().len(),
+            requests_before_hidden_call,
+            "calling the hidden tool must not reach weather"
         );
 
         let (status, body) = call(3, "weather.test", "alice");
@@ -1201,12 +1214,13 @@ mod stateless_policy {
         assert_eq!(calls.len(), 1, "only Alice's visible forecast should reach weather");
         assert_eq!(calls[0]["params"]["name"], "forecast");
 
+        let requests_before_denial = weather.requests().len();
         let (status, body) = call(4, "weather.test", "bob");
         assert_eq!(status, 200, "policy denial: {body}");
         assert_eq!(body["error"]["code"], -32001, "policy should deny Bob: {body}");
         assert_eq!(
-            tool_calls(&weather).len(),
-            calls.len(),
+            weather.requests().len(),
+            requests_before_denial,
             "Bob's call must not reach weather"
         );
     }
@@ -1515,8 +1529,7 @@ insecure_options:
     fn policy_post(host: &str, caller: &str, body: &str, method: &str, tool: Option<&str>) -> String {
         let headers = format!(
             "Host: {host}\r\n\
-             Authorization: Bearer {KEY_PREFIX}{caller}\r\n\
-             Accept: application/json, text/event-stream\r\n"
+             Authorization: Bearer {KEY_PREFIX}{caller}\r\n"
         );
         stateless_post_with_headers("/mcp", body, method, tool, &headers)
     }
@@ -1576,6 +1589,7 @@ fn stateless_post_with_headers(
     let mut headers = format!(
         "POST {path} HTTP/1.1\r\n\
          {request_headers}\
+         Accept: application/json, text/event-stream\r\n\
          Content-Type: application/json\r\n\
          Content-Length: {}\r\n\
          MCP-Protocol-Version: 2026-07-28\r\n\
