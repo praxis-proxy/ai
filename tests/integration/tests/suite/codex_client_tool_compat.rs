@@ -194,8 +194,8 @@ fn assert_output_restored_losslessly(output: &[Value]) {
 async fn assert_fixture_restores_losslessly_buffered(fixture_name: &str, db_label: &str) {
     let mut fixture = load_fixture(fixture_name);
     fixture["stream"] = json!(false);
-    let declared_tools = fixture["tools"].as_array().cloned().expect("fixture tools array");
-    let plain_names = plain_function_tool_names(&declared_tools);
+    let declared_tools = fixture["tools"].as_array().expect("fixture tools array");
+    let plain_names = plain_function_tool_names(declared_tools);
     assert!(
         !plain_names.is_empty(),
         "the fixture should declare at least one plain function tool: {fixture_name}"
@@ -331,6 +331,7 @@ fn apply_patch_stream_events() -> Vec<String> {
             "response.output_item.added",
             &json!({
                 "type": "response.output_item.added",
+                "sequence_number": 0,
                 "output_index": 0,
                 "item": {"type": "function_call", "id": "fc_ap1", "call_id": "call_ap1", "name": "apply_patch", "arguments": ""}
             }),
@@ -339,6 +340,7 @@ fn apply_patch_stream_events() -> Vec<String> {
             "response.function_call_arguments.delta",
             &json!({
                 "type": "response.function_call_arguments.delta",
+                "sequence_number": 1,
                 "item_id": "fc_ap1",
                 "output_index": 0,
                 "delta": arguments
@@ -348,6 +350,7 @@ fn apply_patch_stream_events() -> Vec<String> {
             "response.function_call_arguments.done",
             &json!({
                 "type": "response.function_call_arguments.done",
+                "sequence_number": 2,
                 "item_id": "fc_ap1",
                 "output_index": 0,
                 "arguments": arguments
@@ -357,6 +360,7 @@ fn apply_patch_stream_events() -> Vec<String> {
             "response.output_item.done",
             &json!({
                 "type": "response.output_item.done",
+                "sequence_number": 3,
                 "output_index": 0,
                 "item": {
                     "type": "function_call", "id": "fc_ap1", "call_id": "call_ap1", "name": "apply_patch",
@@ -376,6 +380,7 @@ fn tool_search_stream_events() -> Vec<String> {
             "response.output_item.added",
             &json!({
                 "type": "response.output_item.added",
+                "sequence_number": 4,
                 "output_index": 1,
                 "item": {"type": "function_call", "id": "fc_ts1", "call_id": "call_ts1", "name": "tool_search", "arguments": ""}
             }),
@@ -384,6 +389,7 @@ fn tool_search_stream_events() -> Vec<String> {
             "response.function_call_arguments.delta",
             &json!({
                 "type": "response.function_call_arguments.delta",
+                "sequence_number": 5,
                 "item_id": "fc_ts1",
                 "output_index": 1,
                 "delta": arguments
@@ -393,6 +399,7 @@ fn tool_search_stream_events() -> Vec<String> {
             "response.function_call_arguments.done",
             &json!({
                 "type": "response.function_call_arguments.done",
+                "sequence_number": 6,
                 "item_id": "fc_ts1",
                 "output_index": 1,
                 "arguments": arguments
@@ -402,6 +409,7 @@ fn tool_search_stream_events() -> Vec<String> {
             "response.output_item.done",
             &json!({
                 "type": "response.output_item.done",
+                "sequence_number": 7,
                 "output_index": 1,
                 "item": {
                     "type": "function_call", "id": "fc_ts1", "call_id": "call_ts1", "name": "tool_search",
@@ -422,6 +430,7 @@ fn terminal_stream_events() -> Vec<String> {
             "response.completed",
             &json!({
                 "type": "response.completed",
+                "sequence_number": 8,
                 "response": {
                     "id": "resp_codex_default_stream",
                     "object": "response",
@@ -722,6 +731,7 @@ async fn malformed_restore_fails_closed_without_partial_or_substituted_call_stre
             "response.output_item.added",
             &json!({
                 "type": "response.output_item.added",
+                "sequence_number": 0,
                 "output_index": 0,
                 "item": {"type": "function_call", "id": "fc_bad", "call_id": "call_bad", "name": "apply_patch", "arguments": ""}
             }),
@@ -730,6 +740,7 @@ async fn malformed_restore_fails_closed_without_partial_or_substituted_call_stre
             "response.function_call_arguments.delta",
             &json!({
                 "type": "response.function_call_arguments.delta",
+                "sequence_number": 1,
                 "item_id": "fc_bad",
                 "output_index": 0,
                 "delta": arguments
@@ -739,6 +750,7 @@ async fn malformed_restore_fails_closed_without_partial_or_substituted_call_stre
             "response.function_call_arguments.done",
             &json!({
                 "type": "response.function_call_arguments.done",
+                "sequence_number": 2,
                 "item_id": "fc_bad",
                 "output_index": 0,
                 "arguments": arguments
@@ -748,6 +760,7 @@ async fn malformed_restore_fails_closed_without_partial_or_substituted_call_stre
             "response.output_item.done",
             &json!({
                 "type": "response.output_item.done",
+                "sequence_number": 3,
                 "output_index": 0,
                 "item": {
                     "type": "function_call", "id": "fc_bad", "call_id": "call_bad", "name": "apply_patch",
@@ -759,6 +772,7 @@ async fn malformed_restore_fails_closed_without_partial_or_substituted_call_stre
             "response.completed",
             &json!({
                 "type": "response.completed",
+                "sequence_number": 4,
                 "response": {
                     "id": "resp_malformed_stream",
                     "object": "response",
