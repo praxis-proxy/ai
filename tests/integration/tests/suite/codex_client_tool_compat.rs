@@ -806,14 +806,19 @@ async fn malformed_restore_fails_closed_without_partial_or_substituted_call_stre
     // An empty-input `custom_tool_call` placeholder legitimately opens the item
     // lifecycle at `output_item.added` (the same way a successful restore does,
     // before arguments arrive) — that is not the partial/substituted call this test
-    // guards against. The guarantee is narrower: no `output_item.done` may ever
-    // finalize the malformed call as a completed `custom_tool_call`.
+    // guards against. The guarantee is broader than "not finalized as
+    // custom_tool_call": this call must never reach any finalized shape at all, nor
+    // may the stream reach a successful terminal response, regardless of which
+    // (possibly wrong) type a bug might finalize or substitute it as.
     assert!(
         sse_events(&body)
             .iter()
-            .all(|(name, payload)| !(*name == "response.output_item.done"
-                && payload["item"]["type"] == "custom_tool_call")),
-        "no output_item.done may finalize the malformed call as a custom_tool_call: {body}"
+            .all(|(name, _)| *name != "response.output_item.done"),
+        "no output_item.done may finalize the malformed call under any type: {body}"
+    );
+    assert!(
+        sse_events(&body).iter().all(|(name, _)| *name != "response.completed"),
+        "the stream must not reach a successful response.completed terminal event: {body}"
     );
     assert!(
         !body.contains(MALFORMED_PATCH),
