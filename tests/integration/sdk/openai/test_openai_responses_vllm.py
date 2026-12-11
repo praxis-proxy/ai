@@ -1689,6 +1689,51 @@ class OversizedCallIdBackendHandler(BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
 
+class MalformedApplyPatchBackendHandler(BaseHTTPRequestHandler):
+    """Native Responses backend scripting a grammar-violating ``apply_patch`` call.
+
+    Live vLLM's constrained decoding cannot be forced to emit a backend call
+    that violates the pinned ``apply_patch`` grammar, so this handler scripts
+    one deterministically to exercise the buffered lossy-restore 502
+    (``openai_client_tool_compat``'s ``reject_lossy_restore``).
+    """
+
+    request_count: ClassVar[int] = 0
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", 0))
+        if length:
+            self.rfile.read(length)
+        type(self).request_count += 1
+        payload = json.dumps(
+            {
+                "id": "resp_malformed_apply_patch",
+                "object": "response",
+                "created_at": 1,
+                "model": VLLM_MODEL,
+                "status": "completed",
+                "output": [
+                    {
+                        "type": "function_call",
+                        "id": "fc_malformed_apply_patch",
+                        "call_id": "call_malformed_apply_patch",
+                        "name": "apply_patch",
+                        "arguments": json.dumps({"input": "not a patch at all"}),
+                        "status": "completed",
+                    }
+                ],
+            }
+        ).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+
 class SimulatorBackendHandler(BaseHTTPRequestHandler):
     """Record Praxis requests and script hosted-tool Chat responses.
 
@@ -2275,6 +2320,54 @@ def client_tool_compat_client(client_tool_compat_proxy):
     return _make_openai_client(
         client_tool_compat_proxy, default_headers=TRUSTED_OWNER_HEADERS
     )
+
+
+@pytest.fixture(scope="session")
+def client_tool_compat_malformed_client(tmp_path_factory, request):
+    """Run the client-tool-compat pipeline against a backend scripting a
+    grammar-violating ``apply_patch`` call, instead of live vLLM."""
+    MalformedApplyPatchBackendHandler.request_count = 0
+    backend_port = _free_port()
+    backend = HTTPServer(("127.0.0.1", backend_port), MalformedApplyPatchBackendHandler)
+    thread = threading.Thread(target=backend.serve_forever, daemon=True)
+    thread.start()
+
+    port = _free_port()
+    db_dir = tmp_path_factory.mktemp("client-tool-compat-malformed")
+    db_path = str(db_dir / "responses.db")
+    config_path = _write_full_flow_config(
+        port, db_path, backend_endpoint=f"127.0.0.1:{backend_port}"
+    )
+    binary = _find_binary()
+
+    log_path = str(db_dir / "praxis.log")
+    log_file = open(log_path, "w")
+    started = False
+    proc = subprocess.Popen(
+        [binary, "-c", config_path],
+        stdout=log_file,
+        stderr=subprocess.STDOUT,
+    )
+    try:
+        _wait_for_proxy(port, proc, log_path)
+        started = True
+        yield _make_openai_client(port, default_headers=TRUSTED_OWNER_HEADERS)
+    finally:
+        proc.send_signal(signal.SIGINT)
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        log_file.close()
+        backend.shutdown()
+        if not started or request.session.testsfailed > 0:
+            with open(log_path) as f:
+                print(
+                    f"\n=== Malformed apply_patch Praxis logs ===\n{f.read()}",
+                    file=sys.stderr,
+                )
+        os.unlink(config_path)
 
 
 @pytest.fixture(scope="session")
@@ -8367,6 +8460,47 @@ class TestClientToolCompatVLLM:
             for item in second.output
         ), f"lowered names must not leak on continuation: {[i.type for i in second.output]}"
         assert any(t.type == "custom" for t in second.tools), second.tools
+
+    def test_malformed_apply_patch_call_fails_closed_with_502_naming_the_tool(
+        self, client_tool_compat_malformed_client
+    ):
+        """A backend `function_call` for `apply_patch` whose arguments violate
+        the pinned grammar cannot be restored losslessly. The buffered 502
+        must name the client's declared tool but never the private lowered
+        wire name (`openai_client_tool_compat::reject_lossy_restore`)."""
+        with pytest.raises(APIStatusError) as error:
+            client_tool_compat_malformed_client.responses.create(
+                model=VLLM_MODEL,
+                input="You MUST call the apply_patch tool. /no_think",
+                tools=[
+                    {
+                        "type": "custom",
+                        "name": "apply_patch",
+                        "description": "Apply a unified diff to the workspace.",
+                        "format": {
+                            "type": "grammar",
+                            "syntax": "lark",
+                            "definition": APPLY_PATCH_GRAMMAR,
+                        },
+                    }
+                ],
+                tool_choice={"type": "custom", "name": "apply_patch"},
+                temperature=0,
+                store=False,
+                max_output_tokens=256,
+            )
+
+        assert error.value.status_code == 502, error.value
+        message = error.value.response.json()["error"]["message"]
+        assert "apply_patch" in message, (
+            f"the rejection must name the client's declared tool: {message}"
+        )
+        # The private lowered wire name is this tool's flat registration, which
+        # for a top-level custom tool is its own declared name — so the leak
+        # guard here is that no *other* internal shape (the lowered function's
+        # raw arguments envelope) surfaces, which the status/message shape above
+        # already rules out: a successful custom_tool_call would be a 200.
+        assert MalformedApplyPatchBackendHandler.request_count == 1
 
 
 class TestClientToolCompatChatVLLM:

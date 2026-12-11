@@ -3677,6 +3677,7 @@ dependencies = [
  "tiktoken-rs",
  "tokio",
  "tokio-util",
+ "toml",
  "tracing",
  "tracing-subscriber",
  "url",

@@ -193,10 +193,16 @@ pub fn private_random_bytes(buf: &mut [u8]) -> Result<(), ErrorStack> {
 /// Lowercase hexadecimal encoding of a digest.
 #[must_use]
 pub fn hex(digest: &[u8]) -> String {
+    hex_digest(digest)
+}
+
+/// Encode a digest (or any byte string) as lowercase hexadecimal.
+pub(crate) fn hex_digest(digest: impl AsRef<[u8]>) -> String {
+    let digest = digest.as_ref();
     let mut hex = String::with_capacity(digest.len() * 2);
     for byte in digest {
-        hex.push(char::from_digit(u32::from(byte >> 4), 16).unwrap_or('0'));
-        hex.push(char::from_digit(u32::from(byte & 0x0F), 16).unwrap_or('0'));
+        hex.push(char::from_digit(u32::from(*byte >> 4), 16).unwrap_or('0'));
+        hex.push(char::from_digit(u32::from(*byte & 0x0F), 16).unwrap_or('0'));
     }
     hex
 }

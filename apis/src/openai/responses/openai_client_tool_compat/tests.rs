@@ -6486,9 +6486,16 @@ fn namespace_custom_call_without_call_id_fails_closed() {
         "arguments": r#"{"input":"x"}"#,
         "status": "completed"
     });
-    let item_type = restore_output_item(&mut item, &reverse)
+    let failure = restore_output_item(&mut item, &reverse)
         .expect_err("a namespaced custom call without call_id must fail closed");
-    assert_eq!(item_type, "custom_tool_call", "the error reports custom_tool_call");
+    assert_eq!(
+        failure,
+        LossyRestore {
+            item_type: "custom_tool_call",
+            original_name: "freeform".to_owned()
+        },
+        "the error reports custom_tool_call for the client's declared tool",
+    );
 }
 
 #[test]
@@ -6574,7 +6581,13 @@ fn restore_snapshot_restores_output_items_and_reports_lossy_type() {
             "call_id": "call_1", "arguments": "not json"
         }]
     });
-    assert_eq!(restore_snapshot(&mut bad, &reverse), Err("custom_tool_call"));
+    assert_eq!(
+        restore_snapshot(&mut bad, &reverse),
+        Err(LossyRestore {
+            item_type: "custom_tool_call",
+            original_name: "run_python".to_owned()
+        }),
+    );
 }
 
 #[test]
@@ -6773,6 +6786,135 @@ fn rejects_malformed_apply_patch_buffered_with_502() {
         reject_parts(&action).0,
         502,
         "malformed backend output that cannot be restored losslessly is a 502",
+    );
+}
+
+#[test]
+fn buffered_lossy_restore_names_the_declared_tool() {
+    let mut state = ResponsesState::from_request_body(json!({
+        "tools": [apply_patch_tool(custom_input::APPLY_PATCH_LARK_BASE)],
+    }));
+    filter().lower_request(&mut state, false, false).expect("lowering");
+    let response = json!({
+        "object": "response",
+        "output": [{
+            "type": "function_call", "id": "fc_1", "call_id": "call_1",
+            "name": "apply_patch",
+            "arguments": json!({"input": "not a patch at all"}).to_string(),
+            "status": "completed"
+        }],
+    });
+    let action = filter()
+        .restore_response(&state, response.to_string().as_bytes())
+        .expect_err("a malformed patch fails closed");
+    let (_, message) = reject_parts(&action);
+    assert!(message.contains("custom_tool_call"), "names the item type: {message}");
+    assert!(
+        message.contains("apply_patch"),
+        "names the client's declared tool, not just its type: {message}"
+    );
+}
+
+#[test]
+fn buffered_lossy_restore_never_leaks_the_private_lowered_name() {
+    // A namespace custom member lowers to a private flat wire name distinct from
+    // the client's declared (bare) tool name, so the rejection must name the
+    // latter and never the former (#1159: no private lowered shape reaches the
+    // client, including in an error message).
+    let mut state = ResponsesState::from_request_body(json!({
+        "tools": [{
+            "type": "namespace",
+            "name": "git",
+            "description": "Git version control operations.",
+            "tools": [
+                {"type": "custom", "name": "run_python", "description": "Run python."}
+            ]
+        }],
+    }));
+    filter()
+        .lower_request(&mut state, false, false)
+        .expect("lowering succeeds");
+    let flat = state
+        .client_tool_lowering
+        .keys()
+        .next()
+        .cloned()
+        .expect("exactly one lowered tool");
+    assert_eq!(
+        flat, "agentic_ns__git__run_python",
+        "verbatim flattening expected for short, delimiter-free names"
+    );
+    let response = json!({
+        "object": "response",
+        "output": [{
+            "type": "function_call", "id": "fc_1", "call_id": "call_1",
+            "name": flat,
+            "arguments": "not json",
+            "status": "completed"
+        }],
+    });
+    let action = filter()
+        .restore_response(&state, response.to_string().as_bytes())
+        .expect_err("a malformed namespace custom call fails closed");
+    let (status, body) = reject_parts(&action);
+    assert_eq!(status, 502);
+    assert!(body.contains("run_python"), "names the client's declared tool: {body}");
+    assert!(
+        !body.contains(&flat),
+        "must not leak the private lowered wire name: {body}"
+    );
+}
+
+#[test]
+fn buffered_lossy_restore_bounds_a_long_namespaced_member_name() {
+    // A namespace member's declared name has no upper bound (lower_namespace_custom_member
+    // only requires it non-empty); only the synthesized wire name is truncated/hashed. The
+    // 502 must not echo that unbounded client-declared name verbatim.
+    let long_member = "m".repeat(500);
+    let mut state = ResponsesState::from_request_body(json!({
+        "tools": [{
+            "type": "namespace",
+            "name": "git",
+            "description": "Git version control operations.",
+            "tools": [{
+                "type": "custom",
+                "name": long_member,
+                "description": "Apply a patch.",
+                "format": {"type": "grammar", "syntax": "lark", "definition": custom_input::APPLY_PATCH_LARK_BASE},
+            }]
+        }],
+    }));
+    filter()
+        .lower_request(&mut state, false, false)
+        .expect("lowering succeeds");
+    let flat = state
+        .client_tool_lowering
+        .keys()
+        .next()
+        .cloned()
+        .expect("exactly one lowered tool");
+    let response = json!({
+        "object": "response",
+        "output": [{
+            "type": "function_call", "id": "fc_1", "call_id": "call_1",
+            "name": flat,
+            "arguments": json!({"input": "not a patch at all"}).to_string(),
+            "status": "completed"
+        }],
+    });
+    let action = filter()
+        .restore_response(&state, response.to_string().as_bytes())
+        .expect_err("a grammar-violating namespaced custom call fails closed");
+    let (status, body) = reject_parts(&action);
+    assert_eq!(status, 502);
+    assert!(
+        body.len() < long_member.len(),
+        "the rejection must not echo the full unbounded declared name: {} bytes: {body}",
+        body.len()
+    );
+    assert!(
+        body.contains('…'),
+        "a truncated declared name is marked with an ellipsis: {body}"
     );
 }
 
