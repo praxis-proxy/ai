@@ -20,6 +20,11 @@ RUN if [ -z "${INFERENCE_MODEL}" ]; then \
         echo "ERROR: INFERENCE_MODEL build argument is required" >&2 && exit 1; \
     fi
 
+# Hugging Face rate-limits anonymous downloads from CI runner ranges, and the
+# repo tree listing `hf download` performs first does not retry on its own
+# (huggingface_hub retries file transfers, not that metadata call). Retrying
+# the whole command is safe: `--local-dir` resumes, so each attempt only
+# re-fetches what the previous one did not finish.
 RUN --mount=type=secret,id=hf_token \
     set -e && \
     model_path="${MODEL_CACHE_DIR}/${INFERENCE_MODEL}" && \
@@ -30,11 +35,19 @@ RUN --mount=type=secret,id=hf_token \
         set --; \
     fi && \
     if [ -f /run/secrets/hf_token ]; then \
-        HF_TOKEN=$(cat /run/secrets/hf_token) && \
-        hf download "${INFERENCE_MODEL}" --local-dir "${model_path}" "$@" --token "${HF_TOKEN}"; \
-    else \
-        hf download "${INFERENCE_MODEL}" --local-dir "${model_path}" "$@"; \
+        set -- --token "$(cat /run/secrets/hf_token)" "$@"; \
     fi && \
+    attempt=1 && delay=15 && \
+    until hf download "${INFERENCE_MODEL}" --local-dir "${model_path}" "$@"; do \
+        if [ "$attempt" -ge 6 ]; then \
+            echo "ERROR: hf download still failing after ${attempt} attempts" >&2; \
+            exit 1; \
+        fi; \
+        echo "hf download attempt ${attempt} failed; retrying in ${delay}s" >&2; \
+        sleep "$delay"; \
+        attempt=$((attempt + 1)); \
+        delay=$((delay * 2)); \
+    done && \
     rm -rf "${MODEL_CACHE_DIR}/.huggingface" "${model_path}/original"
 
 # The base image may already ship a vllm user; only create it if absent.
