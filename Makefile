@@ -353,7 +353,7 @@ test-s3-file-store: test-s3-file-store-unit test-s3-file-store-e2e
 
 test-s3-file-store-unit:
 	cargo test -p praxis-ai-apis --no-default-features --features openai-files-s3 \
-		--lib openai::files::store $(if $(V),-- --nocapture)
+		--lib openai::files $(if $(V),-- --nocapture)
 
 test-s3-file-store-e2e: | require-container-engine
 	CONTAINER_ENGINE="$(CONTAINER_ENGINE)" V="$(V)" \

@@ -262,6 +262,41 @@ fn azure_translation_strips_content_filter_from_sse_events() {
 }
 
 #[test]
+fn azure_translation_preserves_multiline_sse_data() {
+    let payload = serde_json::json!({
+        "id": "chatcmpl-multiline",
+        "object": "chat.completion.chunk",
+        "choices": [{
+            "index": 0,
+            "delta": {"content": "Hello"},
+            "finish_reason": null
+        }]
+    });
+    let payload = serde_json::to_string_pretty(&payload).unwrap();
+    let upstream = format!(
+        "{}\ndata: [DONE]\n\n",
+        payload
+            .lines()
+            .map(|line| format!("data: {line}\n"))
+            .collect::<String>()
+    );
+    let backend = Backend::fixed(&upstream)
+        .header("content-type", "text/event-stream")
+        .start_with_shutdown();
+    let proxy = azure_proxy(backend.port());
+
+    let body = r#"{"messages":[{"role":"user","content":"hi"}],"stream":true}"#;
+    let raw = http_send(proxy.addr(), &json_post("/v1/chat/completions", body));
+
+    assert_eq!(parse_status(&raw), 200);
+    assert_eq!(
+        parse_body(&raw),
+        upstream,
+        "multiline SSE data must survive Azure re-serialization"
+    );
+}
+
+#[test]
 fn azure_translation_sse_failure_before_headers_uses_core_problem_response() {
     let backend = Backend::fixed("data: incomplete Azure event")
         .header("content-type", "text/event-stream")
