@@ -42,6 +42,10 @@ enum SelectionMode {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ModelSelectionConfig {
+    /// Complexity-only mapping over typed classifier evidence and the published routing overlay.
+    /// Requires the experimental complexity-policy feature and `auto_route` mode.
+    #[cfg(feature = "complexity-policy")]
+    complexity_policy: Option<super::complexity_policy::ComplexityPolicyConfig>,
     /// `respect_client` (default) or `auto_route`. Set on the inference filter chain.
     #[serde(default)]
     mode: SelectionMode,
@@ -59,7 +63,8 @@ fn default_header() -> String {
 ///
 /// Implementations return a published model accepted by the pool router, including
 /// any explicitly configured fallback, or a client-safe rejection from the degrade
-/// policy. They own timeouts/cancellation and must not log request content. The
+/// policy. Classifier transport owns timeouts/cancellation; an evidence-consuming
+/// selector owns policy and degradation and must not log request content. The
 /// supplied JSON object has no `model` member, so client intent cannot bias selection.
 /// This auto-route boundary uses `serde_json::Value`: its input must fit that
 /// representation's numeric range. Respect-client does not impose this constraint.
@@ -140,6 +145,11 @@ pub trait SemanticModelSelector: Send + Sync {
 /// A configured selector is required for auto mode; absence returns 503.
 /// Its typed JSON input requires numbers representable by `serde_json::Value`.
 /// Respect mode borrows the model and leaves unrelated numeric values uninterpreted.
+/// The experimental `complexity-policy` feature can supply that selector through
+/// `complexity_policy` configuration. It consumes typed classifier evidence,
+/// requires publication-bound `intelligent_route`, and declares Core's standard
+/// 10 MiB JSON buffer cap for its selected-upstream route check. Pipeline limits
+/// can be stricter. See the complexity-policy example and architecture guide.
 ///
 /// Model identities must be strings of 1-256 ASCII bytes without control characters
 /// or surrounding whitespace. ASCII is required by downstream trusted-header readers.
@@ -177,6 +187,9 @@ pub trait SemanticModelSelector: Send + Sync {
 /// header: X-Gateway-Model-Name # optional; match the downstream model router
 /// ```
 pub struct ModelSelectionFilter {
+    /// Require the publication-bound pool router before inference forwarding.
+    #[cfg(feature = "complexity-policy")]
+    verify_policy_route: bool,
     /// Immutable administrative policy for this pipeline snapshot.
     mode: SelectionMode,
     /// Single owned routing identity carrier.
@@ -186,7 +199,7 @@ pub struct ModelSelectionFilter {
 }
 
 impl ModelSelectionFilter {
-    /// Build from YAML without a semantic selector (respect mode works standalone).
+    /// Build from YAML, including an opted-in complexity policy if configured.
     ///
     /// # Errors
     /// Returns an error for unknown fields/modes or an unsafe promotion header.
@@ -204,7 +217,8 @@ impl ModelSelectionFilter {
     /// Build with the semantic-routing implementation; respect mode never calls it.
     ///
     /// The semantic-routing registration factory can capture this shared selector.
-    /// This filter supplies neither classifier transport nor a label-to-model map.
+    /// This entry point supplies no classifier transport and cannot be combined
+    /// with a configured complexity policy.
     ///
     /// # Errors
     /// Returns an error for unknown fields/modes or an unsafe promotion header.
@@ -221,12 +235,26 @@ impl ModelSelectionFilter {
         selector: Option<Arc<dyn SemanticModelSelector>>,
     ) -> Result<Box<dyn HttpFilter>, FilterError> {
         let cfg: ModelSelectionConfig = parse_filter_config("model_selection", config)?;
+        #[cfg(feature = "complexity-policy")]
+        let verify_policy_route = cfg.complexity_policy.is_some();
         let header =
             praxis_ai_apis::promotion::parse_dedicated_promotion_header("model_selection", "header", &cfg.header, &[])?;
         if header == http::header::CONTENT_ENCODING || praxis_core::reserved_headers::is_reserved(header.as_str()) {
             return Err("model_selection: 'header' cannot be Content-Encoding or a reserved name".into());
         }
+        #[cfg(feature = "complexity-policy")]
+        let selector = match cfg.complexity_policy {
+            Some(policy) => {
+                if cfg.mode != SelectionMode::AutoRoute || selector.is_some() {
+                    return Err("model_selection: complexity_policy requires auto_route and cannot replace an injected selector".into());
+                }
+                Some(super::complexity_policy::ComplexityPolicy::build(policy)?)
+            },
+            None => selector,
+        };
         Ok(Box::new(Self {
+            #[cfg(feature = "complexity-policy")]
+            verify_policy_route,
             mode: cfg.mode,
             header,
             selector,
@@ -313,6 +341,42 @@ impl ModelSelectionFilter {
 
 #[async_trait]
 impl HttpFilter for ModelSelectionFilter {
+    #[cfg(feature = "complexity-policy")]
+    fn selected_upstream_request_body_access(&self) -> BodyAccess {
+        if self.verify_policy_route {
+            BodyAccess::ReadOnly(BodyRequirement::Required)
+        } else {
+            BodyAccess::None
+        }
+    }
+
+    #[cfg(feature = "complexity-policy")]
+    async fn on_selected_upstream_request_body(
+        &self,
+        ctx: &mut HttpFilterContext<'_>,
+        _: &mut Option<Bytes>,
+    ) -> Result<praxis_filter::SelectedUpstreamBodyOutcome, FilterError> {
+        use praxis_filter::SelectedUpstreamBodyOutcome;
+
+        use super::complexity_policy::PolicyRouteBinding;
+        if !self.verify_policy_route || !is_chat_completion(ctx.request) {
+            return Ok(SelectedUpstreamBodyOutcome::Continue);
+        }
+        let validated = ctx.extensions.get::<PolicyRouteBinding>().is_some_and(|binding| {
+            binding.routed_cluster.is_some()
+                && binding.routed_cluster == ctx.cluster
+                && super::complexity_policy::identity_matches(ctx, &self.header, &binding.model)
+        });
+        if validated {
+            return Ok(SelectedUpstreamBodyOutcome::Continue);
+        }
+        Ok(SelectedUpstreamBodyOutcome::Reject(error(
+            503,
+            "policy_route_unverified",
+            "Model routing is unavailable. Contact your administrator.",
+        )))
+    }
+
     fn name(&self) -> &'static str {
         "model_selection"
     }
@@ -342,6 +406,14 @@ impl HttpFilter for ModelSelectionFilter {
     }
 
     fn request_body_mode(&self) -> BodyMode {
+        // Core requires an explicit cap for selected-upstream participation.
+        // Reuse its standard JSON bound; pipeline limits may be stricter.
+        #[cfg(feature = "complexity-policy")]
+        if self.verify_policy_route {
+            return BodyMode::StreamBuffer {
+                max_bytes: Some(praxis_filter::body::DEFAULT_JSON_BODY_MAX_BYTES),
+            };
+        }
         BodyMode::StreamBuffer { max_bytes: None }
     }
 
@@ -464,7 +536,7 @@ fn replace_model(body: &mut Option<Bytes>, model: &str, object_is_empty: bool) -
 }
 
 /// Keep published identities readable by Core's ASCII trusted-header consumers.
-fn valid_model(model: &str) -> bool {
+pub(super) fn valid_model(model: &str) -> bool {
     !model.is_empty()
         && model.is_ascii()
         && is_promotable_value(model)
@@ -473,7 +545,7 @@ fn valid_model(model: &str) -> bool {
 }
 
 /// Client-safe pre-stream OpenAI error envelope; never includes request content.
-fn error(status: u16, code: &str, message: &str) -> Rejection {
+pub(super) fn error(status: u16, code: &str, message: &str) -> Rejection {
     let error_type = if status == 400 {
         "invalid_request_error"
     } else {

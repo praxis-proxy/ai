@@ -9,6 +9,12 @@ Normal CI replays the provider side locally. It does not need provider
 credentials, an adjacent source checkout, a Python runner, or a network
 service.
 
+Automatic model selection is outside wire-fixture replay. The experimental
+complexity policy reuses the existing model-identity transformation; its
+mapping, degradation, residency and pool-routing composition are checked by
+controlled HTTP tests. See the [complexity policy guide](../../../../docs/architecture/complexity-policy.md)
+for the separate live-classifier and publication acceptance requirements.
+
 ## Coverage inventory
 
 `coverage.yaml` is the source of truth for covered transformation features,

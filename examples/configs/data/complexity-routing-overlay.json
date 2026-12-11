@@ -1,0 +1,53 @@
+{
+  "overlay": {
+    "candidates": [
+      {
+        "cluster": "small",
+        "fresh": true,
+        "kind": "inference_model",
+        "name": "small-model",
+        "site": "eu"
+      },
+      {
+        "cluster": "reasoning",
+        "fresh": true,
+        "kind": "inference_model",
+        "name": "reasoning-model",
+        "site": "eu"
+      },
+      {
+        "cluster": "remote",
+        "fresh": true,
+        "kind": "inference_model",
+        "name": "remote-model",
+        "site": "us"
+      }
+    ],
+    "local_site": "eu",
+    "network": "semantic-demo"
+  },
+  "schema_version": "1.0.0",
+  "revision": {
+    "kind": "content_addressed",
+    "algorithm": "sha256",
+    "value": "82c8b822596755b556b3edbc4046c64585cbda47c6216f1a6ccdb85bab1dcff5"
+  },
+  "provenance": {
+    "source_name": "semantic-demo",
+    "producer": "example-publication-fixture",
+    "rendered_at": "2026-12-06T00:00:00Z",
+    "producer_version": "1",
+    "source_uid": "example-only",
+    "source_generation": 1
+  },
+  "scope": {
+    "namespace": "models",
+    "network": "semantic-demo",
+    "local_site": "eu",
+    "gateway": "gateway"
+  },
+  "content_digest": {
+    "algorithm": "sha256",
+    "value": "82c8b822596755b556b3edbc4046c64585cbda47c6216f1a6ccdb85bab1dcff5"
+  }
+}

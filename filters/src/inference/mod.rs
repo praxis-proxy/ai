@@ -3,6 +3,9 @@
 
 //! AI inference proxy filters.
 
+#[cfg(feature = "complexity-policy")]
+pub mod complexity_policy;
+
 mod llmisvc_model_provider_resolver;
 mod model_selection;
 mod model_to_header;

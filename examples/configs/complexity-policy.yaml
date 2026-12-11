@@ -1,0 +1,89 @@
+# Complexity policy over published models
+#
+# Map trusted complexity evidence to a residency-permitted published model.
+# The included overlay is a controlled publication fixture, not a MaaS catalog.
+# Without the #2338 evidence producer this example fails closed with 503.
+#
+# Usage:
+#   cargo run -p praxis-ai-proxy --features complexity-policy -- -c examples/configs/complexity-policy.yaml
+
+listeners:
+  - name: inference
+    address: "127.0.0.1:8080"
+    filter_chains: [inference]
+
+filter_chains:
+  - name: inference
+    filters:
+      - filter: static_response
+        conditions:
+          - when:
+              path: /v1/chat/completions
+          - unless:
+              methods: [POST]
+        status: 405
+        headers:
+          - name: Allow
+            value: POST
+      - filter: static_response
+        conditions:
+          - unless:
+              path: /v1/chat/completions
+        status: 404
+      # Install the qualified #2338 classifier BEFORE this filter in auto mode.
+      # Its body hook publishes ComplexityEvidence into request extensions.
+      - filter: model_selection
+        conditions:
+          - when:
+              methods: [POST]
+              path: /v1/chat/completions
+        mode: auto_route
+        complexity_policy:
+          revision: example-policy-1
+          overlay_file: examples/configs/data/complexity-routing-overlay.json
+          expected_overlay_scope:
+            network: semantic-demo
+            gateway: gateway
+            namespace: models
+            local_site: eu
+          allowed_sites: [eu]
+          classifier:
+            classifier_id: fixture-complexity
+            model_revision: fixture-model-1
+            tokenizer_revision: fixture-tokenizer-1
+            taxonomy_revision: fixture-taxonomy-1
+          mappings:
+            SIMPLE: {model: small-model}
+            REASONING: {model: reasoning-model, min_margin: 0.25}
+          on_failure:
+            unmapped_label: {action: fallback, model: small-model}
+            low_margin: {action: fallback, model: small-model}
+            remote_overload: {action: reject, status: 429}
+            transport_unavailable: {action: reject, status: 503}
+      # Production: model-aware authorization/quota and guardrails go here.
+      - filter: intelligent_route
+        conditions:
+          - when:
+              methods: [POST]
+              path: /v1/chat/completions
+        reload: {enabled: false}
+        model_header: X-Gateway-Model-Name
+        overlay_file: examples/configs/data/complexity-routing-overlay.json
+        expected_overlay_scope:
+          network: semantic-demo
+          gateway: gateway
+          namespace: models
+          local_site: eu
+        # Use whole-pipeline reload for coordinated policy/catalog updates.
+        clusters: [small, reasoning, remote]
+      - filter: load_balancer
+        clusters:
+          - name: small
+            endpoints: ["127.0.0.1:3000"]
+          - name: reasoning
+            endpoints: ["127.0.0.1:3001"]
+          - name: remote
+            endpoints: ["127.0.0.1:3002"]
+
+insecure_options:
+  allow_private_endpoints: true
