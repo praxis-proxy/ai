@@ -24,7 +24,7 @@ use praxis_filter::{
 use praxis_tls::CachedClusterTls;
 use serde::{Deserialize, Serialize};
 
-use super::{GuardCalloutRuntime, GuardPhase, GuardResult};
+use super::{CheckOptions, GuardCalloutRuntime, GuardPhase, GuardResult};
 use crate::guardrails::peer_auth::{self, PeerServiceAccount, PeerTlsConfig};
 
 /// Diagnostic owner label for `NeMo` callout errors.
@@ -262,7 +262,6 @@ impl NemoProvider {
     }
 
     /// Return filesystem paths (`tls.ca_file`, `token_file`) referenced by this provider.
-    #[expect(dead_code, reason = "consumed by catalog mode in follow-up branch")]
     pub(in crate::guardrails) fn referenced_files(&self) -> &[PathBuf] {
         &self.referenced_files
     }
@@ -273,24 +272,30 @@ impl NemoProvider {
     reason = "separates construction from the async callout path"
 )]
 impl NemoProvider {
-    /// Evaluate extracted messages against the configured `NeMo` service.
-    pub(in crate::guardrails) async fn evaluate(
+    /// Evaluate extracted messages using the given per-check options (phase,
+    /// text format, optional `config_ids`, and optional timeout).
+    pub(in crate::guardrails) async fn evaluate_with_options(
         &self,
-        messages: Vec<serde_json::Value>,
-        phase: GuardPhase,
+        messages: &[serde_json::Value],
         runtime: &GuardCalloutRuntime<'_>,
-        native: Option<&GuardrailTextLocations>,
+        options: CheckOptions<'_>,
     ) -> Result<GuardResult, FilterError> {
-        let indices = target_message_indices(&messages, phase);
+        let indices = target_message_indices(messages, options.phase);
         if indices.is_empty() {
             return Ok(GuardResult::Pass);
         }
         ensure_check_limit(indices.len(), self.max_message_checks)?;
+        let config_ids = options
+            .config_ids
+            .or_else(|| self.guardrails.as_ref().map(|g| g.config_ids.as_slice()));
+        let effective_timeout = options.timeout.unwrap_or(self.timeout);
         let policy = MessageCheckPolicy {
-            phase,
-            native,
-            sanitize_diagnostics: phase == GuardPhase::Response
-                && native.is_some_and(GuardrailTextLocations::contains_reasoning),
+            phase: options.phase,
+            native: options.native,
+            sanitize_diagnostics: options.phase == GuardPhase::Response
+                && options.native.is_some_and(GuardrailTextLocations::contains_reasoning),
+            config_ids,
+            timeout: effective_timeout,
         };
         self.evaluate_messages(messages, indices, runtime, policy).await
     }
@@ -302,7 +307,7 @@ impl NemoProvider {
     /// sibling requests as transport failures.
     async fn evaluate_messages(
         &self,
-        messages: Vec<serde_json::Value>,
+        messages: &[serde_json::Value],
         indices: Vec<usize>,
         runtime: &GuardCalloutRuntime<'_>,
         policy: MessageCheckPolicy<'_>,
@@ -312,7 +317,7 @@ impl NemoProvider {
         let mut pending_indices = indices.into_iter();
         let mut checks = FuturesUnordered::new();
         for end in pending_indices.by_ref().take(MAX_IN_FLIGHT_CHECKS) {
-            checks.push(self.check_target_message(&messages, end, runtime, policy));
+            checks.push(self.check_target_message(messages, end, runtime, policy));
         }
 
         let mut results = Vec::with_capacity(checks.len());
@@ -323,7 +328,7 @@ impl NemoProvider {
             if schedule_pending && pending_indices.len() > 0 {
                 match next_prefix_before_deadline(&mut pending_indices, runtime.deadline, &mut first_error) {
                     NextPrefix::Index(end) => {
-                        checks.push(self.check_target_message(&messages, end, runtime, policy));
+                        checks.push(self.check_target_message(messages, end, runtime, policy));
                     },
                     NextPrefix::Done | NextPrefix::DeadlineElapsed => schedule_pending = false,
                 }
@@ -352,7 +357,7 @@ impl NemoProvider {
             GuardPhase::Response => std::slice::from_ref(target),
         };
         let kind = policy.native.and_then(|locations| locations.reasoning_kind(end));
-        let result = self.check_messages(context, policy.phase, runtime, kind).await;
+        let result = self.check_messages(context, policy, runtime, kind).await;
         let verdict = policy.verdict(result, target, kind)?;
         Ok((end, verdict))
     }
@@ -361,12 +366,12 @@ impl NemoProvider {
     async fn check_messages(
         &self,
         messages: &[serde_json::Value],
-        phase: GuardPhase,
+        policy: MessageCheckPolicy<'_>,
         runtime: &GuardCalloutRuntime<'_>,
         kind: Option<ReasoningKind>,
     ) -> Result<NemoVerdict, FilterError> {
-        let request = build_request(&self.model, messages, phase, self.guardrails.as_ref(), kind)?;
-        let response = Box::pin(self.execute_callout(request, runtime)).await?;
+        let request = build_request_with_config_ids(&self.model, messages, policy.phase, policy.config_ids, kind)?;
+        let response = Box::pin(self.execute_callout(request, policy.timeout, runtime)).await?;
         ensure_success_status(&response)?;
         let nemo_response: NemoResponse = serde_json::from_slice(&response.body).map_err(|error| -> FilterError {
             format!("ai_guardrails (nemo): failed to parse response: {error}").into()
@@ -386,6 +391,7 @@ impl NemoProvider {
     async fn execute_callout(
         &self,
         request: SubRequest,
+        timeout: Duration,
         runtime: &GuardCalloutRuntime<'_>,
     ) -> Result<SubResponse, FilterError> {
         let mut extensions = RequestExtensions::default();
@@ -418,7 +424,7 @@ impl NemoProvider {
             runtime.downstream.clone(),
             runtime.depth,
             MAX_RESPONSE_SIZE,
-            self.timeout,
+            timeout,
         );
 
         match Box::pin(executor.run_classified(runtime.outbound, prepared.request(), extensions, runtime.deadline))
@@ -476,15 +482,19 @@ fn ensure_deadline_remaining(deadline: Instant) -> Result<(), FilterError> {
         .ok_or_else(|| "ai_guardrails (nemo): overall evaluation deadline exceeded".into())
 }
 
-/// Phase and text representation used by every check in one evaluation.
+/// Phase, text representation, and per-check overrides used in one evaluation.
 #[derive(Clone, Copy)]
 struct MessageCheckPolicy<'a> {
     /// Whether the checked messages belong to the request or response.
     phase: GuardPhase,
-    /// Whether canonical text parts use the native redaction contract.
+    /// Native text locations when using the native redaction contract.
     native: Option<&'a GuardrailTextLocations>,
     /// All checks on a reasoning-bearing response use content-free diagnostics.
     sanitize_diagnostics: bool,
+    /// Effective `NeMo` `config_ids` sent on each `/v1/checks` callout.
+    config_ids: Option<&'a [String]>,
+    /// Effective per-callout timeout.
+    timeout: Duration,
 }
 
 impl MessageCheckPolicy<'_> {
@@ -687,19 +697,19 @@ fn rail_types_for_phase(phase: GuardPhase) -> &'static [&'static str] {
     }
 }
 
-/// Build the outbound `NeMo` JSON callout.
-fn build_request<'a>(
+/// Build the outbound `NeMo` JSON callout with explicit `config_ids`.
+fn build_request_with_config_ids<'a>(
     model: &'a str,
     messages: &[serde_json::Value],
     phase: GuardPhase,
-    guardrails: Option<&'a NemoGuardrails>,
+    config_ids: Option<&'a [String]>,
     kind: Option<ReasoningKind>,
 ) -> Result<SubRequest, FilterError> {
     let payload = NemoRequest {
         model,
         messages: NemoMessages::for_check(messages, kind)?,
         guardrails: NemoGuardrailsRequest {
-            config_ids: guardrails.map(|settings| settings.config_ids.as_slice()),
+            config_ids,
             rail_types: rail_types_for_phase(phase),
             context: kind.map(
                 |kind| serde_json::json!({"praxis_guardrails": {"protocol": kind.protocol(), "content_kind": kind}}),
@@ -721,6 +731,24 @@ fn build_request<'a>(
         headers,
         body,
     })
+}
+
+#[cfg(test)]
+/// Build the outbound `NeMo` JSON callout using `NemoGuardrails` config.
+fn build_request<'a>(
+    model: &'a str,
+    messages: &[serde_json::Value],
+    phase: GuardPhase,
+    guardrails: Option<&'a NemoGuardrails>,
+    kind: Option<ReasoningKind>,
+) -> Result<SubRequest, FilterError> {
+    build_request_with_config_ids(
+        model,
+        messages,
+        phase,
+        guardrails.map(|settings| settings.config_ids.as_slice()),
+        kind,
+    )
 }
 
 /// Map URL target preparation failures to filter errors.

@@ -6,6 +6,7 @@
 //! catalog-driven per-request selection via [`GuardrailSelection`].
 
 mod body_redaction;
+mod check_catalog;
 pub(crate) mod config;
 mod filter;
 mod http_checks;

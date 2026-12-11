@@ -16,6 +16,8 @@ use praxis_core::subrequest::DEPTH_HEADER;
 use praxis_filter::{FilterAction, FilterError, HttpFilterContext, IterationState, Rejection};
 use serde::Deserialize;
 
+use super::check_catalog::RequestCheckPlan;
+
 /// Rejection message returned when a client requests a streamed response while
 /// response guardrails are active.
 pub(super) const STREAMING_RESPONSE_GUARDRAIL_ERROR: &str =
@@ -35,7 +37,11 @@ pub(super) enum ResponseScreening {
 
 /// Read the saved [`ResponseScreening`] decision from per-request filter state.
 pub(super) fn response_screening(ctx: &HttpFilterContext<'_>) -> Option<ResponseScreening> {
-    ctx.get_filter_state::<ResponseScreening>().copied()
+    if let Some(screening) = ctx.get_filter_state::<ResponseScreening>() {
+        return Some(*screening);
+    }
+    ctx.get_filter_state::<RequestCheckPlan>()
+        .map(|plan| plan.response_mode)
 }
 
 /// Return true when `ai_operation` identified this request as an HTTP
@@ -216,7 +222,7 @@ pub(super) fn replace_body_with_error_json(body: &mut Option<Bytes>, message: &s
 }
 
 /// Format an OpenAI-style error JSON object containing `message`, `type`, and `code`.
-fn build_error_json(message: &str, error_type: &str, code: &str) -> String {
+pub(super) fn build_error_json(message: &str, error_type: &str, code: &str) -> String {
     serde_json::json!({
         "error": {
             "message": message,
