@@ -26,8 +26,9 @@ use std::{collections::HashMap, ffi::OsStr, net::Ipv4Addr, time::Duration};
 use async_trait::async_trait;
 use praxis_filter::{FilterAction, FilterError, HttpFilter, HttpFilterContext};
 use praxis_test_utils::{
-    HttpBackendEvent, HttpServerAction, example_config_path, free_port, http_get, patch_yaml, registry_with,
-    start_proxy_with_registry, start_scripted_http_backend_turns, wait_for_http,
+    HttpBackendEvent, HttpServerAction, example_config_path, free_port, http_get, http_send, json_post, parse_body,
+    parse_status, patch_yaml, registry_with, start_proxy_with_registry, start_scripted_http_backend_turns,
+    wait_for_http,
 };
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
@@ -49,7 +50,10 @@ const NATIVE_EXAMPLE: &str = "openai/responses/client-tool-compat.yaml";
 /// Prompt for every scenario; the scripted backend ignores it.
 const PROMPT: &str = "Reply with exactly PONG. Do not call tools.";
 /// Upper bound for one failing or completing Codex run.
-const CODEX_TIMEOUT: Duration = Duration::from_secs(30);
+///
+/// The retrying 5xx scenario spends about 25 seconds of its own retry budget,
+/// so the bound leaves headroom for a slower runner without hiding a hang.
+const CODEX_TIMEOUT: Duration = Duration::from_secs(60);
 /// Maximum time Codex may take to exit after SIGINT.
 const INTERRUPT_EXIT_BOUND: Duration = Duration::from_secs(5);
 /// How long the stalled backend withholds the rest of its stream.
@@ -68,6 +72,34 @@ const CONTEXT_WINDOW_MESSAGE: &str =
 const QUOTA_MESSAGE: &str = "Quota exceeded. Check your plan and billing details.";
 /// Provider message for `model_not_found`, which the pinned CLI shows verbatim.
 const MISSING_MODEL_MESSAGE: &str = "The model `missing-model` does not exist.";
+/// Provider status used by the pre-stream 5xx scenario.
+const PROVIDER_5XX_STATUS: u16 = 503;
+/// Provider message for the 5xx scenario, kept distinct so it can be traced.
+const PROVIDER_5XX_MESSAGE: &str = "synthetic provider outage";
+/// Provider error code for the 5xx scenario.
+const PROVIDER_5XX_CODE: &str = "provider_unavailable";
+/// `openai_stream_events` `timeout_secs` the idle-stream scenario configures.
+const STREAM_TIMEOUT_SECS: u64 = 1;
+/// Wall-clock bound for the idle-stream turn. Strictly below `STALL` so the
+/// test cannot pass by waiting out the backend stall, while leaving headroom
+/// for Codex's six timed-out attempts.
+const IDLE_EXIT_BOUND: Duration = Duration::from_secs(30);
+/// `openai_stream_events` filter line in the native example, with its indent.
+const STREAM_EVENTS_FILTER: &str = "              - filter: openai_stream_events\n";
+/// Scripted turns for a fault scenario. Above the largest observed request
+/// count, so a script-exhaustion failure means the retry count moved.
+const FAULT_TURNS: usize = 40;
+/// Requests one 5xx turn sends: six stream attempts (the initial one plus the
+/// CLI's five reconnects), each retried five times at the request layer.
+const PROVIDER_5XX_REQUESTS: usize = 30;
+/// Requests one terminated-stream turn sends: the initial attempt plus the
+/// CLI's five reconnects, with no request-layer retries.
+const STREAM_RETRY_REQUESTS: usize = 6;
+/// Message the pinned CLI shows when the provider body ends mid-stream.
+const TRUNCATED_STREAM_CLI_MESSAGE: &str =
+    "stream disconnected before completion: Transport error: network error: error decoding response body";
+/// Message the pinned CLI shows when a stream stops without `response.completed`.
+const IDLE_STREAM_CLI_MESSAGE: &str = "stream disconnected before completion: stream closed before response.completed";
 
 // -----------------------------------------------------------------------------
 // Completed turn
@@ -206,6 +238,165 @@ async fn assert_http_error_turn(case: HttpErrorCase) {
         describe(&output)
     );
     fixture.assert_nothing_metered(label).await;
+}
+
+// -----------------------------------------------------------------------------
+// Failed turns: provider fault before the stream, and terminated streams
+// -----------------------------------------------------------------------------
+
+/// A 5xx provider response reaches Codex, which spends six stream attempts of
+/// five request attempts each (30 requests total) before failing the turn;
+/// Praxis meters nothing because no usage was reported.
+///
+/// The terminal `turn.failed` message carries the provider's HTTP 503 status
+/// and error message. Because Codex prints the same message and makes 30
+/// requests even if `error.code` is stripped, the test also replays Codex's
+/// captured request directly through Praxis and asserts the forwarded 503 JSON
+/// body preserves `error.code == "provider_unavailable"`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pinned_codex_provider_5xx_retries_then_fails_turn_without_metering() {
+    let Some(codex_bin) = codex_bin().await else {
+        return;
+    };
+    let body = serde_json::json!({
+        "error": {
+            "message": PROVIDER_5XX_MESSAGE,
+            "type": "server_error",
+            "param": null,
+            "code": PROVIDER_5XX_CODE
+        }
+    });
+    let action = HttpServerAction::Json {
+        body: body.to_string(),
+        status: PROVIDER_5XX_STATUS,
+    };
+    let (mut fixture, _proxy) = FaultFixture::start(
+        vec![action; FAULT_TURNS],
+        registry_with(TENANT_FILTER, || tenant("provider-5xx")),
+    )
+    .await;
+
+    let output = fixture.run(&codex_bin).await;
+
+    assert_failed_turn_containing(
+        &output,
+        &format!("{PROVIDER_5XX_STATUS} Service Unavailable: {PROVIDER_5XX_MESSAGE}"),
+    );
+    let (requests, first_body) = fixture.drain_requests_with_first_body().await;
+    assert_eq!(
+        requests,
+        PROVIDER_5XX_REQUESTS,
+        "a 503 should cost six stream attempts of five request attempts each\n{}",
+        describe(&output)
+    );
+
+    // Codex prints the same message and makes 30 requests even when `error.code`
+    // is missing, so replay its request through Praxis to verify the wire body.
+    let first_body = first_body.expect("backend should have captured Codex's request body");
+    let proxy_addr = format!("127.0.0.1:{}", fixture.port());
+    let raw = tokio::task::spawn_blocking(move || {
+        let probe_body = std::str::from_utf8(&first_body).expect("Codex request body should be UTF-8");
+        http_send(&proxy_addr, &json_post("/v1/responses", probe_body))
+    })
+    .await
+    .expect("503 body probe task should complete");
+    assert_eq!(
+        parse_status(&raw),
+        PROVIDER_5XX_STATUS,
+        "Praxis should forward the provider 503 status\n{raw}"
+    );
+    let forwarded: serde_json::Value =
+        serde_json::from_str(&parse_body(&raw)).expect("Praxis 503 response body should be JSON");
+    assert_eq!(
+        forwarded["error"]["code"], PROVIDER_5XX_CODE,
+        "Praxis should preserve error.code on forwarded 503 responses: {forwarded}"
+    );
+    assert_eq!(forwarded, body, "Praxis should forward the provider 503 body intact");
+    assert_eq!(
+        fixture.drain_requests().await,
+        1,
+        "direct 503 body probe should reach the backend once"
+    );
+
+    fixture.assert_nothing_metered("provider-5xx").await;
+}
+
+/// A stream that stops before its terminal event fails the turn and meters
+/// nothing, because the provider never reported usage.
+///
+/// The truncated chunked framing ends the downstream body, so the CLI reports
+/// its own transport error rather than the terminal message
+/// `openai_stream_events` records for an incomplete stream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pinned_codex_truncated_stream_fails_turn_without_metering() {
+    let Some(codex_bin) = codex_bin().await else {
+        return;
+    };
+    let action = HttpServerAction::TruncatedSse {
+        events: vec![created_event()],
+    };
+    let (mut fixture, _proxy) = FaultFixture::start(
+        vec![action; FAULT_TURNS],
+        registry_with(TENANT_FILTER, || tenant("truncated")),
+    )
+    .await;
+
+    let output = fixture.run(&codex_bin).await;
+
+    assert_failed_turn(&output, TRUNCATED_STREAM_CLI_MESSAGE);
+    assert_eq!(
+        fixture.drain_requests().await,
+        STREAM_RETRY_REQUESTS,
+        "Codex should retry a truncated stream five times before failing the turn\n{}",
+        describe(&output)
+    );
+    fixture.assert_nothing_metered("truncated").await;
+}
+
+/// A stream that stalls after a non-terminal event is cut off by the
+/// configured `openai_stream_events` timeout instead of hanging.
+///
+/// The timeout ends the stream cleanly but without `response.completed`, so the
+/// CLI reports a disconnect and spends its retry budget before failing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pinned_codex_idle_stream_times_out_without_metering() {
+    let Some(codex_bin) = codex_bin().await else {
+        return;
+    };
+    // `inter_event_delay` follows every non-final event, so the stream stalls
+    // after `response.created` and never reaches its terminal event.
+    let action = HttpServerAction::StreamSse {
+        events: vec![created_event(), created_event()],
+        inter_event_delay: STALL,
+    };
+    let (mut fixture, _proxy) = FaultFixture::start_with(
+        vec![action; FAULT_TURNS],
+        registry_with(TENANT_FILTER, || tenant("idle")),
+        FaultPipeline {
+            stream_timeout_secs: Some(STREAM_TIMEOUT_SECS),
+        },
+    )
+    .await;
+
+    let started_at = std::time::Instant::now();
+    let output = fixture.run_with(&codex_bin, IDLE_EXIT_BOUND).await;
+    let elapsed = started_at.elapsed();
+
+    assert_failed_turn(&output, IDLE_STREAM_CLI_MESSAGE);
+    assert_eq!(
+        fixture.drain_requests().await,
+        STREAM_RETRY_REQUESTS,
+        "Codex should retry a timed-out stream five times before failing the turn\n{}",
+        describe(&output)
+    );
+    let min_elapsed =
+        Duration::from_secs(STREAM_TIMEOUT_SECS) * u32::try_from(STREAM_RETRY_REQUESTS).expect("retry count fits");
+    assert!(
+        elapsed >= min_elapsed,
+        "idle-stream turn finished in {elapsed:?}, before six {STREAM_TIMEOUT_SECS}s timeouts could fire\n{}",
+        describe(&output)
+    );
+    fixture.assert_nothing_metered("idle").await;
 }
 
 // -----------------------------------------------------------------------------
@@ -379,8 +570,18 @@ fn tenant_label(label: &str) -> &'static str {
         "quota" => "codex-fault-quota",
         "stream-failed" => "codex-fault-stream-failed",
         "interrupted" => "codex-fault-interrupted",
+        "provider-5xx" => "codex-fault-provider-5xx",
+        "truncated" => "codex-fault-truncated",
+        "idle" => "codex-fault-idle",
         other => panic!("unknown Codex fault scenario {other}"),
     }
+}
+
+/// Fault-pipeline knobs the scenarios vary on top of the native example.
+#[derive(Clone, Copy, Default)]
+struct FaultPipeline {
+    /// `openai_stream_events` `timeout_secs`; `None` keeps the example default.
+    stream_timeout_secs: Option<u64>,
 }
 
 /// Scripted backend and admin endpoint of a metered native-route proxy.
@@ -404,11 +605,20 @@ impl FaultFixture {
         script: Vec<HttpServerAction>,
         registry: praxis_filter::FilterRegistry,
     ) -> (Self, praxis_test_utils::ProxyGuard) {
+        Self::start_with(script, registry, FaultPipeline::default()).await
+    }
+
+    /// Start the fixture with an explicit fault-pipeline configuration.
+    async fn start_with(
+        script: Vec<HttpServerAction>,
+        registry: praxis_filter::FilterRegistry,
+        pipeline: FaultPipeline,
+    ) -> (Self, praxis_test_utils::ProxyGuard) {
         let backend = start_scripted_http_backend_turns("POST", "/v1/responses", script).await;
         let store = tempfile::tempdir().expect("temporary store directory should be created");
         let proxy_port = free_port();
         let admin_address = format!("127.0.0.1:{}", free_port());
-        let yaml = metered_native_config(proxy_port, backend.port(), &store, &admin_address);
+        let yaml = metered_native_config(proxy_port, backend.port(), &store, &admin_address, pipeline);
         let config = praxis_core::config::Config::from_yaml(&yaml).expect("metered Codex config should parse");
         let proxy = start_proxy_with_registry(&config, &registry);
         wait_for_http(&admin_address);
@@ -433,15 +643,38 @@ impl FaultFixture {
 
     /// Run Codex to completion against this fixture.
     async fn run(&self, codex_bin: &OsStr) -> CodexOutput {
+        self.run_with(codex_bin, CODEX_TIMEOUT).await
+    }
+
+    /// Run Codex against this fixture with an explicit wall-clock bound.
+    ///
+    /// A run that exceeds `execution_timeout` panics through
+    /// [`run_codex`], so the bound is the test's bounded-termination assertion.
+    async fn run_with(&self, codex_bin: &OsStr, execution_timeout: Duration) -> CodexOutput {
         let workspace = tempfile::tempdir().expect("temporary working directory should be created");
         let base_url = self.base_url();
-        run_codex(codex_bin, codex_options(&base_url, workspace.path())).await
+        run_codex(
+            codex_bin,
+            CodexRunOptions {
+                execution_timeout,
+                ..codex_options(&base_url, workspace.path())
+            },
+        )
+        .await
     }
 
     /// Count the Responses requests the backend received, failing on any
     /// other traffic or an exhausted script.
     async fn drain_requests(&mut self) -> usize {
+        self.drain_requests_with_first_body().await.0
+    }
+
+    /// Count the Responses requests the backend received and return the first
+    /// captured request body, failing on any other traffic or an exhausted
+    /// script.
+    async fn drain_requests_with_first_body(&mut self) -> (usize, Option<bytes::Bytes>) {
         let mut requests = 0;
+        let mut first_body = None;
         let mut wait = Duration::from_secs(10);
         while let Ok(event) = tokio::time::timeout(wait, self.backend.next_event()).await {
             match event.expect("backend event channel should remain open") {
@@ -449,6 +682,9 @@ impl FaultFixture {
                     let body: serde_json::Value =
                         serde_json::from_slice(&request.body).expect("Codex request should be JSON");
                     assert_eq!(body["stream"], true, "Codex should request a streamed response");
+                    if first_body.is_none() {
+                        first_body = Some(request.body);
+                    }
                     requests += 1;
                 },
                 HttpBackendEvent::ScriptExhausted { turn } => {
@@ -458,7 +694,7 @@ impl FaultFixture {
             }
             wait = Duration::from_millis(500);
         }
-        requests
+        (requests, first_body)
     }
 
     /// Wait for Praxis to meter usage for `label` and return it by kind.
@@ -624,13 +860,19 @@ async fn forward_until_response_created(
 
 /// Insert tenant metadata, token counting, and per-tenant metrics into the
 /// qualified native Codex configuration.
-fn metered_native_config(proxy_port: u16, backend_port: u16, store: &tempfile::TempDir, admin_address: &str) -> String {
+fn metered_native_config(
+    proxy_port: u16,
+    backend_port: u16,
+    store: &tempfile::TempDir,
+    admin_address: &str,
+    pipeline: FaultPipeline,
+) -> String {
     const IRR: &str = "      - filter: iterative_request_router\n";
     const DATABASE: &str = "database_url: \"sqlite://responses.db?mode=rwc\"";
 
     let yaml = std::fs::read_to_string(example_config_path(NATIVE_EXAMPLE)).expect("native Codex example should exist");
     assert!(
-        yaml.contains(IRR) && yaml.contains(DATABASE),
+        yaml.contains(IRR) && yaml.contains(DATABASE) && yaml.matches(STREAM_EVENTS_FILTER).count() == 1,
         "{NATIVE_EXAMPLE} layout changed"
     );
     let database = store.path().join("responses.db");
@@ -642,7 +884,10 @@ fn metered_native_config(proxy_port: u16, backend_port: u16, store: &tempfile::T
             "missing-model",
             "quota",
             "stream-failed",
-            "interrupted"
+            "interrupted",
+            "provider-5xx",
+            "truncated",
+            "idle"
         ]
         .map(tenant_label)
         .join(", "),
@@ -653,6 +898,14 @@ fn metered_native_config(proxy_port: u16, backend_port: u16, store: &tempfile::T
             DATABASE,
             &format!("database_url: \"sqlite://{}?mode=rwc\"", database.display()),
         );
+    let patched = match pipeline.stream_timeout_secs {
+        Some(secs) => patched.replacen(
+            STREAM_EVENTS_FILTER,
+            &format!("{STREAM_EVENTS_FILTER}                timeout_secs: {secs}\n"),
+            1,
+        ),
+        None => patched,
+    };
     format!("{patched}\nadmin:\n  metrics_address: \"{admin_address}\"\n")
 }
 
@@ -699,6 +952,29 @@ fn created_event() -> String {
             "response": http_response_resource("in_progress", Vec::new(), serde_json::Value::Null)
         }),
     )
+}
+
+/// Assert a non-zero exit whose only terminal event is a failed turn whose
+/// message contains `needle`, and that Codex emits a matching `error` event.
+///
+/// Use this when the CLI embeds request-scoped values, such as the backend URL,
+/// in the message it reports.
+fn assert_failed_turn_containing(output: &CodexOutput, needle: &str) {
+    assert_eq!(output.status.code(), Some(1), "{}", describe(output));
+    let terminal = terminal_events(&output.stdout);
+    assert_eq!(terminal.len(), 1, "expected one terminal event\n{}", describe(output));
+    assert_eq!(terminal[0]["type"], "turn.failed", "{}", describe(output));
+    let message = terminal[0]["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains(needle),
+        "terminal message {message:?} should contain {needle:?}\n{}",
+        describe(output)
+    );
+    assert!(
+        events(&output.stdout).any(|event| event["type"] == "error" && event["message"] == message),
+        "Codex should report the terminal failure as an error event\n{}",
+        describe(output)
+    );
 }
 
 /// Assert a non-zero exit whose only terminal event is a failed turn carrying

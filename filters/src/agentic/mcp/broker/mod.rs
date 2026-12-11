@@ -411,28 +411,22 @@ impl McpBrokerFilter {
             },
             None => None,
         };
-        Ok(Box::new(Self::build(
-            &validated,
-            catalog,
-            &servers_cfg,
-            backend,
-            discovery,
-        )))
+        Ok(Self::build(&validated, catalog, &servers_cfg, backend, discovery))
     }
 
-    /// Assemble the filter from validated parts.
+    /// Allocate the filter from validated parts, outside the binding stack frame.
     fn build(
         validated: &config::ValidatedBrokerConfig,
         catalog: Vec<CatalogTool>,
         servers: &[McpServerConfig],
         backend: Option<BackendSessions>,
         discovery: Option<Discovery>,
-    ) -> Self {
+    ) -> Box<Self> {
         let json_rpc_config = super::build_json_rpc_config(validated.max_body_bytes);
         let static_tools = group_by_server(catalog, servers.len());
         let static_catalog = CallerCatalog::assemble(&static_tools);
 
-        Self {
+        Box::new(Self {
             backend,
             // Discovered tools are per caller, so no intermediary may share
             // a stateless listing between callers.
@@ -460,7 +454,7 @@ impl McpBrokerFilter {
             static_catalog,
             static_tools,
             supported_versions: validated.supported_versions.clone(),
-        }
+        })
     }
 
     /// The backend chains this broker owns: the session chain, which

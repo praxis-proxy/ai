@@ -3753,14 +3753,17 @@ class TestOpenAIResponsesVLLM:
             f"filename); got input_text parts: {reentry_texts!r}"
         )
 
-    def test_hosted_web_search_enforces_allowed_domains(self, witness_tool_client):
+    @pytest.mark.parametrize("max_tool_calls", [None, 1], ids=["no-response-cap", "response-cap"])
+    def test_hosted_web_search_enforces_allowed_domains(self, witness_tool_client, max_tool_calls):
         """Native hosted search drops provider results outside ``allowed_domains`` (#1768).
 
         The Brave mock returns one result inside and one outside the allow-list.
         Only the allowed result may reach the model re-entry or the public
         ``action.sources``; the provider cannot be trusted to apply the filter.
+        Exercise dispatch with and without response-wide tool-call admission.
         """
         client, forwarded = witness_tool_client
+        tool_limit = {} if max_tool_calls is None else {"max_tool_calls": max_tool_calls}
         BraveSearchHandler.reset()
         BraveSearchHandler.extra_results = [
             {
@@ -3775,9 +3778,9 @@ class TestOpenAIResponsesVLLM:
                 input="DOMAIN-FILTER-1768",
                 tools=[{"type": "web_search", "filters": {"allowed_domains": ["example.com"]}}],
                 include=["web_search_call.action.sources"],
-                max_tool_calls=1,
                 store=False,
                 extra_headers={"x-user-brave-key": "controlled-test-only"},
+                **tool_limit,
             )
             assert response.status == "completed", (
                 "the filtered response should complete: "

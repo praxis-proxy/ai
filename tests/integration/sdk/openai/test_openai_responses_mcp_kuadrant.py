@@ -659,11 +659,21 @@ def test_item4a_invalid_bearer_rejected_at_gateway(stack, praxis, scripted_model
     _reset_backend(stack)
     before = len(_ingress_lines(stack))
     r = _responses(praxis, "userA", bad, [MCP_TOOL], stream=False)
-    # Authorino rejects the forwarded bearer and the broker reports a discovery error.
+    # Praxis forwards the tampered bearer opaquely (no short-circuit): it reaches the
+    # gateway, Authorino rejects it, and discovery fails. Surface that failure
+    # instead of treating it as a successful discovery with an empty catalog.
     assert r.status_code == 502, r.text
-    assert "trusted-mcp" in r.text and "resolve" in r.text, r.text
-    assert _ingress_since(stack, before, lambda ls: len(ls) > 0), \
-        "the bad bearer must reach the gateway (no short-circuit)"
+    j = r.json()
+    assert j["error"]["code"] == "server_error", j
+    assert j["error"]["type"] == "server_error", j
+    assert "output" not in j, j
+    bad_digest = _digest("Bearer " + bad)
+    new = _ingress_since(
+        stack, before, lambda ls: any(ln["bearer"] == bad_digest for ln in ls),
+    )
+    forwarded = [ln for ln in new if ln["bearer"] == bad_digest]
+    assert forwarded, "the bad bearer must reach the gateway (no short-circuit)"
+    assert not any(ln["method"] == "tools/call" for ln in forwarded), forwarded
     assert _backend_count(stack, "get_forecast") == 0
 
 
