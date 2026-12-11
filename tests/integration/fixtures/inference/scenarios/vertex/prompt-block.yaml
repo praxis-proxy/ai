@@ -1,0 +1,30 @@
+version: 1
+id: vertex/prompt-block
+description: Deliver the adapter's OpenAI error envelope when a finite Gemini 200 carries only a promptFeedback blockReason and no candidates.
+protocol: openai_chat_completions
+example_config: vertex/chat-completions-to-gemini.yaml
+upstream_authority: 127.0.0.1:3000
+features:
+  - vertex.gemini.response.prompt_block
+turns:
+  - name: finite-prompt-block
+    request:
+      method: POST
+      path: /v1/chat/completions
+      headers:
+        content-type:
+          - application/json
+      body:
+        kind: json
+        value:
+          model: ${MODEL}
+          messages:
+            - role: user
+              content: Hi
+    expect:
+      client_status: 500
+      client_body_kind: json
+      upstream_path: /v1/projects/my-gcp-project/locations/us-central1/publishers/google/models/synthetic-vertex-model:generateContent
+      upstream_body_kind: json
+      client_sse_events: []
+      upstream_sse_events: []

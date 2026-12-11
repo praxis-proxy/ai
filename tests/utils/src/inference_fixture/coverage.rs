@@ -1630,6 +1630,7 @@ mod tests {
                 "vertex/invalid-content",
                 "vertex/json-schema-wire-fields",
                 "vertex/no-argument-tool-call",
+                "vertex/prompt-block",
                 "vertex/thought-usage",
             ]
         );
@@ -2092,6 +2093,10 @@ mod tests {
                 (
                     &"vertex.gemini.response.cached_usage".to_owned(),
                     &vec!["vertex/cached-usage".to_owned()]
+                ),
+                (
+                    &"vertex.gemini.response.prompt_block".to_owned(),
+                    &vec!["vertex/prompt-block".to_owned()]
                 ),
                 (
                     &"vertex.gemini.response.reasoning_usage".to_owned(),

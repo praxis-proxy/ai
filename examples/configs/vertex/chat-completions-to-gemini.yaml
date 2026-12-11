@@ -30,6 +30,11 @@ listeners:
 filter_chains:
   - name: vertex-gemini
     filters:
+      # Classifies /v1/chat/completions so fatal proxy failures (for example
+      # an unreachable Vertex endpoint) are returned as OpenAI error envelopes
+      # instead of RFC 9457 problem details.
+      - filter: ai_operation
+
       - filter: openai_chat_completions_to_vertexai_gemini
         project: my-gcp-project
         region: us-central1
