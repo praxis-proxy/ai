@@ -474,9 +474,13 @@ fn mcp_stateless_tools_list_merges_paginated_discovery() {
             } else {
                 first_tool
             };
+            // MCP 2026-07-28 requires cache hints on every complete listing page:
+            // https://modelcontextprotocol.io/specification/2026-07-28/server/utilities/caching
             let mut result = json!({
                 "resultType": "complete",
                 "tools": [{"name": tool, "inputSchema": {"type": "object"}}],
+                "ttlMs": 300_000,
+                "cacheScope": "public",
             });
             if cursor.is_none() {
                 result["nextCursor"] = json!(next_cursor);
@@ -1134,12 +1138,16 @@ mod stateless_policy {
         let weather = start_body_aware_backend(|body| {
             let request: Value = serde_json::from_str(body).unwrap();
             let result = match request["method"].as_str() {
+                // MCP 2026-07-28 requires cache hints on complete listings:
+                // https://modelcontextprotocol.io/specification/2026-07-28/server/utilities/caching
                 Some("tools/list") => json!({
                     "resultType": "complete",
                     "tools": [
                         {"name": "alerts", "inputSchema": {"type": "object"}},
                         {"name": "forecast", "inputSchema": {"type": "object"}}
-                    ]
+                    ],
+                    "ttlMs": 300_000,
+                    "cacheScope": "public"
                 }),
                 Some("tools/call") => json!({
                     "resultType": "complete",
