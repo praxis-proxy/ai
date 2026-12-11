@@ -1605,6 +1605,7 @@ mod tests {
                 "vertex/fallback-response-id",
                 "vertex/invalid-content",
                 "vertex/no-argument-tool-call",
+                "vertex/prompt-block",
                 "vertex/thought-usage",
             ]
         );
@@ -2052,6 +2053,10 @@ mod tests {
                 (
                     &"vertex.gemini.response.cached_usage".to_owned(),
                     &vec!["vertex/cached-usage".to_owned()]
+                ),
+                (
+                    &"vertex.gemini.response.prompt_block".to_owned(),
+                    &vec!["vertex/prompt-block".to_owned()]
                 ),
                 (
                     &"vertex.gemini.response.reasoning_usage".to_owned(),

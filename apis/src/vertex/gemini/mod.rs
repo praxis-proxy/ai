@@ -19,7 +19,8 @@ pub(crate) mod response;
 use async_trait::async_trait;
 use bytes::Bytes;
 use praxis_filter::{
-    BodyAccess, BodyMode, FilterAction, FilterError, HttpFilter, HttpFilterContext, Rejection, parse_filter_config,
+    BodyAccess, BodyMode, ErrorResponseFormatter, ErrorResponseFormatterHandle, FilterAction, FilterError,
+    FormattedErrorResponse, HttpFilter, HttpFilterContext, Rejection, parse_filter_config,
 };
 use tracing::{debug, warn};
 
@@ -310,7 +311,17 @@ impl HttpFilter for OpenaiChatCompletionsToVertexaiGeminiFilter {
             ctx.remove_filter_state::<Exchange>();
         }
 
-        Ok(rejection.map_or(FilterAction::Continue, FilterAction::Reject))
+        match rejection {
+            // Core's error boundary keeps the classified status but takes the
+            // downstream body from an installed error formatter; without one,
+            // the client receives generic RFC 9457 problem details instead of
+            // the OpenAI envelope this filter built (#2185).
+            Some(rejection) => {
+                install_error_boundary_envelope(ctx, &rejection);
+                Ok(FilterAction::Reject(rejection))
+            },
+            None => Ok(FilterAction::Continue),
+        }
     }
 }
 
@@ -525,6 +536,11 @@ fn translate_error_body(status: http::StatusCode, body: &mut Option<Bytes>) {
 /// misleading HTTP 200 status. An HTTP 200 carrying an OpenAI error
 /// envelope confuses SDK clients that key on the status code to decide
 /// whether to raise.
+///
+/// A provider prompt block (a finite `promptFeedback` body carrying a
+/// `blockReason` with no candidates) gets the provider's block reason and
+/// message in the client-facing error text; every other failure keeps the
+/// generic translation-failure message.
 fn translate_success_body(model: &str, body: &mut Option<Bytes>) -> Option<Rejection> {
     let bytes = body.as_deref().unwrap_or_default();
 
@@ -538,7 +554,15 @@ fn translate_success_body(model: &str, body: &mut Option<Bytes>) -> Option<Rejec
             *body = Some(Bytes::from(translated));
             None
         },
-        Err(msg) => {
+        Err(response::TransformResponseError::PromptBlocked(block)) => {
+            // Metadata only: the provider message can echo user input.
+            warn!(
+                block_reason = block.reason.as_str(),
+                "Gemini blocked the prompt; passing the block to the client"
+            );
+            Some(build_prompt_block_rejection(&block))
+        },
+        Err(response::TransformResponseError::Untranslatable(msg)) => {
             warn!(error = msg.as_str(), "failed to translate Gemini response");
             Some(build_server_error_rejection(
                 "upstream response could not be translated. Ask your platform administrator to check the Vertex Gemini response or route requests to a compatible backend.",
@@ -553,6 +577,84 @@ fn build_server_error_rejection(message: &str) -> Rejection {
     Rejection::status(500)
         .with_header("content-type", "application/json")
         .with_body(Bytes::from(body))
+}
+
+/// Build the OpenAI-shaped rejection for a provider prompt block.
+///
+/// The provider reports the block in an HTTP 200 body, and the response
+/// status can no longer change in the body phase, so the client-facing
+/// status stays 500 and the envelope's `type` matches it. The message
+/// names what the client can change. Upgrading this to OpenAI's content
+/// policy error (400 / `content_policy_violation`) requires core to carry
+/// body-phase rejection statuses; tracked as follow-up to #2185.
+fn build_prompt_block_rejection(block: &response::PromptBlock) -> Rejection {
+    let message = format!(
+        "the provider's prompt safety filter blocked this request (blockReason: {}): {}. \
+         Modify the prompt so it passes the provider's safety filters, or ask your platform \
+         administrator to route requests to a backend that permits it.",
+        block.reason, block.message
+    );
+    let body = wire::build_openai_error_body(&message, "server_error", "server_error");
+    Rejection::status(500)
+        .with_header("content-type", "application/json")
+        .with_body(Bytes::from(body))
+}
+
+// -----------------------------------------------------------------------------
+// Error-Boundary Delivery
+// -----------------------------------------------------------------------------
+
+/// Error-boundary formatter that replays one pre-built rejection body.
+struct RejectionEnvelopeFormatter {
+    /// The exact body this filter's rejection carries.
+    body: Bytes,
+
+    /// Content type recorded on the rejection.
+    content_type: http::HeaderValue,
+}
+
+impl ErrorResponseFormatter for RejectionEnvelopeFormatter {
+    fn format(&self, _context: &praxis_filter::ErrorResponseContext<'_>) -> FormattedErrorResponse {
+        // `Bytes` and `HeaderValue` clones are reference bumps, not payload
+        // copies, and this formatter is invoked at most once per exchange.
+        FormattedErrorResponse::new(self.body.clone(), self.content_type.clone())
+    }
+}
+
+/// Publish a body-phase rejection's envelope as the error-boundary body.
+///
+/// Core's error boundary (`fail_to_proxy` for Pingora, the hyper reply path)
+/// delivers the classified status but replaces the body from an installed
+/// [`ErrorResponseFormatterHandle`]; with no formatter it emits RFC 9457
+/// problem details. Body-phase `Rejection`s are discarded by that boundary
+/// today, so the envelope travels through the request extension instead.
+///
+/// Inserting at rejection time — not at request head — because only this
+/// site knows the rejection's own message, and inserting the same extension
+/// key replaces any protocol-level formatter (the classifier's
+/// `OpenAiErrorFormatter`) for the rest of the exchange.
+///
+/// Migration debt: core should carry body-phase rejections through
+/// `pending_rejection` like the header phase does, letting the rejection
+/// itself deliver status and body and making this override unnecessary.
+/// Tracked with the #2185 core follow-up.
+fn install_error_boundary_envelope(ctx: &mut HttpFilterContext<'_>, rejection: &Rejection) {
+    let body = rejection.body.clone().unwrap_or_default();
+    let content_type = rejection
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+        .map_or_else(
+            || http::HeaderValue::from_static("application/json"),
+            |(_, value)| {
+                http::HeaderValue::from_str(value).unwrap_or(http::HeaderValue::from_static("application/json"))
+            },
+        );
+    ctx.extensions
+        .insert(ErrorResponseFormatterHandle::new(RejectionEnvelopeFormatter {
+            body,
+            content_type,
+        }));
 }
 
 // -----------------------------------------------------------------------------
@@ -943,6 +1045,116 @@ mod tests {
         assert_eq!(rejection.status, 500, "translation failure must produce HTTP 500");
         let body_bytes = rejection.body.unwrap_or_default();
         let parsed: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+        assert_eq!(parsed["error"]["type"], "server_error");
+        assert_eq!(
+            parsed["error"]["message"],
+            "upstream response could not be translated. Ask your platform administrator to check the Vertex Gemini response or route requests to a compatible backend."
+        );
+    }
+
+    /// A body-phase rejection from this filter must install the built envelope
+    /// as the error-boundary body: pinned core otherwise replaces it with an
+    /// RFC 9457 problem document (`fail_to_proxy::format_error_response`).
+    fn assert_error_boundary_envelope(ctx: &HttpFilterContext<'_>, rejection: &Rejection) -> serde_json::Value {
+        let handle = ctx
+            .extensions
+            .get::<ErrorResponseFormatterHandle>()
+            .unwrap_or_else(|| panic!("body-phase rejection must install an error-boundary formatter"));
+        let formatted = handle.format(&praxis_filter::ErrorResponseContext::new(
+            "proxy_error",
+            "Internal proxy error",
+            rejection.status,
+        ));
+        assert_eq!(formatted.content_type.to_str().unwrap(), "application/json");
+        let parsed: serde_json::Value = serde_json::from_slice(formatted.body.as_ref()).unwrap();
+        assert_eq!(
+            parsed,
+            serde_json::from_slice::<serde_json::Value>(rejection.body.as_deref().unwrap_or_default()).unwrap(),
+            "error-boundary body must be the rejection's envelope, not the classified proxy error"
+        );
+        parsed
+    }
+
+    #[tokio::test]
+    async fn prompt_block_rejection_delivered_as_openai_envelope() {
+        // The exact issue #2185 fixture: a finite Gemini success response whose
+        // only content is promptFeedback with a blockReason.
+        let yaml: serde_yaml::Value = serde_yaml::from_str("project: p").unwrap();
+        let filter = OpenaiChatCompletionsToVertexaiGeminiFilter::from_config(&yaml).unwrap();
+        let req = make_request(Method::POST, "/v1/chat/completions");
+        let mut ctx = filter_context(&req);
+        translated(&mut ctx, "gemini-2.0-flash", Some(ResponseTranslation::Success));
+
+        let mut body = Some(Bytes::from_static(b"{\"promptFeedback\":{\"blockReason\":\"OTHER\"}}"));
+        let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+
+        let FilterAction::Reject(rejection) = action else {
+            panic!("expected Reject, got: {action:?}");
+        };
+        assert_eq!(
+            rejection.status, 500,
+            "prompt block stays HTTP 500 until core delivers body-phase statuses"
+        );
+        let parsed = assert_error_boundary_envelope(&ctx, &rejection);
+
+        assert_eq!(parsed["error"]["type"], "server_error");
+        assert_eq!(parsed["error"]["code"], "server_error");
+        assert!(parsed["error"]["param"].is_null());
+        let message = parsed["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("blockReason: OTHER"),
+            "message must name the provider's block reason, got: {message}"
+        );
+        assert!(
+            message.contains("Modify the prompt"),
+            "message must tell the client what to change, got: {message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn prompt_block_rejection_carries_provider_message() {
+        let yaml: serde_yaml::Value = serde_yaml::from_str("project: p").unwrap();
+        let filter = OpenaiChatCompletionsToVertexaiGeminiFilter::from_config(&yaml).unwrap();
+        let req = make_request(Method::POST, "/v1/chat/completions");
+        let mut ctx = filter_context(&req);
+        translated(&mut ctx, "gemini-2.0-flash", Some(ResponseTranslation::Success));
+
+        let mut body = Some(Bytes::from_static(
+            b"{\"promptFeedback\":{\"blockReason\":\"SAFETY\",\"blockReasonMessage\":\"prompt violates policy\"}}",
+        ));
+        let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+
+        let FilterAction::Reject(rejection) = action else {
+            panic!("expected Reject, got: {action:?}");
+        };
+        let parsed = assert_error_boundary_envelope(&ctx, &rejection);
+        let message = parsed["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("prompt violates policy"),
+            "provider blockReasonMessage must reach the client, got: {message}"
+        );
+        assert!(
+            message.contains("blockReason: SAFETY"),
+            "message must name the provider's block reason, got: {message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn untranslatable_body_rejection_installs_error_boundary_formatter() {
+        let yaml: serde_yaml::Value = serde_yaml::from_str("project: p").unwrap();
+        let filter = OpenaiChatCompletionsToVertexaiGeminiFilter::from_config(&yaml).unwrap();
+        let req = make_request(Method::POST, "/v1/chat/completions");
+        let mut ctx = filter_context(&req);
+        translated(&mut ctx, "gemini-2.0-flash", Some(ResponseTranslation::Success));
+
+        let mut body = Some(Bytes::from_static(b"not json"));
+        let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+
+        let FilterAction::Reject(rejection) = action else {
+            panic!("expected Reject, got: {action:?}");
+        };
+        assert_eq!(rejection.status, 500);
+        let parsed = assert_error_boundary_envelope(&ctx, &rejection);
         assert_eq!(parsed["error"]["type"], "server_error");
         assert_eq!(
             parsed["error"]["message"],
