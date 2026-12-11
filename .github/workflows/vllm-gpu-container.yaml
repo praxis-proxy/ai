@@ -478,14 +478,22 @@ jobs:
           #
           #   :<tag>            moving pointer at the newest validated build.
           #                     What the consuming workflows resolve.
-          #   :<tag>-<sha>      immutable, so a specific build stays addressable
-          #                     after :<tag> moves -- qualification evidence and
-          #                     bisects need to name one exact image.
+          #   :<tag>-<sha>      write-once, so a specific build stays addressable
+          #                     at one digest after :<tag> moves -- qualification
+          #                     evidence and bisects need to name one exact image.
+          #                     A rerun of the same commit republishes the moving
+          #                     :tag but never overwrites the build it validated
+          #                     first.
           #   :latest           only the manifest's default image claims it, so
           #                     two models cannot race to clobber it.
           "$CONTAINER_RUNTIME" push "${IMAGE_NAME}:${TAG}"
-          "$CONTAINER_RUNTIME" tag "${IMAGE_NAME}:${TAG}" "${IMAGE_NAME}:${TAG}-${GITHUB_SHA}"
-          "$CONTAINER_RUNTIME" push "${IMAGE_NAME}:${TAG}-${GITHUB_SHA}"
+          if "$CONTAINER_RUNTIME" manifest inspect "${IMAGE_NAME}:${TAG}-${GITHUB_SHA}" > /dev/null 2>&1; then
+            echo "### Kept \`${IMAGE_NAME}:${TAG}-${GITHUB_SHA}\` (rerun: keeping the first validated build)"
+            echo
+          else
+            "$CONTAINER_RUNTIME" tag "${IMAGE_NAME}:${TAG}" "${IMAGE_NAME}:${TAG}-${GITHUB_SHA}"
+            "$CONTAINER_RUNTIME" push "${IMAGE_NAME}:${TAG}-${GITHUB_SHA}"
+          fi
           if [ "$GITHUB_EVENT_NAME" = "push" ] && [ "$PUBLISH_LATEST" = "true" ]; then
             "$CONTAINER_RUNTIME" tag "${IMAGE_NAME}:${TAG}" "${IMAGE_NAME}:latest"
             "$CONTAINER_RUNTIME" push "${IMAGE_NAME}:latest"

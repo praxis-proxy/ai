@@ -197,7 +197,7 @@ Each image publishes the same three coordinates:
 | Tag | Mutability | Purpose |
 | --- | --- | --- |
 | `:<tag>` (e.g. `:Qwen3-8B`) | moves | Newest validated build. What the consuming workflows resolve. |
-| `:<tag>-<commit sha>` | immutable | Keeps one exact build addressable after `:<tag>` moves — qualification evidence and bisects need to name a specific image. |
+| `:<tag>-<commit sha>` | immutable | Keeps one exact build addressable after `:<tag>` moves — qualification evidence and bisects need to name a specific image. Write-once: a rerun of the same commit republishes the moving `:<tag>` but never replaces it. |
 | `:latest` | moves | Push to `main` only, and only for the manifest's default (`text`) image, so two models cannot race to clobber it. |
 
 The tag is derived from the model ID with the org prefix stripped
