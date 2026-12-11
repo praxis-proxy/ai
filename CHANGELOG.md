@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Added
+
+- Add opt-in complexity-to-model policy with revision-qualified margins, permitted
+  fallback targets, residency validation and publication-bound routing (#2339).
+  Classifier and authoritative publication integration remain separate dependencies.
+
 ### Fixed
 
 - Preserve explicit prompt-cache breakpoints on function-result text when
