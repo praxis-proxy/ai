@@ -3334,8 +3334,7 @@ fn bounded_display_name(name: &str) -> String {
     while end > 0 && !name.is_char_boundary(end) {
         end -= 1;
     }
-    let mut truncated = name.to_owned();
-    truncated.truncate(end);
+    let mut truncated = name.get(..end).unwrap_or_default().to_owned();
     truncated.push('…');
     truncated
 }
