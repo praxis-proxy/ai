@@ -19,6 +19,7 @@
 //! needs the review instead, so operators set `CLAUDE_CODE_AUTO_MODE_SERVER=0`.
 
 use http::HeaderMap;
+use praxis_filter::{HttpFilterContext, IterationState};
 use serde_json::{Map, Value};
 
 // -----------------------------------------------------------------------------
@@ -63,6 +64,21 @@ pub(crate) fn beta_value(headers: &HeaderMap) -> Option<&str> {
         .flat_map(|value| value.split(','))
         .map(str::trim)
         .find(|token| token.starts_with(SAFEGUARDS_BETA_PREFIX))
+}
+
+/// The `dangerous-tool-use-*` value this request carries, including one an
+/// iterative step restores from the caller's original request.
+///
+/// Each transitioned `iterative_request_router` step starts with an empty
+/// header map, and `anthropic_messages_protocol` later restores the caller's
+/// `anthropic-beta` value from [`IterationState`], so the original headers
+/// count as well as the step's own.
+pub(crate) fn requested_beta<'a>(ctx: &'a HttpFilterContext<'_>) -> Option<&'a str> {
+    beta_value(&ctx.request.headers).or_else(|| {
+        ctx.extensions
+            .get::<IterationState>()
+            .and_then(|state| beta_value(&state.original_request.headers))
+    })
 }
 
 // -----------------------------------------------------------------------------

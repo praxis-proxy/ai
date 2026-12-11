@@ -363,8 +363,8 @@ impl HttpFilter for AnthropicMessagesToChatCompletionsFilter {
         let transformed = match serde_json::from_slice::<serde_json::Value>(bytes) {
             Ok(value) => {
                 extract_request_metadata(ctx, Some(&value));
-                if let Some(reason) = backend_capability_rejection(ctx, &value) {
-                    return Ok(transform_request_body(body, Err(reason)));
+                if let Some(rejection) = backend_capability_rejection(ctx, &value) {
+                    return Ok(SelectedUpstreamBodyOutcome::Reject(rejection));
                 }
                 match request::transform_request_degrading(value, allow) {
                     Ok(output) => {
@@ -582,23 +582,28 @@ fn apply_degraded_features_header(ctx: &mut HttpFilterContext<'_>) {
     }
 }
 
-/// Reason to refuse a request the selected Chat backend cannot serve, checked
+/// Refusal for a request the selected Chat backend cannot serve, checked
 /// before translation.
 ///
 /// Claude Code's server-side classifier review needs `safeguard_results`, which
 /// no Chat backend returns. Message images need a cluster that declares image
-/// input.
-fn backend_capability_rejection(ctx: &HttpFilterContext<'_>, value: &serde_json::Value) -> Option<String> {
-    let beta = safeguards::beta_value(&ctx.request.headers);
+/// input. The client message can echo a caller-supplied `anthropic-beta`
+/// token, so only a fixed classification is logged.
+fn backend_capability_rejection(ctx: &HttpFilterContext<'_>, value: &serde_json::Value) -> Option<Rejection> {
+    let beta = safeguards::requested_beta(ctx);
     if beta.is_some() || value.as_object().is_some_and(safeguards::body_requests_review) {
-        return Some(safeguards::rejection_message(beta));
+        debug!(
+            cluster = ctx.cluster.as_deref(),
+            "rejecting server-side classifier review for a Chat Completions backend"
+        );
+        return Some(wire::invalid_request_rejection(&safeguards::rejection_message(beta)));
     }
     if request::contains_message_image(value) && !ctx.selected_input_modality_declared(InputModality::Image) {
         debug!(
             cluster = ctx.cluster.as_deref(),
             "selected cluster does not declare image input"
         );
-        return Some(IMAGE_INPUT_REJECTION.to_owned());
+        return Some(wire::invalid_request_rejection(IMAGE_INPUT_REJECTION));
     }
     None
 }
@@ -1568,6 +1573,24 @@ mod tests {
     async fn rejects_safeguards_beta_alone() {
         let outcome = run_safeguards(PLAIN_BODY, Some("effort-2025-11-24, dangerous-tool-use-2027-01-01")).await;
         assert_safeguards_rejection(outcome, "dangerous-tool-use-2027-01-01");
+    }
+
+    #[test]
+    fn safeguards_rejection_logs_no_caller_beta_token() {
+        const MARKER_BETA: &str = "dangerous-tool-use-marker-5c1e";
+        let logs = crate::test_utils::capture_log_output(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+            let outcome = runtime.block_on(run_safeguards(PLAIN_BODY, Some(MARKER_BETA)));
+            assert_safeguards_rejection(outcome, MARKER_BETA);
+        });
+        assert!(
+            logs.contains("rejecting server-side classifier review"),
+            "rejection should log a fixed classification: {logs}"
+        );
+        assert!(
+            !logs.contains("marker-5c1e"),
+            "the caller's beta token must not be logged: {logs}"
+        );
     }
 
     #[tokio::test]

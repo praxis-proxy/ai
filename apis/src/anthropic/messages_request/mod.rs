@@ -89,13 +89,6 @@ pub(crate) const MCP_CONNECTOR_METADATA_KEY: &str = "anthropic_messages_request.
 /// backend no longer receives it and the protocol filter must not refuse it.
 pub(crate) const MCP_CONNECTOR_RESOLVED: &str = "resolved";
 
-/// Metadata key set to `"true"` when the body asks for Anthropic's
-/// server-side classifier review (a non-null `safeguards` field).
-///
-/// Read by `anthropic_messages_protocol` after upstream selection to refuse
-/// the review on backends that cannot return `safeguard_results`.
-pub(crate) const SAFEGUARDS_METADATA_KEY: &str = "anthropic_messages_request.safeguards";
-
 /// Processes an Anthropic create-message body once and publishes its facts.
 ///
 /// Structured image/audio content is published as `modality` metadata and a
@@ -168,12 +161,9 @@ impl AnthropicMessagesRequestFilter {
         debug!(model = ?classified.model, mcp_connector, safeguards, "processed anthropic create-message body");
 
         write_metadata(ctx, &classified, mcp_connector);
-        if safeguards {
-            ctx.record_ai_metadata(SAFEGUARDS_METADATA_KEY, "true");
-        }
         promote_headers(ctx, &classified, &self.config);
         promote_filter_results(ctx, &classified, mcp_connector)?;
-        insert_state(ctx, &classified, mcp_connector);
+        insert_state(ctx, &classified, mcp_connector, safeguards);
         Ok(())
     }
 
@@ -200,6 +190,7 @@ impl AnthropicMessagesRequestFilter {
 /// every request would only pay off if a consumer read it instead of parsing
 /// the forwarded bytes, and none does.
 #[derive(Clone, Debug)]
+#[expect(clippy::struct_excessive_bools, reason = "independent body facts")]
 pub struct AnthropicMessagesState {
     /// Extracted `model`, when present.
     pub model: Option<String>,
@@ -216,6 +207,15 @@ pub struct AnthropicMessagesState {
     /// Whether the body uses the Anthropic MCP connector: a non-empty
     /// `mcp_servers` or any `tools` entry of type `mcp_toolset`.
     pub uses_mcp_connector: bool,
+
+    /// Whether the body asks for Anthropic's server-side classifier review: a
+    /// non-null `safeguards` field.
+    ///
+    /// `anthropic_messages_protocol` reads it after upstream selection to
+    /// refuse the review on backends that cannot return `safeguard_results`.
+    /// Request extensions, unlike filter metadata, reach every
+    /// `iterative_request_router` step.
+    pub requests_safeguard_review: bool,
 }
 
 #[async_trait]
@@ -474,12 +474,18 @@ fn promote_filter_results(
 }
 
 /// Insert the typed facts derived from the one parse.
-fn insert_state(ctx: &mut HttpFilterContext<'_>, classified: &ClassifiedRequest, mcp_connector: bool) {
+fn insert_state(
+    ctx: &mut HttpFilterContext<'_>,
+    classified: &ClassifiedRequest,
+    mcp_connector: bool,
+    requests_safeguard_review: bool,
+) {
     ctx.extensions.insert(AnthropicMessagesState {
         model: classified.model.clone(),
         stream: classified.stream,
         max_tokens: classified.max_tokens,
         has_tools: classified.has_tools,
         uses_mcp_connector: mcp_connector,
+        requests_safeguard_review,
     });
 }

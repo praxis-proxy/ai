@@ -37,7 +37,7 @@ use tracing::debug;
 
 use self::config::{AnthropicMessagesProtocolConfig, build_config};
 use super::{
-    messages_request::{MCP_CONNECTOR_METADATA_KEY, MCP_CONNECTOR_RESOLVED, SAFEGUARDS_METADATA_KEY},
+    messages_request::{AnthropicMessagesState, MCP_CONNECTOR_METADATA_KEY, MCP_CONNECTOR_RESOLVED},
     safeguards, wire,
 };
 
@@ -89,7 +89,10 @@ const MCP_CONNECTOR_UNSUPPORTED: &str =
 /// `dangerous-tool-use-*` `anthropic-beta` value — is rejected on the same
 /// condition, with a message that names both and carries a
 /// `capability_rejected: beta_header:` token so Claude Code retries without the
-/// pair.
+/// pair. This filter reads no body: without `anthropic_messages_request`
+/// earlier in the chain, only the beta value is detected. Inside an
+/// `iterative_request_router` step, the caller's original `anthropic-beta`
+/// value counts as well as the step's own.
 ///
 /// # YAML
 ///
@@ -188,8 +191,12 @@ fn unsupported_feature_rejection(ctx: &HttpFilterContext<'_>) -> Option<Rejectio
         debug!(provider, "rejecting MCP connector for a non-Anthropic provider");
         return Some(wire::invalid_request_rejection(MCP_CONNECTOR_UNSUPPORTED));
     }
-    let beta = safeguards::beta_value(&ctx.request.headers);
-    if beta.is_some() || ctx.filter_metadata.get(SAFEGUARDS_METADATA_KEY) == Some("true") {
+    let beta = safeguards::requested_beta(ctx);
+    let body_requests_review = ctx
+        .extensions
+        .get::<AnthropicMessagesState>()
+        .is_some_and(|state| state.requests_safeguard_review);
+    if beta.is_some() || body_requests_review {
         debug!(
             provider,
             "rejecting server-side classifier review for a non-Anthropic provider"
