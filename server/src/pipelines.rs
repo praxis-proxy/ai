@@ -237,6 +237,7 @@ fn build_listener_pipelines(
             &config.clusters,
             &listener.name,
         )?;
+        validate_token_count_auto_pipeline(&entries, &listener.name)?;
         let mut pipeline = FilterPipeline::build_with_chains(
             &mut entries,
             &registry,
@@ -331,6 +332,35 @@ fn validate_endpoint_picker_response_order(
                 "listener '{listener_name}': filter '{}' rewrites response bodies and must be listed before \
                  ext_proc with endpoint_picker_protocol, so EPP observes the worker's response",
                 entry.filter_type
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+/// Validate that `token_count` with `provider: auto` can resolve a parser.
+///
+/// Auto mode reads the `AiOperationMatch` that `ai_operation` publishes, so a
+/// chain that configures auto without the classifier meters nothing while
+/// looking configured — every request is simply unclassified. Fail at startup
+/// with the remedy instead: add `ai_operation` before `token_count`, or select
+/// an explicit `provider`.
+fn validate_token_count_auto_pipeline(
+    entries: &[FilterEntry],
+    listener_name: &str,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let classifiers = filter_indices(entries, "ai_operation");
+    for counter_index in filter_indices(entries, "token_count") {
+        let Some(counter) = entries.get(counter_index) else {
+            continue;
+        };
+        if config_str(counter, "provider") != Some("auto") {
+            continue;
+        }
+        if !classifiers.iter().any(|class_index| class_index < &counter_index) {
+            return Err(format!(
+                "listener '{listener_name}': token_count with provider: auto requires an ai_operation filter earlier in the same chain; add ai_operation before token_count or set an explicit provider"
             )
             .into());
         }
@@ -472,7 +502,6 @@ fn branch_contains(
 }
 
 /// Return every index for one filter type in an expanded listener chain.
-#[cfg(feature = "token-rate-limit-filter")]
 fn filter_indices(entries: &[FilterEntry], filter_type: &str) -> Vec<usize> {
     entries
         .iter()
@@ -493,7 +522,6 @@ fn config_bool(entry: &FilterEntry, field: &str) -> bool {
 }
 
 /// Read one string from a filter's flattened configuration mapping.
-#[cfg(feature = "token-rate-limit-filter")]
 fn config_str<'a>(entry: &'a FilterEntry, field: &str) -> Option<&'a str> {
     entry
         .config
@@ -1150,6 +1178,58 @@ filter_chains:
             "inference",
         )
         .expect("a filter that binds an outbound chain and does not rewrite response bodies must be accepted");
+    }
+
+    #[test]
+    fn token_count_auto_requires_the_classifier_before_it() {
+        let valid: Vec<FilterEntry> = serde_yaml::from_str(
+            "
+- filter: ai_operation
+- filter: token_count
+  provider: auto
+",
+        )
+        .unwrap();
+        validate_token_count_auto_pipeline(&valid, "inference").unwrap();
+
+        for (yaml, expected) in [
+            (
+                "
+- filter: token_count
+  provider: auto
+",
+                "requires an ai_operation filter earlier",
+            ),
+            (
+                "
+- filter: token_count
+  provider: auto
+- filter: ai_operation
+",
+                "requires an ai_operation filter earlier",
+            ),
+        ] {
+            let entries: Vec<FilterEntry> = serde_yaml::from_str(yaml).unwrap();
+            let error = validate_token_count_auto_pipeline(&entries, "inference")
+                .expect_err("auto without a preceding classifier must fail validation");
+            assert!(
+                error.to_string().contains(expected),
+                "unexpected error for auto without a classifier: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn token_count_explicit_provider_needs_no_classifier() {
+        let entries: Vec<FilterEntry> = serde_yaml::from_str(
+            "
+- filter: token_count
+  provider: anthropic
+",
+        )
+        .unwrap();
+        validate_token_count_auto_pipeline(&entries, "inference")
+            .expect("an explicit provider resolves its parser without classification");
     }
 
     #[cfg(feature = "token-rate-limit-filter")]
