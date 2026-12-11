@@ -7,7 +7,7 @@ mod default;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-pub use default::{DefaultFileService, FileServiceConfigError};
+pub use default::{DefaultFileService, FileServiceConfigError, FileServiceLimits};
 use praxis_ai_store::{CatalogError, StateOwner};
 
 use super::{FileInfo, FileList, FilePage, FileStream, FileUploadMetadata, store::FileStoreError};
