@@ -165,7 +165,7 @@ filter_chains:
                 proxy.addr(),
                 "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
             );
-            assert_eq!(parse_status(&raw), expected, "{yaml}\n{raw}");
+            assert_eq!(parse_status(&raw), expected, "address policy case for {host}");
         } else {
             assert!(config.unwrap_err().to_string().contains("allow_private_endpoints"));
         }

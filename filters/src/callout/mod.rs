@@ -300,6 +300,10 @@ impl HttpCalloutFilter {
     /// Returns the response on success, or `None` when the callout
     /// itself failed (DNS/connect/I/O) and the caller should apply
     /// [`Self::failure_action`].
+    #[expect(
+        clippy::large_stack_frames,
+        reason = "the boxed executor future and staged request are assembled here"
+    )]
     async fn perform_callout(&self, ctx: &HttpFilterContext<'_>, body: Bytes, depth: u32) -> Option<SubResponse> {
         let request = SubRequest {
             method: http::Method::POST,
