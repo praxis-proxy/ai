@@ -1341,11 +1341,11 @@
     }
   ],
   "status_totals": {
-    "dropped": 11,
+    "dropped": 10,
     "n-a": 10,
     "passthrough": 21,
     "rejected": 20,
-    "translated": 42,
+    "translated": 43,
     "translated-lossy": 26
   }
 }
