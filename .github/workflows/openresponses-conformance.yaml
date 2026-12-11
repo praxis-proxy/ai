@@ -169,6 +169,9 @@ jobs:
       - name: Run OpenResponses conformance
         env:
           PRAXIS_AI_BIN: target/debug/praxis-ai
+          # The gateway serves the image under its manifest's served-model-name;
+          # the test's Qwen3-0.6B default only holds while that entry does.
+          VLLM_MODEL: ${{ steps.vllm_image.outputs.served-model-name }}
           VLLM_BASE_URL: http://127.0.0.1:8000
           OPENRESPONSES_SUITE_DIR: ${{ runner.temp }}/openresponses
         run: |
