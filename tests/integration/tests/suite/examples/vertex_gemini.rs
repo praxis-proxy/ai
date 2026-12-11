@@ -7,9 +7,9 @@ use std::{collections::HashMap, sync::LazyLock};
 
 use jsonschema::{Draft, Validator};
 use praxis_test_utils::{
-    Backend, Recording, free_port, http_send, json_post,
+    Backend, Recording, assert_error_is_openai_shaped, free_port, http_send, json_post,
     openapi::{component_schema_closure, parse_document},
-    parse_body, parse_status, start_capturing_backend, start_proxy,
+    parse_body, parse_status, start_capturing_backend, start_proxy, start_stateful_backend,
 };
 
 use super::load_example_config;
@@ -194,6 +194,131 @@ fn vertex_gemini_non_streaming_logprobs_are_schema_valid() {
     assert_chat_completion_response_schema(&parsed);
     assert!(parsed["choices"][0]["logprobs"].is_object());
     assert!(parsed["choices"][0]["logprobs"]["refusal"].is_null());
+}
+
+// -----------------------------------------------------------------------------
+// Prompt-block error delivery (#2185)
+// -----------------------------------------------------------------------------
+
+/// A healthy finite Gemini response body.
+const HEALTHY_BODY: &str = r#"{"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]}"#;
+
+/// The request shared by the finite prompt-block tests.
+const CHAT_REQUEST: &str = r#"{"model":"gemini-2.0-flash","messages":[{"role":"user","content":"Hello"}]}"#;
+
+#[test]
+fn vertex_gemini_prompt_block_delivers_openai_envelope() {
+    // Vertex reports a blocked prompt as a finite HTTP 200 whose only content
+    // is promptFeedback with a blockReason. The adapter rejects it with its
+    // OpenAI envelope; the proxy's error boundary must deliver that envelope —
+    // not RFC 9457 problem details — and healthy exchanges must work before
+    // and after, proving no per-exchange state leaks past the rejection.
+    let blocked = r#"{"promptFeedback":{"blockReason":"OTHER"}}"#.to_owned();
+    let backend = start_stateful_backend(vec![
+        (200, HEALTHY_BODY.to_owned()),
+        (200, blocked),
+        (200, HEALTHY_BODY.to_owned()),
+    ]);
+    let proxy_port = free_port();
+    let config = load_example_config(
+        "vertex/chat-completions-to-gemini.yaml",
+        proxy_port,
+        HashMap::from([("127.0.0.1:3000", backend.port())]),
+    );
+    let proxy = start_proxy(&config);
+
+    let raw = http_send(proxy.addr(), &json_post("/v1/chat/completions", CHAT_REQUEST));
+    assert_eq!(parse_status(&raw), 200, "control before: translation should succeed");
+
+    let raw = http_send(proxy.addr(), &json_post("/v1/chat/completions", CHAT_REQUEST));
+    let body = parse_body(&raw);
+    assert_eq!(
+        parse_status(&raw),
+        500,
+        "prompt block must surface as the adapter's 500"
+    );
+    let parsed: serde_json::Value = serde_json::from_str(&body).expect("error body should be valid JSON");
+    let error = parsed
+        .get("error")
+        .and_then(serde_json::Value::as_object)
+        .unwrap_or_else(|| panic!("error envelope expected, got: {body}"));
+    assert_eq!(error.get("type"), Some(&serde_json::json!("server_error")));
+    assert_eq!(error.get("code"), Some(&serde_json::json!("server_error")));
+    assert!(
+        error.get("param").map(serde_json::Value::is_null).unwrap_or(false),
+        "error.param must be null, got: {body}"
+    );
+    let message = error.get("message").and_then(serde_json::Value::as_str).unwrap();
+    assert!(
+        message.contains("blockReason: OTHER"),
+        "message must name the provider's block reason, got: {body}"
+    );
+    assert!(
+        message.contains("Modify the prompt"),
+        "message must tell the client what to change, got: {body}"
+    );
+    assert!(
+        parsed.get("detail").is_none(),
+        "RFC 9457 problem details must not be served: {body}"
+    );
+
+    let raw = http_send(proxy.addr(), &json_post("/v1/chat/completions", CHAT_REQUEST));
+    assert_eq!(
+        parse_status(&raw),
+        200,
+        "control after: translation should still succeed"
+    );
+
+    drop(proxy);
+}
+
+#[test]
+fn vertex_gemini_prompt_block_carries_provider_message() {
+    // The provider's blockReasonMessage must reach the client error text.
+    let blocked =
+        r#"{"promptFeedback":{"blockReason":"SAFETY","blockReasonMessage":"prompt violates policy"}}"#.to_owned();
+    let backend = start_stateful_backend(vec![(200, blocked)]);
+    let proxy_port = free_port();
+    let config = load_example_config(
+        "vertex/chat-completions-to-gemini.yaml",
+        proxy_port,
+        HashMap::from([("127.0.0.1:3000", backend.port())]),
+    );
+    let proxy = start_proxy(&config);
+
+    let raw = http_send(proxy.addr(), &json_post("/v1/chat/completions", CHAT_REQUEST));
+    let body = parse_body(&raw);
+    assert_eq!(parse_status(&raw), 500);
+    let parsed: serde_json::Value = serde_json::from_str(&body).expect("error body should be valid JSON");
+    let message = parsed["error"]["message"]
+        .as_str()
+        .unwrap_or_else(|| panic!("error message expected, got: {body}"));
+    assert!(
+        message.contains("prompt violates policy"),
+        "provider blockReasonMessage must reach the client, got: {body}"
+    );
+
+    drop(proxy);
+}
+
+#[test]
+fn vertex_gemini_unreachable_backend_keeps_the_openai_error_shape() {
+    // `ai_operation` in the example installs the OpenAI formatter, so a
+    // proxy-generated failure (nothing listens on the backend port) is
+    // OpenAI-shaped instead of falling back to RFC 9457 problem details.
+    let dead_port = free_port();
+    let proxy_port = free_port();
+    let config = load_example_config(
+        "vertex/chat-completions-to-gemini.yaml",
+        proxy_port,
+        HashMap::from([("127.0.0.1:3000", dead_port)]),
+    );
+    let proxy = start_proxy(&config);
+
+    let raw = http_send(proxy.addr(), &json_post("/v1/chat/completions", CHAT_REQUEST));
+    assert_error_is_openai_shaped(&raw);
+
+    drop(proxy);
 }
 
 // -----------------------------------------------------------------------------

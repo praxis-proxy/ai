@@ -183,6 +183,83 @@ fn mint_fallback_completion_id() -> Result<String, String> {
 // Public Entry Point
 // -----------------------------------------------------------------------------
 
+/// Why a finite Gemini success body could not translate to Chat Completions.
+#[derive(Debug)]
+pub(crate) enum TransformResponseError {
+    /// `promptFeedback` carried a `blockReason` and no candidates were
+    /// generated — Vertex's documented prompt-block shape.
+    PromptBlocked(PromptBlock),
+
+    /// Any other translation failure: invalid JSON, a malformed candidate
+    /// structure, or a Vertex error envelope inside an HTTP 200.
+    Untranslatable(String),
+}
+
+impl std::fmt::Display for TransformResponseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PromptBlocked(block) => write!(f, "prompt blocked: {}", block.message),
+            Self::Untranslatable(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl From<String> for TransformResponseError {
+    fn from(msg: String) -> Self {
+        Self::Untranslatable(msg)
+    }
+}
+
+/// A provider prompt block reported through `promptFeedback`.
+#[derive(Debug)]
+pub(crate) struct PromptBlock {
+    /// The provider's `blockReason`, for example `SAFETY` or `OTHER`.
+    pub(crate) reason: String,
+
+    /// The provider's `blockReasonMessage`, or a generic fallback.
+    pub(crate) message: String,
+}
+
+/// Detect a `promptFeedback` prompt block, the only documented body that
+/// carries a `blockReason` and no candidates.
+fn prompt_block(obj: Option<&Map<String, Value>>) -> Option<PromptBlock> {
+    let feedback = obj?.get("promptFeedback")?;
+    let reason = feedback.get("blockReason").and_then(Value::as_str)?;
+    let message = feedback
+        .get("blockReasonMessage")
+        .and_then(Value::as_str)
+        .unwrap_or("prompt blocked by content filter")
+        .to_owned();
+    Some(PromptBlock {
+        reason: reason.to_owned(),
+        message,
+    })
+}
+
+/// A Vertex error envelope's message, when the body carries one.
+fn vertex_error_message(obj: Option<&Map<String, Value>>) -> Option<&str> {
+    let error = obj?.get("error")?;
+    let message = error
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("upstream returned an error frame");
+    Some(message)
+}
+
+/// Classify a Gemini 200 body that contained no candidates.
+///
+/// Precedence mirrors the SSE frame gate ([`reject_upstream_error_frame`]): a
+/// Vertex error envelope outranks a prompt block when both are present.
+fn classify_body_without_candidates(obj: Option<&Map<String, Value>>) -> TransformResponseError {
+    if let Some(message) = vertex_error_message(obj) {
+        return TransformResponseError::Untranslatable(format!("Vertex error in response frame: {message}"));
+    }
+    prompt_block(obj).map_or_else(
+        || TransformResponseError::Untranslatable("Vertex response contained no candidates".to_owned()),
+        TransformResponseError::PromptBlocked,
+    )
+}
+
 /// Transform a Gemini `generateContent` response body into an OpenAI
 /// Chat Completions response.
 ///
@@ -192,8 +269,10 @@ fn mint_fallback_completion_id() -> Result<String, String> {
 ///
 /// # Errors
 ///
-/// Returns a human-readable error string when the body is not valid JSON.
-pub(crate) fn transform_response(body: &[u8], model: &str) -> Result<Vec<u8>, String> {
+/// Returns a typed classification when the body cannot be translated: a
+/// provider prompt block stays distinguishable from malformed or error
+/// envelopes so the client-facing rejection can name the cause.
+pub(crate) fn transform_response(body: &[u8], model: &str) -> Result<Vec<u8>, TransformResponseError> {
     let value: Value = serde_json::from_slice(body).map_err(|e| format!("invalid JSON: {e}"))?;
 
     let obj = value.as_object();
@@ -203,8 +282,7 @@ pub(crate) fn transform_response(body: &[u8], model: &str) -> Result<Vec<u8>, St
     let candidates = obj.and_then(|o| o.get("candidates")).and_then(Value::as_array);
 
     let Some(candidates) = candidates else {
-        reject_upstream_error_frame(obj)?;
-        return Err("Vertex response contained no candidates".to_owned());
+        return Err(classify_body_without_candidates(obj));
     };
 
     let choices = convert_candidates(candidates)?;
@@ -225,7 +303,7 @@ pub(crate) fn transform_response(body: &[u8], model: &str) -> Result<Vec<u8>, St
         response.insert("usage".to_owned(), convert_usage(usage));
     }
 
-    serde_json::to_vec(&response).map_err(|e| format!("serialization failed: {e}"))
+    Ok(serde_json::to_vec(&response).map_err(|e| format!("serialization failed: {e}"))?)
 }
 
 // -----------------------------------------------------------------------------
@@ -878,29 +956,15 @@ fn is_empty_duplicate_terminal(candidate: &Value) -> bool {
 /// Usage-only frames (`usageMetadata` without `candidates` or `error`) are
 /// legitimate and pass through.
 fn reject_upstream_error_frame(obj: Option<&Map<String, Value>>) -> Result<(), String> {
-    let Some(obj) = obj else {
-        return Ok(());
-    };
-
     // Vertex error: {"error":{"code":429,"message":"Quota exceeded","status":"RESOURCE_EXHAUSTED"}}
-    if let Some(error) = obj.get("error") {
-        let message = error
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("upstream returned an error frame");
+    if let Some(message) = vertex_error_message(obj) {
         return Err(format!("Vertex error in SSE frame: {message}"));
     }
 
     // Prompt blocked: {"promptFeedback":{"blockReason":"SAFETY","blockReasonMessage":"..."}}
     // Sent only in the first stream chunk when no candidates are generated.
-    if let Some(feedback) = obj.get("promptFeedback")
-        && feedback.get("blockReason").and_then(Value::as_str).is_some()
-    {
-        let message = feedback
-            .get("blockReasonMessage")
-            .and_then(Value::as_str)
-            .unwrap_or("prompt blocked by content filter");
-        return Err(format!("prompt blocked: {message}"));
+    if let Some(block) = prompt_block(obj) {
+        return Err(format!("prompt blocked: {}", block.message));
     }
 
     Ok(())
@@ -1117,7 +1181,7 @@ pub(crate) fn created_timestamp() -> u64 {
 // -----------------------------------------------------------------------------
 
 #[cfg(test)]
-#[expect(clippy::unwrap_used, clippy::indexing_slicing, reason = "tests")]
+#[expect(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic, reason = "tests")]
 mod tests {
     use super::*;
 
@@ -1679,7 +1743,7 @@ mod tests {
             );
             let err = transform_response(body.as_bytes(), "gemini-1.5-pro").unwrap_err();
             assert!(
-                err.contains("functionCall.args must be a JSON object"),
+                err.to_string().contains("functionCall.args must be a JSON object"),
                 "expected args type error for {bad_args}, got: {err}"
             );
         }
@@ -1776,21 +1840,53 @@ mod tests {
     #[test]
     fn invalid_json_fails() {
         let err = transform_response(b"not json", "gemini-1.5-pro").unwrap_err();
-        assert!(err.contains("invalid JSON"));
+        assert!(err.to_string().contains("invalid JSON"));
     }
 
     #[test]
-    fn prompt_blocked_without_candidates_returns_error() {
+    fn prompt_blocked_without_candidates_is_typed_prompt_block() {
         let body = br#"{"promptFeedback":{"blockReason":"SAFETY","blockReasonMessage":"prompt violates policy"}}"#;
-        let err = transform_response(body, "gemini-2.0-flash").unwrap_err();
-        assert!(err.contains("prompt"), "{err}");
+        match transform_response(body, "gemini-2.0-flash").unwrap_err() {
+            TransformResponseError::PromptBlocked(block) => {
+                assert_eq!(block.reason, "SAFETY");
+                assert_eq!(block.message, "prompt violates policy");
+            },
+            TransformResponseError::Untranslatable(msg) => panic!("expected PromptBlocked, got: {msg}"),
+        }
+    }
+
+    #[test]
+    fn prompt_block_without_message_falls_back_to_generic_text() {
+        // The issue #2185 fixture: blockReason only, no blockReasonMessage.
+        let body = br#"{"promptFeedback":{"blockReason":"OTHER"}}"#;
+        match transform_response(body, "gemini-2.0-flash").unwrap_err() {
+            TransformResponseError::PromptBlocked(block) => {
+                assert_eq!(block.reason, "OTHER");
+                assert!(!block.message.is_empty(), "fallback message must not be empty");
+            },
+            TransformResponseError::Untranslatable(msg) => panic!("expected PromptBlocked, got: {msg}"),
+        }
+    }
+
+    #[test]
+    fn vertex_error_outranks_prompt_block_in_classification() {
+        // A malformed body carrying both must not report a prompt block.
+        let body = br#"{"error":{"message":"Quota exceeded"},"promptFeedback":{"blockReason":"SAFETY"}}"#;
+        match transform_response(body, "gemini-2.0-flash").unwrap_err() {
+            TransformResponseError::Untranslatable(msg) => {
+                assert!(msg.contains("Quota exceeded"), "{msg}");
+            },
+            TransformResponseError::PromptBlocked(block) => {
+                panic!("expected Untranslatable, got a prompt block: {}", block.reason)
+            },
+        }
     }
 
     #[test]
     fn vertex_error_in_200_returns_error() {
         let body = br#"{"error":{"code":429,"message":"Quota exceeded","status":"RESOURCE_EXHAUSTED"}}"#;
         let err = transform_response(body, "gemini-2.0-flash").unwrap_err();
-        assert!(err.contains("Quota exceeded"), "{err}");
+        assert!(err.to_string().contains("Quota exceeded"), "{err}");
     }
 
     // -------------------------------------------------------------------------
