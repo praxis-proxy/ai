@@ -10,7 +10,7 @@ use crate::{
     json_body::MAX_JSON_BODY_BYTES,
     mcp_core::{
         classify::ApprovalFloor,
-        connector::{ConnectorConfig, ToolAdmissionConfig, validate_connectors},
+        connector::{ConnectorConfig, ToolAdmissionConfig, validate_broker_dial_mode, validate_connectors},
         execute::MIN_RETAINED_RESULT_BYTES,
     },
     openai::responses::body_limits::validate_size_limit,
@@ -84,12 +84,13 @@ pub(crate) struct McpConnectorConfig {
     #[serde(default)]
     pub authorization_assertion: Option<String>,
 
-    /// Require MCP tool entries to reference an operator-configured connector.
-    ///
-    /// When false, client-selected direct `server_url` entries remain allowed for
-    /// deployments that intentionally mix public direct servers with scoped
-    /// connector traffic.
-    #[serde(default)]
+    /// Require MCP tool entries to reference an operator-configured connector
+    /// (default: true). Set false to also accept MCP tools that name their own
+    /// `server_url`; their calls then run `outbound_chain`, which must be
+    /// configured and hold a `policy` filter with no conditions and
+    /// `failure_mode: closed`. A filter with a `broker_path`
+    /// connector keeps it true.
+    #[serde(default = "default_require_connector")]
     pub require_connector: bool,
 
     /// Trusted request headers forwarded to connector-backed MCP `initialize`
@@ -194,6 +195,11 @@ impl MinimumApproval {
     }
 }
 
+/// Default value for `require_connector`: request-named servers are rejected.
+fn default_require_connector() -> bool {
+    true
+}
+
 /// Default value for `timeout_ms`.
 fn default_call_timeout_ms() -> u64 {
     DEFAULT_CALL_TIMEOUT_MS
@@ -239,36 +245,6 @@ fn default_max_tools() -> usize {
     DEFAULT_MAX_TOOLS
 }
 
-/// Keep URL-dialed exchanges out of a chain that holds the `mcp` broker.
-///
-/// A `broker_path` connector needs an `outbound_chain` holding the broker, and
-/// every MCP exchange of the filter instance runs through that chain. A
-/// URL-dialed exchange there could reach the broker, which would answer it or
-/// add broker session headers to it. So an instance with a `broker_path`
-/// connector accepts only `broker_path` connectors and requires
-/// `require_connector`, which rejects client-selected `server_url` entries.
-fn validate_broker_dial_mode(cfg: &McpConnectorConfig) -> Result<(), FilterError> {
-    if cfg.connectors.iter().all(|connector| connector.broker_path.is_none()) {
-        return Ok(());
-    }
-    if let Some(url_connector) = cfg.connectors.iter().find(|connector| connector.broker_path.is_none()) {
-        return Err(format!(
-            "openai_mcp_connector: connector \"{}\" sets server_url while another connector sets broker_path; \
-             set broker_path on every connector or on none",
-            url_connector.id
-        )
-        .into());
-    }
-    if !cfg.require_connector {
-        return Err(
-            "openai_mcp_connector: broker_path connectors require require_connector: true, so \
-                    client-selected server_url entries never run through the broker's outbound_chain"
-                .into(),
-        );
-    }
-    Ok(())
-}
-
 /// Validate the parsed configuration.
 #[expect(
     clippy::too_many_lines,
@@ -301,7 +277,12 @@ pub(crate) fn build_config(mut cfg: McpConnectorConfig) -> Result<McpConnectorCo
         return Err("openai_mcp_connector: max_tools must be greater than 0".into());
     }
     validate_connectors("openai_mcp_connector", &cfg.connectors)?;
-    validate_broker_dial_mode(&cfg)?;
+    validate_broker_dial_mode(
+        "openai_mcp_connector",
+        &cfg.connectors,
+        !cfg.require_connector,
+        "require_connector: true",
+    )?;
     if cfg.call_timeout_ms == 0 {
         return Err("openai_mcp_connector: call_timeout_ms must be greater than 0".into());
     }

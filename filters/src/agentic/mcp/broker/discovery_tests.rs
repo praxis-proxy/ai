@@ -237,14 +237,11 @@ fn current_broker(backend: &Arc<ScriptedBackend>, yaml: &str) -> McpBrokerFilter
         validated.supported_versions.clone(),
     )
     .unwrap();
-    let discovery = validated.discovery.as_ref().map(|settings| {
-        Discovery::new(
-            settings,
-            Arc::<ScriptedBackend>::clone(backend),
-            Some(crate::isolated_subrequest_client(1)),
-        )
-    });
-    McpBrokerFilter::build(&validated, catalog, &servers, Some(sessions), discovery)
+    let discovery = validated
+        .discovery
+        .as_ref()
+        .map(|settings| Discovery::new(settings, None, Some(crate::isolated_subrequest_client(1))));
+    *McpBrokerFilter::build(&validated, catalog, &servers, Some(sessions), discovery)
 }
 
 const STATELESS_YAML: &str = r#"
@@ -260,12 +257,13 @@ fn stateless_broker(backend: &Arc<ScriptedBackend>, yaml: &str) -> McpBrokerFilt
     let cfg: McpBrokerConfig = serde_yaml::from_str(yaml).unwrap();
     let servers = cfg.servers.clone();
     let (validated, catalog) = build_config(cfg).unwrap();
+    let pages: Arc<dyn McpToolPages> = Arc::<ScriptedBackend>::clone(backend);
     let discovery = Discovery::new(
         validated.discovery.as_ref().unwrap(),
-        Arc::<ScriptedBackend>::clone(backend),
+        Some(pages),
         Some(crate::isolated_subrequest_client(1)),
     );
-    McpBrokerFilter::build(&validated, catalog, &servers, None, Some(discovery))
+    *McpBrokerFilter::build(&validated, catalog, &servers, None, Some(discovery))
 }
 
 fn request(session: Option<&str>, auth: &str) -> praxis_filter::Request {
@@ -723,6 +721,7 @@ async fn stateless_discovery_lists_without_a_session() {
     let (status, body) = json_of(&action);
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["result"]["tools"][0]["name"], "weather_radar");
+    assert!(body["result"].get("_meta").is_none(), "{body}");
     assert_eq!(
         body["result"]["cacheScope"], "private",
         "per-caller listings are private"
@@ -769,6 +768,184 @@ async fn a_stale_stateless_catalog_is_not_cacheable() {
         "served within the grace"
     );
     assert_eq!(body["result"]["ttlMs"], 0, "an aged catalog must not be reused");
+    assert_eq!(
+        body["result"]["_meta"]["io.github.praxis-proxy/discoveryFailures"],
+        json!([{"server": "weather", "reason": "timeout"}])
+    );
+}
+
+// -----------------------------------------------------------------------------
+// Discovery Outage
+// -----------------------------------------------------------------------------
+
+/// Two discovering servers and no static one.
+const DISCOVER_ONLY_YAML: &str = r#"
+backend_sessions:
+  max_sessions: 16
+servers:
+  - name: weather
+    cluster: weather-mcp
+    tool_prefix: "weather_"
+    discover: true
+  - name: maps
+    cluster: maps-mcp
+    tool_prefix: "maps_"
+    discover: true
+"#;
+
+/// The expected outage answer: `-32603` naming each failed server.
+fn assert_outage(body: &Value, servers: &Value) {
+    assert_eq!(body["error"]["code"], -32603, "{body}");
+    assert_eq!(body["error"]["message"], "tool discovery failed", "{body}");
+    assert_eq!(&body["error"]["data"]["servers"], servers, "{body}");
+    assert_eq!(body["id"], 2, "{body}");
+    assert!(body.get("result").is_none(), "an outage carries no tool list: {body}");
+}
+
+#[tokio::test]
+async fn an_outage_of_every_discovering_server_is_an_error() {
+    let backend = Arc::new(ScriptedBackend::default());
+    backend.fail("weather-mcp", McpBackendError::Timeout);
+    backend.fail("maps-mcp", McpBackendError::Rejected { status: 503 });
+    let filter = current_broker(&backend, DISCOVER_ONLY_YAML);
+    let gateway = issue(&filter).await;
+    let req = request(Some(&gateway), "Bearer alice");
+    let expected = json!([
+        {"server": "weather", "reason": "timeout"},
+        {"server": "maps", "reason": "rejected"},
+    ]);
+
+    let (action, ..) = send(&filter, &req, TOOLS_LIST).await;
+    let (status, body) = json_of(&action);
+    assert_eq!(status, 200, "the current profile answers JSON-RPC errors with 200");
+    assert_outage(&body, &expected);
+
+    let (action, ..) = send(&filter, &req, TOOLS_LIST).await;
+    let (_, body) = json_of(&action);
+    assert_outage(&body, &expected);
+    assert_eq!(
+        backend.page_requests("weather-mcp").len(),
+        1,
+        "a deferred retry still reports the outage instead of an empty list"
+    );
+}
+
+#[tokio::test]
+async fn a_partial_outage_lists_the_surviving_tools() {
+    let backend = Arc::new(ScriptedBackend::default());
+    backend.fail("weather-mcp", McpBackendError::Timeout);
+    backend.serve("maps-mcp", &["route"]);
+    let filter = current_broker(&backend, DISCOVER_ONLY_YAML);
+    let gateway = issue(&filter).await;
+
+    let req = request(Some(&gateway), "Bearer alice");
+    let expected = json!([{"server": "weather", "reason": "timeout"}]);
+
+    for _ in 0..2 {
+        let (action, ..) = send(&filter, &req, TOOLS_LIST).await;
+        let (status, body) = json_of(&action);
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["result"]["tools"][0]["name"], "maps_route");
+        assert_eq!(
+            body["result"]["_meta"]["io.github.praxis-proxy/discoveryFailures"], expected,
+            "{body}"
+        );
+    }
+    assert_eq!(backend.page_requests("weather-mcp").len(), 1);
+}
+
+#[tokio::test]
+async fn an_empty_listing_is_not_an_outage() {
+    let backend = Arc::new(ScriptedBackend::default());
+    backend.serve("weather-mcp", &[]);
+    backend.fail("maps-mcp", McpBackendError::Timeout);
+    let filter = current_broker(&backend, DISCOVER_ONLY_YAML);
+    let gateway = issue(&filter).await;
+
+    let (action, ..) = send(&filter, &request(Some(&gateway), "Bearer alice"), TOOLS_LIST).await;
+    let (_, body) = json_of(&action);
+
+    assert_eq!(body["result"]["tools"], json!([]), "{body}");
+    assert_eq!(
+        body["result"]["_meta"]["io.github.praxis-proxy/discoveryFailures"],
+        json!([{"server": "maps", "reason": "timeout"}])
+    );
+}
+
+#[tokio::test]
+async fn stateless_partial_outage_reports_the_failed_server() {
+    let backend = Arc::new(ScriptedBackend::default());
+    backend.fail("weather-mcp", McpBackendError::Transport);
+    backend.serve("maps-mcp", &["route"]);
+    let yaml = DISCOVER_ONLY_YAML.replace("backend_sessions:\n  max_sessions: 16", "protocol_profile: stateless");
+    let filter = stateless_broker(&backend, &yaml);
+
+    let (action, ..) = send(
+        &filter,
+        &stateless_request("tools/list", None),
+        &stateless_body("tools/list", ""),
+    )
+    .await;
+    let (status, body) = json_of(&action);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["result"]["tools"][0]["name"], "maps_route");
+    assert_eq!(
+        body["result"]["_meta"]["io.github.praxis-proxy/discoveryFailures"],
+        json!([{"server": "weather", "reason": "transport"}])
+    );
+}
+
+#[tokio::test]
+async fn a_static_server_keeps_an_outage_a_success() {
+    let backend = Arc::new(ScriptedBackend::default());
+    backend.fail("weather-mcp", McpBackendError::Timeout);
+    let filter = current_broker(&backend, CURRENT_YAML);
+    let gateway = issue(&filter).await;
+
+    let names = listed_names(&filter, &request(Some(&gateway), "Bearer alice")).await;
+
+    assert_eq!(names, ["cal_create_event"]);
+}
+
+#[tokio::test]
+async fn a_refused_caller_with_no_other_server_gets_an_outage() {
+    let backend = Arc::new(ScriptedBackend::default());
+    backend.serve("weather-mcp", &["radar"]);
+    let yaml = STATELESS_YAML.replace("protocol_profile: stateless\n", "backend_sessions: {}\n");
+    let filter = current_broker(&backend, &yaml);
+    let gateway = issue(&filter).await;
+    let req = request(Some(&gateway), "Bearer alice");
+    assert_eq!(listed_names(&filter, &req).await, ["weather_radar"]);
+
+    backend.fail("weather-mcp", McpBackendError::Rejected { status: 403 });
+    let (action, ..) = send(&filter, &request(Some(&gateway), "Bearer bob"), TOOLS_LIST).await;
+    let (_, body) = json_of(&action);
+
+    assert_outage(&body, &json!([{"server": "weather", "reason": "rejected"}]));
+}
+
+#[tokio::test]
+async fn a_stateless_outage_is_a_502() {
+    let backend = Arc::new(ScriptedBackend::default());
+    backend.fail("weather-mcp", McpBackendError::Transport);
+    let filter = stateless_broker(&backend, STATELESS_YAML);
+
+    let (action, ..) = send(
+        &filter,
+        &stateless_request("tools/list", None),
+        &stateless_body("tools/list", ""),
+    )
+    .await;
+    let (status, body) = json_of(&action);
+
+    assert_eq!(status, 502, "{body}");
+    assert_eq!(body["error"]["code"], -32603, "{body}");
+    assert_eq!(body["error"]["message"], "tool discovery failed", "{body}");
+    assert_eq!(
+        body["error"]["data"]["servers"],
+        json!([{"server": "weather", "reason": "transport"}]),
+        "{body}"
+    );
 }
 
 // -----------------------------------------------------------------------------

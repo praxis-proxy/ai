@@ -12,9 +12,10 @@ use crate::callout_policy::OnFailure;
 
 fn base_config() -> CompactFilterConfig {
     CompactFilterConfig {
-        allow_private_inference_url: true,
+        outbound_chain: serde_yaml::from_str("{name: compact, filters: []}").unwrap(),
         allow_pre_security_callout: true,
-        inference_url: "http://localhost:11434/v1/chat/completions".to_owned(),
+        cluster: "inference".to_owned(),
+        path: "/v1/chat/completions".to_owned(),
         default_model: "gpt-4o-mini".to_owned(),
         tiktoken_encoding: "cl100k_base".to_owned(),
         summary_prefix: None,
@@ -27,7 +28,7 @@ fn base_config() -> CompactFilterConfig {
 #[test]
 fn build_config_applies_defaults() {
     let cfg = build_config(&base_config()).unwrap();
-    assert_eq!(cfg.inference_url, "http://localhost:11434/v1/chat/completions");
+    assert_eq!(cfg.path, "/v1/chat/completions");
     assert_eq!(cfg.default_model, "gpt-4o-mini");
     assert_eq!(cfg.tiktoken_encoding, "cl100k_base");
     assert_eq!(cfg.callout.timeout_ms, 30_000);
@@ -47,43 +48,26 @@ fn build_config_rejects_missing_pre_security_ack() {
 }
 
 #[test]
-fn from_config_missing_pre_security_ack() {
-    let yaml =
-        serde_yaml::from_str::<serde_yaml::Value>("inference_url: http://localhost/v1/chat/completions").unwrap();
-    let err = CompactFilter::from_config(&yaml)
-        .err()
-        .expect("should fail without allow_pre_security_callout");
-    assert!(
-        err.to_string().contains("allow_pre_security_callout"),
-        "should mention allow_pre_security_callout: {err}"
-    );
-}
-
-#[test]
-fn from_config_accepts_pre_security_ack() {
-    let yaml = serde_yaml::from_str::<serde_yaml::Value>(
-        "allow_pre_security_callout: true\ninference_url: http://localhost/v1/chat/completions\nallow_private_inference_url: true",
-    )
-    .unwrap();
-    assert!(
-        CompactFilter::from_config(&yaml).is_ok(),
-        "explicit allow_pre_security_callout should construct"
-    );
-}
-
-#[test]
-fn build_config_rejects_empty_inference_url() {
-    let mut cfg = base_config();
-    cfg.inference_url = String::new();
-    assert!(build_config(&cfg).is_err());
-}
-
-#[test]
-fn private_inference_target_requires_explicit_opt_in() {
-    let mut cfg = base_config();
-    cfg.allow_private_inference_url = false;
-    let error = build_config(&cfg).expect_err("loopback inference target must require opt-in");
-    assert!(error.to_string().contains("localhost"), "unexpected error: {error}");
+fn rejects_invalid_cluster_config() {
+    for (fields, expected) in [
+        ("cluster: undeclared", "undeclared"),
+        ("cluster: ''", "cluster"),
+        ("path: /summary", "cluster"),
+        ("cluster: inference\ninference_url: http://localhost", "inference_url"),
+        (
+            "cluster: inference\nallow_private_inference_url: true",
+            "allow_private_inference_url",
+        ),
+        ("cluster: inference\npath: relative", "inference"),
+        ("cluster: inference\npath: /summary?x", "inference"),
+        ("cluster: inference\npath: /summary#x", "inference"),
+    ] {
+        let err = build_test_filter(fields).err().expect("invalid config");
+        assert!(
+            err.to_string().contains("openai_responses_compact") && err.to_string().contains(expected),
+            "{err}"
+        );
+    }
 }
 
 #[test]
@@ -815,16 +799,37 @@ fn conversation_text_skips_empty_compaction_summary() {
 // =============================================================================
 
 fn make_filter(on_failure: &str) -> CompactFilter {
-    let yaml = serde_yaml::from_str::<serde_yaml::Value>(&format!(
-        "allow_pre_security_callout: true\ninference_url: http://localhost/v1/chat/completions\nallow_private_inference_url: true\non_failure: {on_failure}"
+    build_test_filter(&format!("cluster: inference\non_failure: {on_failure}")).unwrap()
+}
+
+fn build_test_filter(fields: &str) -> Result<CompactFilter, FilterError> {
+    use std::sync::{Arc, Mutex};
+    let slot = Arc::new(Mutex::new(None));
+    let captured = Arc::clone(&slot);
+    let mut registry = praxis_filter::FilterRegistry::with_builtins();
+    registry.register_chain_binding(
+        "openai_responses_compact",
+        Arc::new(move |config: &serde_yaml::Value, binding: &ChainBindingContext<'_>| {
+            *captured.lock().unwrap() = Some(CompactFilter::build(config, binding, subrequest::isolated_client(1))?);
+            // The test takes the concrete filter out of the slot after binding.
+            Ok(Box::new(crate::openai::responses::RehydrateFilter))
+        }),
+    )?;
+    let fields = fields.replace('\n', "\n  ");
+    let mut entries: Vec<praxis_filter::FilterEntry> = serde_yaml::from_str(&format!(
+        "- filter: openai_responses_compact\n  allow_pre_security_callout: true\n  {fields}"
     ))
     .unwrap();
-    let cfg: CompactFilterConfig = serde_yaml::from_value(yaml).unwrap();
-    let validated = build_config(&cfg).unwrap();
-    CompactFilter {
-        client: subrequest::isolated_client(1),
-        config: validated,
-    }
+    let clusters: Vec<praxis_core::config::Cluster> =
+        serde_yaml::from_str("- name: inference\n  endpoints: [127.0.0.1:3001]").unwrap();
+    FilterPipeline::build_with_chains(
+        &mut entries,
+        &registry,
+        &std::collections::HashMap::new(),
+        &praxis_core::config::InsecureOptions::default(),
+        &clusters,
+    )?;
+    Ok(slot.lock().unwrap().take().unwrap())
 }
 
 #[tokio::test]
@@ -896,6 +901,7 @@ fn non_2xx_response_open_mode_skips_compaction() {
         status: 503,
         version: http::Version::HTTP_11,
         headers: http::HeaderMap::new(),
+        trailers: None,
         body: Bytes::from_static(b"service unavailable"),
     };
     let result = filter.handle_subrequest_result(Ok(resp));
@@ -910,6 +916,7 @@ fn non_2xx_response_closed_mode_rejects_request() {
         status: 429,
         version: http::Version::HTTP_11,
         headers: http::HeaderMap::new(),
+        trailers: None,
         body: Bytes::from_static(b"rate limited"),
     };
     let result = filter.handle_subrequest_result(Ok(resp));
@@ -1232,7 +1239,13 @@ async fn reactive_compaction_rejects_non_text_history_before_callout() {
     .into();
     state.previous_usage = Some(json!({"total_tokens": 2000}));
 
-    let Err(FilterAction::Reject(rejection)) = filter.check_and_summarize(&mut state).await else {
+    let Err(FilterAction::Reject(rejection)) = filter
+        .check_and_summarize(
+            SubrequestRuntime::new(None, false, None, std::time::Instant::now()),
+            &mut state,
+        )
+        .await
+    else {
         panic!("non-text history must fail closed before the summarization callout");
     };
     assert_eq!(rejection.status, 400, "non-text history must return HTTP 400");
@@ -1252,7 +1265,12 @@ async fn reactive_compaction_rejects_source_expansion_before_callout_even_when_f
     state.previous_usage = Some(json!({"total_tokens": 2000}));
     state.simple_budget = SimpleBudget::new(4_096, 100);
 
-    let result = filter.check_and_summarize(&mut state).await;
+    let result = filter
+        .check_and_summarize(
+            SubrequestRuntime::new(None, false, None, std::time::Instant::now()),
+            &mut state,
+        )
+        .await;
     let Err(FilterAction::Reject(rejection)) = result else {
         panic!("source expansion must fail before the callout");
     };

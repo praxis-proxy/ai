@@ -61,9 +61,6 @@
                 "mode": "explicit"
               },
               "text": {
-                "format": {
-                  "type": "text"
-                },
                 "verbosity": "high"
               }
             }

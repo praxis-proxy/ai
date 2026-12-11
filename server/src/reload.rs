@@ -363,13 +363,14 @@ fn detect_tls_toggles(old: &Config, new: &Config) {
 }
 
 /// Detect changes to listener settings the HTTP handler captures once at
-/// startup: connection limits and downstream timeouts.
+/// startup: protocol negotiation, connection limits and downstream timeouts.
 fn detect_listener_setting_changes(old: &Config, new: &Config) {
     for new_l in &new.listeners {
         let Some(old_l) = old.listeners.iter().find(|l| l.name == new_l.name) else {
             continue;
         };
         for (field, changed) in [
+            ("http1_only", old_l.http1_only != new_l.http1_only),
             ("max_connections", old_l.max_connections != new_l.max_connections),
             (
                 "downstream_keepalive_timeout_ms",
@@ -1016,6 +1017,17 @@ filter_chains:
         let new = config_with_circuit_breaker(Some(5));
         let warnings = capture_warnings(|| detect_subrequest_circuit_breaker_change(&old, &new));
         assert_eq!(warnings.len(), 1, "changed threshold should produce one warning");
+    }
+
+    #[test]
+    fn changing_http1_only_warns_in_both_directions() {
+        let default = config_with_listener_line("");
+        let http1 = config_with_listener_line("    http1_only: true\n");
+        for (old, new) in [(&default, &http1), (&http1, &default)] {
+            let warnings = capture_warnings(|| detect_listener_setting_changes(old, new));
+            assert_eq!(warnings.len(), 1);
+            assert!(warnings[0].contains("requires restart"));
+        }
     }
 
     #[test]

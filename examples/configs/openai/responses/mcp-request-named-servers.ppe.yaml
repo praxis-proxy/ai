@@ -1,0 +1,9 @@
+# Policy for mcp-request-named-servers.yaml: admit MCP servers at host
+# `localhost`, deny every other host.
+global:
+  authorization:
+    pre_invocation:
+      - cel:
+          expr: "http.host == 'localhost'"
+  pdp:
+    - kind: cel

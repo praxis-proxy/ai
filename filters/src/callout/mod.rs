@@ -21,29 +21,32 @@ mod extract;
 #[cfg(test)]
 mod tests;
 
-use std::{borrow::Cow, time::Duration};
+use std::{
+    borrow::Cow,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use config::{HttpCalloutConfig, Phase, expand_env_vars, validate_callout_url};
+use config::{HttpCalloutConfig, Phase, expand_env_vars};
 use extract::{BodyShaper, CompiledExtraction};
 use http::HeaderMap;
 use praxis_ai_apis::{
     callout_headers::{effective_body_callout_headers, effective_request_callout_headers},
     callout_policy::{OnFailure, validate_status_on_error},
-    callout_target::{AddressPolicy, validate_configured_http_target},
     http_hop::{connection_nominates_header, is_hop_by_hop},
-    subrequest,
 };
 use praxis_core::{
     circuit::CircuitBreakerConfig as CoreCircuitBreakerConfig,
     subrequest::{
-        DEPTH_HEADER, FrameworkHeaders, SubRequest, SubRequestClient, SubRequestConnector, SubRequestConnectorOptions,
-        SubResponse,
+        DEPTH_HEADER, SubRequest, SubRequestClient, SubRequestConnector, SubRequestConnectorOptions, SubResponse,
     },
 };
 use praxis_filter::{
-    BodyAccess, BodyMode, FilterAction, FilterError, HttpFilter, HttpFilterContext, Rejection, parse_filter_config,
+    BodyAccess, BodyMode, CalloutOutcome, CalloutResponse, ChainBindingContext, ClusterRef, FilterAction, FilterError,
+    FilterPipeline, FilteredSubrequestExecutor, HttpFilter, HttpFilterContext, Rejection, RequestExtensions,
+    StagedCluster, SubrequestRuntime, parse_filter_config,
 };
 use tracing::{debug, info, warn};
 
@@ -77,10 +80,12 @@ const DEFAULT_STATUS_ON_ERROR: u16 = 403;
 ///
 /// [`FilterResultSet`]: praxis_filter::FilterResultSet
 pub struct HttpCalloutFilter {
-    /// Allow the target to resolve to a private/loopback/link-local
-    /// address. When `false`, such a resolved peer is rejected at
-    /// request time (SSRF / DNS-rebinding protection).
-    allow_private_addresses: bool,
+    /// Configured destination, resolved during pipeline construction.
+    cluster: ClusterRef,
+    /// Origin-form request target within the cluster.
+    path: http::Uri,
+    /// Chain applied to each callout.
+    outbound: Arc<FilterPipeline>,
 
     /// Pre-compiled body shaper for reshaping the callout body.
     body_shaper: BodyShaper,
@@ -100,9 +105,6 @@ pub struct HttpCalloutFilter {
     /// Static headers to send with every callout.
     headers: Vec<(http::HeaderName, http::HeaderValue)>,
 
-    /// Authority from the configured URL, used as the callout `Host`.
-    target_authority: http::HeaderValue,
-
     /// Callout response headers to inject into the upstream
     /// request on success.
     inject_headers: Vec<http::HeaderName>,
@@ -121,9 +123,6 @@ pub struct HttpCalloutFilter {
 
     /// Request timeout covering DNS, connect, and I/O.
     timeout: Duration,
-
-    /// Target URL for the callout (used for logging).
-    url: String,
 }
 
 impl HttpCalloutFilter {
@@ -131,37 +130,58 @@ impl HttpCalloutFilter {
     ///
     /// # Errors
     ///
-    /// Returns [`FilterError`] if config parsing, SSRF validation,
+    /// Returns [`FilterError`] if config parsing, cluster or chain binding,
     /// env-var expansion, `JSONPath` compilation, or client
     /// construction fails.
     #[expect(
         clippy::too_many_lines,
-        reason = "construction validates the complete callout security policy in one place"
+        reason = "validates and binds all configured callout resources at construction"
     )]
-    pub fn from_config(config: &serde_yaml::Value) -> Result<Box<dyn HttpFilter>, FilterError> {
+    pub fn from_config(
+        config: &serde_yaml::Value,
+        binding: &ChainBindingContext<'_>,
+    ) -> Result<Box<dyn HttpFilter>, FilterError> {
+        if config.get("target").is_some_and(|target| target.get("url").is_some()) {
+            return Err("http_callout: target.url was removed; configure target.cluster and target.path".into());
+        }
         let cfg: HttpCalloutConfig = parse_filter_config(FILTER_NAME, config)?;
-
-        validate_callout_url(&cfg.target.url)?;
+        let cluster = binding.cluster(&cfg.target.cluster).map_err(|error| {
+            FilterError::from(format!(
+                "http_callout: target cluster '{}': {error}",
+                cfg.target.cluster
+            ))
+        })?;
+        let path = &cfg.target.path;
+        if !path.starts_with('/') || path.contains(['?', '#']) {
+            return Err(format!(
+                "http_callout: path for cluster '{}' must start with / and contain no query or fragment",
+                cluster.name()
+            )
+            .into());
+        }
+        let path = path.parse::<http::uri::PathAndQuery>().map_err(|error| {
+            FilterError::from(format!(
+                "http_callout: invalid path for cluster '{}': {error}",
+                cluster.name()
+            ))
+        })?;
+        let outbound = Arc::new(binding.bind_chain(&cfg.outbound_chain)?);
         validate_max_body_bytes(cfg.request.max_body_bytes)?;
         let status_on_error = validate_status_on_error(FILTER_NAME, cfg.status_on_error, DEFAULT_STATUS_ON_ERROR)?;
 
         let body_shaper = BodyShaper::compile(&cfg.target.body)?;
         let headers = parse_static_headers(&cfg)?;
-        let target_authority = parse_target_authority(&cfg.target.url)?;
         let forward_headers = parse_header_names(&cfg.target.forward_headers, "forward_header")?;
         warn_on_disallowed_forward_headers(&forward_headers);
         let extractions = compile_extractions(&cfg)?;
         let inject_headers = parse_header_names(&cfg.response.inject_headers, "inject_header")?;
 
-        validate_configured_http_target(
-            FILTER_NAME,
-            &cfg.target.url,
-            AddressPolicy::from_allow_private(cfg.target.allow_private_addresses),
-        )?;
         let client = build_subrequest_client(&cfg);
 
         Ok(Box::new(Self {
-            allow_private_addresses: cfg.target.allow_private_addresses,
+            cluster,
+            path: path.into(),
+            outbound,
             body_shaper,
             client,
             extractions,
@@ -173,39 +193,12 @@ impl HttpCalloutFilter {
             max_depth: cfg.max_depth.unwrap_or(1),
             phase: cfg.request.phase,
             status_on_error,
-            target_authority,
             timeout: cfg.target.timeout,
-            url: cfg.target.url,
         }))
     }
 
-    /// Build a [`SubRequest`] and [`FrameworkHeaders`] from the
-    /// current filter context.
-    #[expect(clippy::cast_possible_truncation, reason = "depth is clamped to u8::MAX before cast")]
-    fn build_request(
-        &self,
-        ctx: &HttpFilterContext<'_>,
-        body: Option<Vec<u8>>,
-        depth: u32,
-    ) -> (SubRequest, FrameworkHeaders) {
-        let headers = self.build_callout_headers(ctx);
-
-        let mut fw = FrameworkHeaders::new();
-        let next_depth = (depth + 1).min(u32::from(u8::MAX));
-        fw.set_depth(next_depth as u8);
-
-        let request = SubRequest {
-            method: http::Method::POST,
-            uri: http::Uri::default(),
-            headers,
-            body: body.map_or(Bytes::new(), Bytes::from),
-        };
-
-        (request, fw)
-    }
-
     /// Assemble the callout request headers: static configured headers,
-    /// safely-forwarded client headers, and the target-bound `Host`.
+    /// and safely forwarded client headers.
     fn build_callout_headers(&self, ctx: &HttpFilterContext<'_>) -> HeaderMap {
         let mut headers = HeaderMap::new();
         let request_headers = match self.phase {
@@ -228,9 +221,8 @@ impl HttpCalloutFilter {
             }
         }
 
-        // Host is security-sensitive: the shared executor preserves an
-        // explicitly supplied value, so bind it here to the target URL.
-        headers.insert(http::header::HOST, self.target_authority.clone());
+        // Core derives Host from the staged cluster endpoint.
+        headers.remove(http::header::HOST);
         headers
     }
 
@@ -269,20 +261,18 @@ impl HttpCalloutFilter {
     }
 
     /// Apply body shaping if configured, otherwise pass through.
-    fn shape_body(&self, body: Option<Vec<u8>>) -> Option<Vec<u8>> {
-        match body {
-            Some(raw) if !self.body_shaper.is_empty() => {
-                let result = self.body_shaper.shape(&raw);
-                if result.is_none() {
-                    warn!(
-                        url = %self.url,
-                        "body shaping failed (not valid JSON); forwarding raw body"
-                    );
-                }
-                result.or(Some(raw))
-            },
-            other => other,
+    fn shape_body(&self, body: Option<&Bytes>) -> Bytes {
+        let Some(raw) = body else {
+            return Bytes::new();
+        };
+        if !self.body_shaper.is_empty() {
+            if let Some(shaped) = self.body_shaper.shape(raw) {
+                return Bytes::from(shaped);
+            }
+            warn!(cluster = %self.cluster.name(), "body shaping failed (not valid JSON); forwarding raw body");
         }
+        // Share the downstream buffer with the independently owned subrequest.
+        raw.clone()
     }
 
     /// The action to take when the callout itself fails (DNS, connect,
@@ -297,11 +287,11 @@ impl HttpCalloutFilter {
     /// Process a completed callout response by status.
     fn handle_response(&self, response: &SubResponse, ctx: &mut HttpFilterContext<'_>) -> FilterAction {
         if !(200..300).contains(&response.status) {
-            info!(url = %self.url, status = response.status, "callout rejected request");
+            info!(cluster = %self.cluster.name(), status = response.status, "callout rejected request");
             return Self::build_rejection(response.status);
         }
 
-        info!(url = %self.url, status = response.status, "callout succeeded");
+        info!(cluster = %self.cluster.name(), status = response.status, "callout succeeded");
         self.handle_success(response, ctx)
     }
 
@@ -310,26 +300,60 @@ impl HttpCalloutFilter {
     /// Returns the response on success, or `None` when the callout
     /// itself failed (DNS/connect/I/O) and the caller should apply
     /// [`Self::failure_action`].
-    async fn perform_callout(&self, request: SubRequest, fw: &FrameworkHeaders) -> Option<SubResponse> {
-        // The callout URL is operator-configured, so it resolves through the
-        // shared DNS cache.
-        match self
-            .client
-            .execute_url(
-                &self.url,
-                request,
-                subrequest::address_policy_hook(AddressPolicy::from_allow_private(self.allow_private_addresses)),
-                subrequest::UrlResolutionPolicy::OperatorCached,
-                self.timeout,
-                self.max_body_bytes,
-                Some(fw),
-            )
-            .await
-            .map_err(subrequest::map_url_error)
-        {
-            Ok(response) => Some(response),
-            Err(e) => {
-                warn!(url = %self.url, error = %e, "callout failed");
+    #[expect(
+        clippy::large_stack_frames,
+        reason = "the boxed executor future and staged request are assembled here"
+    )]
+    async fn perform_callout(&self, ctx: &HttpFilterContext<'_>, body: Bytes, depth: u32) -> Option<SubResponse> {
+        let request = SubRequest {
+            method: http::Method::POST,
+            uri: self.path.clone(),
+            headers: self.build_callout_headers(ctx),
+            body,
+        };
+        let mut extensions = RequestExtensions::default();
+        extensions.insert(StagedCluster::new(&self.cluster));
+        extensions.insert(praxis_filter::StagedResponseMode(
+            praxis_filter::SubRequestResponseMode::Buffered,
+        ));
+        let executor = FilteredSubrequestExecutor::for_callout(
+            self.client.clone(),
+            SubrequestRuntime::from_context(ctx),
+            u8::try_from(depth).unwrap_or(u8::MAX),
+            self.max_body_bytes,
+            self.timeout,
+        );
+        let outcome = Box::pin(executor.run_classified_detailed(
+            &self.outbound,
+            &request,
+            extensions,
+            Instant::now().checked_add(self.timeout)?,
+        ))
+        .await;
+        self.buffered_response(outcome)
+    }
+
+    /// Keep a completed HTTP result distinct from a synthetic transport response.
+    fn buffered_response(&self, outcome: Result<praxis_filter::ClassifiedCallout, FilterError>) -> Option<SubResponse> {
+        match outcome {
+            Ok(praxis_filter::ClassifiedCallout {
+                outcome: CalloutOutcome::Response(CalloutResponse::Buffered(response)),
+                transport_failure: None,
+                ..
+            }) => Some(response),
+            Ok(praxis_filter::ClassifiedCallout {
+                transport_failure: Some(failure),
+                ..
+            }) => {
+                warn!(cluster = %self.cluster.name(), ?failure, "callout transport failed");
+                None
+            },
+            Ok(_) => {
+                warn!(cluster = %self.cluster.name(), max_bytes = self.max_body_bytes, "callout did not return a bounded buffered response");
+                None
+            },
+            Err(_) => {
+                warn!(cluster = %self.cluster.name(), "outbound chain failed");
                 None
             },
         }
@@ -339,22 +363,20 @@ impl HttpCalloutFilter {
     async fn execute_callout(
         &self,
         ctx: &mut HttpFilterContext<'_>,
-        body: Option<Vec<u8>>,
+        body: Option<&Bytes>,
     ) -> Result<FilterAction, FilterError> {
         let depth = request_depth(ctx);
         if depth >= self.max_depth {
-            info!(url = %self.url, depth, max_depth = self.max_depth, "callout depth exceeded");
+            info!(cluster = %self.cluster.name(), depth, max_depth = self.max_depth, "callout depth exceeded");
             return Ok(Self::build_rejection(self.status_on_error));
         }
 
-        let body_len = body.as_ref().map_or(0, Vec::len);
+        let body_len = body.map_or(0, Bytes::len);
         let callout_body = self.shape_body(body);
 
-        debug!(url = %self.url, body_bytes = body_len, "executing callout");
+        debug!(cluster = %self.cluster.name(), body_bytes = body_len, "executing callout");
 
-        let (request, fw) = self.build_request(ctx, callout_body, depth);
-
-        let action = match Box::pin(self.perform_callout(request, &fw)).await {
+        let action = match Box::pin(self.perform_callout(ctx, callout_body, depth)).await {
             Some(response) => self.handle_response(&response, ctx),
             None => self.failure_action(),
         };
@@ -404,18 +426,6 @@ fn parse_static_headers(cfg: &HttpCalloutConfig) -> Result<Vec<(http::HeaderName
             Ok((name, value))
         })
         .collect()
-}
-
-/// Extract the authority that must be used for the outbound `Host` header.
-fn parse_target_authority(url: &str) -> Result<http::HeaderValue, FilterError> {
-    let uri: http::Uri = url
-        .parse()
-        .map_err(|e| -> FilterError { format!("http_callout: invalid target URL '{url}': {e}").into() })?;
-    let authority = uri
-        .authority()
-        .ok_or_else(|| FilterError::from(format!("http_callout: target URL has no authority: {url}")))?;
-    http::HeaderValue::from_str(authority.as_str())
-        .map_err(|e| format!("http_callout: invalid target authority '{}': {e}", authority.as_str()).into())
 }
 
 /// Parse a list of header name strings.
@@ -498,6 +508,20 @@ impl HttpFilter for HttpCalloutFilter {
         "http_callout"
     }
 
+    fn visit_nested_pipelines(&mut self, visitor: &mut dyn FnMut(&mut FilterPipeline)) {
+        if let Some(pipeline) = Arc::get_mut(&mut self.outbound) {
+            visitor(pipeline);
+        }
+    }
+
+    fn referenced_files(&self) -> Vec<std::path::PathBuf> {
+        self.outbound.referenced_files()
+    }
+
+    fn apply_insecure_options(&self, options: &praxis_core::config::InsecureOptions) {
+        self.outbound.apply_insecure_options(options);
+    }
+
     fn request_body_access(&self) -> BodyAccess {
         match self.phase {
             Phase::RequestBody => BodyAccess::ReadOnly(praxis_filter::BodyRequirement::Optional),
@@ -536,7 +560,6 @@ impl HttpFilter for HttpCalloutFilter {
             return Ok(FilterAction::Continue);
         }
 
-        let body_bytes = body.as_ref().map(|b| b.to_vec());
-        Box::pin(self.execute_callout(ctx, body_bytes)).await
+        Box::pin(self.execute_callout(ctx, body.as_ref())).await
     }
 }

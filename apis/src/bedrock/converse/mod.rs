@@ -136,6 +136,10 @@ struct BedrockStreamingState {
 /// Translates OpenAI Chat Completions requests to AWS Bedrock Converse
 /// format and translates responses back.
 ///
+/// Per-message Chat Completions fields that Converse cannot represent are
+/// rejected with HTTP 400 unless `allow_lossy_features` includes
+/// `message_metadata`.
+///
 /// # YAML
 ///
 /// ```yaml
@@ -147,6 +151,7 @@ struct BedrockStreamingState {
 /// ```yaml
 /// filter: openai_chat_completions_to_bedrock_converse
 /// max_body_bytes: 4194304
+/// allow_lossy_features: [message_metadata]
 /// ```
 pub struct OpenaiChatCompletionsToBedrockConverseFilter {
     /// Parsed and validated configuration.
@@ -258,7 +263,7 @@ impl HttpFilter for OpenaiChatCompletionsToBedrockConverseFilter {
             _ => return Ok(invalid_request_action("request body is empty")),
         };
 
-        let result = match transform_request(bytes) {
+        let result = match transform_request(bytes, &self.config.allow_lossy_features) {
             Ok(result) => result,
             Err(error) => return Ok(invalid_request_action(&error)),
         };
@@ -785,6 +790,60 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("`n` is not supported by the Bedrock Converse translator. Omit it from the request.")
+        );
+    }
+
+    #[tokio::test]
+    async fn unsupported_message_field_returns_openai_400_by_default() {
+        let filter = make_filter("{}");
+        let req = make_request(Method::POST, "/v1/chat/completions");
+        let mut ctx = filter_context(&req);
+        let mut body = Some(Bytes::from_static(
+            br#"{"model":"amazon.nova-lite-v1:0","messages":[{"role":"user","content":"hi","name":"alice"}]}"#,
+        ));
+
+        let action = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap();
+        let FilterAction::Reject(rejection) = action else {
+            panic!("unsupported per-message metadata must be rejected by default");
+        };
+        assert_eq!(rejection.status, 400);
+        assert!(
+            ctx.rewritten_path.is_none(),
+            "a rejected request must not set an upstream path"
+        );
+        let error: Value = serde_json::from_slice(rejection.body.as_deref().unwrap()).unwrap();
+        assert!(
+            error["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("ask your administrator to enable lossy translation for message metadata")
+        );
+    }
+
+    #[tokio::test]
+    async fn message_metadata_opt_in_translates_without_rejecting() {
+        let filter = make_filter("allow_lossy_features: [message_metadata]");
+        let req = make_request(Method::POST, "/v1/chat/completions");
+        let mut ctx = filter_context(&req);
+        let mut body = Some(Bytes::from_static(
+            br#"{"model":"amazon.nova-lite-v1:0","messages":[{"role":"user","content":"hi","name":"alice"}]}"#,
+        ));
+
+        filter.on_request_body(&mut ctx, &mut body, true).await.unwrap();
+
+        assert_eq!(
+            ctx.rewritten_path.as_deref(),
+            Some("/model/amazon.nova-lite-v1:0/converse"),
+            "the opted-in request must be translated, not rejected"
+        );
+        let translated: Value = serde_json::from_slice(body.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            translated["messages"][0]["content"][0]["text"], "hi",
+            "the visible content must survive"
+        );
+        assert!(
+            !translated.to_string().contains("alice"),
+            "the opted-in metadata must be discarded"
         );
     }
 

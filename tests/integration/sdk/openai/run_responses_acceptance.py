@@ -48,7 +48,7 @@ def configure_gateway(profile: str, upstream_url: str, model: str, port: int, di
 
     def patch(value):
         if isinstance(value, dict):
-            if "endpoints" in value:
+            if "endpoints" in value or value.get("name") == "chat-backend":
                 value["endpoints"] = [upstream.netloc]
                 # A URL without a port still needs an explicit socket port.
                 if upstream.port is None:
@@ -57,8 +57,7 @@ def configure_gateway(profile: str, upstream_url: str, model: str, port: int, di
                 value["http"] = {"authority": upstream.netloc}
                 if upstream.scheme == "https":
                     value["tls"] = {"sni": upstream.hostname}
-            if "inference_url" in value:
-                value["inference_url"] = f"{upstream.scheme}://{upstream.netloc}/v1/chat/completions"
+            if value.get("filter") == "openai_responses_compact":
                 value["default_model"] = model
             if "database_url" in value:
                 value["database_url"] = f"sqlite://{directory}/responses.db?mode=rwc"

@@ -13,6 +13,8 @@ features:
   - bedrock.converse.request.invalid_types
   - bedrock.converse.request.invalid_content
   - bedrock.converse.streaming.malformed_event
+  - bedrock.converse.request.unsupported_message_fields
+  - bedrock.converse.request.non_function_tool_call_type
 turns:
   - name: initial
     request:
@@ -171,5 +173,56 @@ turns:
       client_body_kind: sse
       upstream_path: /model/synthetic-bedrock-model/converse-stream
       upstream_body_kind: json
+      client_sse_events: []
+      upstream_sse_events: []
+  - name: unsupported-message-field
+    request:
+      method: POST
+      path: /v1/chat/completions
+      headers:
+        content-type:
+          - application/json
+      body:
+        kind: json
+        value:
+          model: ${MODEL}
+          messages:
+            - role: user
+              content: Hello
+              name: alice
+    expect:
+      client_status: 400
+      client_body_kind: json
+      upstream_path: ""
+      upstream_body_kind: empty
+      client_sse_events: []
+      upstream_sse_events: []
+  - name: non-function-tool-call-type
+    request:
+      method: POST
+      path: /v1/chat/completions
+      headers:
+        content-type:
+          - application/json
+      body:
+        kind: json
+        value:
+          model: ${MODEL}
+          messages:
+            - role: user
+              content: Find a hotel.
+            - role: assistant
+              content: null
+              tool_calls:
+                - id: t1
+                  type: custom
+                  function:
+                    name: lookup
+                    arguments: "{}"
+    expect:
+      client_status: 400
+      client_body_kind: json
+      upstream_path: ""
+      upstream_body_kind: empty
       client_sse_events: []
       upstream_sse_events: []
