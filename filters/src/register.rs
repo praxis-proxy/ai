@@ -315,22 +315,16 @@ fn register_token_filters(registry: &mut FilterRegistry) {
 /// sub-request client when one is available.
 #[expect(clippy::panic, reason = "duplicate filter registration is a fatal configuration bug")]
 fn register_external_metering(registry: &mut FilterRegistry, subrequest_client: Option<&SubRequestClient>) {
-    if let Some(client) = subrequest_client {
-        let client = client.clone();
-        registry
-            .register(
-                "external_metering",
-                praxis_filter::FilterFactory::Http(std::sync::Arc::new(move |config| {
-                    ExternalMeteringFilter::from_config_with_client(config, client.clone())
-                })),
-            )
-            .unwrap_or_else(|_| panic!("duplicate filter name: 'external_metering'"));
-    } else {
-        praxis_filter::register_filters!(
-            @register registry,
-            http "external_metering" => ExternalMeteringFilter::from_config
-        );
-    }
+    let shared = subrequest_client.cloned();
+    registry
+        .register_chain_binding(
+            "external_metering",
+            std::sync::Arc::new(move |config: &serde_yaml::Value, binding: &ChainBindingContext<'_>| {
+                let client = shared.clone().unwrap_or_else(|| crate::isolated_subrequest_client(4));
+                ExternalMeteringFilter::from_config_with_binding(config, binding, client)
+            }),
+        )
+        .unwrap_or_else(|_| panic!("duplicate filter name: 'external_metering'"));
 }
 
 /// Register intelligent routing filters.
