@@ -52,7 +52,10 @@ use praxis_test_utils::{
 use praxis_test_utils::{McpMockConfig, McpToolFixture, start_mcp_mock_server_with_config};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-use super::harness::{CODEX_PINNED_VERSION, CodexCompactionWorkspace, TempWorkspace, child_path};
+use super::{
+    harness::{CODEX_PINNED_VERSION, CodexCompactionWorkspace, TempWorkspace, child_path},
+    live_vllm::acceptance_filter_chain,
+};
 
 // -----------------------------------------------------------------------------
 // Constants
@@ -1287,29 +1290,6 @@ fn allows_compaction_xfail(model: &str, candidate: bool) -> bool {
 fn print_acceptance_filter_chain(config: &praxis_core::config::Config) {
     let json = serde_json::to_string(&acceptance_filter_chain(config)).expect("filter names must serialize");
     eprintln!("Codex acceptance filter chain: {json}");
-}
-
-fn acceptance_filter_chain(config: &praxis_core::config::Config) -> Vec<&str> {
-    let [chain] = config.filter_chains.as_slice() else {
-        panic!("Codex acceptance should use a single chain");
-    };
-    let mut filter_names = Vec::new();
-    for filter in &chain.filters {
-        filter_names.push(filter.filter_type.as_str());
-        if filter.filter_type == "iterative_request_router" {
-            let steps = filter.config["steps"].as_sequence().expect("router must define steps");
-            let [step] = steps.as_slice() else {
-                panic!("Codex acceptance should use a single inference step");
-            };
-            let inference = step["filters"].as_sequence().expect("inference must define filters");
-            filter_names.extend(
-                inference
-                    .iter()
-                    .map(|filter| filter["filter"].as_str().expect("inference filter must have a name")),
-            );
-        }
-    }
-    filter_names
 }
 
 /// Keep the live backend credential ephemeral rather than coupled to the example fixture.

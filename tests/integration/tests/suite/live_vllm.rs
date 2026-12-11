@@ -244,6 +244,46 @@ pub(crate) fn assert_not_timed_out(output: &CapturedChildOutput, client: &str, s
     );
 }
 
+// -----------------------------------------------------------------------------
+// Qualification evidence
+// -----------------------------------------------------------------------------
+
+/// List the config's filter names in execution order, descending into the
+/// filters of each router's single inference step. Never serialize filter
+/// options: they carry live credentials.
+///
+/// The pinned-client acceptance examples all use one filter chain and one
+/// inference step per router. A second chain or step means the example drifted,
+/// so fail loudly rather than record a flattened order that spans both.
+pub(crate) fn acceptance_filter_chain(config: &Config) -> Vec<String> {
+    let [chain] = config.filter_chains.as_slice() else {
+        panic!("acceptance config should use a single filter chain");
+    };
+    let mut filter_names = Vec::new();
+    for filter in &chain.filters {
+        filter_names.push(filter.filter_type.clone());
+        let Some(steps_value) = filter.config.get("steps") else {
+            continue;
+        };
+        let steps = steps_value.as_sequence().expect("router steps must be a sequence");
+        let [step] = steps.as_slice() else {
+            panic!("acceptance config should use a single inference step");
+        };
+        let inference = step
+            .get("filters")
+            .and_then(|filters| filters.as_sequence())
+            .expect("inference step must define filters");
+        filter_names.extend(inference.iter().map(|filter| {
+            filter
+                .get("filter")
+                .and_then(|name| name.as_str())
+                .expect("inference filter must have a name")
+                .to_owned()
+        }));
+    }
+    filter_names
+}
+
 #[cfg(test)]
 mod tests {
     use super::{authority_of, env_is_truthy, non_empty_env, replace_once};
