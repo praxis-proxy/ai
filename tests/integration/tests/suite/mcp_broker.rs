@@ -852,6 +852,264 @@ fn mcp_current_initialize_still_returns_session_header() {
     );
 }
 
+#[cfg(feature = "policy-engine")]
+mod stateless_policy {
+    //! Stateless broker tests with policy checks before upstream routing.
+
+    use std::{fmt::Write as _, fs, path::Path};
+
+    use openssl::sha::sha256;
+    use praxis_test_utils::{StatefulCapturingGuard, parse_header, start_body_aware_backend};
+    use serde_json::{Value, json};
+
+    use super::{
+        Config, free_port, http_send, parse_body, parse_status, start_proxy, stateless_post_with_headers,
+        stateless_rpc_body,
+    };
+
+    /// Prefix of the two local fixture credentials.
+    const KEY_PREFIX: &str = "mcp-test-";
+
+    #[test]
+    fn elicitation_retry_checks_policy_and_reaches_the_same_server() {
+        const TOOL: &str = "weather_get_weather";
+
+        // MCP 2026-07-28, Multi Round-Trip Requests, Basic Workflow:
+        // https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/mrtr#basic-workflow
+        let input_required = json!({
+            "resultType": "input_required",
+            "inputRequests": {
+                "city": {
+                    "method": "elicitation/create",
+                    "params": {
+                        "mode": "form",
+                        "message": "Which city?",
+                        "requestedSchema": {
+                            "type": "object",
+                            "properties": {"name": {"type": "string"}},
+                            "required": ["name"]
+                        }
+                    }
+                }
+            },
+            "requestState": "weather-round-1"
+        });
+        let complete = json!({
+            "resultType": "complete",
+            "content": [{"type": "text", "text": "Dublin: cloudy"}]
+        });
+        let weather = start_elicitation_backend(input_required.clone(), complete.clone());
+        let calendar = start_body_aware_backend(|_| (500, r#"{"error":"unexpected calendar call"}"#.to_owned()));
+
+        let dir = tempfile::tempdir().unwrap();
+        write_policy(
+            dir.path(),
+            r#"routes:
+  - tool: weather_get_weather
+    authorization:
+      pre_invocation:
+        - "require(subject.id == 'alice')"
+"#,
+        );
+        let config = stateless_policy_config(
+            free_port(),
+            &dir.path().join("policy.yaml"),
+            weather.port(),
+            calendar.port(),
+        );
+        let proxy = start_proxy(&config);
+        let call = |caller, body: &Value| {
+            let request = policy_post("localhost", caller, &body.to_string(), "tools/call", Some(TOOL));
+            http_send(proxy.addr(), &request)
+        };
+        let mut request: Value = serde_json::from_str(&stateless_rpc_body(1, "tools/call", None)).unwrap();
+        request["params"]["name"] = json!(TOOL);
+        request["params"]["arguments"] = json!({});
+        request["params"]["_meta"]["io.modelcontextprotocol/clientCapabilities"] = json!({"elicitation": {"form": {}}});
+
+        let first = call("alice", &request);
+        assert_eq!(parse_status(&first), 200, "initial call: {first}");
+        assert_eq!(parse_header(&first, "Mcp-Session-Id"), None);
+        let first: Value = serde_json::from_str(&parse_body(&first)).unwrap();
+        assert_eq!(first["id"], request["id"]);
+        assert_eq!(first["result"], input_required);
+        assert_eq!(tool_calls(&weather).len(), 1, "only the initial call reached weather");
+
+        request["params"]["inputResponses"] = json!({"city": {"action": "accept", "content": {"name": "Dublin"}}});
+        request["params"]["requestState"] = first["result"]["requestState"].clone();
+        request["id"] = json!(2);
+        let denied = call("bob", &request);
+        assert_eq!(parse_status(&denied), 200, "policy denial: {denied}");
+        let denied: Value = serde_json::from_str(&parse_body(&denied)).unwrap();
+        assert_eq!(
+            denied["error"]["code"], -32001,
+            "policy should deny Bob's retry: {denied}"
+        );
+        assert_eq!(denied["id"], request["id"]);
+        assert_eq!(tool_calls(&weather).len(), 1, "Bob's retry must not reach weather");
+
+        request["id"] = json!(3);
+        let reply = call("alice", &request);
+        assert_eq!(parse_status(&reply), 200, "authorized retry: {reply}");
+        let reply: Value = serde_json::from_str(&parse_body(&reply)).unwrap();
+        assert_eq!(reply["id"], request["id"]);
+        assert_eq!(reply["result"], complete);
+
+        let calls = tool_calls(&weather);
+        assert_eq!(
+            calls.len(),
+            2,
+            "weather should receive the initial call and Alice's retry"
+        );
+        assert_eq!(calls[0]["params"]["name"], "get_weather");
+        assert_eq!(calls[1]["params"]["name"], "get_weather");
+        assert_eq!(
+            calls[1]["params"]["inputResponses"],
+            request["params"]["inputResponses"]
+        );
+        assert_eq!(calls[1]["params"]["requestState"], request["params"]["requestState"]);
+        assert!(
+            tool_calls(&calendar).is_empty(),
+            "calendar should receive no tool calls"
+        );
+    }
+
+    /// Answer with the final result once the client supplies the city and echoes the state.
+    fn start_elicitation_backend(input_required: Value, complete: Value) -> StatefulCapturingGuard {
+        start_body_aware_backend(move |body| {
+            let call: Value = serde_json::from_str(body).unwrap();
+            let params = &call["params"];
+            let response = &params["inputResponses"]["city"];
+            let result = if response["action"] == "accept"
+                && response["content"]["name"] == "Dublin"
+                && params["requestState"] == input_required["requestState"]
+            {
+                &complete
+            } else {
+                &input_required
+            };
+            (
+                200,
+                json!({"jsonrpc": "2.0", "id": call["id"], "result": result}).to_string(),
+            )
+        })
+    }
+
+    /// Read the recorded MCP tool calls in arrival order.
+    fn tool_calls(backend: &StatefulCapturingGuard) -> Vec<Value> {
+        backend
+            .requests()
+            .into_iter()
+            .filter(|request| request.method == "POST")
+            .map(|request| serde_json::from_str::<Value>(&request.body).unwrap())
+            .filter(|request| request["method"] == "tools/call")
+            .collect()
+    }
+
+    /// Set up both fixture identities and install the test's per-tool routes.
+    fn write_policy(dir: &Path, routes: &str) {
+        let mut keys = String::from("keys:\n");
+        for caller in ["alice", "bob"] {
+            keys.push_str("  - hash: sha256:");
+            for byte in sha256(format!("{KEY_PREFIX}{caller}").as_bytes()) {
+                write!(keys, "{byte:02x}").unwrap();
+            }
+            writeln!(keys, "\n    user: {caller}").unwrap();
+        }
+        let keys_path = dir.join("keys.yaml");
+        fs::write(&keys_path, keys).unwrap();
+        let policy = format!(
+            r#"plugins:
+  - name: test-api-keys
+    kind: identity/api-key
+    hooks: [identity.resolve]
+    on_error: fail
+    config:
+      credential:
+        kind: header
+        name: Authorization
+      prefix: "Bearer {KEY_PREFIX}"
+      provider:
+        kind: file
+        path: "{keys_path}"
+        index: sha256
+      record_map:
+        subject:
+          id: user
+global:
+  authentication: [test-api-keys]
+{routes}"#,
+            keys_path = keys_path.display(),
+        );
+        fs::write(dir.join("policy.yaml"), policy).unwrap();
+    }
+
+    /// Put the classifier and read-only policy in front of the stateless broker.
+    fn stateless_policy_config(proxy_port: u16, policy_path: &Path, weather_port: u16, calendar_port: u16) -> Config {
+        let yaml = format!(
+            r#"
+listeners:
+  - name: default
+    address: "127.0.0.1:{proxy_port}"
+    filter_chains: [main]
+clusters:
+  - name: weather-mcp
+    endpoints: ["127.0.0.1:{weather_port}"]
+  - name: calendar-mcp
+    endpoints: ["127.0.0.1:{calendar_port}"]
+filter_chains:
+  - name: main
+    filters:
+      - filter: mcp
+        name: mcp-classify
+        conditions:
+          - when:
+              methods: ["POST"]
+      - filter: policy
+        config_path: "{policy_path}"
+        body_access: read_only
+      - filter: mcp
+        name: mcp-broker
+        path: /mcp
+        protocol_profile: stateless
+        servers:
+          - name: weather
+            cluster: weather-mcp
+            path: /mcp
+            tool_prefix: "weather_"
+            tools:
+              - name: get_weather
+                description: Get current weather
+          - name: calendar
+            cluster: calendar-mcp
+            path: /mcp
+            tool_prefix: "cal_"
+            tools:
+              - name: create_event
+                description: Create a calendar event
+      - filter: load_balancer
+        clusters:
+          - name: weather-mcp
+          - name: calendar-mcp
+insecure_options:
+  allow_private_endpoints: true
+"#,
+            policy_path = policy_path.display(),
+        );
+        Config::from_yaml(&yaml).unwrap()
+    }
+
+    /// Build a stateless MCP POST for a fixture caller and virtual host.
+    fn policy_post(host: &str, caller: &str, body: &str, method: &str, tool: Option<&str>) -> String {
+        let headers = format!(
+            "Host: {host}\r\n\
+             Authorization: Bearer {KEY_PREFIX}{caller}\r\n\
+             Accept: application/json, text/event-stream\r\n"
+        );
+        stateless_post_with_headers("/mcp", body, method, tool, &headers)
+    }
+}
+
 // -----------------------------------------------------------------------------
 // Test Utilities
 // -----------------------------------------------------------------------------
@@ -892,9 +1150,20 @@ fn json_post(path: &str, body: &str) -> String {
 }
 
 fn stateless_post(path: &str, body: &str, method: &str, mcp_name: Option<&str>) -> String {
+    stateless_post_with_headers(path, body, method, mcp_name, "Host: localhost\r\n")
+}
+
+/// Build a stateless MCP POST with the caller's HTTP headers.
+fn stateless_post_with_headers(
+    path: &str,
+    body: &str,
+    method: &str,
+    mcp_name: Option<&str>,
+    request_headers: &str,
+) -> String {
     let mut headers = format!(
         "POST {path} HTTP/1.1\r\n\
-         Host: localhost\r\n\
+         {request_headers}\
          Content-Type: application/json\r\n\
          Content-Length: {}\r\n\
          MCP-Protocol-Version: 2026-07-28\r\n\
