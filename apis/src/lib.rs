@@ -43,9 +43,9 @@ pub(crate) mod mcp_core;
 #[cfg(feature = "mcp-client")]
 pub mod mcp_session {
     pub use crate::mcp_client::{
-        MAX_LISTING_RESPONSE_BYTES, MAX_PAGES, McpExchangeStage, McpInitializeError, McpListingError, McpListingLimits,
-        McpListingScope, McpSessionCallout, McpSessionClient, McpSessionError, McpSessionInit, McpStreamingRequested,
-        McpToolPage, paginate_tools,
+        DISCOVERY_FAILURES_META_KEY, MAX_LISTING_RESPONSE_BYTES, MAX_PAGES, McpExchangeStage, McpInitializeError,
+        McpListingError, McpListingLimits, McpListingScope, McpSessionCallout, McpSessionClient, McpSessionError,
+        McpSessionInit, McpStreamingRequested, McpToolPage, paginate_tools,
     };
 }
 pub mod model_field;
@@ -149,41 +149,153 @@ pub(crate) mod test_utils {
     /// Run `f` and return every tracing event it emits on this thread, at
     /// every level, rendered as `name=value` fields.
     ///
-    /// Installs a thread-local subscriber, so parallel tests sharing the
-    /// process-wide subscriber are unaffected. Use it to assert that request
-    /// or response content never reaches logs.
+    /// Tracing caches callsite interest process-wide, so a scoped subscriber
+    /// can race another test and leave a callsite disabled for the rest of the
+    /// run. One always-interested layer owns the test subscriber and routes
+    /// events through thread-local state instead. Use this to assert that
+    /// request or response content never reaches logs.
     pub(crate) fn capture_log_output<F: FnOnce()>(f: F) -> String {
-        use std::{
-            fmt::Write as _,
-            sync::{Arc, Mutex},
-        };
+        capture_events(f)
+            .into_iter()
+            .map(|event| event.rendered)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
 
+    /// One tracing event captured for the current test thread.
+    pub(crate) struct CapturedEvent {
+        /// Event level.
+        pub(crate) level: tracing::Level,
+        /// All fields rendered as `name=value`, prefixed by the level.
+        pub(crate) rendered: String,
+        /// String-typed fields keyed by name, unquoted. Non-string fields keep
+        /// their `Debug` rendering.
+        pub(crate) fields: std::collections::BTreeMap<String, String>,
+        /// The event `message` field, unquoted when the field is a string.
+        pub(crate) message: String,
+    }
+
+    /// Capture every tracing event emitted on the current thread while `f`
+    /// runs.
+    pub(crate) fn capture_events<F: FnOnce()>(f: F) -> Vec<CapturedEvent> {
+        install_capture();
+
+        let events = CaptureSink::default();
+        let _guard = CaptureGuard {
+            previous: ACTIVE_CAPTURE.with(|active| active.replace(Some(std::sync::Arc::clone(&events)))),
+        };
+        f();
+        let captured = events.lock().expect("log capture lock");
+        captured
+            .iter()
+            .map(|event| CapturedEvent {
+                level: event.level,
+                rendered: event.rendered.clone(),
+                fields: event.fields.clone(),
+                message: event.message.clone(),
+            })
+            .collect()
+    }
+
+    /// Event sink shared with the always-interested capture layer.
+    type CaptureSink = std::sync::Arc<std::sync::Mutex<Vec<RawCapturedEvent>>>;
+
+    #[derive(Clone)]
+    struct RawCapturedEvent {
+        level: tracing::Level,
+        rendered: String,
+        fields: std::collections::BTreeMap<String, String>,
+        message: String,
+    }
+
+    thread_local! {
+        /// The active capture for this test thread.
+        static ACTIVE_CAPTURE: std::cell::RefCell<Option<CaptureSink>> = const {
+            std::cell::RefCell::new(None)
+        };
+    }
+
+    /// Restores a prior capture, including while unwinding.
+    struct CaptureGuard {
+        previous: Option<CaptureSink>,
+    }
+
+    impl Drop for CaptureGuard {
+        fn drop(&mut self) {
+            ACTIVE_CAPTURE.with(|active| {
+                drop(active.replace(self.previous.take()));
+            });
+        }
+    }
+
+    /// Install the test subscriber once per process.
+    fn install_capture() {
         use tracing_subscriber::layer::SubscriberExt as _;
 
-        struct Capture(Arc<Mutex<String>>);
+        static INSTALLED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        INSTALLED.get_or_init(|| {
+            assert!(
+                tracing::subscriber::set_global_default(tracing_subscriber::registry().with(CaptureLayer)).is_ok(),
+                "Praxis test log capture must own the test subscriber"
+            );
+        });
+    }
 
-        struct FieldWriter<'a>(&'a mut String);
+    struct CaptureLayer;
 
-        impl tracing::field::Visit for FieldWriter<'_> {
-            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-                write!(self.0, " {}={value:?}", field.name()).expect("writing to a String cannot fail");
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CaptureLayer {
+        fn register_callsite(&self, _metadata: &'static tracing::Metadata<'static>) -> tracing::subscriber::Interest {
+            tracing::subscriber::Interest::always()
+        }
+
+        fn on_event(&self, event: &tracing::Event<'_>, _ctx: tracing_subscriber::layer::Context<'_, S>) {
+            let sink = ACTIVE_CAPTURE.with(|active| active.borrow().clone());
+            let Some(sink) = sink else {
+                return;
+            };
+            let mut visitor = CaptureVisitor::default();
+            event.record(&mut visitor);
+            let mut rendered = event.metadata().level().to_string();
+            for (field, value) in &visitor.rendered_fields {
+                use std::fmt::Write as _;
+                write!(rendered, " {field}={value}").expect("writing to a String cannot fail");
+            }
+            sink.lock().expect("log capture lock").push(RawCapturedEvent {
+                level: *event.metadata().level(),
+                rendered,
+                fields: visitor.fields,
+                message: visitor.message.unwrap_or_default(),
+            });
+        }
+    }
+
+    #[derive(Default)]
+    struct CaptureVisitor {
+        fields: std::collections::BTreeMap<String, String>,
+        rendered_fields: std::collections::BTreeMap<String, String>,
+        message: Option<String>,
+    }
+
+    impl tracing::field::Visit for CaptureVisitor {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            let rendered = format!("{value:?}");
+            self.rendered_fields.insert(field.name().to_owned(), rendered.clone());
+            self.fields
+                .entry(field.name().to_owned())
+                .or_insert_with(|| rendered.clone());
+            if field.name() == "message" {
+                self.message = Some(rendered);
             }
         }
 
-        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Capture {
-            fn on_event(&self, event: &tracing::Event<'_>, _ctx: tracing_subscriber::layer::Context<'_, S>) {
-                let mut line = event.metadata().level().to_string();
-                event.record(&mut FieldWriter(&mut line));
-                let mut out = self.0.lock().expect("log capture lock");
-                out.push_str(&line);
-                out.push('\n');
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            self.rendered_fields
+                .insert(field.name().to_owned(), format!("{value:?}"));
+            self.fields.insert(field.name().to_owned(), value.to_owned());
+            if field.name() == "message" {
+                self.message = Some(value.to_owned());
             }
         }
-
-        let output = Arc::new(Mutex::new(String::new()));
-        let subscriber = tracing_subscriber::registry().with(Capture(Arc::clone(&output)));
-        tracing::subscriber::with_default(subscriber, f);
-        std::mem::take(&mut *output.lock().expect("log capture lock"))
     }
 
     /// Build a minimal filter context for unit tests.

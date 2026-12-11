@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 from datetime import datetime, timedelta, timezone
 
 VERSION = 3
@@ -248,6 +249,58 @@ def capture(args):
     write_json(args.output, report)
 
 
+# Evidence a successful scenario must carry for the release report to count it:
+# the renderer's per-harness setup fields, list fields, and a non-empty outcomes
+# list. Keep in sync with CODEX and CLAUDE in support_report.py; the
+# qualification tests assert the two stay identical.
+CODEX_REQUIRED_SETUP_FIELDS = ("client_version", "client_model", "served_model", "checkpoint",
+                               "transport", "sandbox", "web_search", "example")
+CODEX_REQUIRED_LIST_FIELDS = ()
+CLAUDE_REQUIRED_SETUP_FIELDS = ("client_version", "client_model", "served_model", "checkpoint",
+                                "tool_parser", "reasoning_parser", "permission_mode", "example")
+CLAUDE_REQUIRED_LIST_FIELDS = ("gateway_filters",)
+
+
+def success_evidence_gaps(cases, setup_fields, list_fields):
+    """Describe each successful case whose capability evidence is incomplete.
+
+    A successful scenario with missing evidence would pass the lane while its
+    report rows render as Unverified, so the capture step fails loudly instead.
+    """
+    gaps = []
+    for case in cases:
+        if case.get("status") != "success":
+            continue
+        evidence = case.get("capabilities")
+        if not isinstance(evidence, dict):
+            gaps.append("%s: no capability evidence" % case.get("id"))
+            continue
+        missing = [key for key in setup_fields
+                   if not (isinstance(evidence.get(key), str) and evidence[key])]
+        for key in list_fields:
+            value = evidence.get(key)
+            if not (isinstance(value, list) and value
+                    and all(isinstance(item, str) and item for item in value)):
+                missing.append(key)
+        outcomes = evidence.get("outcomes")
+        well_formed = (
+            isinstance(outcomes, list) and outcomes
+            and all(isinstance(pair, list) and len(pair) == 2
+                    and all(isinstance(item, str) and item for item in pair) for pair in outcomes)
+        )
+        if not well_formed:
+            missing.append("outcomes")
+        if missing:
+            gaps.append("%s: missing %s" % (case.get("id"), ", ".join(missing)))
+    return gaps
+
+
+def fail_on_success_evidence_gaps(cases, setup_fields, list_fields):
+    gaps = success_evidence_gaps(cases, setup_fields, list_fields)
+    if gaps:
+        sys.exit("Successful scenarios with incomplete capability evidence: " + "; ".join(gaps))
+
+
 def capture_codex(output):
     sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     cases = []
@@ -265,6 +318,96 @@ def capture_codex(output):
         cases.append(case)
     write_json(output, {"run_id": int(os.environ["GITHUB_RUN_ID"]),
                         "attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]), "checkout_sha": sha, "cases": cases})
+    fail_on_success_evidence_gaps(cases, CODEX_REQUIRED_SETUP_FIELDS, CODEX_REQUIRED_LIST_FIELDS)
+
+
+CLAUDE_SCENARIOS = ("CLAUDE_NATIVE_EDITS", "CLAUDE_TRANSLATED_EDITS", "CLAUDE_NATIVE_AUTO",
+                    "CLAUDE_TRANSLATED_AUTO", "CLAUDE_PLANNING", "CLAUDE_WEB_SEARCH", "CLAUDE_COMPACTION")
+
+# The Anthropic SDK scenarios that join the Claude cases in the same artifact. They
+# carry step statuses and pytest selection output, and are not harness-rendered.
+ANTHROPIC_SCENARIOS = ("ANTHROPIC_MESSAGES", "ANTHROPIC_STUBBED_WEB_SEARCH", "ANTHROPIC_MCP_CONNECTOR",
+                       "ANTHROPIC_CREDENTIALED_WEB_SEARCH", "SELECTED_ANTHROPIC_OPENAI_CHAT")
+ANTHROPIC_CASE_FILES = {"anthropic_messages": "anthropic-messages-cases.json",
+                        "anthropic_stubbed_web_search": "anthropic-stubbed-web-search-cases.json",
+                        "anthropic_mcp_connector": "anthropic-mcp-connector-cases.json",
+                        "anthropic_credentialed_web_search": "anthropic-credentialed-web-search-cases.json",
+                        "selected_anthropic_openai_chat": "selected-anthropic-openai-chat-cases.json"}
+
+
+def anthropic_sdk_cases():
+    """The Anthropic SDK cases, with pytest selection output where the steps wrote it.
+
+    Runs inside capture_claude so the artifact is written once: a malformed case
+    file fails the step before anything reaches disk, rather than leaving a
+    seven-case artifact the report would accept at face value.
+    """
+    runner_temp = os.environ.get("RUNNER_TEMP")
+    if not runner_temp:
+        sys.exit("RUNNER_TEMP is not set; the Anthropic SDK case files cannot be located")
+    cases = [{"id": name.lower(), "status": os.environ.get(name) or "unexecuted"}
+             for name in ANTHROPIC_SCENARIOS]
+    by_id = {case["id"]: case for case in cases}
+    for case_id, filename in ANTHROPIC_CASE_FILES.items():
+        path = Path(runner_temp) / filename
+        if not path.exists():
+            continue
+        try:
+            by_id[case_id]["pytest"] = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as error:
+            sys.exit("%s: not valid pytest case JSON: %s" % (filename, error))
+    return cases
+
+
+def flag_value(flags, name):
+    """The value of a launch option, in either CLI spelling (`--flag value` or
+    `--flag=value`), mirroring the pin validation in xtask/src/pins/manifest.rs.
+
+    Returns None when the option is absent, passed more than once, or missing a
+    non-empty value. A successful scenario whose evidence is incomplete fails the
+    capture step rather than rendering as Unverified.
+    """
+    values = flags.split()
+    matches = []
+    for index, token in enumerate(values):
+        key, separator, inline = token.partition("=")
+        if key == name:
+            matches.append((index, inline if separator else None))
+    if len(matches) != 1:
+        return None
+    index, inline = matches[0]
+    if inline is not None:
+        return inline or None
+    if index + 1 >= len(values):
+        return None
+    value = values[index + 1]
+    return value if value and not value.startswith("--") else None
+
+
+def capture_claude(output):
+    """Write Claude Code step statuses, enriching test evidence with the lane's backend."""
+    sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    image = read_json(os.environ.get("CLAUDE_IMAGE_RECORD"))
+    image = image if isinstance(image, dict) else {}
+    flags = os.environ.get("VLLM_FLAGS") or ""
+    claude_cases = []
+    for name in CLAUDE_SCENARIOS:
+        case = {"id": name.lower(), "status": os.environ.get(name) or "unexecuted"}
+        evidence = read_json(os.environ.get(name + "_EVIDENCE"))
+        if isinstance(evidence, dict):
+            evidence.update(checkpoint=image.get("model"), resolved_revision=image.get("model_revision"),
+                            served_model=os.environ.get("VLLM_SERVED_MODEL"), image=image.get("image_tag"),
+                            tool_parser=flag_value(flags, "--tool-call-parser"),
+                            reasoning_parser=flag_value(flags, "--reasoning-parser"))
+            case["capabilities"] = evidence
+        claude_cases.append(case)
+    cases = claude_cases + anthropic_sdk_cases()
+    data = {"run_id": int(os.environ["GITHUB_RUN_ID"]),
+            "attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]), "checkout_sha": sha, "cases": cases}
+    if image:
+        data["backend"] = image
+    write_json(output, data)
+    fail_on_success_evidence_gaps(claude_cases, CLAUDE_REQUIRED_SETUP_FIELDS, CLAUDE_REQUIRED_LIST_FIELDS)
 
 
 def acceptance(path, job_result, run_id, attempt, sha, scope):
@@ -701,6 +844,7 @@ def main():
     cap.add_argument("--setup", choices=("passed", "failed"), required=True)
     cap.add_argument("--output", required=True)
     sub.add_parser("capture-codex").add_argument("--output", required=True)
+    sub.add_parser("capture-claude").add_argument("--output", required=True)
     fin = sub.add_parser("finish")
     fin.add_argument("--raw", required=True)
     fin.add_argument("--requested", choices=("true", "false"), required=True)
@@ -726,6 +870,8 @@ def main():
         capture(args)
     elif args.command == "capture-codex":
         capture_codex(args.output)
+    elif args.command == "capture-claude":
+        capture_claude(args.output)
     elif args.command == "finish":
         report = finish(args.raw, args.requested == "true", args.start_result, args.suite_result,
                         args.claude_result, args.codex_result, int(args.run_id), int(args.attempt), args.url, args.sha,

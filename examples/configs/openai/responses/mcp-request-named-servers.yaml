@@ -1,0 +1,99 @@
+# MCP Request-Named Servers
+# Requires `--features openai-agentic-loop,openai-mcp-tools` because these filters are opt-in.
+#
+# Lets a Responses request name its own MCP server with `server_url`.
+# Request-named servers are rejected by default; `require_connector: false`
+# accepts them. A filter that accepts them has no `broker_path` connector:
+# offer broker connectors on a separate route.
+#
+# Every MCP call runs `outbound_chain`, so it must be configured and hold a
+# `policy` filter with no conditions that fails closed; the config fails to
+# load otherwise. Each exchange carries the server URL's host as `Host`
+# before the chain runs. Here `policy` admits servers at `localhost` and
+# denies every other host; the request fails before the denied server is
+# contacted.
+#
+# A request-named server receives only the tool entry's own `authorization`
+# and `headers`, never the request's own headers.
+#
+# Example request:
+#
+#   curl -X POST http://localhost:8080/v1/responses \
+#     -H "Content-Type: application/json" \
+#     -d '{
+#       "model": "gpt-4.1",
+#       "input": "What is on my calendar?",
+#       "tools": [
+#         {"type": "mcp", "server_label": "calendar",
+#          "server_url": "http://localhost:8002/mcp",
+#          "authorization": "calendar-token", "require_approval": "never"}
+#       ]
+#     }'
+
+listeners:
+  - name: ai-gateway
+    address: "127.0.0.1:8080"
+    filter_chains: [responses-pipeline]
+
+filter_chains:
+  - name: responses-pipeline
+    filters:
+      - filter: ai_operation
+
+      - filter: openai_responses_request
+        on_invalid: reject
+        headers:
+          format: x-praxis-ai-format
+          model: x-praxis-ai-model
+          stream: x-praxis-ai-stream
+
+      - filter: openai_tool_parse
+
+      - filter: iterative_request_router
+        initial_step: inference
+        max_iterations: 11
+        max_stream_response_bytes: 67108864
+        timeout_ms: 360000
+        steps:
+          - name: inference
+            filters:
+              - filter: openai_stream_events
+
+              - filter: openai_mcp_connector
+                require_connector: false
+                outbound_chain:
+                  name: mcp-egress
+                  filters:
+                    - filter: policy
+                      config_path: examples/configs/openai/responses/mcp-request-named-servers.ppe.yaml
+                      body_access: read_only
+
+              - filter: openai_agentic_loop
+                max_infer_iters: 10
+
+              - filter: openai_responses_proxy
+
+              - filter: router
+                routes:
+                  - path_prefix: "/"
+                    cluster: "inference-backend"
+
+              - filter: load_balancer
+                clusters:
+                  - name: "inference-backend"
+                    read_timeout_ms: 300000
+                    endpoints:
+                      - "127.0.0.1:3001"
+            on_result:
+              - filter: openai_agentic_loop
+                key: action
+                value: loop
+                next: inference
+              - default: true
+                done: true
+
+insecure_options:
+  allow_private_endpoints: true # example proxies to local backends
+  # The example MCP servers run on localhost. Leave this off in production,
+  # where `policy` admits only the hosts your users may name.
+  allow_private_upstreams: true

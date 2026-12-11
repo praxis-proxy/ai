@@ -700,44 +700,109 @@ def render_live(report, lines):
         lines.append("")
 
 
-CODEX_ROUTES = ("Native Responses", "Responses → Chat Completions")
-CodexCapability = namedtuple("CodexCapability", "label assertion native translated proof")
-CODEX_CAPABILITIES = (
-    CodexCapability("Apply a file patch", "verified file edit", "codex_native", "codex_translated",
-     "Codex applies the patch, returns tool output through Praxis, and writes the exact expected file."),
-    CodexCapability("Cite a live web search", "cited live search source", "codex_native_search", "codex_translated_search",
-     "Codex completes a turn citing an exact source URL from a successful Tavily search through Praxis."),
-    CodexCapability("Compact a session", "client compaction observed", "codex_compaction", None,
-     "Codex sends a summarization request and resumes with compacted history."),
-    CodexCapability("Finish a task after compaction", "post-compaction task completion", "codex_compaction", None,
-     "Codex finishes the task and verifies the resulting file."),
+# `scenarios` names the acceptance case for each route, in route order; `None`
+# means the route has no scenario for the capability. The tuple is parallel to
+# `routes`, so a harness with a third route (or a pass-through lane) declares
+# three entries instead of pretending its routes are `native` and `translated`.
+Capability = namedtuple("Capability", "label assertion scenarios proof")
+# One client's capability table: release report heading, acceptance suite, routes,
+# required setup fields, and the format of one tested-setup line.
+Harness = namedtuple("Harness", "heading suite routes capabilities setup_fields list_fields setup")
+
+
+def scenario_columns(item, harness):
+    """Return the capability's per-route scenarios, failing on a route mismatch."""
+    if len(item.scenarios) != len(harness.routes):
+        raise ValueError(
+            f"capability {item.label!r} declares {len(item.scenarios)} scenarios for "
+            f"{len(harness.routes)} routes"
+        )
+    return item.scenarios
+
+CODEX = Harness(
+    "Codex CLI capabilities", "codex_acceptance", ("Native Responses", "Responses → Chat Completions"),
+    (
+        Capability("Apply a file patch", "verified file edit", ("codex_native", "codex_translated"),
+                   "Codex applies the patch, returns tool output through Praxis, and writes the exact expected file."),
+        Capability("Cite a live web search", "cited live search source", ("codex_native_search", "codex_translated_search"),
+                   "Codex completes a turn citing an exact source URL from a successful Tavily search through Praxis."),
+        Capability("Compact a session", "client compaction observed", ("codex_compaction", None),
+                   "Codex sends a summarization request and resumes with compacted history."),
+        Capability("Finish a task after compaction", "post-compaction task completion", ("codex_compaction", None),
+                   "Codex finishes the task and verifies the resulting file."),
+    ),
+    ("client_version", "client_model", "served_model", "checkpoint", "transport", "sandbox", "web_search", "example"),
+    (),
+    "Codex {client_version}, {client_model} → {served_model} ({checkpoint}), "
+    "{transport}, sandbox `{sandbox}`, web search {web_search}, example `{example}`",
+)
+
+# Labels match the Claude Code rows in docs/conformance/coding-harness-compatibility.md.
+CLAUDE = Harness(
+    "Claude Code capabilities", "claude_acceptance", ("Native Messages", "Messages → Chat Completions"),
+    (
+        Capability("Complete the coding task in acceptEdits mode", "verified coding task",
+                   ("claude_native_edits", "claude_translated_edits"),
+                   "Claude Code reads the input, writes the expected file, and passes the verifier through Praxis."),
+        Capability("Complete the coding task in auto mode", "verified coding task",
+                   ("claude_native_auto", "claude_translated_auto"),
+                   "The same task completes with no preapproved tools after client-side auto-mode classification."),
+        Capability("Finish read-only planning", "converged plan without reasoning leakage", ("claude_planning", None),
+                   "Claude Code returns a plan within its turn budget without reasoning-channel text."),
+        Capability("Trigger client self-compaction", "client compaction observed", ("claude_compaction", None),
+                   "Claude Code emits its auto-compaction boundary after a marker read through Praxis."),
+        Capability("Make a tool call after compaction", "post-compaction tool call", ("claude_compaction", None),
+                   "Claude Code requests a tool through Praxis after the compaction boundary."),
+        Capability("Complete the task after compaction", "post-compaction task completion", ("claude_compaction", None),
+                   "Claude Code writes the pre-compaction marker into the expected file and passes the verifier."),
+        Capability("Resolve built-in WebSearch and deliver a usable final answer", "server-side web search answer",
+                   (None, "claude_web_search"),
+                   "Praxis resolves WebSearch through Tavily without a client tool call, and Claude Code answers."),
+    ),
+    ("client_version", "client_model", "served_model", "checkpoint", "tool_parser", "reasoning_parser",
+     "permission_mode", "example"),
+    ("gateway_filters",),
+    "Claude Code {client_version}, {client_model} → {served_model} ({checkpoint}), "
+    "parsers `{tool_parser}`/`{reasoning_parser}`, permission mode `{permission_mode}`, example `{example}`, "
+    "filters {filters}",
 )
 
 
+def harness_inventory(harness):
+    return table(("Capability", *harness.routes, "What the test verifies"),
+                 [(item.label, *("Release report" if scenario else "Outside test scope"
+                                 for scenario in scenario_columns(item, harness)), item.proof)
+                  for item in harness.capabilities])
+
+
 def codex_inventory():
-    return table(("Capability", *CODEX_ROUTES, "What the test verifies"),
-                 [(item.label, "Release report", "Release report" if item.translated else "Outside test scope", item.proof)
-                  for item in CODEX_CAPABILITIES])
+    return harness_inventory(CODEX)
 
 
-def render_codex_capabilities(report, lines):
+def claude_inventory():
+    return harness_inventory(CLAUDE)
+
+
+def is_string_list(value, size=None):
+    return (isinstance(value, list) and (size is None or len(value) == size)
+            and all(isinstance(item, str) for item in value))
+
+
+def render_harness_capabilities(harness, report, lines):
     """Use only per-assertion evidence from the release checkout, including partial runs."""
     live = report.get("live_validation") or {}
-    cases = ((live.get("suites") or {}).get("codex_acceptance") or {}).get("cases") or []
+    cases = ((live.get("suites") or {}).get(harness.suite) or {}).get("cases") or []
     evidence_by_scenario = {}
-    setup_fields = ("client_version", "client_model", "served_model", "checkpoint",
-                    "transport", "sandbox", "web_search", "example")
     for case in cases:
         evidence = case.get("capabilities")
         if case.get("status") != "success" or not isinstance(evidence, dict):
             continue
-        if not all(isinstance(evidence.get(key), str) and evidence[key] for key in setup_fields):
+        if not all(isinstance(evidence.get(key), str) and evidence[key] for key in harness.setup_fields):
+            continue
+        if not all(is_string_list(evidence.get(key)) and evidence[key] for key in harness.list_fields):
             continue
         outcomes = evidence.get("outcomes")
-        if not isinstance(outcomes, list) or not all(
-            isinstance(pair, list) and len(pair) == 2 and all(isinstance(value, str) for value in pair)
-            for pair in outcomes
-        ):
+        if not isinstance(outcomes, list) or not all(is_string_list(pair, 2) for pair in outcomes):
             continue
         evidence_by_scenario[case.get("id")] = evidence
 
@@ -748,19 +813,21 @@ def render_codex_capabilities(report, lines):
         status = dict(evidence.get("outcomes") or []).get(capability)
         return "**Verified**" if status == "passed" else "Unverified"
 
-    lines += ["### Codex CLI capabilities", ""]
-    lines += table(("Capability", *CODEX_ROUTES),
-                   [(item.label, outcome(item.native, item.assertion), outcome(item.translated, item.assertion))
-                    for item in CODEX_CAPABILITIES])
+    lines += [f"### {harness.heading}", ""]
+    rows = []
+    for item in harness.capabilities:
+        scenarios = scenario_columns(item, harness)
+        rows.append((item.label, *(outcome(scenario, item.assertion) for scenario in scenarios)))
+    lines += table(("Capability", *harness.routes), rows)
     lines += ["", "**Unverified** means the release evidence does not establish the capability.",
               "**Outside test scope** means this route has no scenario for the capability.", ""]
     setups = {}
-    for item in CODEX_CAPABILITIES:
-        for route, scenario in zip(CODEX_ROUTES, (item.native, item.translated)):
+    for item in harness.capabilities:
+        for route, scenario in zip(harness.routes, scenario_columns(item, harness)):
             evidence = evidence_by_scenario.get(scenario)
             if evidence and scenario not in setups:
-                config = ("Codex {client_version}, {client_model} → {served_model} ({checkpoint}), "
-                          "{transport}, sandbox `{sandbox}`, web search {web_search}, example `{example}`").format(**evidence)
+                filters = " → ".join(f"`{name}`" for name in evidence.get("gateway_filters") or [])
+                config = harness.setup.format(**{**evidence, "filters": filters})
                 setups[scenario] = f"- **{route} · {item.label}** · {config}"
     if setups:
         lines += ["Tested setups", "", *setups.values(), ""]
@@ -845,7 +912,8 @@ def render(report):
     render_translation(report, lines)
     render_conformance(report, lines)
     render_live(report, lines)
-    render_codex_capabilities(report, lines)
+    render_harness_capabilities(CODEX, report, lines)
+    render_harness_capabilities(CLAUDE, report, lines)
     render_pins(report, lines)
     render_ci(report, lines)
     render_gaps(report, lines)

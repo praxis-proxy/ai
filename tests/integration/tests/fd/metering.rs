@@ -54,7 +54,7 @@ fn issue_1288_metered_streaming_clients_fit_the_container_limit() {
         runtime_lines: "max_open_files: 1024",
         listener_lines: "downstream_keepalive_timeout_ms: 5000",
         cluster_lines: "idle_timeout_ms: 5000",
-        ..Setup::new(backend.port(), metering.url())
+        ..Setup::new(backend.port(), metering.endpoint())
     };
     let mut proxy = Proxy::start(&setup, &metering);
 
@@ -97,7 +97,7 @@ fn issue_1288_metered_requests_are_shed_not_failed_at_the_limit() {
     let setup = Setup {
         runtime_lines: "max_open_files: 256",
         fail_open: false,
-        ..Setup::new(backend.port(), metering.url())
+        ..Setup::new(backend.port(), metering.endpoint())
     };
     let mut proxy = Proxy::start(&setup, &metering);
 
@@ -136,31 +136,34 @@ fn metering_callouts_share_the_dns_cache() {
     let backend = start_keepalive_backend("ok", Duration::ZERO);
     let setup = Setup {
         fail_open: true,
-        ..Setup::new(backend.port(), "http://praxis-ai-fd-metering.invalid:9090".to_owned())
+        ..Setup::new(backend.port(), "praxis-ai-fd-metering.invalid:9090".to_owned())
     };
     let (port, admin_port) = (free_port(), free_port());
     let addr = format!("127.0.0.1:{port}");
     let mut process = PraxisProcess::spawn(&config(port, admin_port, &setup), &addr);
 
-    // A lookup that fails through the shared cache is remembered, so a later
-    // callout reports "recently failed"; resolving per call never does. Keep
-    // sending requests until both callouts have said so, since a resolver slow
-    // enough to outlast the first callouts' deadline delays the cached failure.
+    // Wait for each detached usage report before sending the next request.
+    // Count complete log messages since snapshots combine stdout and stderr.
+    let cached_failures = |logs: &str| {
+        logs.lines()
+            .filter(|line| {
+                line.contains("filtered sub-request buffered transport failure") && line.contains("recently failed")
+            })
+            .count()
+    };
+    let mut both_cached = false;
     for index in 0..5 {
+        let before = process.logs();
+        let reports_before = before.matches("metering usage report rejected").count();
+        let cached_before = cached_failures(&before);
         let report = concurrent_gets(&addr, "/", 1, 1, false);
         assert!(report.only(&[200]), "request {index} must fail open: {report:?}");
         let reported = wait_until(Duration::from_secs(10), || {
-            process.logs().matches("metering usage report failed").count() > index
+            process.logs().matches("metering usage report rejected").count() > reports_before
         });
-        assert!(
-            reported,
-            "request {index} must attempt its usage report:\n{}",
-            process.logs()
-        );
-        let logs = process.logs();
-        if reused_cached_failure(&logs, "metering usage report failed")
-            && reused_cached_failure(&logs, "balance check unreachable")
-        {
+        assert!(reported, "usage report must complete:\n{}", process.logs());
+        both_cached = cached_failures(&process.logs()) >= cached_before + 2;
+        if both_cached {
             break;
         }
     }
@@ -172,12 +175,8 @@ fn metering_callouts_share_the_dns_cache() {
         "graceful shutdown should exit zero ({status}):\n{logs}"
     );
     assert!(
-        reused_cached_failure(&logs, "metering usage report failed"),
-        "usage reports must reuse the cached lookup:\n{logs}"
-    );
-    assert!(
-        reused_cached_failure(&logs, "balance check unreachable"),
-        "balance checks must reuse the cached lookup:\n{logs}"
+        both_cached,
+        "balance checks and usage reports must reuse the cached lookup:\n{logs}"
     );
 }
 
@@ -189,7 +188,7 @@ fn idle_metered_clients_release_their_descriptors() {
     let setup = Setup {
         listener_lines: "downstream_keepalive_timeout_ms: 1000",
         cluster_lines: "idle_timeout_ms: 500",
-        ..Setup::new(backend.port(), metering.url())
+        ..Setup::new(backend.port(), metering.endpoint())
     };
     let proxy = Proxy::start(&setup, &metering);
 
@@ -222,8 +221,8 @@ struct Setup<'cfg> {
     /// Upstream port on loopback.
     upstream_port: u16,
 
-    /// Metering service base URL.
-    metering_url: String,
+    /// Host and port of the metering cluster endpoint.
+    metering_endpoint: String,
 
     /// Metering `fail_open`.
     fail_open: bool,
@@ -240,10 +239,10 @@ struct Setup<'cfg> {
 
 impl Setup<'_> {
     /// Defaults: one worker thread, metering failing closed, nothing extra.
-    fn new(upstream_port: u16, metering_url: String) -> Self {
+    fn new(upstream_port: u16, metering_endpoint: String) -> Self {
         Self {
             upstream_port,
-            metering_url,
+            metering_endpoint,
             fail_open: false,
             cluster_lines: "",
             listener_lines: "",
@@ -345,8 +344,7 @@ filter_chains:
           - path_prefix: "/"
             cluster: backend
       - filter: external_metering
-        metering_url: "{metering_url}"
-        allow_private_endpoint: true
+        cluster: metering
         timeout_seconds: 5
         feature_key: "inference-tokens"
         source: "ai-gateway"
@@ -358,13 +356,17 @@ filter_chains:
             endpoints:
               - "127.0.0.1:{upstream}"
             {cluster}
+clusters:
+  - name: metering
+    endpoints: ["{metering_endpoint}"]
+
 insecure_options:
   allow_private_endpoints: true
   allow_private_upstreams: true
 "#,
         runtime = setup.runtime_lines,
         listener = setup.listener_lines,
-        metering_url = setup.metering_url,
+        metering_endpoint = setup.metering_endpoint,
         fail_open = setup.fail_open,
         upstream = setup.upstream_port,
         cluster = setup.cluster_lines,
@@ -408,9 +410,9 @@ impl MeteringService {
         service
     }
 
-    /// Base URL by hostname, so callouts resolve it.
-    fn url(&self) -> String {
-        format!("http://localhost:{}", self.port)
+    /// Cluster endpoint by hostname, so callouts resolve it.
+    fn endpoint(&self) -> String {
+        format!("localhost:{}", self.port)
     }
 
     /// Balance checks answered so far.
@@ -482,13 +484,6 @@ fn wait_until<F: Fn() -> bool>(timeout: Duration, done: F) -> bool {
     true
 }
 
-/// Whether a `callout` log line reports a failure served from the shared DNS
-/// cache.
-fn reused_cached_failure(logs: &str, callout: &str) -> bool {
-    logs.lines()
-        .any(|line| line.contains(callout) && line.contains("recently failed"))
-}
-
 /// Assert no log line reports running out of descriptors.
 fn assert_no_emfile(logs: &str) {
     for text in EMFILE_TEXTS {
@@ -501,7 +496,12 @@ fn assert_no_emfile(logs: &str) {
 
 /// Assert every metering callout completed.
 fn assert_metering_never_failed(logs: &str) {
-    for text in ["balance check unreachable", "metering usage report failed"] {
+    for text in [
+        "balance check unreachable",
+        "metering usage report failed",
+        "balance check returned a non-2xx status",
+        "metering usage report rejected",
+    ] {
         assert!(!logs.contains(text), "no metering callout may fail ({text}):\n{logs}");
     }
 }

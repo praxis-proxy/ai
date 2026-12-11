@@ -143,8 +143,7 @@ filter_chains:
           - path_prefix: "/"
             cluster: backend
       - filter: external_metering
-        metering_url: "http://127.0.0.1:{metering_port}"
-        allow_private_endpoint: true
+        cluster: metering
         feature_key: "inference-tokens"
         source: "ai-gateway"
         provider: "vertex"
@@ -162,6 +161,10 @@ filter_chains:
           - name: backend
             endpoints:
               - "127.0.0.1:{backend_port}"
+clusters:
+  - name: metering
+    endpoints: ["127.0.0.1:{metering_port}"]
+
 insecure_options:
   allow_private_endpoints: true
 "#,
@@ -442,8 +445,7 @@ filter_chains:
           - path_prefix: "/"
             cluster: backend
       - filter: external_metering
-        metering_url: "http://127.0.0.1:{metering_port}"
-        allow_private_endpoint: true
+        cluster: metering
         feature_key: "inference-tokens"
         source: "ai-gateway"
         provider: "openai"
@@ -456,6 +458,10 @@ filter_chains:
           - name: backend
             endpoints:
               - "127.0.0.1:{backend_port}"
+clusters:
+  - name: metering
+    endpoints: ["127.0.0.1:{metering_port}"]
+
 insecure_options:
   allow_private_endpoints: true
 "#,
@@ -519,8 +525,7 @@ filter_chains:
           - path_prefix: "/"
             cluster: backend
       - filter: external_metering
-        metering_url: "http://127.0.0.1:{metering_port}"
-        allow_private_endpoint: true
+        cluster: metering
         feature_key: "inference-tokens"
         source: "ai-gateway"
         provider: "vertex"
@@ -538,6 +543,10 @@ filter_chains:
           - name: backend
             endpoints:
               - "127.0.0.1:{backend_port}"
+clusters:
+  - name: metering
+    endpoints: ["127.0.0.1:{metering_port}"]
+
 insecure_options:
   allow_private_endpoints: true
 "#,

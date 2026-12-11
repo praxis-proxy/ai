@@ -27,7 +27,7 @@ use praxis_test_utils::{
 };
 use serde::Deserialize;
 
-use super::harness::CODEX_PINNED_VERSION;
+use super::harness::{CODEX_PINNED_VERSION, child_path};
 
 // -----------------------------------------------------------------------------
 // Constants
@@ -248,7 +248,7 @@ env_key = "PRAXIS_TEST_API_KEY"
         .env_clear()
         .env("CODEX_HOME", codex_home.path())
         .env("HOME", codex_home.path())
-        .env("PATH", "/usr/bin:/bin:/usr/local/bin")
+        .env("PATH", child_path(codex_bin))
         .env("PRAXIS_TEST_API_KEY", TEST_API_KEY)
         .env("RUST_LOG", "error")
         .stdin(Stdio::null())

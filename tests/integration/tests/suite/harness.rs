@@ -5,6 +5,7 @@
 //! (Claude Code and Codex CLI) in integration tests.
 
 use std::{
+    ffi::{OsStr, OsString},
     fs,
     path::Path,
     process::{Command, ExitStatus},
@@ -304,4 +305,41 @@ impl CodexCompactionWorkspace {
             .expect("client should execute verify.sh and create its marker");
         assert_eq!(ran, "verified\n", "verification marker should be complete");
     }
+}
+
+/// Build an isolated child `PATH`: the executable's own directory first, then
+/// the standard system directories without duplicating them.
+///
+/// A packaged CLI can be a launcher that resolves its interpreter from the same
+/// directory (a Node-installed `codex` shim is one), so the executable's
+/// directory must stay reachable even though the environment is otherwise clean.
+pub(crate) fn child_path(bin: &OsStr) -> OsString {
+    const BASE_DIRS: &[&str] = &["/usr/bin", "/bin", "/usr/local/bin"];
+    let base = "/usr/bin:/bin:/usr/local/bin";
+    let Some(dir) = Path::new(bin).parent().filter(|dir| !dir.as_os_str().is_empty()) else {
+        return OsString::from(base);
+    };
+    if dir.to_str().is_some_and(|dir| BASE_DIRS.contains(&dir)) {
+        return OsString::from(base);
+    }
+    OsString::from(format!("{}:{base}", dir.display()))
+}
+
+#[test]
+fn child_path_keeps_the_executable_directory_reachable() {
+    assert_eq!(
+        child_path(OsStr::new("/home/tester/.nvm/versions/node/v24/bin/codex")),
+        OsString::from("/home/tester/.nvm/versions/node/v24/bin:/usr/bin:/bin:/usr/local/bin"),
+        "a launcher must find its interpreter beside itself"
+    );
+    assert_eq!(
+        child_path(OsStr::new("codex")),
+        OsString::from("/usr/bin:/bin:/usr/local/bin"),
+        "a bare executable name contributes no directory"
+    );
+    assert_eq!(
+        child_path(OsStr::new("/usr/bin/codex")),
+        OsString::from("/usr/bin:/bin:/usr/local/bin"),
+        "a standard system directory is not duplicated"
+    );
 }

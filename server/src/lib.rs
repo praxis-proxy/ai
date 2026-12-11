@@ -4,6 +4,8 @@
 //! Server bootstrap for Praxis AI.
 
 mod fd_limit;
+#[cfg(any(feature = "openai-mcp-tools", feature = "anthropic-mcp-connector-filter"))]
+mod mcp_request_named;
 pub(crate) mod pipelines;
 #[cfg(feature = "_store-backend")]
 pub mod readiness;
