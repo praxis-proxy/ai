@@ -65,6 +65,10 @@ filter_chains:
       # on_request callbacks run.
       - filter: openai_chat_completions_to_bedrock_converse
         max_body_bytes: 4194304        # optional; default 4 MiB
+        # Per-message metadata Converse cannot represent (messages[].name,
+        # refusal, annotations, audio, and the deprecated function_call) is
+        # rejected 400 by default. Uncomment to discard it instead:
+        # allow_lossy_features: [message_metadata]
 
       # Step 2 — Route on the rewritten /model/… path.
       - filter: router

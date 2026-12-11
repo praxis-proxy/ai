@@ -677,6 +677,143 @@
           }
         }
       }
+     },
+{
+      "name": "unsupported-message-field",
+      "client": {
+        "request": {
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "headers": {
+            "content-type": [
+              "application/json"
+            ]
+          },
+          "body": {
+            "kind": "json",
+            "value": {
+              "model": "synthetic-bedrock-model",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Hello",
+                  "name": "alice"
+                }
+              ]
+            }
+          }
+        },
+        "response": {
+          "status": 400,
+          "headers": {
+            "content-type": [
+              "application/json"
+            ]
+          },
+          "body": {
+            "kind": "json",
+            "value": {
+              "error": {
+                "type": "invalid_request_error",
+                "code": "invalid_request",
+                "message": "`messages[].name` on a `user` message is not supported by the Bedrock Converse translator. Omit it from the request or ask your administrator to enable lossy translation for message metadata."
+              }
+            }
+          }
+        }
+      },
+      "upstream": {
+        "request": {
+          "method": "",
+          "path": "",
+          "headers": {},
+          "body": {
+            "kind": "empty"
+          }
+        },
+        "response": {
+          "status": 0,
+          "headers": {},
+          "body": {
+            "kind": "empty"
+          }
+        }
+      }
+    },
+{
+      "name": "non-function-tool-call-type",
+      "client": {
+        "request": {
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "headers": {
+            "content-type": [
+              "application/json"
+            ]
+          },
+          "body": {
+            "kind": "json",
+            "value": {
+              "model": "synthetic-bedrock-model",
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Find a hotel."
+                },
+                {
+                  "role": "assistant",
+                  "content": null,
+                  "tool_calls": [
+                    {
+                      "id": "t1",
+                      "type": "custom",
+                      "function": {
+                        "name": "lookup",
+                        "arguments": "{}"
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        "response": {
+          "status": 400,
+          "headers": {
+            "content-type": [
+              "application/json"
+            ]
+          },
+          "body": {
+            "kind": "json",
+            "value": {
+              "error": {
+                "type": "invalid_request_error",
+                "code": "invalid_request",
+                "message": "`messages[].tool_calls[].type` must be `function`. Set it to `function` and remove any other tool-call types from the request."
+              }
+            }
+          }
+        }
+      },
+      "upstream": {
+        "request": {
+          "method": "",
+          "path": "",
+          "headers": {},
+          "body": {
+            "kind": "empty"
+          }
+        },
+        "response": {
+          "status": 0,
+          "headers": {},
+          "body": {
+            "kind": "empty"
+          }
+        }
+      }
     }
   ]
 }
