@@ -33,7 +33,10 @@ mod config;
 )]
 mod tests;
 
-use std::time::Duration;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -42,13 +45,13 @@ use metrics::counter;
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use praxis_ai_apis::{
     MODEL_PROVIDER_CLIENT_MODEL_METADATA, RecordAiMetadata as _,
-    callout_target::AddressPolicy,
     credential_source::{self, CredentialSource, DiagnosticContext, SecretHandle, WatchHandle},
-    subrequest::{self, SubRequest, SubRequestClient, SubRequestError, SubResponse},
+    subrequest::{SubRequest, SubRequestClient, SubResponse},
 };
 use praxis_filter::{
-    BodyAccess, BodyMode, FilterAction, FilterError, HttpFilter, HttpFilterContext, Rejection,
-    body::DEFAULT_JSON_BODY_MAX_BYTES, parse_filter_config,
+    BodyAccess, BodyMode, CalloutResponse, ChainBindingContext, ClusterRef, FilterAction, FilterError, FilterPipeline,
+    FilteredSubrequestExecutor, HttpFilter, HttpFilterContext, Rejection, RequestExtensions, StagedCluster,
+    SubrequestRuntime, body::DEFAULT_JSON_BODY_MAX_BYTES, parse_filter_config,
 };
 use tracing::{debug, trace, warn};
 
@@ -86,10 +89,6 @@ const METRIC_REPORT_FAILURES: &str = "praxis_ai_metering_report_failures_total";
 /// Balance and event-acknowledgement responses are small JSON documents;
 /// anything larger indicates a misbehaving service and is cut off.
 const MAX_CALLOUT_RESPONSE_BYTES: usize = 64 * 1024;
-
-/// Keepalive pool size for the private per-filter sub-request connector
-/// created by [`ExternalMeteringFilter::from_config`].
-const PRIVATE_POOL_SIZE: usize = 4;
 
 /// Characters escaped when interpolating values into the balance check URL.
 ///
@@ -242,7 +241,8 @@ const STATUS_PAYLOAD_TOO_LARGE: u16 = 413;
 ///
 /// ```yaml
 /// filter: external_metering
-/// metering_url: "http://metering-service:8080"
+/// cluster: metering
+/// path: /
 /// timeout_seconds: 5
 /// feature_key: "inference-tokens"
 /// source: "ai-gateway"
@@ -296,8 +296,7 @@ const STATUS_PAYLOAD_TOO_LARGE: u16 = 413;
 ///       # forgeable x-tenant-* header. Declared before token_count so the
 ///       # response hooks (which run in reverse) populate token.* first.
 ///       - filter: external_metering
-///         metering_url: "http://127.0.0.1:9090"
-///         allow_private_endpoint: true
+///         cluster: metering
 ///         feature_key: "inference-tokens"
 ///         source: "ai-gateway"
 ///         provider: "openai"
@@ -312,6 +311,10 @@ const STATUS_PAYLOAD_TOO_LARGE: u16 = 413;
 ///         clusters:
 ///           - name: inference
 ///             endpoints: ["127.0.0.1:3000"]
+///
+/// clusters:
+///   - name: metering
+///     endpoints: ["127.0.0.1:9090"]
 ///
 /// # Every upstream here is on loopback, so private endpoints must be opted in.
 /// insecure_options:
@@ -353,9 +356,8 @@ const STATUS_PAYLOAD_TOO_LARGE: u16 = 413;
 ///     - jwt-user
 /// ```
 pub struct ExternalMeteringFilter {
-    /// Connect-time policy for the metering endpoint. Rejects non-public
-    /// addresses unless the operator sets `allow_private_endpoint`.
-    address_policy: AddressPolicy,
+    /// Cluster and outbound pipeline shared by both API operations.
+    target: Arc<MeteringTarget>,
 
     /// Published handle to the internal metering credential, or `None` when no
     /// `internal_auth_token` is configured (callouts stay unauthenticated). The
@@ -398,8 +400,8 @@ pub struct ExternalMeteringFilter {
     /// as the tenant group. `None` takes no group from the verified identity.
     identity_group_claim: Option<String>,
 
-    /// Base URL of the external metering service.
-    metering_url: String,
+    /// Base path of the external metering API.
+    path: String,
 
     /// Whether the entitlement preflight enforces the model-policy verdict
     /// (`modelAllowed`). See [`ExternalMeteringConfig::model_policy_check`].
@@ -412,55 +414,107 @@ pub struct ExternalMeteringFilter {
 
     /// `CloudEvents` `source` attribute for emitted events.
     source: String,
+}
 
-    /// Shared HTTP client for balance checks and usage reports.
-    subrequest_client: SubRequestClient,
-
-    /// HTTP timeout applied to each metering call.
+/// Immutable cluster callout settings, also retained by the asynchronous report.
+struct MeteringTarget {
+    /// Top-level cluster staged before each call.
+    cluster: ClusterRef,
+    /// Bound filters enclosing each HTTP exchange.
+    outbound: Arc<FilterPipeline>,
+    /// Pooled transport shared between both operations.
+    client: SubRequestClient,
+    /// Parsed once because every usage report uses the same path.
+    events_uri: http::Uri,
+    /// Per-exchange time limit.
     timeout: Duration,
 }
 
-impl ExternalMeteringFilter {
-    /// Create from parsed YAML config with a private sub-request client.
-    ///
-    /// The private connector uses a small keepalive pool. Prefer
-    /// [`from_config_with_client`] when a shared server-level client is
-    /// available.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`FilterError`] if config parsing or validation fails.
-    ///
-    /// [`from_config_with_client`]: Self::from_config_with_client
-    pub fn from_config(config: &serde_yaml::Value) -> Result<Box<dyn HttpFilter>, FilterError> {
-        let client = crate::isolated_subrequest_client(PRIVATE_POOL_SIZE);
-        Ok(Box::new(Self::build(config, client)?))
+impl MeteringTarget {
+    /// Bind the two billing operations to the same cluster and outbound filters.
+    fn bind(
+        cfg: &ExternalMeteringConfig,
+        binding: &ChainBindingContext<'_>,
+        client: SubRequestClient,
+    ) -> Result<Self, FilterError> {
+        Ok(Self {
+            cluster: binding
+                .cluster(&cfg.cluster)
+                .map_err(|error| format!("external_metering: cluster '{}': {error}", cfg.cluster))?,
+            outbound: Arc::new(binding.bind_chain(&cfg.outbound_chain)?),
+            client,
+            events_uri: format!("{}/api/v1/events", cfg.path.trim_end_matches('/')).parse()?,
+            timeout: Duration::from_secs(cfg.timeout_seconds),
+        })
     }
 
-    /// Create from parsed YAML config using the shared [`SubRequestClient`].
-    ///
-    /// The shared client inherits the server-level pool size and
-    /// connection limits from the runtime configuration.
+    /// Capture the downstream context before detaching a usage report.
+    fn executor(&self, ctx: &HttpFilterContext<'_>) -> FilteredSubrequestExecutor {
+        let depth = ctx
+            .extensions
+            .get::<praxis_filter::IterationState>()
+            .map_or(0, praxis_filter::IterationState::depth);
+        FilteredSubrequestExecutor::for_callout(
+            self.client.clone(),
+            SubrequestRuntime::from_context(ctx),
+            depth,
+            MAX_CALLOUT_RESPONSE_BYTES,
+            self.timeout,
+        )
+    }
+
+    /// Run one buffered call through the pinned billing cluster.
+    #[expect(
+        clippy::large_stack_frames,
+        reason = "the boxed executor future and staged request are assembled here"
+    )]
+    async fn send(
+        &self,
+        executor: FilteredSubrequestExecutor,
+        request: SubRequest,
+    ) -> Result<SubResponse, FilterError> {
+        let mut extensions = RequestExtensions::default();
+        extensions.insert(StagedCluster::new(&self.cluster));
+        let deadline = Instant::now()
+            .checked_add(self.timeout)
+            .ok_or("external_metering: timeout exceeds clock range")?;
+        match Box::pin(executor.run(&self.outbound, &request, extensions, deadline)).await? {
+            CalloutResponse::Buffered(response) => Ok(response),
+            CalloutResponse::Streaming { .. } => Err("external_metering: expected a buffered response".into()),
+        }
+    }
+}
+
+impl ExternalMeteringFilter {
+    /// Build the metering filter with the server's cluster bindings and pooled client.
     ///
     /// # Errors
     ///
-    /// Returns [`FilterError`] if config parsing or validation fails.
-    pub fn from_config_with_client(
+    /// Returns an error if the configuration, cluster, outbound chain, or credential is invalid.
+    pub fn from_config_with_binding(
         config: &serde_yaml::Value,
+        binding: &ChainBindingContext<'_>,
         client: SubRequestClient,
     ) -> Result<Box<dyn HttpFilter>, FilterError> {
-        Ok(Box::new(Self::build(config, client)?))
+        Ok(Box::new(Self::build(config, binding, client)?))
     }
 
-    /// Build the concrete filter from parsed YAML config.
-    fn build(config: &serde_yaml::Value, subrequest_client: SubRequestClient) -> Result<Self, FilterError> {
+    /// Resolve the metering cluster and its outbound chain at pipeline build time.
+    fn build(
+        config: &serde_yaml::Value,
+        binding: &ChainBindingContext<'_>,
+        client: SubRequestClient,
+    ) -> Result<Self, FilterError> {
+        if config.get("metering_url").is_some() {
+            return Err("external_metering: metering_url was removed; configure cluster and optional path".into());
+        }
         let cfg: ExternalMeteringConfig = parse_filter_config("external_metering", config)?;
         validate_config(&cfg)?;
 
         let (auth_token, auth_watch) = build_auth_token(cfg.internal_auth_token.as_ref())?;
 
         Ok(Self {
-            address_policy: AddressPolicy::from_allow_private(cfg.allow_private_endpoint),
+            target: Arc::new(MeteringTarget::bind(&cfg, binding, client)?),
             auth_token,
             _auth_watch: auth_watch,
             default_model: cfg.default_model,
@@ -471,12 +525,10 @@ impl ExternalMeteringFilter {
             identity_metadata_namespace: cfg.identity_metadata_namespace,
             identity_username_claim: cfg.identity_username_claim,
             identity_group_claim: cfg.identity_group_claim,
-            metering_url: cfg.metering_url,
+            path: cfg.path,
             model_policy_check: cfg.model_policy_check,
             provider: cfg.provider,
             source: cfg.source,
-            subrequest_client,
-            timeout: Duration::from_secs(cfg.timeout_seconds),
         })
     }
 
@@ -489,8 +541,8 @@ impl ExternalMeteringFilter {
     /// false` (model policy). Any non-`2xx` status means the service itself
     /// is misbehaving (bad route, internal error), so it is handled by each
     /// gate's availability policy rather than treated as a denial.
-    async fn check_balance(&self, state: &MeteringState) -> FilterAction {
-        let url = build_balance_url(&self.metering_url, &state.username, &self.feature_key, &state.model);
+    async fn check_balance(&self, executor: FilteredSubrequestExecutor, state: &MeteringState) -> FilterAction {
+        let path = build_balance_path(&self.path, &state.username, &self.feature_key, &state.model);
         // Resolve the internal-auth header (fail closed if a configured token
         // is unavailable) before dialing the metering service.
         let headers = match self.balance_callout_headers(self.auth_header()) {
@@ -498,22 +550,22 @@ impl ExternalMeteringFilter {
             Err(action) => return action,
         };
 
-        // The metering service URL is operator-configured, so it resolves
-        // through the shared DNS cache.
-        let result = self
-            .subrequest_client
-            .execute_url(
-                &url,
-                balance_probe_request(headers),
-                subrequest::address_policy_hook(self.address_policy),
-                subrequest::UrlResolutionPolicy::OperatorCached,
-                self.timeout,
-                MAX_CALLOUT_RESPONSE_BYTES,
-                None,
-            )
-            .await
-            .map_err(subrequest::map_url_error);
-
+        let result = match path.parse() {
+            Ok(uri) => {
+                self.target
+                    .send(
+                        executor,
+                        SubRequest {
+                            method: http::Method::GET,
+                            uri,
+                            headers,
+                            body: Bytes::new(),
+                        },
+                    )
+                    .await
+            },
+            Err(error) => Err(error.into()),
+        };
         self.interpret_balance(result)
     }
 
@@ -522,7 +574,7 @@ impl ExternalMeteringFilter {
     /// A `2xx` response carries real per-gate verdicts; any other status or a
     /// transport error means the service is misbehaving, so every gate's
     /// availability policy applies.
-    fn interpret_balance(&self, result: Result<SubResponse, SubRequestError>) -> FilterAction {
+    fn interpret_balance(&self, result: Result<SubResponse, FilterError>) -> FilterAction {
         match result {
             Ok(resp) if is_success(resp.status) => parse_balance_result(&resp.body, self.admission_policy()),
             Ok(resp) => {
@@ -622,14 +674,7 @@ impl ExternalMeteringFilter {
             return;
         };
 
-        spawn_usage_report(
-            self.subrequest_client.clone(),
-            &self.metering_url,
-            self.timeout,
-            self.address_policy,
-            headers,
-            &event,
-        );
+        spawn_usage_report(Arc::clone(&self.target), self.target.executor(ctx), headers, &event);
     }
 }
 
@@ -658,6 +703,23 @@ fn capture_metering_state(
 impl HttpFilter for ExternalMeteringFilter {
     fn name(&self) -> &'static str {
         "external_metering"
+    }
+
+    fn visit_nested_pipelines(&mut self, visitor: &mut dyn FnMut(&mut FilterPipeline)) {
+        // Only usage-report tasks share the target, after pipeline construction.
+        if let Some(pipeline) = Arc::get_mut(&mut self.target).and_then(|target| Arc::get_mut(&mut target.outbound)) {
+            visitor(pipeline);
+        } else {
+            debug_assert!(false, "metering chain must be uniquely owned during configuration");
+        }
+    }
+
+    fn apply_insecure_options(&self, options: &praxis_core::config::InsecureOptions) {
+        self.target.outbound.apply_insecure_options(options);
+    }
+
+    fn referenced_files(&self) -> Vec<std::path::PathBuf> {
+        self.target.outbound.referenced_files()
     }
 
     async fn on_request(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
@@ -697,7 +759,7 @@ impl HttpFilter for ExternalMeteringFilter {
             ctx.record_ai_metadata(META_METERING_MODEL.to_owned(), state.model.clone());
         }
 
-        let action = self.check_balance(&state).await;
+        let action = self.check_balance(self.target.executor(ctx), &state).await;
         store_state(ctx, state);
 
         Ok(action)
@@ -818,7 +880,7 @@ struct MeteringState {
     organization_id: String,
 
     /// Start of the request, used to derive the reported duration.
-    request_start: std::time::Instant,
+    request_start: Instant,
 
     /// Upstream response status, reported on error events.
     response_status: u16,
@@ -1122,7 +1184,7 @@ fn capture_identity(
         is_error: false,
         model: identity.model,
         organization_id: identity.organization_id,
-        request_start: std::time::Instant::now(),
+        request_start: Instant::now(),
         response_status: 0,
         subscription: identity.subscription,
         user_agent,
@@ -1349,21 +1411,12 @@ fn reject_unavailable() -> FilterAction {
 /// carries the resolved internal-auth header (empty when unauthenticated),
 /// assembled on the filter before spawning so a credential gap already failed
 /// the report closed by this point.
-#[expect(
-    clippy::too_many_arguments,
-    clippy::too_many_lines,
-    reason = "sequential fire-and-forget callout setup with explicit transport inputs and the resolved auth headers; bundling them would only hide the callout's dependencies"
-)]
 fn spawn_usage_report(
-    client: SubRequestClient,
-    metering_url: &str,
-    timeout: Duration,
-    address_policy: AddressPolicy,
+    target: Arc<MeteringTarget>,
+    executor: FilteredSubrequestExecutor,
     mut headers: http::HeaderMap,
     event: &serde_json::Value,
 ) {
-    let url = format!("{}/api/v1/events", metering_url.trim_end_matches('/'));
-
     let body = match serde_json::to_vec(event) {
         Ok(b) => b,
         Err(e) => {
@@ -1380,27 +1433,12 @@ fn spawn_usage_report(
     tokio::spawn(async move {
         let request = SubRequest {
             method: http::Method::POST,
-            uri: http::Uri::default(),
+            uri: target.events_uri.clone(),
             headers,
             body: Bytes::from(body),
         };
 
-        // The metering service URL is operator-configured, so it resolves
-        // through the shared DNS cache.
-        report_delivery(
-            client
-                .execute_url(
-                    &url,
-                    request,
-                    subrequest::address_policy_hook(address_policy),
-                    subrequest::UrlResolutionPolicy::OperatorCached,
-                    timeout,
-                    MAX_CALLOUT_RESPONSE_BYTES,
-                    None,
-                )
-                .await
-                .map_err(subrequest::map_url_error),
-        );
+        report_delivery(target.send(executor, request).await);
     });
 }
 
@@ -1408,7 +1446,7 @@ fn spawn_usage_report(
 ///
 /// Emits [`METRIC_REPORT_FAILURES`] so dropped billing events are visible
 /// on a dashboard rather than only in debug logs.
-fn report_delivery(result: Result<SubResponse, SubRequestError>) {
+fn report_delivery(result: Result<SubResponse, FilterError>) {
     match result {
         Ok(resp) if is_success(resp.status) => {
             trace!(status = resp.status, "metering usage report sent");
@@ -1519,20 +1557,9 @@ fn report_callout_headers(outcome: AuthOutcome) -> Option<http::HeaderMap> {
 // URL Construction
 // -----------------------------------------------------------------------------
 
-/// A bodiless GET sub-request for the entitlement balance probe, carrying the
-/// resolved internal-auth headers (empty when no token is configured).
-fn balance_probe_request(headers: http::HeaderMap) -> SubRequest {
-    SubRequest {
-        method: http::Method::GET,
-        uri: http::Uri::default(),
-        headers,
-        body: Bytes::new(),
-    }
-}
-
-/// Build the entitlement balance check URL for a tenant and model.
-fn build_balance_url(base_url: &str, customer_id: &str, feature_key: &str, model: &str) -> String {
-    let base = base_url.trim_end_matches('/');
+/// Build the entitlement balance check path for a tenant and model.
+fn build_balance_path(base_path: &str, customer_id: &str, feature_key: &str, model: &str) -> String {
+    let base = base_path.trim_end_matches('/');
     let customer = utf8_percent_encode(customer_id, PATH_SEGMENT);
     let feature = utf8_percent_encode(feature_key, PATH_SEGMENT);
     let model = utf8_percent_encode(model, PATH_SEGMENT);

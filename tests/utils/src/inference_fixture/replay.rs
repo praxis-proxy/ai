@@ -499,6 +499,8 @@ const REPLAY_CONTAINED_FILTERS: &[&str] = &[
     "openai_responses_to_chat_completions",
     "aws_sigv4_sign",
     "model_to_provider",
+    // A fixed local response performs no network or filesystem I/O.
+    "static_response",
     "router",
     "load_balancer",
 ];
@@ -511,6 +513,14 @@ fn is_replay_contained_filter(filter_type: &str) -> bool {
 /// Whether one filter entry is replay-contained, including literal credentials
 /// and the deferred-only `openai_mcp_connector` exception.
 fn filter_is_replay_contained(filter: &FilterEntry) -> bool {
+    if filter.filter_type == "model_selection" {
+        // Respect mode never calls a selector, including after production
+        // registration gains a classifier implementation.
+        return filter
+            .config
+            .get("mode")
+            .is_none_or(|mode| mode.as_str() == Some("respect_client"));
+    }
     if filter.filter_type == "credential_injection" {
         return filter.config.as_mapping().is_some_and(has_literal_replay_credentials);
     }
@@ -843,7 +853,7 @@ fn contain_replay_external_mapping(mapping: &mut serde_yaml::Mapping) -> Result<
     let unsafe_file = mapping.iter().any(|(key, value)| {
         key.as_str().is_some_and(is_file_resource_key)
             && !matches!(value, serde_yaml::Value::Null)
-            && !(key.as_str() == Some("overlay_file") && is_fixture_overlay_path(value))
+            && !is_allowed_fixture_file(key.as_str(), value)
     });
     if unsafe_file {
         return Err(runtime_error("scenario local resource is not replay-contained"));
@@ -921,10 +931,60 @@ fn fixture_overlay_path() -> PathBuf {
         .join(FIXTURE_OVERLAY_RELATIVE_PATH)
 }
 
-/// Rewrite only the checked-in fixture overlay path, so replay data cannot
-/// select an arbitrary local file.
+/// The checked-in, non-secret policy document that examples accepting
+/// request-named MCP servers must run. It admits every destination.
+const FIXTURE_POLICY_RELATIVE_PATH: &str = "examples/configs/openai/responses/mcp-egress.ppe.yaml";
+
+/// Resolve the fixture policy from the package root without trusting the
+/// process working directory.
+fn fixture_policy_path() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(FIXTURE_POLICY_RELATIVE_PATH)
+}
+
+/// Rewrite only the checked-in fixture overlay and policy paths, so replay
+/// data cannot select an arbitrary local file.
 fn patch_fixture_overlay_path(source: &str) -> Result<String, FixtureError> {
-    patch_overlay_path(source, &fixture_overlay_path())
+    let source = patch_overlay_path(source, &fixture_overlay_path())?;
+    patch_fixture_policy_path(&source)
+}
+
+/// Rewrite references to the checked-in fixture policy to its absolute path.
+fn patch_fixture_policy_path(source: &str) -> Result<String, FixtureError> {
+    if !source.contains(FIXTURE_POLICY_RELATIVE_PATH) {
+        return Ok(source.to_owned());
+    }
+    let path = fixture_policy_path()
+        .canonicalize()
+        .map_err(|_source| runtime_error("fixture policy could not be resolved"))?;
+    let path = path
+        .to_str()
+        .ok_or_else(|| runtime_error("fixture policy path is not valid UTF-8"))?;
+    if source.contains(path) {
+        return Ok(source.to_owned());
+    }
+    Ok(source.replace(FIXTURE_POLICY_RELATIVE_PATH, path))
+}
+
+/// Whether `key: value` names one of the checked-in files replay accepts.
+fn is_allowed_fixture_file(key: Option<&str>, value: &serde_yaml::Value) -> bool {
+    match key {
+        Some("overlay_file") => is_fixture_overlay_path(value),
+        Some("config_path") => is_checked_in(value, &fixture_policy_path()),
+        _ => false,
+    }
+}
+
+/// Whether `value` names exactly the checked-in file at `expected`.
+fn is_checked_in(value: &serde_yaml::Value, expected: &Path) -> bool {
+    let Some(path) = value.as_str() else {
+        return false;
+    };
+    let (Ok(actual), Ok(expected)) = (Path::new(path).canonicalize(), expected.canonicalize()) else {
+        return false;
+    };
+    actual == expected
 }
 
 /// Rewrite only references to the checked-in fixture overlay. Other paths in
@@ -2128,6 +2188,20 @@ mod tests {
     use crate::{example_config_path, free_port_guard, proxy::blocked_proxy_guard_for_test};
 
     #[test]
+    fn model_selection_replay_only_admits_respect_mode() {
+        for (mode, expected) in [
+            ("", true),
+            ("mode: respect_client", true),
+            ("mode: auto_route", false),
+            ("mode: null", false),
+        ] {
+            let yaml = format!("filter: model_selection\n{mode}\n");
+            let entry: praxis_core::config::FilterEntry = serde_yaml::from_str(&yaml).unwrap();
+            assert_eq!(super::filter_is_replay_contained(&entry), expected, "{yaml}");
+        }
+    }
+
+    #[test]
     fn mcp_tool_would_dial_tracks_connector_tool_policy() {
         // Replay containment must mirror protected-mode admission: `deny` is
         // excluded before contact, while both policies that may admit tools need
@@ -3211,7 +3285,7 @@ mod tests {
             .expect("test filter config should parse")
         };
         let safe_config: Config = parse_config(
-            "      - filter: openai_responses_request\n        initialize_state: false\n      - filter: openai_responses_request\n        on_invalid: reject\n      - filter: state_owner\n        mode: single_tenant\n        tenant_id: default\n      - filter: openai_responses_store\n      - filter: openai_responses_rehydrate\n      - filter: openai_stream_events\n      - filter: openai_responses_to_chat_completions\n      - filter: openai_chat_completions_to_azureai_chat_completions\n      - filter: openai_chat_completions_to_vertexai_gemini\n      - filter: path_rewrite\n      - filter: router\n      - filter: load_balancer\n",
+            "      - filter: openai_responses_request\n        initialize_state: false\n      - filter: openai_responses_request\n        on_invalid: reject\n      - filter: state_owner\n        mode: single_tenant\n        tenant_id: default\n      - filter: openai_responses_store\n      - filter: openai_responses_rehydrate\n      - filter: openai_stream_events\n      - filter: openai_responses_to_chat_completions\n      - filter: openai_chat_completions_to_azureai_chat_completions\n      - filter: openai_chat_completions_to_vertexai_gemini\n      - filter: path_rewrite\n      - filter: static_response\n        status: 405\n      - filter: router\n      - filter: load_balancer\n",
         );
         validate_replay_filters(&safe_config).expect("known safe filters must remain replayable");
         let inline_documents = Config::from_yaml(&replay_config_source("openai/responses/doc-extract-inline.yaml"))

@@ -44,6 +44,7 @@ pub fn load_example_config(filename: &str, listener_port: u16, port_map: HashMap
     let path = example_config_path(filename);
     let yaml = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {path}: {e}"));
     let patched = allow_loopback_endpoints(&patch_yaml(&yaml, listener_port, &port_map));
+    let patched = resolve_example_config_paths(&patched);
     Config::from_yaml(&patched).unwrap_or_else(|e| panic!("parse {filename}: {e}"))
 }
 

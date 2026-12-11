@@ -527,6 +527,11 @@ impl McpCallout {
         }
     }
 
+    /// Whether this callout uses a broker in the bound outbound chain.
+    pub(crate) fn is_broker(&self) -> bool {
+        self.chain_selects
+    }
+
     /// Whether private/loopback MCP destinations are permitted for this callout.
     pub(crate) fn allow_private(&self) -> bool {
         self.allow_private
@@ -965,6 +970,12 @@ impl McpSubrequestClient {
             DialTarget::Chain(stage) => stage.stage(&mut extensions),
         }
         let origin = origin_form(uri).map_err(StreamableHttpError::Client)?;
+        let mut headers = headers;
+        if matches!(self.target, DialTarget::Url(_)) {
+            // Core supplies `Host` only after the outbound chain's request
+            // filters; set it first so `policy` sees the destination host.
+            headers.insert(http::header::HOST, url_host(uri).map_err(StreamableHttpError::Client)?);
+        }
 
         let request = SubRequest {
             method,
@@ -1907,6 +1918,18 @@ fn origin_form(url: &str) -> Result<http::Uri, McpTransportError> {
     path_and_query.parse().map_err(|_error| McpTransportError::Target)
 }
 
+/// The `Host` value for an absolute MCP URL: its host and, when present, its
+/// port. Never carries userinfo.
+fn url_host(url: &str) -> Result<HeaderValue, McpTransportError> {
+    let uri: http::Uri = url.parse().map_err(|_error| McpTransportError::Target)?;
+    let host = uri.host().ok_or(McpTransportError::Target)?;
+    let value = match uri.port_u16() {
+        Some(port) => HeaderValue::from_str(&format!("{host}:{port}")),
+        None => HeaderValue::from_str(host),
+    };
+    value.map_err(|_error| McpTransportError::Target)
+}
+
 /// Read back a recorded transport signal as a caller-facing [`McpClientError`],
 /// if one was observed on the callout.
 ///
@@ -2608,6 +2631,106 @@ mod tests {
         assert_eq!(projected.flags(), parent.flags());
     }
 
+    #[tokio::test]
+    async fn url_dialed_exchange_carries_its_host_before_the_chain_runs() {
+        let callout = McpCallout::fabricated(true).expect("callout");
+        let client = McpSubrequestClient::control(
+            callout,
+            Duration::from_secs(5),
+            UrlResolutionPolicy::ClientPerCall,
+            None,
+        );
+        let signal = client.signal_handle();
+        let (request, _extensions, _deadline) = client
+            .prepare_staged_request(
+                Method::POST,
+                "http://127.0.0.1:8321/mcp",
+                Bytes::new(),
+                HeaderMap::new(),
+                &signal,
+            )
+            .await
+            .expect("request prepares without dialing");
+        assert_eq!(
+            request.headers.get(http::header::HOST).and_then(|v| v.to_str().ok()),
+            Some("127.0.0.1:8321"),
+            "policy in the outbound chain sees the destination host"
+        );
+    }
+
+    #[test]
+    fn url_host_keeps_an_explicit_port_and_drops_userinfo() {
+        assert_eq!(url_host("https://mcp.example.com/mcp").unwrap(), "mcp.example.com");
+        assert_eq!(url_host("http://user:pw@127.0.0.1:9000/mcp").unwrap(), "127.0.0.1:9000");
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercise captured downstream facts through cloned MCP callouts"
+    )]
+    async fn mcp_callout_clones_preserve_downstream_socket_context() {
+        use praxis_filter::{FilterAction, FilterError, FilterFactory, HttpFilter, Rejection};
+
+        /// Inspect the captured runtime through the real outbound executor.
+        struct AddressProbe;
+
+        #[async_trait::async_trait]
+        impl HttpFilter for AddressProbe {
+            fn name(&self) -> &'static str {
+                "address_probe"
+            }
+
+            async fn on_request(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+                assert_eq!(ctx.client_socket_addr, Some("192.0.2.10:50001".parse().unwrap()));
+                assert_eq!(ctx.local_socket_addr, Some("192.0.2.20:8443".parse().unwrap()));
+                assert_eq!(ctx.client_addr, Some("192.0.2.10".parse().unwrap()));
+                assert!(ctx.downstream_tls);
+                Ok(FilterAction::Reject(Rejection::status(204)))
+            }
+        }
+
+        let callout = {
+            let mut registry = FilterRegistry::with_builtins();
+            registry
+                .register(
+                    "address_probe",
+                    FilterFactory::Http(Arc::new(|_| Ok(Box::new(AddressProbe)))),
+                )
+                .unwrap();
+            let mut entries = serde_yaml::from_str::<Vec<FilterEntry>>("- filter: address_probe\n").unwrap();
+            let mut pipeline = FilterPipeline::build(&mut entries, &registry).unwrap();
+            pipeline.set_allow_private_upstreams(true);
+            let request = make_request(Method::POST, "/v1/responses");
+            let mut ctx = make_filter_context(&request);
+            ctx.client_socket_addr = Some("192.0.2.10:50001".parse().unwrap());
+            ctx.local_socket_addr = Some("192.0.2.20:8443".parse().unwrap());
+            ctx.client_addr = Some("192.0.2.10".parse().unwrap());
+            ctx.downstream_tls = true;
+            McpCallout::from_context(&ctx, Arc::new(pipeline)).unwrap()
+        };
+        for callout in [callout.clone(), callout] {
+            let client = McpSubrequestClient::control(
+                callout,
+                Duration::from_secs(5),
+                UrlResolutionPolicy::OperatorCached,
+                None,
+            );
+            let response = client
+                .execute(
+                    Method::POST,
+                    "http://127.0.0.1:8321/mcp",
+                    Bytes::new(),
+                    HeaderMap::new(),
+                    4096,
+                    &client.signal_handle(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status, 204, "the outbound probe handled the exchange locally");
+        }
+    }
+
     // -- SSRF hook (codex finding: chain propagates real posture) --------------
 
     fn addr(literal: &str) -> SocketAddr {
@@ -2805,6 +2928,7 @@ mod tests {
             status,
             version: http::Version::HTTP_11,
             headers,
+            trailers: None,
             body: Bytes::from_static(body),
         }
     }

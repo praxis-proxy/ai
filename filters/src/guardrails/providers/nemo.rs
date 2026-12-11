@@ -12,6 +12,7 @@ use http::{HeaderMap, HeaderValue, Method};
 use praxis_ai_apis::{
     callout_target::{AddressPolicy, validate_configured_http_target, validate_resolved_addrs},
     credential_source::{self, CredentialSource, DiagnosticContext, SecretHandle, WatchHandle},
+    guardrail_messages::{GuardrailTextLocations, ReasoningKind},
     subrequest::{SubRequest, SubRequestClient, SubResponse},
 };
 use praxis_core::connectivity::{PreparedTarget, UrlResolutionPolicy, UrlTargetError, prepare_url_target_with_policy};
@@ -125,6 +126,35 @@ struct NemoGuardrailsRequest<'a> {
     config_ids: Option<&'a [String]>,
     /// Rail types `NeMo` should run for this check (`input` or `output`).
     rail_types: &'static [&'static str],
+    /// Proxy-generated metadata for a reasoning target.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context: Option<serde_json::Value>,
+}
+
+/// Wire messages for a prefix, ordinary output, or marked reasoning check.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum NemoMessages<'a> {
+    /// Existing request prefix or isolated answer.
+    Standard(&'a [serde_json::Value]),
+    /// Empty user entry followed by the borrowed assistant reasoning message.
+    Reasoning((serde_json::Value, &'a serde_json::Value)),
+}
+
+impl<'a> NemoMessages<'a> {
+    /// Place the context-bearing reasoning check after an empty user turn.
+    fn for_check(messages: &'a [serde_json::Value], kind: Option<ReasoningKind>) -> Result<Self, FilterError> {
+        if kind.is_none() {
+            return Ok(Self::Standard(messages));
+        }
+        let [target] = messages else {
+            return Err("invalid reasoning check target".into());
+        };
+        Ok(Self::Reasoning((
+            serde_json::json!({"role":"user", "content":""}),
+            target,
+        )))
+    }
 }
 
 /// Outgoing request payload for `NeMo`
@@ -133,7 +163,7 @@ struct NemoRequest<'a, 'b> {
     /// Model name
     model: &'a str,
     /// List of messages to evaluate.
-    messages: &'b [serde_json::Value],
+    messages: NemoMessages<'b>,
     /// `NeMo` guardrails options for `/v1/checks`.
     guardrails: NemoGuardrailsRequest<'a>,
 }
@@ -254,14 +284,19 @@ impl NemoProvider {
         messages: Vec<serde_json::Value>,
         phase: GuardPhase,
         runtime: &GuardCalloutRuntime<'_>,
-        native_text: bool,
+        native: Option<&GuardrailTextLocations>,
     ) -> Result<GuardResult, FilterError> {
         let indices = target_message_indices(&messages, phase);
         if indices.is_empty() {
             return Ok(GuardResult::Pass);
         }
         ensure_check_limit(indices.len(), self.max_message_checks)?;
-        let policy = MessageCheckPolicy { phase, native_text };
+        let policy = MessageCheckPolicy {
+            phase,
+            native,
+            sanitize_diagnostics: phase == GuardPhase::Response
+                && native.is_some_and(GuardrailTextLocations::contains_reasoning),
+        };
         self.evaluate_messages(messages, indices, runtime, policy).await
     }
 
@@ -275,7 +310,7 @@ impl NemoProvider {
         messages: Vec<serde_json::Value>,
         indices: Vec<usize>,
         runtime: &GuardCalloutRuntime<'_>,
-        policy: MessageCheckPolicy,
+        policy: MessageCheckPolicy<'_>,
     ) -> Result<GuardResult, FilterError> {
         ensure_deadline_remaining(runtime.deadline)?;
 
@@ -309,7 +344,7 @@ impl NemoProvider {
         messages: &[serde_json::Value],
         end: usize,
         runtime: &GuardCalloutRuntime<'_>,
-        policy: MessageCheckPolicy,
+        policy: MessageCheckPolicy<'_>,
     ) -> Result<(usize, NemoVerdict), FilterError> {
         ensure_deadline_remaining(runtime.deadline)?;
         let target = messages
@@ -321,12 +356,9 @@ impl NemoProvider {
                 .ok_or_else(|| -> FilterError { "ai_guardrails (nemo): invalid message index".into() })?,
             GuardPhase::Response => std::slice::from_ref(target),
         };
-        let verdict = self.check_messages(context, policy.phase, runtime).await?;
-        let verdict = if policy.native_text && unchanged_text_parts(&verdict, target) {
-            NemoVerdict::Pass
-        } else {
-            normalize_unchanged_modification(verdict, target)
-        };
+        let kind = policy.native.and_then(|locations| locations.reasoning_kind(end));
+        let result = self.check_messages(context, policy.phase, runtime, kind).await;
+        let verdict = policy.verdict(result, target, kind)?;
         Ok((end, verdict))
     }
 
@@ -336,8 +368,9 @@ impl NemoProvider {
         messages: &[serde_json::Value],
         phase: GuardPhase,
         runtime: &GuardCalloutRuntime<'_>,
+        kind: Option<ReasoningKind>,
     ) -> Result<NemoVerdict, FilterError> {
-        let request = build_request(&self.model, messages, phase, self.guardrails.as_ref())?;
+        let request = build_request(&self.model, messages, phase, self.guardrails.as_ref(), kind)?;
         let response = Box::pin(self.execute_callout(request, runtime)).await?;
         ensure_success_status(&response)?;
         let nemo_response: NemoResponse = serde_json::from_slice(&response.body).map_err(|error| -> FilterError {
@@ -587,11 +620,48 @@ fn ensure_deadline_remaining(deadline: Instant) -> Result<(), FilterError> {
 
 /// Phase and text representation used by every check in one evaluation.
 #[derive(Clone, Copy)]
-struct MessageCheckPolicy {
+struct MessageCheckPolicy<'a> {
     /// Whether the checked messages belong to the request or response.
     phase: GuardPhase,
     /// Whether canonical text parts use the native redaction contract.
-    native_text: bool,
+    native: Option<&'a GuardrailTextLocations>,
+    /// All checks on a reasoning-bearing response use content-free diagnostics.
+    sanitize_diagnostics: bool,
+}
+
+impl MessageCheckPolicy<'_> {
+    /// Compare with the checked target before deciding whether it can be rewritten.
+    fn verdict(
+        self,
+        result: Result<NemoVerdict, FilterError>,
+        target: &serde_json::Value,
+        kind: Option<ReasoningKind>,
+    ) -> Result<NemoVerdict, FilterError> {
+        let mut verdict = if self.sanitize_diagnostics {
+            result.map_err(|_provider_error| -> FilterError {
+                "NeMo check failed while screening a reasoning response".into()
+            })?
+        } else {
+            result?
+        };
+        if self.sanitize_diagnostics {
+            // Provider errors and rail names can echo either the answer or the reasoning.
+            match &mut verdict {
+                NemoVerdict::Block { reason } | NemoVerdict::Modified { reason, .. } => {
+                    "response screening policy".clone_into(reason);
+                },
+                NemoVerdict::Pass => {},
+            }
+        }
+        if self.native.is_some() && unchanged_text_parts(&verdict, target) {
+            return Ok(NemoVerdict::Pass);
+        }
+        let verdict = normalize_unchanged_modification(verdict, target);
+        if kind.is_some() && matches!(verdict, NemoVerdict::Modified { .. }) {
+            return Err("NeMo modified reasoning that cannot be safely rewritten".into());
+        }
+        Ok(verdict)
+    }
 }
 
 /// Decide the verdict after all started checks have completed.
@@ -765,13 +835,17 @@ fn build_request<'a>(
     messages: &[serde_json::Value],
     phase: GuardPhase,
     guardrails: Option<&'a NemoGuardrails>,
+    kind: Option<ReasoningKind>,
 ) -> Result<SubRequest, FilterError> {
     let payload = NemoRequest {
         model,
-        messages,
+        messages: NemoMessages::for_check(messages, kind)?,
         guardrails: NemoGuardrailsRequest {
             config_ids: guardrails.map(|settings| settings.config_ids.as_slice()),
             rail_types: rail_types_for_phase(phase),
+            context: kind.map(
+                |kind| serde_json::json!({"praxis_guardrails": {"protocol": kind.protocol(), "content_kind": kind}}),
+            ),
         },
     };
     let body =
@@ -1033,6 +1107,7 @@ guardrails:
             &messages,
             GuardPhase::Request,
             config.guardrails.as_ref(),
+            None,
         )
         .unwrap();
 
@@ -1049,7 +1124,14 @@ guardrails:
     #[test]
     fn request_omits_unconfigured_config_ids() {
         let config: NemoConfig = serde_yaml::from_str("endpoint: http://localhost:8000").unwrap();
-        let request = build_request(&config.model, &[], GuardPhase::Response, config.guardrails.as_ref()).unwrap();
+        let request = build_request(
+            &config.model,
+            &[],
+            GuardPhase::Response,
+            config.guardrails.as_ref(),
+            None,
+        )
+        .unwrap();
 
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&request.body).unwrap(),
@@ -1113,7 +1195,7 @@ guardrails:
     #[test]
     fn build_request_includes_phase_specific_rail_types() {
         let messages = vec![serde_json::json!({"role": "user", "content": "hello"})];
-        let request = build_request("test", &messages, GuardPhase::Request, None).unwrap();
+        let request = build_request("test", &messages, GuardPhase::Request, None, None).unwrap();
         let payload: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
 
         assert_eq!(payload["guardrails"]["rail_types"], serde_json::json!(["input"]));
@@ -1436,5 +1518,26 @@ guardrails:
     fn ca_file_rejects_empty_path() {
         let error = load_provider_ca("").unwrap_err();
         assert!(format!("{error}").contains("must not be empty"));
+    }
+
+    #[test]
+    fn marked_reasoning_check_requires_exactly_one_assistant_target() {
+        let messages = [
+            serde_json::json!({"role":"assistant","content":"first"}),
+            serde_json::json!({"role":"assistant","content":"second"}),
+        ];
+        for targets in [&[][..], &messages[..]] {
+            let result = build_request(
+                "test",
+                targets,
+                GuardPhase::Response,
+                None,
+                Some(ReasoningKind::ReasoningText),
+            );
+            assert!(
+                matches!(result, Err(error) if error.to_string() == "invalid reasoning check target"),
+                "a marker must identify a single output before issuing a callout"
+            );
+        }
     }
 }

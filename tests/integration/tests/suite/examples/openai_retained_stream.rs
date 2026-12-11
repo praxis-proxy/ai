@@ -26,7 +26,8 @@ fn budgeted_agentic_config(
     let with_store = with_budget.replace("sqlite://responses.db?mode=rwc", db.url());
     let with_key = with_store.replace("env_var: WEB_SEARCH_API_KEY", "value: test-key");
     let patched = patch_yaml(&with_key, proxy_port, &HashMap::from([("127.0.0.1:3001", model_port)]));
-    praxis_core::config::Config::from_yaml(&patched).expect("parse budgeted agentic config")
+    praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&patched))
+        .expect("parse budgeted agentic config")
 }
 
 #[test]

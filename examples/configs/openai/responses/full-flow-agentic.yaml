@@ -358,6 +358,9 @@ listeners:
 #      No shared condition (see that chain's note).
 #   4. unsupported-method returns 405 if no handler accepted the request.
 clusters:
+  - name: "chat-completions-backend"
+    endpoints:
+      - "127.0.0.1:3001"
   # MCP server behind the broker in openai_mcp_connector's outbound_chain.
   - name: trusted-mcp
     endpoints: ["127.0.0.1:8001"]
@@ -698,13 +701,11 @@ filter_chains:
       # plain pre-read phase here. It is inert on requests without
       # context_management, and OpenAI-bound traffic skips it with the rest of
       # this chain. Its anonymous summarization callout targets the gateway's own
-      # Chat backend; a deployment points inference_url at whatever summarizer it
-      # trusts.
+      # Chat Completions cluster.
       - filter: openai_responses_compact
         allow_pre_security_callout: true
-        inference_url: "http://127.0.0.1:3001/v1/chat/completions"
-        allow_private_inference_url: true
-        # Summarizer model served by inference_url. Deployments set this to the
+        cluster: chat-completions-backend
+        # Summarizer model served by the cluster. Deployments set this to the
         # model their summarization endpoint serves (tests substitute it).
         default_model: gpt-4o-mini
         timeout_ms: 60000
@@ -962,13 +963,11 @@ filter_chains:
                       application_provider: vllm
                     endpoints:
                       - "127.0.0.1:3001"
-                  - name: "chat-completions-backend"
+                  - name: chat-completions-backend
                     # Gateway-owned Chat Completions backend.
                     http:
                       application_protocol: openai_chat_completions
                       application_provider: vllm
-                    endpoints:
-                      - "127.0.0.1:3001"
 
               # ---- Protocol-adaptive body builders (run AFTER selection) ----
               # Exactly one branch fires, chosen by the selected upstream's
