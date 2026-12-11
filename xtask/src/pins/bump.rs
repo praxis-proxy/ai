@@ -127,21 +127,7 @@ fn stage_all(repo: &mut Repo, pins: &[Pin]) -> Result<Vec<Outcome>, String> {
             // One discovery covers both vLLM pins, whether one or both were
             // selected, so the pair stays in report order.
             Pin::Vllm if selected(Pin::Vllm) || selected(Pin::VllmCpu) => {
-                eprintln!("checking {} and {}...", Pin::Vllm.name(), Pin::VllmCpu.name());
-                let old_gpu = Pin::Vllm.current(&before)?.to_owned();
-                let old_cpu = Pin::VllmCpu.current(&before)?.to_owned();
-                let pair = discover_vllm_pair(&old_gpu, &old_cpu, &upstream).unwrap_or_else(|e| {
-                    vec![
-                        Outcome::Skipped(Pin::Vllm, e.clone()),
-                        Outcome::Skipped(Pin::VllmCpu, e),
-                    ]
-                });
-                for outcome in pair {
-                    if let Outcome::Bump(update) = &outcome {
-                        stage(repo, update)?;
-                    }
-                    outcomes.push(outcome);
-                }
+                outcomes.extend(stage_vllm_pair(repo, &before, &upstream)?);
             },
             // The pair was handled with `Pin::Vllm` above.
             Pin::VllmCpu => {},
@@ -157,6 +143,28 @@ fn stage_all(repo: &mut Repo, pins: &[Pin]) -> Result<Vec<Outcome>, String> {
         }
     }
     Ok(outcomes)
+}
+
+/// Discover and stage the GPU/CPU vLLM image pair, returning both outcomes.
+///
+/// Discovery problems skip the pair (as they skipped each pin before the
+/// pair existed) instead of failing the run; staging problems still fail it.
+fn stage_vllm_pair(repo: &mut Repo, before: &Manifests, upstream: &Upstream) -> Result<Vec<Outcome>, String> {
+    eprintln!("checking {} and {}...", Pin::Vllm.name(), Pin::VllmCpu.name());
+    let old_gpu = Pin::Vllm.current(before)?.to_owned();
+    let old_cpu = Pin::VllmCpu.current(before)?.to_owned();
+    let pair = discover_vllm_pair(&old_gpu, &old_cpu, upstream).unwrap_or_else(|e| {
+        vec![
+            Outcome::Skipped(Pin::Vllm, e.clone()),
+            Outcome::Skipped(Pin::VllmCpu, e),
+        ]
+    });
+    for outcome in &pair {
+        if let Outcome::Bump(update) = outcome {
+            stage(repo, update)?;
+        }
+    }
+    Ok(pair)
 }
 
 // -----------------------------------------------------------------------------
