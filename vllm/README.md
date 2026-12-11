@@ -347,9 +347,9 @@ base.
 ### Base image updates
 
 A base bump changes two files in one change: `FROM` in `Containerfile.cpu`
-and `base_image` in `images-cpu.json`, rewritten by
-`cargo xtask bump-pins --pin vllm-cpu` together with `--pin vllm` (the weekly
-`Bump Pins` workflow does both at once), and `check-pins` fails if either
-drifts or if the two vLLM Containerfiles carry different release tags. The
-weekly run's report lists the CPU revalidation checklist alongside the GPU
-one.
+and `base_image` in `images-cpu.json`, rewritten by `cargo xtask bump-pins`
+(`--pin vllm` or `--pin vllm-cpu` — either selector moves both images as one
+pair, because `check-pins` fails if the two Containerfiles carry different
+release tags; a release missing either Docker Hub image skips the pair), and
+`check-pins` fails if either site drifts. The weekly run's report lists the
+CPU revalidation checklist alongside the GPU one.
