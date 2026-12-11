@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use http::HeaderName;
 use praxis_ai_apis::RecordAiMetadata as _;
-use praxis_filter::{FilterAction, HttpFilterContext, Rejection};
+use praxis_filter::{FilterAction, HttpFilterContext, PendingHeaderResult, Rejection};
 
 use crate::{inference::model_selection::error, routing::overlay::RouteSnapshot};
 
@@ -31,11 +31,10 @@ pub(crate) fn validate_route_binding(
     let Some(binding) = ctx.extensions.get::<PolicyRouteBinding>() else {
         return Ok(());
     };
-    let model = ctx.request.headers.get(header).and_then(|value| value.to_str().ok());
     if ctx.cluster.is_none()
         && ctx.filter_metadata.get("mcp.method").is_none()
         && binding.catalog_hash == snapshot.content_hash
-        && model == Some(binding.model.as_ref())
+        && identity_matches(ctx, header, &binding.model)
     {
         return Ok(());
     }
@@ -53,5 +52,17 @@ pub(crate) fn mark_route_binding(ctx: &mut HttpFilterContext<'_>, action: &Filte
         && let Some(binding) = ctx.extensions.get_mut::<PolicyRouteBinding>()
     {
         binding.routed_cluster.clone_from(&ctx.cluster);
+    }
+}
+
+/// Require the router's identity to survive pending downstream header mutations.
+pub(crate) fn identity_matches(ctx: &HttpFilterContext<'_>, header: &HeaderName, model: &str) -> bool {
+    if ctx.request.headers.get(header).and_then(|value| value.to_str().ok()) != Some(model) {
+        return false;
+    }
+    match ctx.pending_header_value(header) {
+        Ok(PendingHeaderResult::Absent) => true,
+        Ok(PendingHeaderResult::Value(value)) => value == model,
+        Ok(PendingHeaderResult::Removed) | Err(_) => false,
     }
 }

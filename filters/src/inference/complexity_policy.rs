@@ -16,7 +16,7 @@ use config::FailureAction;
 pub use evidence::{ClassifierRevision, Complexity, ComplexityEvidence, DegradeReason, RankedComplexity};
 use praxis_ai_apis::RecordAiMetadata as _;
 use praxis_filter::{FilterError, HttpFilterContext, Rejection};
-pub(crate) use routing::{PolicyRouteBinding, mark_route_binding, validate_route_binding};
+pub(crate) use routing::{PolicyRouteBinding, identity_matches, mark_route_binding, validate_route_binding};
 use serde_json::{Map, Value};
 
 use super::{SemanticModelSelector, model_selection::error};
@@ -135,6 +135,9 @@ fn validate_ranking(ranked: &[RankedComplexity]) -> Result<(), DegradeReason> {
                 .any(|prior| prior.label == entry.label || prior.score < entry.score)
         {
             return Err(DegradeReason::InvalidEvidence);
+        }
+        if Complexity::parse(&entry.label).is_none() {
+            return Err(DegradeReason::UnknownLabel);
         }
     }
     Ok(())

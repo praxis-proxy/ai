@@ -152,11 +152,25 @@ impl Fixture {
         );
         let mut yaml = serde_yaml::to_value(config).unwrap();
         let filters = yaml["filter_chains"][0]["filters"].as_sequence_mut().unwrap();
-        filters[0]["complexity_policy"]["overlay_file"] = self.overlay.path().to_str().unwrap().into();
-        filters[1]["overlay_file"] = self.overlay.path().to_str().unwrap().into();
+        for filter in filters.iter_mut() {
+            if filter["filter"] == "model_selection" {
+                filter["complexity_policy"]["overlay_file"] = self.overlay.path().to_str().unwrap().into();
+            } else if filter["filter"] == "intelligent_route" {
+                filter["overlay_file"] = self.overlay.path().to_str().unwrap().into();
+            }
+        }
         if inject {
-            filters.insert(1, serde_yaml::from_str("filter: authorization_witness").unwrap());
-            filters.insert(0, serde_yaml::from_str("filter: evidence_fixture").unwrap());
+            let selection = filters
+                .iter()
+                .position(|filter| filter["filter"] == "model_selection")
+                .unwrap();
+            let mut evidence: serde_yaml::Value = serde_yaml::from_str("filter: evidence_fixture").unwrap();
+            evidence["conditions"] = filters[selection]["conditions"].clone();
+            filters.insert(
+                selection + 1,
+                serde_yaml::from_str("filter: authorization_witness").unwrap(),
+            );
+            filters.insert(selection, evidence);
         }
         praxis_core::config::Config::from_yaml(&serde_yaml::to_string(&yaml).unwrap()).unwrap()
     }
@@ -175,6 +189,15 @@ impl Fixture {
             "forbidden pool must never receive a request"
         );
     }
+}
+
+fn configured_filter<'a>(config: &'a mut serde_yaml::Value, name: &str) -> &'a mut serde_yaml::Value {
+    config["filter_chains"][0]["filters"]
+        .as_sequence_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|filter| filter["filter"] == name)
+        .unwrap()
 }
 
 fn registry() -> praxis_filter::FilterRegistry {
@@ -196,6 +219,10 @@ fn registry() -> praxis_filter::FilterRegistry {
 
 fn post(label: &str, extra: &str) -> String {
     let body = r#"{"model":"client-choice","messages":[{"role":"user","content":"private-marker-513"}],"stream":false,"extra":{"z":1,"a":2}}"#;
+    post_body(label, extra, body)
+}
+
+fn post_body(label: &str, extra: &str, body: &str) -> String {
     format!(
         "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nX-Test-Label: {label}\r\nX-Gateway-Model-Name: forged\r\nX-Gateway-Model-Name: remote-model\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
@@ -272,17 +299,16 @@ fn complexity_policy_rejects_router_bypass_and_publication_mismatch() {
     for mismatch in [false, true] {
         let fixture = Fixture::new();
         let mut config = serde_yaml::to_value(fixture.config(true)).unwrap();
-        let filters = config["filter_chains"][0]["filters"].as_sequence_mut().unwrap();
+        let router = configured_filter(&mut config, "intelligent_route");
         // Changing provenance leaves the semantic digest valid, but makes this
         // a different publication snapshot from the one the policy validated.
         let alternate = tempfile::NamedTempFile::new().unwrap();
         if mismatch {
             let original = std::fs::read_to_string(fixture.overlay.path()).unwrap();
             std::fs::write(alternate.path(), original.replace("example-only", "other-publication")).unwrap();
-            filters[3]["overlay_file"] = alternate.path().to_str().unwrap().into();
+            router["overlay_file"] = alternate.path().to_str().unwrap().into();
         } else {
-            filters[3] =
-                serde_yaml::from_str("filter: router\nroutes:\n  - path_prefix: /\n    cluster: remote").unwrap();
+            *router = serde_yaml::from_str("filter: router\nroutes:\n  - path_prefix: /\n    cluster: remote").unwrap();
         }
         let config = praxis_core::config::Config::from_yaml(&serde_yaml::to_string(&config).unwrap()).unwrap();
         let proxy = start_proxy_with_registry(&config, &registry());
@@ -322,20 +348,20 @@ fn complexity_policy_reload_changes_target_and_retains_last_good_on_invalid_upda
     let mut config = serde_yaml::to_value(fixture.config(false)).unwrap();
     // Explicit missing-evidence fallback exercises the production factory and
     // watcher without installing a synthetic classifier in the real server.
-    config["filter_chains"][0]["filters"][0]["complexity_policy"]["on_failure"]["missing_evidence"] =
+    configured_filter(&mut config, "model_selection")["complexity_policy"]["on_failure"]["missing_evidence"] =
         serde_yaml::from_str("{action: fallback, model: small-model}").unwrap();
     let proxy = praxis_test_utils::start_reloadable_proxy(&serde_yaml::to_string(&config).unwrap());
     let raw = http_send(proxy.addr(), &post("IGNORED", ""));
     assert_eq!(parse_status(&raw), 200, "{raw}");
     assert_eq!(parse_body(&raw), "pool-a");
-    config["filter_chains"][0]["filters"][0]["complexity_policy"]["revision"] = "example-policy-2".into();
-    config["filter_chains"][0]["filters"][0]["complexity_policy"]["on_failure"]["missing_evidence"]["model"] =
+    configured_filter(&mut config, "model_selection")["complexity_policy"]["revision"] = "example-policy-2".into();
+    configured_filter(&mut config, "model_selection")["complexity_policy"]["on_failure"]["missing_evidence"]["model"] =
         "reasoning-model".into();
     proxy.reload(&serde_yaml::to_string(&config).unwrap());
     let raw = http_send(proxy.addr(), &post("IGNORED", ""));
     assert_eq!(parse_status(&raw), 200, "{raw}");
     assert_eq!(parse_body(&raw), "pool-b");
-    config["filter_chains"][0]["filters"][0]["complexity_policy"]["on_failure"]["missing_evidence"]["model"] =
+    configured_filter(&mut config, "model_selection")["complexity_policy"]["on_failure"]["missing_evidence"]["model"] =
         "remote-model".into();
     proxy.reload(&serde_yaml::to_string(&config).unwrap());
     let raw = http_send(proxy.addr(), &post("IGNORED", ""));
@@ -345,5 +371,155 @@ fn complexity_policy_reload_changes_target_and_retains_last_good_on_invalid_upda
         "pool-b",
         "invalid residency update must retain the prior pipeline"
     );
+    assert!(fixture.remote.requests().is_empty());
+}
+
+
+#[test]
+fn complexity_policy_omitted_model_uses_evidence_and_preserves_other_body_bytes() {
+    let fixture = Fixture::new();
+    let proxy = start_proxy_with_registry(&fixture.config(true), &registry());
+    let body = r#"{ "messages" : [{"role":"user","content":"private-marker-513"}], "extra":1.2500 }"#;
+    for (label, expected, backend, model) in [
+        ("SIMPLE", "pool-a", &fixture.small, "small-model"),
+        ("REASONING", "pool-b", &fixture.reasoning, "reasoning-model"),
+    ] {
+        let response = http_send(proxy.addr(), &post_body(label, "", body));
+        assert_eq!(parse_status(&response), 200, "{response}");
+        assert_eq!(parse_body(&response), expected);
+        let requests = backend.requests();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].body.starts_with(body.strip_suffix('}').unwrap()));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&requests[0].body).unwrap()["model"],
+            model
+        );
+    }
+    assert!(fixture.remote.requests().is_empty());
+}
+
+#[test]
+fn complexity_policy_example_rejects_bypasses_before_pool_forwarding() {
+    let fixture = Fixture::new();
+    let proxy = start_proxy_with_registry(&fixture.config(true), &registry());
+    for (method, path, status) in [
+        ("GET", "/v1/chat/completions", 405),
+        ("PUT", "/v1/chat/completions?attempt=spoof", 405),
+        ("HEAD", "/v1/chat/completions", 405),
+        ("POST", "/v1/responses", 404),
+        ("GET", "/v1/models", 404),
+    ] {
+        let request = format!(
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nX-Gateway-Model-Name: small-model\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let response = http_send(proxy.addr(), &request);
+        assert_eq!(parse_status(&response), status, "{method} {path}: {response}");
+        if status == 405 {
+            assert!(response.to_ascii_lowercase().contains("allow: post"));
+        }
+    }
+    fixture.assert_no_requests();
+}
+
+#[cfg(feature = "openai-responses")]
+#[test]
+fn complexity_policy_backend_translation_keeps_public_routing_and_authorization_identity() {
+    let fixture = Fixture::new();
+    let mut yaml = serde_yaml::to_value(fixture.config(true)).unwrap();
+    let filters = yaml["filter_chains"][0]["filters"].as_sequence_mut().unwrap();
+    let router = filters
+        .iter()
+        .position(|filter| filter["filter"] == "intelligent_route")
+        .unwrap();
+    filters.insert(
+        router,
+        serde_yaml::from_str(
+            "filter: openai_responses_model_rewrite\nmodel_aliases:\n  small-model: provider-small-v2",
+        )
+        .unwrap(),
+    );
+    let config = praxis_core::config::Config::from_yaml(&serde_yaml::to_string(&yaml).unwrap()).unwrap();
+    let proxy = start_proxy_with_registry(&config, &registry());
+    let response = http_send(proxy.addr(), &post("SIMPLE", ""));
+    assert_eq!(parse_status(&response), 200, "{response}");
+    assert_eq!(parse_body(&response), "pool-a");
+    assert!(
+        response
+            .to_ascii_lowercase()
+            .contains("x-gateway-model-name: small-model")
+    );
+    let requests = fixture.small.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&requests[0].body).unwrap()["model"],
+        "provider-small-v2"
+    );
+    assert!(
+        requests[0]
+            .headers
+            .to_ascii_lowercase()
+            .contains("x-gateway-model-name: small-model")
+    );
+    assert!(fixture.reasoning.requests().is_empty());
+    assert!(fixture.remote.requests().is_empty());
+}
+
+#[test]
+fn complexity_policy_rejects_late_public_identity_mutation() {
+    for change in [
+        "request_set: [{name: X-Gateway-Model-Name, value: remote-model}]",
+        "request_remove: [X-Gateway-Model-Name]",
+        "request_add: [{name: X-Gateway-Model-Name, value: remote-model}]",
+    ] {
+        let fixture = Fixture::new();
+        let mut yaml = serde_yaml::to_value(fixture.config(true)).unwrap();
+        yaml["filter_chains"][0]["filters"]
+            .as_sequence_mut()
+            .unwrap()
+            .push(serde_yaml::from_str(&format!("filter: headers\n{change}")).unwrap());
+        let config = praxis_core::config::Config::from_yaml(&serde_yaml::to_string(&yaml).unwrap()).unwrap();
+        let proxy = start_proxy_with_registry(&config, &registry());
+        let response = http_send(proxy.addr(), &post("SIMPLE", ""));
+        assert_eq!(parse_status(&response), 503, "{change}: {response}");
+        fixture.assert_no_requests();
+    }
+}
+
+#[test]
+fn complexity_policy_required_hook_allows_bodyless_non_chat_requests() {
+    let fixture = Fixture::new();
+    let mut yaml = serde_yaml::to_value(fixture.config(false)).unwrap();
+    let filters = yaml["filter_chains"][0]["filters"].as_sequence_mut().unwrap();
+    // Deliberately exercise selection without the example's method/path guards.
+    filters.retain(|filter| filter["filter"] != "static_response");
+    let selection = filters
+        .iter_mut()
+        .find(|filter| filter["filter"] == "model_selection")
+        .unwrap();
+    selection
+        .as_mapping_mut()
+        .unwrap()
+        .remove(serde_yaml::Value::from("conditions"));
+    let balancer = filters
+        .iter()
+        .position(|filter| filter["filter"] == "load_balancer")
+        .unwrap();
+    filters.insert(balancer, serde_yaml::from_str(
+        "filter: router\nconditions:\n  - when:\n      path: /health\nroutes:\n  - path_prefix: /health\n    cluster: small",
+    ).unwrap());
+    let config = praxis_core::config::Config::from_yaml(&serde_yaml::to_string(&yaml).unwrap()).unwrap();
+    let proxy = start_proxy_with_registry(&config, &registry());
+    for method in ["GET", "HEAD", "OPTIONS"] {
+        let request = format!("{method} /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        let response = http_send(proxy.addr(), &request);
+        assert_eq!(parse_status(&response), 200, "{method}: {response}");
+        assert!(!response.to_ascii_lowercase().contains("x-gateway-model-name:"));
+    }
+    // Chat still requires evidence; broad filter matching must not weaken selection.
+    let response = http_send(proxy.addr(), &post("SIMPLE", ""));
+    assert_eq!(parse_status(&response), 503, "{response}");
+    assert!(parse_body(&response).contains("missing_evidence"));
+    assert_eq!(fixture.small.requests().len(), 3);
+    assert!(fixture.reasoning.requests().is_empty());
     assert!(fixture.remote.requests().is_empty());
 }

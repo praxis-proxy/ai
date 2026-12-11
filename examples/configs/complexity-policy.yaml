@@ -2,7 +2,7 @@
 #
 # Map trusted complexity evidence to a residency-permitted published model.
 # The included overlay is a controlled publication fixture, not a MaaS catalog.
-# Without a 512 evidence producer this example fails closed with 503.
+# Without the #2338 evidence producer this example fails closed with 503.
 #
 # Usage:
 #   cargo run -p praxis-ai-proxy --features complexity-policy -- -c examples/configs/complexity-policy.yaml
@@ -15,7 +15,22 @@ listeners:
 filter_chains:
   - name: inference
     filters:
-      # Install the qualified 512 classifier BEFORE this filter in auto mode.
+      - filter: static_response
+        conditions:
+          - when:
+              path: /v1/chat/completions
+          - unless:
+              methods: [POST]
+        status: 405
+        headers:
+          - name: Allow
+            value: POST
+      - filter: static_response
+        conditions:
+          - unless:
+              path: /v1/chat/completions
+        status: 404
+      # Install the qualified #2338 classifier BEFORE this filter in auto mode.
       # Its body hook publishes ComplexityEvidence into request extensions.
       - filter: model_selection
         conditions:
@@ -47,6 +62,11 @@ filter_chains:
             transport_unavailable: {action: reject, status: 503}
       # Production: model-aware authorization/quota and guardrails go here.
       - filter: intelligent_route
+        conditions:
+          - when:
+              methods: [POST]
+              path: /v1/chat/completions
+        reload: {enabled: false}
         model_header: X-Gateway-Model-Name
         overlay_file: examples/configs/data/complexity-routing-overlay.json
         expected_overlay_scope:

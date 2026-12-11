@@ -46,10 +46,11 @@ pub(crate) struct Mapping {
     /// Published public identity; never a URL, endpoint, or invented cluster.
     pub model: String,
     /// Minimum top-minus-second score for the pinned classifier tuple.
+    /// Any configured value, including zero, requires two scores; omit for top-1 evidence.
     pub min_margin: Option<f32>,
 }
 
-/// The small policy-map/degradation handoff; transport logic remains in 512/515.
+/// The small policy-map/degradation handoff; transport and failure-policy integration remain separate.
 #[derive(Debug, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum FailureAction {
@@ -116,7 +117,9 @@ impl ComplexityPolicyConfig {
 
     /// Check every destination, including affinity/draining candidates, not just the first.
     fn validate_target(&self, model: &str, catalog: &RouteSnapshot) -> Result<(), FilterError> {
-        validate_name(model)?;
+        if !crate::inference::model_selection::valid_model(model) {
+            return Err("complexity_policy: target must satisfy the model_selection model identity contract".into());
+        }
         let mut found = false;
         for candidate in &catalog.candidates {
             if candidate.kind == CapabilityKind::InferenceModel && candidate.name.as_ref() == model {
@@ -135,8 +138,10 @@ impl ComplexityPolicyConfig {
 
 /// Bound configured values before they reach headers or observation labels.
 fn validate_name(value: &str) -> Result<(), FilterError> {
-    if value.trim().is_empty() || !is_promotable_value(value) {
-        return Err("complexity_policy: identities must be nonblank, header-safe and at most 256 bytes".into());
+    if value.trim().is_empty() || !is_promotable_value(value) || value.chars().any(char::is_control) {
+        return Err(
+            "complexity_policy: identities must be nonblank, control-free, header-safe and at most 256 bytes".into(),
+        );
     }
     Ok(())
 }

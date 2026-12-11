@@ -365,12 +365,7 @@ impl HttpFilter for ModelSelectionFilter {
         let validated = ctx.extensions.get::<PolicyRouteBinding>().is_some_and(|binding| {
             binding.routed_cluster.is_some()
                 && binding.routed_cluster == ctx.cluster
-                && ctx
-                    .request
-                    .headers
-                    .get(&self.header)
-                    .and_then(|value| value.to_str().ok())
-                    == Some(binding.model.as_ref())
+                && super::complexity_policy::identity_matches(ctx, &self.header, &binding.model)
         });
         if validated {
             return Ok(SelectedUpstreamBodyOutcome::Continue);
@@ -541,7 +536,7 @@ fn replace_model(body: &mut Option<Bytes>, model: &str, object_is_empty: bool) -
 }
 
 /// Keep published identities readable by Core's ASCII trusted-header consumers.
-fn valid_model(model: &str) -> bool {
+pub(super) fn valid_model(model: &str) -> bool {
     !model.is_empty()
         && model.is_ascii()
         && is_promotable_value(model)

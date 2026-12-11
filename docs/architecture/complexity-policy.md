@@ -1,10 +1,15 @@
 # Complexity policy
 
-The experimental `complexity-policy` feature implements RHAIGW-513 inside
+The experimental `complexity-policy` feature implements the policy in [#2339] inside
 `model_selection`. It maps typed complexity evidence to a permitted published
 public model and reuses the existing identity writer and `intelligent_route`.
 Cost/sensitivity-based selection is **N/A for this preview**. There are no
-cost/sensitivity fields or multi-signal placeholders.
+cost/sensitivity fields or multi-signal placeholders. If those signals become
+required, the classifier owner must first define their versioned evidence and
+score semantics. A policy implementation can then combine qualified signals
+behind the same `SemanticModelSelector` boundary; model publication checks,
+the final identity writer, pool routing and endpoint selection remain shared.
+This preview does not introduce a generic multi-signal configuration.
 
 ## Configuration and publication
 
@@ -46,7 +51,7 @@ as per-caller enforcement. Model-aware authorization still runs after selection.
 ## Execution and ownership
 
 ```text
-512 evidence producer (auto-route pipeline only)
+#2338 evidence producer (auto-route pipeline only)
   -> model_selection: complexity policy + configured degradation handoff
   -> final public body model + X-Gateway-Model-Name
   -> model-aware authorization / quota / guardrails
@@ -54,7 +59,7 @@ as per-caller enforcement. Model-aware authorization still runs after selection.
   -> existing load balancer / serving path -> EPP replica selection
 ```
 
-512 owns transport, input extraction/completeness, correlation and evidence
+#2338 owns transport, input extraction/completeness, correlation and evidence
 validation. Its adapter publishes `ComplexityEvidence` into request extensions
 before model_selection's body hook. The policy consumes that borrowed value; it
 does not parse prompts or call the classifier. This is a consumer projection,
@@ -63,14 +68,16 @@ is explicit. Never populate this extension from client headers.
 
 Only the top received label is considered. An unknown/unmapped top label never
 causes a search for a convenient lower-ranked label. Rankings must be nonempty,
-bounded to the four-label complexity contract, unique, descending, and finite.
-`min_margin` compares top-minus-second scores; an absent second entry is a
-distinct failure. Raw scores are not assumed to be probabilities. The exact
-classifier tuple must match before a margin is used; thresholds must be qualified
-with the actual pinned classifier. Ties pass only if the configured threshold
-allows them. Without a margin rule, a top-1 ranking is accepted.
+bounded to the four-label complexity contract, unique, descending, finite,
+and within the qualified complexity taxonomy.
+`min_margin` compares top-minus-second scores. Any configured value, including
+`0.0`, requires two scores; an absent second entry produces `missing_margin`.
+Omit `min_margin` when top-1 evidence should be accepted. Raw scores are not
+assumed to be probabilities. The exact classifier tuple must match before a
+margin is used; thresholds must be qualified with the actual pinned classifier.
+Ties pass only if the configured threshold allows them.
 
-The failure table is the explicit mapping/fallback boundary for RHAIGW-515; it
+The failure table is the explicit mapping/fallback boundary for #2351; it
 does not implement transport retries, admission, deadline handling, or queues.
 The adapter preserves local/remote deadline, local/remote overload, transport
 unavailability, application unavailability, abstention, unsupported input,
@@ -78,12 +85,15 @@ rejected calls and invalid evidence as different `DegradeReason` values. Mapping
 adds missing evidence, unknown/unmapped label, missing/low margin and revision
 mismatch. It never uses the client model or implicitly selects the largest model.
 
-516 remains the sole final model-identity writer. Its existing parser, spoof
+The merged #2272 filter remains the sole final model-identity writer. Its existing parser, spoof
 protection, request rewrite and effective-response header are reused. Optional
 KServe backend-name translation may change the body model afterwards while
 retaining the public identity. Responses/SSE are not buffered by this policy.
 The selected-upstream check uses Core's standard 10 MiB JSON buffer cap;
 configured pipeline limits may be stricter.
+The example rejects non-POST chat requests with 405 and other paths with 404,
+before an untrusted routing hint can reach a pool. Its router is scoped to the
+same POST Chat Completions operation as selection.
 Respect-client configurations have neither complexity policy nor a classifier
 producer; adding a policy to respect mode is a configuration error.
 
@@ -94,7 +104,7 @@ publication fingerprint and public model. `intelligent_route` checks it before
 management, preselected-cluster and affinity shortcuts, then records the selected
 cluster. A selected-upstream check in model_selection refuses forwarding if the
 router did not verify the binding, a later filter changed the cluster, or the
-public header changed. A catch-all router therefore cannot silently replace the
+public header changed (including pending downstream header mutations). A catch-all router therefore cannot silently replace the
 required pool resolver. This semantic path currently requires intelligent_route;
 other router integrations need the same verified binding contract.
 
@@ -127,19 +137,24 @@ Run:
 
 ```console
 cargo test -p praxis-ai-filters --features complexity-policy --lib complexity_policy
-cargo test -p praxis-tests-integration --features complexity-policy --test suite complexity_policy
+cargo test -p praxis-tests-integration --features complexity-policy,openai-mcp-tools --test suite complexity_policy
 ```
+
+The ignored `complexity_policy_evaluation_benchmark` test measures the pure
+four-label mapping/margin evaluation; run it with the unit-test command plus
+`-- --ignored --nocapture`. It excludes classifier and gateway latency.
 
 The HTTP suite uses a test-only evidence producer, distinct capturing pools and
 an authorization witness. It proves the policy/identity/routing composition,
-fallback/error behavior and anti-spoofing. The real 512 client, publication
+fallback/error behavior and anti-spoofing. The real #2338 client, publication
 producer, Authorino/Kuadrant and HTTPRoute/InferencePool/EPP deployment are not
-substituted by those fixtures. Before closing the Jira acceptance criteria,
+substituted by those fixtures. Before closing the joined acceptance criteria,
 retain live classification, authorization identity, actual pool/replica, reload,
 and telemetry evidence with exact service/model/configuration revisions.
 
-Dependencies: [513](https://redhat.atlassian.net/browse/RHAIGW-513),
-[512 consumer contract](https://github.com/praxis-proxy/ai/issues/2338),
-[516 identity writer](https://github.com/praxis-proxy/ai/pull/2272),
-[515 failure policy](https://redhat.atlassian.net/browse/RHAIGW-515), and
-[514 pipeline integration](https://redhat.atlassian.net/browse/RHAIGW-514).
+Dependencies: [classifier evidence #2338](https://github.com/praxis-proxy/ai/issues/2338),
+[merged identity writer #2272](https://github.com/praxis-proxy/ai/pull/2272),
+[failure policy #2351](https://github.com/praxis-proxy/ai/issues/2351), and
+[pipeline integration #2428](https://github.com/praxis-proxy/ai/issues/2428).
+
+[#2339]: https://github.com/praxis-proxy/ai/issues/2339
