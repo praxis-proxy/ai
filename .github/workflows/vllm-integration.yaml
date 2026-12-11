@@ -757,13 +757,12 @@ jobs:
           pull: "false"
           # The official CPU image's worker needs the shm headroom to survive.
           device-args: --shm-size=4g --cap-add=SYS_NICE
-          # Faulthandler keeps a worker fault distinguishable from a kill. The
-          # Triton entry is the same as upstream's CPU lanes: Triton 3.8.0 can
-          # emit AVX-512 on VMs that hide that CPU feature, so use its
-          # interpreter until
-          # https://github.com/triton-lang/triton-cpu/pull/350 ships in this
-          # image.
-          env-args: -e PYTHONFAULTHANDLER=1 -e TRITON_INTERPRET=1
+          # Faulthandler keeps a worker fault distinguishable from a kill. No
+          # TRITON_INTERPRET here: the interpreter crashes in vLLM 0.34's
+          # sampling kernels ('int' object has no attribute 'to'), which this
+          # suite's top-k/top-p requests hit; the Decisions lane can keep it
+          # because its workload never reaches those kernels.
+          env-args: -e PYTHONFAULTHANDLER=1
           gpu-memory-utilization: ${{ steps.vllm_image.outputs.gpu-memory-utilization }}
           max-model-len: ${{ steps.vllm_image.outputs.max-model-len }}
           # Eager boot flags (bounded KV cache, see images-cpu.json): the

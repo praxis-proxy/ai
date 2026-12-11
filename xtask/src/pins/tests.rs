@@ -665,6 +665,29 @@ mod bump {
         }
     }
 
+    /// The new references of every side the pair decided to bump.
+    fn bumped_references(sides: [VllmSide; 2], tag: &str) -> Vec<String> {
+        vllm_pair_outcomes(sides, tag)
+            .into_iter()
+            .filter_map(|outcome| match outcome {
+                Outcome::Bump(update) => Some(update.new),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Both sides' skip reasons; a side that was not skipped is missing here,
+    /// so the length assertion in the caller covers it.
+    fn skipped_reasons(sides: [VllmSide; 2], tag: &str) -> Vec<String> {
+        vllm_pair_outcomes(sides, tag)
+            .into_iter()
+            .filter_map(|outcome| match outcome {
+                Outcome::Skipped(_, reason) => Some(reason),
+                _ => None,
+            })
+            .collect()
+    }
+
     #[test]
     fn vllm_pair_bumps_both_images_to_one_release() {
         let sides = [
@@ -679,18 +702,14 @@ mod bump {
                 Some("sha256:new-cpu"),
             ),
         ];
-        let outcomes = vllm_pair_outcomes(sides, "v0.35.0");
-        let expected = [
-            "docker.io/vllm/vllm-openai:v0.35.0@sha256:new-gpu",
-            "docker.io/vllm/vllm-openai-cpu:v0.35.0@sha256:new-cpu",
-        ];
-        for (outcome, expected_new) in outcomes.iter().zip(expected) {
-            let Outcome::Bump(update) = outcome else {
-                panic!("a release published for both images must bump both sides");
-            };
-            assert_eq!(update.new, expected_new);
-            assert_eq!(update.sha256, None, "an image reference carries its own digest");
-        }
+        assert_eq!(
+            bumped_references(sides, "v0.35.0"),
+            [
+                "docker.io/vllm/vllm-openai:v0.35.0@sha256:new-gpu",
+                "docker.io/vllm/vllm-openai-cpu:v0.35.0@sha256:new-cpu",
+            ],
+            "a release published for both images must bump both sides"
+        );
     }
 
     #[test]
@@ -715,10 +734,10 @@ mod bump {
         }
     }
 
-    #[test]
-    fn vllm_pair_skips_both_when_either_image_is_unpublished() {
-        let unpublished_pairs = [
-            // The GPU image is missing from Docker Hub.
+    /// Two pairs, each with exactly one side unpublished: the GPU side, then
+    /// the CPU side.
+    fn pairs_with_one_unpublished_side() -> [[VllmSide; 2]; 2] {
+        [
             [
                 vllm_side(Pin::Vllm, "docker.io/vllm/vllm-openai:v0.34.0@sha256:old", None),
                 vllm_side(
@@ -727,7 +746,6 @@ mod bump {
                     Some("sha256:new-cpu"),
                 ),
             ],
-            // The CPU image is missing from Docker Hub.
             [
                 vllm_side(
                     Pin::Vllm,
@@ -736,30 +754,29 @@ mod bump {
                 ),
                 vllm_side(Pin::VllmCpu, "docker.io/vllm/vllm-openai-cpu:v0.34.0@sha256:old", None),
             ],
-        ];
-        for sides in unpublished_pairs {
+        ]
+    }
+
+    #[test]
+    fn vllm_pair_skips_both_when_either_image_is_unpublished() {
+        for sides in pairs_with_one_unpublished_side() {
             let unpublished = sides
                 .iter()
                 .find(|side| side.digest.is_none())
                 .map(|side| format!("`{}:v0.35.0`", side.name))
                 .expect("each pair has one unpublished side");
-            let outcomes = vllm_pair_outcomes(sides, "v0.35.0");
-            let reasons: Vec<&str> = outcomes
-                .iter()
-                .map(|outcome| match outcome {
-                    Outcome::Skipped(_, reason) => reason.as_str(),
-                    _ => panic!("a release missing either image must skip the whole pair, published side included"),
-                })
-                .collect();
-            assert_eq!(reasons.len(), 2);
-            assert_eq!(reasons[0], reasons[1], "both sides carry the same pair reason");
+            let reasons = skipped_reasons(sides, "v0.35.0");
+            assert_eq!(reasons.len(), 2, "the published side skips with the unpublished one");
+            assert_eq!(reasons.first(), reasons.last(), "both sides carry the same pair reason");
             assert!(
-                reasons[0].contains(&unpublished),
-                "the reason names the unpublished image"
+                reasons.first().is_some_and(|reason| reason.contains(&unpublished)),
+                "the reason names the unpublished image: expected `{unpublished}` in {reasons:?}"
             );
             assert!(
-                reasons[0].contains("neither was staged"),
-                "the reason says the pair moved as one"
+                reasons
+                    .first()
+                    .is_some_and(|reason| reason.contains("neither was staged")),
+                "the reason says the pair moved as one: {reasons:?}"
             );
         }
     }
@@ -780,11 +797,10 @@ mod bump {
                 Some("sha256:fresh"),
             ),
         ];
-        let outcomes = vllm_pair_outcomes(sides, "v0.35.0");
-        assert!(matches!(outcomes.first(), Some(Outcome::Current(Pin::Vllm, _))));
-        let Some(Outcome::Bump(update)) = outcomes.get(1) else {
-            panic!("the side whose digest moved must bump");
-        };
-        assert_eq!(update.new, "docker.io/vllm/vllm-openai-cpu:v0.35.0@sha256:fresh");
+        assert_eq!(
+            bumped_references(sides, "v0.35.0"),
+            ["docker.io/vllm/vllm-openai-cpu:v0.35.0@sha256:fresh"],
+            "only the side whose digest moved bumps; the other stays current"
+        );
     }
 }

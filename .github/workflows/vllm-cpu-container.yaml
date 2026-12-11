@@ -272,12 +272,11 @@ jobs:
           # Built locally in the step above; there is nothing to pull.
           pull: "false"
           device-args: ${{ env.CPU_DEVICE_ARGS }}
-          # Faulthandler keeps a worker fault distinguishable from a kill. The
-          # Triton interpreter entry applies to the responses leg only, mirroring
-          # upstream's CPU generation lanes (Triton 3.8.0 can emit AVX-512 on
-          # VMs that hide that CPU feature); the pooling embeddings runner does
-          # not run generation.
-          env-args: ${{ matrix.validation == 'responses' && '-e PYTHONFAULTHANDLER=1 -e TRITON_INTERPRET=1' || '-e PYTHONFAULTHANDLER=1' }}
+          # Faulthandler keeps a worker fault distinguishable from a kill. No
+          # TRITON_INTERPRET here: the interpreter crashes in vLLM 0.34's
+          # sampling kernels, which the responses leg's sampled requests hit;
+          # the pooling embeddings runner does not run generation either way.
+          env-args: -e PYTHONFAULTHANDLER=1
           gpu-memory-utilization: ${{ matrix.gpu_memory_utilization }}
           max-model-len: ${{ matrix.max_model_len }}
           tool-call-parser: ${{ matrix.tool_call_parser }}
