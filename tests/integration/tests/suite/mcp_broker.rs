@@ -856,10 +856,20 @@ fn mcp_current_initialize_still_returns_session_header() {
 mod stateless_policy {
     //! Stateless broker tests with policy checks before upstream routing.
 
-    use std::{fmt::Write as _, fs, path::Path};
+    use std::{
+        fmt::Write as _,
+        fs,
+        io::{BufRead as _, BufReader, Read as _, Write as _},
+        net::TcpStream,
+        path::Path,
+        sync::mpsc,
+        time::Duration,
+    };
 
     use openssl::sha::sha256;
-    use praxis_test_utils::{StatefulCapturingGuard, parse_header, start_body_aware_backend};
+    use praxis_test_utils::{
+        StatefulCapturingGuard, net::backend::spawn_tcp_server_with_shutdown, parse_header, start_body_aware_backend,
+    };
     use serde_json::{Value, json};
 
     use super::{
@@ -1085,6 +1095,161 @@ mod stateless_policy {
             calls.len(),
             "Bob's call must not reach weather"
         );
+    }
+
+    #[test]
+    fn tool_progress_streams_on_the_post_response() {
+        const TOOL: &str = "weather_forecast";
+        const IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+        let (record_request, requests) = mpsc::channel();
+        let weather = spawn_tcp_server_with_shutdown(move |mut stream| {
+            stream.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                if reader.read_line(&mut headers).unwrap() == 0 {
+                    assert!(headers.is_empty(), "upstream request head was incomplete");
+                    return;
+                }
+            }
+            let length = parse_header(&headers, "content-length").map_or(0, |length| length.parse().unwrap());
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            let call = if body.is_empty() {
+                Value::Null
+            } else {
+                serde_json::from_slice(&body).unwrap()
+            };
+            let progress = json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/progress",
+                "params": {"progressToken": call["params"]["_meta"]["progressToken"], "progress": 1}
+            });
+            let complete = json!({
+                "jsonrpc": "2.0",
+                "id": call["id"],
+                "result": {"resultType": "complete", "content": [{"type": "text", "text": "Dublin: cloudy"}]}
+            });
+            let (release, wait_for_release) = mpsc::channel();
+            record_request.send((headers, call, release)).unwrap();
+
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\n\
+                      Content-Type: text/event-stream\r\n\
+                      Transfer-Encoding: chunked\r\n\
+                      Connection: close\r\n\r\n",
+                )
+                .unwrap();
+            write_sse_chunk(&mut stream, &progress);
+            // The sender is dropped if the test aborts before releasing the response.
+            if wait_for_release.recv().is_ok() {
+                write_sse_chunk(&mut stream, &complete);
+                stream.write_all(b"0\r\n\r\n").unwrap();
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        write_policy(
+            dir.path(),
+            r#"routes:
+  - tool: weather_forecast
+    authorization:
+      pre_invocation:
+        - "require(subject.id == 'alice')"
+"#,
+        );
+        let proxy = start_proxy(&stateless_policy_config(
+            free_port(),
+            &dir.path().join("policy.yaml"),
+            &[("weather-mcp", weather.port())],
+            r#"      - filter: mcp
+        name: mcp-broker
+        path: /mcp
+        protocol_profile: stateless
+        servers:
+          - name: weather
+            cluster: weather-mcp
+            path: /mcp
+            tool_prefix: "weather_"
+            tools:
+              - name: forecast
+                description: Get the forecast"#,
+        ));
+        let mut call: Value = serde_json::from_str(&stateless_rpc_body(1, "tools/call", None)).unwrap();
+        call["params"]["name"] = json!(TOOL);
+        call["params"]["arguments"] = json!({});
+        call["params"]["_meta"]["progressToken"] = json!("forecast-progress");
+        let post = policy_post("localhost", "alice", &call.to_string(), "tools/call", Some(TOOL));
+        let mut client = TcpStream::connect(proxy.addr()).unwrap();
+        client.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+        client.write_all(post.as_bytes()).unwrap();
+
+        let (headers, upstream_call, release) = requests
+            .recv_timeout(IO_TIMEOUT)
+            .expect("upstream should receive the POST");
+        assert_eq!(headers.lines().next(), Some("POST /mcp HTTP/1.1"));
+        assert_eq!(upstream_call["method"], "tools/call");
+        assert_eq!(upstream_call["params"]["name"], "forecast");
+        assert_eq!(
+            upstream_call["params"]["_meta"]["progressToken"],
+            call["params"]["_meta"]["progressToken"]
+        );
+
+        let mut client = BufReader::new(client);
+        let mut raw = String::new();
+        let progress_event = loop {
+            let count = client
+                .read_line(&mut raw)
+                .expect("progress should arrive before the upstream is released");
+            assert!(count > 0, "response ended before the progress event: {raw}");
+            let body = parse_body(&raw);
+            if body.ends_with("\n\n") {
+                break body;
+            }
+        };
+        assert_eq!(parse_status(&raw), 200, "{raw}");
+        assert_eq!(parse_header(&raw, "content-type").as_deref(), Some("text/event-stream"));
+        assert_eq!(parse_header(&raw, "Mcp-Session-Id"), None);
+        let progress = sse_data(&progress_event);
+        assert_eq!(progress["jsonrpc"], "2.0");
+        assert_eq!(progress["method"], "notifications/progress");
+        assert_eq!(
+            progress["params"]["progressToken"],
+            call["params"]["_meta"]["progressToken"]
+        );
+        assert_eq!(progress["params"]["progress"], 1);
+
+        release
+            .send(())
+            .expect("upstream should wait for the test to release it");
+        client.read_to_string(&mut raw).expect("POST response should finish");
+        let body = parse_body(&raw);
+        let complete = sse_data(
+            body.strip_prefix(&progress_event)
+                .expect("response should keep the progress event"),
+        );
+        assert_eq!(complete["jsonrpc"], "2.0");
+        assert_eq!(complete["id"], call["id"]);
+        assert_eq!(complete["result"]["resultType"], "complete");
+        assert_eq!(complete["result"]["content"][0]["text"], "Dublin: cloudy");
+        assert!(
+            matches!(requests.try_recv(), Err(mpsc::TryRecvError::Empty)),
+            "upstream should receive exactly one request"
+        );
+    }
+
+    fn write_sse_chunk(stream: &mut TcpStream, message: &Value) {
+        let event = format!("data: {message}\n\n");
+        write!(stream, "{:x}\r\n{event}\r\n", event.len()).unwrap();
+    }
+
+    fn sse_data(event: &str) -> Value {
+        let data = event
+            .strip_prefix("data: ")
+            .and_then(|data| data.strip_suffix("\n\n"))
+            .expect("a complete SSE data event");
+        serde_json::from_str(data).unwrap()
     }
 
     const PER_HOST_BROKERS: &str = r#"      - filter: mcp
