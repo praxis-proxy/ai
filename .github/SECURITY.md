@@ -4,7 +4,8 @@
 
 | Version | Supported |
 | ------- | --------- |
-| 0.15.x  | Yes (Alpha) |
+| 0.15.x  | From publication of v0.15.0 (Alpha) |
+| 0.14.x  | Until publication of v0.15.0 (Alpha) |
 
 Praxis AI is pre-`1.0.0`. Only the latest patch release of the current
 minor line receives security updates. Older pre-release lines become
