@@ -11415,9 +11415,6 @@ def streaming_mcp_failure_client(
         backend_endpoint=backend_endpoint,
         mcp_endpoint=f"http://127.0.0.1:{dead_mcp_port}/mcp",
         nemo_port=nemo_guardrails_server,
-        # The broker reports a failed backend discovery as an empty tool list;
-        # this test covers the connector's own listing-failure lifecycle.
-        url_connector=True,
     )
     binary = _find_binary()
 
@@ -11463,14 +11460,8 @@ class TestStreamingMcpDiscoveryFailureVLLM:
     stream -- and, when ``store`` is effective, the failed resource must be
     retrievable via the SDK.
 
-    The failure is triggered through the operator-configured connector when
-    its URL points at a dead loopback port. The agentic config enables
-    ``insecure_options.allow_private_upstreams``, so the loopback MCP callout
-    passes SSRF validation and the refused connection is classified as a
-    genuine *runtime* discovery failure (-> 200 SSE lifecycle) rather than a
-    local SSRF policy rejection (-> HTTP error). Discovery failures
-    short-circuit in the request phase, so vLLM is never contacted -- this
-    test validates the proxy + SDK streaming contract, not model inference.
+    The configured broker discovers tools from a dead loopback endpoint.
+    The broker returns a JSON-RPC error to the connector before inference.
 
     Complements the Rust integration suite, which asserts the raw SSE bytes:
     here we prove the official OpenAI Python SDK parses those frames into a
@@ -11515,6 +11506,7 @@ class TestStreamingMcpDiscoveryFailureVLLM:
         assert event_types[0] == "response.created", event_types
         assert event_types[-1] == "response.failed", event_types
         assert "response.mcp_list_tools.failed" in event_types, event_types
+        assert "response.mcp_list_tools.completed" not in event_types, event_types
 
         # The terminal response carries the failure, not a partial success.
         assert failed_response is not None, event_types
