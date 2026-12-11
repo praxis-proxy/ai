@@ -1383,18 +1383,19 @@ filter_chains:
     response_header_mode: send
     response_body_mode: full_duplex_streamed
 - filter: openai_file_resolve
-  files_api_url: http://files-api:8321
+  cluster: files-api
   allow_pre_security_callout: true
 "#;
         let client = test_client();
         let registry = crate::build_full_registry(&client);
         let entries: Vec<FilterEntry> = serde_yaml::from_str(yaml).expect("entries should parse");
+        let cluster = serde_yaml::from_str("name: files-api\nendpoints: [files-api:8321]").unwrap();
         validate_endpoint_picker_response_order(
             &entries,
             &registry,
             &HashMap::new(),
             &InsecureOptions::default(),
-            &[],
+            &[cluster],
             "inference",
         )
         .expect("a filter that binds an outbound chain and does not rewrite response bodies must be accepted");
@@ -2171,6 +2172,9 @@ insecure_options:
   skip_pipeline_validation: true
 body_limits:
   max_request_bytes: 1048576
+clusters:
+  - name: files-api
+    endpoints: [files-api:8321]
 listeners:
   - name: web
     address: "127.0.0.1:8080"
@@ -2179,7 +2183,7 @@ filter_chains:
   - name: main
     filters:
       - filter: openai_file_resolve
-        files_api_url: "http://files-api:8321"
+        cluster: files-api
         allow_pre_security_callout: true
         outbound_chain:
           name: files-api-outbound

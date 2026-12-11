@@ -589,20 +589,28 @@ impl FilesApiClient {
         }
     }
 
-    /// Build an [`OutboundExecution`] binding `pipeline` and the originating
-    /// downstream attributes to this client's shared transport.
-    pub(crate) fn outbound_execution(
+    /// Send a bounded GET using the Files API callout scope.
+    async fn get_file_resource(
         &self,
-        pipeline: std::sync::Arc<praxis_filter::FilterPipeline>,
-        runtime: praxis_filter::SubrequestRuntime,
-    ) -> OutboundExecution {
-        self.client.outbound_execution(pipeline, runtime)
+        target: &str,
+        request_headers: &http::HeaderMap,
+        max_bytes: usize,
+        outbound: Option<&OutboundExecution>,
+    ) -> Result<crate::subrequest::SubResponse, ApiClientError> {
+        // Box the transport future so its frame stays off the resolution stack.
+        match outbound {
+            Some(outbound) => Box::pin(self.client.get_via_chain(target, request_headers, max_bytes, outbound)).await,
+            None => Err(ApiClientError::Transport {
+                source: crate::subrequest::SubRequestError::InvalidRequest(
+                    "missing Files API callout scope".to_owned(),
+                ),
+            }),
+        }
     }
 
     /// Fetch file metadata from `GET /v1/files/{file_id}`.
     ///
-    /// When `outbound` is present the callout routes through the bound
-    /// outbound filter chain; otherwise it uses the direct client transport.
+    /// The callout routes through the bound Files API outbound chain.
     #[expect(
         clippy::too_many_arguments,
         clippy::too_many_lines,
@@ -628,21 +636,18 @@ impl FilesApiClient {
         if max_bytes == 0 {
             return Err(ResolveError::RetainedBudget);
         }
-        // Box the callout future so the large transport frame is not inlined
-        // into this and every ancestor resolve future (clippy::large_futures).
-        let response = match outbound {
-            Some(outbound) => Box::pin(self.client.get_via_chain(&url, request_headers, max_bytes, outbound)).await,
-            None => Box::pin(self.client.get(&url, request_headers, max_bytes)).await,
-        }
-        .map_err(|e| {
-            if metadata_cap.is_some_and(|cap| cap < self.client.max_response_bytes())
-                && matches!(e, ApiClientError::ResponseTooLarge { .. })
-            {
-                ResolveError::RetainedBudget
-            } else {
-                map_api_error(e, file_id)
-            }
-        })?;
+        let response = self
+            .get_file_resource(&url, request_headers, max_bytes, outbound)
+            .await
+            .map_err(|e| {
+                if metadata_cap.is_some_and(|cap| cap < self.client.max_response_bytes())
+                    && matches!(e, ApiClientError::ResponseTooLarge { .. })
+                {
+                    ResolveError::RetainedBudget
+                } else {
+                    map_api_error(e, file_id)
+                }
+            })?;
         if !(200..300).contains(&response.status) {
             return Err(ResolveError::CalloutFailed {
                 file_id: file_id.to_owned(),
@@ -668,8 +673,7 @@ impl FilesApiClient {
     /// Fetch file content from `GET /v1/files/{file_id}/content`
     /// using bounded reads.
     ///
-    /// When `outbound` is present the callout routes through the bound
-    /// outbound filter chain; otherwise it uses the direct client transport.
+    /// The callout routes through the bound Files API outbound chain.
     #[expect(clippy::too_many_arguments, reason = "byte bounds and callout routing stay explicit")]
     async fn fetch_content(
         &self,
@@ -684,25 +688,16 @@ impl FilesApiClient {
             .resource_url(FILES_PATH_PREFIX, file_id, Some("content"))
             .map_err(|e| map_api_error(e, file_id))?;
 
-        // Box the callout future so the large transport frame is not inlined
-        // into this and every ancestor resolve future (clippy::large_futures).
-        let response = match outbound {
-            Some(outbound) => {
-                Box::pin(
-                    self.client
-                        .get_via_chain(&url, request_headers, max_content_bytes, outbound),
-                )
-                .await
-            },
-            None => Box::pin(self.client.get(&url, request_headers, max_content_bytes)).await,
-        }
-        .map_err(|e| match e {
-            ApiClientError::ResponseTooLarge { .. } => ResolveError::TooLarge {
-                reference: file_id.to_owned(),
-                limit: max_resolved_bytes,
-            },
-            other => map_api_error(other, file_id),
-        })?;
+        let response = self
+            .get_file_resource(&url, request_headers, max_content_bytes, outbound)
+            .await
+            .map_err(|e| match e {
+                ApiClientError::ResponseTooLarge { .. } => ResolveError::TooLarge {
+                    reference: file_id.to_owned(),
+                    limit: max_resolved_bytes,
+                },
+                other => map_api_error(other, file_id),
+            })?;
         if !(200..300).contains(&response.status) {
             return Err(ResolveError::CalloutFailed {
                 file_id: file_id.to_owned(),
@@ -1132,7 +1127,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::openai::api_client::{ApiClient, ApiClientConfig};
+    use crate::openai::api_client::{ApiBase, ApiClient, ApiClientConfig, tests::private_outbound};
 
     #[test]
     fn infer_mime_pdf() {
@@ -1262,23 +1257,26 @@ mod tests {
         assert_eq!(meta.bytes, None, "bytes should be None when absent from metadata");
     }
 
-    fn test_api_client(api_base_url: &str, timeout_ms: u64) -> ApiClient {
+    fn test_outbound(address: std::net::SocketAddr) -> OutboundExecution {
+        private_outbound(address, crate::callout_identity::CalloutIdentity::for_test(None, None))
+    }
+
+    fn test_api_client(timeout_ms: u64) -> ApiClient {
         ApiClient::new(ApiClientConfig {
-            api_base_url: api_base_url.to_owned(),
+            api_base: ApiBase::ClusterPath("/".to_owned()),
             client: crate::subrequest::isolated_client(4),
             timeout: std::time::Duration::from_millis(timeout_ms),
             max_response_bytes: 1_048_576,
             forward_header_names: Vec::new(),
-            address_policy: crate::callout_target::AddressPolicy::AllowPrivate,
         })
     }
 
-    fn test_client(api_base_url: &str) -> FilesApiClient {
-        test_client_with_limits(api_base_url, 1024, 1_000)
+    fn test_client() -> FilesApiClient {
+        test_client_with_limits(1024, 1_000)
     }
 
-    fn test_client_with_limits(api_base_url: &str, max_resolved_bytes: usize, timeout_ms: u64) -> FilesApiClient {
-        let api = test_api_client(api_base_url, timeout_ms);
+    fn test_client_with_limits(max_resolved_bytes: usize, timeout_ms: u64) -> FilesApiClient {
+        let api = test_api_client(timeout_ms);
         FilesApiClient::new(
             api,
             FilesApiClientOptions {
@@ -1294,7 +1292,7 @@ mod tests {
         reason = "two independent cached expansions prove one shared ledger"
     )]
     async fn retained_budget_combines_two_cached_file_expansions() {
-        let client = test_client("http://127.0.0.1:9");
+        let client = test_client();
         let mut budget = client.resolution_budget(None);
         budget.set_simple_budget(SimpleBudget::new_with_store(2_097_152, 0, false));
         for id in ["file-a", "file-b"] {
@@ -1365,8 +1363,8 @@ mod tests {
                 });
             }
         });
-        let client = test_client_with_limits(&format!("http://{address}"), 1_048_576, 1_000);
-        let mut budget = client.resolution_budget(None);
+        let client = test_client_with_limits(1_048_576, 1_000);
+        let mut budget = client.resolution_budget(Some(test_outbound(address)));
         budget.set_simple_budget(SimpleBudget::new_with_store(1_048_576, 0, false));
         let mut body = serde_json::json!({"input":[{"type":"message","role":"user","content":[
             {"type":"input_file","file_id":"file-one"},
@@ -1388,7 +1386,7 @@ mod tests {
 
     #[tokio::test]
     async fn retained_budget_failure_is_terminal_with_on_missing_continue() {
-        let client = test_client("http://127.0.0.1:9");
+        let client = test_client();
         let mut budget = client.resolution_budget(None);
         budget.set_simple_budget(SimpleBudget::new_with_store(1_048_576, 0, false));
         budget
@@ -1437,14 +1435,14 @@ mod tests {
             stream.write_all(header.as_bytes()).unwrap();
             stream.write_all(body.as_bytes()).unwrap();
         });
-        let client = test_client(&format!("http://{address}"));
+        let client = test_client();
         let result = client
             .fetch_metadata(
                 "file-deep",
                 &http::HeaderMap::new(),
                 Some(65_536),
                 Some(8_388_608),
-                None,
+                Some(&test_outbound(address)),
             )
             .await;
         assert!(matches!(result, Err(ResolveError::RetainedBudget)));
@@ -1470,9 +1468,15 @@ mod tests {
                 );
                 stream.write_all(response.as_bytes()).unwrap();
             });
-            let client = test_client(&format!("http://{address}"));
+            let client = test_client();
             let Err(err) = client
-                .fetch_metadata("file-missing", &http::HeaderMap::new(), None, None, None)
+                .fetch_metadata(
+                    "file-missing",
+                    &http::HeaderMap::new(),
+                    None,
+                    None,
+                    Some(&test_outbound(address)),
+                )
                 .await
             else {
                 panic!("metadata response must fail for a non-success status");
@@ -1497,9 +1501,15 @@ mod tests {
                 );
                 stream.write_all(response.as_bytes()).unwrap();
             });
-            let client = test_client(&format!("http://{address}"));
+            let client = test_client();
             let err = client
-                .fetch_content("file-failed", &http::HeaderMap::new(), 1024, 1024, None)
+                .fetch_content(
+                    "file-failed",
+                    &http::HeaderMap::new(),
+                    1024,
+                    1024,
+                    Some(&test_outbound(address)),
+                )
                 .await
                 .unwrap_err();
             assert!(
@@ -1523,10 +1533,16 @@ mod tests {
                 )
                 .unwrap();
         });
-        let client = test_client(&format!("http://{address}"));
+        let client = test_client();
 
         let err = client
-            .fetch_content("file-redirect", &http::HeaderMap::new(), 1024, 1024, None)
+            .fetch_content(
+                "file-redirect",
+                &http::HeaderMap::new(),
+                1024,
+                1024,
+                Some(&test_outbound(address)),
+            )
             .await
             .unwrap_err();
 
@@ -1544,10 +1560,16 @@ mod tests {
             let (stream, _) = listener.accept().unwrap();
             drop(stream);
         });
-        let client = test_client(&format!("http://{address}"));
+        let client = test_client();
 
         let err = client
-            .fetch_content("file-disconnect", &http::HeaderMap::new(), 1024, 1024, None)
+            .fetch_content(
+                "file-disconnect",
+                &http::HeaderMap::new(),
+                1024,
+                1024,
+                Some(&test_outbound(address)),
+            )
             .await
             .unwrap_err();
 
@@ -1569,10 +1591,16 @@ mod tests {
                 .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n0123456789abcdef")
                 .unwrap();
         });
-        let client = test_client(&format!("http://{address}"));
+        let client = test_client();
 
         let err = client
-            .fetch_content("file-large", &http::HeaderMap::new(), 8, 1024, None)
+            .fetch_content(
+                "file-large",
+                &http::HeaderMap::new(),
+                8,
+                1024,
+                Some(&test_outbound(address)),
+            )
             .await
             .unwrap_err();
 
@@ -1584,7 +1612,7 @@ mod tests {
 
     #[tokio::test]
     async fn resolve_input_accepts_message_shorthand_without_type() {
-        let client = test_client("http://files-api:8321");
+        let client = test_client();
         let mut body = serde_json::json!({
             "input": [{
                 "role": "user",
@@ -1603,7 +1631,7 @@ mod tests {
 
     #[tokio::test]
     async fn resolve_input_walks_function_call_output_arrays() {
-        let client = test_client("http://files-api:8321");
+        let client = test_client();
         let mut body = serde_json::json!({
             "input": [{
                 "type": "function_call_output",
@@ -1624,7 +1652,7 @@ mod tests {
 
     #[tokio::test]
     async fn continue_policy_preserves_unresolvable_reference() {
-        let client = test_client("http://files-api:8321");
+        let client = test_client();
         let mut body = serde_json::json!({
             "input": [{
                 "type": "message",
@@ -1647,7 +1675,7 @@ mod tests {
 
     #[tokio::test]
     async fn distinct_reference_limit_is_enforced_in_continue_mode() {
-        let api = test_api_client("http://files-api:8321", 1_000);
+        let api = test_api_client(1_000);
         let mut client = FilesApiClient::new(
             api,
             FilesApiClientOptions {
@@ -1680,7 +1708,7 @@ mod tests {
 
     #[tokio::test]
     async fn repeated_reference_reuses_cached_failure() {
-        let api = test_api_client("http://files-api:8321", 1_000);
+        let api = test_api_client(1_000);
         let client = FilesApiClient::new(
             api,
             FilesApiClientOptions {
@@ -1708,7 +1736,7 @@ mod tests {
 
     #[tokio::test]
     async fn cached_successes_share_request_wide_byte_budget() {
-        let client = test_client_with_limits("http://files-api:8321", 8, 1_000);
+        let client = test_client_with_limits(8, 1_000);
         let mut budget = client.resolution_budget(None);
         budget
             .cache
@@ -1764,7 +1792,7 @@ mod tests {
 
     #[tokio::test]
     async fn inline_content_takes_precedence_over_file_id() {
-        let client = test_client("http://files-api:8321");
+        let client = test_client();
 
         for (part_type, field, value) in [
             ("input_file", "file_data", "SGVsbG8="),
@@ -1796,7 +1824,7 @@ mod tests {
 
     #[tokio::test]
     async fn resolve_input_skips_untyped_non_message_content() {
-        let client = test_client("http://files-api:8321");
+        let client = test_client();
         let mut body = serde_json::json!({
             "input": [{
                 "content": [{"type": "input_file", "file_id": ".."}]
@@ -1814,7 +1842,7 @@ mod tests {
 
     #[tokio::test]
     async fn file_data_parts_pass_through_unchanged() {
-        let client = test_client("http://files-api:8321");
+        let client = test_client();
         let mut body = serde_json::json!({
             "input": [{
                 "type": "message",
@@ -1837,7 +1865,7 @@ mod tests {
 
     #[tokio::test]
     async fn file_url_parts_pass_through_unchanged() {
-        let client = test_client("http://files-api:8321");
+        let client = test_client();
         let mut body = serde_json::json!({
             "input": [{
                 "type": "message",
@@ -1860,7 +1888,7 @@ mod tests {
 
     #[tokio::test]
     async fn image_url_parts_pass_through_unchanged() {
-        let client = test_client("http://files-api:8321");
+        let client = test_client();
         let mut body = serde_json::json!({
             "input": [{
                 "type": "message",
@@ -2011,7 +2039,7 @@ mod tests {
 
     #[test]
     fn reference_source_file_id_and_file_url_are_distinct_cache_keys() {
-        let client = test_client("http://files-api:8321");
+        let client = test_client();
         let mut budget = client.resolution_budget(None);
         for (part_type, kind, label) in [
             ("input_file", ReferenceKind::FileId, "file id"),
@@ -2041,7 +2069,7 @@ mod tests {
 
     #[test]
     fn classification_and_cache_hit_allocate_no_lookup_key() {
-        let client = test_client("http://files-api:8321");
+        let client = test_client();
         let mut budget = client.resolution_budget(None);
         budget
             .cache

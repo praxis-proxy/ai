@@ -11,13 +11,16 @@ The inference backend must support the resulting inline content part. This filte
 
 This filter resolves references inside Responses requests; it does not proxy client-facing Files API operations. Route `/v1/files` and its subresources to the configured Files API with the standard `router` and `load_balancer` filters.
 
+The top-level Files API cluster supplies endpoint policy and TLS for metadata and content requests. The caller-scoped credential, when configured, is injected only on attempts to that cluster.
+
 ## Configuration
 
 | Field | Type | Required | Description |
 |-------|------|---------|-------------|
-| `outbound_chain` | string \| object | no | Outbound filter chain applied to configured Files API (`file_id`) metadata and content requests. The chain runs through the `FilteredSubrequestExecutor`, so its filters observe and can mutate the outbound callout before it is dialed. SSRF protection for `files_api_url` derives from the pipeline's `allow_private_upstreams`, enforced both when the callout target is pinned and at connect time. Cloud metadata, unspecified, and multicast addresses remain blocked. Client-controlled `file_url` downloads never traverse this chain; they stay on the credential-free hardened resolver. Optional. Configured `file_id` callouts always run through the bound outbound pipeline; this chain only adds filters along the way. When omitted it defaults to an empty inline chain (pure passthrough) via `default_outbound_chain`, so registration never fails for a missing chain — matching `openai_file_search_dispatch`. Provide it only to attach cross-cutting concerns such as credential injection, tracing, or request tagging. May be defined inline (`name` + `filters`) or reference a top-level named chain; a named reference resolves because this filter runs at the top pipeline level, not nested inside an `iterative_request_router` step. Registration still fails the build when a provided chain cannot be bound. |
+| `outbound_chain` | string \| object | no | Outbound filter chain applied to configured Files API (`file_id`) metadata and content requests. The chain may add headers or apply policies. The Files API cluster stays pinned, and its transport settings govern the callout. Client-controlled `file_url` downloads never traverse this chain. Omit the field for an empty chain, or supply an inline or named chain. |
 | `allow_pre_security_callout` | bool | no | Allow Files API callouts from the `StreamBuffer` pre-read phase, before header-phase security filters execute. This must be explicitly enabled only when an outer trust boundary authenticates and authorizes requests before they reach this listener. Forwarded headers are the original downstream values, not mutations from request filters. |
-| `files_api_url` | string | yes | Base URL of the Files API endpoint. Example: `http://files-api:8321` |
+| `cluster` | string | yes | Name of the Files API cluster declared in top-level `clusters:`. |
+| `path` | string | no | Base path prepended to `/v1/files/...` (default `/`). Must start with a single `/` and contain no dot segments, query or fragment. |
 | `user_credential` | string | no | Optional callout-credential slot. When configured, Files API `file_id` requests use that caller-scoped value as their `Authorization` header. Client-controlled `file_url` fetches never use this credential. |
 | `forward_headers` | string[] | no | Headers to forward from the original request to the Files API for authentication and tenant isolation. No downstream headers are forwarded by default. |
 | `max_rewritten_body_bytes` | integer | no | Maximum size in bytes of the request body this filter *produces* after inlining resolved `file_id` / `file_url` content (default 64 MiB). Raw request body size is governed by the pipeline's `body_limits`, not this field. The resolved body can grow larger than the raw input because references are replaced with inline content. |
@@ -34,7 +37,7 @@ This filter resolves references inside Responses requests; it does not proxy cli
 
 ```yaml
 filter: openai_file_resolve
-files_api_url: "http://files-api:8321"
+cluster: files-api
 allow_pre_security_callout: true
 outbound_chain:
   name: files-api-outbound
@@ -49,7 +52,7 @@ outbound_chain:
 
 ```yaml
 filter: openai_file_resolve
-files_api_url: "http://files-api:8321"
+cluster: files-api
 allow_pre_security_callout: true
 outbound_chain:
   name: files-api-outbound
@@ -72,7 +75,7 @@ max_file_references: 32
 
 ```yaml
 filter: openai_file_resolve
-files_api_url: "http://ogx:8321"
+cluster: files-api
 allow_pre_security_callout: true
 outbound_chain:
   name: ogx-outbound

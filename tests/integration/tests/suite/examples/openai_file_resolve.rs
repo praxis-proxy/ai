@@ -25,6 +25,125 @@ const MISSING_FILE_ERROR: &str = r#"{"error":{"message":"No such File object: no
 const FILES_API_RATE_LIMIT: &str =
     r#"{"error":{"message":"Rate limit reached","type":"rate_limit_error","code":"rate_limit_exceeded"}}"#;
 
+const FILE_REFERENCE: &str = r#"{"model":"test","input":[{"type":"message","role":"user","content":[{"type":"input_file","file_id":"test-file-123"}]}]}"#;
+
+fn cluster_example(files_port: u16, inference_port: u16) -> praxis_core::config::Config {
+    load_example_config(
+        "openai/responses/file-resolve.yaml",
+        free_port(),
+        HashMap::from([
+            ("127.0.0.1:9999", files_port),
+            ("127.0.0.1:3001", inference_port),
+            ("127.0.0.1:3002", inference_port),
+        ]),
+    )
+}
+
+#[test]
+fn files_api_cluster_requires_client_certificate() {
+    let certs = praxis_test_utils::TestCertificates::generate();
+    let client = certs.generate_client_cert();
+    let files_port = praxis_test_utils::start_mtls_backend(&certs, FILE_METADATA);
+    let inference = StatefulCapturingBackend::new(vec![(200, "{}".to_owned())]).start_with_shutdown();
+    for (with_client_cert, expected_status) in [(false, 502), (true, 200)] {
+        let mut config = cluster_example(files_port, inference.port());
+        let files = config
+            .clusters
+            .iter_mut()
+            .find(|cluster| &*cluster.name == "files-api")
+            .unwrap();
+        let mut tls = serde_json::json!({"sni": "localhost", "ca": {"ca_path": certs.ca_cert_path}});
+        if with_client_cert {
+            tls["client_cert"] = serde_json::json!({"cert_path": client.cert_path, "key_path": client.key_path});
+        }
+        files.tls = Some(serde_json::from_value(tls).unwrap());
+        let proxy = start_proxy(&config);
+        let raw = http_send(proxy.addr(), &json_post("/v1/responses", FILE_REFERENCE));
+        assert_eq!(
+            parse_status(&raw),
+            expected_status,
+            "client certificate present={with_client_cert}: {raw}"
+        );
+    }
+    let requests = inference.requests();
+    assert_eq!(requests.len(), 1);
+    let forwarded: serde_json::Value = serde_json::from_str(&requests[0].body).unwrap();
+    let part = &forwarded["input"][0]["content"][0];
+    assert!(part["file_data"].is_string() && part.get("file_id").is_none(), "{part}");
+}
+
+#[test]
+fn files_api_cluster_applies_literal_and_hostname_private_policies() {
+    let files = start_files_api_stub();
+    let inference = StatefulCapturingBackend::new(vec![(200, "{}".to_owned())]).start_with_shutdown();
+    for endpoint in [format!("127.0.0.1:{files}"), "169.254.169.254:80".to_owned()] {
+        let mut config = cluster_example(files, inference.port());
+        let cluster = config
+            .clusters
+            .iter_mut()
+            .find(|cluster| &*cluster.name == "files-api")
+            .unwrap();
+        cluster.endpoints = serde_yaml::from_str(&format!("['{endpoint}']")).unwrap();
+        config.insecure_options.allow_private_endpoints = false;
+        let error = praxis_core::config::Config::from_yaml(&serde_yaml::to_string(&config).unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("files-api") && error.contains(&endpoint) && error.contains("allow_private_endpoints"),
+            "{error}"
+        );
+    }
+
+    for (allow_private, expected_status) in [(false, 502), (true, 200)] {
+        let mut config = cluster_example(files, inference.port());
+        let cluster = config
+            .clusters
+            .iter_mut()
+            .find(|cluster| &*cluster.name == "files-api")
+            .unwrap();
+        cluster.endpoints = serde_yaml::from_str(&format!("[localhost:{files}]")).unwrap();
+        config.insecure_options.allow_private_upstreams = allow_private;
+        let proxy = start_proxy(&config);
+        let raw = http_send(proxy.addr(), &json_post("/v1/responses", FILE_REFERENCE));
+        assert_eq!(
+            parse_status(&raw),
+            expected_status,
+            "private hostname opt-in={allow_private}: {raw}"
+        );
+    }
+    assert_eq!(inference.requests().len(), 1);
+}
+
+#[test]
+fn files_api_cluster_rejects_an_outbound_reroute() {
+    let intended = StatefulCapturingBackend::new(vec![(200, FILE_METADATA.to_owned())]).start_with_shutdown();
+    let alternate = StatefulCapturingBackend::new(vec![(200, FILE_METADATA.to_owned())]).start_with_shutdown();
+    let inference = StatefulCapturingBackend::new(vec![(200, "{}".to_owned())]).start_with_shutdown();
+    let mut config = cluster_example(intended.port(), inference.port());
+    let resolver = config
+        .filter_chains
+        .iter_mut()
+        .flat_map(|chain| &mut chain.filters)
+        .find(|filter| filter.filter_type == "openai_file_resolve")
+        .unwrap();
+    resolver.config["outbound_chain"] = serde_yaml::from_str(&format!(
+        "name: reroute
+filters:
+  - filter: router
+    routes: [{{path_prefix: /, cluster: alternate}}]
+  - filter: load_balancer
+    clusters: [{{name: alternate, endpoints: ['127.0.0.1:{}']}}]",
+        alternate.port()
+    ))
+    .unwrap();
+    let proxy = start_proxy(&config);
+    let raw = http_send(proxy.addr(), &json_post("/v1/responses", FILE_REFERENCE));
+    assert_eq!(parse_status(&raw), 502, "{raw}");
+    assert!(intended.requests().is_empty());
+    assert!(alternate.requests().is_empty());
+    assert!(inference.requests().is_empty());
+}
+
 #[test]
 fn example_config_resolves_input_file_to_openai_shape() {
     let files_api_port = start_files_api_stub();
@@ -442,7 +561,7 @@ filter_chains:
           format: x-praxis-ai-format
           model: x-praxis-ai-model
       - filter: openai_file_resolve
-        files_api_url: "http://127.0.0.1:{files_api_port}"
+        cluster: files-api
         allow_pre_security_callout: true
         user_credential: ogx_files
         outbound_chain:
@@ -469,9 +588,12 @@ filter_chains:
           - name: default
             endpoints: ["127.0.0.1:{}"]
 
+clusters:
+  - name: files-api
+    endpoints: ["127.0.0.1:{files_api_port}"]
+
 insecure_options:
   allow_private_endpoints: true
-  allow_private_upstreams: true
 "#,
         inference_guard.port(),
         default_guard.port()
@@ -705,7 +827,7 @@ filter_chains:
           model: x-praxis-ai-model
 
       - filter: openai_file_resolve
-        files_api_url: "http://127.0.0.1:{files_api_port}"
+        cluster: files-api
         allow_pre_security_callout: true
         outbound_chain:
           name: files-api-outbound
@@ -735,6 +857,10 @@ filter_chains:
           - name: "default-backend"
             endpoints:
               - "127.0.0.1:{}"
+
+clusters:
+  - name: files-api
+    endpoints: ["127.0.0.1:{files_api_port}"]
 
 insecure_options:
   allow_private_endpoints: true
@@ -806,7 +932,7 @@ filter_chains:
           format: x-praxis-ai-format
 
       - filter: openai_file_resolve
-        files_api_url: "http://127.0.0.1:{files_api_port}"
+        cluster: files-api
         allow_pre_security_callout: true
         outbound_chain:
           name: files-api-outbound
@@ -828,6 +954,10 @@ filter_chains:
           - name: "inference-backend"
             endpoints:
               - "127.0.0.1:{}"
+
+clusters:
+  - name: files-api
+    endpoints: ["127.0.0.1:{files_api_port}"]
 
 insecure_options:
   allow_private_endpoints: true
@@ -957,7 +1087,7 @@ filter_chains:
           model: x-praxis-ai-model
 
       - filter: openai_file_resolve
-        files_api_url: "http://127.0.0.1:{files_api_port}"
+        cluster: files-api
         allow_pre_security_callout: true
         user_credential: ogx_files
         outbound_chain:
@@ -989,9 +1119,12 @@ filter_chains:
             endpoints:
               - "127.0.0.1:{}"
 
+clusters:
+  - name: files-api
+    endpoints: ["127.0.0.1:{files_api_port}"]
+
 insecure_options:
   allow_private_endpoints: true
-  allow_private_upstreams: true # file_id callout reaches the loopback Files API
 "#,
         inference_guard.port(),
         default_guard.port()
@@ -1086,7 +1219,7 @@ filter_chains:
           model: x-praxis-ai-model
 
       - filter: openai_file_resolve
-        files_api_url: "http://127.0.0.1:{files_api_port}"
+        cluster: files-api
         allow_pre_security_callout: true
         outbound_chain: files-api-outbound
         file_url: resolve
@@ -1111,9 +1244,12 @@ filter_chains:
             endpoints:
               - "127.0.0.1:{}"
 
+clusters:
+  - name: files-api
+    endpoints: ["127.0.0.1:{files_api_port}"]
+
 insecure_options:
   allow_private_endpoints: true
-  allow_private_upstreams: true # file_id callout reaches the loopback Files API
 "#,
         inference_guard.port(),
         default_guard.port()

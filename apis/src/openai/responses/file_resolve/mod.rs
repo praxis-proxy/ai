@@ -71,15 +71,14 @@ use std::{borrow::Cow, sync::Arc};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use praxis_core::config::ChainRef;
 use praxis_filter::{
-    BodyAccess, BodyMode, BoundUpstreamBodyOutcome, FilterAction, FilterError, FilterPipeline, HttpFilter,
-    HttpFilterContext, Rejection, parse_filter_config,
+    BodyAccess, BodyMode, BoundUpstreamBodyOutcome, ChainBindingContext, ClusterRef, FilterAction, FilterError,
+    FilterPipeline, HttpFilter, HttpFilterContext, Rejection, SubrequestRuntime, parse_filter_config,
 };
 use tracing::{debug, trace, warn};
 
 use self::{
-    config::{FileResolveConfig, FileUrlMode, validate_config},
+    config::{FileResolveConfig, FileUrlMode, reject_removed_fields, validate_config},
     resolve::{
         FilesApiClient, FilesApiClientOptions, ResolutionBudget, ResolveError, body_has_file_id_reference,
         items_have_file_id_reference, resolve_input_with_budget, resolve_items,
@@ -93,11 +92,11 @@ use super::{
 };
 use crate::{
     callout_headers::effective_body_callout_headers,
-    callout_identity::{CalloutContextMissing, CalloutIdentity, credential_authority, stage_callout_identity},
+    callout_identity::{CalloutContextMissing, CalloutIdentity, stage_callout_identity},
     callout_policy::{MISSING_CALLOUT_CONTEXT, OnMissing},
     classifier::is_responses_create,
     json_body::{BoundedJsonBody, MAX_JSON_BODY_BYTES, serialize_json_body_within},
-    openai::api_client::{ApiClient, ApiClientConfig, OutboundExecution},
+    openai::api_client::{ApiBase, ApiClient, ApiClientConfig, OutboundExecution},
     subrequest::SubRequestClient,
 };
 
@@ -115,11 +114,15 @@ use crate::{
 /// its subresources to the configured Files API with the standard
 /// `router` and `load_balancer` filters.
 ///
+/// The top-level Files API cluster supplies endpoint policy and TLS for
+/// metadata and content requests. The caller-scoped credential, when
+/// configured, is injected only on attempts to that cluster.
+///
 /// # YAML
 ///
 /// ```yaml
 /// filter: openai_file_resolve
-/// files_api_url: "http://files-api:8321"
+/// cluster: files-api
 /// allow_pre_security_callout: true
 /// outbound_chain:
 ///   name: files-api-outbound
@@ -139,7 +142,7 @@ use crate::{
 ///
 /// ```yaml
 /// filter: openai_file_resolve
-/// files_api_url: "http://files-api:8321"
+/// cluster: files-api
 /// allow_pre_security_callout: true
 /// outbound_chain:
 ///   name: files-api-outbound
@@ -162,7 +165,7 @@ use crate::{
 ///
 /// ```yaml
 /// filter: openai_file_resolve
-/// files_api_url: "http://ogx:8321"
+/// cluster: files-api
 /// allow_pre_security_callout: true
 /// outbound_chain:
 ///   name: ogx-outbound
@@ -182,108 +185,42 @@ pub struct FileResolveFilter {
     config: FileResolveConfig,
     /// URL resolver for `file_url` references.
     url_resolver: Option<FileUrlResolver>,
-    /// Outbound filter chain applied to configured Files API
-    /// (`file_id`) callouts. Bound at registration through
-    /// [`ChainBindingContext::bind_chain`]; `None` on the
-    /// direct-construction paths that lack a binding context.
-    ///
-    /// [`ChainBindingContext::bind_chain`]: praxis_filter::ChainBindingContext::bind_chain
-    outbound: Option<Arc<FilterPipeline>>,
-    /// Optional caller-scoped credential slot required by `file_id` callouts.
-    user_credential_slot: Option<String>,
-    /// Exact Files API authority for deferred caller credentials.
-    credential_authority: String,
+    /// Outbound chain used for Files API callouts.
+    outbound: Arc<FilterPipeline>,
+    /// Files API destination resolved at pipeline construction.
+    cluster: ClusterRef,
 }
 
 impl FileResolveFilter {
-    /// Create a filter from parsed YAML config.
-    ///
-    /// Uses an isolated [`SubRequestClient`] with a default pool
-    /// size of 4. Production registration uses [`Self::from_config_with_outbound`]
-    /// with the selected client and a bound outbound chain.
+    /// Bind the configured Files API cluster and outbound chain.
     ///
     /// # Errors
     ///
-    /// Returns [`FilterError`] if the YAML config is invalid or the
-    /// callout client cannot be constructed.
-    ///
-    /// [`SubRequestClient`]: praxis_core::subrequest::SubRequestClient
-    pub fn from_config(config: &serde_yaml::Value) -> Result<Box<dyn HttpFilter>, FilterError> {
-        let client = crate::subrequest::isolated_client(4);
-        Self::build(config, &client, None)
-    }
-
-    /// Create a filter with a pre-bound outbound filter chain.
-    ///
-    /// Used by the chain-binding registration path, which resolves the
-    /// `outbound_chain` reference through [`ChainBindingContext::bind_chain`]
-    /// (failing the build when the chain cannot be constructed) and passes
-    /// the resulting pipeline here.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`FilterError`] if the YAML config is invalid or the
-    /// callout client cannot be constructed.
-    ///
-    /// [`ChainBindingContext::bind_chain`]: praxis_filter::ChainBindingContext::bind_chain
-    pub fn from_config_with_outbound(
+    /// Returns an error if the configuration, cluster or outbound chain is invalid.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "bind and construct the configured resolver in one place"
+    )]
+    pub fn from_config_with_binding(
         config: &serde_yaml::Value,
-        client: &SubRequestClient,
-        outbound: Arc<FilterPipeline>,
-    ) -> Result<Box<dyn HttpFilter>, FilterError> {
-        Self::build(config, client, Some(outbound))
-    }
-
-    /// Extract the configured `outbound_chain` reference from raw filter
-    /// YAML.
-    ///
-    /// The chain-binding registration path calls this to resolve and bind
-    /// the chain (via [`ChainBindingContext::bind_chain`]) before
-    /// constructing the filter, keeping the private config type inside this
-    /// module. `outbound_chain` is optional; when omitted the config layer
-    /// substitutes an empty inline chain (pure passthrough), so this always
-    /// yields a bindable reference and never signals "missing".
-    ///
-    /// # Errors
-    ///
-    /// Returns [`FilterError`] if the YAML config cannot be parsed.
-    ///
-    /// [`ChainBindingContext::bind_chain`]: praxis_filter::ChainBindingContext::bind_chain
-    pub fn outbound_chain_ref(config: &serde_yaml::Value) -> Result<ChainRef, FilterError> {
-        let cfg: FileResolveConfig = parse_filter_config("openai_file_resolve", config)?;
-        Ok(cfg.outbound_chain)
-    }
-
-    /// Shared constructor body for the public constructors.
-    #[expect(clippy::too_many_lines, reason = "filter construction boilerplate")]
-    fn build(
-        config: &serde_yaml::Value,
+        binding: &ChainBindingContext<'_>,
         subrequest_client: &SubRequestClient,
-        outbound: Option<Arc<FilterPipeline>>,
     ) -> Result<Box<dyn HttpFilter>, FilterError> {
-        let cfg: FileResolveConfig = parse_filter_config("openai_file_resolve", config)?;
-        let validated = validate_config(cfg)?;
-        if validated.user_credential.is_some() && outbound.is_none() {
-            return Err(
-                "openai_file_resolve: user_credential requires the registered outbound-chain construction path".into(),
-            );
-        }
-        let credential_authority = credential_authority("openai_file_resolve", &validated.files_api_url)?;
-        let user_credential_slot = validated.user_credential.clone();
+        reject_removed_fields(config)?;
+        let config: FileResolveConfig = parse_filter_config("openai_file_resolve", config)?;
+        let validated = validate_config(config)?;
+        let cluster = binding
+            .cluster(&validated.cluster)
+            .map_err(|error| format!("openai_file_resolve: cluster '{}': {error}", validated.cluster))?;
+        let outbound = Arc::new(binding.bind_chain(&validated.outbound_chain)?);
         let forward_header_names = prepare_forward_header_names(&validated.forward_headers)?;
 
         let api_client = ApiClient::new(ApiClientConfig {
-            api_base_url: validated.files_api_url.clone(),
+            api_base: ApiBase::ClusterPath(validated.path.clone()),
             client: subrequest_client.clone(),
             timeout: std::time::Duration::from_millis(validated.timeout_ms),
             max_response_bytes: 1_048_576,
             forward_header_names,
-            // Configured Files API (`file_id`) callouts derive their SSRF
-            // protection from the bound outbound pipeline
-            // (`allow_private_upstreams`), not from this policy. It only
-            // governs the chain-less fallback in `from_config*`, so it stays
-            // conservative; `file_url` downloads use the hardened resolver.
-            address_policy: crate::callout_target::AddressPolicy::PublicOnly,
         });
 
         let client = FilesApiClient::new(
@@ -314,8 +251,7 @@ impl FileResolveFilter {
             config: validated,
             url_resolver,
             outbound,
-            user_credential_slot,
-            credential_authority,
+            cluster,
         }))
     }
 }
@@ -422,29 +358,19 @@ impl HttpFilter for FileResolveFilter {
     }
 
     fn visit_nested_pipelines(&mut self, visitor: &mut dyn FnMut(&mut FilterPipeline)) {
-        // Reach the bound outbound pipeline so the runtime can propagate
-        // `allow_private_upstreams` and other nested-pipeline configuration
-        // into the Files API callout chain.
-        if let Some(outbound) = self.outbound.as_mut() {
-            if let Some(pipeline) = Arc::get_mut(outbound) {
-                visitor(pipeline);
-            } else {
-                debug_assert!(false, "outbound pipeline must be uniquely owned during configuration");
-            }
+        if let Some(pipeline) = Arc::get_mut(&mut self.outbound) {
+            visitor(pipeline);
+        } else {
+            debug_assert!(false, "outbound pipeline must be uniquely owned during configuration");
         }
     }
 
     fn referenced_files(&self) -> Vec<std::path::PathBuf> {
-        match self.outbound.as_ref() {
-            Some(outbound) => outbound.referenced_files(),
-            None => Vec::new(),
-        }
+        self.outbound.referenced_files()
     }
 
     fn apply_insecure_options(&self, options: &praxis_core::config::InsecureOptions) {
-        if let Some(outbound) = self.outbound.as_ref() {
-            outbound.apply_insecure_options(options);
-        }
+        self.outbound.apply_insecure_options(options);
     }
 }
 
@@ -511,7 +437,7 @@ async fn resolve_and_rewrite(
                 .any(|item| items_have_file_id_reference(std::slice::from_ref(item)))
         });
     let identity = if needs_files_api {
-        match stage_callout_identity(ctx, filter.user_credential_slot.as_deref()) {
+        match stage_callout_identity(ctx, filter.config.user_credential.as_deref()) {
             Ok(identity) => Some(identity),
             Err(CalloutContextMissing::Credential { slot }) => {
                 return Ok(reject_missing_callout_context(&slot));
@@ -522,7 +448,7 @@ async fn resolve_and_rewrite(
     };
     let mut budget = filter
         .client
-        .resolution_budget(identity.and_then(|identity| build_outbound_execution(filter, ctx, identity)));
+        .resolution_budget(identity.map(|identity| build_outbound_execution(filter, ctx, identity)));
     budget.set_simple_budget(
         ctx.extensions
             .get::<ResponsesState>()
@@ -580,25 +506,18 @@ fn reject_file_resolution_error(error: &ResolveError) -> FilterAction {
     }
 }
 
-/// Snapshot the downstream request context and build the outbound
-/// execution for configured Files API (`file_id`) callouts.
-///
-/// Returns `None` when no outbound chain is bound (the chain-less
-/// `from_config*` construction paths), leaving `file_id` resolution on the
-/// direct client transport.
+/// Snapshot the downstream request context for the Files API callouts.
 fn build_outbound_execution(
     filter: &FileResolveFilter,
     ctx: &HttpFilterContext<'_>,
     identity: CalloutIdentity,
-) -> Option<OutboundExecution> {
-    let pipeline = filter.outbound.clone()?;
-    let runtime = praxis_filter::SubrequestRuntime::from_context(ctx);
-    Some(
-        filter
-            .client
-            .outbound_execution(pipeline, runtime)
-            .with_callout_identity(identity, filter.credential_authority.clone()),
-    )
+) -> OutboundExecution {
+    OutboundExecution {
+        pipeline: Arc::clone(&filter.outbound),
+        cluster: filter.cluster.clone(),
+        runtime: SubrequestRuntime::from_context(ctx),
+        identity,
+    }
 }
 
 /// Reject a missing managed credential before any configured Files API request.

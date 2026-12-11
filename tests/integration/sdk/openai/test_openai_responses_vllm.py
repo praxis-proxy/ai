@@ -324,6 +324,7 @@ def _write_full_flow_config(
     compact_default_model: str | None = None,
     vector_store_endpoint: str | None = None,
     ogx_endpoint: str | None = None,
+    files_api_path: str | None = None,
     file_url_origin: str | None = None,
     web_search_provider: str = "brave",
     tool_admission: str | None = None,
@@ -444,6 +445,12 @@ def _write_full_flow_config(
         assert config.count(anchor) == 1, config
         config = config.replace(
             anchor, f"vector_store_url: http://{vector_store_endpoint}"
+        )
+    if files_api_path is not None:
+        anchor = "      - filter: openai_file_resolve\n        cluster: files-api\n"
+        assert config.count(anchor) == 1, config
+        config = config.replace(
+            anchor, anchor + f"        path: {files_api_path}\n"
         )
     if file_url_origin is not None:
         # full-flow omits allowed_file_url_origins (file_url downloads default to
@@ -13356,6 +13363,7 @@ class _FilesApiStubHandler(BaseHTTPRequestHandler):
     callout_headers: ClassVar[list[dict[str, str | None]]] = []
     content_type: ClassVar[str] = "application/pdf"
     metadata: ClassVar[bytes] = _FILE_RESOLVE_METADATA
+    callout_paths: ClassVar[list[str]] = []
 
     def do_GET(self):
         identity = {
@@ -13364,6 +13372,7 @@ class _FilesApiStubHandler(BaseHTTPRequestHandler):
             "authorization": self.headers.get("Authorization"),
         }
         type(self).callout_headers.append(identity)
+        type(self).callout_paths.append(self.path)
         if (
             identity["x-tenant-id"] != TRUSTED_OWNER_HEADERS["x-auth-tenant"]
             or identity["x-user-id"] != TRUSTED_OWNER_HEADERS["x-auth-user"]
@@ -13372,9 +13381,9 @@ class _FilesApiStubHandler(BaseHTTPRequestHandler):
             self.send_response(403)
             self.end_headers()
             return
-        if self.path == f"/v1/files/{_FILE_RESOLVE_ID}/content":
+        if self.path == f"/ogx/v1/files/{_FILE_RESOLVE_ID}/content":
             body, ctype = _FILE_RESOLVE_CONTENT, type(self).content_type
-        elif self.path == f"/v1/files/{_FILE_RESOLVE_ID}":
+        elif self.path == f"/ogx/v1/files/{_FILE_RESOLVE_ID}":
             body, ctype = type(self).metadata, "application/json"
         else:
             self.send_response(404)
@@ -13468,12 +13477,12 @@ def file_resolve_stub_env(tmp_path_factory, request, mcp_server):
 
     Needs only the compiled binary — no vLLM and no OGX — so it exercises the
     full-flow ``openai_file_resolve`` outbound-chain flow through the OpenAI SDK.
-    The files stub stands in for both the ``files_api_url`` callout target and
-    the files-api cluster (full-flow shares :9999), and the inference stub stands
+    The files stub serves the files-api cluster. The inference stub stands
     in for the native Responses backend. Yields
     ``(client, files_stub, backend, file_url)``.
     """
     _FilesApiStubHandler.callout_headers = []
+    _FilesApiStubHandler.callout_paths = []
     _FileUrlStubHandler.requests = 0
     _FileResolveBackendHandler.captured = []
 
@@ -13503,6 +13512,7 @@ def file_resolve_stub_env(tmp_path_factory, request, mcp_server):
         db_path,
         backend_endpoint=f"127.0.0.1:{backend_port}",
         ogx_endpoint=f"127.0.0.1:{files_port}",
+        files_api_path="/ogx/",
         file_url_origin=f"http://127.0.0.1:{file_url_port}",
         mcp_endpoint=f"http://127.0.0.1:{mcp_server}/mcp",
     )
@@ -13656,6 +13666,10 @@ class TestFileResolveOutboundChain:
         # Every Files API callout carried the re-projected owner identity and the
         # injected ogx_files credential, proving the credentialed outbound chain
         # ran for the file_id callout.
+        assert files_stub.callout_paths == [
+            f"/ogx/v1/files/{_FILE_RESOLVE_ID}",
+            f"/ogx/v1/files/{_FILE_RESOLVE_ID}/content",
+        ]
         assert files_stub.callout_headers, "Files API stub should receive callouts"
         assert all(
             h["x-tenant-id"] == TRUSTED_OWNER_HEADERS["x-auth-tenant"]
