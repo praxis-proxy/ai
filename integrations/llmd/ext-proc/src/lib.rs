@@ -1695,6 +1695,7 @@ impl ResponseBodySession {
 }
 
 /// Run the full-duplex EPP response-body exchange for one HTTP response.
+#[expect(clippy::too_many_lines, reason = "handles session lifecycle outcomes inline")]
 async fn run_response_body_session(
     mut exchange: ExtProcExchange,
     mut chunks: TokioMpsc::Receiver<HttpBody>,
@@ -1714,10 +1715,18 @@ async fn run_response_body_session(
                 return;
             },
             body = chunks.recv(), if !sent_eos => if let Some(body) = body {
-                sent_eos = body.end_of_stream;
-                if let Err(error) = send_response_body_event(&mut exchange, body, message_timeout).await {
-                    drop(outcome.send(ResponseBodyOutcome::Error(error)));
-                    return;
+                let body_ends_stream = body.end_of_stream;
+                match send_response_body_event(&mut exchange, body, sent_eos, message_timeout).await {
+                    Ok(Some(result)) => {
+                        exchange.finish_sending();
+                        drop(outcome.send(result));
+                        return;
+                    },
+                    Ok(None) => sent_eos = body_ends_stream,
+                    Err(error) => {
+                        drop(outcome.send(ResponseBodyOutcome::Error(error)));
+                        return;
+                    },
                 }
             } else {
                 exchange.finish_sending();
@@ -1757,15 +1766,59 @@ fn response_body_event_outcome(
 async fn send_response_body_event(
     exchange: &mut ExtProcExchange,
     body: HttpBody,
+    sent_eos: bool,
     message_timeout: Duration,
-) -> Result<(), String> {
-    tokio::time::timeout(
-        message_timeout,
-        exchange.send(processing_request::Request::ResponseBody(body)),
-    )
-    .await
-    .map_err(|_elapsed| "ext_proc: message timeout sending response body".to_owned())?
-    .map_err(|error| format!("ext_proc: {error}"))
+) -> Result<Option<ResponseBodyOutcome>, String> {
+    let prepared = exchange
+        .prepare_established_send(processing_request::Request::ResponseBody(body))
+        .map_err(|error| format!("ext_proc: {error}"))?;
+    let deadline = tokio::time::Instant::now() + message_timeout;
+    let reserve = prepared.reserve();
+    tokio::pin!(reserve);
+
+    loop {
+        tokio::select! {
+            biased;
+            event = exchange.receive() => {
+                if let Some(outcome) = response_body_event_outcome(event, sent_eos) {
+                    return Ok(Some(outcome));
+                }
+            },
+            reserved = &mut reserve => if let Ok(reserved) = reserved {
+                exchange.commit_prepared_send(reserved).map_err(|error| format!("ext_proc: {error}"))?;
+                return Ok(None);
+            } else {
+                // The peer stopped accepting request messages, but may
+                // still send a terminal response on the open receive half.
+                exchange.finish_sending();
+                return receive_terminal_response_body_outcome(exchange, sent_eos, deadline).await.map(Some);
+            },
+            _ = tokio::time::sleep_until(deadline) => {
+                return Err("ext_proc: message timeout sending response body".to_owned());
+            },
+        }
+    }
+}
+
+/// Receive the terminal EPP result after the outbound half has closed.
+async fn receive_terminal_response_body_outcome(
+    exchange: &mut ExtProcExchange,
+    sent_eos: bool,
+    deadline: tokio::time::Instant,
+) -> Result<ResponseBodyOutcome, String> {
+    loop {
+        tokio::select! {
+            biased;
+            event = exchange.receive() => {
+                if let Some(outcome) = response_body_event_outcome(event, sent_eos) {
+                    return Ok(outcome);
+                }
+            },
+            _ = tokio::time::sleep_until(deadline) => {
+                return Err("ext_proc: message timeout sending response body".to_owned());
+            },
+        }
+    }
 }
 
 

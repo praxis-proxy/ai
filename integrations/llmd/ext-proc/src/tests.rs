@@ -8378,6 +8378,142 @@ processing_mode:
 }
 
 #[tokio::test]
+async fn response_body_terminal_outcome_remains_readable_after_send_closure() {
+    struct TerminalAfterRequestClose {
+        request_closed: tokio::sync::mpsc::UnboundedSender<()>,
+        release_terminal: std::sync::Arc<tokio::sync::Mutex<Option<oneshot::Receiver<()>>>>,
+    }
+
+    #[async_trait]
+    impl ExternalProcessor for TerminalAfterRequestClose {
+        type ProcessStream = Pin<Box<dyn Stream<Item = Result<ProcessingResponse, tonic::Status>> + Send>>;
+
+        async fn process(
+            &self,
+            request: tonic::Request<tonic::Streaming<ProcessingRequest>>,
+        ) -> Result<tonic::Response<Self::ProcessStream>, tonic::Status> {
+            let mut stream = request.into_inner();
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            let request_closed = self.request_closed.clone();
+            let release_terminal = self
+                .release_terminal
+                .lock()
+                .await
+                .take()
+                .expect("one Process call should own the terminal signal");
+
+            tokio::spawn(async move {
+                for expected in ["request headers", "request body", "response headers"] {
+                    let Some(Ok(message)) = stream.message().await.transpose() else {
+                        return;
+                    };
+                    if tx.send(Ok(build_noop_response(&message))).await.is_err() {
+                        return;
+                    }
+                    let valid = matches!(
+                        (expected, message.request),
+                        ("request headers", Some(processing_request::Request::RequestHeaders(_)))
+                            | (
+                                "request body",
+                                Some(processing_request::Request::RequestBody(HttpBody {
+                                    end_of_stream: true,
+                                    ..
+                                })),
+                            )
+                            | (
+                                "response headers",
+                                Some(processing_request::Request::ResponseHeaders(_))
+                            )
+                    );
+                    if !valid {
+                        return;
+                    }
+                }
+
+                // A closed request half does not close the processor's response
+                // half. Hold the terminal response until Praxis has closed its
+                // sender, then prove that it still consumes this outcome.
+                drop(stream);
+                let _ = request_closed.send(());
+                if release_terminal.await.is_err() {
+                    return;
+                }
+                drop(tx.send(Ok(build_immediate_response(429, "rate limited"))).await);
+            });
+
+            Ok(tonic::Response::new(Box::pin(
+                tokio_stream::wrappers::ReceiverStream::new(rx),
+            )))
+        }
+    }
+
+    let (request_closed_tx, mut request_closed_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (release_terminal_tx, release_terminal_rx) = oneshot::channel();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let svc = ExternalProcessorServer::new(TerminalAfterRequestClose {
+        request_closed: request_closed_tx,
+        release_terminal: std::sync::Arc::new(tokio::sync::Mutex::new(Some(release_terminal_rx))),
+    });
+    tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .add_service(svc)
+            .serve_with_incoming_shutdown(tokio_stream::wrappers::TcpListenerStream::new(listener), async {
+                let _ = shutdown_rx.await;
+            })
+            .await
+            .unwrap();
+    });
+    wait_for_server(addr).await;
+    let _guard = MockServerGuard {
+        shutdown: Some(shutdown_tx),
+    };
+
+    let channel = connect_channel(addr).await;
+    let mut exchange = ExtProcExchange::open(channel, &full_duplex_exchange_config());
+    exchange.send(make_request_headers()).await.unwrap();
+    assert!(matches!(
+        exchange.receive().await,
+        Ok(ExchangeEvent::RequestHeaders { .. })
+    ));
+    exchange.send(make_request_body(b"request", true)).await.unwrap();
+    assert!(matches!(
+        exchange.receive().await,
+        Ok(ExchangeEvent::RequestBody { .. })
+    ));
+    exchange.send(make_response_headers()).await.unwrap();
+    assert!(matches!(
+        exchange.receive().await,
+        Ok(ExchangeEvent::ResponseHeaders { .. })
+    ));
+
+    tokio::time::timeout(Duration::from_secs(1), request_closed_rx.recv())
+        .await
+        .expect("processor should observe request-half closure")
+        .expect("processor closure signal should be sent");
+    exchange.finish_sending();
+    let _ = release_terminal_tx.send(());
+
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(1),
+        receive_terminal_response_body_outcome(
+            &mut exchange,
+            false,
+            tokio::time::Instant::now() + Duration::from_millis(500),
+        ),
+    )
+    .await
+    .expect("terminal EPP outcome should arrive after send closure")
+    .expect("terminal EPP outcome should be valid");
+    assert!(matches!(
+        outcome,
+        ResponseBodyOutcome::Immediate { response, .. }
+            if response.status.as_ref().is_some_and(|status| status.code == 429)
+    ));
+}
+
+#[tokio::test]
 async fn response_body_session_closes_exchange_when_eos_waiter_times_out() {
     struct SilentAfterResponseEos {
         response_eos_seen: tokio::sync::mpsc::UnboundedSender<()>,

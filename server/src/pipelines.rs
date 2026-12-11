@@ -317,12 +317,19 @@ fn validate_endpoint_picker_response_order(
     clusters: &[praxis_core::config::Cluster],
     listener_name: &str,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let Some(picker) = entries
+    let mut pickers = entries
         .iter()
-        .position(|entry| entry.filter_type == "ext_proc" && config_bool(entry, "endpoint_picker_protocol"))
-    else {
+        .enumerate()
+        .filter(|(_, entry)| entry.filter_type == "ext_proc" && config_bool(entry, "endpoint_picker_protocol"));
+    let Some((picker, first)) = pickers.next() else {
         return Ok(());
     };
+    if !first.response_conditions.is_empty() || pickers.any(|(_, entry)| !entry.response_conditions.is_empty()) {
+        return Err(format!(
+            "listener '{listener_name}': ext_proc with endpoint_picker_protocol requires empty response_conditions"
+        )
+        .into());
+    }
     for entry in entries.iter().skip(picker + 1) {
         let mut single = [entry.clone()];
         let built = FilterPipeline::build_with_chains(&mut single, registry, chains, insecure_options, clusters)?;
@@ -1120,6 +1127,56 @@ filter_chains:
                     "unexpected error: {error}"
                 );
             }
+        }
+    }
+
+    #[cfg(feature = "llmd-ext-proc")]
+    #[test]
+    fn endpoint_picker_rejects_response_conditions() {
+        let picker = r#"
+- filter: ext_proc
+  target: "http://127.0.0.1:50051"
+  endpoint_picker_protocol: true
+  processing_mode:
+    request_body_mode: full_duplex_streamed
+    response_header_mode: send
+    response_body_mode: full_duplex_streamed
+"#;
+        let cases = [
+            (
+                "header condition on the first EPP",
+                format!(
+                    "{picker}\n  response_conditions:\n    - when:\n        headers:\n          content-type: text/event-stream\n"
+                ),
+            ),
+            (
+                "status condition on the first EPP",
+                format!("{picker}\n  response_conditions:\n    - when:\n        status: [200]\n"),
+            ),
+            (
+                "condition on a later EPP",
+                format!("{picker}{picker}\n  response_conditions:\n    - unless:\n        status: [500]\n"),
+            ),
+        ];
+        let client = test_client();
+        let registry = crate::build_full_registry(&client);
+        for (case, yaml) in cases {
+            let entries: Vec<FilterEntry> = serde_yaml::from_str(&yaml).expect("entries should parse");
+            let error = validate_endpoint_picker_response_order(
+                &entries,
+                &registry,
+                &HashMap::new(),
+                &InsecureOptions::default(),
+                &[],
+                "inference",
+            )
+            .expect_err("endpoint picker response conditions must be rejected");
+            assert!(
+                error
+                    .to_string()
+                    .contains("ext_proc with endpoint_picker_protocol requires empty response_conditions"),
+                "unexpected error for {case}: {error}"
+            );
         }
     }
 
