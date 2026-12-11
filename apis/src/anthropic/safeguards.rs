@@ -70,15 +70,17 @@ pub(crate) fn beta_value(headers: &HeaderMap) -> Option<&str> {
 /// iterative step restores from the caller's original request.
 ///
 /// Each transitioned `iterative_request_router` step starts with an empty
-/// header map, and `anthropic_messages_protocol` later restores the caller's
-/// `anthropic-beta` value from [`IterationState`], so the original headers
-/// count as well as the step's own.
+/// header map, and `anthropic_messages_protocol` restores the caller's
+/// `anthropic-beta` value from [`IterationState`] only when the step carries
+/// no `anthropic-beta` header of its own. The original headers count under
+/// the same condition, so the check matches what is forwarded.
 pub(crate) fn requested_beta<'a>(ctx: &'a HttpFilterContext<'_>) -> Option<&'a str> {
-    beta_value(&ctx.request.headers).or_else(|| {
-        ctx.extensions
-            .get::<IterationState>()
-            .and_then(|state| beta_value(&state.original_request.headers))
-    })
+    if ctx.request.headers.contains_key(ANTHROPIC_BETA_HEADER) {
+        return beta_value(&ctx.request.headers);
+    }
+    ctx.extensions
+        .get::<IterationState>()
+        .and_then(|state| beta_value(&state.original_request.headers))
 }
 
 // -----------------------------------------------------------------------------

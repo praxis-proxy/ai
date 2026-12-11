@@ -181,10 +181,10 @@ impl AnthropicMessagesRequestFilter {
 
 /// Proxy-required facts extracted from one Anthropic create-message body.
 ///
-/// Published as a typed extension beside the promoted metadata. Consumers read
-/// the metadata today, because it survives the iterative request/response loop
-/// where request extensions are rebuilt; this is the typed form of the same
-/// facts for anything running in the request phase.
+/// Published as a typed request extension beside the promoted filter metadata.
+/// Request extensions reach every `iterative_request_router` step, while each
+/// step starts with empty filter metadata, so a consumer that must see a fact
+/// inside those steps reads it here.
 ///
 /// The parsed body is deliberately not retained. Holding a whole JSON tree for
 /// every request would only pay off if a consumer read it instead of parsing

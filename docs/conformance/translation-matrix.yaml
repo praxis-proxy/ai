@@ -197,7 +197,7 @@ native_surfaces:
       connector and Claude Code's server-side classifier review (safeguards or
       a dangerous-tool-use-* beta value). An untagged cluster forwards both.
       No conformance gate.
-    evidence: apis/src/anthropic/protocol/mod.rs:80-109; apis/src/anthropic/routes.rs:195-260; apis/src/anthropic/messages_request/mod.rs:193-219
+    evidence: apis/src/anthropic/protocol/mod.rs:141-207; apis/src/anthropic/safeguards.rs:76-84; apis/src/anthropic/routes.rs:195-260; apis/src/anthropic/messages_request/mod.rs:193-219
 
 conformance_claim_caveat: >-
   The report's "15/15, 100%" counts non-beta Conversations and Responses

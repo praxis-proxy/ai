@@ -91,8 +91,8 @@ const MCP_CONNECTOR_UNSUPPORTED: &str =
 /// `capability_rejected: beta_header:` token so Claude Code retries without the
 /// pair. This filter reads no body: without `anthropic_messages_request`
 /// earlier in the chain, only the beta value is detected. Inside an
-/// `iterative_request_router` step, the caller's original `anthropic-beta`
-/// value counts as well as the step's own.
+/// `iterative_request_router` step without its own `anthropic-beta` header,
+/// the caller's original value counts, because this filter restores it.
 ///
 /// # YAML
 ///
