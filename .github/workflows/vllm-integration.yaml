@@ -632,6 +632,7 @@ jobs:
         id: warmup-decisions
         env:
           PRAXIS_DECISIONS_URL: http://127.0.0.1:8000
+          VLLM_DECISIONS_MODEL: ${{ steps.vllm_image.outputs.served-model-name }}
         run: uv run tests/integration/sdk/openai/test_openai_decisions_vllm.py --warmup
 
       - name: Start Praxis with the Decisions example
