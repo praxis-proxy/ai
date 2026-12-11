@@ -11,7 +11,8 @@ use praxis_filter::{HttpFilter, HttpFilterContext};
 use super::filter::record_local_tool_verdict;
 use super::{
     config::{AiGuardrailsConfig, PhaseConfig, ProviderType},
-    filter::{AiGuardrailsFilter, ResponseScreening},
+    filter::AiGuardrailsFilter,
+    http_checks::ResponseScreening,
     providers::GuardResult,
 };
 
