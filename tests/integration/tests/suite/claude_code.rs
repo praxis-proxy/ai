@@ -35,12 +35,12 @@ const CLAUDE_CODE_BIN_ENV: &str = "PRAXIS_TEST_CLAUDE_CODE_BIN";
 const REQUIRE_LIVE_ENV: &str = "PRAXIS_TEST_CLAUDE_CODE_REQUIRE_LIVE";
 
 /// The Claude Code pin manifest, relative to this crate's `fixtures/` directory.
-const PIN_MANIFEST: &str = "claude-code-cli/pin.toml";
+pub(super) const PIN_MANIFEST: &str = "claude-code-cli/pin.toml";
 
 /// The binary under test, or `None` when the test should skip — unless CI
 /// demands a live run ([`REQUIRE_LIVE_ENV`]), in which case a missing binary
 /// is a hard failure, matching the vLLM acceptance suite's gate.
-fn claude_bin() -> Option<String> {
+pub(super) fn claude_bin() -> Option<String> {
     if let Some(bin) = std::env::var(CLAUDE_CODE_BIN_ENV).ok().filter(|b| !b.trim().is_empty()) {
         return Some(bin);
     }

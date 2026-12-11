@@ -42,6 +42,7 @@ mod agentic_mocks;
 mod anthropic_messages;
 mod body_contracts;
 mod claude_code;
+mod claude_code_defaults;
 mod claude_code_vllm;
 #[cfg(all(feature = "openai-agentic-loop", feature = "store-sqlite", unix))]
 mod codex_faults;
