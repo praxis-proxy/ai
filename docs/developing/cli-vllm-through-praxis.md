@@ -561,6 +561,12 @@ claude --model "$VLLM_MODEL"
 `GATEWAY_AUTH_PASSWORD` and `VLLM_API_KEY` must be in the Praxis process
 environment. The other variables configure Claude Code.
 
+Set `ANTHROPIC_API_KEY`, not `ANTHROPIC_AUTH_TOKEN`. Claude Code sends an auth
+token as its own `Authorization: Bearer` header, which replaces the Basic
+gateway credential from `ANTHROPIC_CUSTOM_HEADERS`, so the gateway answers 401.
+Claude Code retries that for several minutes before it reports
+`Failed to authenticate`.
+
 The translated `messages-to-openai-vllm.yaml` route sets
 `allow_lossy_features: [prompt_caching, extended_thinking,
 mid_conversation_system]`, so Claude Code can keep thinking and prompt caching
@@ -1040,7 +1046,8 @@ kill "$PRAXIS_PID"
 
 - `401` from Praxis on the Claude, OpenCode, or pi path: check the Basic
   `Authorization` header and that the client's `GATEWAY_AUTH_PASSWORD` matches
-  the gateway's.
+  the gateway's. For Claude Code, also unset `ANTHROPIC_AUTH_TOKEN`; see
+  [section 4](#4-connect-claude-code).
 - `401` from vLLM: `VLLM_API_KEY` does not match the key passed to vLLM.
 - `401` from vLLM on the Codex listener of the
   [all-in-one gateway](#serving-all-four-clients-from-one-gateway) only: the
@@ -1133,6 +1140,16 @@ kill "$PRAXIS_PID"
   listener, such as the Codex one in the
   [all-in-one gateway](#serving-all-four-clients-from-one-gateway), needs the
   same edit plus `-p 8081:8081` on the published-port container path.
+- `Error: No such tool available: <name>` in a Claude Code session: the model
+  called a tool Claude Code does not have, such as `ScheduledTask`
+  ([#1697](https://github.com/praxis-proxy/ai/issues/1697)). Claude Code returns
+  the error to the model and the session continues; Praxis forwards it
+  unchanged. Claude Code names some tools, including `CronCreate`, `WebFetch`,
+  and `WebSearch`, only in a deferred-tools list for the model to load through
+  `ToolSearch`. On the translated route, Claude Code stops using `ToolSearch`
+  after the first response and declares those tools in full. A model that
+  invents tool names does so on either route; no Praxis or client setting
+  changes it.
 - Claude startup probes may call `/v1/messages/count_tokens`. Native vLLM
   supports it; the translated Chat path can return 404, and Claude degrades
   gracefully.
