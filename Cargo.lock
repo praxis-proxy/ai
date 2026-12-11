@@ -3638,7 +3638,7 @@ checksum = "439ee305def115ba05938db6eb1644ff94165c5ab5e9420d1c1bcedbba909391"
 
 [[package]]
 name = "praxis-ai-apis"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "allocation-counter",
  "arc-swap",
@@ -3687,7 +3687,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-ai-benchmarks"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "allocation-counter",
  "criterion",
@@ -3701,7 +3701,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-ai-build-support"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "cargo_metadata",
  "tempfile",
@@ -3709,7 +3709,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-ai-filters"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -3757,7 +3757,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-ai-llmd-ext-proc"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3786,7 +3786,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-ai-proxy"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3821,7 +3821,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-ai-store"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "async-trait",
  "dashmap",
@@ -3835,7 +3835,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-ai-store-backends"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "allocation-counter",
  "async-trait",
@@ -3857,7 +3857,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-ai-store-lifecycle"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "async-trait",
  "dashmap",
@@ -4007,7 +4007,7 @@ dependencies = [
 [[package]]
 name = "praxis-proxy"
 version = "0.8.0"
-source = "git+https://github.com/praxis-proxy/praxis?branch=main#2614709edacd2cf0f5c9a9f9b88a85ce91bbb88c"
+source = "git+https://github.com/praxis-proxy/praxis?branch=main#cd30c6f9add252f9d205c1909402847305587da5"
 dependencies = [
  "cargo_metadata",
  "clap",
@@ -4028,7 +4028,7 @@ dependencies = [
 [[package]]
 name = "praxis-proxy-core"
 version = "0.8.0"
-source = "git+https://github.com/praxis-proxy/praxis?branch=main#2614709edacd2cf0f5c9a9f9b88a85ce91bbb88c"
+source = "git+https://github.com/praxis-proxy/praxis?branch=main#cd30c6f9add252f9d205c1909402847305587da5"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4055,7 +4055,7 @@ dependencies = [
 [[package]]
 name = "praxis-proxy-filter"
 version = "0.8.0"
-source = "git+https://github.com/praxis-proxy/praxis?branch=main#2614709edacd2cf0f5c9a9f9b88a85ce91bbb88c"
+source = "git+https://github.com/praxis-proxy/praxis?branch=main#cd30c6f9add252f9d205c1909402847305587da5"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -4090,7 +4090,7 @@ dependencies = [
 [[package]]
 name = "praxis-proxy-protocol"
 version = "0.8.0"
-source = "git+https://github.com/praxis-proxy/praxis?branch=main#2614709edacd2cf0f5c9a9f9b88a85ce91bbb88c"
+source = "git+https://github.com/praxis-proxy/praxis?branch=main#cd30c6f9add252f9d205c1909402847305587da5"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -4121,7 +4121,7 @@ dependencies = [
 [[package]]
 name = "praxis-proxy-tls"
 version = "0.8.0"
-source = "git+https://github.com/praxis-proxy/praxis?branch=main#2614709edacd2cf0f5c9a9f9b88a85ce91bbb88c"
+source = "git+https://github.com/praxis-proxy/praxis?branch=main#cd30c6f9add252f9d205c1909402847305587da5"
 dependencies = [
  "arc-swap",
  "notify",
@@ -4138,7 +4138,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-test-utils"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -4184,7 +4184,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-tests-environment"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "praxis-ai-proxy",
  "praxis-proxy-core",
@@ -4194,7 +4194,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-tests-integration"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -4226,7 +4226,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-tests-schema"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "praxis-proxy-core",
  "praxis-proxy-filter",
@@ -7276,7 +7276,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "chrono",
  "clap",

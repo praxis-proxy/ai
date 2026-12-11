@@ -1317,6 +1317,8 @@ mod tests {
                 vec!["openai_chat_completions_to_vertexai_gemini"],
                 vec!["openai_chat_completions_to_vertexai_gemini"],
                 vec!["chat_completions_to_bedrock_converse"],
+                vec!["chat_completions_to_bedrock_converse"],
+                vec!["chat_completions_to_bedrock_converse"],
                 vec!["messages_to_chat_completions"],
                 vec!["openai_responses_to_chat_completions"],
                 vec!["messages_to_chat_completions"],
@@ -1484,9 +1486,11 @@ mod tests {
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
             ]
         );
-        assert_eq!(report.features_total, 121, "manifest feature inventory count");
+        assert_eq!(report.features_total, 123, "manifest feature inventory count");
         assert_eq!(report.scenarios_total, 92, "manifest scenario inventory count");
         assert_eq!(report.recordings_total, 97, "manifest recording inventory count");
         assert_eq!(
@@ -1586,7 +1590,7 @@ mod tests {
                 "vertex/thought-usage",
             ]
         );
-        assert_eq!(manifest.features.len(), 121, "manifest must declare every feature");
+        assert_eq!(manifest.features.len(), 123, "manifest must declare every feature");
         assert_eq!(manifest.version, 1);
         assert_eq!(
             manifest
@@ -1974,6 +1978,14 @@ mod tests {
                 ),
                 (
                     &"bedrock.converse.request.invalid_content".to_owned(),
+                    &vec!["bedrock/basic-nonstream".to_owned()]
+                ),
+                (
+                    &"bedrock.converse.request.unsupported_message_fields".to_owned(),
+                    &vec!["bedrock/basic-nonstream".to_owned()]
+                ),
+                (
+                    &"bedrock.converse.request.non_function_tool_call_type".to_owned(),
                     &vec!["bedrock/basic-nonstream".to_owned()]
                 ),
                 (

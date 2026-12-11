@@ -207,16 +207,22 @@ fn register_gcp_filters(registry: &mut FilterRegistry, subrequest_client: Option
     }
 }
 
+/// Register the callout factory with access to the configured clusters and chains.
+#[cfg(feature = "http-callout-filter")]
+#[expect(clippy::panic, reason = "duplicate filter registration is a fatal configuration bug")]
+fn register_http_callout(registry: &mut FilterRegistry) {
+    registry
+        .register_chain_binding("http_callout", std::sync::Arc::new(HttpCalloutFilter::from_config))
+        .unwrap_or_else(|_| panic!("duplicate filter name: 'http_callout'"));
+}
+
 /// Register general-purpose AI filters.
 fn register_general_ai_filters(registry: &mut FilterRegistry) {
     register_state_owner(registry);
     register_project_state_owner_headers(registry);
     register_callout_credentials(registry);
     #[cfg(feature = "http-callout-filter")]
-    praxis_filter::register_filters!(
-        @register registry,
-        http "http_callout" => HttpCalloutFilter::from_config
-    );
+    register_http_callout(registry);
     praxis_filter::register_filters!(
         @register registry,
         http "identity_header_guard" => IdentityHeaderGuardFilter::from_config

@@ -1084,7 +1084,7 @@
         "openai_chat_completions_to_bedrock_converse"
       ],
       "clean_rejection_requires": [],
-      "unknown_field_policy": "Strict hand-written top-level allowlist plus a no-op-default escape hatch. There is no per-message allowlist, unlike the Vertex filter.",
+      "unknown_field_policy": "Strict hand-written top-level allowlist plus a per-message allowlist, with the same no-op-default escape hatch at both levels. Per-message metadata (name, refusal, annotations, audio, and the deprecated function_call) is rejected 400 by name unless the operator opts in with allow_lossy_features: [message_metadata], which discards it.",
       "doc_gap": "docs/filters/openai_chat_completions_to_bedrock_converse.md does not exist and the filter is absent from docs/filters/reference.md, despite being registered at filters/src/register.rs:140.",
       "cells": [
         {
@@ -1092,7 +1092,7 @@
           "label": "Plain text completion",
           "status": "translated",
           "note": null,
-          "evidence": "apis/src/bedrock/converse/request.rs:391-395",
+          "evidence": "apis/src/bedrock/converse/request.rs:466-481",
           "blocker": null
         },
         {
@@ -1100,23 +1100,23 @@
           "label": "System / developer instructions",
           "status": "translated",
           "note": null,
-          "evidence": "apis/src/bedrock/converse/request.rs:274-312",
+          "evidence": "apis/src/bedrock/converse/request.rs:277-355",
           "blocker": null
         },
         {
           "feature": "multi-turn",
           "label": "Multi-turn history",
-          "status": "dropped",
-          "note": "Roles and tool results translate correctly and client tool_call ids round-trip. But with no per-message allowlist, messages[].name, refusal, annotations and the deprecated function_call are never read and silently discarded, and a non-\"function\" tool_call type is accepted and emitted as a toolUse. An assistant turn with no content gets a synthetic empty-string block.",
-          "evidence": "apis/src/bedrock/converse/request.rs:274-325; apis/src/bedrock/converse/request.rs:440-518",
-          "blocker": "https://github.com/praxis-proxy/ai/issues/2053"
+          "status": "translated",
+          "note": "Per-message fields outside the role allowlist are rejected 400 by name instead of dropped unless the operator enables allow_lossy_features: [message_metadata], which discards name, refusal, annotations, audio and the deprecated function_call. A tool_calls[] entry must declare type function in every configuration. Roles, tool results and client tool_call ids round-trip. An assistant turn with no content gets a synthetic empty-string block, which Converse requires.",
+          "evidence": "apis/src/bedrock/converse/request.rs:293-355; apis/src/bedrock/converse/request.rs:360-406; apis/src/bedrock/converse/request.rs:525-611",
+          "blocker": null
         },
         {
           "feature": "multimodal-image",
           "label": "Image input",
           "status": "rejected",
           "note": "Rejected 400 — a translator limitation, not a provider one. Bedrock Converse supports images natively.",
-          "evidence": "apis/src/bedrock/converse/request.rs:411-413",
+          "evidence": "apis/src/bedrock/converse/request.rs:494-496",
           "blocker": null
         },
         {
@@ -1124,7 +1124,7 @@
           "label": "Audio input",
           "status": "rejected",
           "note": null,
-          "evidence": "apis/src/bedrock/converse/request.rs:414-416",
+          "evidence": "apis/src/bedrock/converse/request.rs:497-501",
           "blocker": null
         },
         {
@@ -1132,7 +1132,7 @@
           "label": "Document / file input",
           "status": "rejected",
           "note": null,
-          "evidence": "apis/src/bedrock/converse/request.rs:414-416",
+          "evidence": "apis/src/bedrock/converse/request.rs:494-501",
           "blocker": null
         },
         {
@@ -1140,7 +1140,7 @@
           "label": "Client function tools",
           "status": "translated-lossy",
           "note": "strict is forwarded as toolSpec.strict, a documented Converse ToolSpecification field. Whether the model behind the endpoint honours or rejects it is up to Bedrock; no test asserts either.",
-          "evidence": "apis/src/bedrock/converse/request.rs:674-714",
+          "evidence": "apis/src/bedrock/converse/request.rs:765-809",
           "blocker": null
         },
         {
@@ -1148,7 +1148,7 @@
           "label": "Tool choice",
           "status": "translated-lossy",
           "note": "\"none\" omits the entire toolConfig, which also drops every tools[] definition — the model loses all tool schema awareness instead of merely being told not to call.",
-          "evidence": "apis/src/bedrock/converse/request.rs:639-641; apis/src/bedrock/converse/request.rs:747",
+          "evidence": "apis/src/bedrock/converse/request.rs:733-736; apis/src/bedrock/converse/request.rs:837-859",
           "blocker": null
         },
         {
@@ -1156,7 +1156,7 @@
           "label": "Parallel tool calls",
           "status": "rejected",
           "note": null,
-          "evidence": "apis/src/bedrock/converse/request.rs:142-145; apis/src/bedrock/converse/request.rs:218",
+          "evidence": "apis/src/bedrock/converse/request.rs:155-165; apis/src/bedrock/converse/request.rs:237",
           "blocker": null
         },
         {
@@ -1164,7 +1164,7 @@
           "label": "Provider-hosted tools (web search, file search, MCP, code interpreter)",
           "status": "rejected",
           "note": null,
-          "evidence": "apis/src/bedrock/converse/request.rs:674-685",
+          "evidence": "apis/src/bedrock/converse/request.rs:769-779",
           "blocker": null
         },
         {
@@ -1172,7 +1172,7 @@
           "label": "Structured output / JSON schema",
           "status": "rejected",
           "note": "response_format json_object and json_schema are rejected 400 — a translator limitation. Converse supports structured output through outputConfig.textFormat.",
-          "evidence": "apis/src/bedrock/converse/request.rs:141-146; apis/src/bedrock/converse/request.rs:217",
+          "evidence": "apis/src/bedrock/converse/request.rs:155-165; apis/src/bedrock/converse/request.rs:236",
           "blocker": null
         },
         {
@@ -1236,7 +1236,7 @@
           "label": "Request-side thinking / prompt-cache controls",
           "status": "rejected",
           "note": "reasoning_effort (even at OpenAI's default \"medium\") and prompt_cache_key are outside the allowlist and rejected 400.",
-          "evidence": "apis/src/bedrock/converse/request.rs:141-167",
+          "evidence": "apis/src/bedrock/converse/request.rs:155-186",
           "blocker": null
         },
         {
@@ -1244,7 +1244,7 @@
           "label": "Stop sequences",
           "status": "translated",
           "note": null,
-          "evidence": "apis/src/bedrock/converse/request.rs:611-625",
+          "evidence": "apis/src/bedrock/converse/request.rs:706-720",
           "blocker": null
         },
         {
@@ -1252,7 +1252,7 @@
           "label": "Sampling parameters",
           "status": "translated",
           "note": "temperature, top_p and max_tokens translate with type validation. seed, user and top_logprobs are rejected 400.",
-          "evidence": "apis/src/bedrock/converse/request.rs:141-167; apis/src/bedrock/converse/request.rs:211-224; apis/src/bedrock/converse/request.rs:585-609",
+          "evidence": "apis/src/bedrock/converse/request.rs:155-186; apis/src/bedrock/converse/request.rs:230-237; apis/src/bedrock/converse/request.rs:677-704",
           "blocker": null
         },
         {
@@ -1260,7 +1260,7 @@
           "label": "Logprobs",
           "status": "rejected",
           "note": null,
-          "evidence": "apis/src/bedrock/converse/request.rs:215",
+          "evidence": "apis/src/bedrock/converse/request.rs:234",
           "blocker": null
         },
         {
@@ -1341,11 +1341,11 @@
     }
   ],
   "status_totals": {
-    "dropped": 11,
+    "dropped": 10,
     "n-a": 10,
     "passthrough": 21,
     "rejected": 20,
-    "translated": 42,
+    "translated": 43,
     "translated-lossy": 26
   }
 }
