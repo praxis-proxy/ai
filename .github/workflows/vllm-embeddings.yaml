@@ -57,6 +57,10 @@ jobs:
           pull: "false"
           # The official CPU image's worker needs the shm headroom to survive.
           device-args: --shm-size=4g --cap-add=SYS_NICE
+          # Match the publisher's RAM reservation for images-cpu.json's
+          # entry; start-vllm's built-in 0.5 default would diverge from what
+          # the image was validated with everywhere else.
+          gpu-memory-utilization: ${{ steps.vllm_image.outputs.gpu-memory-utilization }}
           tool-call-parser: ""
           reasoning-parser: ""
           max-model-len: ${{ steps.vllm_image.outputs.max-model-len }}
