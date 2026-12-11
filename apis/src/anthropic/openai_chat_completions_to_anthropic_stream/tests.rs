@@ -220,6 +220,20 @@ async fn provider_error_event_is_mapped_to_openai_sse_error_and_done() {
     let output = std::str::from_utf8(body.as_ref().unwrap()).unwrap();
     assert!(output.contains("overloaded"));
     assert!(output.contains("data: [DONE]"));
+
+    // The terminal error frame carries the shared envelope member set.
+    let payload = output
+        .strip_prefix("data: ")
+        .and_then(|data| data.split("\n\n").next())
+        .unwrap_or_default();
+    let error: serde_json::Value = serde_json::from_str(payload).unwrap();
+    let members = error["error"].as_object().unwrap();
+    let mut keys: Vec<_> = members.keys().collect();
+    keys.sort();
+    assert_eq!(keys, ["code", "message", "param", "type"]);
+    assert!(error["error"]["param"].is_null());
+    assert_eq!(error["error"]["type"], "server_error");
+    assert_eq!(error["error"]["code"], "internal_error");
 }
 
 #[tokio::test]

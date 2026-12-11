@@ -24,7 +24,7 @@ pub(crate) use response::{map_stop_reason, total_input_tokens};
 use tracing::warn;
 
 use self::config::OpenaiChatCompletionsToAnthropicConfig;
-use crate::RecordAiMetadata as _;
+use crate::{RecordAiMetadata as _, openai::error_envelope::build_error_body};
 
 /// Client guidance for an unavailable or inconsistent selected provider profile.
 const PROVIDER_PROFILE_GUIDANCE: &str = "The selected provider is unavailable for translation. Ask your platform administrator to check the model route and its provider settings.";
@@ -179,9 +179,7 @@ impl OpenaiChatCompletionsToAnthropicFilter {
 
     /// Build an OpenAI-compatible error response for a failed translation.
     fn openai_error_rejection(status: u16, code: &str, message: &str) -> Rejection {
-        let body = serde_json::json!({"error":{"message":message,"type":code,"code":code}});
-        let bytes = serde_json::to_vec(&body)
-            .unwrap_or_else(|_| b"{\"error\":{\"message\":\"translation failed\",\"type\":\"server_error\"}}".to_vec());
+        let bytes = build_error_body(message, code, code);
         Rejection::status(status)
             .with_header("content-type", "application/json")
             .with_body(bytes)

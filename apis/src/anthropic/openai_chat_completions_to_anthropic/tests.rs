@@ -521,8 +521,17 @@ fn maps_anthropic_errors_to_openai_error_envelope() {
         529,
     );
     let value: Value = serde_json::from_slice(&error).unwrap();
+    let members = value["error"].as_object().unwrap();
+    let mut keys: Vec<_> = members.keys().collect();
+    keys.sort();
+    assert_eq!(keys, ["code", "message", "param", "type"]);
     assert_eq!(value["error"]["message"], "busy");
     assert_eq!(value["error"]["type"], "server_error");
+    assert_eq!(
+        value["error"]["code"], "internal_error",
+        "the code must be a shared-table string, not the numeric HTTP status"
+    );
+    assert!(value["error"]["param"].is_null());
 }
 
 #[tokio::test]
@@ -553,7 +562,8 @@ async fn preserves_upstream_error_status_across_response_callbacks() {
     let translated: Value = serde_json::from_slice(body.as_ref().unwrap()).unwrap();
     assert_eq!(translated["error"]["message"], "busy");
     assert_eq!(translated["error"]["type"], "rate_limit_error");
-    assert_eq!(translated["error"]["code"], 429);
+    assert_eq!(translated["error"]["code"], "rate_limit_exceeded");
+    assert!(translated["error"]["param"].is_null());
 }
 
 #[tokio::test]

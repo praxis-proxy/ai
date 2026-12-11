@@ -276,7 +276,11 @@ fn selected_anthropic_version_example_preserves_sampling_and_backend_errors() {
             let error: Value = serde_json::from_str(&parse_body(&response)).expect("OpenAI error JSON");
             assert_eq!(error["error"]["message"], "fixture backend rejected sampling");
             assert_eq!(error["error"]["type"], "invalid_request_error");
-            assert_eq!(error["error"]["code"], 400);
+            assert_eq!(
+                error["error"]["code"], "invalid_request",
+                "the code must be the shared table's string, not the numeric HTTP status"
+            );
+            assert!(error["error"]["param"].is_null());
         }
     }
     assert_eq!(
