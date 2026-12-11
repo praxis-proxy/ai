@@ -4,26 +4,31 @@
 //! `NeMo` Guardrails provider: calls `/v1/checks` and maps the response
 //! to [`GuardResult`].
 
-use std::time::{Duration, Instant};
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 use bytes::Bytes;
 use futures::{StreamExt as _, stream::FuturesUnordered};
 use http::{HeaderMap, HeaderValue, Method};
 use praxis_ai_apis::{
     callout_target::{AddressPolicy, validate_configured_http_target, validate_resolved_addrs},
-    credential_source::{self, CredentialSource, DiagnosticContext, SecretHandle, WatchHandle},
     guardrail_messages::{GuardrailTextLocations, ReasoningKind},
     subrequest::{SubRequest, SubRequestClient, SubResponse},
 };
-use praxis_core::connectivity::{PreparedTarget, UrlResolutionPolicy, UrlTargetError, prepare_url_target_with_policy};
+use praxis_core::connectivity::{UrlResolutionPolicy, UrlTargetError, prepare_url_target_with_policy};
 use praxis_filter::{
-    CalloutOutcome, CalloutResponse, CalloutTransportFailure, DeferredCredential, FilterError,
-    FilteredSubrequestExecutor, PendingCredentials, RequestExtensions, StagedUpstream, StagedUpstreamFallback,
+    CalloutOutcome, CalloutResponse, FilterError, FilteredSubrequestExecutor, RequestExtensions, StagedUpstreamFallback,
 };
-use praxis_tls::{CaConfig, CachedClusterTls, ClusterTls};
+use praxis_tls::CachedClusterTls;
 use serde::{Deserialize, Serialize};
 
 use super::{GuardCalloutRuntime, GuardPhase, GuardResult};
+use crate::guardrails::peer_auth::{self, PeerServiceAccount, PeerTlsConfig};
+
+/// Diagnostic owner label for `NeMo` callout errors.
+const NEMO_OWNER: &str = "ai_guardrails (nemo)";
 
 /// Default timeout for `NeMo` HTTP calls (10 seconds).
 const DEFAULT_TIMEOUT_MS: u64 = 10_000;
@@ -74,7 +79,7 @@ struct NemoConfig {
 
     /// Provider-specific trust bundle for the `NeMo` server certificate.
     #[serde(default)]
-    tls: Option<NemoTls>,
+    tls: Option<PeerTlsConfig>,
 
     /// Path to a Kubernetes service account token.
     ///
@@ -87,17 +92,6 @@ struct NemoConfig {
     /// `NeMo` call is refused and handled as a provider error.
     #[serde(default)]
     token_file: Option<String>,
-}
-
-/// PEM trust bundle for one `NeMo` peer.
-///
-/// The bundle replaces the process roots for this provider's upstream only.
-/// Hostname verification stays enabled.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct NemoTls {
-    /// Path to the PEM file of CAs that signed the `NeMo` server certificate.
-    ca_file: String,
 }
 
 /// Returns the default timeout value for serde deserialization.
@@ -209,17 +203,10 @@ pub(in crate::guardrails) struct NemoProvider {
     ca: Option<CachedClusterTls>,
 
     /// Service account token staged onto each call when `token_file` is set.
-    service_account: Option<NemoServiceAccount>,
-}
+    service_account: Option<PeerServiceAccount>,
 
-/// Pod service account token and the `NeMo` host:port allowed to receive it.
-struct NemoServiceAccount {
-    /// Pre-assembled `Bearer` header value. An empty snapshot refuses the call.
-    header: SecretHandle,
-    /// Keeps the token file watcher alive while this provider exists.
-    _watch: Option<WatchHandle>,
-    /// Exact `host:port` the executor resolves for `provider.endpoint`.
-    authority: String,
+    /// Filesystem paths referenced by `tls.ca_file` and `token_file`.
+    referenced_files: Vec<PathBuf>,
 }
 
 impl NemoProvider {
@@ -253,7 +240,8 @@ impl NemoProvider {
         if cfg.max_message_checks == 0 {
             return Err("ai_guardrails (nemo): 'max_message_checks' must be greater than zero".into());
         }
-        let (ca, service_account) = load_peer_material(&cfg)?;
+        let peer_material =
+            peer_auth::load_peer_material(NEMO_OWNER, &cfg.endpoint, cfg.tls.as_ref(), cfg.token_file.as_deref())?;
 
         Ok(Self {
             client,
@@ -262,14 +250,21 @@ impl NemoProvider {
             guardrails: cfg.guardrails,
             timeout: Duration::from_millis(cfg.timeout_ms),
             max_message_checks: cfg.max_message_checks,
-            ca,
-            service_account,
+            ca: peer_material.ca,
+            service_account: peer_material.service_account,
+            referenced_files: peer_material.referenced_files,
         })
     }
 
     /// Return the validated timeout used for the complete provider callout.
     pub(in crate::guardrails) fn callout_timeout(&self) -> Duration {
         self.timeout
+    }
+
+    /// Return filesystem paths (`tls.ca_file`, `token_file`) referenced by this provider.
+    #[expect(dead_code, reason = "consumed by catalog mode in follow-up branch")]
+    pub(in crate::guardrails) fn referenced_files(&self) -> &[PathBuf] {
+        &self.referenced_files
     }
 }
 
@@ -393,7 +388,7 @@ impl NemoProvider {
         runtime: &GuardCalloutRuntime<'_>,
     ) -> Result<NemoVerdict, FilterError> {
         let mut extensions = RequestExtensions::default();
-        stage_service_account_token(self.service_account.as_ref(), &mut extensions)?;
+        peer_auth::stage_service_account_token(NEMO_OWNER, self.service_account.as_ref(), &mut extensions)?;
 
         let address_policy = AddressPolicy::from_allow_private(runtime.outbound.allow_private_upstreams());
         // The guardrails provider endpoint is operator-configured, so it
@@ -411,7 +406,7 @@ impl NemoProvider {
         .await
         .map_err(map_url_target_error)?;
 
-        extensions.insert(stage_nemo_upstream(&target, self.ca.as_ref())?);
+        extensions.insert(peer_auth::stage_peer_upstream(NEMO_OWNER, &target, self.ca.as_ref())?);
         if target.addresses().len() > 1 {
             extensions.insert(StagedUpstreamFallback::from_prepared_target(&target));
         }
@@ -471,143 +466,6 @@ impl NemoProvider {
 // -----------------------------------------------------------------------------
 // Private Utilities
 // -----------------------------------------------------------------------------
-
-/// Load the provider CA and service account token named in the config.
-///
-/// # Errors
-///
-/// Returns [`FilterError`] when the CA file or token file cannot be read,
-/// when a CA is set on a plaintext endpoint, or when a token file is set on
-/// an `http` endpoint whose host is not loopback.
-fn load_peer_material(cfg: &NemoConfig) -> Result<(Option<CachedClusterTls>, Option<NemoServiceAccount>), FilterError> {
-    let ca = match cfg.tls.as_ref() {
-        Some(tls) => {
-            require_https_for_ca(&cfg.endpoint)?;
-            Some(load_provider_ca(&tls.ca_file)?)
-        },
-        None => None,
-    };
-    let service_account = match cfg.token_file.as_deref() {
-        Some(path) => Some(open_service_account(path, &cfg.endpoint)?),
-        None => None,
-    };
-    Ok((ca, service_account))
-}
-
-/// Read and watch `token_file`, publishing it as a `Bearer` header value.
-///
-/// # Errors
-///
-/// Returns [`FilterError`] when the endpoint cannot carry a token, or when the
-/// file is missing, empty, oversized, or does not form a valid header value.
-fn open_service_account(token_file: &str, endpoint: &str) -> Result<NemoServiceAccount, FilterError> {
-    require_token_transport(endpoint)?;
-    let authority = praxis_ai_apis::credential_authority("ai_guardrails (nemo)", endpoint)?;
-    let ctx = DiagnosticContext {
-        owner: "ai_guardrails (nemo)",
-        reference: None,
-    };
-    let source = CredentialSource::File(token_file.to_owned());
-    let transform = credential_source::bearer_header("ai_guardrails (nemo)", "token_file");
-    let (header, watch) = credential_source::build_one(ctx, &source, transform)?;
-    Ok(NemoServiceAccount {
-        header,
-        _watch: watch,
-        authority,
-    })
-}
-
-/// Reject `tls.ca_file` on a plaintext endpoint.
-///
-/// # Errors
-///
-/// Returns [`FilterError`] when the endpoint is not `https`.
-fn require_https_for_ca(endpoint: &str) -> Result<(), FilterError> {
-    let url = url::Url::parse(endpoint)
-        .map_err(|error| -> FilterError { format!("ai_guardrails (nemo): {error}").into() })?;
-    if url.scheme() == "https" {
-        return Ok(());
-    }
-    Err("ai_guardrails (nemo): 'tls.ca_file' requires an https endpoint".into())
-}
-
-/// Reject a service account token on plaintext except for a loopback host.
-///
-/// # Errors
-///
-/// Returns [`FilterError`] when `endpoint` is `http` and its host is not
-/// loopback. `https` is always accepted.
-fn require_token_transport(endpoint: &str) -> Result<(), FilterError> {
-    let url = url::Url::parse(endpoint)
-        .map_err(|error| -> FilterError { format!("ai_guardrails (nemo): {error}").into() })?;
-    if url.scheme() == "https" || url.host().as_ref().is_some_and(host_is_loopback) {
-        return Ok(());
-    }
-    Err("ai_guardrails (nemo): 'token_file' requires https unless the endpoint host is loopback".into())
-}
-
-/// Whether `host` is `localhost`, `127.0.0.0/8`, or `::1`.
-fn host_is_loopback(host: &url::Host<&str>) -> bool {
-    match host {
-        url::Host::Ipv4(address) => address.is_loopback(),
-        url::Host::Ipv6(address) => {
-            address.is_loopback() || address.to_ipv4_mapped().is_some_and(|mapped| mapped.is_loopback())
-        },
-        url::Host::Domain(domain) => domain.eq_ignore_ascii_case("localhost"),
-    }
-}
-
-/// Load `tls.ca_file` as this peer's only trust anchors.
-///
-/// Verification stays enabled. The caller sets SNI from the endpoint host.
-///
-/// # Errors
-///
-/// Returns [`FilterError`] when the path is empty, traverses a parent
-/// directory, or the PEM cannot be read.
-fn load_provider_ca(ca_file: &str) -> Result<CachedClusterTls, FilterError> {
-    if ca_file.is_empty() {
-        return Err("ai_guardrails (nemo): 'tls.ca_file' must not be empty".into());
-    }
-    let tls = ClusterTls {
-        ca: Some(CaConfig {
-            ca_path: ca_file.to_owned(),
-            crl_paths: Vec::new(),
-        }),
-        client_cert: None,
-        sni: None,
-        verify: true,
-    };
-    tls.validate()
-        .map_err(|error| -> FilterError { format!("ai_guardrails (nemo): invalid tls.ca_file: {error}").into() })?;
-    CachedClusterTls::try_from_config(&tls)
-        .map_err(|error| -> FilterError { format!("ai_guardrails (nemo): failed to load tls.ca_file: {error}").into() })
-}
-
-/// Stage the resolved `NeMo` peer, attaching the provider CA when configured.
-///
-/// The CA replaces the process roots for this upstream. The SNI and hostname
-/// check stay those of the prepared target.
-///
-/// # Errors
-///
-/// Returns [`FilterError`] when the target has no TLS material to verify.
-fn stage_nemo_upstream(target: &PreparedTarget, ca: Option<&CachedClusterTls>) -> Result<StagedUpstream, FilterError> {
-    let mut staged = StagedUpstream::from_prepared_target(target)?;
-    let Some(ca) = ca else {
-        return Ok(staged);
-    };
-    let sni = staged
-        .0
-        .tls
-        .as_ref()
-        .and_then(|existing| existing.sni().map(str::to_owned))
-        .ok_or_else(|| -> FilterError { "ai_guardrails (nemo): 'tls.ca_file' requires an https endpoint".into() })?;
-    let mut tls = ca.clone();
-    tls.set_sni(sni);
-    staged.0.tls = Some(tls);
-    Ok(staged)
-}
 
 /// Reject an explicitly empty configuration selection.
 fn validate_guardrails_config(config: &NemoConfig) -> Result<(), FilterError> {
@@ -890,36 +748,6 @@ fn build_request<'a>(
     })
 }
 
-/// Stage the service account token for injection after the outbound chain.
-///
-/// The executor writes `Authorization` only once the dial is pinned to
-/// `authority`. The header is not on the request that chain sees, so a filter
-/// there cannot remove or replace it. A configured token that cannot be read
-/// refuses the call before anything is sent.
-///
-/// # Errors
-///
-/// Returns [`FilterError`] when a token file is configured and the latest
-/// reload produced no usable token.
-fn stage_service_account_token(
-    account: Option<&NemoServiceAccount>,
-    extensions: &mut RequestExtensions,
-) -> Result<(), FilterError> {
-    let Some(account) = account else {
-        return Ok(());
-    };
-    let snapshot = account.header.current();
-    let Some(value) = snapshot.payload.as_deref() else {
-        tracing::debug!("ai_guardrails (nemo): service account token unavailable");
-        return Err("ai_guardrails (nemo): service account token unavailable".into());
-    };
-    let credential = DeferredCredential::new(&account.authority, http::header::AUTHORIZATION, value.as_str())?;
-    let mut pending = PendingCredentials::new();
-    pending.push(credential);
-    extensions.insert(pending);
-    Ok(())
-}
-
 /// Map URL target preparation failures to filter errors.
 fn map_url_target_error(error: UrlTargetError) -> FilterError {
     match error {
@@ -1058,12 +886,38 @@ fn map_nemo_response(nemo: NemoResponse) -> Result<NemoVerdict, FilterError> {
     reason = "tests"
 )]
 mod tests {
+    use praxis_ai_apis::credential_source::{self, SecretHandle};
+    use praxis_filter::PendingCredentials;
+    use praxis_tls::CachedClusterTls;
     use zeroize::Zeroizing;
 
     use super::{super::MessageRedaction, *};
 
-    fn fixed_account(payload: Option<&str>) -> NemoServiceAccount {
-        NemoServiceAccount {
+    fn open_service_account(token_file: &str, endpoint: &str) -> Result<PeerServiceAccount, FilterError> {
+        peer_auth::open_service_account(NEMO_OWNER, token_file, endpoint)
+    }
+
+    fn require_https_for_ca(endpoint: &str) -> Result<(), FilterError> {
+        peer_auth::require_https_for_ca(NEMO_OWNER, endpoint)
+    }
+
+    fn require_token_transport(endpoint: &str) -> Result<(), FilterError> {
+        peer_auth::require_token_transport(NEMO_OWNER, endpoint)
+    }
+
+    fn load_provider_ca(ca_file: &str) -> Result<CachedClusterTls, FilterError> {
+        peer_auth::load_provider_ca(NEMO_OWNER, ca_file)
+    }
+
+    fn stage_service_account_token(
+        account: Option<&PeerServiceAccount>,
+        extensions: &mut RequestExtensions,
+    ) -> Result<(), FilterError> {
+        peer_auth::stage_service_account_token(NEMO_OWNER, account, extensions)
+    }
+
+    fn fixed_account(payload: Option<&str>) -> PeerServiceAccount {
+        PeerServiceAccount {
             header: SecretHandle::new(credential_source::SecretSnapshot {
                 payload: payload.map(|value| Zeroizing::new(value.to_owned())),
             }),
