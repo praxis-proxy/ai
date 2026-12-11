@@ -610,14 +610,9 @@ as 100k. `CLAUDE_CODE_MAX_CONTEXT_TOKENS` works at every size. If a long session
 still nears the limit, run `/compact`. Qwen3-8B is natively 32,768 tokens, and a
 larger window needs `--rope-scaling` on `vllm serve`.
 
-Praxis refuses Anthropic's server-side auto-mode classifier review for vLLM
-(see [Server-side classifier review](../anthropic-messages.md#server-side-classifier-review)).
-`CLAUDE_CODE_AUTO_MODE_SERVER=0` makes Claude Code send the classifier model
-requests through Praxis. Without it, a client with nonessential traffic
-disabled denies every action auto mode needs to review. It affects only the
-`auto` permission mode, and the classifier still consumes model inference; it
-is not an on-device check. See
-[Anthropic's auto-mode classifier documentation](https://code.claude.com/docs/en/auto-mode-classifier-billing).
+Set `CLAUDE_CODE_AUTO_MODE_SERVER=0` when using auto mode, because Praxis
+refuses Anthropic's server-side classifier review for vLLM (see
+[Server-side classifier review](../anthropic-messages.md#server-side-classifier-review)).
 
 ### Using a Claude Code settings file
 

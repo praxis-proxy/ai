@@ -140,15 +140,20 @@ Only Anthropic's API performs that review. When the selected cluster's
 `anthropic_messages_protocol` refuses a request that carries either half of
 the pair with a 400 `invalid_request_error`. As with the MCP connector, the
 filter must run after `load_balancer`, and a cluster tagged `anthropic` or
-left untagged forwards the pair unchanged. The Chat Completions translation
-always refuses it.
+left untagged forwards the pair unchanged. The filter reads no body, so it
+detects the `safeguards` field only when `anthropic_messages_request` runs
+earlier in the chain; without it, only the beta value is refused. Inside an
+`iterative_request_router` step, the caller's original `anthropic-beta` value
+counts too. The Chat Completions translation always refuses the pair.
 
 Set `CLAUDE_CODE_AUTO_MODE_SERVER=0` for every Claude Code client that uses
-auto mode through these routes. Without it, Claude Code retries without the
-pair after the refusal. If feature-flag fetching is off, for example because
-`DISABLE_TELEMETRY` or `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` is set, it
-then denies every action that needs the review rather than classifying the
-action itself.
+auto mode through these routes. Claude Code then classifies actions with its
+own model requests through Praxis, which consume inference like any other
+request. Without it, Claude Code retries without the pair after the refusal.
+If feature-flag fetching is off, for example because `DISABLE_TELEMETRY` or
+`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` is set, it then denies every action
+that needs the review rather than classifying the action itself. See
+[Anthropic's auto-mode classifier documentation](https://code.claude.com/docs/en/auto-mode-classifier-billing).
 
 ### Committed example with credential isolation
 
