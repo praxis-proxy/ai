@@ -301,7 +301,11 @@ No NVIDIA toolchain is involved; the publisher and the consumers all run on
 hosted `ubuntu-24.04` runners. The official CPU image's worker needs
 `--shm-size=4g --cap-add=SYS_NICE` and a ~0.4 RAM reservation
 (`--gpu-memory-utilization` is a RAM fraction on CPU); the consuming
-workflows pass those, along with `--dtype float32` for the Decisions. A
+workflows pass those, along with `--dtype float32` for the Decisions. The
+manifest's `chat` entry also carries eager-boot flags (`--enforce-eager`
+with a bounded KV cache) as `extra_serve_args`, because the CPU inductor
+compile can outlast any readiness window on a contended hosted runner; the
+consuming lanes read them from the manifest rather than repeating them. A
 failing worker boot is otherwise indistinguishable from a crash — keep
 `-e PYTHONFAULTHANDLER=1` in place when debugging it.
 

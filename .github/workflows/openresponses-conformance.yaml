@@ -148,8 +148,16 @@ jobs:
           pull: "false"
           # The official CPU image's worker needs the shm headroom to survive.
           device-args: --shm-size=4g --cap-add=SYS_NICE
+          # Faulthandler keeps a worker fault distinguishable from a kill; the
+          # Triton interpreter entry mirrors upstream's CPU lanes (Triton 3.8.0
+          # can emit AVX-512 on VMs that hide that CPU feature).
+          env-args: -e PYTHONFAULTHANDLER=1 -e TRITON_INTERPRET=1
           gpu-memory-utilization: ${{ steps.vllm_image.outputs.gpu-memory-utilization }}
           max-model-len: ${{ steps.vllm_image.outputs.max-model-len }}
+          # Eager boot flags (bounded KV cache, see images-cpu.json): the
+          # inductor compile can outlast any readiness window on a contended
+          # hosted runner.
+          extra-args: ${{ steps.vllm_image.outputs.extra-serve-args }}
           tool-call-parser: ${{ steps.vllm_image.outputs.tool-call-parser }}
           reasoning-parser: ${{ steps.vllm_image.outputs.reasoning-parser }}
 

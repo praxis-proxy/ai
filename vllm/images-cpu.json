@@ -28,7 +28,12 @@
         "parser like the GPU text image; the 0.6B model is weaker but passes the",
         "critical subset. 0.4 RAM reservation: the official CPU image's worker",
         "needs more than the ~0.32 floor, and 0.4 is what the Decisions lane",
-        "runs."
+        "runs.",
+        "",
+        "The extra serve flags are the boot hardening the Decisions lane runs",
+        "with (#2278, #2272): on a contended hosted runner the inductor compile",
+        "outlasts any readiness window, so serve eager with a bounded KV cache",
+        "instead of compiling."
       ],
       "tag": "Qwen3-0.6B",
       "model": "Qwen/Qwen3-0.6B",
@@ -38,7 +43,7 @@
       "gpu_memory_utilization": "0.4",
       "tool_call_parser": "hermes",
       "reasoning_parser": "deepseek_r1",
-      "extra_serve_args": "",
+      "extra_serve_args": "--enforce-eager --kv-cache-memory-bytes 1073741824 --max-num-seqs 4 --max-num-batched-tokens 512",
       "require_api_key": false,
       "validation": "responses",
       "praxis_build_args": "--no-default-features --features standard,openai-all,store-sqlite",
