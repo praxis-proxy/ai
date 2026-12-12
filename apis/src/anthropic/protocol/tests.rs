@@ -198,6 +198,90 @@ async fn placement_before_selection_does_not_reject() {
 }
 
 // -----------------------------------------------------------------------------
+// Server-Side Classifier Review Gate
+// -----------------------------------------------------------------------------
+
+/// A create-message body that asks for the server-side classifier review.
+const SAFEGUARDS_BODY: &[u8] =
+    br#"{"model":"claude-opus-4-8","max_tokens":64,"messages":[{"role":"user","content":"Hi"}],"safeguards":{}}"#;
+
+/// The `anthropic-beta` value Claude Code pairs with `safeguards`.
+const SAFEGUARDS_BETA: &str = "context-management-2025-06-27,dangerous-tool-use-2026-09-03";
+
+/// Assert `action` is the classifier-review refusal naming `beta`.
+fn assert_safeguards_rejection(action: FilterAction, beta: &str) {
+    let FilterAction::Reject(rejection) = action else {
+        panic!("the classifier review must be refused for a vLLM cluster");
+    };
+    assert_eq!(rejection.status, 400);
+    let parsed: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().unwrap()).unwrap();
+    assert_eq!(parsed["error"]["type"], "invalid_request_error");
+    let message = parsed["error"]["message"].as_str().unwrap();
+    assert!(message.contains("`safeguards`"), "must name the field: {message}");
+    assert!(
+        message.contains(&format!("`{beta}`")),
+        "must name the beta value: {message}"
+    );
+    assert!(
+        message.contains(&format!("capability_rejected: beta_header:{beta}")),
+        "must carry the token Claude Code recognizes: {message}"
+    );
+}
+
+#[tokio::test]
+async fn rejects_safeguards_pair_for_a_non_anthropic_provider() {
+    let action = run_pipeline_with_beta(Some("vllm"), SAFEGUARDS_BODY, Some(SAFEGUARDS_BETA)).await;
+    assert_safeguards_rejection(action, "dangerous-tool-use-2026-09-03");
+}
+
+#[tokio::test]
+async fn rejects_safeguards_field_without_the_beta_header() {
+    let action = run_pipeline(Some("vllm"), SAFEGUARDS_BODY).await;
+    assert_safeguards_rejection(action, "dangerous-tool-use-2026-09-03");
+}
+
+#[tokio::test]
+async fn rejects_safeguards_beta_without_the_field() {
+    let action = run_pipeline_with_beta(Some("vllm"), PLAIN_BODY, Some("dangerous-tool-use-2027-01-01")).await;
+    assert_safeguards_rejection(action, "dangerous-tool-use-2027-01-01");
+}
+
+#[tokio::test]
+async fn forwards_safeguards_to_an_anthropic_provider() {
+    assert!(
+        matches!(
+            run_pipeline_with_beta(Some("anthropic"), SAFEGUARDS_BODY, Some(SAFEGUARDS_BETA)).await,
+            FilterAction::Continue
+        ),
+        "Anthropic performs the review, so the request must pass"
+    );
+}
+
+#[tokio::test]
+async fn forwards_safeguards_to_an_untagged_cluster() {
+    assert!(
+        matches!(
+            run_pipeline_with_beta(None, SAFEGUARDS_BODY, Some(SAFEGUARDS_BETA)).await,
+            FilterAction::Continue
+        ),
+        "an untagged cluster may be Anthropic, so the request must pass"
+    );
+}
+
+#[tokio::test]
+async fn forwards_null_safeguards_and_other_betas_to_any_provider() {
+    const NULL_BODY: &[u8] =
+        br#"{"model":"claude-opus-4-8","max_tokens":64,"messages":[{"role":"user","content":"Hi"}],"safeguards":null}"#;
+    assert!(
+        matches!(
+            run_pipeline_with_beta(Some("vllm"), NULL_BODY, Some("context-management-2025-06-27")).await,
+            FilterAction::Continue
+        ),
+        "a null field and unrelated beta values ask for no review"
+    );
+}
+
+// -----------------------------------------------------------------------------
 // Test Utilities
 // -----------------------------------------------------------------------------
 
@@ -210,6 +294,15 @@ fn make_filter(yaml_str: &str) -> Box<dyn HttpFilter> {
 /// Run `body` through the shipped native order: request processing, routing,
 /// load balancing onto a cluster tagged with `provider`, then this filter.
 async fn run_pipeline(provider: Option<&str>, body: &'static [u8]) -> FilterAction {
+    run_pipeline_with_beta(provider, body, None).await
+}
+
+/// [`run_pipeline`] with an optional `anthropic-beta` request header.
+async fn run_pipeline_with_beta(
+    provider: Option<&str>,
+    body: &'static [u8],
+    beta: Option<&'static str>,
+) -> FilterAction {
     let http = provider.map_or_else(String::new, |provider| {
         format!("      http:\n        application_provider: {provider}\n")
     });
@@ -228,12 +321,17 @@ async fn run_pipeline(provider: Option<&str>, body: &'static [u8]) -> FilterActi
 - filter: anthropic_messages_protocol
 "#
     );
-    execute(&yaml, body).await
+    execute_with_beta(&yaml, body, beta).await
 }
 
 /// Build a pipeline from `yaml` and drive one `POST /v1/messages` through the
 /// body pre-read and the request phase, as the proxy does.
 async fn execute(yaml: &str, body: &'static [u8]) -> FilterAction {
+    execute_with_beta(yaml, body, None).await
+}
+
+/// [`execute`] with an optional `anthropic-beta` request header.
+async fn execute_with_beta(yaml: &str, body: &'static [u8], beta: Option<&'static str>) -> FilterAction {
     let mut registry = praxis_filter::FilterRegistry::with_builtins();
     praxis_filter::register_filters!(
         @register registry,
@@ -246,7 +344,11 @@ async fn execute(yaml: &str, body: &'static [u8]) -> FilterAction {
     let mut entries: Vec<praxis_filter::FilterEntry> = serde_yaml::from_str(yaml).unwrap();
     let pipeline = praxis_filter::FilterPipeline::build(&mut entries, &registry).unwrap();
 
-    let req = crate::test_utils::make_request(http::Method::POST, "/v1/messages");
+    let mut req = crate::test_utils::make_request(http::Method::POST, "/v1/messages");
+    if let Some(beta) = beta {
+        req.headers
+            .insert("anthropic-beta", http::HeaderValue::from_static(beta));
+    }
     let req: &'static praxis_filter::Request = Box::leak(Box::new(req));
     let mut ctx = crate::test_utils::make_filter_context(req);
     let mut bytes = Some(bytes::Bytes::from_static(body));

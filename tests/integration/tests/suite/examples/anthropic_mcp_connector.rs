@@ -870,3 +870,136 @@ fn first_inference_connection_failure_returns_a_messages_http_error() {
     assert_eq!(body["error"]["type"], "api_error");
     assert_eq!(mcp.tool_call_count("get_weather"), 0);
 }
+
+// -----------------------------------------------------------------------------
+// Server-Side Classifier Review
+// -----------------------------------------------------------------------------
+
+/// Assert `raw` is the classifier-review refusal naming `beta`.
+fn assert_safeguards_refusal(raw: &str, beta: &str) {
+    assert_eq!(parse_status(raw), 400, "{raw}");
+    let error: Value = serde_json::from_str(&parse_body(raw)).expect("error JSON");
+    assert_eq!(error["error"]["type"], "invalid_request_error");
+    let message = error["error"]["message"].as_str().expect("error message");
+    assert!(message.contains("`safeguards`"), "{message}");
+    assert!(
+        message.ends_with(&format!("capability_rejected: beta_header:{beta}")),
+        "{message}"
+    );
+}
+
+#[test]
+fn safeguards_field_is_refused_inside_the_inference_step() {
+    let mcp = start_weather_mcp();
+    let native = StatefulCapturingBackend::new(vec![(200, native_answer_round())]).start_with_shutdown();
+    let proxy = start_proxy(&load_config(free_port(), native.port(), free_port(), &mcp));
+    let body = json!({
+        "model": NATIVE_MODEL,
+        "max_tokens": 64,
+        "messages": [{"role": "user", "content": "hi"}],
+        "safeguards": {},
+    })
+    .to_string();
+
+    let raw = http_send(proxy.addr(), &json_post("/v1/messages", &body));
+
+    assert_safeguards_refusal(&raw, "dangerous-tool-use-2026-09-03");
+    assert!(
+        native.requests().is_empty(),
+        "the parser runs before the router, but the step's protocol filter must still refuse"
+    );
+}
+
+/// Two IRR steps: the connector loops from an Anthropic-tagged cluster to a
+/// vLLM-tagged one, whose step starts with an empty header map.
+fn provider_transition_config(
+    proxy_port: u16,
+    anthropic_port: u16,
+    vllm_port: u16,
+    mcp: &McpMockServerGuard,
+) -> String {
+    let mcp_url = format!("http://{}/mcp", mcp.endpoint());
+    let step = |name: &str, cluster: &str, provider: &str, port: u16| {
+        format!(
+            r#"
+          - name: {name}
+            filters:
+              - filter: anthropic_mcp_connector
+                connectors:
+                  - id: weather
+                    server_url: {mcp_url}
+                    tool_policy: allow_all
+              - filter: router
+                routes:
+                  - path_prefix: "/v1/messages"
+                    cluster: {cluster}
+              - filter: load_balancer
+                clusters:
+                  - name: {cluster}
+                    http:
+                      application_protocol: anthropic_messages
+                      application_provider: {provider}
+                    endpoints: ["127.0.0.1:{port}"]
+              - filter: anthropic_messages_protocol
+            on_result:
+              - filter: anthropic_mcp_connector
+                key: action
+                value: loop
+                next: vllm
+              - default: true
+                done: true"#
+        )
+    };
+    let anthropic = step("anthropic", "anthropic-backend", "anthropic", anthropic_port);
+    let vllm = step("vllm", "vllm-backend", "vllm", vllm_port);
+    format!(
+        r#"
+listeners:
+  - name: transition
+    address: "127.0.0.1:{proxy_port}"
+    filter_chains: [transition]
+filter_chains:
+  - name: transition
+    filters:
+      - filter: anthropic_messages_request
+        on_invalid: reject
+      - filter: iterative_request_router
+        initial_step: anthropic
+        max_iterations: 4
+        timeout_ms: 30000
+        steps:{anthropic}{vllm}
+insecure_options:
+  allow_private_endpoints: true
+  allow_private_upstreams: true
+"#
+    )
+}
+
+#[test]
+fn safeguards_beta_is_refused_after_a_transition_to_a_non_anthropic_provider() {
+    let mcp = start_weather_mcp();
+    let anthropic = StatefulCapturingBackend::new(vec![(200, native_tool_round())]).start_with_shutdown();
+    let vllm = StatefulCapturingBackend::new(vec![(200, native_answer_round())]).start_with_shutdown();
+    let yaml = provider_transition_config(free_port(), anthropic.port(), vllm.port(), &mcp);
+    let proxy = start_proxy(&praxis_core::config::Config::from_yaml(&yaml).expect("parse transition config"));
+
+    let raw = http_send(
+        proxy.addr(),
+        &json_post_with_header(
+            "/v1/messages",
+            &connector_request(NATIVE_MODEL, &mcp),
+            "anthropic-beta: mcp-client-2025-11-20,dangerous-tool-use-2026-09-03",
+        ),
+    );
+
+    assert_safeguards_refusal(&raw, "dangerous-tool-use-2026-09-03");
+    assert_eq!(
+        anthropic.requests().len(),
+        1,
+        "Anthropic serves the review on the first step"
+    );
+    assert!(
+        vllm.requests().is_empty(),
+        "the restored beta must not reach the non-Anthropic backend"
+    );
+}

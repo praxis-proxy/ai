@@ -18,6 +18,7 @@ mod openai_chat_completions_to_anthropic;
 mod openai_chat_completions_to_anthropic_stream;
 mod protocol;
 pub mod routes;
+mod safeguards;
 mod tool_stream;
 mod web_search;
 mod wire;

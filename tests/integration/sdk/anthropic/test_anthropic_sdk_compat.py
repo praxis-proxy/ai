@@ -859,5 +859,55 @@ class TestMcpConnector:
         assert TRANSLATED_STATE.requests == [], "rejected request must not reach the backend"
 
 
+
+SAFEGUARDS_BETA = "dangerous-tool-use-2026-09-03"
+
+
+def _create_with_safeguards(client: Anthropic):
+    # Claude Code's server-side classifier review: the `safeguards` field
+    # paired with its beta value, sent untyped through `extra_body`.
+    return client.messages.create(
+        model=MODEL,
+        max_tokens=64,
+        messages=[{"role": "user", "content": "Run the tests"}],
+        extra_headers={"anthropic-beta": SAFEGUARDS_BETA},
+        extra_body={"safeguards": {}},
+    )
+
+
+def _assert_safeguards_rejection(excinfo) -> None:
+    assert excinfo.value.status_code == 400
+    assert excinfo.value.body["error"]["type"] == "invalid_request_error"
+    message = excinfo.value.body["error"]["message"]
+    assert "`safeguards`" in message, "the refusal must name the field"
+    assert f"capability_rejected: beta_header:{SAFEGUARDS_BETA}" in message, (
+        "the refusal must name the beta value in the token Claude Code recognizes"
+    )
+
+
+class TestServerSideClassifierReview:
+    """Claude Code's server-side auto-mode classifier review on each Messages route (#2444)."""
+
+    def test_untagged_native_route_forwards_the_pair_unchanged(self, native_client):
+        _create_with_safeguards(native_client)
+
+        [(_, headers, body)] = NATIVE_STATE.requests
+        assert headers.get("anthropic-beta") == SAFEGUARDS_BETA
+        assert body["safeguards"] == {}
+
+    def test_native_vllm_route_rejects_the_pair(self, native_vllm_client):
+        with pytest.raises(BadRequestError) as excinfo:
+            _create_with_safeguards(native_vllm_client)
+
+        _assert_safeguards_rejection(excinfo)
+        assert NATIVE_STATE.requests == [], "a vLLM backend must never receive the pair"
+
+    def test_translated_route_rejects_the_pair(self, translated_client):
+        with pytest.raises(BadRequestError) as excinfo:
+            _create_with_safeguards(translated_client)
+
+        _assert_safeguards_rejection(excinfo)
+        assert TRANSLATED_STATE.requests == [], "rejected request must not reach the backend"
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"] + sys.argv[1:]))

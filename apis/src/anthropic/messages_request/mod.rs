@@ -66,7 +66,7 @@ use crate::{
     RecordAiMetadata as _,
     anthropic::{
         routes::{AnthropicMessagesOperation, match_route},
-        wire,
+        safeguards, wire,
     },
     classifier::{AiRequestFormat, ClassifiedRequest, classify_object},
     model_field::{self, DUPLICATE_MODEL_MESSAGE, ParseError},
@@ -156,13 +156,14 @@ impl AnthropicMessagesRequestFilter {
     ) -> Result<(), FilterError> {
         let classified = classify_object(object, AiRequestFormat::AnthropicMessages);
         let mcp_connector = uses_mcp_connector(object);
+        let safeguards = safeguards::body_requests_review(object);
 
-        debug!(model = ?classified.model, mcp_connector, "processed anthropic create-message body");
+        debug!(model = ?classified.model, mcp_connector, safeguards, "processed anthropic create-message body");
 
         write_metadata(ctx, &classified, mcp_connector);
         promote_headers(ctx, &classified, &self.config);
         promote_filter_results(ctx, &classified, mcp_connector)?;
-        insert_state(ctx, &classified, mcp_connector);
+        insert_state(ctx, &classified, mcp_connector, safeguards);
         Ok(())
     }
 
@@ -180,15 +181,16 @@ impl AnthropicMessagesRequestFilter {
 
 /// Proxy-required facts extracted from one Anthropic create-message body.
 ///
-/// Published as a typed extension beside the promoted metadata. Consumers read
-/// the metadata today, because it survives the iterative request/response loop
-/// where request extensions are rebuilt; this is the typed form of the same
-/// facts for anything running in the request phase.
+/// Published as a typed request extension beside the promoted filter metadata.
+/// Request extensions reach every `iterative_request_router` step, while each
+/// step starts with empty filter metadata, so a consumer that must see a fact
+/// inside those steps reads it here.
 ///
 /// The parsed body is deliberately not retained. Holding a whole JSON tree for
 /// every request would only pay off if a consumer read it instead of parsing
 /// the forwarded bytes, and none does.
 #[derive(Clone, Debug)]
+#[expect(clippy::struct_excessive_bools, reason = "independent body facts")]
 pub struct AnthropicMessagesState {
     /// Extracted `model`, when present.
     pub model: Option<String>,
@@ -205,6 +207,15 @@ pub struct AnthropicMessagesState {
     /// Whether the body uses the Anthropic MCP connector: a non-empty
     /// `mcp_servers` or any `tools` entry of type `mcp_toolset`.
     pub uses_mcp_connector: bool,
+
+    /// Whether the body asks for Anthropic's server-side classifier review: a
+    /// non-null `safeguards` field.
+    ///
+    /// `anthropic_messages_protocol` reads it after upstream selection to
+    /// refuse the review on backends that cannot return `safeguard_results`.
+    /// Request extensions, unlike filter metadata, reach every
+    /// `iterative_request_router` step.
+    pub requests_safeguard_review: bool,
 }
 
 #[async_trait]
@@ -463,12 +474,18 @@ fn promote_filter_results(
 }
 
 /// Insert the typed facts derived from the one parse.
-fn insert_state(ctx: &mut HttpFilterContext<'_>, classified: &ClassifiedRequest, mcp_connector: bool) {
+fn insert_state(
+    ctx: &mut HttpFilterContext<'_>,
+    classified: &ClassifiedRequest,
+    mcp_connector: bool,
+    requests_safeguard_review: bool,
+) {
     ctx.extensions.insert(AnthropicMessagesState {
         model: classified.model.clone(),
         stream: classified.stream,
         max_tokens: classified.max_tokens,
         has_tools: classified.has_tools,
         uses_mcp_connector: mcp_connector,
+        requests_safeguard_review,
     });
 }

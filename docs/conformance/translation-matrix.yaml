@@ -191,9 +191,15 @@ native_surfaces:
     note: >-
       A head-based registry declares 8 operations: create-message is
       inspected, count_tokens and the 6 batch operations pass through with
-      their bodies untouched. The protocol filter only injects
-      anthropic-version and preserves anthropic-beta. No conformance gate.
-    evidence: apis/src/anthropic/protocol/mod.rs:76-113; apis/src/anthropic/routes.rs:195-260; apis/src/anthropic/messages_request/mod.rs:216-239
+      their bodies untouched. The protocol filter injects anthropic-version,
+      preserves anthropic-beta, and, for a cluster that explicitly declares
+      an application_provider other than anthropic, rejects 400 the MCP
+      connector and Claude Code's server-side classifier review (safeguards or
+      a dangerous-tool-use-* beta value); the safeguards field is detected only
+      through the fact anthropic_messages_request publishes earlier in the
+      chain, so without that filter only the beta value is refused. An
+      untagged cluster forwards both. No conformance gate.
+    evidence: apis/src/anthropic/protocol/mod.rs:141-207; apis/src/anthropic/safeguards.rs:76-84; apis/src/anthropic/routes.rs:195-260; apis/src/anthropic/messages_request/mod.rs:193-219
 
 conformance_claim_caveat: >-
   The report's "15/15, 100%" counts non-beta Conversations and Responses
@@ -220,7 +226,11 @@ surfaces:
       top_logprobs, audio, modalities, functions, function_call,
       web_search_options, moderation) and three Anthropic-only fields
       (thinking, context_management, cache_control) unless
-      allow_lossy_features opts them in. Any other unrecognized top-level
+      allow_lossy_features opts them in. Claude Code's server-side
+      classifier review (a safeguards field or a dangerous-tool-use-*
+      anthropic-beta value) is rejected 400 with a message naming both and a
+      capability_rejected token, because no Chat backend returns
+      safeguard_results. Any other unrecognized top-level
       field is forwarded verbatim to the Chat backend
       (forward_unmapped_fields); a translated key wins over a forwarded one.
     cells:

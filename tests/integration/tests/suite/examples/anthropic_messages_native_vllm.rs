@@ -1001,6 +1001,51 @@ fn native_mcp_connector_passes_through_to_anthropic_and_untagged_clusters() {
     }
 }
 
+// -----------------------------------------------------------------------------
+// Server-side classifier review
+// -----------------------------------------------------------------------------
+
+/// vLLM cannot return `safeguard_results`, so the gateway refuses Claude Code's
+/// server-side classifier review with a 400 naming the field and beta value,
+/// which Claude Code recognizes and retries without the pair.
+#[test]
+fn native_vllm_rejects_server_side_classifier_review() {
+    // A forwarded request would come back 200 with the echoed path, so a 400
+    // proves the gateway answered without forwarding.
+    let backend = start_uri_echo_backend();
+    let proxy_port = free_port();
+    let config = native_vllm_config(proxy_port, backend.port());
+    let proxy = start_proxy(&config);
+    let body = serde_json::json!({
+        "model": "claude-opus-4-8",
+        "max_tokens": 64,
+        "messages": [{"role": "user", "content": "Run the tests"}],
+        "safeguards": {},
+    });
+    let headers = format!(
+        "{}\r\nanthropic-beta: dangerous-tool-use-2026-09-03",
+        gateway_auth_line()
+    );
+
+    let raw = http_send(
+        proxy.addr(),
+        &json_post_with_header("/v1/messages", &body.to_string(), &headers),
+    );
+
+    assert_eq!(parse_status(&raw), 400, "the classifier review must be refused: {raw}");
+    let body: serde_json::Value = serde_json::from_str(&parse_body(&raw)).expect("error body should be JSON");
+    assert_eq!(body["type"], "error");
+    assert_eq!(body["error"]["type"], "invalid_request_error");
+    let message = body["error"]["message"].as_str().unwrap_or_default();
+    assert!(message.contains("`safeguards`"), "must name the field: {message}");
+    assert!(
+        message.contains("capability_rejected: beta_header:dangerous-tool-use-2026-09-03"),
+        "must name the beta value in the token Claude Code recognizes: {message}"
+    );
+
+    drop(proxy);
+}
+
 /// Starts a backend that flushes `first_chunks`, holds the connection open until
 /// released, then writes `final_chunks` and closes — a chunked `text/event-stream`
 /// response whose timing the test controls, to prove incremental forwarding.
