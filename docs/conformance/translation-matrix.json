@@ -175,7 +175,7 @@
       "client_api": "Anthropic Messages",
       "operations": 8,
       "status": "passthrough",
-      "note": "A head-based registry declares 8 operations: create-message is inspected, count_tokens and the 6 batch operations pass through with their bodies untouched. The protocol filter injects anthropic-version, preserves anthropic-beta, and, for a cluster that explicitly declares an application_provider other than anthropic, rejects 400 the MCP connector and Claude Code's server-side classifier review (safeguards or a dangerous-tool-use-* beta value). An untagged cluster forwards both. No conformance gate.",
+      "note": "A head-based registry declares 8 operations: create-message is inspected, count_tokens and the 6 batch operations pass through with their bodies untouched. The protocol filter injects anthropic-version, preserves anthropic-beta, and, for a cluster that explicitly declares an application_provider other than anthropic, rejects 400 the MCP connector and Claude Code's server-side classifier review (safeguards or a dangerous-tool-use-* beta value); the safeguards field is detected only through the fact anthropic_messages_request publishes earlier in the chain, so without that filter only the beta value is refused. An untagged cluster forwards both. No conformance gate.",
       "evidence": "apis/src/anthropic/protocol/mod.rs:141-207; apis/src/anthropic/safeguards.rs:76-84; apis/src/anthropic/routes.rs:195-260; apis/src/anthropic/messages_request/mod.rs:193-219"
     }
   ],

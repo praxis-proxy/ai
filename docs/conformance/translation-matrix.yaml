@@ -195,8 +195,10 @@ native_surfaces:
       preserves anthropic-beta, and, for a cluster that explicitly declares
       an application_provider other than anthropic, rejects 400 the MCP
       connector and Claude Code's server-side classifier review (safeguards or
-      a dangerous-tool-use-* beta value). An untagged cluster forwards both.
-      No conformance gate.
+      a dangerous-tool-use-* beta value); the safeguards field is detected only
+      through the fact anthropic_messages_request publishes earlier in the
+      chain, so without that filter only the beta value is refused. An
+      untagged cluster forwards both. No conformance gate.
     evidence: apis/src/anthropic/protocol/mod.rs:141-207; apis/src/anthropic/safeguards.rs:76-84; apis/src/anthropic/routes.rs:195-260; apis/src/anthropic/messages_request/mod.rs:193-219
 
 conformance_claim_caveat: >-
