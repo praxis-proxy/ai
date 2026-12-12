@@ -158,6 +158,22 @@ openshell provider create --name praxis --type praxis-gateway \
 `--credential KEY` reads the value from the CLI's environment, so the password
 stays off the command line. OpenShell stores it and never exports it.
 
+A container driver refuses to start a sandbox until the gateway can sign a
+launch credential, and listener TLS does not supply that key. If sandbox
+creation fails with `Podman sandbox launch authentication is required`, or
+`docker sandboxes require launch-scoped gateway authentication`, the gateway
+has no signing bundle. Generate one beside the listener certificates, then
+restart the gateway with the same directory in its environment so it discovers
+them:
+
+```console
+export OPENSHELL_LOCAL_TLS_DIR="$HOME/.local/state/openshell/tls"
+openshell-gateway generate-certs --output-dir "$OPENSHELL_LOCAL_TLS_DIR"
+```
+
+The container test below was exercised with OpenShell `0.1.11` and the rootless
+Podman driver.
+
 ## 3. Build a sandbox image
 
 [`examples/openshell/Containerfile.harnesses`](../../examples/openshell/Containerfile.harnesses)
@@ -316,6 +332,38 @@ Rules without a `query` matcher allow any query string, so Claude Code's
 openshell sandbox delete claude codex opencode pi
 kill "$PRAXIS_PID"
 ```
+
+## Reproduce a sandboxed Codex edit without a model
+
+`tests/integration/tests/suite/examples/openshell_sandboxed_coding_clients.rs`
+carries one env-gated test that runs the pinned Codex CLI inside a real
+OpenShell sandbox against this example config and a scripted Responses backend.
+It proves the transport and client behaviour: the sandbox reaching the
+gateway, the provider's credential substitution, `openai_client_tool_compat`
+lowering and restoring the patch tool, the file edit, and the verifier output
+coming back. It says nothing about model quality.
+
+Build the image with the pinned Codex release (from `tests/integration/fixtures/codex-cli/pin.toml`), then run the test:
+
+```console
+podman build -f examples/openshell/Containerfile.harnesses -t localhost/praxis-harness:local \
+  --build-arg HARNESS_PACKAGES="@openai/codex@<pin>" examples/openshell
+
+PRAXIS_TEST_OPENSHELL_BIN="$(command -v openshell)" \
+  cargo test -p praxis-tests-integration --features openai-agentic-loop,store-sqlite \
+  --test suite \
+  examples::openshell_sandboxed_coding_clients::pinned_codex_edits_and_verifies_file_inside_openshell_sandbox \
+  -- --exact --nocapture
+```
+
+The test skips when `PRAXIS_TEST_OPENSHELL_BIN` is unset and fails loudly when
+it is set but the gateway, provider, image, or sandbox is broken. The gateway
+must already be running and reachable by the CLI; the test imports this
+profile and creates its own throwaway provider. It binds the Codex listener on
+`0.0.0.0:8081` because that is the port the profile authorizes, so free that
+port first. Override the image with `PRAXIS_TEST_OPENSHELL_IMAGE`, the gateway
+with `PRAXIS_TEST_OPENSHELL_GATEWAY`, and the listener port with
+`PRAXIS_TEST_OPENSHELL_RESPONSES_PORT` only if you also change the profile.
 
 ## Troubleshooting
 
