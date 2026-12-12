@@ -19,7 +19,7 @@
 //!
 //! ```console
 //! PRAXIS_TEST_OPENSHELL_BIN=/path/to/openshell \
-//!   cargo test -p praxis-tests-integration --features openai-agentic-loop,store-sqlite \
+//!   cargo test -p praxis-tests-integration --features openai-all,store-sqlite \
 //!   --test suite \
 //!   examples::openshell_sandboxed_coding_clients::pinned_codex_edits_and_verifies_file_inside_openshell_sandbox \
 //!   -- --exact --nocapture
@@ -39,7 +39,7 @@ use std::{
     ffi::OsString,
     path::{Path, PathBuf},
     process::Stdio,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use praxis_core::config::Config;
@@ -83,6 +83,12 @@ const DEFAULT_OPENSHELL_RESPONSES_PORT: u16 = 8081;
 /// room for a first run that has to pull the supervisor image, which is the one
 /// step here with no local cache.
 const OPENSHELL_SANDBOX_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Deadline for one best-effort cleanup command run from a guard's `Drop`.
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// How often a bounded cleanup command is re-checked for exit.
+const CLEANUP_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Maximum retained bytes per output pipe from a sandbox child process.
 const MAX_SANDBOX_OUTPUT_BYTES: usize = 4_194_304; // 4 MiB
@@ -698,13 +704,7 @@ impl Drop for OpenShellProviderGuard {
         if let Some(gateway) = &self.gateway {
             cmd.arg("-g").arg(gateway);
         }
-        drop(
-            cmd.args(["provider", "delete", &self.provider_name])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status(),
-        );
+        run_bounded_cleanup(&mut cmd, &["provider", "delete", &self.provider_name]);
     }
 }
 
@@ -722,13 +722,38 @@ impl Drop for OpenShellSandboxGuard {
         if let Some(gateway) = &self.gateway {
             cmd.arg("-g").arg(gateway);
         }
-        drop(
-            cmd.args(["sandbox", "delete", &self.sandbox_name])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status(),
-        );
+        run_bounded_cleanup(&mut cmd, &["sandbox", "delete", &self.sandbox_name]);
+    }
+}
+
+/// Run one best-effort cleanup command with a deadline, then stop waiting.
+///
+/// Both guards delete cloud-side state from `Drop`, which runs before
+/// `run_sandbox` returns. A blocking `status()` would let a stalled `openshell`
+/// call outlive the sandbox deadline, so the caller never saw `timed_out: true`.
+/// Poll instead, and kill the child once [`CLEANUP_TIMEOUT`] elapses.
+fn run_bounded_cleanup(cmd: &mut std::process::Command, args: &[&str]) {
+    let Ok(mut child) = cmd
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return;
+    };
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) => {},
+        }
+        if started.elapsed() >= CLEANUP_TIMEOUT {
+            drop(child.kill());
+            drop(child.wait());
+            return;
+        }
+        std::thread::sleep(CLEANUP_POLL_INTERVAL);
     }
 }
 
