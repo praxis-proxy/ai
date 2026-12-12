@@ -1974,6 +1974,8 @@ version = "0.15.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9229cfe53dfd69f0609a49f65461bd93001ea1ef889cd5529dd176593f5338a1"
 dependencies = [
+ "allocator-api2",
+ "equivalent",
  "foldhash 0.1.5",
 ]
 
@@ -4007,7 +4009,7 @@ dependencies = [
 [[package]]
 name = "praxis-proxy"
 version = "0.8.0"
-source = "git+https://github.com/praxis-proxy/praxis?branch=main#cd30c6f9add252f9d205c1909402847305587da5"
+source = "git+https://github.com/praxis-proxy/praxis?branch=main#02d5d6a9b6e078182d6ef37df27f45d9ab28fb14"
 dependencies = [
  "cargo_metadata",
  "clap",
@@ -4028,7 +4030,7 @@ dependencies = [
 [[package]]
 name = "praxis-proxy-core"
 version = "0.8.0"
-source = "git+https://github.com/praxis-proxy/praxis?branch=main#cd30c6f9add252f9d205c1909402847305587da5"
+source = "git+https://github.com/praxis-proxy/praxis?branch=main#02d5d6a9b6e078182d6ef37df27f45d9ab28fb14"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4055,7 +4057,7 @@ dependencies = [
 [[package]]
 name = "praxis-proxy-filter"
 version = "0.8.0"
-source = "git+https://github.com/praxis-proxy/praxis?branch=main#cd30c6f9add252f9d205c1909402847305587da5"
+source = "git+https://github.com/praxis-proxy/praxis?branch=main#02d5d6a9b6e078182d6ef37df27f45d9ab28fb14"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -4090,7 +4092,7 @@ dependencies = [
 [[package]]
 name = "praxis-proxy-protocol"
 version = "0.8.0"
-source = "git+https://github.com/praxis-proxy/praxis?branch=main#cd30c6f9add252f9d205c1909402847305587da5"
+source = "git+https://github.com/praxis-proxy/praxis?branch=main#02d5d6a9b6e078182d6ef37df27f45d9ab28fb14"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -4121,7 +4123,7 @@ dependencies = [
 [[package]]
 name = "praxis-proxy-tls"
 version = "0.8.0"
-source = "git+https://github.com/praxis-proxy/praxis?branch=main#cd30c6f9add252f9d205c1909402847305587da5"
+source = "git+https://github.com/praxis-proxy/praxis?branch=main#02d5d6a9b6e078182d6ef37df27f45d9ab28fb14"
 dependencies = [
  "arc-swap",
  "notify",
@@ -4657,7 +4659,7 @@ dependencies = [
  "arrayvec 0.7.8",
  "async-channel",
  "flurry",
- "hashbrown 0.17.1",
+ "hashbrown 0.15.5",
  "log",
  "parking_lot",
  "rand",
