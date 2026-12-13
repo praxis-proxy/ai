@@ -1082,6 +1082,62 @@ filter_chains:
 
     #[cfg(feature = "llmd-ext-proc")]
     #[test]
+    fn resolve_pipelines_enforces_endpoint_picker_response_conditions() {
+        let config = |response_conditions: &str| {
+            Config::from_yaml(&format!(
+                r#"
+listeners:
+  - name: inference
+    address: "127.0.0.1:8080"
+    filter_chains: [main]
+filter_chains:
+  - name: main
+    filters:
+      - filter: ext_proc
+        target: "http://127.0.0.1:50051"
+        endpoint_picker_protocol: true
+{response_conditions}        processing_mode:
+          request_body_mode: full_duplex_streamed
+          response_header_mode: send
+          response_body_mode: full_duplex_streamed
+"#
+            ))
+            .expect("endpoint picker config should parse")
+        };
+        let client = test_client();
+        let registry = crate::build_full_registry(&client);
+        let conditional = config("        response_conditions:\n          - when:\n              status: [200]\n");
+        let error = resolve_pipelines(
+            &conditional,
+            &registry,
+            &empty_health_registry(),
+            &empty_kv_stores(),
+            &empty_inflight_registry(),
+            &client,
+        )
+        .err()
+        .expect("conditional endpoint picker must fail listener construction");
+        assert!(
+            error
+                .to_string()
+                .contains("ext_proc with endpoint_picker_protocol requires empty response_conditions"),
+            "unexpected error: {error}"
+        );
+
+        let unconditional = config("");
+        resolve_pipelines(
+            &unconditional,
+            &registry,
+            &empty_health_registry(),
+            &empty_kv_stores(),
+            &empty_inflight_registry(),
+            &client,
+        )
+        .expect("unconditional endpoint picker should build successfully");
+    }
+
+    #[cfg(feature = "llmd-ext-proc")]
+    #[test]
     fn endpoint_picker_rejects_a_response_rewriter_listed_after_it() {
         let picker = r#"
 - filter: ext_proc

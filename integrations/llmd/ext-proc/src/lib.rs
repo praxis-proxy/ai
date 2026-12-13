@@ -216,6 +216,10 @@ struct ExtProcConfig {
     /// in reverse filter order, so list any filter that rewrites the response
     /// body, such as a protocol translator, before `ext_proc`. Praxis AI
     /// rejects a pipeline that lists one after it.
+    ///
+    /// Requires an unconditional filter entry: `response_conditions` must be
+    /// empty. EPP response-header and response-body hooks share one lifecycle
+    /// and must therefore be dispatched together.
     #[serde(default)]
     endpoint_picker_protocol: bool,
 
@@ -1772,7 +1776,7 @@ async fn send_response_body_event(
     let prepared = exchange
         .prepare_established_send(processing_request::Request::ResponseBody(body))
         .map_err(|error| format!("ext_proc: {error}"))?;
-    let deadline = tokio::time::Instant::now() + message_timeout;
+    let deadline = response_body_deadline(message_timeout)?;
     let reserve = prepared.reserve();
     tokio::pin!(reserve);
 
@@ -1794,10 +1798,17 @@ async fn send_response_body_event(
                 return receive_terminal_response_body_outcome(exchange, sent_eos, deadline).await.map(Some);
             },
             _ = tokio::time::sleep_until(deadline) => {
-                return Err("ext_proc: message timeout sending response body".to_owned());
+                return Err("ext_proc: message timeout awaiting terminal response".to_owned());
             },
         }
     }
+}
+
+/// Build the response-body deadline without panicking on an extreme timeout.
+fn response_body_deadline(message_timeout: Duration) -> Result<tokio::time::Instant, String> {
+    tokio::time::Instant::now()
+        .checked_add(message_timeout)
+        .ok_or_else(|| ExchangeError::DeadlineOverflow.to_string())
 }
 
 /// Receive the terminal EPP result after the outbound half has closed.

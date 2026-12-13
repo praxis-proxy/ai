@@ -654,24 +654,15 @@ impl ExtProcExchange {
 
         let timeout = transition.active_state.map(|_| self.message_timeout);
         let tx = self.request_tx.clone().ok_or(ExchangeError::SendFailed)?;
-        let permit = self.reserve_while_bootstrapping(&tx).await?;
+        let permit = self.reserve_while_bootstrapping(tx).await?;
 
-        let checked_deadline = timeout
-            .map(|dur| {
-                tokio::time::Instant::now()
-                    .checked_add(dur)
-                    .ok_or(ExchangeError::DeadlineOverflow)
-            })
-            .transpose()?;
-
-        permit.send(msg);
-
-        // --- Atomic state commit (no await below) ---
-        if include_config {
-            self.first_sent = true;
-        }
-        self.apply_send_transition(&transition, checked_deadline);
-        Ok(())
+        self.commit_prepared_send(ReservedSend {
+            permit,
+            message: msg,
+            transition,
+            include_config,
+            timeout,
+        })
     }
 
     /// Validate and build a request for a response-body session that may need
@@ -784,6 +775,19 @@ impl ExtProcExchange {
         self.request_tx.take();
     }
 
+    /// Reserve the sole outbound slot for a deterministic backpressure test.
+    #[cfg(test)]
+    pub(crate) async fn reserve_outbound_capacity_for_test(
+        &self,
+    ) -> Result<mpsc::OwnedPermit<ProcessingRequest>, ExchangeError> {
+        self.request_tx
+            .clone()
+            .ok_or(ExchangeError::SendFailed)?
+            .reserve_owned()
+            .await
+            .map_err(|_send_err| ExchangeError::SendFailed)
+    }
+
     /// Consume remaining response stream messages to allow clean
     /// h2 stream closure. Prevents `RST_STREAM` on exchange drop
     /// when the server has trailing data.
@@ -823,17 +827,17 @@ impl ExtProcExchange {
     /// [`Pending`]: BootstrapState::Pending
     /// [`Ready`]: BootstrapState::Ready
     #[expect(clippy::too_many_lines, reason = "select! branches with state transitions")]
-    async fn reserve_while_bootstrapping<'a>(
+    async fn reserve_while_bootstrapping(
         &mut self,
-        tx: &'a mpsc::Sender<ProcessingRequest>,
-    ) -> Result<mpsc::Permit<'a, ProcessingRequest>, ExchangeError> {
+        tx: mpsc::Sender<ProcessingRequest>,
+    ) -> Result<mpsc::OwnedPermit<ProcessingRequest>, ExchangeError> {
         loop {
             match self.bootstrap {
                 BootstrapState::Pending(ref mut wrapper) => {
                     let future = wrapper.get_mut();
                     tokio::select! {
                         biased;
-                        permit = tx.reserve() => {
+                        permit = tx.clone().reserve_owned() => {
                             return permit.map_err(|_send_err| {
                                 self.request_tx.take();
                                 ExchangeError::SendFailed
@@ -855,7 +859,7 @@ impl ExtProcExchange {
                     }
                 },
                 BootstrapState::Ready(_) | BootstrapState::Closed => {
-                    return tx.reserve().await.map_err(|_send_err| {
+                    return tx.reserve_owned().await.map_err(|_send_err| {
                         self.request_tx.take();
                         ExchangeError::SendFailed
                     });
