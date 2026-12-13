@@ -941,13 +941,13 @@ fn map_url_target_error(error: UrlTargetError) -> FilterError {
 ///
 /// Core's `transport_failure` distinguishes a synthesized gateway response from
 /// a genuine upstream status with the same code (including empty 503/504 bodies).
+/// Check that cause first: an outbound response filter can rewrite a failed
+/// callout to 2xx, and a well-formed pass body must not hide the transport
+/// failure.
 fn ensure_success_status(
     response: &SubResponse,
     transport_failure: Option<CalloutTransportFailure>,
 ) -> Result<(), FilterError> {
-    if (200..300).contains(&response.status) {
-        return Ok(());
-    }
     if let Some(failure) = transport_failure {
         let kind = match failure {
             CalloutTransportFailure::DeadlineExceeded => "timeout",
@@ -958,6 +958,9 @@ fn ensure_success_status(
             response.status
         )
         .into());
+    }
+    if (200..300).contains(&response.status) {
+        return Ok(());
     }
     Err(format!(
         "ai_guardrails (nemo): provider returned HTTP status code {}",
@@ -1113,6 +1116,19 @@ mod tests {
             "{transport}"
         );
         assert!(ensure_success_status(&provider_http_response(200, b"ok"), None).is_ok());
+    }
+
+    #[test]
+    fn ensure_success_status_prefers_transport_failure_over_rewritten_2xx() {
+        let rewritten = ensure_success_status(
+            &provider_http_response(200, b"ok"),
+            Some(CalloutTransportFailure::Connect),
+        )
+        .unwrap_err();
+        assert!(
+            rewritten.to_string().contains("callout transport failure"),
+            "a transport failure rewritten to 2xx must still fail closed: {rewritten}"
+        );
     }
 
     #[test]
