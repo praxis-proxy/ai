@@ -1,0 +1,840 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Praxis Contributors
+
+"""Exercise Praxis's llm-d routing against a real picker and two vLLM pods."""
+
+import concurrent.futures
+import contextlib
+import dataclasses
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import tempfile
+import time
+import uuid
+
+FIXTURE = Path(__file__).resolve().parent
+REPO = FIXTURE.parents[2]
+KIND_NODE_IMAGE = (
+    "docker.io/kindest/node:v1.37.0@"
+    "sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5"
+)
+GIE_CRDS = "https://raw.githubusercontent.com/kubernetes-sigs/gateway-api-inference-extension/v1.6.2/config/crd/bases"
+ROUTER_CRDS = (
+    "https://raw.githubusercontent.com/llm-d/llm-d-router/"
+    "16d145f3078621f2ed4a7b795259be4692c58505/config/crd/bases"
+)
+CRDS = {
+    "inferencepools.inference.networking.k8s.io": f"{GIE_CRDS}/inference.networking.k8s.io_inferencepools.yaml",
+    "inferenceobjectives.llm-d.ai": f"{ROUTER_CRDS}/llm-d.ai_inferenceobjectives.yaml",
+    "inferencemodelrewrites.llm-d.ai": f"{ROUTER_CRDS}/llm-d.ai_inferencemodelrewrites.yaml",
+}
+READY = "llm_d_epp_ready_endpoints"
+PICKS = "llm_d_epp_scheduler_attempts_total"
+RUNNING = "llm_d_epp_request_running"
+QUEUED = "llm_d_epp_flow_control_queue_size"
+SUCCESS = "vllm:request_success_total"
+CACHE_HITS = "vllm:prefix_cache_hits_total"
+WORKER_INGRESS = "real-epp chat request "
+
+# The example allows 10 seconds for the picker lifecycle. Allow a further
+# 5 seconds for failure delivery and scheduling overhead on the test host.
+FAILURE_TIMEOUT = 15
+COMPLETION_TIMEOUT = 120
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def remaining_time(deadline, limit):
+    if deadline is None:
+        return limit
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("phase deadline expired")
+    return min(remaining, limit)
+
+
+def run(*args, timeout=30, capture=False, input_text=None, deadline=None):
+    return subprocess.run(
+        args,
+        cwd=REPO,
+        check=True,
+        timeout=remaining_time(deadline, timeout),
+        text=True,
+        stdout=subprocess.PIPE if capture else None,
+        input=input_text,
+    ).stdout
+
+
+def wait_for(description, check, timeout=60):
+    deadline = time.monotonic() + timeout
+    try:
+        while True:
+            # Check the budget before starting another poll.
+            remaining_time(deadline, timeout)
+            observation = check(deadline)
+            if observation:
+                return observation
+            time.sleep(remaining_time(deadline, 0.1))
+    except (TimeoutError, subprocess.TimeoutExpired) as error:
+        raise RuntimeError(f"timed out waiting for {description}") from error
+
+
+@contextlib.contextmanager
+def restore_after(restore, *args):
+    try:
+        yield
+    except BaseException:
+        try:
+            restore(*args)
+        except Exception as error:
+            print(f"Cleanup failed: {error}", flush=True)
+        raise
+    else:
+        restore(*args)
+
+
+def metric_samples(metrics, name):
+    pattern = rf"^{re.escape(name)}(?:\{{([^\n]*)\}})?\s+(\S+)"
+    return [
+        (labels, float(value)) for labels, value in re.findall(pattern, metrics, re.M)
+    ]
+
+
+def metric_total(metrics, name):
+    samples = metric_samples(metrics, name)
+    # Labelled counters and queue gauges may not exist before the first request.
+    # Require the metric family so a renamed metric cannot look like zero.
+    require(
+        samples or re.search(rf"^# TYPE {re.escape(name)} ", metrics, re.M),
+        f"missing metrics family {name}",
+    )
+    return sum(value for _, value in samples)
+
+
+def picker_counts(metrics):
+    counts = {}
+    for labels, value in metric_samples(metrics, PICKS):
+        endpoint = re.search(r'(?:^|,)endpoint_name="([^"]+)"', labels)
+        if endpoint:
+            pod = endpoint[1]
+            counts[pod] = counts.get(pod, 0) + value
+    return counts
+
+
+@dataclasses.dataclass(frozen=True)
+class Response:
+    request_id: str
+    status: int
+    elapsed: float
+    drop_reason: str | None
+    response_id: str | None
+    has_completion: bool
+
+
+def is_chat_completion(payload):
+    try:
+        body = json.loads(payload)
+    except ValueError:
+        return False
+    if not isinstance(body, dict) or body.get("object") != "chat.completion":
+        return False
+    choices = body.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return False
+    for choice in choices:
+        message = choice.get("message") if isinstance(choice, dict) else None
+        if not isinstance(message, dict) or message.get("role") != "assistant":
+            return False
+        if not any(
+            isinstance(message.get(field), str) for field in ("content", "reasoning")
+        ):
+            return False
+    return True
+
+
+def chat(
+    port, case, prompt, *, max_tokens=1, ignore_eos=False, timeout=COMPLETION_TIMEOUT
+):
+    request_id = str(uuid.uuid4())
+    body = {
+        "model": "test-model",
+        "messages": [{"role": "user", "content": prompt}],
+        "stream": False,
+        "temperature": 0,
+        "max_tokens": max_tokens,
+        "ignore_eos": ignore_eos,
+    }
+    start = time.monotonic()
+    try:
+        output = run(
+            "curl",
+            "--disable",
+            "--silent",
+            "--show-error",
+            "--noproxy",
+            "127.0.0.1",
+            "--max-time",
+            str(timeout),
+            "--header",
+            "Content-Type: application/json",
+            "--header",
+            f"X-Request-ID: {request_id}",
+            "--data-binary",
+            "@-",
+            "--write-out",
+            "\n%{http_code}\n%header{x-llm-d-request-dropped-reason}\n%header{x-request-id}",
+            f"http://127.0.0.1:{port}/v1/chat/completions",
+            capture=True,
+            input_text=json.dumps(body),
+            timeout=timeout,
+        )
+    except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as error:
+        if isinstance(error, subprocess.TimeoutExpired) or error.returncode == 28:
+            raise RuntimeError(
+                f"{case} request {request_id} exceeded its {timeout}s deadline"
+            ) from error
+        raise RuntimeError(f"{case} request {request_id}: {error}") from error
+    # curl appends status and headers after the body, which may contain newlines.
+    payload, code, drop_reason, response_id = output.rsplit("\n", 3)
+    status = int(code)
+    result = Response(
+        request_id,
+        status,
+        time.monotonic() - start,
+        drop_reason or None,
+        response_id or None,
+        status == 200 and is_chat_completion(payload),
+    )
+    print(f"{case}: {result}", flush=True)
+    require(
+        result.elapsed < timeout,
+        f"{case} request {request_id} exceeded its {timeout}s deadline",
+    )
+    return result
+
+
+class Cluster:
+    def __init__(self, kubeconfig):
+        self.kube = (
+            "kubectl",
+            "--kubeconfig",
+            str(kubeconfig),
+            "--namespace",
+            "default",
+            "--request-timeout=10s",
+        )
+
+    def get(self, *args, deadline=None):
+        return json.loads(
+            run(*self.kube, "get", *args, "-o", "json", capture=True, deadline=deadline)
+        )
+
+    def pods(self, app, *, deadline=None):
+        return self.get("pods", "-l", f"app={app}", deadline=deadline)["items"]
+
+    def ready_pods(self, app, *, deadline=None):
+        return [
+            pod["metadata"]["name"]
+            for pod in self.pods(app, deadline=deadline)
+            if "deletionTimestamp" not in pod["metadata"]
+            and any(
+                c["type"] == "Ready" and c["status"] == "True"
+                for c in pod["status"].get("conditions", [])
+            )
+        ]
+
+    def rollout(self, name, timeout=180):
+        start = time.monotonic()
+        # The command's watch should be bounded by rollout status itself.
+        run(
+            *self.kube[:-1],
+            "rollout",
+            "status",
+            f"deployment/{name}",
+            f"--timeout={timeout}s",
+            timeout=timeout + 15,
+        )
+        print(f"{name} rollout ready in {time.monotonic() - start:.1f}s", flush=True)
+
+    def scale(self, deployment, replicas):
+        run(*self.kube, "scale", f"deployment/{deployment}", f"--replicas={replicas}")
+
+    def config_map(self, name, key, value):
+        data = {
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": name},
+            "data": {key: value},
+        }
+        run(*self.kube, "apply", "-f", "-", input_text=json.dumps(data))
+
+    def metrics(self, pod, port, *, deadline=None):
+        path = f"/api/v1/namespaces/default/pods/{pod}:{port}/proxy/metrics"
+        return run(
+            *self.kube,
+            "get",
+            "--raw",
+            path,
+            capture=True,
+            timeout=15,
+            deadline=deadline,
+        )
+
+    def worker_requests(self, pod):
+        logs = run(*self.kube, "logs", f"pod/{pod}", "-c", "worker", capture=True)
+        requests = []
+        for line in logs.splitlines():
+            if line.startswith(WORKER_INGRESS):
+                requests.append(json.loads(line.removeprefix(WORKER_INGRESS)))
+        return requests
+
+    def picker_metrics(self, *, deadline=None):
+        pods = self.ready_pods("picker", deadline=deadline)
+        require(len(pods) == 1, f"expected one ready EPP pod, got {pods}")
+        return self.metrics(pods[0], 9090, deadline=deadline)
+
+    def picker_observes(self, name, count, *, deadline=None):
+        samples = metric_samples(self.picker_metrics(deadline=deadline), name)
+        return bool(samples) and sum(value for _, value in samples) == count
+
+    def wait_for_workers(self, count):
+        wait_for(
+            f"EPP to see {count} ready workers",
+            lambda deadline: (
+                len(self.ready_pods("worker", deadline=deadline)) == count
+                and self.picker_observes(READY, count, deadline=deadline)
+            ),
+        )
+
+    @contextlib.contextmanager
+    def gateway_port(self):
+        # kubectl writes a line for every connection throughout the suite.
+        with tempfile.TemporaryFile() as log:
+            process = subprocess.Popen(
+                (
+                    *self.kube[:-1],
+                    "port-forward",
+                    "--address=127.0.0.1",
+                    "deployment/praxis",
+                    ":8080",
+                ),
+                stdout=log,
+                stderr=subprocess.STDOUT,
+            )
+            output = bytearray()
+
+            def find_port(_deadline):
+                # Read without changing the child's write offset.
+                output.extend(os.pread(log.fileno(), 4096, len(output)))
+                require(
+                    process.poll() is None, f"kubectl exited with {process.returncode}"
+                )
+                match = re.search(rb"Forwarding from 127\.0\.0\.1:(\d+)", output)
+                return int(match[1]) if match else None
+
+            try:
+                try:
+                    port = wait_for("Praxis port-forward", find_port, timeout=30)
+                except RuntimeError as error:
+                    raise RuntimeError(
+                        f"Praxis port-forward failed: {output.decode(errors='replace')}"
+                    ) from error
+                yield port
+            finally:
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+
+    def diagnostics(self):
+        # The dedicated cluster contains only synthetic requests.
+        def collect(*args):
+            try:
+                run(*self.kube, *args, timeout=15)
+            except (subprocess.SubprocessError, OSError) as error:
+                print(f"Could not collect {args}: {error}", flush=True)
+
+        collect("get", "pods", "-o", "wide")
+        collect("get", "events")
+        for pod in self.get("pods")["items"]:
+            name = pod["metadata"]["name"]
+            self.report_pod_images(pod)
+            collect("logs", f"pod/{name}", "--all-containers", "--tail=40", "--prefix")
+            for container in pod["status"].get("containerStatuses", []):
+                if container.get("restartCount", 0):
+                    collect(
+                        "logs",
+                        f"pod/{name}",
+                        "-c",
+                        container["name"],
+                        "--previous",
+                        "--tail=40",
+                        "--prefix",
+                    )
+
+    @staticmethod
+    def report_pod_images(pod):
+        name = pod["metadata"]["name"]
+        for container in pod["status"].get("containerStatuses", []):
+            print(
+                f"{name}/{container['name']}: image={container['image']} "
+                f"imageID={container.get('imageID', '')} restarts={container['restartCount']} "
+                f"state={container['state']} lastState={container.get('lastState', {})}",
+                flush=True,
+            )
+
+
+def worker_counters(cluster, pods, *, deadline=None):
+    counters = {}
+    for pod in pods:
+        metrics = cluster.metrics(pod, 8000, deadline=deadline)
+        counters[pod] = (
+            metric_total(metrics, SUCCESS),
+            metric_total(metrics, CACHE_HITS),
+        )
+    return counters
+
+
+def checked_pick(cluster, port, case, prompt):
+    pods = cluster.ready_pods("worker")
+    require(len(pods) == 2, f"{case}: expected two ready workers, got {pods}")
+    before = worker_counters(cluster, pods)
+    picks_before = picker_counts(cluster.picker_metrics())
+    response = chat(port, case, prompt)
+    require(response.has_completion, f"{case}: expected HTTP 200 with a completion")
+    require(
+        response.response_id == response.request_id,
+        f"{case}: worker did not echo the request ID",
+    )
+
+    def completed(deadline):
+        after = worker_counters(cluster, pods, deadline=deadline)
+        return after if any(after[pod][0] != before[pod][0] for pod in pods) else None
+
+    after = wait_for(
+        f"worker counters for {response.request_id}", completed, timeout=15
+    )
+    picks_after = picker_counts(cluster.picker_metrics())
+    picked = {
+        pod: count - picks_before.get(pod, 0)
+        for pod, count in picks_after.items()
+        if count != picks_before.get(pod, 0)
+    }
+    served = {
+        pod: after[pod][0] - before[pod][0]
+        for pod in pods
+        if after[pod][0] != before[pod][0]
+    }
+    hits = {pod: after[pod][1] - before[pod][1] for pod in pods}
+    print(
+        f"{case} {response.request_id}: picked={picked} served={served} cache_hits={hits}",
+        flush=True,
+    )
+    require(
+        picked == served and list(served.values()) == [1],
+        f"{case}: expected exactly one completion at the EPP-selected pod",
+    )
+    worker = next(iter(served))
+    require(
+        response.request_id in cluster.worker_requests(worker),
+        f"{case}: missing ingress record for {response.request_id} on {worker}",
+    )
+    return worker, hits
+
+
+def check_affinity(cluster, port):
+    prefixes = {}
+    # The picker breaks ties on fresh prefixes. Warm distinct prefixes until
+    # both workers have a cache entry, with a bound on the number of probes.
+    for attempt in range(1, 17):
+        prefix = f"Document {uuid.uuid4()}. " + "The notebook sits near the lamp. " * 96
+        worker, hits = checked_pick(
+            cluster, port, f"fresh prefix {attempt}", prefix + "Say yes."
+        )
+        require(
+            all(count == 0 for count in hits.values()),
+            f"fresh prefix {attempt}: unexpectedly reused cache blocks: {hits}",
+        )
+        prefixes[worker] = prefix
+        if len(prefixes) == 2:
+            break
+    require(
+        len(prefixes) == 2,
+        f"expected to warm prefixes on both workers, got {list(prefixes)}",
+    )
+
+    # Consecutive repeats on each worker also reject a round-robin picker.
+    for warmed, prefix in prefixes.items():
+        for ending in ("Say no.", "Say maybe."):
+            worker, hits = checked_pick(
+                cluster, port, f"shared prefix on {warmed}", prefix + ending
+            )
+            require(
+                worker == warmed and hits[worker] > 0,
+                f"expected cache reuse on {warmed}, got {worker}, {hits}",
+            )
+
+
+def check_empty_pool(cluster, port):
+    def probe_until_empty(deadline):
+        if not cluster.pods("worker", deadline=deadline) and cluster.picker_observes(
+            READY, 0, deadline=deadline
+        ):
+            return True
+        # EPP can still advertise a worker whose listener has stopped.
+        response = chat(
+            port,
+            "scale down",
+            "Say yes.",
+            timeout=remaining_time(deadline, FAILURE_TIMEOUT),
+        )
+        require(
+            response.has_completion or response.status in (502, 503),
+            f"expected a bounded completion or HTTP 502/503 during scale-down, got {response}",
+        )
+        return False
+
+    with restore_after(cluster.scale, "worker", 2):
+        cluster.scale("worker", 0)
+        wait_for(
+            "Kubernetes and EPP to report an empty pool", probe_until_empty, timeout=90
+        )
+        response = chat(port, "empty pool", "Say yes.", timeout=FAILURE_TIMEOUT)
+        require(
+            response.status == 503 and response.drop_reason == "rejected-no-endpoints",
+            f"expected EPP to reject the empty pool with HTTP 503, got {response}",
+        )
+    cluster.rollout("worker", timeout=660)
+    cluster.wait_for_workers(2)
+    checked_pick(cluster, port, "empty pool recovery", "Say yes.")
+
+
+def check_picker_outage(cluster, port):
+    pods = cluster.ready_pods("worker")
+    require(len(pods) == 2, "both workers must be ready before the picker outage")
+    ingress_before = {pod: cluster.worker_requests(pod) for pod in pods}
+    with restore_after(cluster.scale, "picker", 1):
+        cluster.scale("picker", 0)
+        wait_for(
+            "picker pods to terminate",
+            lambda deadline: not cluster.pods("picker", deadline=deadline),
+        )
+        response = chat(port, "picker outage", "Say yes.", timeout=FAILURE_TIMEOUT)
+        require(
+            response.status == 503, "expected HTTP 503 while the picker is unavailable"
+        )
+        require(
+            set(cluster.ready_pods("worker")) == set(pods),
+            "workers must remain ready during outage",
+        )
+        require(
+            all(cluster.worker_requests(pod) == ingress_before[pod] for pod in pods),
+            f"worker received traffic during picker outage, request {response.request_id}",
+        )
+    cluster.rollout("picker")
+    cluster.wait_for_workers(2)
+    checked_pick(cluster, port, "picker recovery", "Say yes.")
+
+
+def configure_picker(cluster, configuration):
+    old_pods = {pod["metadata"]["uid"] for pod in cluster.pods("picker")}
+    cluster.config_map("picker-config", "picker.yaml", configuration)
+    run(*cluster.kube, "rollout", "restart", "deployment/picker")
+    cluster.rollout("picker")
+    # Deployment availability can precede termination of the old pod.
+    # A pooled gRPC connection can still reach that pod during shutdown.
+    wait_for(
+        "previous picker pods to terminate",
+        lambda deadline: (
+            not any(
+                pod["metadata"]["uid"] in old_pods
+                for pod in cluster.pods("picker", deadline=deadline)
+            )
+        ),
+    )
+    cluster.wait_for_workers(2)
+
+
+def queue_configuration(baseline, *, full):
+    configuration = baseline.replace(
+        "plugins:\n",
+        "plugins:\n"
+        "  - type: concurrency-detector\n"
+        "    parameters:\n"
+        "      maxConcurrency: 1\n"
+        "      headroom: 0.0\n",
+        1,
+    )
+    configuration += (
+        "featureGates: [flowControl]\nflowControl:\n"
+        f"  defaultRequestTTL: {'8s' if full else '1s'}\n"
+    )
+    if full:
+        configuration += "  maxRequests: 1\n"
+    configuration += "  saturationDetector:\n    pluginRef: concurrency-detector\n"
+
+    return configuration
+
+
+def check_queue(cluster, port, baseline, *, full):
+    case = "queue full" if full else "queue expiry"
+    reason = "rejected-saturated" if full else "rejected-ttl-expired"
+    with restore_after(configure_picker, cluster, baseline):
+        configure_picker(cluster, queue_configuration(baseline, full=full))
+        pods = cluster.ready_pods("worker")
+        before = worker_counters(cluster, pods)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as threads:
+            holders = []
+            for index in range(2):
+                holders.append(
+                    threads.submit(
+                        chat,
+                        port,
+                        f"{case} holder {index}",
+                        f"Run {index}. Count until you run out of tokens.",
+                        max_tokens=32,
+                        ignore_eos=True,
+                    )
+                )
+                # Allow EPP to account for the first worker's load before
+                # submitting the second request. Both workers must stay busy.
+                expected = index + 1
+
+                def admitted(deadline):
+                    require(
+                        not any(holder.done() for holder in holders),
+                        f"{case}: a holder finished before saturating both workers",
+                    )
+                    return cluster.picker_observes(RUNNING, expected, deadline=deadline)
+
+                wait_for(f"{case}: {expected} running requests", admitted, timeout=15)
+            queued = None
+            if full:
+                queued = threads.submit(
+                    chat, port, "waiter", "Say queued.", timeout=FAILURE_TIMEOUT
+                )
+                wait_for(
+                    "request to fill the queue",
+                    lambda deadline: cluster.picker_observes(
+                        QUEUED, 1, deadline=deadline
+                    ),
+                    timeout=5,
+                )
+            result = chat(port, case, "Say yes.", timeout=FAILURE_TIMEOUT)
+            require(
+                result.status == 429 and result.drop_reason == reason,
+                f"{case}: expected EPP 429 with {reason}, got {result}",
+            )
+            require(
+                not any(holder.done() for holder in holders),
+                f"{case}: a holder finished before the rejection",
+            )
+            require(
+                all(holder.result().has_completion for holder in holders),
+                f"{case}: expected both holders to complete",
+            )
+            completions = 2
+            if queued:
+                waiter = queued.result()
+                require(
+                    waiter.has_completion
+                    or (
+                        waiter.status == 429
+                        and waiter.drop_reason == "rejected-ttl-expired"
+                    ),
+                    f"unexpected waiter result: {waiter}",
+                )
+                completions += int(waiter.has_completion)
+
+        def completions_observed(deadline):
+            after = worker_counters(cluster, pods, deadline=deadline)
+            observed = sum(after[pod][0] - before[pod][0] for pod in pods)
+            require(
+                observed <= completions,
+                f"{case}: got {observed} completions, expected {completions} after rejecting {result.request_id}",
+            )
+            return observed == completions
+
+        wait_for(
+            f"{case}: {completions} worker completions after rejecting {result.request_id}",
+            completions_observed,
+            timeout=15,
+        )
+        require(
+            set(cluster.ready_pods("worker")) == set(pods),
+            f"{case}: worker set changed",
+        )
+        require(
+            all(result.request_id not in cluster.worker_requests(pod) for pod in pods),
+            f"{case}: worker received rejected request {result.request_id}",
+        )
+    checked_pick(cluster, port, f"{case} recovery", "Say yes.")
+
+
+def deploy(cluster, image):
+    run(
+        *cluster.kube,
+        "apply",
+        *[item for url in CRDS.values() for item in ("-f", url)],
+        timeout=90,
+    )
+    for crd in CRDS:
+        run(
+            *cluster.kube,
+            "wait",
+            "--for=condition=Established",
+            f"crd/{crd}",
+            "--timeout=60s",
+            timeout=75,
+        )
+    picker = (FIXTURE / "picker.yaml").read_text()
+    cluster.config_map("picker-config", "picker.yaml", picker)
+
+    example = (REPO / "examples/configs/llmd-ext-proc-routing.yaml").read_text()
+    for src, dst in [
+        ("127.0.0.1:8080", "0.0.0.0:8080"),
+        ("127.0.0.1:3001", "picker.default.svc:9002"),
+    ]:
+        require(
+            example.count(src) == 1, f"could not adapt {src} from the llm-d example"
+        )
+        example = example.replace(src, dst)
+    cluster.config_map("praxis-config", "praxis.yaml", example)
+    cluster.config_map(
+        "worker-ingress", "request_log.py", (FIXTURE / "request_log.py").read_text()
+    )
+    workloads = (FIXTURE / "workloads.yaml").read_text()
+    run(
+        *cluster.kube,
+        "apply",
+        "-f",
+        "-",
+        input_text=workloads.replace("localhost/praxis-ai:real-epp", image),
+    )
+    cluster.rollout("praxis")
+    cluster.rollout("worker", timeout=660)
+    cluster.rollout("picker")
+    cluster.wait_for_workers(2)
+    for app in ("praxis", "picker", "worker"):
+        for pod in cluster.pods(app):
+            cluster.report_pod_images(pod)
+    return picker
+
+
+def main():
+    os.environ["KIND_EXPERIMENTAL_PROVIDER"] = "podman"
+    cluster_name = f"praxis-real-epp-{uuid.uuid4().hex[:8]}"
+    revision = run("git", "rev-parse", "HEAD", capture=True).strip()
+    image = f"localhost/praxis-ai:real-epp-{revision[:8]}"
+    started = time.monotonic()
+    print(f"Praxis source revision {revision}", flush=True)
+    run(
+        "podman",
+        "build",
+        "--build-arg",
+        "PRAXIS_AI_FEATURES=full,llmd-ext-proc",
+        "-t",
+        image,
+        "-f",
+        "Containerfile",
+        ".",
+        timeout=5400,
+    )
+
+    with tempfile.TemporaryDirectory(prefix="praxis-real-epp-") as directory:
+        kubeconfig = Path(directory) / "kubeconfig"
+        cluster = Cluster(kubeconfig)
+        # Delete even a partially created cluster. The name and kubeconfig
+        # belong to this invocation.
+        with restore_after(delete_cluster, cluster_name, kubeconfig):
+            try:
+                run(
+                    "kind",
+                    "create",
+                    "cluster",
+                    "--name",
+                    cluster_name,
+                    "--kubeconfig",
+                    str(kubeconfig),
+                    "--image",
+                    KIND_NODE_IMAGE,
+                    "--wait",
+                    "120s",
+                    timeout=420,
+                )
+                load_podman_image(cluster_name, image, Path(directory))
+                picker = deploy(cluster, image)
+                with cluster.gateway_port() as port:
+                    checked_pick(cluster, port, "healthy pick", "Say yes.")
+                    check_affinity(cluster, port)
+                    check_empty_pool(cluster, port)
+                    check_picker_outage(cluster, port)
+                    check_queue(cluster, port, picker, full=True)
+                    check_queue(cluster, port, picker, full=False)
+            except BaseException:
+                if kubeconfig.exists():
+                    try:
+                        cluster.diagnostics()
+                    except Exception as error:
+                        print(f"Diagnostics failed: {error}", flush=True)
+                raise
+    print(
+        f"PASS: all six real-EPP cases in {time.monotonic() - started:.1f}s", flush=True
+    )
+
+
+def load_podman_image(cluster_name, image, directory):
+    # kind's docker-image command inspects the Docker store even with
+    # KIND_EXPERIMENTAL_PROVIDER=podman.
+    archive = directory / "praxis-ai.tar"
+    run(
+        "podman",
+        "save",
+        "--format",
+        "docker-archive",
+        "-o",
+        str(archive),
+        image,
+        timeout=120,
+    )
+    run(
+        "kind",
+        "load",
+        "image-archive",
+        str(archive),
+        "--name",
+        cluster_name,
+        timeout=120,
+    )
+    archive.unlink()
+
+
+def delete_cluster(name, kubeconfig):
+    run(
+        "kind",
+        "delete",
+        "cluster",
+        "--name",
+        name,
+        "--kubeconfig",
+        str(kubeconfig),
+        timeout=180,
+    )
+
+
+def interrupted(signum, _frame):
+    raise KeyboardInterrupt(f"received signal {signum}")
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, interrupted)
+    main()
