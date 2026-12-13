@@ -99,7 +99,8 @@ fn openai_mcp_named_outbound_chain_stamps_probe_header_on_callout() {
     let proxy_port = free_port();
 
     let yaml = named_outbound_chain_yaml(proxy_port, backend_guard.port());
-    let config = Config::from_yaml(&yaml).expect("named outbound_chain config should build");
+    let config = Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml))
+        .expect("named outbound_chain config should build");
     let proxy = start_proxy(&config);
 
     let mcp_url = format!("http://127.0.0.1:{}/mcp", mcp_server.port());
@@ -220,6 +221,7 @@ filter_chains:
       - filter: openai_tool_parse
       - filter: openai_mcp_connector
         discovery_timeout_ms: 5000
+        require_connector: false
         outbound_chain: mcp-egress
       - filter: openai_responses_proxy
         name: inference
@@ -239,6 +241,9 @@ filter_chains:
   # MCP callout's outbound chain via the named reference above.
   - name: mcp-egress
     filters:
+      - filter: policy
+        config_path: examples/configs/openai/responses/mcp-egress.ppe.yaml
+        body_access: read_only
       - filter: headers
         request_set:
           - name: x-mcp-outbound-probe

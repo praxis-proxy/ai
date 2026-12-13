@@ -148,6 +148,26 @@ fn isolated_nemo_guardrail_callout_metrics() {
         "attempt counters seed at zero before NeMo traffic:\n{metrics}"
     );
 
+    // Empty messages: ai_guardrails continues without dialing NeMo.
+    let (status, body) = http_post(
+        proxy.addr(),
+        "/v1/chat/completions",
+        r#"{"model":"test","messages":[]}"#,
+    );
+    assert_eq!(status, 200, "empty messages should skip NeMo and forward; body: {body}");
+    assert_eq!(nemo.requests().len(), 0, "empty messages must not dial NeMo");
+    let (status, metrics) = http_get_retry(&metrics_addr, "/metrics", None);
+    assert_eq!(status, 200);
+    assert_eq!(
+        metric_counter(
+            &metrics,
+            "praxis_ai_guardrail_callout_attempts_total",
+            &[("provider", "nemo"), ("phase", "request")]
+        ),
+        Some(0),
+        "skipping NeMo must leave attempts at the seed value:\n{metrics}"
+    );
+
     let (status, body) = http_post(
         proxy.addr(),
         "/v1/chat/completions",

@@ -76,7 +76,8 @@ pub(super) struct AnthropicMcpConnectorConfig {
 
     /// Whether client `mcp_servers` URLs that match no connector may be dialed
     /// directly. Off by default: unmatched servers are rejected with a 400.
-    /// Must stay off when a connector sets `broker_path`.
+    /// Turning it on requires an `outbound_chain` holding a `policy` filter
+    /// with no conditions and `failure_mode: closed`, and must stay off when a connector sets `broker_path`.
     #[serde(default)]
     pub allow_client_servers: bool,
 

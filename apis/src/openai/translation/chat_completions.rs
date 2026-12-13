@@ -1027,54 +1027,68 @@ fn append_tool_output(messages: &mut Vec<Value>, obj: &Map<String, Value>) -> Re
     })?;
     let content = convert_function_call_output(output)?;
 
-    // The request history is borrowed; the owned Chat request keeps this text.
-    match linked_call_id {
-        Some(call_id) => messages.push(json!({
-            "role": "tool",
-            "tool_call_id": call_id,
-            "content": content
-        })),
-        None => messages.push(json!({
-            "role": "user",
-            "content": content
-        })),
+    let role = linked_call_id.map_or("user", |_| "tool");
+    let mut message = Map::new();
+    message.insert("role".to_owned(), Value::String(role.to_owned()));
+    if let Some(call_id) = linked_call_id {
+        // The translated message owns its ID while the source history is borrowed.
+        message.insert("tool_call_id".to_owned(), Value::String(call_id.clone()));
     }
+    // Move the finished payload; json! would serialize it into another copy.
+    message.insert("content".to_owned(), content);
+    messages.push(Value::Object(message));
     Ok(())
 }
 
 /// Chat tool messages carry text, so only Responses text output parts can be
-/// lowered. Join their text in order, as for text-only message content.
-fn convert_function_call_output(output: &Value) -> Result<String, TranslationError> {
+/// lowered. Unmarked text stays collapsed; marked parts retain their boundaries.
+fn convert_function_call_output(output: &Value) -> Result<Value, TranslationError> {
     match output {
         // The request history is borrowed; the owned Chat request keeps this text.
-        Value::String(text) => Ok(text.clone()),
+        Value::String(_) => Ok(output.clone()),
         Value::Array(parts) => {
-            let mut content = String::new();
-            for part in parts {
-                match part.get("type").and_then(Value::as_str) {
-                    Some("input_text") => {
-                        let text = part.get("text").and_then(Value::as_str).ok_or_else(|| {
-                            TranslationError::UnsupportedFunctionCallOutputPart(
-                                "input_text requires a string `text` field".to_owned(),
-                            )
-                        })?;
-                        content.push_str(text);
-                    },
-                    Some(part_type) => {
-                        return Err(TranslationError::UnsupportedFunctionCallOutputPart(
-                            part_type.to_owned(),
-                        ));
-                    },
-                    None => {
-                        return Err(TranslationError::UnsupportedFunctionCallOutputPart(
-                            "unknown".to_owned(),
-                        ));
-                    },
+            let preserve_parts = parts.iter().any(|part| {
+                part.get("prompt_cache_breakpoint")
+                    .is_some_and(|breakpoint| !breakpoint.is_null())
+            });
+            if preserve_parts {
+                let chat_parts = parts
+                    .iter()
+                    .map(convert_function_output_text_part)
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(Value::Array(chat_parts))
+            } else {
+                let mut content = String::new();
+                for part in parts {
+                    content.push_str(function_output_text(part)?);
                 }
+                Ok(Value::String(content))
             }
-            Ok(content)
         },
         _ => Err(TranslationError::InvalidFunctionCallOutput),
+    }
+}
+
+/// Build only the owned Chat part for a marked function-result array.
+fn convert_function_output_text_part(part: &Value) -> Result<Value, TranslationError> {
+    let text = function_output_text(part)?;
+    let mut chat_part = Map::new();
+    chat_part.insert("type".to_owned(), Value::String("text".to_owned()));
+    // The source is borrowed; the translated request owns one copy of its text.
+    chat_part.insert("text".to_owned(), Value::String(text.to_owned()));
+    copy_prompt_cache_breakpoint(part, &mut chat_part);
+    Ok(Value::Object(chat_part))
+}
+
+/// Validate the text-only subset supported for Responses function results.
+fn function_output_text(part: &Value) -> Result<&str, TranslationError> {
+    match part.get("type").and_then(Value::as_str) {
+        Some("input_text") => part.get("text").and_then(Value::as_str).ok_or_else(|| {
+            TranslationError::UnsupportedFunctionCallOutputPart("input_text requires a string `text` field".to_owned())
+        }),
+        part_type => Err(TranslationError::UnsupportedFunctionCallOutputPart(
+            part_type.unwrap_or("unknown").to_owned(),
+        )),
     }
 }
 
@@ -2149,7 +2163,17 @@ fn metadata_value(context: &ResponseContext<'_>) -> Value {
 
 /// Build the `text` response field.
 fn text_value(context: &ResponseContext<'_>) -> Value {
-    context.text.cloned().unwrap_or_else(default_text_config)
+    let mut text = context
+        .text
+        .filter(|text| !text.is_null())
+        .cloned()
+        .unwrap_or_else(default_text_config);
+    if let Some(config) = text.as_object_mut()
+        && config.get("format").is_none_or(Value::is_null)
+    {
+        config.insert("format".to_owned(), json!({"type": DEFAULT_TEXT_FORMAT}));
+    }
+    text
 }
 
 /// Normalize echoed request tools to the Responses response-side tool schema.
@@ -2658,6 +2682,85 @@ mod answer_planning_tests {
 
             assert_eq!(planned, reference, "pull plan mismatch at seed {seed}");
             assert_eq!(consumed_new, consumed_ref, "consumed set mismatch at seed {seed}");
+        }
+    }
+}
+
+#[cfg(test)]
+#[expect(clippy::allow_attributes, reason = "blanket test suppressions")]
+#[allow(
+    clippy::indexing_slicing,
+    clippy::too_many_lines,
+    clippy::unwrap_used,
+    reason = "tests"
+)]
+mod function_output_allocation_tests {
+    use serde_json::{Map, Value, json};
+
+    use super::{append_tool_output, convert_function_call_output};
+
+    /// Keep metadata fixed while scaling the payload, including unmarked neighbors.
+    fn marked_output(payload_bytes: usize, marked_part: usize) -> Value {
+        let mut parts: Vec<Value> = (0..4)
+            .map(|_| json!({"type": "input_text", "text": "x".repeat(payload_bytes / 4)}))
+            .collect();
+        parts[marked_part]["prompt_cache_breakpoint"] = json!({"mode": "explicit", "ttl": "30m"});
+        Value::Array(parts)
+    }
+
+    #[test]
+    fn marked_function_output_allocates_one_owned_payload() {
+        for payload_bytes in [64 * 1024, 1024 * 1024, 4 * 1024 * 1024] {
+            for marked_part in [0, 3] {
+                let output = marked_output(payload_bytes, marked_part);
+                let mut converted = Value::Null;
+                let allocations = allocation_counter::measure(|| {
+                    converted = convert_function_call_output(&output).unwrap();
+                });
+                let budget = u64::try_from(payload_bytes + 16 * 1024).unwrap();
+                assert!(
+                    allocations.bytes_total <= budget,
+                    "extra payload allocation: {allocations:?}"
+                );
+                assert!(allocations.bytes_max <= budget, "extra live payload: {allocations:?}");
+                for index in 0..4 {
+                    assert_eq!(converted[index]["type"], "text");
+                    assert_eq!(converted[index]["text"], output[index]["text"]);
+                    assert_eq!(
+                        converted[index].get("prompt_cache_breakpoint"),
+                        output[index].get("prompt_cache_breakpoint")
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn function_output_message_moves_the_owned_payload() {
+        for payload_bytes in [64 * 1024, 1024 * 1024, 4 * 1024 * 1024] {
+            for linked in [false, true] {
+                let mut item = Map::new();
+                item.insert("output".to_owned(), marked_output(payload_bytes, 0));
+                if linked {
+                    item.insert("call_id".to_owned(), json!("call_1"));
+                }
+                let mut messages = Vec::new();
+                let allocations = allocation_counter::measure(|| {
+                    append_tool_output(&mut messages, &item).unwrap();
+                });
+                let budget = u64::try_from(payload_bytes + 16 * 1024).unwrap();
+                assert!(
+                    allocations.bytes_total <= budget,
+                    "message copied the payload: {allocations:?}"
+                );
+                assert!(
+                    allocations.bytes_max <= budget,
+                    "extra live message payload: {allocations:?}"
+                );
+                assert_eq!(messages.len(), 1);
+                assert_eq!(messages[0]["role"], if linked { "tool" } else { "user" });
+                assert_eq!(messages[0]["content"][3]["text"], item["output"][3]["text"]);
+            }
         }
     }
 }

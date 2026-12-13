@@ -116,14 +116,17 @@ impl Drop for CompletionGuard {
     }
 }
 
-/// Record one `NeMo` `/v1/checks` attempt around `call`.
+/// Observe duration, in-flight, and error results around one `NeMo` dispatch.
+///
+/// Attempt counters are recorded separately via [`record_nemo_attempts`] from
+/// Core's `dial_attempts` so outbound rejection before dial counts zero and
+/// address fallback counts each dial.
 pub(crate) async fn observe_nemo_callout<T, F>(phase: GuardPhase, call: F) -> Result<T, FilterError>
 where
     F: Future<Output = Result<T, FilterError>>,
 {
     ensure_described();
     let phase_label = phase.label();
-    counter!(ATTEMPTS_TOTAL, "provider" => PROVIDER_NEMO, "phase" => phase_label).increment(1);
     let _in_flight = InFlightGuard::enter(phase);
     let started = Instant::now();
     let mut completion = CompletionGuard {
@@ -145,6 +148,18 @@ where
     }
     completion.mark_finished();
     outcome
+}
+
+/// Record Core dial attempts for a `NeMo` callout.
+///
+/// `count` comes from [`praxis_filter::ClassifiedCallout::dial_attempts`]. A
+/// zero count (outbound rejection before dial) leaves the series unchanged.
+pub(crate) fn record_nemo_attempts(phase: GuardPhase, count: u32) {
+    if count == 0 {
+        return;
+    }
+    ensure_described();
+    counter!(ATTEMPTS_TOTAL, "provider" => PROVIDER_NEMO, "phase" => phase.label()).increment(u64::from(count));
 }
 
 /// Record the terminal `NeMo` verdict for a completed HTTP attempt.
@@ -285,6 +300,7 @@ mod tests {
         metrics::with_local_recorder(&recorder, || {
             runtime.block_on(async {
                 let ok: Result<(), FilterError> = observe_nemo_callout(GuardPhase::Request, async {
+                    record_nemo_attempts(GuardPhase::Request, 1);
                     record_nemo_verdict(GuardPhase::Request, CalloutResult::Passed);
                     Ok(())
                 })
@@ -388,8 +404,8 @@ mod tests {
         metrics::with_local_recorder(&recorder, || {
             ensure_described();
             // Force the absolute(0) series into the debugging recorder snapshot.
-            // Skipping observe_nemo_callout (unselected / disabled phases) leaves
-            // these counters at zero — that helper is the only attempt recorder.
+            // Skipping NeMo (unselected / disabled phases, empty targets) never
+            // calls record_nemo_attempts, so counters stay at the seed value.
             let _request: Counter = counter!(ATTEMPTS_TOTAL, "provider" => PROVIDER_NEMO, "phase" => "request");
             let _response: Counter = counter!(ATTEMPTS_TOTAL, "provider" => PROVIDER_NEMO, "phase" => "response");
         });
@@ -405,6 +421,24 @@ mod tests {
                 &[("provider", "nemo"), ("phase", "response")]
             ),
             0
+        );
+    }
+
+    #[test]
+    fn record_nemo_attempts_zero_leaves_seed_unchanged() {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        metrics::with_local_recorder(&recorder, || {
+            ensure_described();
+            let _request: Counter = counter!(ATTEMPTS_TOTAL, "provider" => PROVIDER_NEMO, "phase" => "request");
+            record_nemo_attempts(GuardPhase::Request, 0);
+            record_nemo_attempts(GuardPhase::Request, 2);
+        });
+        let snapshot = take_snapshot(&snapshotter);
+        assert_eq!(
+            counter_value(&snapshot, ATTEMPTS_TOTAL, &[("provider", "nemo"), ("phase", "request")]),
+            2,
+            "zero dials must not bump; address fallback records each dial"
         );
     }
 

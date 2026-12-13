@@ -64,6 +64,7 @@ def tenant_config(provider, tenant, port, backend_port, tmp_path):
     standard_embeddings = provider == "standard-embeddings"
     fixture_names = {
         "responses-to-chat": "openai/responses-to-chat-live.yaml",
+        "native-responses": "openai/chat-completions-live.yaml",
         "messages-to-openai": "anthropic/messages-to-openai-live.yaml",
         "bedrock": "bedrock/runtime-chat-live.yaml",
         "chat-to-anthropic": "anthropic/chat-to-anthropic-live.yaml",
@@ -97,6 +98,18 @@ def tenant_config(provider, tenant, port, backend_port, tmp_path):
     balancer = by_name["load_balancer"]
     cluster, = balancer["clusters"]
     balancer["clusters"] = [{"name": cluster["name"], "endpoints": [f"127.0.0.1:{backend_port}"]}]
+    if provider == "native-responses":
+        filters.insert(filters.index(balancer), {
+            "filter": "credential_injection",
+            "clusters": [{
+                "name": cluster["name"],
+                "header": "Authorization",
+                "header_prefix": "Bearer ",
+                "value": f"upstream-{tenant}",
+            }],
+        })
+        return config
+
     if provider == "chat-to-anthropic":
         mount = tmp_path / tenant
         key = mount / "grid-fixture/anthropic-fixture-secret/api-key"
@@ -145,6 +158,7 @@ def assert_bedrock_signature(tenant, path, headers, body):
         marks=pytest.mark.skipif(os.getenv("PRAXIS_TEST_RESPONSES_ONLY") != "1",
                                  reason="requires a Responses-enabled binary"),
     ),
+    ("native-responses", "/v1/responses", "/v1/responses"),
     ("azure", "/v1/chat/completions", "/openai/deployments/fixture-model/chat/completions"),
     ("vertex", "/v1/chat/completions",
      "/v1/projects/fixture-project/locations/global/publishers/google/models/fixture-model:generateContent"),
@@ -185,7 +199,7 @@ def test_cloud_route_tenant_admission(tmp_path, monkeypatch, provider, path, ups
         stack.callback(gateway.terminate)
         client = stack.enter_context(httpx.Client(timeout=10, trust_env=False))
         body = {"model": "fixture-model"}
-        if provider == "responses-to-chat":
+        if provider in {"native-responses", "responses-to-chat"}:
             body.update(input="hello", store=False)
         elif provider.endswith("embeddings"):
             body["input"] = ["hello"]
@@ -193,7 +207,7 @@ def test_cloud_route_tenant_admission(tmp_path, monkeypatch, provider, path, ups
             body["messages"] = [{"role": "user", "content": "hello"}]
 
         headers = {"api-key": "caller-key"}
-        if provider in {"bedrock", "responses-to-chat"}:
+        if provider in {"bedrock", "native-responses", "responses-to-chat"}:
             headers = {}
         elif provider == "chat-to-anthropic":
             headers = {"x-api-key": "caller-key"}
@@ -219,6 +233,9 @@ def test_cloud_route_tenant_admission(tmp_path, monkeypatch, provider, path, ups
                 assert translated["model"] == body["model"]
                 assert translated["messages"] == [{"role": "user", "content": body["input"]}]
                 assert "input" not in translated
+            elif provider == "native-responses":
+                assert upstream_headers.get_all("Authorization") == [f"Bearer upstream-{tenant}"]
+                assert json.loads(upstream_body) == body
             elif provider == "bedrock":
                 assert json.loads(upstream_body) == body
                 assert_bedrock_signature(tenant, target, upstream_headers, upstream_body)

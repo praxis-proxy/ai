@@ -25,8 +25,9 @@ Buffering: with model policy enabled the request body is pre-read once, bounded 
 
 | Field | Type | Required | Description |
 |-------|------|---------|-------------|
-| `metering_url` | string | yes | Base URL of the external metering service (required). |
-| `allow_private_endpoint` | bool | no | Allow the metering endpoint to resolve to non-public addresses (loopback, private, link-local). Defaults to `false`, so callouts are rejected before connecting unless the operator opts in. Cloud metadata, unspecified, and multicast addresses remain blocked. |
+| `cluster` | string | yes | Metering service declared in top-level `clusters`. |
+| `path` | string | no | Base path prepended to the entitlement and events API paths. Defaults to `/`. Must start with `/` and contain no query or fragment. |
+| `outbound_chain` | string \| object | no | Named or inline filter chain run around both metering calls. Defaults to an empty chain. |
 | `timeout_seconds` | integer | no | HTTP timeout in seconds for all metering calls. |
 | `feature_key` | string | no | Entitlement feature key used in balance check URL path. |
 | `source` | string | no | `CloudEvents` `source` field value. |
@@ -47,7 +48,8 @@ Buffering: with model policy enabled the request body is pre-read once, bounded 
 
 ```yaml
 filter: external_metering
-metering_url: "http://metering-service:8080"
+cluster: metering
+path: /
 timeout_seconds: 5
 feature_key: "inference-tokens"
 source: "ai-gateway"
@@ -101,8 +103,7 @@ filter_chains:
       # forgeable x-tenant-* header. Declared before token_count so the
       # response hooks (which run in reverse) populate token.* first.
       - filter: external_metering
-        metering_url: "http://127.0.0.1:9090"
-        allow_private_endpoint: true
+        cluster: metering
         feature_key: "inference-tokens"
         source: "ai-gateway"
         provider: "openai"
@@ -117,6 +118,10 @@ filter_chains:
         clusters:
           - name: inference
             endpoints: ["127.0.0.1:3000"]
+
+clusters:
+  - name: metering
+    endpoints: ["127.0.0.1:9090"]
 
 # Every upstream here is on loopback, so private endpoints must be opted in.
 insecure_options:

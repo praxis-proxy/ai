@@ -65,8 +65,8 @@ pub(super) enum ResponseScreening {
 /// Registered as a security filter. Pipeline validation rejects
 /// `failure_mode: open` unless `insecure_options.allow_open_security_filters`
 /// is set. `insecure_options.skip_pipeline_validation` also bypasses this
-/// check. With either option, a provider timeout or error can silently skip
-/// screening.
+/// check. With `failure_mode: open` enabled, a provider timeout or error
+/// during request screening can forward an unscreened request.
 ///
 /// Request `conditions:` are rejected for the same reason: a security filter
 /// must not be skipped for non-matching requests. Body hooks do not run
@@ -99,11 +99,31 @@ pub(super) enum ResponseScreening {
 /// yet be safely mapped back to the canonical tool-result items. Only a
 /// `passed` verdict permits model re-entry.
 ///
-/// Visible reasoning is not yet supported by the text extractor. Responses
-/// output with non-empty reasoning `summary` or `content`, and Anthropic
-/// thinking blocks, replace the entire response with an `evaluation_failed`
-/// error document. Opaque Responses reasoning state with no visible text can
-/// accompany otherwise supported message output.
+/// In non-streaming responses, each readable Responses reasoning summary or
+/// content part and each non-empty Anthropic thinking block gets an assistant
+/// output check. Anthropic thinking blocks require a non-empty signature.
+/// Encrypted state, signatures and signed empty thinking are preserved.
+/// A response containing only opaque state fails closed.
+/// A Responses output with a reasoning text or summary part and a
+/// `function_call` returns `evaluation_failed` before any `NeMo` check.
+///
+/// Readable reasoning parts and answer checks share
+/// `provider.max_message_checks`, which defaults to 32. A response above the
+/// limit fails closed before any checks are sent. Opaque state uses no checks.
+///
+/// If a required check times out or errors while screening a response with
+/// reasoning, Praxis replaces the whole body with an `evaluation_failed`
+/// error, even with `failure_mode: open`. A completed block takes precedence.
+/// Praxis uses fixed diagnostics for provider errors and verdict reasons on
+/// responses containing reasoning, including opaque state.
+///
+/// Reasoning checks require a `NeMo` service that honors output-only rail
+/// selection for mixed-role payloads (verified with released `NeMo` 0.24.0).
+/// The call prepends an empty user entry and labels the original assistant text
+/// with the protocol and content kind in `guardrails.context.praxis_guardrails`.
+/// The kinds are `reasoning_summary`, `reasoning_text`, and `anthropic_thinking`.
+/// Patterns split across reasoning blocks may escape detection. The empty entry
+/// appears only in the guardrail call.
 ///
 /// Request checks retain the conversation prefix through each user turn.
 /// Response checks send each extracted assistant output separately, retaining
@@ -114,8 +134,10 @@ pub(super) enum ResponseScreening {
 ///
 /// Redaction supports native Chat Completions, Responses, and Anthropic
 /// Messages text. For Responses and Anthropic, a user or assistant message
-/// must contain a string or a single text block. A changed multi-block message
-/// is rejected instead of guessing how to distribute the replacement. Native
+/// must have an unambiguous answer or input text field for masking. Multiple
+/// answer blocks cannot share one replacement. A single answer text block can
+/// be masked after reasoning. Changing reasoning itself or an answer before
+/// retained reasoning rejects the entire response. Native
 /// output annotations, log probabilities, citations, and Anthropic refusal
 /// explanations associated with rewritten content are cleared. When a Responses
 /// output is rewritten, annotations and log probabilities on unmodified blocks,
@@ -160,9 +182,7 @@ pub(super) enum ResponseScreening {
 /// remove or replace it. An `http` endpoint is refused unless its host is
 /// loopback. A file that is missing, empty, or not a valid header value
 /// refuses to start. If the file later becomes unreadable, the `NeMo` call is
-/// refused and handled as a provider error: with the default
-/// `failure_mode: closed` the chat is rejected, and with `failure_mode: open`
-/// it is forwarded unscreened.
+/// refused and handled as a provider error.
 ///
 /// # YAML configuration
 ///
@@ -308,13 +328,13 @@ impl AiGuardrailsFilter {
         messages: Vec<serde_json::Value>,
         phase: GuardPhase,
         runtime: &GuardCalloutRuntime<'_>,
-        native_text: bool,
+        native: Option<&GuardrailTextLocations>,
     ) -> Result<GuardResult, FilterError> {
         #[cfg(test)]
         if let Some(verdict) = &self.scripted_verdict {
             return Ok(verdict.clone());
         }
-        self.provider.evaluate(messages, phase, runtime, native_text).await
+        self.provider.evaluate(messages, phase, runtime, native).await
     }
 
     /// Evaluate the local result suffix and leave terminal response ownership
@@ -326,7 +346,7 @@ impl AiGuardrailsFilter {
         messages: Vec<serde_json::Value>,
     ) -> Result<FilterAction, FilterError> {
         let runtime = self.callout_runtime(ctx);
-        match self.evaluate(messages, GuardPhase::Request, &runtime, false).await {
+        match self.evaluate(messages, GuardPhase::Request, &runtime, None).await {
             Ok(result) => record_local_tool_verdict(ctx, result),
             Err(error) => {
                 tracing::error!(%error, phase = "tool_results", "ai_guardrails: evaluation failed");
@@ -529,7 +549,12 @@ impl HttpFilter for AiGuardrailsFilter {
             .map_err(|error| -> FilterError { format!("ai_guardrails: {error}").into() })?;
         let runtime = self.callout_runtime(ctx);
         let result = self
-            .evaluate(messages, GuardPhase::Request, &runtime, !supports_chat_redaction(ctx))
+            .evaluate(
+                messages,
+                GuardPhase::Request,
+                &runtime,
+                (!supports_chat_redaction(ctx)).then_some(&locations),
+            )
             .await?;
         record_verdict(ctx, body, result, GuardPhase::Request, &locations)
     }
@@ -600,7 +625,7 @@ impl HttpFilter for AiGuardrailsFilter {
                         messages,
                         GuardPhase::Response,
                         &runtime,
-                        !supports_chat_redaction(ctx),
+                        (!supports_chat_redaction(ctx)).then_some(&locations),
                     ))
                 })
                 .map(|result| (result, locations))

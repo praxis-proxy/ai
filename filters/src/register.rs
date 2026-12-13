@@ -24,9 +24,9 @@ use crate::TokenCeilingFilter;
 use crate::TokenRateLimitFilter;
 use crate::{
     A2aFilter, AiGuardrailsFilter, CredentialInjectFilter, ExternalMeteringFilter, IdentityHeaderGuardFilter,
-    InFlightRegistry, IntelligentRouteFilter, LlmisvcModelProviderResolverFilter, McpFilter, ModelToHeaderFilter,
-    ModelToProviderFilter, PromptEnrichFilter, ProviderRouteFilter, StreamUsageInjectFilter, TimeToFirstTokenFilter,
-    TokenCountFilter, TokenUsageHeadersFilter, TokenUsageMetricsFilter,
+    InFlightRegistry, IntelligentRouteFilter, LlmisvcModelProviderResolverFilter, McpFilter, ModelSelectionFilter,
+    ModelToHeaderFilter, ModelToProviderFilter, PromptEnrichFilter, ProviderRouteFilter, StreamUsageInjectFilter,
+    TimeToFirstTokenFilter, TokenCountFilter, TokenUsageHeadersFilter, TokenUsageMetricsFilter,
 };
 
 /// Register all in-tree AI HTTP filters into `registry`.
@@ -207,16 +207,22 @@ fn register_gcp_filters(registry: &mut FilterRegistry, subrequest_client: Option
     }
 }
 
+/// Register the callout factory with access to the configured clusters and chains.
+#[cfg(feature = "http-callout-filter")]
+#[expect(clippy::panic, reason = "duplicate filter registration is a fatal configuration bug")]
+fn register_http_callout(registry: &mut FilterRegistry) {
+    registry
+        .register_chain_binding("http_callout", std::sync::Arc::new(HttpCalloutFilter::from_config))
+        .unwrap_or_else(|_| panic!("duplicate filter name: 'http_callout'"));
+}
+
 /// Register general-purpose AI filters.
 fn register_general_ai_filters(registry: &mut FilterRegistry) {
     register_state_owner(registry);
     register_project_state_owner_headers(registry);
     register_callout_credentials(registry);
     #[cfg(feature = "http-callout-filter")]
-    praxis_filter::register_filters!(
-        @register registry,
-        http "http_callout" => HttpCalloutFilter::from_config
-    );
+    register_http_callout(registry);
     praxis_filter::register_filters!(
         @register registry,
         http "identity_header_guard" => IdentityHeaderGuardFilter::from_config
@@ -245,6 +251,10 @@ fn register_request_metadata_filters(registry: &mut FilterRegistry) {
 
 /// Register request-model extraction and provider-resolution filters.
 fn register_inference_filters(registry: &mut FilterRegistry) {
+    praxis_filter::register_filters!(
+        @register registry,
+        http "model_selection" => ModelSelectionFilter::from_config
+    );
     praxis_filter::register_filters!(
         @register registry,
         http "model_to_header" => ModelToHeaderFilter::from_config
@@ -311,22 +321,16 @@ fn register_token_filters(registry: &mut FilterRegistry) {
 /// sub-request client when one is available.
 #[expect(clippy::panic, reason = "duplicate filter registration is a fatal configuration bug")]
 fn register_external_metering(registry: &mut FilterRegistry, subrequest_client: Option<&SubRequestClient>) {
-    if let Some(client) = subrequest_client {
-        let client = client.clone();
-        registry
-            .register(
-                "external_metering",
-                praxis_filter::FilterFactory::Http(std::sync::Arc::new(move |config| {
-                    ExternalMeteringFilter::from_config_with_client(config, client.clone())
-                })),
-            )
-            .unwrap_or_else(|_| panic!("duplicate filter name: 'external_metering'"));
-    } else {
-        praxis_filter::register_filters!(
-            @register registry,
-            http "external_metering" => ExternalMeteringFilter::from_config
-        );
-    }
+    let shared = subrequest_client.cloned();
+    registry
+        .register_chain_binding(
+            "external_metering",
+            std::sync::Arc::new(move |config: &serde_yaml::Value, binding: &ChainBindingContext<'_>| {
+                let client = shared.clone().unwrap_or_else(|| crate::isolated_subrequest_client(4));
+                ExternalMeteringFilter::from_config_with_binding(config, binding, client)
+            }),
+        )
+        .unwrap_or_else(|_| panic!("duplicate filter name: 'external_metering'"));
 }
 
 /// Register intelligent routing filters.
@@ -654,22 +658,16 @@ fn register_file_resolve(registry: &mut FilterRegistry, subrequest_client: Optio
 #[cfg(feature = "openai-compact")]
 #[expect(clippy::panic, reason = "matches register_filters! macro convention")]
 fn register_compact(registry: &mut FilterRegistry, subrequest_client: Option<&SubRequestClient>) {
-    if let Some(client) = subrequest_client {
-        let client = client.clone();
-        registry
-            .register(
-                "openai_responses_compact",
-                praxis_filter::FilterFactory::Http(std::sync::Arc::new(move |config| {
-                    praxis_ai_apis::openai::CompactFilter::from_config_with_client(config, client.clone())
-                })),
-            )
-            .unwrap_or_else(|_| panic!("duplicate filter name: 'openai_responses_compact'"));
-    } else {
-        praxis_filter::register_filters!(
-            @register registry,
-            http "openai_responses_compact" => praxis_ai_apis::openai::CompactFilter::from_config
-        );
-    }
+    let shared = subrequest_client.cloned();
+    registry
+        .register_chain_binding(
+            "openai_responses_compact",
+            std::sync::Arc::new(move |config, binding| {
+                let client = shared.clone().unwrap_or_else(|| crate::isolated_subrequest_client(4));
+                praxis_ai_apis::openai::CompactFilter::from_config_with_binding(config, binding, client)
+            }),
+        )
+        .unwrap_or_else(|_| panic!("duplicate filter name: 'openai_responses_compact'"));
 }
 
 /// Register `openai_file_search_dispatch` as a chain-binding filter.
