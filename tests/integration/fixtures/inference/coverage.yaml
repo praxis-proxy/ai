@@ -1169,3 +1169,13 @@ features:
       synthetic:
         status: synthetic_only
     reason: Controlled truncated arguments with a length terminal on both transports. The SDK tests also exercise the full hosted-search pipeline, content-filter interruptions, empty arguments, and no-dispatch behavior.
+  - id: responses.request.resolved_function_file_input
+    scopes:
+      - responses_native_passthrough
+    status: synthetic_only
+    reason: Replay covers extraction after file resolution. Metadata filename fallback is covered by tests/integration/tests/suite/examples/openai_doc_extract.rs and tests/integration/sdk/openai/test_openai_responses_vllm.py with local Files API servers; independent file callouts are outside the one-exchange replay model.
+    scenarios:
+      - responses/resolved-function-file-input
+    providers:
+      synthetic:
+        status: synthetic_only
