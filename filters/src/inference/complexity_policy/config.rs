@@ -26,15 +26,18 @@ pub(crate) struct ComplexityPolicyConfig {
     pub revision: String,
     /// Same trusted, versioned publication overlay consumed by `intelligent_route`.
     pub overlay_file: PathBuf,
-    /// Required scope checks for the publication source.
+    /// Required publication scope: `network`, `gateway`, `namespace` and `local_site` must all be present and match.
     pub expected_overlay_scope: ExpectedOverlayScope,
     /// Explicit residency boundary; every candidate for a target must be inside it.
     pub allowed_sites: BTreeSet<String>,
     /// Exact tuple used to qualify label and score semantics.
     pub classifier: ClassifierRevision,
-    /// Top-label to public-model mapping; no implicit ordering or default target.
+    /// Top-label to public-model mapping; supported keys are SIMPLE, MEDIUM, COMPLEX and REASONING.
+    /// A subset is allowed; an unmapped top label follows `on_failure` rather than a lower-ranked mapping.
     pub mappings: BTreeMap<Complexity, Mapping>,
     /// Explicit degradation decisions. Missing entries reject with 503 (overload: 429).
+    /// Each reason maps to `{action: fallback, model: ...}` or `{action: reject, status: ...}`.
+    /// Local/remote overload must reject; all fallback models use the same publication/residency checks.
     #[serde(default)]
     pub on_failure: BTreeMap<DegradeReason, FailureAction>,
 }
@@ -62,8 +65,40 @@ pub(crate) enum FailureAction {
     /// OpenAI-shaped failure before any inference forwarding.
     Reject {
         /// Only 429 and 503 are supported by this degradation boundary.
-        status: u16,
+        status: RejectionStatus,
     },
+}
+
+/// Status accepted by the policy rejection boundary.
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(try_from = "u16")]
+pub(crate) enum RejectionStatus {
+    /// Shed overload.
+    TooManyRequests,
+    /// Selection or routing is unavailable.
+    ServiceUnavailable,
+}
+
+impl TryFrom<u16> for RejectionStatus {
+    type Error = &'static str;
+
+    fn try_from(status: u16) -> Result<Self, Self::Error> {
+        match status {
+            429 => Ok(Self::TooManyRequests),
+            503 => Ok(Self::ServiceUnavailable),
+            _ => Err("complexity_policy: rejection status must be 429 or 503"),
+        }
+    }
+}
+
+impl RejectionStatus {
+    /// Validated HTTP status for a client-safe rejection.
+    pub(super) const fn get(self) -> u16 {
+        match self {
+            Self::TooManyRequests => 429,
+            Self::ServiceUnavailable => 503,
+        }
+    }
 }
 
 impl ComplexityPolicyConfig {
@@ -79,8 +114,8 @@ impl ComplexityPolicyConfig {
         for (reason, action) in &self.on_failure {
             match action {
                 FailureAction::Fallback { model } if !reason.is_overload() => self.validate_target(model, catalog)?,
-                FailureAction::Reject { status: 429 | 503 } => {},
-                _ => return Err("complexity_policy: overload must reject; rejection status must be 429 or 503".into()),
+                FailureAction::Reject { .. } => {},
+                FailureAction::Fallback { .. } => return Err("complexity_policy: overload must reject".into()),
             }
         }
         Ok(())

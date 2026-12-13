@@ -147,9 +147,14 @@ pub trait SemanticModelSelector: Send + Sync {
 /// Respect mode borrows the model and leaves unrelated numeric values uninterpreted.
 /// The experimental `complexity-policy` feature can supply that selector through
 /// `complexity_policy` configuration. It consumes typed classifier evidence,
-/// requires publication-bound `intelligent_route`, and declares Core's standard
-/// 10 MiB JSON buffer cap for its selected-upstream route check. Pipeline limits
-/// can be stricter. See the complexity-policy example and architecture guide.
+/// requires publication-bound `intelligent_route`, and inherits the configured
+/// request and buffer ceilings for its selected-upstream route check.
+/// The AI listener builder rejects branches before this filter, mutable request
+/// conditions on it (only method/path predicates are supported), and nested or
+/// repeated complexity selectors. This keeps final verification reachable after
+/// pre-read selection. Custom pipeline builders must call
+/// `praxis_ai::validate_complexity_policy_pipeline` before building the pipeline.
+/// See the complexity-policy example and architecture guide.
 ///
 /// Model identities must be strings of 1-256 ASCII bytes without control characters
 /// or surrounding whitespace. ASCII is required by downstream trusted-header readers.
@@ -373,7 +378,7 @@ impl HttpFilter for ModelSelectionFilter {
         Ok(SelectedUpstreamBodyOutcome::Reject(error(
             503,
             "policy_route_unverified",
-            "Model routing is unavailable. Contact your administrator.",
+            "Model routing is unavailable. Ask your administrator to route the selected public model through the matching model router and preserve its model identity and destination.",
         )))
     }
 
@@ -407,11 +412,12 @@ impl HttpFilter for ModelSelectionFilter {
 
     fn request_body_mode(&self) -> BodyMode {
         // Core requires an explicit cap for selected-upstream participation.
-        // Reuse its standard JSON bound; pipeline limits may be stricter.
+        // Do not introduce a policy-specific ceiling; Core clamps this finite
+        // sentinel to the listener request and buffering limits.
         #[cfg(feature = "complexity-policy")]
         if self.verify_policy_route {
             return BodyMode::StreamBuffer {
-                max_bytes: Some(praxis_filter::body::DEFAULT_JSON_BODY_MAX_BYTES),
+                max_bytes: Some(usize::MAX),
             };
         }
         BodyMode::StreamBuffer { max_bytes: None }

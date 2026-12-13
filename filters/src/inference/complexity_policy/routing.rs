@@ -42,7 +42,7 @@ pub(crate) fn validate_route_binding(
     Err(error(
         503,
         "route_binding_mismatch",
-        "Model routing is unavailable. Contact your administrator.",
+        "Model routing is unavailable. Ask your administrator to align automatic selection and routing with the same published models and public model identity.",
     ))
 }
 

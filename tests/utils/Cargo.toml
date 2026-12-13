@@ -8,6 +8,7 @@ readme = "../../README.md"
 publish = false
 
 [features]
+complexity-policy = ["praxis-ai-proxy/complexity-policy"]
 # Feature passthroughs mirroring praxis-ai-proxy (see its Cargo.toml). The
 # default is `full`; experimental filter suites require explicit opt-in.
 default = ["full"]

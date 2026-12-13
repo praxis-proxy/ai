@@ -558,3 +558,38 @@ fn complexity_policy_zero_margin_still_requires_two_scores() {
         Ok(("reasoning-model", Complexity::Reasoning))
     );
 }
+
+#[test]
+fn complexity_policy_reject_status_is_validated_during_deserialization() {
+    for status in [0, 200, 400, 500, 65535] {
+        let yaml = format!("action: reject\nstatus: {status}");
+        assert!(serde_yaml::from_str::<FailureAction>(&yaml).is_err(), "{status}");
+    }
+    for expected in [429, 503] {
+        let yaml = format!("action: reject\nstatus: {expected}");
+        let FailureAction::Reject { status } = serde_yaml::from_str(&yaml).unwrap() else {
+            panic!("expected rejection action");
+        };
+        assert_eq!(status.get(), expected);
+    }
+}
+
+#[tokio::test]
+async fn complexity_policy_duplicate_selection_has_actionable_error() {
+    let (_file, config) = fixture();
+    let policy = policy(&config);
+    let request = make_request(Method::POST, "/v1/chat/completions");
+    let mut ctx = make_filter_context(&request);
+    ctx.extensions.insert(evidence(&policy, &[("SIMPLE", 0.9)]));
+    assert_eq!(policy.select_model(&mut ctx, &Map::new()).await.unwrap(), "small-model");
+    let rejection = policy.select_model(&mut ctx, &Map::new()).await.unwrap_err();
+    assert_eq!(rejection.status, 503);
+    let body: Value = serde_json::from_slice(&rejection.body.unwrap()).unwrap();
+    assert_eq!(body["error"]["code"], "policy_order");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Ask your administrator to configure one automatic model selection step")
+    );
+}

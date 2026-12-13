@@ -74,7 +74,7 @@ impl ComplexityPolicy {
     fn degrade(&self, reason: DegradeReason) -> Result<&str, Rejection> {
         let status = match self.config.on_failure.get(&reason) {
             Some(FailureAction::Fallback { model }) => return Ok(model),
-            Some(FailureAction::Reject { status }) => *status,
+            Some(FailureAction::Reject { status }) => status.get(),
             None if reason.is_overload() => 429,
             None => 503,
         };
@@ -89,12 +89,13 @@ impl ComplexityPolicy {
 #[async_trait]
 impl SemanticModelSelector for ComplexityPolicy {
     async fn select_model(&self, ctx: &mut HttpFilterContext<'_>, _: &Map<String, Value>) -> Result<String, Rejection> {
-        // A previous route must not bypass policy-controlled pool selection.
-        if ctx.cluster.is_some() || ctx.extensions.get::<PolicyRouteBinding>().is_some() {
+        // Pre-read precedes request-phase routing. Reject repeated selection here;
+        // the router and selected-upstream hook enforce the later route binding.
+        if ctx.extensions.get::<PolicyRouteBinding>().is_some() {
             return Err(error(
                 503,
                 "policy_order",
-                "Automatic model selection is unavailable. Contact your administrator.",
+                "Automatic model selection is unavailable. Ask your administrator to configure one automatic model selection step before model routing.",
             ));
         }
         let evidence = ctx.extensions.get::<ComplexityEvidence>();

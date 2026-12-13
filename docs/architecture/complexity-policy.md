@@ -18,20 +18,10 @@ Its publication overlay and classifier revisions are controlled fixtures.
 With no evidence producer installed, it returns an OpenAI-shaped 503; it does
 not simulate classification in production.
 
-Set `mode: auto_route` and add `complexity_policy` with:
-
-- `revision`: bounded operator revision, changed for every policy update.
-- `overlay_file`: the same versioned routing overlay used by `intelligent_route`.
-- `expected_overlay_scope`: all four of `network`, `gateway`, `namespace`,
-  and `local_site`, required and checked against the envelope.
-- `allowed_sites`: the gateway's explicit residency boundary.
-- `classifier`: the qualified `classifier_id`, `model_revision`,
-  `tokenizer_revision`, and `taxonomy_revision` tuple.
-- `mappings`: SIMPLE, MEDIUM, COMPLEX and/or REASONING entries with a public
-  `model` and optional nonnegative finite `min_margin`.
-- `on_failure`: explicit per-reason `fallback` with a public `model`, or
-  `reject` with status 429 or 503. Unspecified failures reject with 503;
-  local/remote overload defaults to 429 and cannot use a fallback.
+Configure `model_selection` in `auto_route` mode using the generated
+[configuration reference](../filters/routing/model_selection.md#configuration),
+including its nested `complexity_policy` fields. Missing failure entries reject
+with 503; local/remote overload defaults to 429 and cannot use a fallback.
 
 There is no second model-to-pool table. Policy resolves references against the
 existing overlay's inference-model candidates. The existing bounded reader,
@@ -89,8 +79,8 @@ The merged #2272 filter remains the sole final model-identity writer. Its existi
 protection, request rewrite and effective-response header are reused. Optional
 KServe backend-name translation may change the body model afterwards while
 retaining the public identity. Responses/SSE are not buffered by this policy.
-The selected-upstream check uses Core's standard 10 MiB JSON buffer cap;
-configured pipeline limits may be stricter.
+The selected-upstream check inherits the listener request and buffering limits;
+enabling the policy does not impose a separate 10 MiB ceiling.
 The example rejects non-POST chat requests with 405 and other paths with 404,
 before an untrusted routing hint can reach a pool. Its router is scoped to the
 same POST Chat Completions operation as selection.
@@ -104,9 +94,18 @@ publication fingerprint and public model. `intelligent_route` checks it before
 management, preselected-cluster and affinity shortcuts, then records the selected
 cluster. A selected-upstream check in model_selection refuses forwarding if the
 router did not verify the binding, a later filter changed the cluster, or the
-public header changed (including pending downstream header mutations). A catch-all router therefore cannot silently replace the
-required pool resolver. This semantic path currently requires intelligent_route;
-other router integrations need the same verified binding contract.
+public header changed (including pending downstream header mutations). A catch-all
+router therefore cannot silently replace the required pool resolver in a validated
+listener. Before activation, the AI listener
+builder rejects branches before selection, selection conditions other than stable
+method/path predicates, nested/repeated policy selectors, fail-open selectors and
+iterative request routers. Branches after selection retain the mandatory final
+check. This is a deliberately restricted preview contract, not a general control-flow
+analyzer. Custom pipeline builders must call
+`praxis_ai::validate_complexity_policy_pipeline` over the expanded listener entries
+and chains before constructing a pipeline. The same validation runs on reload;
+an invalid candidate retains the previous valid pipeline. This semantic path
+currently requires intelligent_route; other integrations need the same binding contract.
 
 Use the existing **whole-pipeline configuration reload**. Publish the new overlay
 at an immutable generation-specific path, update both references and policy

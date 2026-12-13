@@ -3,7 +3,11 @@
 
 //! Real HTTP policy/stamp/authorization/routing with controlled classifier evidence.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -125,7 +129,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let backend = |body: &str| StatefulCapturingBackend::new(vec![(200, body.into()); 20]).start_with_shutdown();
+        let backend = |body: &str| StatefulCapturingBackend::new(vec![(200, body.into()); 500]).start_with_shutdown();
         let overlay = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(
             overlay.path(),
@@ -314,6 +318,14 @@ fn complexity_policy_rejects_router_bypass_and_publication_mismatch() {
         let proxy = start_proxy_with_registry(&config, &registry());
         let raw = http_send(proxy.addr(), &post("SIMPLE", ""));
         assert_eq!(parse_status(&raw), 503, "{raw}");
+        let body: serde_json::Value = serde_json::from_str(&parse_body(&raw)).unwrap();
+        let (code, remedy) = if mismatch {
+            ("route_binding_mismatch", "Ask your administrator to align")
+        } else {
+            ("policy_route_unverified", "Ask your administrator to route")
+        };
+        assert_eq!(body["error"]["code"], code);
+        assert!(body["error"]["message"].as_str().unwrap().contains(remedy));
         fixture.assert_no_requests();
     }
 }
@@ -357,8 +369,16 @@ fn complexity_policy_reload_changes_target_and_retains_last_good_on_invalid_upda
     configured_filter(&mut config, "model_selection")["complexity_policy"]["revision"] = "example-policy-2".into();
     configured_filter(&mut config, "model_selection")["complexity_policy"]["on_failure"]["missing_evidence"]["model"] =
         "reasoning-model".into();
-    proxy.reload(&serde_yaml::to_string(&config).unwrap());
-    let raw = http_send(proxy.addr(), &post("IGNORED", ""));
+    proxy.write_config(&serde_yaml::to_string(&config).unwrap());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let raw = loop {
+        let raw = http_send(proxy.addr(), &post("IGNORED", ""));
+        if parse_status(&raw) == 200 && parse_body(&raw) == "pool-b" {
+            break raw;
+        }
+        assert!(Instant::now() < deadline, "policy reload did not reach pool-b: {raw}");
+        std::thread::sleep(Duration::from_millis(25));
+    };
     assert_eq!(parse_status(&raw), 200, "{raw}");
     assert_eq!(parse_body(&raw), "pool-b");
     configured_filter(&mut config, "model_selection")["complexity_policy"]["on_failure"]["missing_evidence"]["model"] =
@@ -522,4 +542,149 @@ fn complexity_policy_required_hook_allows_bodyless_non_chat_requests() {
     assert_eq!(fixture.small.requests().len(), 3);
     assert!(fixture.reasoning.requests().is_empty());
     assert!(fixture.remote.requests().is_empty());
+}
+
+/// Exercise the production resolver, including startup/reload contract checks.
+fn policy_pipeline_error(config: &praxis_core::config::Config) -> String {
+    let client = praxis_ai::create_subrequest_client(config);
+    praxis_ai::resolve_pipelines(
+        config,
+        &registry(),
+        &Arc::new(HashMap::new()),
+        &praxis_core::kv::KvStoreRegistry::new(),
+        &praxis_ai::InFlightRegistry::new(),
+        &client,
+    )
+    .err()
+    .expect("unsafe policy pipeline must be rejected")
+    .to_string()
+}
+
+#[test]
+fn complexity_policy_server_rejects_branch_bypass_before_activation() {
+    for rejoin in ["lb", "terminal"] {
+        let fixture = Fixture::new();
+        let mut yaml = serde_yaml::to_value(fixture.config(true)).unwrap();
+        let filters = yaml["filter_chains"][0]["filters"].as_sequence_mut().unwrap();
+        let selection = filters
+            .iter()
+            .position(|filter| filter["filter"] == "model_selection")
+            .unwrap();
+        let branch = format!(
+            "filter: headers\nrequest_set: [{{name: X-Branch-Host, value: seen}}]\nbranch_chains:\n  - name: bypass-lb\n    rejoin: {rejoin}\n    chains:\n      - name: bypass-route\n        filters:\n          - filter: router\n            routes: [{{path_prefix: /, cluster: remote}}]"
+        );
+        filters.insert(selection, serde_yaml::from_str(&branch).unwrap());
+        configured_filter(&mut yaml, "load_balancer")["name"] = "lb".into();
+        let mut config = praxis_core::config::Config::from_yaml(&serde_yaml::to_string(&yaml).unwrap()).unwrap();
+        config.insecure_options.skip_pipeline_validation = rejoin == "terminal";
+        assert!(policy_pipeline_error(&config).contains("branches before model_selection"));
+        fixture.assert_no_requests();
+    }
+}
+
+#[test]
+fn complexity_policy_server_rejects_stamped_header_conditions() {
+    let fixture = Fixture::new();
+    let mut yaml = serde_yaml::to_value(fixture.config(true)).unwrap();
+    configured_filter(&mut yaml, "model_selection")["conditions"] =
+        serde_yaml::from_str("- unless: {headers_present: [X-Gateway-Model-Name]}").unwrap();
+    let config = praxis_core::config::Config::from_yaml(&serde_yaml::to_string(&yaml).unwrap()).unwrap();
+    assert!(policy_pipeline_error(&config).contains("method/path predicates"));
+    // Inherited chain conditions must be checked after expansion too.
+    configured_filter(&mut yaml, "model_selection")["conditions"] = serde_yaml::Value::Sequence(Vec::new());
+    yaml["filter_chains"][0]["conditions"] =
+        serde_yaml::from_str("- unless: {headers_present: [X-Gateway-Model-Name]}").unwrap();
+    let config = praxis_core::config::Config::from_yaml(&serde_yaml::to_string(&yaml).unwrap()).unwrap();
+    assert!(policy_pipeline_error(&config).contains("method/path predicates"));
+    fixture.assert_no_requests();
+}
+
+#[test]
+fn complexity_policy_late_branch_cannot_change_the_verified_pool() {
+    for rejoin in ["lb", "terminal"] {
+        let fixture = Fixture::new();
+        let mut yaml = serde_yaml::to_value(fixture.config(true)).unwrap();
+        configured_filter(&mut yaml, "load_balancer")["name"] = "lb".into();
+        let mut branch_balancer = configured_filter(&mut yaml, "load_balancer").clone();
+        branch_balancer
+            .as_mapping_mut()
+            .unwrap()
+            .remove(serde_yaml::Value::from("name"));
+        let router = configured_filter(&mut yaml, "intelligent_route");
+        router["branch_chains"] = serde_yaml::from_str(&format!("- name: late-route\n  rejoin: {rejoin}\n  chains:\n    - name: change-cluster\n      filters:\n        - filter: router\n          routes: [{{path_prefix: /, cluster: remote}}]")).unwrap();
+        if rejoin == "terminal" {
+            // A terminal branch must select an endpoint itself to reach forwarding.
+            router["branch_chains"][0]["chains"][0]["filters"]
+                .as_sequence_mut()
+                .unwrap()
+                .push(branch_balancer);
+        }
+        let config = praxis_core::config::Config::from_yaml(&serde_yaml::to_string(&yaml).unwrap()).unwrap();
+        let proxy = start_proxy_with_registry(&config, &registry());
+        let response = http_send(proxy.addr(), &post("SIMPLE", ""));
+        assert_eq!(parse_status(&response), 503, "{rejoin}: {response}");
+        let body: serde_json::Value = serde_json::from_str(&parse_body(&response)).unwrap();
+        assert_eq!(body["error"]["code"], "policy_route_unverified");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("Ask your administrator to route")
+        );
+        fixture.assert_no_requests();
+    }
+}
+
+#[test]
+fn complexity_policy_preserves_the_configured_request_size_ceiling() {
+    let fixture = Fixture::new();
+    let mut config = fixture.config(true);
+    // Keep the listener's configured ceiling above Core's default JSON bound.
+    let ceiling = 12 * 1024 * 1024;
+    config.body_limits.max_buffer_bytes = ceiling.try_into().unwrap();
+    config.body_limits.max_request_bytes = Some(ceiling);
+    let proxy = start_proxy_with_registry(&config, &registry());
+    let body = format!(
+        r#"{{"model":"client-choice","messages":[{{"role":"user","content":"{}"}}]}}"#,
+        "x".repeat(11 * 1024 * 1024)
+    );
+    let response = http_send(proxy.addr(), &post_body("SIMPLE", "", &body));
+    assert_eq!(parse_status(&response), 200, "{response}");
+    assert_eq!(parse_body(&response), "pool-a");
+    let too_large = format!(
+        r#"{{"messages":[{{"role":"user","content":"{}"}}]}}"#,
+        "x".repeat(ceiling)
+    );
+    let response = http_send(proxy.addr(), &post_body("SIMPLE", "", &too_large));
+    assert_eq!(parse_status(&response), 413, "{response}");
+    assert_eq!(fixture.small.requests().len(), 1);
+    assert!(fixture.reasoning.requests().is_empty());
+    assert!(fixture.remote.requests().is_empty());
+}
+
+#[test]
+fn complexity_policy_server_accepts_inert_mcp_schema_examples() {
+    for enabled in [false, true] {
+        let fixture = Fixture::new();
+        let mut yaml = serde_yaml::to_value(fixture.config(false)).unwrap();
+        let filters = yaml["filter_chains"][0]["filters"].as_sequence_mut().unwrap();
+        if !enabled {
+            filters.retain(|filter| filter["filter"] != "model_selection");
+        }
+        filters.insert(0, serde_yaml::from_str(
+            "filter: mcp\nconditions: [{when: {path: /mcp}}]\nservers:\n  - name: tools\n    cluster: small\n    tools:\n      - name: echo\n        input_schema: {type: object, examples: [{filter: model_selection, complexity_policy: {}}]}",
+        ).unwrap());
+        let config = praxis_core::config::Config::from_yaml(&serde_yaml::to_string(&yaml).unwrap()).unwrap();
+        let client = praxis_ai::create_subrequest_client(&config);
+        let result = praxis_ai::resolve_pipelines(
+            &config,
+            &registry(),
+            &Arc::new(HashMap::new()),
+            &praxis_core::kv::KvStoreRegistry::new(),
+            &praxis_ai::InFlightRegistry::new(),
+            &client,
+        );
+        assert!(result.is_ok(), "policy enabled={enabled}: {:?}", result.err());
+        fixture.assert_no_requests();
+    }
 }
