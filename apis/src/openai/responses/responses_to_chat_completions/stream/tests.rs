@@ -709,6 +709,33 @@ fn interrupted_hosted_web_search_closes_without_parsing_partial_arguments() {
 }
 
 #[test]
+fn fragmented_function_name_can_outgrow_hosted_search_name() {
+    let body = json!({"model": "m", "input": "hi", "stream": true, "tools": [
+        {"type": "web_search"},
+        {"type": "function", "name": "web_search_custom", "parameters": {"type": "object"}}
+    ]});
+    let events = run_stream_with_body(
+        &[
+            r#"{"id":"c1","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_custom","type":"function","function":{"name":"web_search"}}]}}]}"#,
+            r#"{"id":"c1","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"_custom"}}]}}]}"#,
+            r#"{"id":"c1","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{}"}}]}}]}"#,
+            r#"{"id":"c1","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+        ],
+        &body,
+        wide_limits(),
+    );
+    let item = &events.last().unwrap().1["response"]["output"][0];
+    assert_eq!(item["type"], "function_call");
+    assert_eq!(item["name"], "web_search_custom");
+    assert_eq!(item["arguments"], "{}");
+    assert!(
+        events
+            .iter()
+            .any(|(name, data)| { name == "response.function_call_arguments.delta" && data["delta"] == "{}" })
+    );
+}
+
+#[test]
 fn multiple_tool_calls_preserve_output_order() {
     let events = run_stream(
         &[
