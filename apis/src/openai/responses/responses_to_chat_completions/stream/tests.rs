@@ -654,6 +654,61 @@ fn incomplete_hosted_web_search_uses_a_valid_item_status() {
 }
 
 #[test]
+fn interrupted_hosted_web_search_closes_without_parsing_partial_arguments() {
+    for tool_type in ["web_search", "web_search_preview"] {
+        let body = json!({"model": "m", "input": "Search", "stream": true, "tools": [{"type": tool_type}]});
+        for (reason, detail) in [("length", "max_output_tokens"), ("content_filter", "content_filter")] {
+            for arguments in ["", "{\"queries\":[\"par", "{\"queries\":[\"complete\"]}"] {
+                let mut conv = converter(wide_limits());
+                let mut raw = Vec::new();
+                let start = json!({"id": "c1", "object": "chat.completion.chunk", "model": "m", "choices": [{"index": 0, "delta": {
+                    "role": "assistant", "content": "Before search",
+                    "tool_calls": [{"index": 0, "id": "call_search", "type": "function",
+                        "function": {"name": "web_search", "arguments": arguments}}]
+                }}]})
+                .to_string();
+                let wire = format!("data: {start}\n\n");
+                for chunk in wire.as_bytes().chunks(7) {
+                    push(&mut conv, &body, chunk, &mut raw);
+                }
+                let before = parse_events(&raw);
+                assert!(before.iter().any(|(name, _)| name == "response.output_text.delta"));
+                assert!(!before.iter().any(|(name, _)| name == "response.output_item.done"));
+                let terminal = json!({"id": "c1", "object": "chat.completion.chunk", "model": "m", "choices": [{"index": 0, "delta": {}, "finish_reason": reason}]}).to_string();
+                push(&mut conv, &body, &provider_stream(&[&terminal]), &mut raw);
+                finish(&mut conv, &body, &mut raw);
+                let events = parse_events(&raw);
+                assert_eq!(events.last().unwrap().0, "response.incomplete");
+                let response = &events.last().unwrap().1["response"];
+                assert_eq!(response["incomplete_details"], json!({"reason": detail}));
+                let done: Vec<&Value> = events
+                    .iter()
+                    .filter(|(name, _)| name == "response.output_item.done")
+                    .map(|(_, data)| &data["item"])
+                    .collect();
+                assert_eq!(done, response["output"].as_array().unwrap().iter().collect::<Vec<_>>());
+                assert_eq!(
+                    done[1],
+                    &json!({"id": "call_search", "type": "web_search_call", "status": "failed"})
+                );
+                let added = events
+                    .iter()
+                    .find(|(name, data)| name == "response.output_item.added" && data["output_index"] == 1)
+                    .unwrap();
+                assert_eq!(
+                    added.1["item"],
+                    json!({"id": "call_search", "type": "web_search_call", "status": "in_progress"})
+                );
+                assert_eq!(
+                    events.iter().filter(|(name, _)| name == "response.incomplete").count(),
+                    1
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn multiple_tool_calls_preserve_output_order() {
     let events = run_stream(
         &[

@@ -2390,6 +2390,14 @@ fn expected_phase_events(item: &Value) -> Vec<&'static str> {
             };
             vec!["response.mcp_call.in_progress", outcome]
         },
+        // An interrupted private call has no executable action. Its item is
+        // already terminal; waiting for search progress would lose its done
+        // event, and synthesizing those phases would claim a search occurred.
+        Some("web_search_call")
+            if item.get("status").and_then(Value::as_str) == Some("failed") && item.get("action").is_none() =>
+        {
+            Vec::new()
+        },
         Some("web_search_call") => {
             let mut events = vec![
                 "response.web_search_call.in_progress",
