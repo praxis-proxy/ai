@@ -6,6 +6,9 @@
 use praxis_core::config::ChainRef;
 use serde::Deserialize;
 
+/// Maximum request or response body size buffered for guardrail evaluation (1 MiB).
+pub(super) const DEFAULT_MAX_BODY_BYTES: usize = 1_048_576;
+
 /// Deserialized YAML config for the `ai_guardrails` filter.
 ///
 /// ```yaml

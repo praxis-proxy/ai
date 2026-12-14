@@ -10,49 +10,29 @@ use bytes::Bytes;
 #[cfg(feature = "openai-responses")]
 use praxis_ai_apis::openai::{local_tool_guardrail_messages, record_local_tool_guardrail_failure};
 use praxis_ai_apis::{
-    guardrail_messages::{
-        GuardrailMessageDirection, GuardrailTextLocations, extract_with_locations, redact_native_body,
-    },
-    json_body::{MAX_JSON_BODY_BYTES, replace_json_body, serialize_json_body_capped},
-    openai::{ChatCompletionsOperation, chat_completions_operation_specs},
-    operation::Transport,
+    guardrail_messages::{GuardrailMessageDirection, GuardrailTextLocations, extract_with_locations},
+    json_body::MAX_JSON_BODY_BYTES,
     operation_classifier::AiOperationMatch,
 };
-use praxis_core::{
-    config::InsecureOptions,
-    subrequest::{DEPTH_HEADER, SubRequestClient},
-};
+use praxis_core::{config::InsecureOptions, subrequest::SubRequestClient};
 #[cfg(test)]
 use praxis_filter::parse_filter_config;
 use praxis_filter::{
     BodyAccess, BodyMode, FilterAction, FilterError, FilterPipeline, HttpFilter, HttpFilterContext, IterationState,
     Rejection, SubrequestRuntime,
 };
-use serde::Deserialize;
 
 use super::{
-    config::{AiGuardrailsConfig, PhaseConfig, ProviderType},
-    providers::{GuardCalloutRuntime, GuardPhase, GuardResult, MessageRedaction, nemo},
+    body_redaction::apply_redactions_or_fail,
+    config::{AiGuardrailsConfig, DEFAULT_MAX_BODY_BYTES, PhaseConfig, ProviderType},
+    http_checks::{
+        ResponseScreening, STREAMING_RESPONSE_GUARDRAIL_ERROR, callout_deadline, clear_response_content_length,
+        current_callout_depth, is_chat_completions_request, is_screenable_model_response,
+        reject_streaming_for_request_phase, reject_streaming_for_response_only, replace_body_with_error_json,
+        request_asks_for_structured_json, response_is_encoded, response_is_event_stream, response_screening,
+    },
+    providers::{GuardCalloutRuntime, GuardPhase, GuardResult, nemo},
 };
-
-/// Maximum request body size to buffer (1 MiB).
-const DEFAULT_MAX_BODY_BYTES: usize = 1_048_576;
-
-/// Rejection body used when response guardrails cannot inspect streaming output.
-const STREAMING_RESPONSE_GUARDRAIL_ERROR: &str =
-    "ai_guardrails: streaming responses are not supported while a response guardrail is active";
-
-/// Per-request response-phase decision, kept in filter state so it survives
-/// `ExtProc` phase boundaries.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ResponseScreening {
-    /// The request carried a body, so a 2xx response is model output.
-    Screen,
-    /// The request asks for structured model output.
-    ScreenStructured,
-    /// The response is not model output and is forwarded unevaluated.
-    Skip,
-}
 
 // -----------------------------------------------------------------------------
 // AiGuardrailsFilter
@@ -308,7 +288,7 @@ impl AiGuardrailsFilter {
     /// Capture downstream identity, nesting, deadline, and the bound chain for a callout.
     fn callout_runtime(&self, ctx: &HttpFilterContext<'_>) -> GuardCalloutRuntime<'_> {
         let now = Instant::now();
-        let deadline = effective_callout_deadline(
+        let deadline = callout_deadline(
             now,
             self.callout_timeout,
             ctx.extensions.get::<IterationState>().map(IterationState::deadline),
@@ -316,7 +296,7 @@ impl AiGuardrailsFilter {
 
         GuardCalloutRuntime {
             downstream: SubrequestRuntime::from_context(ctx),
-            depth: subrequest_depth(ctx),
+            depth: current_callout_depth(ctx),
             deadline,
             outbound: &self.outbound,
         }
@@ -408,34 +388,24 @@ impl HttpFilter for AiGuardrailsFilter {
             return Ok(FilterAction::Continue);
         }
 
-        if !response_is_model_output(ctx) {
+        if !is_screenable_model_response(ctx) {
             ctx.insert_filter_state(ResponseScreening::Skip);
             return Ok(FilterAction::Continue);
         }
 
-        if ctx.response_header.as_ref().is_some_and(|response| {
-            response
-                .headers
-                .get_all(http::header::CONTENT_ENCODING)
-                .iter()
-                .any(|value| {
-                    !value
-                        .to_str()
-                        .is_ok_and(|encoding| encoding.trim().eq_ignore_ascii_case("identity"))
-                })
-        }) {
+        if response_is_encoded(ctx) {
             return Ok(FilterAction::Reject(
                 Rejection::status(502).with_body("ai_guardrails: encoded responses cannot be screened"),
             ));
         }
 
-        if is_event_stream(ctx) {
+        if response_is_event_stream(ctx) {
             return Ok(FilterAction::Reject(
                 Rejection::status(502).with_body(STREAMING_RESPONSE_GUARDRAIL_ERROR),
             ));
         }
 
-        remove_stale_content_length(ctx);
+        clear_response_content_length(ctx);
         ctx.set_response_body_mode(BodyMode::StreamBuffer {
             max_bytes: Some(DEFAULT_MAX_BODY_BYTES),
         });
@@ -487,7 +457,9 @@ impl HttpFilter for AiGuardrailsFilter {
 
         // Local tool-result checks can return early, so record the response
         // format before evaluating that path. Chat redaction does not use it.
-        if self.phase.response && !supports_chat_redaction(ctx) && body.as_ref().is_some_and(requests_structured_output)
+        if self.phase.response
+            && !is_chat_completions_request(ctx)
+            && body.as_ref().is_some_and(request_asks_for_structured_json)
         {
             ctx.insert_filter_state(ResponseScreening::ScreenStructured);
         }
@@ -513,29 +485,16 @@ impl HttpFilter for AiGuardrailsFilter {
         }
 
         if !self.phase.request {
-            // The current response-phase guardrail implementation cannot inspect a
-            // streamed response because SSE responses remain in streaming mode.
-            // Rather than let it stream through unevaluated, reject the request
-            // before the model is invoked.
-            if self.phase.response {
-                match requests_streaming(bytes) {
-                    Ok(true) => {
-                        return Ok(FilterAction::Reject(
-                            Rejection::status(422).with_body(STREAMING_RESPONSE_GUARDRAIL_ERROR),
-                        ));
-                    },
-                    Ok(false) => {},
-                    Err(_) => return Ok(FilterAction::Reject(Rejection::status(400))),
-                }
+            if self.phase.response
+                && let Some(action) = reject_streaming_for_response_only(bytes)
+            {
+                return Ok(action);
             }
             return Ok(FilterAction::Continue);
         }
 
-        let request = parse_request(bytes)?;
-        if self.phase.response && stream_requested(request.stream.as_ref()) {
-            return Ok(FilterAction::Reject(
-                Rejection::status(422).with_body(STREAMING_RESPONSE_GUARDRAIL_ERROR),
-            ));
+        if let Some(action) = reject_streaming_for_request_phase(bytes, self.phase.response)? {
+            return Ok(action);
         }
 
         let operation = ctx
@@ -553,7 +512,7 @@ impl HttpFilter for AiGuardrailsFilter {
                 messages,
                 GuardPhase::Request,
                 &runtime,
-                (!supports_chat_redaction(ctx)).then_some(&locations),
+                (!is_chat_completions_request(ctx)).then_some(&locations),
             )
             .await?;
         record_verdict(ctx, body, result, GuardPhase::Request, &locations)
@@ -585,7 +544,7 @@ impl HttpFilter for AiGuardrailsFilter {
             return Ok(FilterAction::Continue);
         }
 
-        if ctx.get_filter_state::<ResponseScreening>() == Some(&ResponseScreening::Skip) {
+        if response_screening(ctx) == Some(ResponseScreening::Skip) {
             return Ok(FilterAction::Continue);
         }
 
@@ -625,7 +584,7 @@ impl HttpFilter for AiGuardrailsFilter {
                         messages,
                         GuardPhase::Response,
                         &runtime,
-                        (!supports_chat_redaction(ctx)).then_some(&locations),
+                        (!is_chat_completions_request(ctx)).then_some(&locations),
                     ))
                 })
                 .map(|result| (result, locations))
@@ -635,7 +594,7 @@ impl HttpFilter for AiGuardrailsFilter {
             Ok((result, locations)) => record_verdict(ctx, body, result, GuardPhase::Response, &locations),
             Err(e) => {
                 tracing::error!(error = %e, "ai_guardrails: response-phase evaluation failed");
-                replace_body_with_error(
+                replace_body_with_error_json(
                     body,
                     &format!("Guardrail evaluation failed: {e}"),
                     "guardrail_error",
@@ -698,35 +657,6 @@ fn record_local_tool_evaluation_failure(
 // Private Utilities
 // -----------------------------------------------------------------------------
 
-/// Extract the current filtered-subrequest depth from trusted runtime state.
-fn subrequest_depth(ctx: &HttpFilterContext<'_>) -> u8 {
-    resolve_subrequest_depth(
-        ctx.extensions.get::<IterationState>().map(IterationState::depth),
-        &ctx.request.headers,
-    )
-}
-
-/// Resolve nesting depth, preferring IRR-owned state over the framework header.
-fn resolve_subrequest_depth(iteration_state_depth: Option<u8>, headers: &http::HeaderMap) -> u8 {
-    iteration_state_depth.unwrap_or_else(|| {
-        headers
-            .get(DEPTH_HEADER)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<u8>().ok())
-            .unwrap_or(0)
-    })
-}
-
-/// Bound the provider timeout by the enclosing IRR deadline, when present.
-fn effective_callout_deadline(
-    now: Instant,
-    callout_timeout: std::time::Duration,
-    iteration_deadline: Option<Instant>,
-) -> Instant {
-    let provider_deadline = now.checked_add(callout_timeout).unwrap_or(now);
-    iteration_deadline.map_or(provider_deadline, |deadline| provider_deadline.min(deadline))
-}
-
 /// Record the provider verdict in `ctx.filter_results` and map it to
 /// the corresponding [`FilterAction`].
 fn record_verdict(
@@ -748,313 +678,12 @@ fn record_verdict(
         GuardResult::Block { reason } => Ok(enforce_block(body, reason, phase, verdict)),
         GuardResult::Redact { replacements, reason } => {
             tracing::warn!(verdict, phase = phase_label, %reason, "ai_guardrails: verdict");
-            if supports_chat_redaction(ctx) {
-                return Ok(apply_redaction(body, replacements, phase));
+            match apply_redactions_or_fail(ctx, body, replacements, phase, locations) {
+                Ok(()) => Ok(FilterAction::Continue),
+                Err(action) => Ok(action),
             }
-            Ok(apply_native_redaction(ctx, body, replacements, phase, locations))
         },
     }
-}
-
-/// Apply a native rewrite or enforce a failure before the original is released.
-#[expect(
-    clippy::too_many_lines,
-    reason = "validates and commits one native guardrail verdict"
-)]
-fn apply_native_redaction(
-    ctx: &HttpFilterContext<'_>,
-    body: &mut Option<Bytes>,
-    replacements: Vec<MessageRedaction>,
-    phase: GuardPhase,
-    locations: &GuardrailTextLocations,
-) -> FilterAction {
-    if phase == GuardPhase::Response
-        && ctx.get_filter_state::<ResponseScreening>() == Some(&ResponseScreening::ScreenStructured)
-        && replacements
-            .iter()
-            .any(|replacement| !locations.is_refusal(replacement.index))
-    {
-        return reject_native_redaction(body, phase);
-    }
-    let rewritten = body.as_ref().ok_or("missing body").and_then(|bytes| {
-        redact_native_body(
-            bytes,
-            locations,
-            replacements.into_iter().map(|r| (r.index, r.modified_text)),
-        )
-    });
-    match rewritten {
-        Ok(value) => match serialize_json_body_capped(&value, DEFAULT_MAX_BODY_BYTES) {
-            Ok(serialized) => {
-                if phase == GuardPhase::Request {
-                    serialized.commit(body, "ai_guardrails", "content");
-                } else {
-                    // Bytes shares the serialized allocation with the response body.
-                    *body = Some(serialized.as_bytes().clone());
-                }
-                FilterAction::Continue
-            },
-            _ => reject_native_redaction(body, phase),
-        },
-        Err(error) => {
-            tracing::error!(phase = phase.label(), %error, "ai_guardrails: native rewrite failed");
-            reject_native_redaction(body, phase)
-        },
-    }
-}
-
-/// Require the trusted Chat operation before interpreting redaction indices as Chat indices.
-fn supports_chat_redaction(ctx: &HttpFilterContext<'_>) -> bool {
-    ctx.extensions.get::<AiOperationMatch>().is_some_and(|operation| {
-        operation.transport == Transport::Http
-            && chat_completions_operation_specs().iter().any(|spec| {
-                spec.operation == ChatCompletionsOperation::CreateChatCompletion
-                    && spec.application_protocol() == operation.application_protocol
-                    && spec.operation_id() == operation.operation_id
-            })
-    })
-}
-
-/// Reject unsupported rewrites explicitly so a fail-open policy cannot forward the original text.
-fn reject_native_redaction(body: &mut Option<Bytes>, phase: GuardPhase) -> FilterAction {
-    let message = "Guardrail redaction failed: native text cannot be safely rewritten";
-    match phase {
-        GuardPhase::Request => FilterAction::Reject(Rejection::status(502).with_body(message)),
-        GuardPhase::Response => {
-            replace_body_with_error(body, message, "guardrail_error", "evaluation_failed");
-            FilterAction::Continue
-        },
-    }
-}
-
-/// Rewrite the buffered body with each `NeMo` masked turn and continue.
-///
-/// Request-phase framing is repaired by core via `mutated_request_body_len`.
-/// A request rewrite that cannot be applied is rejected with HTTP 502.
-/// Returning an error would let `failure_mode: open` forward the original text.
-///
-/// Response headers stay committed, except `Content-Length`, which
-/// `on_response` removes so core reframes the buffered body. A response
-/// rewrite that cannot be applied replaces the body with an `evaluation_failed`
-/// document at its natural size and keeps the original HTTP 200.
-fn apply_redaction(body: &mut Option<Bytes>, replacements: Vec<MessageRedaction>, phase: GuardPhase) -> FilterAction {
-    match phase {
-        GuardPhase::Request => {
-            if let Err(error) = apply_request_redaction(body, replacements) {
-                tracing::error!(%error, "ai_guardrails: request-phase redaction failed");
-                return FilterAction::Reject(
-                    Rejection::status(502).with_body(format!("Guardrail redaction failed: {error}")),
-                );
-            }
-            FilterAction::Continue
-        },
-        GuardPhase::Response => {
-            if let Err(error) = apply_response_redaction(body, replacements) {
-                tracing::error!(%error, "ai_guardrails: response-phase redaction failed");
-                replace_body_with_error(
-                    body,
-                    &format!("Guardrail redaction failed: {error}"),
-                    "guardrail_error",
-                    "evaluation_failed",
-                );
-            }
-            FilterAction::Continue
-        },
-    }
-}
-
-/// Replace each redacted user message's `content` with its masked text.
-fn apply_request_redaction(body: &mut Option<Bytes>, replacements: Vec<MessageRedaction>) -> Result<(), FilterError> {
-    if replacements.is_empty() {
-        return Err("ai_guardrails: cannot redact: no message replacements".into());
-    }
-    let mut value = parse_json_body(body, "request")?;
-    let Some(messages) = value.get_mut("messages").and_then(serde_json::Value::as_array_mut) else {
-        return Err("ai_guardrails: request body does not contain recognizable messages".into());
-    };
-    apply_message_replacements(messages, replacements, "user")?;
-    replace_json_body(body, &value, "ai_guardrails", "messages")
-        .map_err(|e| -> FilterError { format!("ai_guardrails: failed to serialize redacted body: {e}").into() })?;
-    Ok(())
-}
-
-/// Replace each redacted choice with an allowlisted object.
-///
-/// The rewritten document is forwarded at its natural size. `on_response`
-/// already dropped `Content-Length` so core can reframe it.
-fn apply_response_redaction(body: &mut Option<Bytes>, replacements: Vec<MessageRedaction>) -> Result<(), FilterError> {
-    if replacements.is_empty() {
-        return Err("ai_guardrails: cannot redact: no message replacements".into());
-    }
-    let mut value = parse_json_body(body, "response")?;
-    let Some(choices) = value.get_mut("choices").and_then(serde_json::Value::as_array_mut) else {
-        return Err("ai_guardrails: response body does not contain recognizable choices".into());
-    };
-    for replacement in replacements {
-        let index = replacement.index;
-        let Some(choice) = choices.get_mut(index) else {
-            return Err(format!("ai_guardrails: cannot redact: choice index {index} has no message").into());
-        };
-        redact_choice(choice, replacement)?;
-    }
-    let serialized = serde_json::to_string(&value)
-        .map_err(|e| -> FilterError { format!("ai_guardrails: failed to serialize redacted body: {e}").into() })?;
-    *body = Some(Bytes::from(serialized));
-    Ok(())
-}
-
-/// Rebuild one choice from `index`, `finish_reason`, and a message of `role`
-/// plus masked `content`.
-///
-/// `logprobs`, `token_ids`, and `message.reasoning` repeat the original
-/// completion, so they are dropped rather than forwarded.
-fn redact_choice(choice: &mut serde_json::Value, replacement: MessageRedaction) -> Result<(), FilterError> {
-    ensure_redactable_choice(choice, replacement.index)?;
-    write_allowlisted_choice(choice, replacement.modified_text)
-}
-
-/// Confirm the choice is an object whose message has text `content`, a string
-/// `role`, and no tool invocation.
-///
-/// `tool_calls` and `function_call` are not copied onto the rebuilt message.
-/// Keeping `finish_reason` without them would tell the client a tool turn
-/// completed and then omit the calls. Copying them could leak text `NeMo` just
-/// masked, so a message that has either field fails closed.
-fn ensure_redactable_choice(choice: &serde_json::Value, index: usize) -> Result<(), FilterError> {
-    let Some(choice_object) = choice.as_object() else {
-        return Err("ai_guardrails: choice is not a JSON object".into());
-    };
-    let Some(message) = choice_object.get("message") else {
-        return Err(format!("ai_guardrails: cannot redact: choice index {index} has no message").into());
-    };
-    ensure_text_content(message)?;
-    if message_has_tool_invocation(message) {
-        return Err("ai_guardrails: cannot redact: message includes a tool invocation".into());
-    }
-    if message.get("role").is_some_and(serde_json::Value::is_string) {
-        return Ok(());
-    }
-    Err("ai_guardrails: cannot redact: message role is not a string".into())
-}
-
-/// Whether `message` carries `tool_calls` or a legacy `function_call`.
-///
-/// A null field is treated as absent, matching text `content`.
-fn message_has_tool_invocation(message: &serde_json::Value) -> bool {
-    let Some(object) = message.as_object() else {
-        return false;
-    };
-    object.get("tool_calls").is_some_and(|value| !value.is_null())
-        || object.get("function_call").is_some_and(|value| !value.is_null())
-}
-
-/// `index`, `finish_reason`, and message `role` copied from one choice.
-struct AllowlistedChoiceFields {
-    /// Choice `index`, when the upstream object included it.
-    index: Option<serde_json::Value>,
-    /// Choice `finish_reason`, when the upstream object included it.
-    finish_reason: Option<serde_json::Value>,
-    /// Message `role`.
-    role: serde_json::Value,
-}
-
-/// Replace `choice` with `index`, `finish_reason`, and a message of `role` plus `content`.
-fn write_allowlisted_choice(choice: &mut serde_json::Value, modified_text: String) -> Result<(), FilterError> {
-    let fields = allowlisted_choice_fields(choice)?;
-    let mut message = serde_json::Map::new();
-    message.insert("role".to_owned(), fields.role);
-    message.insert("content".to_owned(), serde_json::Value::String(modified_text));
-
-    let mut rebuilt = serde_json::Map::new();
-    if let Some(index) = fields.index {
-        rebuilt.insert("index".to_owned(), index);
-    }
-    rebuilt.insert("message".to_owned(), serde_json::Value::Object(message));
-    if let Some(finish_reason) = fields.finish_reason {
-        rebuilt.insert("finish_reason".to_owned(), finish_reason);
-    }
-    *choice = serde_json::Value::Object(rebuilt);
-    Ok(())
-}
-
-/// Move the allowlisted fields out of `choice`.
-fn allowlisted_choice_fields(choice: &mut serde_json::Value) -> Result<AllowlistedChoiceFields, FilterError> {
-    let Some(choice_object) = choice.as_object_mut() else {
-        return Err("ai_guardrails: choice is not a JSON object".into());
-    };
-    let index = choice_object.remove("index");
-    let finish_reason = choice_object.remove("finish_reason");
-    let Some(role) = choice_object
-        .get_mut("message")
-        .and_then(serde_json::Value::as_object_mut)
-        .and_then(|message| message.remove("role"))
-    else {
-        return Err("ai_guardrails: cannot redact: message role is not a string".into());
-    };
-    Ok(AllowlistedChoiceFields {
-        index,
-        finish_reason,
-        role,
-    })
-}
-
-/// Apply each replacement to `messages[index]`, requiring `expected_role`.
-fn apply_message_replacements(
-    messages: &mut [serde_json::Value],
-    replacements: Vec<MessageRedaction>,
-    expected_role: &str,
-) -> Result<(), FilterError> {
-    for replacement in replacements {
-        let Some(message) = messages.get_mut(replacement.index) else {
-            return Err(format!(
-                "ai_guardrails: cannot redact: message index {} is out of range",
-                replacement.index
-            )
-            .into());
-        };
-        if message.get("role").and_then(serde_json::Value::as_str) != Some(expected_role) {
-            return Err(format!(
-                "ai_guardrails: cannot redact: message {} is not a {expected_role} turn",
-                replacement.index
-            )
-            .into());
-        }
-        set_message_content(message, replacement.modified_text)?;
-    }
-    Ok(())
-}
-
-/// Parse a buffered JSON body, labeling errors as `kind` (`request` or `response`).
-fn parse_json_body(body: &Option<Bytes>, kind: &str) -> Result<serde_json::Value, FilterError> {
-    let Some(raw) = body.as_ref() else {
-        return Err(format!("ai_guardrails: cannot redact a missing {kind} body").into());
-    };
-    serde_json::from_slice(raw)
-        .map_err(|e| -> FilterError { format!("ai_guardrails: {kind} body is not valid JSON: {e}").into() })
-}
-
-/// Set a chat message's `content` field to `modified_text`.
-fn set_message_content(message: &mut serde_json::Value, modified_text: String) -> Result<(), FilterError> {
-    ensure_text_content(message)?;
-    let Some(object) = message.as_object_mut() else {
-        return Err("ai_guardrails: message is not a JSON object".into());
-    };
-    object.insert("content".to_owned(), serde_json::Value::String(modified_text));
-    Ok(())
-}
-
-/// Reject message `content` that is present and neither a string nor null.
-fn ensure_text_content(message: &serde_json::Value) -> Result<(), FilterError> {
-    let Some(object) = message.as_object() else {
-        return Err("ai_guardrails: message is not a JSON object".into());
-    };
-    if object
-        .get("content")
-        .is_some_and(|content| !content.is_string() && !content.is_null())
-    {
-        return Err("ai_guardrails: cannot redact: message content is not a string".into());
-    }
-    Ok(())
 }
 
 /// Publish the guardrail verdict for routing and observability.
@@ -1076,7 +705,7 @@ fn enforce_block(body: &mut Option<Bytes>, reason: String, phase: GuardPhase, ve
         },
         GuardPhase::Response => {
             tracing::warn!(verdict, phase = phase_label, %reason, "ai_guardrails: verdict - replacing body");
-            replace_body_with_error(
+            replace_body_with_error_json(
                 body,
                 &format!("Response blocked by guardrails: {reason}"),
                 "guardrail_violation",
@@ -1084,245 +713,5 @@ fn enforce_block(body: &mut Option<Bytes>, reason: String, phase: GuardPhase, ve
             );
             FilterAction::Continue
         },
-    }
-}
-
-/// Replace the response body with an error JSON payload at its natural size.
-fn replace_body_with_error(body: &mut Option<Bytes>, message: &str, error_type: &str, code: &str) {
-    *body = Some(Bytes::from(error_document(message, error_type, code)));
-}
-
-/// OpenAI-style error JSON with `message`, `type`, and `code`.
-fn error_document(message: &str, error_type: &str, code: &str) -> String {
-    serde_json::json!({
-        "error": {
-            "message": message,
-            "type": error_type,
-            "code": code,
-        }
-    })
-    .to_string()
-}
-
-/// Remove stale `Content-Length` so core recomputes framing for the buffered body.
-///
-/// The length on the upstream response is not the length the client will see:
-/// compression, or a translator listed ahead of this filter, can drop it later.
-/// The body is fully buffered here, so core can reframe from the bytes this
-/// filter forwards.
-fn remove_stale_content_length(ctx: &mut HttpFilterContext<'_>) {
-    if let Some(response) = &mut ctx.response_header {
-        response.headers.remove(http::header::CONTENT_LENGTH);
-        ctx.response_headers_modified = true;
-    }
-}
-
-/// Request fields needed by response-only guardrails.
-#[derive(Deserialize)]
-struct StreamingRequest {
-    /// Whether the upstream should stream its response.
-    #[serde(default)]
-    stream: Option<serde_json::Value>,
-}
-
-/// Request fields needed by request-phase guardrails.
-#[derive(Deserialize)]
-struct GuardrailsRequest {
-    /// Whether the upstream should stream its response.
-    #[serde(default)]
-    stream: Option<serde_json::Value>,
-}
-
-/// Detect native structured output formats before any tool-result early return.
-fn requests_structured_output(body: &Bytes) -> bool {
-    serde_json::from_slice::<serde_json::Value>(body)
-        .ok()
-        .is_some_and(|json| {
-            ["/text/format/type", "/output_config/format/type", "/output_format/type"]
-                .iter()
-                .filter_map(|path| json.pointer(path).and_then(serde_json::Value::as_str))
-                .any(|kind| kind == "json_schema" || kind == "json_object")
-        })
-}
-
-/// Whether the stream field requests a streamed response.
-fn stream_requested(stream: Option<&serde_json::Value>) -> bool {
-    stream.and_then(serde_json::Value::as_bool).unwrap_or(false)
-}
-
-/// Whether the request asks the upstream for a streamed response via
-/// `"stream": true`.
-///
-/// A malformed body returns an error, allowing the pipeline's failure mode
-/// to handle it consistently with request-phase parsing.
-fn requests_streaming(body: &Bytes) -> Result<bool, FilterError> {
-    let request: StreamingRequest = serde_json::from_slice(body).map_err(|error| request_body_parse_error(&error))?;
-
-    Ok(stream_requested(request.stream.as_ref()))
-}
-
-/// Parse request fields for request-phase guardrails in one pass.
-fn parse_request(body: &Bytes) -> Result<GuardrailsRequest, FilterError> {
-    serde_json::from_slice(body).map_err(|error| request_body_parse_error(&error))
-}
-
-/// Build a parse error without including request body content.
-fn request_body_parse_error(error: &serde_json::Error) -> FilterError {
-    format!(
-        "ai_guardrails: could not parse request body at line {} column {}",
-        error.line(),
-        error.column()
-    )
-    .into()
-}
-
-/// Whether the response is model output the response phase must screen: a 2xx
-/// answer to a request that carried a body.
-///
-/// Bodyless requests such as `GET /v1/models` cannot carry a prompt, and error
-/// statuses carry upstream diagnostics rather than a completion.
-fn response_is_model_output(ctx: &HttpFilterContext<'_>) -> bool {
-    let request_had_body = matches!(
-        ctx.get_filter_state::<ResponseScreening>(),
-        Some(ResponseScreening::Screen | ResponseScreening::ScreenStructured)
-    );
-    let success = ctx
-        .response_header
-        .as_ref()
-        .is_some_and(|response| response.status.is_success());
-    request_had_body && success
-}
-
-/// Whether the upstream response has a `text/event-stream` content type.
-fn is_event_stream(ctx: &HttpFilterContext<'_>) -> bool {
-    ctx.response_header
-        .as_ref()
-        .and_then(|r| r.headers.get("content-type"))
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|ct| {
-            ct.split(';')
-                .next()
-                .is_some_and(|media| media.trim().eq_ignore_ascii_case("text/event-stream"))
-        })
-}
-
-#[cfg(test)]
-#[expect(clippy::unwrap_used, reason = "tests")]
-mod streaming_tests {
-    use bytes::Bytes;
-
-    use super::{parse_request, requests_streaming, stream_requested};
-
-    #[test]
-    fn stream_true_is_detected() {
-        let body = Bytes::from_static(br#"{"model":"m","messages":[],"stream":true}"#);
-        assert!(
-            requests_streaming(&body).unwrap(),
-            "stream=true should request streaming"
-        );
-    }
-
-    #[test]
-    fn stream_false_is_not_streaming() {
-        let body = Bytes::from_static(br#"{"model":"m","messages":[],"stream":false}"#);
-        assert!(
-            !requests_streaming(&body).unwrap(),
-            "stream=false should not request streaming"
-        );
-    }
-
-    #[test]
-    fn absent_stream_is_not_streaming() {
-        let body = Bytes::from_static(br#"{"model":"m","messages":[]}"#);
-        assert!(
-            !requests_streaming(&body).unwrap(),
-            "an absent stream field should not request streaming"
-        );
-    }
-
-    #[test]
-    fn malformed_body_fails_closed() {
-        let body = Bytes::from_static(b"not json");
-        assert!(
-            requests_streaming(&body).is_err(),
-            "malformed JSON should return an error"
-        );
-    }
-
-    #[test]
-    fn request_parse_errors_do_not_include_body_content() {
-        let body = Bytes::from_static(br#""unique-request-secret""#);
-
-        let streaming_error = requests_streaming(&body).unwrap_err();
-        let request_error = parse_request(&body).err().unwrap();
-        for error in [streaming_error, request_error] {
-            let error = error.to_string();
-            assert!(
-                error.contains("line 1 column"),
-                "error should include the parse location: {error}"
-            );
-            assert!(
-                !error.contains("unique-request-secret"),
-                "error must not include request body content: {error}"
-            );
-        }
-    }
-
-    #[test]
-    fn request_phase_parses_stream() {
-        let body = Bytes::from_static(br#"{"model":"m","stream":true}"#);
-        let request = parse_request(&body).unwrap();
-
-        assert!(
-            stream_requested(request.stream.as_ref()),
-            "stream=true should request streaming"
-        );
-    }
-}
-
-#[cfg(test)]
-mod depth_tests {
-    use std::time::{Duration, Instant};
-
-    use http::{HeaderMap, HeaderValue};
-
-    use super::{DEPTH_HEADER, effective_callout_deadline, resolve_subrequest_depth};
-
-    #[test]
-    fn depth_prefers_iteration_state_over_header() {
-        let mut headers = HeaderMap::new();
-        headers.insert(DEPTH_HEADER, HeaderValue::from_static("7"));
-        assert_eq!(resolve_subrequest_depth(Some(3), &headers), 3);
-    }
-
-    #[test]
-    fn depth_falls_back_to_framework_header() {
-        let mut headers = HeaderMap::new();
-        headers.insert(DEPTH_HEADER, HeaderValue::from_static("4"));
-        assert_eq!(resolve_subrequest_depth(None, &headers), 4);
-    }
-
-    #[test]
-    fn depth_defaults_to_zero_without_trusted_state() {
-        assert_eq!(resolve_subrequest_depth(None, &HeaderMap::new()), 0);
-    }
-
-    #[test]
-    fn callout_deadline_uses_provider_timeout_without_iteration() {
-        let now = Instant::now();
-        assert_eq!(
-            effective_callout_deadline(now, Duration::from_secs(5), None),
-            now + Duration::from_secs(5)
-        );
-    }
-
-    #[test]
-    fn callout_deadline_is_capped_by_iteration() {
-        let now = Instant::now();
-        let iteration_deadline = now + Duration::from_secs(2);
-        assert_eq!(
-            effective_callout_deadline(now, Duration::from_secs(5), Some(iteration_deadline)),
-            iteration_deadline
-        );
     }
 }
