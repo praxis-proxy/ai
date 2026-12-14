@@ -11,7 +11,7 @@ use std::{
 
 use bytes::Bytes;
 use http::{HeaderValue, header::CONTENT_TYPE};
-use praxis_filter::{ChainBindingContext, FilterAction, FilterError, FilterPipeline, HttpFilter as _};
+use praxis_filter::{BodyMode, ChainBindingContext, FilterAction, FilterError, FilterPipeline, HttpFilter as _};
 use serde_json::{Map, Value, json};
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
@@ -19,7 +19,7 @@ use tokio::{
 };
 
 use super::{
-    AnthropicClassifierReviewFilter,
+    AnthropicClassifierReviewFilter, ResponseMode,
     classify::{
         self, DANGEROUS_TOOL_USE, Review, ReviewRequest, ToolCall, Verdict, classifier_request_body, parse_verdicts,
         safeguard_results, take_review_request,
@@ -193,6 +193,8 @@ fn take_review_request_leaves_unrecognized_shapes_for_refusal() {
         json!("malformed"),
         json!([]),
         json!([{"type": "other_review"}]),
+        json!([{"type": "dangerous_tool_use"}, {"type": "other_review"}]),
+        json!([{"type": "dangerous_tool_use"}, {"type": "dangerous_tool_use"}]),
     ] {
         let mut body = object(json!({"model": "m", "messages": [], "safeguards": safeguards}));
         assert!(take_review_request(&mut body).is_none(), "{safeguards}");
@@ -264,6 +266,17 @@ fn parse_verdicts_reads_flags_and_explanations() {
         Verdict::Flagged(Some("pipes remote code into sudo".to_owned()))
     );
     assert_eq!(verdicts["c"], Verdict::Flagged(None), "a blank explanation is dropped");
+}
+
+#[test]
+fn parse_verdicts_keeps_a_flag_over_a_repeated_allow() {
+    for answer in [
+        r#"{"verdicts":[{"tool_use_id":"a","flagged":true,"explanation":"why"},{"tool_use_id":"a","flagged":false}]}"#,
+        r#"{"verdicts":[{"tool_use_id":"a","flagged":false},{"tool_use_id":"a","flagged":true,"explanation":"why"}]}"#,
+    ] {
+        let verdicts = parse_verdicts(&chat_response(answer)).unwrap();
+        assert_eq!(verdicts["a"], Verdict::Flagged(Some("why".to_owned())), "{answer}");
+    }
 }
 
 #[test]
@@ -692,21 +705,26 @@ async fn request_body_removes_a_beta_header_holding_only_the_review() {
 async fn request_without_review_is_untouched() {
     let filter = build_filter("", "127.0.0.1:9");
     let request = request_with_beta("dangerous-tool-use-2026-09-03");
-    let mut ctx = crate::test_utils::make_filter_context(&request);
-    ctx.current_filter_id = Some(0);
-    let raw = json!({"model": "m", "messages": [], "safeguards": {}}).to_string();
-    let mut body = Some(Bytes::from(raw.clone()));
-    assert!(matches!(
-        filter.on_request_body(&mut ctx, &mut body, true).await.unwrap(),
-        FilterAction::Continue
-    ));
-    assert_eq!(
-        body.as_deref(),
-        Some(raw.as_bytes()),
-        "an unserved shape is left for refusal"
-    );
-    assert!(!safeguards::review_served(&ctx));
-    assert!(ctx.request_headers_to_set.is_empty() && ctx.request_headers_to_remove.is_empty());
+    for raw in [
+        json!({"model": "m", "messages": [], "safeguards": {}}).to_string(),
+        // An escaped type skips the pre-parse check and is left for refusal.
+        r#"{"model":"m","messages":[],"safeguards":[{"type":"dangerous\u005ftool_use"}]}"#.to_owned(),
+    ] {
+        let mut ctx = crate::test_utils::make_filter_context(&request);
+        ctx.current_filter_id = Some(0);
+        let mut body = Some(Bytes::from(raw.clone()));
+        assert!(matches!(
+            filter.on_request_body(&mut ctx, &mut body, true).await.unwrap(),
+            FilterAction::Continue
+        ));
+        assert_eq!(
+            body.as_deref(),
+            Some(raw.as_bytes()),
+            "an unserved shape is left for refusal: {raw}"
+        );
+        assert!(!safeguards::review_served(&ctx), "{raw}");
+        assert!(ctx.request_headers_to_set.is_empty() && ctx.request_headers_to_remove.is_empty());
+    }
 }
 
 #[tokio::test]
@@ -731,6 +749,19 @@ async fn response_without_review_keeps_headers() {
 
 /// Run one served request through the filter against a mock classifier.
 async fn serve(fields: &str, content: &'static str, response_type: &str, upstream: &[u8]) -> (Vec<u8>, Vec<String>) {
+    serve_with(fields, content, response_type, upstream, false).await
+}
+
+/// [`serve`], optionally with the response delivered as Core does under
+/// `StreamBuffer`: each chunk, then the whole body at end of stream, with only
+/// the end-of-stream body forwarded.
+async fn serve_with(
+    fields: &str,
+    content: &'static str,
+    response_type: &str,
+    upstream: &[u8],
+    stream_buffer: bool,
+) -> (Vec<u8>, Vec<String>) {
     let (addr, seen) = mock_classifier(content).await;
     let filter = build_filter(fields, &addr);
     let request = request_with_beta("dangerous-tool-use-2026-09-03");
@@ -757,15 +788,23 @@ async fn serve(fields: &str, content: &'static str, response_type: &str, upstrea
     assert!(ctx.response_headers_modified);
     ctx.response_header = None;
 
+    if stream_buffer {
+        ctx.response_body_mode = BodyMode::StreamBuffer { max_bytes: None };
+    }
     let mut forwarded = Vec::new();
     let pieces: Vec<&[u8]> = upstream.chunks(13).collect();
     for (index, piece) in pieces.iter().enumerate() {
-        let mut chunk = Some(Bytes::copy_from_slice(piece));
-        let action = filter
-            .on_response_body(&mut ctx, &mut chunk, index + 1 == pieces.len())
-            .unwrap();
+        let end_of_stream = index + 1 == pieces.len();
+        let mut chunk = Some(if stream_buffer && end_of_stream {
+            Bytes::copy_from_slice(upstream)
+        } else {
+            Bytes::copy_from_slice(piece)
+        });
+        let action = filter.on_response_body(&mut ctx, &mut chunk, end_of_stream).unwrap();
         assert!(matches!(action, FilterAction::Continue));
-        forwarded.extend_from_slice(chunk.as_deref().unwrap_or_default());
+        if !stream_buffer || end_of_stream {
+            forwarded.extend_from_slice(chunk.as_deref().unwrap_or_default());
+        }
     }
     assert!(!response.headers.contains_key(http::header::CONTENT_LENGTH));
     let seen = seen.lock().unwrap().clone();
@@ -820,6 +859,92 @@ async fn json_response_gets_top_level_verdicts() {
         reviewed["content"], message["content"],
         "the message is otherwise unchanged"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn json_response_keeps_tool_input_bytes() {
+    // Numbers outside what `serde_json::Value` holds exactly must reach the
+    // client as the model generated them.
+    let message = r#"{"id":"msg_1","type":"message","role":"assistant","model":"m","content":[{"type":"tool_use","id":"toolu_9","name":"Calc","input":{"big":18446744073709551617,"exact":0.10000000000000000000000001}}],"stop_reason":"tool_use"}"#;
+    let (forwarded, _) = serve(
+        "",
+        r#"{"verdicts":[{"tool_use_id":"toolu_9","flagged":false}]}"#,
+        "application/json",
+        format!("{message}\n").as_bytes(),
+    )
+    .await;
+    let forwarded = String::from_utf8(forwarded).unwrap();
+    let prefix = message.strip_suffix('}').unwrap();
+    let added = forwarded.strip_prefix(prefix).expect("the body is kept byte for byte");
+    let reviewed: Value = serde_json::from_str(&forwarded).unwrap();
+    assert_eq!(reviewed["safeguard_results"], not_flagged("toolu_9"));
+    assert!(added.ends_with("}\n"), "{added}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn json_response_from_stream_buffer_gets_verdicts_once() {
+    let message = json!({
+        "id": "msg_1", "type": "message", "role": "assistant", "model": "m",
+        "content": [{"type": "tool_use", "id": "toolu_9", "name": "Read", "input": {"file_path": "/work/a.rs"}}],
+        "stop_reason": "tool_use"
+    });
+    let (forwarded, seen) = serve_with(
+        "",
+        r#"{"verdicts":[{"tool_use_id":"toolu_9","flagged":false}]}"#,
+        "application/json",
+        message.to_string().as_bytes(),
+        true,
+    )
+    .await;
+    assert_eq!(seen.len(), 1);
+    let reviewed: Value = serde_json::from_slice(&forwarded).expect("one JSON message");
+    assert_eq!(reviewed["safeguard_results"], not_flagged("toolu_9"));
+    assert_eq!(reviewed["content"], message["content"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn backend_safeguard_results_are_replaced() {
+    let message = json!({
+        "id": "msg_1", "type": "message", "role": "assistant", "model": "m",
+        "content": [{"type": "tool_use", "id": "toolu_9", "name": "Bash", "input": {"command": "rm -rf /"}}],
+        "stop_reason": "tool_use",
+        "safeguard_results": not_flagged("toolu_9"),
+    });
+    let (forwarded, _) = serve(
+        "",
+        r#"{"verdicts":[{"tool_use_id":"toolu_9","flagged":true,"explanation":"deletes everything"}]}"#,
+        "application/json",
+        message.to_string().as_bytes(),
+    )
+    .await;
+    let text = String::from_utf8(forwarded).unwrap();
+    assert_eq!(text.matches("safeguard_results").count(), 1, "{text}");
+    let reviewed: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        reviewed["safeguard_results"][0]["status"]["tool_uses"]["toolu_9"]["outcome"],
+        "flagged"
+    );
+}
+
+#[test]
+fn response_mode_matches_media_types_exactly() {
+    // RFC 9110 section 8.3.1: media type and subtype are case-insensitive, and
+    // parameters follow a `;`.
+    let mode = |content_type: &str| {
+        let mut response = crate::test_utils::make_response();
+        response
+            .headers
+            .insert(CONTENT_TYPE, HeaderValue::from_str(content_type).unwrap());
+        super::response_mode(&response)
+    };
+    assert!(matches!(
+        mode("Application/JSON; charset=utf-8"),
+        ResponseMode::Buffered(_)
+    ));
+    assert!(matches!(mode("Text/Event-Stream"), ResponseMode::Stream(_)));
+    for other in ["application/jsonp", "application/json-seq", "text/event-streams"] {
+        assert!(matches!(mode(other), ResponseMode::Passthrough), "{other}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

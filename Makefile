@@ -169,7 +169,7 @@ bench-model-to-header:
 test-unit-proxy:
 	cargo test -p praxis-ai-proxy $(_NOCAPTURE)
 	cargo test -p praxis-ai-proxy --features full,openai-all,store-postgres $(_NOCAPTURE)
-	cargo test -p praxis-ai-proxy --features full,openai-all,store-postgres,basic-auth-filter $(_NOCAPTURE)
+	cargo test -p praxis-ai-proxy --features full,openai-all,store-postgres,basic-auth-filter,anthropic-classifier-review-filter $(_NOCAPTURE)
 
 # Store backend feature-graph guard, split so CI can run check / clippy / test
 # as parallel jobs instead of serializing ~18 compiles in one runner. Running

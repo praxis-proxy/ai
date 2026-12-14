@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use super::{
     super::tool_stream::{SseParser, StreamError},
-    classify::ToolCall,
+    classify::{SAFEGUARD_RESULTS, ToolCall},
 };
 
 /// A `tool_use` block whose input is still streaming.
@@ -140,7 +140,7 @@ impl StreamReview {
             too_long: self.too_long,
         });
         if let Some(delta) = data.get_mut("delta").and_then(Value::as_object_mut) {
-            delta.insert("safeguard_results".to_owned(), results);
+            delta.insert(SAFEGUARD_RESULTS.to_owned(), results);
         }
         self.phase = Phase::Reviewed;
         self.release();

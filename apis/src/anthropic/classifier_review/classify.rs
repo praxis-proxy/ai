@@ -10,9 +10,12 @@
 //! "dangerous_tool_use", "status": ...}]`, where the status is `available`
 //! with one verdict per `tool_use` id, or `unsupported`.
 
-use std::{borrow::Cow, collections::HashMap};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, hash_map::Entry},
+};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::config::ReviewFailure;
@@ -23,6 +26,9 @@ use super::config::ReviewFailure;
 
 /// Safeguard entry type for the auto-mode tool-use review.
 pub(super) const DANGEROUS_TOOL_USE: &str = "dangerous_tool_use";
+
+/// Response field carrying the review verdicts.
+pub(super) const SAFEGUARD_RESULTS: &str = "safeguard_results";
 
 /// Most recent user-authored text segments given to the classifier.
 const MAX_USER_SEGMENTS: usize = 8;
@@ -75,22 +81,32 @@ pub(super) struct ReviewRequest {
 
 /// Move a served `safeguards` request out of `body`.
 ///
-/// Returns `None`, leaving the body unchanged, when the field is absent, null,
-/// or not a list holding a `dangerous_tool_use` entry, so filters that refuse
-/// the review still see it.
+/// Serves only a list whose single entry is `dangerous_tool_use`. Returns
+/// `None`, leaving the body unchanged, for any other value, including a list
+/// that also holds other entries: the filter cannot serve those, and removing
+/// the field would drop them without the refusal that names them.
 pub(super) fn take_review_request(body: &mut Map<String, Value>) -> Option<ReviewRequest> {
-    let index = body
+    let [entry] = body
         .get(super::super::safeguards::SAFEGUARDS_FIELD)?
         .as_array()?
-        .iter()
-        .position(|entry| entry.get("type").and_then(Value::as_str) == Some(DANGEROUS_TOOL_USE))?;
-    let Some(Value::Array(mut entries)) = body.remove(super::super::safeguards::SAFEGUARDS_FIELD) else {
+        .as_slice()
+    else {
         return None;
     };
-    let mut entry = entries.swap_remove(index);
-    let context = entry
-        .as_object_mut()
-        .and_then(|entry| entry.remove("classifier_context"))
+    if entry.get("type").and_then(Value::as_str) != Some(DANGEROUS_TOOL_USE) {
+        return None;
+    }
+    let Some(Value::Array(entries)) = body.remove(super::super::safeguards::SAFEGUARDS_FIELD) else {
+        return None;
+    };
+    let context = entries
+        .into_iter()
+        .next()
+        .and_then(|mut entry| {
+            entry
+                .as_object_mut()
+                .and_then(|entry| entry.remove("classifier_context"))
+        })
         .unwrap_or(Value::Null);
     Some(ReviewRequest {
         context,
@@ -188,6 +204,58 @@ pub(super) fn tool_calls_in_message(message: &Value) -> Vec<ToolCall<'_>> {
 // Classifier Exchange
 // -----------------------------------------------------------------------------
 
+/// Classifier input, sent as the user message's content.
+#[derive(Serialize)]
+struct ClassifierInput<'a> {
+    /// The client's `classifier_context`.
+    classifier_context: &'a Value,
+    /// Recent user-authored text, oldest first.
+    user_messages: &'a [String],
+    /// The calls to judge.
+    tool_calls: Vec<ToolCallInput<'a>>,
+}
+
+/// One call in [`ClassifierInput`].
+#[derive(Serialize)]
+struct ToolCallInput<'a> {
+    /// `tool_use` id the verdict must name.
+    tool_use_id: &'a str,
+    /// Tool name.
+    name: &'a str,
+    /// Tool input.
+    input: &'a Value,
+}
+
+/// Chat Completions request sent to the classifier.
+#[derive(Serialize)]
+struct ClassifierRequest<'a> {
+    /// Classifier model name.
+    model: &'a str,
+    /// System policy prompt, then the serialized [`ClassifierInput`].
+    messages: [ChatMessage<'a>; 2],
+    /// Deterministic sampling.
+    temperature: u8,
+    /// Asks for a JSON object answer.
+    response_format: ResponseFormat,
+}
+
+/// One Chat Completions message.
+#[derive(Serialize)]
+struct ChatMessage<'a> {
+    /// Message role.
+    role: &'static str,
+    /// Message text.
+    content: &'a str,
+}
+
+/// Chat Completions `response_format`.
+#[derive(Serialize)]
+struct ResponseFormat {
+    /// Format type.
+    #[serde(rename = "type")]
+    kind: &'static str,
+}
+
 /// Serialize the Chat Completions request for the classifier, or `None` when
 /// the prompt exceeds `max_input_bytes`.
 pub(super) fn classifier_request_body(
@@ -197,28 +265,42 @@ pub(super) fn classifier_request_body(
     calls: &[ToolCall<'_>],
     max_input_bytes: usize,
 ) -> Option<Vec<u8>> {
-    let tool_calls: Vec<Value> = calls
-        .iter()
-        .map(|call| json!({"tool_use_id": call.id, "name": call.name, "input": &*call.input}))
-        .collect();
-    let input = json!({
-        "classifier_context": review.context,
-        "user_messages": review.user_text,
-        "tool_calls": tool_calls,
-    })
-    .to_string();
+    let input = classifier_input(review, calls)?;
     if input.len() > max_input_bytes {
         return None;
     }
-    serde_json::to_vec(&json!({
-        "model": model,
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": input},
+    serde_json::to_vec(&ClassifierRequest {
+        model,
+        messages: [
+            ChatMessage {
+                role: "system",
+                content: system_prompt,
+            },
+            ChatMessage {
+                role: "user",
+                content: &input,
+            },
         ],
-        "temperature": 0,
-        "response_format": {"type": "json_object"},
-    }))
+        temperature: 0,
+        response_format: ResponseFormat { kind: "json_object" },
+    })
+    .ok()
+}
+
+/// Serialize the [`ClassifierInput`] the classifier judges.
+fn classifier_input(review: &ReviewRequest, calls: &[ToolCall<'_>]) -> Option<String> {
+    serde_json::to_string(&ClassifierInput {
+        classifier_context: &review.context,
+        user_messages: &review.user_text,
+        tool_calls: calls
+            .iter()
+            .map(|call| ToolCallInput {
+                tool_use_id: &call.id,
+                name: &call.name,
+                input: &call.input,
+            })
+            .collect(),
+    })
     .ok()
 }
 
@@ -250,7 +332,24 @@ struct VerdictEntry {
     explanation: Option<String>,
 }
 
+impl VerdictEntry {
+    /// The verdict, with a blank explanation dropped and a long one bounded.
+    fn verdict(&self) -> Verdict {
+        if !self.flagged {
+            return Verdict::NotFlagged;
+        }
+        Verdict::Flagged(
+            self.explanation
+                .as_deref()
+                .filter(|text| !text.trim().is_empty())
+                .map(|text| bounded(text, MAX_EXPLANATION_BYTES)),
+        )
+    }
+}
+
 /// Parse a Chat Completions response into verdicts keyed by `tool_use` id.
+///
+/// When the classifier judges one call more than once, a flagged verdict wins.
 ///
 /// # Errors
 ///
@@ -264,23 +363,21 @@ pub(super) fn parse_verdicts(body: &[u8]) -> Result<HashMap<String, Verdict>, &'
         .ok_or("response has no choices[0].message.content")?;
     let doc: VerdictsDoc =
         serde_json::from_str(content.trim()).map_err(|_not_verdicts| "content is not the verdict object")?;
-    Ok(doc
-        .verdicts
-        .into_iter()
-        .map(|entry| {
-            let verdict = if entry.flagged {
-                Verdict::Flagged(
-                    entry
-                        .explanation
-                        .filter(|text| !text.trim().is_empty())
-                        .map(|text| bounded(&text, MAX_EXPLANATION_BYTES)),
-                )
-            } else {
-                Verdict::NotFlagged
-            };
-            (entry.tool_use_id, verdict)
-        })
-        .collect())
+    let mut verdicts = HashMap::with_capacity(doc.verdicts.len());
+    for entry in doc.verdicts {
+        let verdict = entry.verdict();
+        match verdicts.entry(entry.tool_use_id) {
+            Entry::Vacant(slot) => {
+                slot.insert(verdict);
+            },
+            Entry::Occupied(mut slot) => {
+                if matches!(slot.get(), Verdict::NotFlagged) {
+                    slot.insert(verdict);
+                }
+            },
+        }
+    }
+    Ok(verdicts)
 }
 
 // -----------------------------------------------------------------------------

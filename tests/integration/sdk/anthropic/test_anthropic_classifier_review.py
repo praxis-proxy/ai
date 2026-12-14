@@ -176,7 +176,7 @@ def stack():
         .replace("127.0.0.1:8080", f"127.0.0.1:{proxy_port}")
         .replace("127.0.0.1:8000", f"127.0.0.1:{backend.server_address[1]}")
         .replace("127.0.0.1:8001", f"127.0.0.1:{classifier.server_address[1]}")
-    ) + "\ninsecure_options:\n  allow_private_endpoints: true\n  allow_private_upstreams: true\n"
+    )
     with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as handle:
         handle.write(config)
     proxy = subprocess.Popen([_find_binary(), "-c", handle.name], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)

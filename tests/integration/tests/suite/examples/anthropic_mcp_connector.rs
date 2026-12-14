@@ -1003,3 +1003,62 @@ fn safeguards_beta_is_refused_after_a_transition_to_a_non_anthropic_provider() {
         "the restored beta must not reach the non-Anthropic backend"
     );
 }
+
+#[cfg(feature = "anthropic-classifier-review-filter")]
+#[test]
+fn served_review_beta_does_not_reach_later_steps() {
+    let mcp = start_weather_mcp();
+    let anthropic = StatefulCapturingBackend::new(vec![(200, native_tool_round())]).start_with_shutdown();
+    let vllm = StatefulCapturingBackend::new(vec![(200, native_answer_round())]).start_with_shutdown();
+    // Each step restores the caller's `anthropic-beta` from the original
+    // request, which already carries the review filter's header changes. The
+    // final turn makes no tool call, so the classifier is never called.
+    let yaml = provider_transition_config(free_port(), anthropic.port(), vllm.port(), &mcp)
+        .replacen(
+            "    filters:\n      - filter: anthropic_messages_request",
+            "    filters:\n      - filter: anthropic_classifier_review\n        cluster: classifier\n        \
+             model: guard\n      - filter: anthropic_messages_request",
+            1,
+        )
+        .replacen(
+            "filter_chains:\n",
+            &format!(
+                "clusters:\n  - name: classifier\n    endpoints: [\"127.0.0.1:{}\"]\nfilter_chains:\n",
+                free_port()
+            ),
+            1,
+        );
+    let proxy = start_proxy(&praxis_core::config::Config::from_yaml(&yaml).expect("parse transition config"));
+    let mut body: Value = serde_json::from_str(&connector_request(NATIVE_MODEL, &mcp)).expect("request JSON");
+    body["safeguards"] = json!([{"type": "dangerous_tool_use", "classifier_context": {"v": 1}}]);
+
+    let raw = http_send(
+        proxy.addr(),
+        &json_post_with_header(
+            "/v1/messages",
+            &body.to_string(),
+            "anthropic-beta: mcp-client-2025-11-20,dangerous-tool-use-2026-09-03",
+        ),
+    );
+
+    assert_eq!(parse_status(&raw), 200, "{raw}");
+    let message: Value = serde_json::from_str(&parse_body(&raw)).expect("message JSON");
+    assert_eq!(
+        message["safeguard_results"],
+        json!([{"type": "dangerous_tool_use", "status": {"type": "available", "tool_uses": {}}}]),
+        "Praxis serves the review for the final turn"
+    );
+    let steps: Vec<_> = anthropic.requests().into_iter().chain(vllm.requests()).collect();
+    assert_eq!(steps.len(), 2, "both steps reach their backends");
+    for request in steps {
+        assert!(
+            !request.headers.to_ascii_lowercase().contains("dangerous-tool-use-"),
+            "no step may receive the served review's beta value: {}",
+            request.headers
+        );
+        assert!(
+            !request.body.contains("\"safeguards\""),
+            "no step may receive the field"
+        );
+    }
+}

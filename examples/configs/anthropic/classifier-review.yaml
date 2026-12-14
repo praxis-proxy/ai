@@ -64,3 +64,6 @@ filter_chains:
 
       # Still refuses the MCP connector for vLLM; the served review passes.
       - filter: anthropic_messages_protocol
+
+insecure_options:
+  allow_private_endpoints: true # example proxies to local backends

@@ -10,8 +10,8 @@
 use std::collections::HashMap;
 
 use praxis_test_utils::{
-    StatefulCapturingBackend, StatefulCapturingGuard, example_config_path, free_port, http_send, json_post_with_header,
-    parse_body, parse_status, patch_yaml, start_proxy,
+    StatefulCapturingBackend, StatefulCapturingGuard, free_port, http_send, json_post_with_header, load_example_config,
+    parse_body, parse_status, start_proxy,
 };
 use serde_json::{Value, json};
 
@@ -25,14 +25,11 @@ const TOOL_USE_ID: &str = "toolu_review_1";
 
 /// Load the example with local ports.
 fn load_config(proxy_port: u16, backend_port: u16, classifier_port: u16) -> praxis_core::config::Config {
-    let yaml = std::fs::read_to_string(example_config_path(EXAMPLE)).expect("read classifier-review example");
-    let yaml = patch_yaml(
-        &yaml,
+    load_example_config(
+        EXAMPLE,
         proxy_port,
-        &HashMap::from([("127.0.0.1:8000", backend_port), ("127.0.0.1:8001", classifier_port)]),
-    );
-    let yaml = format!("{yaml}\ninsecure_options:\n  allow_private_endpoints: true\n  allow_private_upstreams: true\n");
-    praxis_core::config::Config::from_yaml(&yaml).expect("parse classifier-review example")
+        HashMap::from([("127.0.0.1:8000", backend_port), ("127.0.0.1:8001", classifier_port)]),
+    )
 }
 
 /// A Claude Code auto-mode request asking for the review.

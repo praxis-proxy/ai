@@ -84,9 +84,10 @@ enum ResponseMode {
 /// Serves Claude Code's server-side auto-mode classifier review for Anthropic
 /// Messages backends that cannot perform it.
 ///
-/// When a request carries a `safeguards` list with a `dangerous_tool_use`
+/// When a request's `safeguards` list holds a single `dangerous_tool_use`
 /// entry, the filter removes the field and the `dangerous-tool-use-*`
-/// `anthropic-beta` value before the request is forwarded. When the response
+/// `anthropic-beta` value before the request is forwarded. Any other
+/// `safeguards` value stays on the request, where the refusals apply. When the response
 /// completes, it sends the response's `tool_use` calls, the client's
 /// `classifier_context`, and recent user-authored text to the classifier model
 /// on `cluster`, and adds `safeguard_results` with one verdict per call: in the
@@ -103,12 +104,16 @@ enum ResponseMode {
 /// the client the review does not run for this session, and
 /// `on_failure: unavailable` refuses only the calls of that response. Calls the
 /// classifier leaves out are refused as `unavailable`, and calls whose prompt
-/// exceeds `max_classifier_input_bytes` as `input_too_long`. A streaming
-/// response ends with an Anthropic `error` event when it is malformed or an
-/// event exceeds `max_body_bytes`.
+/// exceeds `max_classifier_input_bytes` as `input_too_long`. A call the
+/// classifier judges more than once is flagged if any verdict flags it. A
+/// streaming response ends with an Anthropic `error` event when it is
+/// malformed or an event exceeds `max_body_bytes`.
 ///
 /// The classifier call runs when the response's stop reason arrives, so it
-/// adds its latency before the client sees the end of the turn.
+/// adds its latency before the client sees the end of the turn. It holds a
+/// worker thread while it runs, so the filter requires
+/// `runtime.work_stealing: true`; Praxis AI rejects the configuration at
+/// startup and reload otherwise.
 ///
 /// # YAML
 ///
@@ -278,7 +283,7 @@ impl AnthropicClassifierReviewFilter {
 
     /// Review a buffered JSON message and add `safeguard_results`.
     fn review_message(&self, runtime: &SubrequestRuntime, request: &ReviewRequest, bytes: &[u8]) -> Option<Bytes> {
-        let mut message: Value = serde_json::from_slice(bytes).ok()?;
+        let message: Value = serde_json::from_slice(bytes).ok()?;
         if message.get("type").and_then(Value::as_str) != Some("message") {
             return None;
         }
@@ -286,8 +291,40 @@ impl AnthropicClassifierReviewFilter {
             let calls = classify::tool_calls_in_message(&message);
             self.review_blocking(runtime, request, &calls, false)
         };
-        message.as_object_mut()?.insert("safeguard_results".to_owned(), results);
+        if message.get(classify::SAFEGUARD_RESULTS).is_none() {
+            return append_safeguard_results(bytes, &results).map(Bytes::from);
+        }
+        // The backend never received the review, so its field is replaced.
+        let mut message = message;
+        message
+            .as_object_mut()?
+            .insert(classify::SAFEGUARD_RESULTS.to_owned(), results);
         serde_json::to_vec(&message).ok().map(Bytes::from)
+    }
+
+    /// Handle one chunk of a JSON response that Core buffers.
+    ///
+    /// A filter that selected `StreamBuffer` (the Chat Completions translator,
+    /// for a JSON response) has Core accumulate the body and pass all of it to
+    /// this hook at end of stream; earlier chunks are not forwarded.
+    fn on_core_buffered_chunk(
+        &self,
+        ctx: &HttpFilterContext<'_>,
+        state: &mut ReviewState,
+        body: &mut Option<Bytes>,
+        end_of_stream: bool,
+    ) {
+        if !end_of_stream {
+            return;
+        }
+        let runtime = SubrequestRuntime::from_context(ctx);
+        if let Some(reviewed) = body
+            .as_deref()
+            .and_then(|bytes| self.review_message(&runtime, &state.request, bytes))
+        {
+            *body = Some(reviewed);
+        }
+        state.mode = ResponseMode::Passthrough;
     }
 
     /// Handle one chunk of a buffered JSON response.
@@ -384,7 +421,7 @@ impl HttpFilter for AnthropicClassifierReviewFilter {
         if !end_of_stream {
             return Ok(FilterAction::Continue);
         }
-        let Some(bytes) = body.as_deref() else {
+        let Some(bytes) = body.as_deref().filter(|bytes| contains_review_marker(bytes)) else {
             return Ok(FilterAction::Continue);
         };
         let Ok(Value::Object(mut object)) = serde_json::from_slice::<Value>(bytes) else {
@@ -460,6 +497,9 @@ impl HttpFilter for AnthropicClassifierReviewFilter {
                     debug!("stream ended without a stop reason; no safeguard_results attached");
                 }
             },
+            ResponseMode::Buffered(_) if matches!(ctx.response_body_mode, BodyMode::StreamBuffer { .. }) => {
+                self.on_core_buffered_chunk(ctx, &mut state, body, end_of_stream);
+            },
             ResponseMode::Buffered(_) => self.on_buffered_chunk(ctx, &mut state, body, end_of_stream),
             ResponseMode::Pending | ResponseMode::Passthrough => {},
         }
@@ -484,13 +524,34 @@ fn response_mode(response: &praxis_filter::Response) -> ResponseMode {
         .get(CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default();
-    if content_type.starts_with("text/event-stream") {
+    if crate::is_event_stream_content_type(content_type) {
         ResponseMode::Stream(Box::default())
-    } else if content_type.starts_with("application/json") {
+    } else if crate::is_json_content_type(content_type) {
         ResponseMode::Buffered(Vec::new())
     } else {
         ResponseMode::Passthrough
     }
+}
+
+/// Add `"safeguard_results": results` to a JSON object's bytes.
+///
+/// The rest of the body is kept byte for byte, so tool inputs reach the client
+/// as the model generated them, including numbers `serde_json` cannot hold
+/// exactly. Returns `None` when `bytes` does not end with an object.
+fn append_safeguard_results(bytes: &[u8], results: &Value) -> Option<Vec<u8>> {
+    let close = bytes.iter().rposition(|byte| !byte.is_ascii_whitespace())?;
+    let (head, tail) = bytes.split_at(close);
+    if tail.first() != Some(&b'}') {
+        return None;
+    }
+    let mut output = Vec::with_capacity(bytes.len().saturating_add(256));
+    output.extend_from_slice(head);
+    output.extend_from_slice(b",\"");
+    output.extend_from_slice(classify::SAFEGUARD_RESULTS.as_bytes());
+    output.extend_from_slice(b"\":");
+    serde_json::to_writer(&mut output, results).ok()?;
+    output.extend_from_slice(tail);
+    Some(output)
 }
 
 /// Drop `dangerous-tool-use-*` tokens from the caller's `anthropic-beta`
@@ -520,6 +581,14 @@ fn strip_review_beta(ctx: &mut HttpFilterContext<'_>) {
     } else if let Ok(value) = HeaderValue::from_str(&kept.join(",")) {
         ctx.request_headers_to_set.push((ANTHROPIC_BETA_HEADER, value));
     }
+}
+
+/// Whether the body may carry a `dangerous_tool_use` review, checked before
+/// parsing so other requests are not parsed twice. A body that spells the
+/// type with JSON escapes is not served, and the refusals still apply to it.
+fn contains_review_marker(bytes: &[u8]) -> bool {
+    const MARKER: &[u8] = classify::DANGEROUS_TOOL_USE.as_bytes();
+    bytes.windows(MARKER.len()).any(|window| window == MARKER)
 }
 
 /// Log the review outcome as counts only.

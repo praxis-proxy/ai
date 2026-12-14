@@ -7,13 +7,13 @@ Serves Claude Code's server-side auto-mode classifier review for Anthropic Messa
 
 ## Configuration Notes
 
-When a request carries a `safeguards` list with a `dangerous_tool_use` entry, the filter removes the field and the `dangerous-tool-use-*` `anthropic-beta` value before the request is forwarded. When the response completes, it sends the response's `tool_use` calls, the client's `classifier_context`, and recent user-authored text to the classifier model on `cluster`, and adds `safeguard_results` with one verdict per call: in the final `message_delta` of a stream, or at the top level of a JSON message. A response without tool calls gets an empty verdict set and no callout.
+When a request's `safeguards` list holds a single `dangerous_tool_use` entry, the filter removes the field and the `dangerous-tool-use-*` `anthropic-beta` value before the request is forwarded. Any other `safeguards` value stays on the request, where the refusals apply. When the response completes, it sends the response's `tool_use` calls, the client's `classifier_context`, and recent user-authored text to the classifier model on `cluster`, and adds `safeguard_results` with one verdict per call: in the final `message_delta` of a stream, or at the top level of a JSON message. A response without tool calls gets an empty verdict set and no callout.
 
 Place it before `anthropic_messages_protocol` and any translation filter, so it sees the request before translation and the response after translation back to Anthropic Messages. `anthropic_messages_protocol` and `anthropic_messages_to_chat_completions` stop refusing the review once this filter serves it.
 
-When the classifier gives no usable answer, `on_failure: unsupported` tells the client the review does not run for this session, and `on_failure: unavailable` refuses only the calls of that response. Calls the classifier leaves out are refused as `unavailable`, and calls whose prompt exceeds `max_classifier_input_bytes` as `input_too_long`. A streaming response ends with an Anthropic `error` event when it is malformed or an event exceeds `max_body_bytes`.
+When the classifier gives no usable answer, `on_failure: unsupported` tells the client the review does not run for this session, and `on_failure: unavailable` refuses only the calls of that response. Calls the classifier leaves out are refused as `unavailable`, and calls whose prompt exceeds `max_classifier_input_bytes` as `input_too_long`. A call the classifier judges more than once is flagged if any verdict flags it. A streaming response ends with an Anthropic `error` event when it is malformed or an event exceeds `max_body_bytes`.
 
-The classifier call runs when the response's stop reason arrives, so it adds its latency before the client sees the end of the turn.
+The classifier call runs when the response's stop reason arrives, so it adds its latency before the client sees the end of the turn. It holds a worker thread while it runs, so the filter requires `runtime.work_stealing: true`; Praxis AI rejects the configuration at startup and reload otherwise.
 
 ## Configuration
 
