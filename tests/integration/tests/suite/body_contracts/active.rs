@@ -51,6 +51,7 @@ fn request(input: &str, tools: &str) -> String {
 /// Classify and mutate a complete Responses request before native forwarding.
 /// `openai_mcp_connector` accepting request-named servers, whose calls run an
 /// `outbound_chain` holding `policy`.
+#[cfg(feature = "openai-mcp-tools")]
 fn request_named_mcp_connector() -> String {
     praxis_test_utils::resolve_example_config_paths(
         "- filter: openai_mcp_connector\n  require_connector: false\n  outbound_chain:\n    name: mcp-egress\n    filters:\n      - filter: policy\n        config_path: examples/configs/openai/responses/mcp-egress.ppe.yaml\n        body_access: read_only",
