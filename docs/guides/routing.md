@@ -53,6 +53,53 @@ load balancer owns endpoint health checks and retries. `fallback_upstream`
 only handles unmatched requests; it does not retry a failed mapped inference on
 another provider. See the [filter contract](../filters/routing/model_to_provider.md).
 
+## Authorize models before routing
+
+The [model authorization example](../../examples/configs/policy-model-authorization.yaml)
+puts the core `policy` filter (Praxis Policy Engine) before
+`model_to_provider`. Its [policy document](../../examples/configs/policy-model-authorization.ppe.yaml)
+allows `gpt-4o-mini` on the Chat Completions and Responses paths and
+`claude-sonnet-4-5` on the Messages paths, and denies every other model with
+HTTP 403. Requests use the same placeholder backends as the static alias.
+
+```console
+./target/debug/praxis-ai --validate -c examples/configs/policy-model-authorization.yaml
+./target/debug/praxis-ai -c examples/configs/policy-model-authorization.yaml
+```
+
+In another shell, request a model the policy does not list:
+
+```console
+curl -i http://127.0.0.1:8080/v1/messages \
+  -H 'content-type: application/json' \
+  -H 'anthropic-version: 2023-06-01' \
+  -d '{"model":"claude-opus-4-1","max_tokens":64,"messages":[{"role":"user","content":"Hello"}]}'
+```
+
+The response is `403` with `X-Policy-Violation: model_not_allowed`, and no
+backend receives the request. The denial body is an Anthropic error envelope
+whose `error` object also carries OpenAI's `code` and `param`, so the OpenAI
+and Anthropic SDKs both raise their permission-denied error. A missing or
+repeated `model` is refused before any route runs.
+
+Keep this order:
+
+- `policy` runs first and authorizes the model the client sent. A client that
+  names a provider target model, such as `claude-sonnet-4-5-20250929`, is
+  checked against the same list. Filters that change which model the client
+  asked for belong before `policy`; filters that rewrite the body for a
+  provider belong after it.
+- `policy` decides before any byte goes upstream, so a denied streaming
+  request receives a JSON 403, not an event stream.
+- Keep `policy` unconditional. The server refuses a security filter with
+  request conditions, so scope models to paths in the policy document with
+  `http.path` rules instead.
+- Allow each model only on the paths `model_to_provider` maps it on.
+  Otherwise an admitted request has no cluster.
+
+`llm:` route syntax, identity, and role-based rules are in the
+[core `policy` reference](https://github.com/praxis-proxy/praxis/blob/main/docs/filters/http/security/policy.md).
+
 ## Dynamic selection, failover, and affinity
 
 For a changing provider catalog, start from the
@@ -96,5 +143,5 @@ and temporary configurations, and unset any provider keys in the proxy shell.
 - [`credential_inject`](../filters/providers/credential_inject.md)
 - [`provider_route`](../filters/routing/provider_route.md)
 
-Core filters such as `router`, `headers`, `credential_injection`, and
+Core filters such as `router`, `headers`, `credential_injection`, `policy`, and
 `load_balancer` are documented in the [Praxis core filter reference](https://github.com/praxis-proxy/praxis/blob/main/docs/filters/reference.md).

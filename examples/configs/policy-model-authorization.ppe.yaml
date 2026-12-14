@@ -1,0 +1,32 @@
+# PPE model allowlist used by examples/configs/policy-model-authorization.yaml.
+#
+# `llm:` routes match the request's top-level `model` as the client sent it.
+# Each allowed model is limited to its protocol's paths. Missing, unlisted, and
+# ambiguous models fail closed.
+#
+# Every denial uses one body: the Anthropic error envelope with the OpenAI
+# `param` and `code` fields added to `error`, so both SDKs raise their
+# permission-denied error from the same response.
+
+routes:
+  - llm: gpt-4o-mini
+    authorization:
+      pre_invocation:
+        - "http.path != '/v1/chat/completions' & http.path != '/v1/responses': deny('model is not permitted on this path', 'model_not_allowed')"
+    response: &denied
+      status: 403
+      headers:
+        Content-Type: application/json
+      body: '{"type":"error","error":{"type":"permission_error","message":"The requested model is not available on this API. Choose a permitted model, or ask your administrator to grant access to it.","param":"model","code":"model_not_allowed"}}'
+
+  - llm: claude-sonnet-4-5
+    authorization:
+      pre_invocation:
+        - "http.path != '/v1/messages' & http.path != '/v1/messages/count_tokens': deny('model is not permitted on this path', 'model_not_allowed')"
+    response: *denied
+
+  - llm: "*"
+    authorization:
+      pre_invocation:
+        - "deny('model is not permitted', 'model_not_allowed')"
+    response: *denied

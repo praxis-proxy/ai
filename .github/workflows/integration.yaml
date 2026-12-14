@@ -460,7 +460,8 @@ jobs:
         run: uv run tests/integration/sdk/test_model_catalog.py -s
 
   # ----------------------------------------------------------------------------
-  # Decisions pass-through and Models classification (local SDK backends)
+  # Decisions pass-through, Models classification, and PPE model authorization
+  # (local SDK backends)
   # ----------------------------------------------------------------------------
 
   decisions-sdk:
@@ -489,6 +490,7 @@ jobs:
           cache-dependency-glob: |
             tests/integration/sdk/openai/test_openai_decisions.py
             tests/integration/sdk/test_model_operations.py
+            tests/integration/sdk/test_policy_model_authorization.py
 
       - name: Build Praxis
         run: cargo build -p praxis-ai-proxy
@@ -498,6 +500,9 @@ jobs:
 
       - name: Run model operation classification through both SDKs
         run: uv run tests/integration/sdk/test_model_operations.py -s
+
+      - name: Run PPE model authorization through both SDKs
+        run: uv run tests/integration/sdk/test_policy_model_authorization.py -s
 
   # ----------------------------------------------------------------------------
   # Responses/agentic feature-boundary checks
