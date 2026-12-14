@@ -457,8 +457,6 @@ pub(crate) mod tests {
         thread::JoinHandle,
     };
 
-    use http::HeaderValue;
-
     use super::*;
     #[cfg(feature = "openai-file-resolve-filter")]
     use crate::{
@@ -845,10 +843,10 @@ pub(crate) mod tests {
         let mut parent_request = make_request(http::Method::POST, "/v1/responses");
         parent_request
             .headers
-            .insert("x-request-id", HeaderValue::from_static("request-parent"));
+            .insert("x-request-id", http::HeaderValue::from_static("request-parent"));
         parent_request.headers.insert(
             "traceparent",
-            HeaderValue::from_static("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"),
+            http::HeaderValue::from_static("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"),
         );
         let mut parent_context = make_filter_context(&parent_request);
         let trace_filter = praxis_filter::builtins::TraceContextFilter::from_config(
