@@ -129,8 +129,9 @@ percent-encoding = { workspace = true }
 praxis-ai-apis = { workspace = true, features = ["mcp-client"] }
 praxis-core = { workspace = true }
 # chain-binding: ChainBindingContext for register.rs outbound-chain wiring.
-# Off-by-default experimental feature in praxis 0.7.0 (no extra dependencies).
-praxis-filter = { workspace = true, features = ["chain-binding"] }
+# upstream-binding: the routers bind the upstream with their decision.
+# Off-by-default experimental features in praxis (no extra dependencies).
+praxis-filter = { workspace = true, features = ["chain-binding", "upstream-binding"] }
 ppe = { workspace = true, optional = true }
 praxis-tls = { workspace = true }
 redis = { workspace = true, optional = true }

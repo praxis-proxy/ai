@@ -98,3 +98,5 @@ mod pi_vllm;
 mod prompt_enrich;
 #[cfg(feature = "openai-responses")]
 mod responses_routing;
+#[cfg(feature = "policy-engine")]
+mod route_decision;

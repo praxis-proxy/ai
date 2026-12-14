@@ -12,14 +12,17 @@
 //! `peer_identity_trust`; this filter removes them before the backend hop.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     sync::Arc,
 };
 
 use async_trait::async_trait;
 use http::{HeaderName, HeaderValue, header::AUTHORIZATION};
 use praxis_ai_apis::RecordAiMetadata as _;
-use praxis_filter::{FilterAction, FilterError, HttpFilter, HttpFilterContext, Rejection, parse_filter_config};
+use praxis_filter::{
+    FilterAction, FilterError, HttpFilter, HttpFilterContext, Rejection, RouteDecision, RouteDecisionPublisher,
+    parse_filter_config,
+};
 use serde::Deserialize;
 
 use super::{
@@ -95,6 +98,8 @@ struct ProviderRoute {
     cluster: Arc<str>,
     /// Optional credential reference for `credential_inject`.
     credential: Option<CandidateCredential>,
+    /// The decision published when this route matches.
+    decision: RouteDecision,
     /// Accepted model name.
     model: Arc<str>,
     /// Accepted request paths.
@@ -121,7 +126,13 @@ struct ProviderRoute {
 /// modes, a provider chain that does not begin with `peer_identity_trust`,
 /// conditional/fail-open boundary filters, and branch-conditional provider
 /// consumers.
+///
+/// A matching request publishes a route decision with the backend cluster,
+/// the candidate and the credential it needs. Every route's `cluster` must be
+/// served by the downstream `load_balancer`.
 pub struct ProviderRouteFilter {
+    /// The routes' backend clusters, reported to pipeline validation.
+    clusters: Vec<String>,
     /// Emit provider gateway and selected-backend attribution on responses.
     emit_demo_attribution: bool,
     /// Header name containing the requested model.
@@ -130,6 +141,8 @@ pub struct ProviderRouteFilter {
     provider_id: Arc<str>,
     /// Prevalidated provider attribution header.
     provider_id_header: HeaderValue,
+    /// Publishes the matched route's decision.
+    publisher: RouteDecisionPublisher,
     /// Candidate-to-route map.
     routes: HashMap<Arc<str>, ProviderRoute>,
 }
@@ -153,12 +166,15 @@ impl ProviderRouteFilter {
             return Err(format!("provider_route: routes must contain 1-{MAX_PROVIDER_ROUTES} entries").into());
         }
         let model_header = descriptor::validate_model_header(&cfg.model_header)?;
+        let clusters: BTreeSet<String> = cfg.routes.iter().map(|route| route.cluster.clone()).collect();
         let routes = build_routes(cfg.routes, cfg.emit_demo_attribution)?;
         Ok(Box::new(Self {
+            clusters: clusters.into_iter().collect(),
             emit_demo_attribution: cfg.emit_demo_attribution,
             model_header,
             provider_id: Arc::from(cfg.provider_id.as_str()),
             provider_id_header,
+            publisher: RouteDecisionPublisher::new(),
             routes,
         }))
     }
@@ -176,9 +192,13 @@ fn build_routes(
             validate_attribution_cluster(&route.cluster)?;
         }
         let candidate_id: Arc<str> = Arc::from(route.candidate_id.as_str());
+        let requirement = descriptor::credential_requirement("provider_route: route", route.credential.as_ref())?;
+        let decision = RouteDecision::new("provider_route", &route.cluster, &candidate_id, requirement)
+            .map_err(|error| FilterError::from(format!("provider_route: {error}")))?;
         let provider_route = ProviderRoute {
             cluster: Arc::from(route.cluster.as_str()),
             credential: route.credential,
+            decision,
             model: Arc::from(route.model.as_str()),
             paths: route.paths.into_iter().map(Arc::from).collect(),
         };
@@ -205,8 +225,16 @@ impl HttpFilter for ProviderRouteFilter {
         "provider_route"
     }
 
+    fn route_decision_publisher(&self) -> Option<&RouteDecisionPublisher> {
+        Some(&self.publisher)
+    }
+
     fn selects_cluster(&self) -> bool {
         true
+    }
+
+    fn selected_clusters(&self) -> Vec<String> {
+        self.clusters.clone()
     }
 
     #[expect(
@@ -236,7 +264,11 @@ impl HttpFilter for ProviderRouteFilter {
             return Ok(FilterAction::Reject(Rejection::status(404)));
         }
 
-        ctx.cluster = Some(Arc::clone(&route.cluster));
+        let mut decision = route.decision.clone();
+        if let Some(revision) = &overlay_revision {
+            decision = decision.with_overlay_revision(revision)?;
+        }
+        self.publisher.publish(ctx, decision)?;
         ctx.record_ai_metadata(PROVIDER_ROUTE_CANDIDATE_ID, &candidate_id);
         ctx.record_ai_metadata(PROVIDER_ROUTE_CLUSTER, &*route.cluster);
         ctx.record_ai_metadata(PROVIDER_ROUTE_MODEL, &model);
@@ -383,14 +415,6 @@ fn validate_route(route: &ProviderRouteConfig) -> Result<(), FilterError> {
         }
         if !seen_paths.insert(path) {
             return Err("provider_route: duplicate path".into());
-        }
-    }
-    if let Some(credential) = &route.credential {
-        validate_value("credential.secretRef.name", &credential.secret_ref.name)?;
-        validate_value("credential.secretRef.namespace", &credential.secret_ref.namespace)?;
-        validate_value("credential.secretRef.key", &credential.secret_ref.key)?;
-        if !super::metadata::is_supported_strategy(&credential.strategy) {
-            return Err("provider_route: unsupported credential strategy".into());
         }
     }
     Ok(())
@@ -1072,8 +1096,61 @@ mod tests {
             .err()
             .expect("oauth2 credential must be rejected");
         assert!(
-            err.to_string().contains("unsupported credential strategy"),
+            err.to_string().contains("credential.strategy is unsupported"),
             "unsupported strategy must report the unsupported error: {err}"
+        );
+    }
+
+    #[test]
+    fn a_secret_name_kubernetes_refuses_is_rejected() {
+        let mut config = credential_provider_config();
+        config["routes"][0]["credential"]["secretRef"]["name"] = "OpenAI_Provider".into();
+        let error = ProviderRouteFilter::from_config(&config)
+            .err()
+            .expect("Kubernetes would refuse the name");
+        assert!(error.to_string().contains("credential.secretRef.name"), "{error}");
+    }
+
+    #[test]
+    fn every_backend_cluster_is_reported_once() {
+        let filter = ProviderRouteFilter::from_config(&two_route_config()).unwrap();
+        assert_eq!(filter.selected_clusters(), ["mock-backend", "other-backend"]);
+    }
+
+    #[tokio::test]
+    async fn the_published_decision_matches_the_legacy_keys() {
+        let filter = ProviderRouteFilter::from_config(&credential_provider_config()).unwrap();
+        let request = request_with_peer_context("/v1/chat/completions", "abc123", "req-1", "sim-model-v1");
+        let mut ctx = test_utils::make_filter_context(&request);
+
+        let _action = filter.on_request(&mut ctx).await.unwrap();
+
+        let decision = ctx.route_decision().expect("a decision").clone();
+        assert_eq!(decision.router(), "provider_route");
+        assert_eq!(Some(decision.cluster()), ctx.cluster.as_deref());
+        assert_eq!(
+            Some(decision.candidate()),
+            ctx.filter_metadata.get(PROVIDER_ROUTE_CANDIDATE_ID)
+        );
+        assert_eq!(
+            decision.overlay_revision(),
+            ctx.filter_metadata.get(PROVIDER_ROUTE_OVERLAY_REVISION)
+        );
+        test_utils::assert_decision_matches_legacy_credential(&ctx);
+    }
+
+    #[tokio::test]
+    async fn a_route_without_a_credential_publishes_that_none_is_needed() {
+        let filter = make_filter("abc123");
+        let request = request_with_peer_context("/v1/chat/completions", "abc123", "req-1", "sim-model-v1");
+        let mut ctx = test_utils::make_filter_context(&request);
+
+        let _action = filter.on_request(&mut ctx).await.unwrap();
+
+        test_utils::assert_decision_matches_legacy_credential(&ctx);
+        assert_eq!(
+            ctx.route_decision().expect("a decision").credential(),
+            &praxis_filter::CredentialRequirement::NotRequired
         );
     }
 

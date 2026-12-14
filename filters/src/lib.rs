@@ -109,6 +109,32 @@ pub(crate) mod test_utils {
         }
     }
 
+    /// Assert that the published decision names the same credential as the
+    /// legacy metadata `credential_inject` reads.
+    pub(crate) fn assert_decision_matches_legacy_credential(ctx: &HttpFilterContext<'_>) {
+        use praxis_filter::{CredentialReference, CredentialRequirement, CredentialStrategy};
+
+        let decision = ctx.route_decision().expect("a published decision");
+        let typed = match decision.credential() {
+            CredentialRequirement::NotRequired => [None; 4],
+            CredentialRequirement::Required {
+                reference: CredentialReference::KubernetesSecret(secret),
+                strategy,
+            } => {
+                let strategy = match strategy {
+                    CredentialStrategy::ApiKey => "apikey",
+                    CredentialStrategy::Bearer => "bearer_token",
+                    _ => "unknown",
+                };
+                [strategy, secret.name(), secret.namespace(), secret.key()].map(Some)
+            },
+            _ => [Some("unknown"); 4],
+        };
+        let legacy = ["strategy", "name", "namespace", "key"]
+            .map(|key| ctx.filter_metadata.get(&format!("intelligent_route.credential.{key}")));
+        assert_eq!(typed, legacy, "the decision and the legacy metadata must agree");
+    }
+
     /// Build a minimal filter context for unit tests.
     #[expect(clippy::allow_attributes, reason = "blanket test suppressions")]
     #[allow(

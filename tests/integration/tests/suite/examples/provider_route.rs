@@ -184,6 +184,14 @@ fn provider_route_example_accepts_authenticated_route_and_replaces_credential() 
 }
 
 #[test]
+fn provider_route_example_rejects_a_cluster_no_balancer_serves() {
+    let (_credentials, yaml) = example_yaml();
+    let error = resolve(&yaml.replacen("cluster: mock-backend", "cluster: elsewhere", 1))
+        .expect_err("a route to an unserved cluster must fail");
+    assert!(error.contains("elsewhere"), "the error must name the cluster: {error}");
+}
+
+#[test]
 fn provider_route_example_rejects_missing_peer_trust() {
     let (_credentials, yaml) = example_yaml();
     let peer_filter = "      - filter: peer_identity_trust\n\

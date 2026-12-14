@@ -575,6 +575,10 @@ impl HttpFilter for CredentialInjectFilter {
         "credential_inject"
     }
 
+    fn injects_upstream_credential(&self) -> bool {
+        true
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "request filter preserves the security decision as one operation"

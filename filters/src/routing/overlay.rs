@@ -26,14 +26,15 @@ use std::{
 use arc_swap::ArcSwap;
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher as _};
 use praxis_ai_apis::hash::Sha256;
-use praxis_filter::FilterError;
+use praxis_filter::{FilterError, RouteDecision};
 use serde::Deserialize;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use super::{
     descriptor::{
-        self, AdmissionState, CandidateConfig, CapabilityKind, ProviderApiFormat, ProviderProfile, RouteCandidate,
+        self, AdmissionState, CandidateConfig, CapabilityKind, INTELLIGENT_ROUTE, ProviderApiFormat, ProviderProfile,
+        RouteCandidate,
     },
     group_index::{self, GroupIndex},
     metadata::{CandidateCredential, CredentialRef},
@@ -544,7 +545,13 @@ impl RouteSnapshot {
             .selection_policy
             .map_or(PickerPolicy::Deterministic, |policy| policy.mode);
         descriptor::validate_local_site(&envelope.overlay.local_site)?;
-        let candidates = overlay_to_candidates(&envelope.overlay, true)?;
+        let mut candidates = overlay_to_candidates(&envelope.overlay, true)?;
+        for candidate in &mut candidates {
+            candidate.decision = candidate
+                .decision
+                .clone()
+                .with_overlay_revision(&envelope.revision.value)?;
+        }
         validate_selection_mode(&candidates, selection_mode)?;
         let group_index = group_index::build(&candidates)?;
         let generated_at = envelope.overlay.generated_at.map(|s| Arc::from(s.as_str()));
@@ -876,6 +883,8 @@ pub(super) fn enrich_from_overlay(
                 );
             }
             c.stable_id = Arc::from(id.as_str());
+            c.decision = RouteDecision::new(INTELLIGENT_ROUTE, &c.cluster, id, c.decision.credential().clone())
+                .map_err(|error| FilterError::from(format!("routing: candidate {i}: {error}")))?;
         }
         enrich_provider_profile(i, c, oc)?;
     }
@@ -2253,6 +2262,30 @@ mod tests {
         let (snap, hash) = make_valid_snapshot();
         handle_overlay_reload(&path, &snap, None, None, None);
         assert_eq!(snap.load().content_hash, hash);
+    }
+
+    #[test]
+    fn retain_on_a_secret_name_kubernetes_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("routing-config.json");
+        let json = r#"{"local_site":"a","candidates":[{"kind":"inference_model","name":"m","site":"s","cluster":"c","credential":{"strategy":"bearer_token","secretRef":{"name":"OpenAI_Provider","namespace":"n","key":"k"}}}]}"#;
+        std::fs::write(&path, json).unwrap();
+        let (snap, hash) = make_valid_snapshot();
+        handle_overlay_reload(&path, &snap, None, None, None);
+        assert_eq!(snap.load().content_hash, hash, "the previous overlay must keep serving");
+    }
+
+    #[test]
+    fn envelope_decisions_carry_the_revision_and_stable_id() {
+        let json = make_provider_profile_overlay(Some("messages"), Some("/v1/messages"), Some("claude-test"));
+        let snap = RouteSnapshot::from_overlay(json.as_bytes()).unwrap();
+
+        let candidate = snap.candidates.first().expect("one candidate");
+        let decision = &candidate.decision;
+
+        assert_eq!(decision.overlay_revision(), snap.semantic_revision.as_deref());
+        assert_eq!(decision.candidate(), &*candidate.stable_id);
+        assert_eq!(decision.cluster(), &*candidate.cluster);
     }
 
     #[test]
