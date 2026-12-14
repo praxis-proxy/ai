@@ -93,7 +93,8 @@ macro_rules! request_binding {
 #[cfg(any(
     feature = "openai-conversations",
     feature = "openai-files",
-    feature = "openai-responses-openapi"
+    feature = "openai-responses-openapi",
+    feature = "openai-vector-stores"
 ))]
 #[expect(
     unused_macro_rules,
@@ -276,7 +277,7 @@ macro_rules! conversation_operations {
                             request_body: contract_request_body!($contract_kind $contract),
                         },
                         spec_path: $path,
-                        #[cfg(any(feature = "openai-conversations", feature = "openai-files", feature = "openai-responses-openapi"))]
+                        #[cfg(any(feature = "openai-conversations", feature = "openai-files", feature = "openai-responses-openapi", feature = "openai-vector-stores"))]
                         owned_contract: operation_contract!($contract_kind $contract),
                     },
                 },

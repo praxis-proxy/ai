@@ -66,6 +66,17 @@ impl SchemaBinding {
 }
 
 /// Bind a concrete Rust contract type to its generated component schema.
+#[cfg_attr(
+    all(
+        not(test),
+        not(any(
+            feature = "openai-conversations",
+            feature = "openai-files",
+            feature = "openai-responses-openapi"
+        ))
+    ),
+    expect(unused_macros, reason = "the Vector Stores DTOs consume this in a later change")
+)]
 macro_rules! schema_binding {
     ($schema:ty) => {
         $crate::openai::operation::SchemaBinding::new(
@@ -79,7 +90,15 @@ macro_rules! schema_binding {
 pub(crate) use schema_binding;
 
 /// Declare a required string path parameter.
-#[cfg(any(feature = "openai-conversations", feature = "openai-files"))]
+#[cfg(any(
+    feature = "openai-conversations",
+    feature = "openai-files",
+    feature = "openai-vector-stores"
+))]
+#[cfg_attr(
+    not(any(feature = "openai-conversations", feature = "openai-files")),
+    expect(unused_macros, reason = "the Vector Stores registry consumes this in a later change")
+)]
 macro_rules! path_parameter {
     ($name:literal, $description:literal) => {
         $crate::openai::operation::ParameterSpec::new(
@@ -92,7 +111,11 @@ macro_rules! path_parameter {
     };
 }
 
-#[cfg(any(feature = "openai-conversations", feature = "openai-files"))]
+#[cfg(any(
+    feature = "openai-conversations",
+    feature = "openai-files",
+    feature = "openai-vector-stores"
+))]
 pub(crate) use path_parameter;
 
 /// Declare an optional typed query parameter.
@@ -100,7 +123,15 @@ pub(crate) use path_parameter;
 /// The `$schema:ty` form derives the schema from a type's `PartialSchema`
 /// impl. The `schema_fn = $path` form takes an explicit schema constructor for
 /// parameters whose emitted contract must match the official reference exactly.
-#[cfg(any(feature = "openai-conversations", feature = "openai-files"))]
+#[cfg(any(
+    feature = "openai-conversations",
+    feature = "openai-files",
+    feature = "openai-vector-stores"
+))]
+#[cfg_attr(
+    not(any(feature = "openai-conversations", feature = "openai-files")),
+    expect(unused_macros, reason = "the Vector Stores registry consumes this in a later change")
+)]
 macro_rules! query_parameter {
     ($name:literal, $schema:ty, $description:literal) => {
         $crate::openai::operation::ParameterSpec::new(
@@ -122,13 +153,21 @@ macro_rules! query_parameter {
     };
 }
 
-#[cfg(any(feature = "openai-conversations", feature = "openai-files"))]
+#[cfg(any(
+    feature = "openai-conversations",
+    feature = "openai-files",
+    feature = "openai-vector-stores"
+))]
 pub(crate) use query_parameter;
 
 /// Location of one operation parameter.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[cfg_attr(
-    not(any(feature = "openai-conversations", feature = "openai-files")),
+    not(any(
+        feature = "openai-conversations",
+        feature = "openai-files",
+        feature = "openai-vector-stores"
+    )),
     expect(
         dead_code,
         reason = "parameter contracts used when the conversations or files feature is enabled"
@@ -161,7 +200,11 @@ pub(crate) struct ParameterSpec {
 }
 
 #[cfg_attr(
-    not(any(feature = "openai-conversations", feature = "openai-files")),
+    not(any(
+        feature = "openai-conversations",
+        feature = "openai-files",
+        feature = "openai-vector-stores"
+    )),
     expect(
         dead_code,
         reason = "parameter contracts used when the conversations or files feature is enabled"
@@ -388,7 +431,11 @@ const fn required(value: bool) -> Required {
 
 /// Collect every `#/components/schemas/...` reference in a JSON document.
 #[cfg(test)]
-#[cfg(any(feature = "openai-conversations", feature = "openai-files"))]
+#[cfg(any(
+    feature = "openai-conversations",
+    feature = "openai-files",
+    feature = "openai-vector-stores"
+))]
 pub(crate) fn collect_component_references<'a>(value: &'a JsonValue, references: &mut Vec<&'a str>) {
     match value {
         JsonValue::Object(object) => {

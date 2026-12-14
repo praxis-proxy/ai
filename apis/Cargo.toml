@@ -51,6 +51,8 @@ openai-conversations = ["store", "dep:jsonschema", "dep:utoipa"]
 openai-files = ["store", "experimental", "dep:utoipa"]
 # Streaming S3 byte storage for Files with OpenSSL signing and caller-supplied
 # HTTP transport.
+# Vector Stores API contract: wire DTOs, generated OpenAPI and conformance checks.
+openai-vector-stores = ["experimental", "dep:utoipa"]
 openai-files-s3 = [
     "openai-files",
     "dep:object_store",
@@ -71,7 +73,7 @@ mcp = ["mcp-client", "dep:jsonschema"]
 # MCP tool resolution and dispatch through the rmcp client (approvals persist).
 openai-mcp-tools = ["store", "mcp"]
 # Every OpenAI group, including experimental capabilities, without a backend.
-openai-all = ["openai-agentic-loop", "openai-file-resolve-filter", "openai-conversations", "openai-files", "openai-compact", "openai-mcp-tools", "openai-responses-openapi"]
+openai-all = ["openai-agentic-loop", "openai-file-resolve-filter", "openai-conversations", "openai-files", "openai-vector-stores", "openai-compact", "openai-mcp-tools", "openai-responses-openapi"]
 # Every non-experimental capability. Experimental OpenAI groups stay opt-in.
 full = []
 # Passive marker activated by experimental capabilities; enables none itself.

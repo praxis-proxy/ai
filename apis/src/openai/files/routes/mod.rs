@@ -111,7 +111,8 @@ macro_rules! response_binding {
 #[cfg(any(
     feature = "openai-files",
     feature = "openai-conversations",
-    feature = "openai-responses-openapi"
+    feature = "openai-responses-openapi",
+    feature = "openai-vector-stores"
 ))]
 macro_rules! operation_contract {
     (
@@ -220,7 +221,8 @@ macro_rules! files_operations {
                         #[cfg(any(
                             feature = "openai-conversations",
                             feature = "openai-files",
-                            feature = "openai-responses-openapi"
+                            feature = "openai-responses-openapi",
+                            feature = "openai-vector-stores"
                         ))]
                         owned_contract: operation_contract!($contract),
                     },
