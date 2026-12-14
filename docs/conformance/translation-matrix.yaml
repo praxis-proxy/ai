@@ -947,12 +947,16 @@ surfaces:
       unsupported-operations:
         status: n-a
       error-envelope:
-        status: translated
+        status: translated-lossy
         note: >-
           Rebuilt through the one shared OpenAI error envelope with param
           present and null (issue #1752); the finite and 400 rejection paths
           use the shared status table, and the SSE error and exception frames
-          carry their own codes inside the same member set.
+          carry their own codes inside the same member set. Streaming
+          exception frames approximate every upstream exception type as
+          server_error (a streaming throttlingException becomes server_error
+          while a finite 429 becomes rate_limit_error), which is why the
+          cell is lossy.
         evidence: apis/src/bedrock/wire.rs:60-73; apis/src/bedrock/converse/mod.rs:523-540; apis/src/bedrock/converse/response.rs:648-677; apis/src/openai/error_envelope.rs:31-83
       oversized-body:
         status: dropped

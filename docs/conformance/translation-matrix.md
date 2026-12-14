@@ -71,7 +71,7 @@ surface section. These facts change what a cell means in a given deployment.
 | Logprobs | `rejected` | `lossy` | `translated` | `passthrough` | `rejected` |
 | Server-side state continuation | `n/a` | [`gap`](#known-gaps) | `n/a` | `n/a` | `n/a` |
 | Unsupported operations on a supported path | `n/a` | [`gap`](#known-gaps) | `n/a` | `n/a` | `n/a` |
-| Error envelope matches the client dialect | `lossy` | `lossy` | `lossy` | `lossy` | `translated` |
+| Error envelope matches the client dialect | `lossy` | `lossy` | `lossy` | `lossy` | `lossy` |
 | Oversized request body | [`gap`](#known-gaps) | [`gap`](#known-gaps) | [`gap`](#known-gaps) | [`gap`](#known-gaps) | [`gap`](#known-gaps) |
 
 ## Known gaps
@@ -281,7 +281,7 @@ defects, not support levels.
 | Logprobs | `rejected` |  | `apis/src/bedrock/converse/request.rs:234` |
 | Server-side state continuation | `n/a` |  |  |
 | Unsupported operations on a supported path | `n/a` |  |  |
-| Error envelope matches the client dialect | `translated` | Rebuilt through the one shared OpenAI error envelope with param present and null (issue #1752); the finite and 400 rejection paths use the shared status table, and the SSE error and exception frames carry their own codes inside the same member set. | `apis/src/bedrock/wire.rs:60-73; apis/src/bedrock/converse/mod.rs:523-540; apis/src/bedrock/converse/response.rs:648-677; apis/src/openai/error_envelope.rs:31-83` |
+| Error envelope matches the client dialect | `lossy` | Rebuilt through the one shared OpenAI error envelope with param present and null (issue #1752); the finite and 400 rejection paths use the shared status table, and the SSE error and exception frames carry their own codes inside the same member set. Streaming exception frames approximate every upstream exception type as server_error (a streaming throttlingException becomes server_error while a finite 429 becomes rate_limit_error), which is why the cell is lossy. | `apis/src/bedrock/wire.rs:60-73; apis/src/bedrock/converse/mod.rs:523-540; apis/src/bedrock/converse/response.rs:648-677; apis/src/openai/error_envelope.rs:31-83` |
 | Oversized request body | `gap` | See the shared oversized-body gap below. | `praxis-proxy-protocol-0.8.0/src/http/body_limit.rs:28-49; praxis-proxy-protocol-0.8.0/src/http/pingora/handler/request_body_filter.rs:169-213` |
 
 ## Native surfaces
