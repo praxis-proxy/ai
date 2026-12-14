@@ -55,6 +55,7 @@ use praxis_test_utils::{
     http_send, json_post, parse_body, parse_header, parse_status, patch_yaml, start_proxy, start_scripted_http_backend,
 };
 use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use super::opencode::fixture_path;
 
@@ -492,7 +493,11 @@ async fn default_profile_first_request_restores_losslessly_streaming() {
         "/v1/responses",
         vec![HttpServerAction::StreamSse {
             events,
-            inter_event_delay: Duration::ZERO,
+            // Real (not zero) spacing between scripted events, so reading the
+            // first one and then the rest below actually exercises delivery
+            // before the backend's EOF, not an artifact of a client that
+            // collects the whole response regardless of pacing.
+            inter_event_delay: Duration::from_millis(200),
         }],
     )
     .await;
@@ -501,7 +506,47 @@ async fn default_profile_first_request_restores_losslessly_streaming() {
     let config = client_tool_compat_config(proxy_port, backend.port(), db.url());
     let proxy = start_proxy(&config);
 
-    let raw = http_send(proxy.addr(), &json_post("/v1/responses", &fixture.to_string()));
+    // `http_send` only returns once the connection reaches EOF, so it cannot tell
+    // a Praxis that streams incrementally from one that buffers the whole
+    // response and releases it at once. Read the connection by hand instead:
+    // assert the first scripted event arrives before the backend has sent the
+    // rest, then read to EOF for the final assertions below.
+    let mut stream = tokio::net::TcpStream::connect(proxy.addr())
+        .await
+        .expect("streaming client should connect to Praxis");
+    stream
+        .write_all(json_post("/v1/responses", &fixture.to_string()).as_bytes())
+        .await
+        .expect("streaming request should be written");
+    let mut received = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    loop {
+        let read = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut chunk))
+            .await
+            .expect("apply_patch's first streamed event should arrive before the backend's EOF")
+            .expect("streaming response should be readable");
+        assert!(read > 0, "stream ended before apply_patch's first event: {received:?}");
+        received.extend_from_slice(&chunk[..read]);
+        if received.windows(b"call_ap1".len()).any(|window| window == b"call_ap1") {
+            break;
+        }
+    }
+    assert!(
+        !received.windows(b"[DONE]".len()).any(|window| window == b"[DONE]"),
+        "apply_patch's first event must be observed before the stream's terminal frame, \
+         not merely before this read call returns"
+    );
+    loop {
+        let read = stream
+            .read(&mut chunk)
+            .await
+            .expect("streaming response should be readable");
+        if read == 0 {
+            break;
+        }
+        received.extend_from_slice(&chunk[..read]);
+    }
+    let raw = String::from_utf8(received).expect("streamed response should be valid UTF-8");
 
     assert_eq!(
         parse_status(&raw),
