@@ -595,6 +595,26 @@ pub struct IntelligentRouteFilter {
 }
 
 impl IntelligentRouteFilter {
+    /// Resolve one capability and retain the policy's verified pool binding.
+    fn route_lookup(&self, ctx: &mut HttpFilterContext<'_>, snap: &RouteSnapshot) -> Result<FilterAction, FilterError> {
+        let (kind, name) = match extract_lookup(ctx, &self.model_header) {
+            Lookup::Route { kind, name } => (kind, name),
+            Lookup::Skip => {
+                record_outcome(ctx, DecisionOutcome::Skipped, None);
+                return Ok(FilterAction::Continue);
+            },
+            Lookup::Invalid => {
+                record_outcome(ctx, DecisionOutcome::Invalid, None);
+                return Ok(FilterAction::Reject(Rejection::status(400)));
+            },
+        };
+
+        let action = self.select_and_route(ctx, snap, kind, &name)?;
+        #[cfg(feature = "complexity-policy")]
+        crate::inference::complexity_policy::mark_route_binding(ctx, &action);
+        Ok(action)
+    }
+
     /// Create an intelligent route filter from parsed YAML config.
     ///
     /// In **overlay mode** (`overlay_file` set), reads the overlay file,
@@ -1037,6 +1057,15 @@ impl HttpFilter for IntelligentRouteFilter {
 
     async fn on_request(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
         self.claim_snapshot_gauge();
+        // A policy-validated public model cannot use another publication revision
+        // or bypass this router through an earlier cluster / management shortcut.
+        let snap = self.snapshot.load();
+        #[cfg(feature = "complexity-policy")]
+        if let Err(rejection) =
+            crate::inference::complexity_policy::validate_route_binding(ctx, &snap, &self.model_header)
+        {
+            return Ok(FilterAction::Reject(rejection));
+        }
         // Client-supplied routing protocol context is never allowed to survive an
         // edge routing decision.
         ctx.request_headers_to_remove
@@ -1058,22 +1087,7 @@ impl HttpFilter for IntelligentRouteFilter {
             return Ok(FilterAction::Continue);
         }
 
-        let snap = self.snapshot.load();
-        let lookup = extract_lookup(ctx, &self.model_header);
-
-        let (kind, name) = match lookup {
-            Lookup::Route { kind, name } => (kind, name),
-            Lookup::Skip => {
-                record_outcome(ctx, DecisionOutcome::Skipped, None);
-                return Ok(FilterAction::Continue);
-            },
-            Lookup::Invalid => {
-                record_outcome(ctx, DecisionOutcome::Invalid, None);
-                return Ok(FilterAction::Reject(Rejection::status(400)));
-            },
-        };
-
-        self.select_and_route(ctx, &snap, kind, &name)
+        self.route_lookup(ctx, &snap)
     }
 }
 

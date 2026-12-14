@@ -440,12 +440,7 @@ impl FileSearchDispatchFilter {
         // sub-request, then bind the request-scoped transport to the prebuilt
         // outbound chain. `run` takes `&self`, so one transport drives the whole
         // bounded fan-out.
-        let downstream = SubrequestRuntime::new(
-            ctx.client_addr,
-            ctx.downstream_tls,
-            ctx.peer_identity.clone(),
-            ctx.request_start,
-        );
+        let downstream = SubrequestRuntime::from_context(ctx);
         let transport = CalloutTransport {
             outbound: &self.outbound,
             downstream,

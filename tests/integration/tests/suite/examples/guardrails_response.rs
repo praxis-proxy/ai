@@ -560,40 +560,161 @@ fn response_guardrails_rejects_multiblock_redaction() {
     }
 }
 
-/// Visible reasoning cannot accompany an otherwise screenable answer until it has a screening policy.
-#[test]
-fn response_guardrails_rejects_visible_reasoning_without_calling_nemo() {
-    for (path, input, upstream) in [
+/// Fixture with distinct reasoning and answer text so the policy can vary independently.
+fn reasoning_response(path: &str, thought: &str, answer: &str) -> serde_json::Value {
+    if path == "/v1/responses" {
+        serde_json::json!({"output":[
+            {"type":"reasoning","summary":[{"type":"summary_text","text":thought}],
+             "content":[{"type":"reasoning_text","text":"additional reasoning"}],"encrypted_content":"opaque"},
+            {"type":"message","role":"assistant","content":[{"type":"output_text","text":answer}]}
+        ]})
+    } else {
+        serde_json::json!({"role":"assistant","content":[
+            {"type":"thinking","thinking":thought,"signature":"signature"},
+            {"type":"redacted_thinking","data":"opaque"},{"type":"text","text":answer}
+        ]})
+    }
+}
+
+/// Return verdicts keyed by the exact checked text. The rail name models an untrusted echo.
+fn reasoning_nemo(body: &str) -> (u16, String) {
+    let check: serde_json::Value = serde_json::from_str(body).unwrap();
+    let text = check["messages"].as_array().unwrap().last().unwrap()["content"]
+        .as_str()
+        .unwrap();
+    let (status, replacement) = match text {
+        "block" => ("blocked", "refused"),
+        "mask" => ("modified", "masked"),
+        "empty-mask" => ("modified", ""),
+        "noop" => ("modified", text),
+        "error" => return (500, String::new()),
+        _ => ("passed", text),
+    };
+    (
+        200,
+        serde_json::json!({"status":status,"content":replacement,"rail":"PRIVATE_RAIL_ECHO"}).to_string(),
+    )
+}
+
+/// Check every call payload, including the original plain answer and separately tagged reasoning.
+fn assert_reasoning_calls(nemo: &praxis_test_utils::StatefulCapturingGuard, path: &str, thought: &str, answer: &str) {
+    let (protocol, kinds) = if path == "/v1/responses" {
         (
-            "/v1/responses",
-            r#"{"model":"test","input":"Hello"}"#,
-            r#"{"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"safe"}]},{"type":"reasoning","summary":[{"type":"summary_text","text":"secret summary"}]}]}"#,
-        ),
+            "openai_responses",
+            vec![
+                ("reasoning_summary", thought),
+                ("reasoning_text", "additional reasoning"),
+            ],
+        )
+    } else {
+        ("anthropic_messages", vec![("anthropic_thinking", thought)])
+    };
+    let opts = serde_json::json!({"config_ids":["your-config"],"rail_types":["output"]});
+    let mut expected =
+        vec![serde_json::json!({"model":"","messages":[{"role":"assistant","content":answer}],"guardrails":opts})];
+    for (kind, text) in kinds {
+        let mut marked = opts.clone();
+        marked["context"] = serde_json::json!({"praxis_guardrails":{"protocol":protocol,"content_kind":kind}});
+        expected.push(serde_json::json!({"model":"","messages":[{"role":"user","content":""},{"role":"assistant","content":text}],"guardrails":marked}));
+    }
+    let calls: Vec<serde_json::Value> = nemo
+        .requests()
+        .iter()
+        .map(|r| serde_json::from_str(&r.body).unwrap())
+        .collect();
+    assert_eq!(
+        calls.len(),
+        expected.len(),
+        "each target requires exactly one output check"
+    );
+    for check in expected {
+        assert!(calls.contains(&check), "missing check: {check}");
+    }
+}
+
+/// Exercise explicit fail-closed response handling even with a fail-open filter configuration.
+fn reasoning_config(model_port: u16, nemo_port: u16, fail_open: bool) -> praxis_core::config::Config {
+    let mut config = load_response_config(free_port(), model_port, nemo_port);
+    if fail_open {
+        config.insecure_options.allow_open_security_filters = true;
+        for entry in config.filter_chains.iter_mut().flat_map(|chain| &mut chain.filters) {
+            if entry.filter_type == "ai_guardrails" {
+                entry.failure_mode = praxis_core::config::FailureMode::Open;
+            }
+        }
+    }
+    config
+}
+
+/// Assert the wire result and the full set of checks for one native response.
+fn check_reasoning_verdict(path: &str, request: &str, thought: &str, answer: &str, expected: &str) {
+    let mut doc = reasoning_response(path, thought, answer);
+    let original = serde_json::to_string_pretty(&doc).unwrap();
+    let backend = json_backend(&original);
+    let nemo = start_body_aware_backend(reasoning_nemo);
+    let config = reasoning_config(backend.port(), nemo.port(), thought == "error" || answer == "error");
+    let proxy = start_proxy(&config);
+    let (status, body) = http_post(proxy.addr(), path, request);
+    assert_eq!(status, 200, "the response body hook retains the upstream status");
+    assert_reasoning_calls(&nemo, path, thought, answer);
+    let result: serde_json::Value = serde_json::from_str(&body).unwrap();
+    match expected {
+        "passed" => assert_eq!(body, original, "passed output must preserve the upstream bytes"),
+        "modified" => {
+            if path == "/v1/responses" {
+                doc["output"][1]["content"][0]["text"] = "masked".into();
+            } else {
+                doc["content"][2]["text"] = "masked".into();
+                doc["content"][2]["citations"] = serde_json::Value::Null;
+            }
+            assert_eq!(result, doc, "answer masking must preserve all reasoning state");
+        },
+        code => {
+            assert_eq!(result["error"]["code"], code, "wrong aggregate verdict for {path}");
+            assert_eq!(
+                result.as_object().unwrap().len(),
+                1,
+                "rejection must replace the entire native response"
+            );
+            assert!(
+                !body.contains("PRIVATE_RAIL_ECHO"),
+                "error bodies must omit provider-supplied rail names"
+            );
+        },
+    }
+}
+
+/// Both native endpoints use the same whole-response policy with independent NeMo checks.
+#[test]
+fn response_guardrails_screen_reasoning_and_answer() {
+    for (path, request) in [
+        ("/v1/responses", r#"{"model":"test","input":"Hello"}"#),
         (
             "/v1/messages",
             r#"{"model":"test","max_tokens":16,"messages":[{"role":"user","content":"Hello"}]}"#,
-            r#"{"role":"assistant","content":[{"type":"text","text":"safe"},{"type":"thinking","thinking":"secret reasoning","signature":"opaque"}]}"#,
         ),
     ] {
-        let backend = json_backend(upstream);
-        let nemo = start_body_aware_backend(|_| (200, r#"{"status":"passed","content":"safe"}"#.to_owned()));
-        let config = load_response_config(free_port(), backend.port(), nemo.port());
-        let proxy = start_proxy(&config);
-        let (status, body) = http_post(proxy.addr(), path, input);
-        assert_eq!(status, 200, "response headers are already committed: {body}");
-        let error: serde_json::Value = serde_json::from_str(&body).expect("replacement should be JSON");
-        assert_eq!(
-            error.pointer("/error/code").and_then(|code| code.as_str()),
-            Some("evaluation_failed")
-        );
-        assert!(
-            !body.contains("secret"),
-            "visible {path} reasoning must not reach the client"
-        );
-        assert!(
-            nemo.requests().is_empty(),
-            "an incomplete extraction must not be submitted to NeMo"
-        );
+        for (thought, answer, outcome) in [
+            ("safe", "safe", "passed"),
+            ("noop", "noop", "passed"),
+            ("safe", "block", "content_blocked"),
+            ("block", "safe", "content_blocked"),
+            ("mask", "safe", "evaluation_failed"),
+            ("safe", "mask", "modified"),
+            ("noop", "mask", "modified"),
+            ("mask", "mask", "evaluation_failed"),
+            ("mask", "block", "content_blocked"),
+            ("block", "mask", "content_blocked"),
+            ("empty-mask", "safe", "evaluation_failed"),
+            ("error", "mask", "evaluation_failed"),
+            ("error", "safe", "evaluation_failed"),
+            ("safe", "error", "evaluation_failed"),
+            ("error", "block", "content_blocked"),
+            ("block", "error", "content_blocked"),
+            ("block", "block", "content_blocked"),
+        ] {
+            check_reasoning_verdict(path, request, thought, answer, outcome);
+        }
     }
 }
 

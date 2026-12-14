@@ -1,11 +1,11 @@
 version: 1
-id: messages/tool-result-image-promotion
-description: Images promoted out of tool_result parts keep their backend-visible order with trailing content after the tool replies of the group.
+id: messages/tool-result-trailing-content
+description: Trailing content deferred out of a tool-reply group follows every tool reply of the group.
 protocol: anthropic_messages
 example_config: anthropic/messages-to-openai.yaml
 upstream_authority: 127.0.0.1:8000
 features:
-  - messages.request.tool_result_image_promotion
+  - messages.request.tool_result_content_ordering
 turns:
   - name: initial
     request:
@@ -21,11 +21,17 @@ turns:
           max_tokens: 64
           stream: false
           messages:
+            - role: user
+              content: Call lookup
             - role: assistant
               content:
                 - type: tool_use
                   id: call_chart
                   name: render_chart
+                  input: {}
+                - type: tool_use
+                  id: call_ready
+                  name: get_status
                   input: {}
             - role: user
               content:
@@ -34,16 +40,13 @@ turns:
                   content:
                     - type: text
                       text: chart
-                    - type: image
-                      source:
-                        type: url
-                        url: https://example.com/a.png
                 - type: text
                   text: meanwhile
-                - type: image
-                  source:
-                    type: url
-                    url: https://example.com/b.png
+            - role: user
+              content:
+                - type: tool_result
+                  tool_use_id: call_ready
+                  content: ready
     expect:
       client_status: 200
       client_body_kind: json

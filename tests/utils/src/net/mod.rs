@@ -24,10 +24,16 @@ pub use backend::{
     start_slow_backend, start_stateful_backend, start_uri_echo_backend,
 };
 #[cfg(feature = "llmd-ext-proc")]
-pub use ext_proc_mock::{MockProcessorGuard, start_mock_routing_processor};
+pub use ext_proc_mock::{
+    EndpointPickerProcessorGuard, MockProcessorGuard, start_mock_endpoint_picker_processor,
+    start_mock_endpoint_picker_processor_rejecting_response_body,
+    start_mock_endpoint_picker_processor_replying_after_response_eos,
+    start_mock_endpoint_picker_processor_rewriting_request_destination,
+    start_mock_endpoint_picker_processor_with_metadata, start_mock_routing_processor,
+};
 pub use http_client::{
-    basic_auth_header, http_get, http_get_retry, http_get_v6, http_post, http_post_retry, http_send, json_post,
-    json_post_with_header, parse_body, parse_header, parse_header_all, parse_status,
+    HttpReadOutcome, basic_auth_header, http_get, http_get_retry, http_get_v6, http_post, http_post_retry, http_send,
+    http_send_with_outcome, json_post, json_post_with_header, parse_body, parse_header, parse_header_all, parse_status,
 };
 pub use port::{PortGuard, bind_unique_port, free_port, free_port_guard, free_port_v6, ipv6_available};
 pub use postgres::{

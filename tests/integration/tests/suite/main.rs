@@ -43,6 +43,8 @@ mod anthropic_messages;
 mod body_contracts;
 mod claude_code;
 mod claude_code_vllm;
+#[cfg(all(feature = "openai-agentic-loop", feature = "store-sqlite", unix))]
+mod codex_faults;
 #[cfg(all(feature = "openai-agentic-loop", feature = "store"))]
 mod codex_http;
 mod codex_pin;

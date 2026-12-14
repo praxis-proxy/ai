@@ -44,6 +44,7 @@ pub fn load_example_config(filename: &str, listener_port: u16, port_map: HashMap
     let path = example_config_path(filename);
     let yaml = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {path}: {e}"));
     let patched = allow_loopback_endpoints(&patch_yaml(&yaml, listener_port, &port_map));
+    let patched = resolve_example_config_paths(&patched);
     Config::from_yaml(&patched).unwrap_or_else(|e| panic!("parse {filename}: {e}"))
 }
 
@@ -184,6 +185,27 @@ fn insecure_options_has_key(yaml: &str, key: &str) -> bool {
 /// ```
 pub fn example_config_path(filename: &str) -> String {
     format!("{}/../../examples/configs/{filename}", env!("CARGO_MANIFEST_DIR"),)
+}
+
+/// Make the repository-relative `config_path: examples/...` entries of an
+/// example YAML absolute.
+///
+/// Example configs name supporting files (such as `*.ppe.yaml` policies)
+/// relative to the repository root, where the proxy binary runs; tests run
+/// from their crate directory.
+///
+/// # Examples
+///
+/// ```
+/// let yaml = praxis_test_utils::resolve_example_config_paths(
+///     "config_path: examples/configs/a.ppe.yaml\n",
+/// );
+/// assert!(yaml.contains("/examples/configs/a.ppe.yaml"));
+/// assert!(!yaml.starts_with("config_path: examples/"));
+/// ```
+pub fn resolve_example_config_paths(yaml: &str) -> String {
+    let root = format!("{}/../../examples/", env!("CARGO_MANIFEST_DIR"));
+    yaml.replace("config_path: examples/", &format!("config_path: {root}"))
 }
 
 /// Replace the default listener address and all endpoint addresses

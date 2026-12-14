@@ -10,7 +10,7 @@ use praxis_filter::{FilterError, TerminalResponse};
 use serde::{Deserialize as _, Serialize};
 use serde_json::{Map, Value};
 
-use super::{FileServiceError, contracts::ListFilesQuery};
+use super::{FILES_FILTER_NAME, FileServiceError, contracts::ListFilesQuery};
 use crate::openai::{error::ErrorResponse, query::decode_query_component_strict};
 
 /// A rejected query parameter.
@@ -140,7 +140,7 @@ pub(super) fn unavailable_response() -> Result<TerminalResponse, FilterError> {
 /// Serialize `body` as a buffered JSON response.
 pub(super) fn json_response<T: Serialize>(status: u16, body: &T) -> Result<TerminalResponse, FilterError> {
     let bytes = serde_json::to_vec(body)
-        .map_err(|error| FilterError::from(format!("openai_files: serialize failed: {error}")))?;
+        .map_err(|error| FilterError::from(format!("{FILES_FILTER_NAME}: serialize failed: {error}")))?;
     let mut headers = HeaderMap::new();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     Ok(TerminalResponse::new(status).with_headers(headers).with_body(bytes))

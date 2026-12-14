@@ -201,5 +201,24 @@ def test_azure_embeddings_rejects_invalid_dimensions(live_client):
     assert isinstance(error.value.body.get("message"), str)
 
 
+def test_azure_embeddings_batch_count_boundary(live_client):
+    client, deployment, provider = live_client
+    assert provider == "azure-embeddings"
+    limit = 2048
+    inputs = ["test"] * limit
+    response = client.embeddings.create(
+        model=deployment, input=inputs, dimensions=8, encoding_format="float",
+    )
+    assert [item.index for item in response.data] == list(range(limit))
+    assert all(len(item.embedding) == 8 for item in response.data)
+    assert response.usage.prompt_tokens >= limit
+    with pytest.raises(BadRequestError) as error:
+        client.embeddings.create(
+            model=deployment, input=[*inputs, "test"], dimensions=8, encoding_format="float",
+        )
+    assert error.value.status_code == 400
+    assert "2048" in error.value.message.replace(",", "")
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, *sys.argv[1:]]))

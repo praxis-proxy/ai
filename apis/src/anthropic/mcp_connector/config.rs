@@ -3,7 +3,11 @@
 
 //! Configuration for the `anthropic_mcp_connector` filter.
 
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 
 use praxis_filter::FilterError;
 use serde::Deserialize;
@@ -12,7 +16,7 @@ use crate::{
     json_body::MAX_JSON_BODY_BYTES,
     mcp_core::{
         admission::{ConnectorToolPolicy, McpAdmissionPolicy},
-        connector::{ToolAdmissionConfig, UrlConnectorConfig, validate_connectors},
+        connector::{ConnectorConfig, ToolAdmissionConfig, validate_broker_dial_mode, validate_connectors},
         execute::MIN_RETAINED_RESULT_BYTES,
     },
 };
@@ -62,14 +66,18 @@ const MAX_SLOT_ID_LEN: usize = 128;
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct AnthropicMcpConnectorConfig {
-    /// Operator-configured MCP servers. A client `mcp_servers` entry whose
-    /// `url` equals a connector's `server_url` is executed through that
-    /// connector, with operator identity and tool policy.
+    /// Operator-configured MCP servers. A client `mcp_servers` entry is
+    /// executed through a connector, with operator identity and tool policy,
+    /// when its `url` equals the connector's `server_url`, or, for
+    /// `broker_path` connectors, when its `name` equals the connector's `id`.
+    /// A `broker_path` connector's requests never dial the entry's `url`.
     #[serde(default)]
-    pub connectors: Vec<UrlConnectorConfig>,
+    pub connectors: Vec<ConnectorConfig>,
 
     /// Whether client `mcp_servers` URLs that match no connector may be dialed
     /// directly. Off by default: unmatched servers are rejected with a 400.
+    /// Turning it on requires an `outbound_chain` holding a `policy` filter
+    /// with no conditions and `failure_mode: closed`, and must stay off when a connector sets `broker_path`.
     #[serde(default)]
     pub allow_client_servers: bool,
 
@@ -157,20 +165,38 @@ fn default_max_total_result_bytes() -> usize {
 // Validated Configuration
 // -----------------------------------------------------------------------------
 
-/// One operator connector, keyed by its normalized URL.
+/// One operator connector.
 #[derive(Debug)]
 pub(super) struct Connector {
     /// Connector id recorded in the tool map.
     pub id: String,
-    /// Configured server URL, dialed for every call.
+    /// URL recorded as the tool entry's `server_url`: the configured server
+    /// URL, dialed for every call, or for a `broker_path` connector the
+    /// never-dialed label that identifies it (fingerprint, display, session
+    /// pool).
     pub server_url: String,
+}
+
+/// How a client `mcp_servers` entry selects a connector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ConnectorSelection {
+    /// `url` equals a connector's normalized `server_url`.
+    ByUrl,
+    /// `name` equals a `broker_path` connector's `id`. The entry's `url` is
+    /// required by the Messages contract but neither matched nor dialed.
+    ByName,
 }
 
 /// Validated settings the filter runs with.
 #[derive(Debug)]
 pub(super) struct ValidatedConfig {
-    /// Connectors keyed by normalized `server_url`.
+    /// Connectors keyed by normalized `server_url` ([`ConnectorSelection::ByUrl`])
+    /// or by `id` ([`ConnectorSelection::ByName`]).
     pub connectors: HashMap<String, Connector>,
+    /// How a client server selects a connector.
+    pub selection: ConnectorSelection,
+    /// Ids of connectors served by the `mcp` broker in the outbound chain.
+    pub broker_connectors: Arc<HashSet<String>>,
     /// Per-connector tool policies keyed by connector id.
     pub connector_tool_policies: HashMap<String, ConnectorToolPolicy>,
     /// Whether unmatched client servers may be dialed directly.
@@ -204,7 +230,8 @@ pub(super) struct ValidatedConfig {
 /// # Errors
 ///
 /// Returns [`FilterError`] for an invalid limit, slot, forwarded header, or
-/// connector, or for two connectors sharing one URL.
+/// connector, for two connectors sharing one URL, or for `broker_path`
+/// connectors mixed with URL connectors or with `allow_client_servers`.
 #[expect(clippy::too_many_lines, reason = "linear validation and connector indexing")]
 pub(super) fn build_config(cfg: AnthropicMcpConnectorConfig) -> Result<ValidatedConfig, FilterError> {
     validate_connectors(FILTER_NAME, &cfg.connectors)?;
@@ -213,22 +240,45 @@ pub(super) fn build_config(cfg: AnthropicMcpConnectorConfig) -> Result<Validated
     let forward_headers = parse_forward_headers(&cfg.forward_headers)?;
     validate_limits(&cfg)?;
 
+    validate_broker_dial_mode(
+        FILTER_NAME,
+        &cfg.connectors,
+        cfg.allow_client_servers,
+        "allow_client_servers: false",
+    )?;
+    let selection = if cfg.connectors.iter().any(|connector| connector.broker_path.is_some()) {
+        ConnectorSelection::ByName
+    } else {
+        ConnectorSelection::ByUrl
+    };
+
     let mut connectors = HashMap::with_capacity(cfg.connectors.len());
     let mut connector_tool_policies = HashMap::with_capacity(cfg.connectors.len());
+    let mut broker_connectors = HashSet::new();
     for connector in cfg.connectors {
-        let key = normalize_server_url(&connector.server_url).ok_or_else(|| {
+        let invalid = || {
             FilterError::from(format!(
                 "{FILTER_NAME}: connector \"{}\" has an invalid server_url",
                 connector.id
             ))
-        })?;
-        let tool_policy = connector.tool_policy.snapshot();
-        connector_tool_policies.insert(connector.id.clone(), tool_policy);
+        };
+        let (key, server_url) = match selection {
+            ConnectorSelection::ByName => {
+                broker_connectors.insert(connector.id.clone());
+                let label = connector.target_url().map_err(|_error| invalid())?;
+                (connector.id.clone(), String::from(label))
+            },
+            ConnectorSelection::ByUrl => (
+                normalize_server_url(&connector.server_url).ok_or_else(invalid)?,
+                connector.server_url,
+            ),
+        };
+        connector_tool_policies.insert(connector.id.clone(), connector.tool_policy.snapshot());
         let previous = connectors.insert(
             key,
             Connector {
                 id: connector.id,
-                server_url: connector.server_url,
+                server_url,
             },
         );
         if let Some(previous) = previous {
@@ -242,6 +292,8 @@ pub(super) fn build_config(cfg: AnthropicMcpConnectorConfig) -> Result<Validated
 
     Ok(ValidatedConfig {
         connectors,
+        selection,
+        broker_connectors: Arc::new(broker_connectors),
         connector_tool_policies,
         allow_client_servers: cfg.allow_client_servers,
         admission_policy: cfg.tool_admission.snapshot(),

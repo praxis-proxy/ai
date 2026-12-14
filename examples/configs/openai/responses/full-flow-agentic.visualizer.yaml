@@ -971,12 +971,11 @@ pipeline:
     filter_type: openai_responses_compact
     phase: request-phase pre-security summarization callout in the bound-body managed-responses chain, after rehydrate and file_resolve/doc_extract; fires only when a request carries context_management compaction and its token count exceeds the threshold; declares the experimental bound-upstream request-body phase (bound_upstream_request_body_access) so it can carry managed-responses' inherited bound_upstream condition; OpenAI-bound requests skip it with the rest of the chain
     config:
-      inference_url: http://127.0.0.1:3001/v1/chat/completions
-      allow_private_inference_url: true
+      cluster: chat-completions-backend
       allow_pre_security_callout: true
       default_model: gpt-4o-mini
       timeout_ms: 60000
-    promotes: summarizes prior history via an anonymous Chat callout to inference_url when context_management compaction is present and the token budget is exceeded, preserving the rewritten current-turn tail; transparent passthrough on requests without context_management
+    promotes: summarizes prior history via an anonymous Chat callout to chat-completions-backend when context_management compaction is present and the token budget is exceeded, preserving the rewritten current-turn tail; transparent passthrough on requests without context_management
     scenarios:
       S1:
         state: passthrough
@@ -1288,7 +1287,7 @@ pipeline:
     name: openai_mcp_connector
     group: irr-step
     filter_type: openai_mcp_connector
-    phase: IRR step request phase; discovers tools on the first round and executes assignments on re-entry
+    phase: IRR step request phase; discovers tools on the first round and executes assignments on re-entry, sending every MCP exchange through the mcp broker in its outbound_chain
     config:
       user_credential: mcp_gateway
       authorization_assertion: mcp_gateway
@@ -1298,7 +1297,14 @@ pipeline:
       - x-user-id
       connectors:
       - id: trusted-mcp
-        server_url: http://127.0.0.1:8001/mcp
+        broker_path: /mcp
+      outbound_chain:
+        name: mcp-gateway
+        filters:
+        - filter: mcp (mcp-classify)
+        - filter: policy (full-flow-agentic.ppe.yaml)
+        - filter: mcp (mcp-broker; server weather -> cluster trusted-mcp, discover; backend_sessions.forward_headers [authorization, x-mcp-authorized, x-tenant-id, x-user-id])
+        - filter: load_balancer (trusted-mcp)
       max_calls_per_round: 32
       max_parallel_calls: 8
       max_result_bytes: 1048576
@@ -1559,12 +1565,15 @@ pipeline:
     name: headers (IRR step)
     group: irr-step
     filter_type: headers
-    phase: IRR step request-phase; sets outbound header
+    phase: IRR step request-phase; sets outbound header and strips the projected identity
     config:
       request_set:
       - name: Content-Type
         value: application/json
-    promotes: 'forces Content-Type: application/json on the outbound subrequest'
+      request_remove:
+      - x-tenant-id
+      - x-user-id
+    promotes: 'forces Content-Type: application/json on the outbound subrequest and removes x-tenant-id/x-user-id, which the hosted-tool dispatchers read before it, so the inference backend never receives them'
     scenarios:
       S1:
         state: active
@@ -1953,13 +1962,19 @@ pipeline:
     definedIn: direct-services-dispatch load_balancer
     routedBy: router path /v1/chat/completions (application_provider direct)
     note: native Chat Completions passthrough; the request is already Chat-shaped so it is dispatched raw with no Responses translation
+  - name: trusted-mcp
+    endpoints:
+    - 127.0.0.1:8001
+    definedIn: top-level clusters + openai_mcp_connector outbound_chain load_balancer
+    routedBy: the mcp broker in openai_mcp_connector's outbound_chain selects it for server weather
+    note: MCP server behind the broker; never reached by inference traffic
   externalServices:
   - name: MCP server
     endpoint: http://127.0.0.1:8001/mcp
     connectorId: trusted-mcp
     usedBy:
-    - openai_mcp_connector (discovery and tool calls)
-    credential: user_credential mcp_gateway (x-user-mcp-key) + opaque authorization_assertion mcp_gateway (x-mcp-authorized); both forwarded ONLY to connector_id trusted-mcp, never a client-supplied server_url
+    - mcp broker in openai_mcp_connector's outbound_chain (backend initialize, tools/list discovery, tools/call)
+    credential: user_credential mcp_gateway (x-user-mcp-key) as Bearer + opaque authorization_assertion mcp_gateway (x-mcp-authorized) + x-tenant-id/x-user-id; set by the connector on every exchange and copied by the broker onto its backend handshake and discovery; ONLY for connector_id trusted-mcp, never a client-supplied server_url
   - name: Files API
     endpoint: http://127.0.0.1:9999
     usedBy:
@@ -2038,7 +2053,7 @@ scen_meta:
     - Vector store
     - NeMo Guardrails
   S6:
-    narr: <b>MCP loop.</b> openai_mcp_connector lists tools from connector trusted-mcp; the model emits an MCP call; openai_mcp_connector executes it against 127.0.0.1:8001. The connector forwards the mcp_gateway credential plus the opaque authorization assertion, and each hop gets a fresh trace span. ai_guardrails checks the result before model re-entry.
+    narr: <b>MCP loop.</b> openai_mcp_connector lists tools from connector trusted-mcp through the mcp broker in its outbound_chain, which discovers them from the server; the model emits an MCP call; policy admits it and the broker routes it to cluster trusted-mcp (127.0.0.1:8001). The connector forwards the mcp_gateway credential plus the opaque authorization assertion, and each hop gets a fresh trace span. ai_guardrails checks the result before model re-entry.
     clusters:
     - inference-backend
     services:
@@ -2260,7 +2275,7 @@ wire:
     resHeaders:
     - 'Content-Type: application/json'
     resBody: "{\n  \"id\": \"resp_2\",\n  \"object\": \"response\",\n  \"status\": \"completed\",\n  \"model\": \"gpt-4.1\",\n  \"output\": [\n    {\n      \"id\": \"mcpl_9f2c1a7b3d4e5f60\",\n      \"type\": \"mcp_list_tools\",\n      \"server_label\": \"weather\",\n      \"tools\": [\n        {\n          \"name\": \"get_weather\",\n          \"description\": \"Get the weather for a location\",\n          \"input_schema\": {\n            \"type\": \"object\",\n            \"properties\": {\n              \"location\": {\n                \"type\": \"string\"\n              }\n            },\n            \"required\": [\n              \"location\"\n            ],\n            \"additionalProperties\": false\n          }\n        }\n      ]\n    },\n    {\n      \"type\": \"function_call\",\n      \"id\": \"fc_1\",\n      \"call_id\": \"call_abc\",\n      \"name\": \"weather__get_weather\",\n      \"arguments\": \"{\\\"location\\\":\\\"SF\\\"}\",\n      \"status\": \"completed\"\n    },\n    {\n      \"type\": \"mcp_call\",\n      \"id\": \"call_abc\",\n      \"approval_request_id\": null,\n      \"server_label\": \"weather\",\n      \"name\": \"get_weather\",\n      \"arguments\": \"{\\\"location\\\":\\\"SF\\\"}\",\n      \"output\": \"mock result for get_weather\"\n    },\n    {\n      \"type\": \"message\",\n      \"id\": \"msg_2\",\n      \"role\": \"assistant\",\n      \"status\": \"completed\",\n      \"content\": [\n        {\n          \"type\": \"output_text\",\n          \"text\": \"The weather in SF is 72F and sunny.\"\n        }\n      ]\n    }\n  ],\n  \"usage\": {\n    \"input_tokens\": 30,\n    \"output_tokens\": 11,\n    \"total_tokens\": 41\n  }\n}"
-    notes: 'Distinctive shape: a two-phase agentic loop composed into one buffered Responses object. openai_mcp_connector first resolves connector_id ''trusted-mcp'' to server_url http://127.0.0.1:8001/mcp, calls tools/list, and seeds one mcp_list_tools item (server_label is the client label ''weather'', not the connector id; tools carry input_schema not inputSchema). The model then emits a function_call (name prefixed ''weather__get_weather''); openai_mcp_connector executes it against the same connector and appends the mcp_call record (name is the bare ''get_weather'', server_label ''weather'', id = the call_id, approval_request_id null since require_approval:never, output = the tool result). openai_agentic_loop signals loop, a second inference round returns the assistant message, then done. The mcp_gateway credential (x-user-mcp-key) and authorization assertion (x-mcp-authorized) are forwarded ONLY to the configured connector_id target, never to an arbitrary client server_url; the buffered terminal keeps the last round''s backend response id (resp_2) and sums usage across both rounds (30/11/41).'
+    notes: 'Distinctive shape: a two-phase agentic loop composed into one buffered Responses object. openai_mcp_connector first resolves connector_id ''trusted-mcp'' to the broker path /mcp; the mcp broker in its outbound_chain answers the connector''s tools/list from the server''s own listing, and seeds one mcp_list_tools item (server_label is the client label ''weather'', not the connector id; tools carry input_schema not inputSchema). The model then emits a function_call (name prefixed ''weather__get_weather''); openai_mcp_connector executes it against the same connector and appends the mcp_call record (name is the bare ''get_weather'', server_label ''weather'', id = the call_id, approval_request_id null since require_approval:never, output = the tool result). openai_agentic_loop signals loop, a second inference round returns the assistant message, then done. The mcp_gateway credential (x-user-mcp-key) and authorization assertion (x-mcp-authorized) are forwarded ONLY to the configured connector_id target, never to an arbitrary client server_url; the buffered terminal keeps the last round''s backend response id (resp_2) and sums usage across both rounds (30/11/41).'
     provenance:
     - examples/configs/openai/responses/full-flow-agentic.yaml:88-93
     - examples/configs/openai/responses/full-flow-agentic.yaml:414-425

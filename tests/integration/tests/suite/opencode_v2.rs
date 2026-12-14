@@ -70,7 +70,7 @@ use super::{
         CHILD_TIMEOUT, EXAMPLE_CONFIG, GUIDE_PI_HEADING, GUIDE_V2_HEADING, MODEL_ID, OpenCodeTrace, PROMPT,
         PROVIDER_ID, REPLY, assert_not_timed_out, assert_requests_carry_injected_credential, fenced_blocks,
         fixture_path, gateway_config, gateway_credential, gateway_password, guide_section, pin_value_in, repo_root,
-        scripted_backend,
+        scripted_backend, workflow_job,
     },
 };
 
@@ -883,21 +883,24 @@ fn gateway_config_matches_the_v2_manifest() {
 
 #[test]
 fn opencode_v2_lane_is_wired_in_ci() {
-    // A Rust test that early-returns reports as PASSED, so a lane whose gate
-    // variable is never set would be invisibly dead. Assert CI actually sets it
-    // and verifies the download against the committed checksum.
     let workflow = repo_root().join(".github/workflows/integration.yaml");
     let yaml = std::fs::read_to_string(&workflow).expect("integration workflow should be readable");
+    let job = workflow_job(&yaml, "opencode-v2-cpu");
     for needle in [
         OPENCODE_V2_BIN_ENV,
         OPENCODE_V2_PINNED_VERSION,
         "opencode-cli-v2/",
-        "opencode_v2::",
+        "--no-run --message-format=json-render-diagnostics",
+        "PRAXIS_OPENCODE_V2_SUITE_BIN",
+        "working-directory: tests/integration",
+        "CARGO_PKG_NAME=praxis-tests-integration",
+        r#""$suite_bin" opencode_v2:: --nocapture"#,
     ] {
-        assert!(
-            yaml.contains(needle),
-            "{} must contain {needle:?}, or the OpenCode 2.x CPU lane is not really wired",
-            workflow.display()
-        );
+        assert!(job.contains(needle), "OpenCode 2.x CPU job must contain {needle:?}");
     }
+    assert_eq!(
+        job.matches("cargo test ").count(),
+        1,
+        "OpenCode 2.x CPU job must compile once and execute the suite without rebuilding"
+    );
 }

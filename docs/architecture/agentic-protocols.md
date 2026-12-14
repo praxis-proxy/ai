@@ -194,11 +194,11 @@ A `404` from a backend that issued no session is answered the same way, with
 
 #### Handshake
 
-The handshake runs as a filtered subrequest through a generated outbound chain:
-the `mcp_broker_backend` selector, any `outbound_filters`, and a
-`load_balancer` that references each server cluster by name. Server clusters
-must therefore be declared in top-level `clusters:`. Each exchange goes through
-the MCP client the hosted MCP paths use (`praxis_ai_apis::mcp_session`): `rmcp`
+The handshake runs as a filtered subrequest staged at the server's cluster,
+through an outbound chain of any `outbound_filters`. Server clusters must therefore be declared in top-level
+`clusters:`. The cluster's strategy picks the endpoint for `initialize`; every
+later exchange on the session is pinned to that endpoint. Each exchange goes
+through the MCP client the hosted MCP paths use (`praxis_ai_apis::mcp_session`): `rmcp`
 builds and decodes the JSON-RPC messages. No `rmcp` service is kept between
 exchanges, so an idle backend session holds no task and no standalone `GET`
 stream. Each reply is bounded by `max_response_bytes`: a decoded body over the
@@ -223,12 +223,15 @@ agent-loop deadline can shorten it. Each background session termination gets a
 fresh budget of the same length.
 
 A backend session exists only on the endpoint that issued it. The broker
-records the endpoint the handshake's `load_balancer` dialed and pins
-answers to server requests on the `initialize` stream,
-`notifications/initialized`, session `DELETE`, and every forwarded call to it
-through core's `pinned_endpoint_address`. The cluster's TLS and connection
-settings still apply, and on a multi-endpoint cluster each session stays on one
-replica. A `502` from the pinned endpoint drops the mapping and passes
+stages each handshake on the server's cluster with core's `StagedCluster`,
+records the endpoint core dialed, and pins answers to server requests on the
+`initialize` stream, `notifications/initialized`, discovery, and session
+`DELETE` to it. Forwarded calls reach the same endpoint through the main
+chain's `load_balancer` and core's `pinned_endpoint_address`. The cluster's
+TLS and connection settings still apply, and on a multi-endpoint cluster each
+session stays on one replica. Core picks the `initialize` endpoint before
+`outbound_filters` run, so a hash-based cluster can't key that pick on a header
+an outbound filter adds. A `502` from the pinned endpoint drops the mapping and passes
 through. So does a proxy `502` or `504` for a call that got no backend response
 at all (refused connection, reset, TLS failure, or timeout), so the next call
 initializes on a reachable replica. Sessionless backends are not pinned.

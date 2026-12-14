@@ -44,6 +44,11 @@ listeners:
     address: "127.0.0.1:8080"
     filter_chains: [compact-pipeline]
 
+clusters:
+  - name: "inference-backend"
+    endpoints:
+      - "127.0.0.1:11434"
+
 filter_chains:
   - name: compact-pipeline
     filters:
@@ -102,11 +107,9 @@ filter_chains:
         on_unsupported: continue
 
       - filter: openai_responses_compact
-        # This direct summarization callout is anonymous; no downstream or
-        # cluster authentication headers are forwarded.
+        # The summarizer receives no caller credentials.
         allow_pre_security_callout: true
-        inference_url: "http://localhost:11434/v1/chat/completions"
-        allow_private_inference_url: true
+        cluster: inference-backend
         default_model: llama3.2:1b
         timeout_ms: 60000
 
@@ -122,9 +125,7 @@ filter_chains:
 
       - filter: load_balancer
         clusters:
-          - name: "inference-backend"
-            endpoints:
-              - "127.0.0.1:11434"
+          - name: inference-backend
 
 insecure_options:
   allow_private_endpoints: true # example proxies to local backends

@@ -20,7 +20,7 @@ pub(crate) mod error;
 pub(crate) mod url;
 
 use std::{
-    net::{IpAddr, SocketAddr},
+    net::SocketAddr,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -30,7 +30,7 @@ use http::HeaderMap;
 use praxis_core::connectivity::{UrlResolutionPolicy, prepare_url_target_with_policy};
 use praxis_filter::{
     CalloutOutcome, CalloutResponse, FilterPipeline, FilteredSubrequestExecutor, RequestExtensions, StagedUpstream,
-    StagedUpstreamFallback, SubrequestRuntime, TlsPeerIdentity,
+    StagedUpstreamFallback, SubrequestRuntime,
 };
 
 #[cfg(feature = "openai-responses")]
@@ -312,7 +312,7 @@ impl ApiClient {
     pub(crate) fn outbound_execution(
         &self,
         pipeline: Arc<FilterPipeline>,
-        runtime: DownstreamRuntime,
+        runtime: SubrequestRuntime,
     ) -> OutboundExecution {
         OutboundExecution {
             pipeline,
@@ -459,7 +459,7 @@ impl ApiClient {
 
         let executor = FilteredSubrequestExecutor::for_callout(
             outbound.client.clone(),
-            outbound.runtime.runtime(),
+            outbound.runtime.clone(),
             OUTBOUND_CALLOUT_DEPTH,
             max_response_bytes,
             outbound.step_timeout.min(step_timeout),
@@ -492,35 +492,6 @@ impl ApiClient {
     }
 }
 
-/// Cloneable snapshot of the downstream attributes forwarded into each
-/// outbound sub-request.
-///
-/// Held so a fresh [`SubrequestRuntime`] can be built per callout without
-/// requiring [`SubrequestRuntime`] itself to be cloneable.
-#[derive(Clone)]
-pub(crate) struct DownstreamRuntime {
-    /// Original downstream client address.
-    pub client_addr: Option<IpAddr>,
-    /// Whether the original downstream connection used TLS.
-    pub downstream_tls: bool,
-    /// Verified downstream peer identity, when present.
-    pub peer_identity: Option<Arc<TlsPeerIdentity>>,
-    /// Start instant of the logical client request.
-    pub request_start: Instant,
-}
-
-impl DownstreamRuntime {
-    /// Materialize a per-sub-request [`SubrequestRuntime`] from the snapshot.
-    fn runtime(&self) -> SubrequestRuntime {
-        SubrequestRuntime::new(
-            self.client_addr,
-            self.downstream_tls,
-            self.peer_identity.clone(),
-            self.request_start,
-        )
-    }
-}
-
 /// Prebuilt context for routing configured API callouts through a bound
 /// outbound filter chain via the [`FilteredSubrequestExecutor`].
 pub(crate) struct OutboundExecution {
@@ -531,7 +502,7 @@ pub(crate) struct OutboundExecution {
     /// Per-sub-request step timeout.
     step_timeout: Duration,
     /// Downstream attributes forwarded into each sub-request.
-    runtime: DownstreamRuntime,
+    runtime: SubrequestRuntime,
     /// Trusted caller context projected into each child callout.
     callout_identity: Option<CalloutIdentity>,
     /// Exact authority for an optional caller-scoped Authorization credential.
@@ -655,12 +626,7 @@ mod tests {
         pipeline.set_allow_private_upstreams(true);
         client.outbound_execution(
             Arc::new(pipeline),
-            DownstreamRuntime {
-                client_addr: None,
-                downstream_tls: false,
-                peer_identity: None,
-                request_start: Instant::now(),
-            },
+            SubrequestRuntime::new(None, false, None, Instant::now()),
         )
     }
 

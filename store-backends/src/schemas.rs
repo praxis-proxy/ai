@@ -1165,6 +1165,21 @@ mod tests {
 
     use super::*;
 
+    /// Names a DDL batch creates, in sorted order.
+    fn created_names(ddl: &[String]) -> Vec<String> {
+        let mut names: Vec<String> = ddl
+            .iter()
+            .flat_map(|statement| {
+                statement.split(';').filter_map(|part| {
+                    let (_, rest) = part.split_once("IF NOT EXISTS ")?;
+                    Some(rest.split([' ', '(']).next()?.to_owned())
+                })
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
     #[test]
     fn valid_table_name() {
         validate_identifier("openai_responses").expect("valid name should pass");
@@ -1335,6 +1350,25 @@ mod tests {
             !err.to_string().contains("legacy-item-position-repair"),
             "non-database errors must not suggest a duplicate-position repair: {err}"
         );
+    }
+
+    #[test]
+    fn schema_objects_match_generated_ddl() {
+        for items in [None, Some("test_items")] {
+            let tables = TableNames {
+                responses: "test_responses".to_owned(),
+                conversations: "test_conversations".to_owned(),
+                items: items.map(str::to_owned),
+            };
+            let ddl = generate_ddl(&tables, SqlDialect::Sqlite).expect("valid names");
+            let mut inventory: Vec<String> =
+                praxis_ai_store::responses_schema_objects("test_responses", "test_conversations", items)
+                    .into_iter()
+                    .map(|object| object.name)
+                    .collect();
+            inventory.sort();
+            assert_eq!(inventory, created_names(&ddl), "items: {items:?}");
+        }
     }
 
     #[test]

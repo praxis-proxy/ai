@@ -6,8 +6,8 @@
 
 use praxis_core::config::Config;
 use praxis_test_utils::{
-    McpMockConfig, McpMockServerGuard, McpToolFixture, free_port, http_send, parse_body, parse_header, parse_status,
-    start_mcp_mock_server_with_config, start_proxy,
+    McpMockConfig, McpMockServerGuard, McpToolFixture, PraxisProcess, free_port, http_send, parse_body, parse_header,
+    parse_status, start_mcp_mock_server_with_config, start_proxy,
 };
 
 // -----------------------------------------------------------------------------
@@ -317,15 +317,7 @@ fn current_profile_pins_backend_session_to_its_endpoint() {
     let replica_a = start_session_backend("get_weather");
     let replica_b = start_session_backend("get_weather");
     let calendar = start_session_backend("create_event");
-    let yaml = session_broker_yaml(&replica_a, &calendar, "").replacen(
-        &format!("endpoints: [\"{}\"]", replica_a.endpoint()),
-        &format!(
-            "endpoints: [\"{}\", \"{}\"]",
-            replica_a.endpoint(),
-            replica_b.endpoint()
-        ),
-        1,
-    );
+    let yaml = with_weather_replicas(&session_broker_yaml(&replica_a, &calendar, ""), &replica_a, &replica_b);
     let proxy = start_proxy(&Config::from_yaml(&yaml).unwrap());
     let gateway = initialize_gateway(proxy.addr());
 
@@ -371,15 +363,7 @@ fn current_profile_unreachable_pinned_replica_reinitializes_on_survivor() {
     let replica_a = start_session_backend("get_weather");
     let replica_b = start_session_backend("get_weather");
     let calendar = start_session_backend("create_event");
-    let yaml = session_broker_yaml(&replica_a, &calendar, "").replacen(
-        &format!("endpoints: [\"{}\"]", replica_a.endpoint()),
-        &format!(
-            "endpoints: [\"{}\", \"{}\"]",
-            replica_a.endpoint(),
-            replica_b.endpoint()
-        ),
-        1,
-    );
+    let yaml = with_weather_replicas(&session_broker_yaml(&replica_a, &calendar, ""), &replica_a, &replica_b);
     let proxy = start_proxy(&Config::from_yaml(&yaml).unwrap());
     let gateway = initialize_gateway(proxy.addr());
 
@@ -417,6 +401,116 @@ fn current_profile_unreachable_pinned_replica_reinitializes_on_survivor() {
         survivor.tool_call_count("get_weather"),
         1,
         "the recovered call must reach the surviving replica"
+    );
+}
+
+#[test]
+fn current_profile_initializes_backend_sessions_on_healthy_endpoints_only() {
+    // Two replicas of the weather server behind one cluster; health checks
+    // mark `down` unhealthy while it still serves MCP, so any exchange that
+    // ignores health would succeed there and pin its session to it.
+    // Round-robin over four handshakes would reach both replicas. Health
+    // checks run in the server binary, not the in-process harness.
+    let healthy = start_session_backend("get_weather");
+    let down = start_mcp_mock_server_with_config(McpMockConfig {
+        enforce_sessions: true,
+        // Answers the GET probe with 404 instead of the 405 the probe expects.
+        serve_get_stream: true,
+        tools: vec![McpToolFixture::new("get_weather")],
+        ..McpMockConfig::default()
+    });
+    let calendar = start_session_backend("create_event");
+    let yaml = with_weather_health_check(&with_weather_replicas(
+        &session_broker_yaml(&healthy, &calendar, ""),
+        &healthy,
+        &down,
+    ));
+    let addr = Config::from_yaml(&yaml).unwrap().listeners[0].address.clone();
+    let _proxy = PraxisProcess::spawn(&yaml, &addr);
+    wait_for_probes(&down, 2);
+
+    for id in 1..=4 {
+        let gateway = initialize_gateway(&addr);
+        for call in 0..2 {
+            let raw = http_send(&addr, &tools_call(&gateway, id * 10 + call, "weather_get_weather"));
+            assert_eq!(parse_status(&raw), 200, "session {id} call {call} must succeed: {raw}");
+        }
+    }
+
+    assert_eq!(
+        healthy.sessions_minted(),
+        4,
+        "every backend session must be created on the healthy replica"
+    );
+    assert_eq!(
+        healthy.method_count("notifications/initialized"),
+        4,
+        "each handshake must complete on the healthy replica"
+    );
+    assert_eq!(
+        healthy.tool_call_count("get_weather"),
+        8,
+        "every call must stay on the session's healthy replica"
+    );
+    let mcp_on_down: Vec<_> = down
+        .received_requests()
+        .into_iter()
+        .filter(|request| request.http_method != "GET")
+        .map(|request| (request.http_method, request.json_rpc_method))
+        .collect();
+    assert!(
+        mcp_on_down.is_empty(),
+        "the unhealthy replica may receive health probes only: {mcp_on_down:?}"
+    );
+}
+
+#[test]
+fn current_profile_backend_handshake_follows_allowed_private_upstreams() {
+    let weather = start_session_backend("get_weather");
+    let calendar = start_session_backend("create_event");
+    let yaml = with_weather_hostname(&session_broker_yaml(&weather, &calendar, ""), &weather).replace(
+        "  allow_private_endpoints: true\n",
+        "  allow_private_endpoints: true\n  allow_private_upstreams: true\n",
+    );
+    let proxy = start_proxy(&Config::from_yaml(&yaml).unwrap());
+    let gateway = initialize_gateway(proxy.addr());
+
+    let raw = http_send(proxy.addr(), &tools_call(&gateway, 1, "weather_get_weather"));
+
+    assert_eq!(
+        parse_status(&raw),
+        200,
+        "an allowed private upstream must be reachable: {raw}"
+    );
+    let body: serde_json::Value = serde_json::from_str(&parse_body(&raw)).unwrap();
+    assert_eq!(
+        body["result"]["content"][0]["text"], "mock result for get_weather",
+        "the call must reach the backend: {body}"
+    );
+    assert_eq!(
+        weather.method_count("initialize"),
+        1,
+        "the handshake must dial the private upstream"
+    );
+}
+
+#[test]
+fn current_profile_backend_handshake_refuses_private_upstreams_by_default() {
+    let weather = start_session_backend("get_weather");
+    let calendar = start_session_backend("create_event");
+    let yaml = with_weather_hostname(&session_broker_yaml(&weather, &calendar, ""), &weather);
+    let proxy = start_proxy(&Config::from_yaml(&yaml).unwrap());
+    let gateway = initialize_gateway(proxy.addr());
+
+    let raw = http_send(proxy.addr(), &tools_call(&gateway, 1, "weather_get_weather"));
+
+    assert_eq!(parse_status(&raw), 200, "a failed handshake is a JSON-RPC error: {raw}");
+    let body: serde_json::Value = serde_json::from_str(&parse_body(&raw)).unwrap();
+    assert_eq!(body["error"]["code"], -32603, "the handshake must fail: {body}");
+    assert_eq!(
+        weather.received_requests().len(),
+        0,
+        "a private upstream must not be dialed unless the operator allows it"
     );
 }
 
@@ -502,15 +596,7 @@ fn current_profile_handshake_answers_backend_ping_before_initialize_result() {
     };
     let (replica_a, replica_b) = (ping_backend(), ping_backend());
     let calendar = start_session_backend("create_event");
-    let yaml = session_broker_yaml(&replica_a, &calendar, "").replacen(
-        &format!("endpoints: [\"{}\"]", replica_a.endpoint()),
-        &format!(
-            "endpoints: [\"{}\", \"{}\"]",
-            replica_a.endpoint(),
-            replica_b.endpoint()
-        ),
-        1,
-    );
+    let yaml = with_weather_replicas(&session_broker_yaml(&replica_a, &calendar, ""), &replica_a, &replica_b);
     let proxy = start_proxy(&Config::from_yaml(&yaml).unwrap());
     let gateway = initialize_gateway(proxy.addr());
 
@@ -575,12 +661,102 @@ fn current_profile_handshake_answers_backend_ping_before_initialize_result() {
 }
 
 #[test]
+fn current_profile_ping_reply_shares_the_stream_slot_at_max_connections() {
+    // One connection slot. The `initialize` stream holds it while the server
+    // waits for the pong, so the pong must share the stream's slot instead of
+    // claiming a second one.
+    let weather = start_mcp_mock_server_with_config(McpMockConfig {
+        enforce_sessions: true,
+        ping_before_initialize_result: true,
+        tools: vec![McpToolFixture::new("get_weather")],
+        ..McpMockConfig::default()
+    });
+    let calendar = start_session_backend("create_event");
+    let yaml = with_weather_max_connections(&session_broker_yaml(&weather, &calendar, ""), &weather);
+    let proxy = start_proxy(&Config::from_yaml(&yaml).unwrap());
+    let gateway = initialize_gateway(proxy.addr());
+
+    let raw = http_send(proxy.addr(), &tools_call(&gateway, 7, "weather_get_weather"));
+
+    assert_eq!(parse_status(&raw), 200, "tools/call should succeed: {raw}");
+    let body: serde_json::Value = serde_json::from_str(&parse_body(&raw)).unwrap();
+    assert_eq!(
+        body["result"]["content"][0]["text"], "mock result for get_weather",
+        "the handshake must complete once the ping is answered: {body}"
+    );
+    let pongs = weather
+        .received_requests()
+        .into_iter()
+        .filter(|r| r.json_rpc_method.is_none())
+        .count();
+    assert_eq!(
+        pongs, 1,
+        "the pong must reach the server while the stream holds the slot"
+    );
+}
+
+#[test]
+fn current_profile_pinned_exchange_still_counts_against_max_connections() {
+    // One connection slot. While one gateway session's `initialize` stream
+    // holds it, another gateway session's termination is pinned to the same
+    // endpoint but belongs to no open stream, so it is shed.
+    let weather = start_mcp_mock_server_with_config(McpMockConfig {
+        enforce_sessions: true,
+        ping_before_initialize_result: true,
+        initialize_result_delay: Some(std::time::Duration::from_millis(1000)),
+        tools: vec![McpToolFixture::new("get_weather")],
+        ..McpMockConfig::default()
+    });
+    let calendar = start_session_backend("create_event");
+    let yaml = with_weather_max_connections(&session_broker_yaml(&weather, &calendar, ""), &weather);
+    let proxy = start_proxy(&Config::from_yaml(&yaml).unwrap());
+    let ending = initialize_gateway(proxy.addr());
+    let raw = http_send(proxy.addr(), &tools_call(&ending, 3, "weather_get_weather"));
+    assert_eq!(parse_status(&raw), 200, "the first session's call succeeds: {raw}");
+
+    let holding = initialize_gateway(proxy.addr());
+    let addr = proxy.addr().to_owned();
+    let call = tools_call(&holding, 4, "weather_get_weather");
+    let held = std::thread::spawn(move || http_send(&addr, &call));
+    let second_pong = serde_json::json!("mock-ping-mock-mcp-session-2");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !weather
+        .received_requests()
+        .iter()
+        .any(|r| r.json_rpc_method.is_none() && r.json_rpc_id.as_ref() == Some(&second_pong))
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the held handshake's pong must reach the server"
+        );
+        std::thread::yield_now();
+    }
+    let raw = http_send(
+        proxy.addr(),
+        &format!("DELETE /mcp HTTP/1.1\r\nHost: localhost\r\nMcp-Session-Id: {ending}\r\nConnection: close\r\n\r\n"),
+    );
+    let call = held.join().unwrap();
+
+    assert_eq!(parse_status(&raw), 204, "the gateway session ends: {raw}");
+    assert_eq!(parse_status(&call), 200, "the held handshake completes: {call}");
+    let terminations = weather
+        .received_requests()
+        .into_iter()
+        .filter(|r| r.http_method == "DELETE")
+        .count();
+    assert_eq!(
+        terminations, 0,
+        "a pinned exchange outside the open stream must not take its slot"
+    );
+}
+
+#[test]
 fn current_profile_handshake_works_through_a_buffering_outbound_filter() {
-    // `json_body` buffers response bodies, so the handshake reply is read
-    // whole instead of streamed.
+    // `json_body` with a response operation buffers response bodies, so the
+    // handshake reply is read whole instead of streamed.
     let weather = start_session_backend("get_weather");
     let calendar = start_session_backend("create_event");
-    let extra = "outbound_filters:\n            - filter: json_body\n              content_types: [application/json]\n              request_extract:\n                - pointer: /method\n                  metadata: mcp.method";
+    let extra = "outbound_filters:\n            - filter: json_body\n              content_types: [application/json]\n              request_extract:\n                - pointer: /method\n                  metadata: mcp.method\n              response_remove: [/unused]";
     let proxy = start_proxy(&Config::from_yaml(&session_broker_yaml(&weather, &calendar, extra)).unwrap());
     let gateway = initialize_gateway(proxy.addr());
 
@@ -655,6 +831,160 @@ fn current_profile_discovery_follows_a_changed_tool_list() {
         weather.method_count("tools/list"),
         2,
         "the refreshed listing is reused while fresh"
+    );
+}
+
+#[test]
+fn current_profile_discovery_outage_is_an_error_not_an_empty_list() {
+    // The only server discovers its tools and nothing listens on its port.
+    let proxy_port = free_port();
+    let dead_port = free_port();
+    let yaml = format!(
+        r#"
+listeners:
+  - name: default
+    address: "127.0.0.1:{proxy_port}"
+    filter_chains: [main]
+clusters:
+  - name: weather-mcp
+    endpoints: ["127.0.0.1:{dead_port}"]
+filter_chains:
+  - name: main
+    filters:
+      - filter: mcp
+        path: /mcp
+        discovery: {{}}
+        backend_sessions:
+          handshake_timeout_ms: 2000
+        servers:
+          - name: weather
+            cluster: weather-mcp
+            path: /mcp
+            tool_prefix: "weather_"
+            discover: true
+      - filter: load_balancer
+        clusters:
+          - name: weather-mcp
+insecure_options:
+  allow_private_endpoints: true
+"#
+    );
+    let proxy = start_proxy(&Config::from_yaml(&yaml).unwrap());
+    let gateway = initialize_gateway(proxy.addr());
+
+    let raw = http_send(
+        proxy.addr(),
+        &json_post(
+            "/mcp",
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+            Some(&gateway),
+        ),
+    );
+
+    assert_eq!(parse_status(&raw), 200, "a JSON-RPC error on the session: {raw}");
+    let body: serde_json::Value = serde_json::from_str(&parse_body(&raw)).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "error": {
+                "code": -32603,
+                "message": "tool discovery failed",
+                // The chain answers the refused dial with 502, a rejection.
+                "data": {"servers": [{"server": "weather", "reason": "rejected"}]},
+            },
+        }),
+        "an outage must not read as an empty catalog"
+    );
+}
+
+#[test]
+fn current_profile_discovery_runs_on_the_backend_session_endpoint() {
+    // Two replicas behind one cluster, each knowing only the sessions it
+    // minted. Round-robin would move the exchanges after `initialize` to the
+    // other replica, which rejects the unknown session.
+    let replica_a = start_session_backend("radar");
+    let replica_b = start_session_backend("radar");
+    let calendar = start_session_backend("create_event");
+    let yaml = with_weather_replicas(&discovery_broker_yaml(&replica_a, &calendar), &replica_a, &replica_b);
+    let proxy = start_proxy(&Config::from_yaml(&yaml).unwrap());
+    let gateway = initialize_gateway(proxy.addr());
+
+    assert_eq!(
+        listed_tools(proxy.addr(), &gateway),
+        ["weather_radar", "cal_create_event"],
+        "discovery must list the tools of the session's replica"
+    );
+    let raw = http_send(proxy.addr(), &tools_call(&gateway, 3, "weather_radar"));
+    assert_eq!(parse_status(&raw), 200, "a discovered tool is callable: {raw}");
+
+    let (owner, other) = owner_and_other(&replica_a, &replica_b);
+    assert_eq!(
+        owner.method_count("notifications/initialized"),
+        1,
+        "notifications/initialized must reach the replica that minted the session"
+    );
+    // `max_age_ms` may expire before the call and refresh discovery, so
+    // allow more than one listing as long as each runs in the session.
+    let listings = owner.session_ids_for("tools/list");
+    assert!(
+        !listings.is_empty() && listings.iter().all(|id| id.as_deref() == Some("mock-mcp-session-1")),
+        "discovery must run in the session on its replica"
+    );
+    assert_eq!(
+        owner.tool_call_count("radar"),
+        1,
+        "the call must reach the session's replica"
+    );
+    assert_eq!(
+        other.received_requests().len(),
+        0,
+        "nothing may reach the replica without the session"
+    );
+}
+
+#[test]
+fn current_profile_delete_terminates_backend_session_on_its_endpoint() {
+    let replica_a = start_session_backend("get_weather");
+    let replica_b = start_session_backend("get_weather");
+    let calendar = start_session_backend("create_event");
+    let yaml = with_weather_replicas(&session_broker_yaml(&replica_a, &calendar, ""), &replica_a, &replica_b);
+    let proxy = start_proxy(&Config::from_yaml(&yaml).unwrap());
+    let gateway = initialize_gateway(proxy.addr());
+    let raw = http_send(proxy.addr(), &tools_call(&gateway, 1, "weather_get_weather"));
+    assert_eq!(parse_status(&raw), 200, "first call must succeed: {raw}");
+
+    let raw = http_send(
+        proxy.addr(),
+        &format!("DELETE /mcp HTTP/1.1\r\nHost: localhost\r\nMcp-Session-Id: {gateway}\r\nConnection: close\r\n\r\n"),
+    );
+
+    assert_eq!(parse_status(&raw), 204, "gateway DELETE must succeed: {raw}");
+    let (owner, other) = owner_and_other(&replica_a, &replica_b);
+    let deletes: Vec<_> = owner
+        .received_requests()
+        .into_iter()
+        .filter(|r| r.http_method == "DELETE")
+        .collect();
+    assert_eq!(
+        deletes.len(),
+        1,
+        "the DELETE must reach the replica holding the session"
+    );
+    assert_eq!(
+        deletes[0]
+            .headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case("mcp-session-id"))
+            .map(|(_, v)| v.as_str()),
+        Some("mock-mcp-session-1"),
+        "the DELETE must name the backend session"
+    );
+    assert_eq!(
+        other.received_requests().len(),
+        0,
+        "nothing may reach the replica without the session"
     );
 }
 
@@ -856,6 +1186,84 @@ fn discovery_broker_yaml(weather: &McpMockServerGuard, calendar: &McpMockServerG
             "            tool_prefix: \"weather_\"\n            tools:\n              - name: get_weather",
             "            tool_prefix: \"weather_\"\n            discover: true",
         )
+}
+
+/// `yaml` with the weather cluster limited to one connection.
+fn with_weather_max_connections(yaml: &str, weather: &McpMockServerGuard) -> String {
+    yaml.replacen(
+        &format!("endpoints: [\"{}\"]\n", weather.endpoint()),
+        &format!("endpoints: [\"{}\"]\n    max_connections: 1\n", weather.endpoint()),
+        1,
+    )
+}
+
+/// `yaml` with the weather cluster served by two replicas, `a` and `b`.
+fn with_weather_replicas(yaml: &str, a: &McpMockServerGuard, b: &McpMockServerGuard) -> String {
+    yaml.replacen(
+        &format!("endpoints: [\"{}\"]", a.endpoint()),
+        &format!("endpoints: [\"{}\", \"{}\"]", a.endpoint(), b.endpoint()),
+        1,
+    )
+}
+
+/// `yaml` with an HTTP health check on the weather cluster. A probe of
+/// `/healthz` passes on a mock answering every GET with 405; one marked
+/// unhealthy after a single failure.
+fn with_weather_health_check(yaml: &str) -> String {
+    yaml.replacen(
+        "  - name: calendar-mcp\n",
+        "    health_check:\n      type: http\n      path: /healthz\n      expected_status: 405\n      \
+         interval_ms: 1000\n      timeout_ms: 900\n      unhealthy_threshold: 1\n  - name: calendar-mcp\n",
+        1,
+    )
+    .replace(
+        "  allow_private_endpoints: true\n",
+        "  allow_private_endpoints: true\n  allow_private_health_checks: true\n",
+    )
+}
+
+/// `yaml` with the weather cluster addressed by a hostname that resolves to
+/// `backend`'s loopback address.
+fn with_weather_hostname(yaml: &str, backend: &McpMockServerGuard) -> String {
+    let port = backend.endpoint().rsplit_once(':').unwrap().1.to_owned();
+    yaml.replacen(
+        &format!("endpoints: [\"{}\"]", backend.endpoint()),
+        &format!("endpoints: [\"localhost:{port}\"]"),
+        1,
+    )
+}
+
+/// Wait until `backend` has received `count` health probes, so the probe
+/// before the last one has been evaluated.
+fn wait_for_probes(backend: &McpMockServerGuard, count: usize) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while backend
+        .received_requests()
+        .iter()
+        .filter(|request| request.http_method == "GET")
+        .count()
+        < count
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "health checks never probed {}",
+            backend.endpoint()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// The replica that minted the only backend session, then the other one.
+fn owner_and_other<'a>(
+    a: &'a McpMockServerGuard,
+    b: &'a McpMockServerGuard,
+) -> (&'a McpMockServerGuard, &'a McpMockServerGuard) {
+    assert_eq!(
+        a.sessions_minted() + b.sessions_minted(),
+        1,
+        "exactly one backend session must exist"
+    );
+    if a.sessions_minted() == 1 { (a, b) } else { (b, a) }
 }
 
 /// The tool names a gateway session's `tools/list` returns.

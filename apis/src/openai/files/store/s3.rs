@@ -3,13 +3,14 @@
 
 //! S3 byte storage for Files uploads and downloads.
 
+pub(crate) mod build;
 mod crypto;
 mod http_connector;
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use object_store::aws::AmazonS3Builder;
+use object_store::{aws::AmazonS3Builder, prefix::PrefixStore};
 
 use self::crypto::OpensslCryptoProvider;
 pub use self::http_connector::SubRequestHttpConnector;
@@ -57,6 +58,19 @@ impl S3FileStore {
         let store = builder.with_crypto_provider(Arc::new(OpensslCryptoProvider)).build()?;
         Ok(Self {
             adapter: ObjectStoreFileStore::new(store),
+        })
+    }
+
+    /// Like [`Self::new`], with every object key placed under `prefix`.
+    ///
+    /// `prefix` is a `/`-separated key prefix without a leading or trailing `/`.
+    ///
+    /// # Errors
+    /// Returns an error if the S3 client could not be built.
+    pub(crate) fn with_prefix(builder: AmazonS3Builder, prefix: &str) -> object_store::Result<Self> {
+        let store = builder.with_crypto_provider(Arc::new(OpensslCryptoProvider)).build()?;
+        Ok(Self {
+            adapter: ObjectStoreFileStore::new(PrefixStore::new(store, prefix)),
         })
     }
 }

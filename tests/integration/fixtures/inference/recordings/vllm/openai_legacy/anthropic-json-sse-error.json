@@ -46,8 +46,20 @@
                 }
               ],
               "model": "fixture-openai-model",
+              "parallel_tool_calls": false,
               "stream": false,
               "temperature": 0.5,
+              "tools": [
+                {
+                  "function": {
+                    "name": "weather",
+                    "parameters": {
+                      "type": "object"
+                    }
+                  },
+                  "type": "function"
+                }
+              ],
               "top_p": 0.9
             }
           }
@@ -118,6 +130,18 @@
               "model": "claude-fixture-model",
               "stream": false,
               "temperature": 0.5,
+              "tool_choice": {
+                "disable_parallel_tool_use": true,
+                "type": "auto"
+              },
+              "tools": [
+                {
+                  "input_schema": {
+                    "type": "object"
+                  },
+                  "name": "weather"
+                }
+              ],
               "top_p": 0.9
             }
           }

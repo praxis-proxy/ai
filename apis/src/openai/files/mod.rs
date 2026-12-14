@@ -12,6 +12,10 @@
 
 #[cfg(feature = "openai-files")]
 mod config;
+
+/// Registry name the file catalog is provisioned under.
+#[cfg(feature = "openai-files")]
+pub const FILE_CATALOG_NAME: &str = "file_catalog";
 #[cfg(feature = "openai-files")]
 pub(crate) mod contracts;
 #[cfg(feature = "openai-files")]
@@ -31,6 +35,8 @@ mod service;
 mod store;
 
 #[cfg(feature = "openai-files")]
+pub use config::{FILES_FILTER_NAME, catalog_backend_id, store_ref_config};
+#[cfg(feature = "openai-files")]
 pub use contracts::{FilePurpose, InvalidField, ListOrder as FileListOrder, UploadPurpose};
 #[cfg(feature = "openai-files")]
 pub use filter::OpenaiFilesFilter;
@@ -42,7 +48,8 @@ pub use openapi::implementation_openapi_json;
 pub use praxis_ai_store::{CatalogError, FileCatalog};
 #[cfg(feature = "openai-files")]
 pub use service::{
-    DefaultFileService, FileDownload, FileService, FileServiceConfigError, FileServiceError, FileUploadSession,
+    DefaultFileService, FileDownload, FileService, FileServiceConfigError, FileServiceError, FileServiceLimits,
+    FileUploadSession,
 };
 #[cfg(feature = "openai-files")]
 pub use store::{FileStore, FileStoreError, FileStoreWriter};

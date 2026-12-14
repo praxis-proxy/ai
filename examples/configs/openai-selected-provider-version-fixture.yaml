@@ -31,6 +31,8 @@ filter_chains:
 
       - filter: openai_chat_completions_to_anthropic
         api_version: "2026-10-21"
+        # Return one choice if a client asks for several.
+        allow_lossy_features: [multiple_choices]
         max_body_bytes: 1048576
 
       # A native Messages default must not override the translated contract.

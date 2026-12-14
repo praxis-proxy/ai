@@ -1,0 +1,21 @@
+{
+  "provenance": {
+    "kind": "synthetic",
+    "source_id": "issue-2186-you-optional-fields",
+    "schema": "https://you.com/docs/api-reference/search/v1-search.md"
+  },
+  "response": {
+    "results": {
+      "web": [
+        {"url": "https://example.org/untitled", "snippets": ["first excerpt", "second excerpt — café"]},
+        {"title": "Empty description", "url": "https://example.org/empty", "description": "", "snippets": ["third excerpt"]},
+        {"title": " ", "url": "https://example.org/blank", "description": " \t", "snippets": ["", " ", "fourth excerpt"]},
+        {"title": "Missing description", "url": "https://example.org/missing", "snippets": ["fifth excerpt"]},
+        {"title": "Control", "url": "https://example.org/control", "description": "original description", "snippets": ["unused fallback"]},
+        {"url": "https://example.org/url-only"},
+        {"title": "No URL", "snippets": ["unusable result"]}
+      ]
+    }
+  },
+  "expected_tool_result": "[1] https://example.org/untitled\nhttps://example.org/untitled\nfirst excerpt\nsecond excerpt — café\n\n[2] Empty description\nhttps://example.org/empty\nthird excerpt\n\n[3] https://example.org/blank\nhttps://example.org/blank\nfourth excerpt\n\n[4] Missing description\nhttps://example.org/missing\nfifth excerpt\n\n[5] Control\nhttps://example.org/control\noriginal description\n\n[6] https://example.org/url-only\nhttps://example.org/url-only\n"
+}

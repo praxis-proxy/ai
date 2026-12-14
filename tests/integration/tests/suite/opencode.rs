@@ -188,6 +188,23 @@ pub(super) fn workflow_job(yaml: &str, job: &str) -> String {
     std::iter::once(first).chain(body).collect::<Vec<_>>().join("\n")
 }
 
+/// The text of the `on:` trigger `trigger` in a GitHub Actions workflow,
+/// from its `  trigger:` line up to the next line indented less than the
+/// trigger's body.
+///
+/// The same plain-text scan as [`workflow_job`]; it scopes a check to one
+/// event so an identical path list under another trigger (`push:`) cannot
+/// satisfy it.
+pub(super) fn workflow_trigger(yaml: &str, trigger: &str) -> String {
+    let header = format!("  {trigger}:");
+    let mut lines = yaml.lines().skip_while(|line| line.trim_end() != header);
+    let first = lines
+        .next()
+        .unwrap_or_else(|| panic!("workflow should define trigger `{trigger}`"));
+    let body = lines.take_while(|line| line.trim_end().is_empty() || line.starts_with("    "));
+    std::iter::once(first).chain(body).collect::<Vec<_>>().join("\n")
+}
+
 /// The gateway password these tests inject in place of `GATEWAY_AUTH_PASSWORD`.
 ///
 /// Drawn once per test process from the OS RNG rather than a source literal, so
@@ -1056,19 +1073,23 @@ fn header_lookup_is_case_insensitive_and_absent_safe() {
 
 #[test]
 fn opencode_lane_is_wired_in_ci() {
-    // A Rust test that early-returns reports as PASSED, so a lane whose gate
-    // variable is never set would be invisibly dead. Assert CI actually sets it.
     let workflow = repo_root().join(".github/workflows/integration.yaml");
     let yaml = std::fs::read_to_string(&workflow).expect("integration workflow should be readable");
-
-    assert!(
-        yaml.contains(OPENCODE_BIN_ENV),
-        "{} must set {OPENCODE_BIN_ENV}, or the OpenCode acceptance lane silently never runs",
-        workflow.display()
-    );
-    assert!(
-        yaml.contains(OPENCODE_PINNED_VERSION),
-        "{} must install the pinned OpenCode version {OPENCODE_PINNED_VERSION}",
-        workflow.display()
+    let job = workflow_job(&yaml, "opencode-cpu");
+    for needle in [
+        OPENCODE_BIN_ENV,
+        OPENCODE_PINNED_VERSION,
+        "--no-run --message-format=json-render-diagnostics",
+        "PRAXIS_OPENCODE_SUITE_BIN",
+        "working-directory: tests/integration",
+        "CARGO_PKG_NAME=praxis-tests-integration",
+        r#""$suite_bin" opencode:: --nocapture"#,
+    ] {
+        assert!(job.contains(needle), "OpenCode CPU job must contain {needle:?}");
+    }
+    assert_eq!(
+        job.matches("cargo test ").count(),
+        1,
+        "OpenCode CPU job must compile once and execute the suite without rebuilding"
     );
 }

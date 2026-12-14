@@ -13,11 +13,12 @@
 //! [`FilteredMcpBackendClient`] runs each exchange through
 //! [`McpSessionClient`], the MCP client the hosted MCP paths share: `rmcp`
 //! builds and decodes the JSON-RPC messages, and the filtered subrequest
-//! transport runs them through the broker's generated outbound chain. Replies
+//! transport stages them at the server's cluster and runs the broker's
+//! outbound chain around them. Replies
 //! are bounded before they are parsed, and an `initialize` reply on an SSE
 //! stream completes when it arrives even if the backend keeps the stream open.
 
-use std::{fmt, sync::Arc, time::Duration};
+use std::{collections::HashMap, fmt, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use http::{HeaderName, HeaderValue};
@@ -25,11 +26,12 @@ use praxis_ai_apis::mcp_session::{
     McpInitializeError, McpListingScope, McpSessionCallout, McpSessionClient, McpSessionError, McpSessionInit,
     McpToolPage,
 };
-use praxis_filter::FilterPipeline;
+use praxis_filter::{ClusterRef, FilterPipeline};
+use tracing::warn;
 
 use super::{
     discovery::{ListingScope, McpToolPages},
-    selector::BrokerBackendCluster,
+    stage::ClusterStage,
 };
 
 // -----------------------------------------------------------------------------
@@ -49,11 +51,14 @@ pub(crate) const MCP_PROTOCOL_VERSION: HeaderName = HeaderName::from_static("mcp
 /// The backend MCP server a lifecycle exchange targets.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct BackendTarget<'a> {
-    /// Top-level cluster the handshake chain dials.
+    /// Top-level cluster the exchange is staged at.
     pub cluster: &'a Arc<str>,
     /// Backend MCP endpoint path.
     pub path: &'a str,
 }
+
+/// Server clusters resolved at config load, by name.
+pub(crate) type BackendClusters = HashMap<Arc<str>, ClusterRef>;
 
 /// Request-scoped resources one backend exchange runs with.
 pub(crate) type BackendCallout = McpSessionCallout;
@@ -186,9 +191,10 @@ impl From<McpSessionError> for McpBackendError {
 ///
 /// Implementations must bound every response they read and keep timeout,
 /// transport, protocol, malformed-reply, and oversized-reply failures
-/// distinct.
+/// distinct. Discovery inside a backend session lists tools through the same
+/// client, so it also fetches `tools/list` pages.
 #[async_trait]
-pub(crate) trait McpBackendClient: Send + Sync {
+pub(crate) trait McpBackendClient: McpToolPages {
     /// Send `initialize` and capture the backend session.
     async fn initialize(
         &self,
@@ -226,19 +232,53 @@ pub(crate) trait McpBackendClient: Send + Sync {
 // FilteredMcpBackendClient
 // -----------------------------------------------------------------------------
 
-/// [`McpBackendClient`] backed by [`McpSessionClient`] over the broker's
-/// generated outbound chain.
+/// [`McpBackendClient`] backed by [`McpSessionClient`], staging each
+/// exchange at its server's cluster.
 pub(crate) struct FilteredMcpBackendClient {
-    /// Shared MCP session client bound to the handshake chain.
-    client: McpSessionClient,
+    /// The broker's bound outbound chain. Held here, not inside an
+    /// [`McpSessionClient`], so configuration can reach it to install server
+    /// runtime resources.
+    pipeline: Arc<FilterPipeline>,
+    /// Clusters the exchanges are staged at.
+    clusters: BackendClusters,
+    /// Response ceiling for each exchange.
+    max_response_bytes: usize,
+    /// Per-exchange timeout.
+    step_timeout: Duration,
 }
 
 impl FilteredMcpBackendClient {
-    /// Build a client over the bound handshake chain.
-    pub(crate) fn new(pipeline: Arc<FilterPipeline>, max_response_bytes: usize, step_timeout: Duration) -> Self {
+    /// Build a client over the bound outbound chain and resolved clusters.
+    pub(crate) fn new(
+        pipeline: Arc<FilterPipeline>,
+        clusters: BackendClusters,
+        max_response_bytes: usize,
+        step_timeout: Duration,
+    ) -> Self {
         Self {
-            client: McpSessionClient::new(pipeline, max_response_bytes, step_timeout),
+            pipeline,
+            clusters,
+            max_response_bytes,
+            step_timeout,
         }
+    }
+
+    /// The MCP client one exchange runs through.
+    fn client(&self) -> McpSessionClient {
+        McpSessionClient::new(Arc::clone(&self.pipeline), self.max_response_bytes, self.step_timeout)
+    }
+
+    /// Stage an exchange at `target`'s cluster, pinned to `endpoint` when a
+    /// backend session already lives there.
+    ///
+    /// Every target comes from the server list the clusters were resolved
+    /// from, so a miss is a broker bug; it fails the exchange.
+    fn stage(&self, target: BackendTarget<'_>, endpoint: Option<Arc<str>>) -> Result<ClusterStage, McpBackendError> {
+        let Some(cluster) = self.clusters.get(target.cluster) else {
+            warn!(cluster = %target.cluster, "mcp: backend cluster was not resolved");
+            return Err(McpBackendError::Transport);
+        };
+        Ok(ClusterStage::new(cluster, endpoint))
     }
 }
 
@@ -250,26 +290,27 @@ impl McpBackendClient for FilteredMcpBackendClient {
         protocol_version: &str,
         callout: &BackendCallout,
     ) -> Result<BackendInit, InitializeFailure> {
-        // Unpinned: the load balancer picks the endpoint, and the selector
+        // Unpinned: the cluster's strategy picks the endpoint, and the stage
         // records it so later exchanges reach the session's endpoint.
-        let staged = BrokerBackendCluster::new(Arc::clone(target.cluster), None);
-        let dialed = Arc::clone(&staged.dialed);
-        let init = Box::pin(
-            self.client
-                .initialize(target.path, Arc::new(staged), callout, protocol_version),
-        )
+        let stage = Arc::new(self.stage(target, None)?);
+        let init = Box::pin(self.client().initialize(
+            target.path,
+            Arc::<ClusterStage>::clone(&stage),
+            callout,
+            protocol_version,
+        ))
         .await
         .map_err(|failure: McpInitializeError| InitializeFailure {
             error: failure.error.into(),
             issued: failure.issued_session.map(|session_id| IssuedSession {
                 session_id,
-                endpoint: dialed.get().cloned(),
+                endpoint: stage.dialed(),
             }),
         })?;
         Ok(BackendInit {
             protocol_version: init.protocol_version,
             session_id: init.session_id,
-            endpoint: dialed.get().cloned(),
+            endpoint: stage.dialed(),
         })
     }
 
@@ -279,9 +320,9 @@ impl McpBackendClient for FilteredMcpBackendClient {
         session: &BackendInit,
         callout: &BackendCallout,
     ) -> Result<(), McpBackendError> {
-        let stage = Arc::new(pinned_stage(target, session));
+        let stage = Arc::new(self.stage(target, session.endpoint.clone())?);
         Box::pin(
-            self.client
+            self.client()
                 .send_initialized(target.path, stage, callout, &session_init(session)),
         )
         .await
@@ -294,9 +335,9 @@ impl McpBackendClient for FilteredMcpBackendClient {
         session: &BackendInit,
         callout: &BackendCallout,
     ) -> Result<(), McpBackendError> {
-        let stage = Arc::new(pinned_stage(target, session));
+        let stage = Arc::new(self.stage(target, session.endpoint.clone())?);
         Box::pin(
-            self.client
+            self.client()
                 .terminate(target.path, stage, callout, &session_init(session)),
         )
         .await
@@ -309,12 +350,9 @@ impl McpBackendClient for FilteredMcpBackendClient {
         session: &IssuedSession,
         callout: &BackendCallout,
     ) -> Result<(), McpBackendError> {
-        let stage = Arc::new(BrokerBackendCluster::new(
-            Arc::clone(target.cluster),
-            session.endpoint.clone(),
-        ));
+        let stage = Arc::new(self.stage(target, session.endpoint.clone())?);
         Box::pin(
-            self.client
+            self.client()
                 .terminate_issued(target.path, stage, callout, &session.session_id),
         )
         .await
@@ -334,17 +372,17 @@ impl McpToolPages for FilteredMcpBackendClient {
         let page = match scope {
             // A backend session exists only on the endpoint that issued it.
             ListingScope::Session(session) => {
-                let stage = Arc::new(pinned_stage(target, session));
+                let stage = Arc::new(self.stage(target, session.endpoint.clone())?);
                 let init = session_init(session);
                 Box::pin(
-                    self.client
+                    self.client()
                         .list_tools(target.path, stage, callout, McpListingScope::Session(&init), cursor),
                 )
                 .await
             },
             ListingScope::Stateless { protocol_version } => {
-                let stage = Arc::new(BrokerBackendCluster::new(Arc::clone(target.cluster), None));
-                Box::pin(self.client.list_tools(
+                let stage = Arc::new(self.stage(target, None)?);
+                Box::pin(self.client().list_tools(
                     target.path,
                     stage,
                     callout,
@@ -356,12 +394,20 @@ impl McpToolPages for FilteredMcpBackendClient {
         };
         page.map_err(McpBackendError::from)
     }
-}
 
-/// Destination for an exchange on an existing session: its cluster, pinned to
-/// the endpoint that holds the session.
-fn pinned_stage(target: BackendTarget<'_>, session: &BackendInit) -> BrokerBackendCluster {
-    BrokerBackendCluster::new(Arc::clone(target.cluster), session.endpoint.clone())
+    fn chain(&self) -> Option<&FilterPipeline> {
+        Some(&self.pipeline)
+    }
+
+    fn visit_nested_pipelines(&mut self, visitor: &mut dyn FnMut(&mut FilterPipeline)) {
+        // Configuration owns the chain uniquely until the filter is installed;
+        // a shared handle would mean an exchange started before finalization.
+        if let Some(pipeline) = Arc::get_mut(&mut self.pipeline) {
+            visitor(pipeline);
+        } else {
+            debug_assert!(false, "mcp backend chain must be uniquely owned during configuration");
+        }
+    }
 }
 
 /// The client-side view of a broker backend session.
@@ -429,8 +475,22 @@ mod tests {
         );
     }
 
+    /// A client over an empty chain with `clusters` resolved.
+    fn client(clusters: &[&str]) -> FilteredMcpBackendClient {
+        let resolved = clusters
+            .iter()
+            .map(|name| (Arc::from(*name), super::super::stage::test_cluster(name)))
+            .collect();
+        FilteredMcpBackendClient::new(
+            Arc::new(FilterPipeline::build(&mut Vec::new(), &praxis_filter::FilterRegistry::with_builtins()).unwrap()),
+            resolved,
+            1024,
+            Duration::from_secs(1),
+        )
+    }
+
     #[test]
-    fn pinned_stage_targets_the_session_endpoint() {
+    fn session_exchanges_are_staged_at_the_session_endpoint() {
         let cluster: Arc<str> = Arc::from("weather-mcp");
         let target = BackendTarget {
             cluster: &cluster,
@@ -439,19 +499,35 @@ mod tests {
         let session = BackendInit {
             protocol_version: Box::from("2025-06-18"),
             session_id: Some(HeaderValue::from_static("s-1")),
-            endpoint: Some(Arc::from("10.0.0.2:3001")),
+            endpoint: Some(Arc::from("127.0.0.1:3001")),
         };
-        let stage = pinned_stage(target, &session);
-        assert_eq!(&*stage.cluster, "weather-mcp", "the session's cluster is dialed");
+        let stage = client(&["weather-mcp"])
+            .stage(target, session.endpoint.clone())
+            .unwrap();
+        assert_eq!(stage.cluster_name(), "weather-mcp", "the session's cluster is dialed");
         assert_eq!(
-            stage.pinned_endpoint.as_deref(),
-            Some("10.0.0.2:3001"),
+            stage.endpoint(),
+            Some("127.0.0.1:3001"),
             "later exchanges reach the endpoint holding the session"
         );
         assert_eq!(
             session_init(&session).session_id.unwrap(),
             "s-1",
             "the session id is carried to the client"
+        );
+    }
+
+    #[test]
+    fn unresolved_cluster_fails_the_exchange() {
+        let cluster: Arc<str> = Arc::from("other");
+        let target = BackendTarget {
+            cluster: &cluster,
+            path: "/mcp",
+        };
+        assert_eq!(
+            client(&["weather-mcp"]).stage(target, None).err(),
+            Some(McpBackendError::Transport),
+            "a cluster outside the resolved set must not be dialed"
         );
     }
 }

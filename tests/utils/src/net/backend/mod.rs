@@ -22,7 +22,8 @@ pub use simple::{
     StatefulCapturingGuard, start_backend, start_backend_v6, start_backend_with_shutdown, start_body_aware_backend,
 };
 pub use specialized::{
-    BackendGuard, StatefulBackendGuard, start_keepalive_backend, start_slow_backend, start_stateful_backend,
+    BackendGuard, StatefulBackendGuard, spawn_tcp_server_with_shutdown, start_keepalive_backend, start_slow_backend,
+    start_stateful_backend,
 };
 pub use websocket::{
     CapturedWsMessage, WsBackendEvent, WsBackendGuard, WsServerAction, start_scripted_websocket_backend,

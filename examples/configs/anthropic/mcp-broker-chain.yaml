@@ -1,0 +1,147 @@
+# MCP Broker in the Anthropic Connector Chain
+# Requires `--features anthropic-mcp-connector-filter` because the connector is opt-in.
+#
+# Runs an Anthropic Messages `mcp_servers` entry through the `mcp` broker. The
+# `tools` connector has no `server_url`: its `broker_path` names the broker in
+# the connector's `outbound_chain`, and the broker picks the MCP server.
+#
+# A request selects the connector by `mcp_servers[].name`, which must equal
+# the connector's `id`. The entry's `url` is required by the Messages API but
+# is never matched or dialed. Every exchange runs through the chain, so the
+# filter accepts only `broker_path` connectors and keeps
+# `allow_client_servers` off: a name that matches no connector gets a 400.
+#
+# Both `mcp` entries are the same filter type; the `name` labels tell them
+# apart. Without `servers` it classifies; with `servers` it is the broker.
+# One entry cannot do both jobs because `policy` must run between them: it
+# needs the classified tool name, and a denied call must stop before the
+# broker picks a server or opens a backend session.
+#
+# The outbound chain runs in this order on every MCP exchange:
+#
+# 1. `mcp-classify` classifies the JSON-RPC request and publishes
+#    `mcp.method` and `mcp.name`, which `policy` requires.
+# 2. `policy` allows or denies the call by its broker tool name. A denied
+#    call never reaches the MCP server; the model receives a tool error.
+#    The classifier runs on POST and rejects a body that is not JSON-RPC, so
+#    every POST reaching `policy` is classified. The session's `GET` stream
+#    and `DELETE` carry no JSON-RPC message, so `policy` sets
+#    `require_protocol_metadata: false` to admit them; the broker answers
+#    both itself.
+# 3. `mcp-broker` answers `initialize`, `tools/list`, and session `DELETE`
+#    itself, opens one backend session per server for each connector
+#    session, and routes `tools/call` to the server's cluster.
+# 4. `load_balancer` dials the cluster the broker selected.
+#
+# The model sees tools named `{name}__{broker tool}`, for example
+# `tools__weather_get_weather`; an `mcp_toolset` `configs` entry uses the
+# broker tool name (`weather_get_weather`). The broker forwards the entry's
+# `authorization_token` to every server behind it; the inference backend
+# never receives it.
+#
+# Run an MCP server on 127.0.0.1:8001/mcp and a native Messages backend on
+# 127.0.0.1:3001, then:
+#
+#   curl http://127.0.0.1:8080/v1/messages \
+#     -H 'content-type: application/json' \
+#     -H 'anthropic-beta: mcp-client-2025-11-20' \
+#     -d '{"model":"openai/gpt-oss-20b","max_tokens":1024,"messages":[{"role":"user","content":"What is the weather in Paris?"}],"mcp_servers":[{"type":"url","url":"https://gateway.example.com/mcp","name":"tools","authorization_token":"weather-token"}],"tools":[{"type":"mcp_toolset","mcp_server_name":"tools"}]}'
+
+listeners:
+  - name: anthropic-mcp-broker
+    address: "127.0.0.1:8080"
+    filter_chains: [messages-pipeline]
+
+clusters:
+  - name: weather-mcp
+    endpoints: ["127.0.0.1:8001"]
+
+filter_chains:
+  - name: messages-pipeline
+    filters:
+      - filter: anthropic_messages_request
+        on_invalid: reject
+
+      - filter: iterative_request_router
+        initial_step: inference
+        max_iterations: 6
+        timeout_ms: 90000
+        steps:
+          - name: inference
+            filters:
+              # FIRST in the step: rewrites the request before any later
+              # filter and observes the response last.
+              - filter: anthropic_mcp_connector
+                connectors:
+                  - id: tools
+                    broker_path: /mcp
+                timeout_ms: 30000
+                outbound_chain:
+                  name: mcp-gateway
+                  filters:
+                    - filter: mcp
+                      name: mcp-classify
+                      conditions:
+                        - when:
+                            methods: ["POST"]
+
+                    - filter: policy
+                      config_path: examples/configs/anthropic/mcp-broker-chain.ppe.yaml
+                      body_access: read_only
+                      require_protocol_metadata: false
+
+                    - filter: mcp
+                      name: mcp-broker
+                      path: /mcp
+                      backend_sessions:
+                        handshake_timeout_ms: 5000
+                      servers:
+                        - name: weather
+                          cluster: weather-mcp
+                          path: /mcp
+                          tool_prefix: "weather_"
+                          tools:
+                            - name: get_weather
+                              description: Get the weather for a location
+                              input_schema:
+                                type: object
+                                properties:
+                                  city: {type: string}
+                                required: [city]
+                            - name: delete_forecast
+                              description: Delete a stored forecast
+                              input_schema:
+                                type: object
+                                properties:
+                                  city: {type: string}
+                                required: [city]
+
+                    - filter: load_balancer
+                      clusters:
+                        - name: weather-mcp
+
+              - filter: router
+                routes:
+                  - path_prefix: "/v1/messages"
+                    cluster: messages-backend
+
+              - filter: load_balancer
+                clusters:
+                  - name: messages-backend
+                    http:
+                      application_protocol: anthropic_messages
+                      application_provider: vllm
+                    endpoints: ["127.0.0.1:3001"]
+
+              - filter: anthropic_messages_protocol
+                default_version: "2023-06-01"
+            on_result:
+              - filter: anthropic_mcp_connector
+                key: action
+                value: loop
+                next: inference
+              - default: true
+                done: true
+
+insecure_options:
+  allow_private_endpoints: true # example proxies to local backends

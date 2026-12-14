@@ -97,7 +97,7 @@ use crate::{
     callout_policy::{MISSING_CALLOUT_CONTEXT, OnMissing},
     classifier::is_responses_create,
     json_body::{BoundedJsonBody, MAX_JSON_BODY_BYTES, serialize_json_body_within},
-    openai::api_client::{ApiClient, ApiClientConfig, DownstreamRuntime, OutboundExecution},
+    openai::api_client::{ApiClient, ApiClientConfig, OutboundExecution},
     subrequest::SubRequestClient,
 };
 
@@ -592,12 +592,7 @@ fn build_outbound_execution(
     identity: CalloutIdentity,
 ) -> Option<OutboundExecution> {
     let pipeline = filter.outbound.clone()?;
-    let runtime = DownstreamRuntime {
-        client_addr: ctx.client_addr,
-        downstream_tls: ctx.downstream_tls,
-        peer_identity: ctx.peer_identity.clone(),
-        request_start: ctx.request_start,
-    };
+    let runtime = praxis_filter::SubrequestRuntime::from_context(ctx);
     Some(
         filter
             .client

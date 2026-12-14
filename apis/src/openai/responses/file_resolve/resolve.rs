@@ -26,7 +26,7 @@ use super::resolve_url::{FileUrlResolver, safe_url_label};
 use crate::{
     callout_policy::OnMissing,
     openai::{
-        api_client::{ApiClient, ApiClientError, DownstreamRuntime, OutboundExecution},
+        api_client::{ApiClient, ApiClientError, OutboundExecution},
         responses::{
             agentic_loop::budget::{SimpleBudget, output_charge},
             content_parts::{content_parts, content_parts_mut, infer_mime_from_filename},
@@ -594,7 +594,7 @@ impl FilesApiClient {
     pub(crate) fn outbound_execution(
         &self,
         pipeline: std::sync::Arc<praxis_filter::FilterPipeline>,
-        runtime: DownstreamRuntime,
+        runtime: praxis_filter::SubrequestRuntime,
     ) -> OutboundExecution {
         self.client.outbound_execution(pipeline, runtime)
     }

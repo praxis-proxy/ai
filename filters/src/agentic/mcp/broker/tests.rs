@@ -2936,7 +2936,7 @@ fn build_broker_filter_from_yaml(yaml: &str) -> McpBrokerFilter {
     let cfg: McpBrokerConfig = serde_yaml::from_str(yaml).unwrap();
     let servers = cfg.servers.clone();
     let (validated, catalog) = build_config(cfg).unwrap();
-    McpBrokerFilter::build(&validated, catalog, &servers, None, None)
+    *McpBrokerFilter::build(&validated, catalog, &servers, None, None)
 }
 
 fn make_mcp_request() -> praxis_filter::Request {

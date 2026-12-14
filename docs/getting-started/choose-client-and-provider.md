@@ -71,6 +71,28 @@ names, vLLM image, parsers, example configuration) under
 validation section names the tested commit. The
 [GPU scenario guide](../developing/gpu-nightly-suite.md) describes the test setup.
 
+### Claude Code qualification
+
+Open the [release you intend to deploy](https://github.com/praxis-proxy/ai/releases)
+and read **Claude Code capabilities** in its attached `support-report.md`.
+
+| Capability | Native Messages | Messages → Chat Completions | What the test verifies |
+| --- | --- | --- | --- |
+| Complete the coding task in acceptEdits mode | Release report | Release report | Claude Code reads the input, writes the expected file, and passes the verifier through Praxis. |
+| Complete the coding task in auto mode | Release report | Release report | The same task completes with no preapproved tools after client-side auto-mode classification. |
+| Finish read-only planning | Release report | Outside test scope | Claude Code returns a plan within its turn budget without reasoning-channel text. |
+| Trigger client self-compaction | Release report | Outside test scope | Claude Code emits its auto-compaction boundary after a marker read through Praxis. |
+| Make a tool call after compaction | Release report | Outside test scope | Claude Code requests a tool through Praxis after the compaction boundary. |
+| Complete the task after compaction | Release report | Outside test scope | Claude Code writes the pre-compaction marker into the expected file and passes the verifier. |
+| Resolve built-in WebSearch and deliver a usable final answer | Outside test scope | Release report | Praxis resolves WebSearch through Tavily without a client tool call, and Claude Code answers. |
+
+The coding, planning and compaction scenarios run the pinned CLI with the
+permission mode listed in the report. The release report gives the outcome for
+the model tested on that release, and each verified row lists its example
+configuration and ordered gateway filters. The matching `support-report.json`
+records the executable version, model names, vLLM image and parsers under
+`live_validation.suites.claude_acceptance.cases[].capabilities`.
+
 ## Provider authentication
 
 For Azure Entra injection, configure the tenant ID, client ID, scope, and the
