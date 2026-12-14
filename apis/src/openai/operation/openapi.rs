@@ -251,6 +251,18 @@ pub(crate) struct ResponseHeaderSpec {
     pub(crate) schema: fn() -> RefOr<Schema>,
 }
 
+/// Describe a computed retry delay in integer seconds.
+///
+/// Shared by every owned contract that declares the pinned `Retry-After` header.
+#[cfg(any(feature = "openai-conversations", feature = "openai-vector-stores"))]
+pub(crate) fn retry_after_schema() -> RefOr<Schema> {
+    utoipa::openapi::schema::ObjectBuilder::new()
+        .schema_type(utoipa::openapi::schema::Type::Integer)
+        .minimum(Some(1_f64))
+        .build()
+        .into()
+}
+
 /// One response contract owned by an operation.
 #[derive(Clone, Copy)]
 pub(crate) struct ResponseSpec {
@@ -412,7 +424,11 @@ const fn required(value: bool) -> Required {
 
 /// Collect every `#/components/schemas/...` reference in a JSON document.
 #[cfg(test)]
-#[cfg(any(feature = "openai-conversations", feature = "openai-files"))]
+#[cfg(any(
+    feature = "openai-conversations",
+    feature = "openai-files",
+    feature = "openai-vector-stores"
+))]
 pub(crate) fn collect_component_references<'a>(value: &'a JsonValue, references: &mut Vec<&'a str>) {
     match value {
         JsonValue::Object(object) => {

@@ -26,7 +26,7 @@ fn implementation_openapi() -> OpenApi {
     operation::implementation_openapi(
         "Praxis AI OpenAI Vector Stores implementation",
         "0.1.0",
-        "Vector Stores",
+        "Vector stores",
         operation_specs().iter().map(|spec| &spec.definition),
     )
 }
@@ -86,7 +86,7 @@ mod tests {
         let document = document();
         assert_eq!(document["openapi"], "3.1.0");
         assert_eq!(document["tags"].as_array().unwrap().len(), 1);
-        assert_eq!(document["tags"][0]["name"], "Vector Stores");
+        assert_eq!(document["tags"][0]["name"], "Vector stores");
         let mut count = 0;
         for (path, item) in document["paths"].as_object().unwrap() {
             assert!(!path.contains("file_batches"), "{path}");
@@ -99,13 +99,17 @@ mod tests {
     }
 
     #[test]
-    fn every_operation_declares_bodyless_429() {
+    fn every_operation_declares_429_with_retry_after_and_body() {
         let document = document();
         for (path, item) in document["paths"].as_object().unwrap() {
             for (method, operation) in item.as_object().unwrap() {
                 let response = &operation["responses"]["429"];
                 assert!(response.is_object(), "{method} {path}");
-                assert!(response.get("content").is_none(), "{method} {path}");
+                assert!(response["headers"]["Retry-After"].is_object(), "{method} {path}");
+                assert!(
+                    response["content"]["application/json"]["schema"].is_object(),
+                    "{method} {path}"
+                );
             }
         }
     }

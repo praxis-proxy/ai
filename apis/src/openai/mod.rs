@@ -17,13 +17,6 @@ pub(crate) mod decisions;
     feature = "openai-files",
     feature = "openai-vector-stores"
 ))]
-#[cfg_attr(
-    all(test, not(any(feature = "openai-conversations", feature = "openai-files"))),
-    expect(
-        dead_code,
-        reason = "the Vector Stores contract consumes the error envelope in a later change"
-    )
-)]
 pub(crate) mod error;
 pub(crate) mod error_envelope;
 pub(crate) mod error_response_formatter;

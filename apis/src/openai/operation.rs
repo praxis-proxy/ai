@@ -13,20 +13,6 @@
     feature = "openai-responses-openapi",
     feature = "openai-vector-stores"
 ))]
-#[cfg_attr(
-    all(
-        not(test),
-        not(any(
-            feature = "openai-conversations",
-            feature = "openai-files",
-            feature = "openai-responses-openapi"
-        ))
-    ),
-    expect(
-        dead_code,
-        reason = "the Vector Stores OpenAPI document consumes the contract machinery in a later change"
-    )
-)]
 mod openapi;
 
 /// Shared conformance test helpers.
@@ -37,7 +23,8 @@ mod openapi;
         feature = "_store-postgres",
         feature = "store-sqlite"
     ),
-    feature = "openai-files"
+    feature = "openai-files",
+    feature = "openai-vector-stores"
 ))]
 #[expect(clippy::allow_attributes, reason = "blanket test suppressions")]
 #[allow(
@@ -49,9 +36,14 @@ mod openapi;
 )]
 pub(crate) mod conformance;
 
-#[cfg(feature = "openai-conversations")]
-pub(crate) use openapi::ResponseHeaderSpec;
-#[cfg(all(test, any(feature = "openai-conversations", feature = "openai-files")))]
+#[cfg(all(
+    test,
+    any(
+        feature = "openai-conversations",
+        feature = "openai-files",
+        feature = "openai-vector-stores"
+    )
+))]
 pub(crate) use openapi::collect_component_references;
 #[cfg(any(
     feature = "openai-conversations",
@@ -59,17 +51,6 @@ pub(crate) use openapi::collect_component_references;
     feature = "openai-responses-openapi",
     feature = "openai-vector-stores"
 ))]
-#[cfg_attr(
-    not(any(
-        feature = "openai-conversations",
-        feature = "openai-files",
-        feature = "openai-responses-openapi"
-    )),
-    expect(
-        unused_imports,
-        reason = "the Vector Stores registry and DTOs consume these in a later change"
-    )
-)]
 pub(crate) use openapi::{
     MediaTypeSpec, OwnedOperationContract, RequestBodySpec, ResponseSpec, SchemaBinding, implementation_openapi,
     schema_binding,
@@ -80,6 +61,8 @@ pub(crate) use openapi::{
     feature = "openai-vector-stores"
 ))]
 pub(crate) use openapi::{ParameterLocation, ParameterSpec, path_parameter, query_parameter};
+#[cfg(any(feature = "openai-conversations", feature = "openai-vector-stores"))]
+pub(crate) use openapi::{ResponseHeaderSpec, retry_after_schema};
 
 use crate::operation::{
     ApplicationProtocol, HandlingMode, HttpMethod, OperationEntry, OperationSpec, RequestBody, Transport,

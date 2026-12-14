@@ -39,8 +39,8 @@ use super::contracts::{
 use crate::openai::error::ErrorResponse;
 #[cfg(feature = "openai-vector-stores")]
 use crate::openai::operation::{
-    MediaTypeSpec, OwnedOperationContract, RequestBodySpec, ResponseSpec, path_parameter, query_parameter,
-    schema_binding,
+    MediaTypeSpec, OwnedOperationContract, RequestBodySpec, ResponseHeaderSpec, ResponseSpec, path_parameter,
+    query_parameter, retry_after_schema, schema_binding,
 };
 use crate::{
     openai::operation::OpenAiOperationSpec,
@@ -99,8 +99,9 @@ macro_rules! request_binding {
 
 /// Convert one registry error declaration into a response spec.
 ///
-/// `json` statuses carry the shared error envelope; `empty` statuses are
-/// bodyless, as the pinned specification declares `429`.
+/// `json` statuses carry the shared error envelope. `retry` statuses add the
+/// pinned `Retry-After` header: the specification declares it on `429` through
+/// `TooManyRequests` and inline on the `409` conflict responses.
 #[cfg(feature = "openai-vector-stores")]
 macro_rules! error_response {
     (json $status:literal) => {
@@ -114,12 +115,19 @@ macro_rules! error_response {
             )],
         }
     };
-    (empty $status:literal) => {
+    (retry $status:literal) => {
         ResponseSpec {
             status: $status,
-            headers: &[],
+            headers: &[ResponseHeaderSpec {
+                name: "Retry-After",
+                description: "Minimum integer seconds to wait before retrying, when a delay can be computed.",
+                schema: retry_after_schema,
+            }],
             description: "Vector Stores error",
-            content: &[],
+            content: &[MediaTypeSpec::new(
+                JSON_CONTENT_TYPE,
+                schema_binding!(ErrorResponse<'static>),
+            )],
         }
     };
 }
@@ -320,7 +328,7 @@ vector_stores_operations! {
             ],
             request: [none],
             response: [json ListVectorStoresResponse],
-            errors: [empty "429", json "503"],
+            errors: [retry "429", json "503"],
         },
     },
     CreateVectorStore {
@@ -333,7 +341,7 @@ vector_stores_operations! {
             parameters: [],
             request: [required json CreateVectorStoreRequest],
             response: [json VectorStoreObject],
-            errors: [json "400", json "404", empty "429"],
+            errors: [json "400", json "404", retry "429"],
         },
     },
     GetVectorStore {
@@ -348,7 +356,7 @@ vector_stores_operations! {
             ],
             request: [none],
             response: [json VectorStoreObject],
-            errors: [json "404", empty "429"],
+            errors: [json "404", retry "429"],
         },
     },
     ModifyVectorStore {
@@ -363,7 +371,7 @@ vector_stores_operations! {
             ],
             request: [required json UpdateVectorStoreRequest],
             response: [json VectorStoreObject],
-            errors: [json "400", json "403", json "404", empty "429"],
+            errors: [json "400", json "403", json "404", retry "429"],
         },
     },
     DeleteVectorStore {
@@ -378,7 +386,7 @@ vector_stores_operations! {
             ],
             request: [none],
             response: [json DeleteVectorStoreResponse],
-            errors: [json "404", json "409", empty "429"],
+            errors: [json "404", retry "409", retry "429"],
         },
     },
     SearchVectorStore {
@@ -393,7 +401,7 @@ vector_stores_operations! {
             ],
             request: [required json VectorStoreSearchRequest],
             response: [json VectorStoreSearchResultsPage],
-            errors: [json "400", json "404", empty "429"],
+            errors: [json "400", json "404", retry "429"],
         },
     },
     CreateVectorStoreFileBatch {
@@ -449,7 +457,7 @@ vector_stores_operations! {
             ],
             request: [none],
             response: [json ListVectorStoreFilesResponse],
-            errors: [json "400", json "404", empty "429"],
+            errors: [json "400", json "404", retry "429"],
         },
     },
     CreateVectorStoreFile {
@@ -464,7 +472,7 @@ vector_stores_operations! {
             ],
             request: [required json CreateVectorStoreFileRequest],
             response: [json VectorStoreFileObject],
-            errors: [json "400", json "404", json "409", empty "429", json "500"],
+            errors: [json "400", json "404", retry "409", retry "429", json "500"],
         },
     },
     GetVectorStoreFile {
@@ -480,7 +488,7 @@ vector_stores_operations! {
             ],
             request: [none],
             response: [json VectorStoreFileObject],
-            errors: [json "404", empty "429", json "500"],
+            errors: [json "404", retry "429", json "500"],
         },
     },
     UpdateVectorStoreFileAttributes {
@@ -496,7 +504,7 @@ vector_stores_operations! {
             ],
             request: [required json UpdateVectorStoreFileAttributesRequest],
             response: [json VectorStoreFileObject],
-            errors: [json "400", json "404", json "409", empty "429", json "500"],
+            errors: [json "400", json "404", retry "409", retry "429", json "500"],
         },
     },
     DeleteVectorStoreFile {
@@ -512,7 +520,7 @@ vector_stores_operations! {
             ],
             request: [none],
             response: [json DeleteVectorStoreFileResponse],
-            errors: [json "400", json "404", json "409", empty "429", json "500"],
+            errors: [json "400", json "404", retry "409", retry "429", json "500"],
         },
     },
     RetrieveVectorStoreFileContent {
@@ -528,7 +536,7 @@ vector_stores_operations! {
             ],
             request: [none],
             response: [json VectorStoreFileContentResponse],
-            errors: [json "400", json "404", empty "429", json "500"],
+            errors: [json "400", json "404", retry "429", json "500"],
         },
     },
 }
@@ -718,17 +726,31 @@ mod tests {
         }
 
         #[test]
-        fn too_many_requests_is_declared_bodyless() {
+        fn retry_after_is_declared_on_429_and_409() {
             for spec in OPERATION_SPECS.iter().filter(|spec| spec.owned_contract().is_some()) {
                 let contract = spec.owned_contract().unwrap();
-                let response = contract
+                for response in contract
                     .responses
                     .iter()
-                    .find(|response| response.status == "429")
-                    .unwrap();
+                    .filter(|response| matches!(response.status, "429" | "409"))
+                {
+                    assert_eq!(
+                        response.headers.iter().map(|header| header.name).collect::<Vec<_>>(),
+                        ["Retry-After"],
+                        "{} {} must declare Retry-After",
+                        spec.operation_id(),
+                        response.status
+                    );
+                    assert!(
+                        !response.content.is_empty(),
+                        "{} {} must declare the error body",
+                        spec.operation_id(),
+                        response.status
+                    );
+                }
                 assert!(
-                    response.content.is_empty(),
-                    "{} 429 must be bodyless",
+                    contract.responses.iter().any(|response| response.status == "429"),
+                    "{} must declare 429",
                     spec.operation_id()
                 );
             }

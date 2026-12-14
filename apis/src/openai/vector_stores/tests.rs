@@ -287,19 +287,6 @@ fn conformance_vector_stores_error_responses_match_pinned_contract() {
             "{label}: generated statuses must equal the pinned statuses"
         );
         for (status, response) in generated_responses.iter().filter(|(status, _)| *status != "200") {
-            if status == "429" {
-                assert!(
-                    pinned_responses[status].get("content").is_none(),
-                    "{label}: pinned 429 must declare no content"
-                );
-                assert!(
-                    response
-                        .get("content")
-                        .is_none_or(|content| content.as_object().is_some_and(serde_json::Map::is_empty)),
-                    "{label}: generated 429 must declare no content"
-                );
-                continue;
-            }
             let schema = &response["content"]["application/json"]["schema"];
             assert!(schema.is_object(), "{label} {status} must declare a JSON error schema");
             for value in &samples {

@@ -338,6 +338,7 @@ pub(crate) struct StaticChunkingStrategyRequestParam {
 
 /// `{"type": "static", "static": {…}}` as returned on a file.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 #[schema(title = "Static Chunking Strategy")]
 pub(crate) struct StaticChunkingStrategyResponseParam {
     /// Always `static`.
@@ -999,6 +1000,7 @@ fn search_query_item_schema() -> RefOr<Schema> {
 /// the drift comparison exact and is not enforced.
 fn min_items_string(description: &'static str) -> RefOr<Schema> {
     // `Object` has no `minItems`; an array builder retyped as a string does.
+    // utoipa always serializes the array default `items: {}` beside it.
     RefOr::T(Schema::Array(
         ArrayBuilder::new()
             .schema_type(Type::String)
@@ -1006,6 +1008,28 @@ fn min_items_string(description: &'static str) -> RefOr<Schema> {
             .min_items(Some(1))
             .build(),
     ))
+}
+
+/// A number from 0 to 1 with no `format`, as the pin declares scores.
+fn unit_number_builder() -> ObjectBuilder {
+    ObjectBuilder::new()
+        .schema_type(Type::Number)
+        .minimum(Some(0))
+        .maximum(Some(1))
+}
+
+/// `score_threshold`: 0 to 1, default 0.
+fn score_threshold_schema() -> RefOr<Schema> {
+    inline(unit_number_builder().default(Some(Value::from(0))).build())
+}
+
+/// `score`: the similarity score, 0 to 1.
+fn score_schema() -> RefOr<Schema> {
+    inline(
+        unit_number_builder()
+            .description(Some("The similarity score for the result."))
+            .build(),
+    )
 }
 
 /// Ranking options for a search.
@@ -1019,7 +1043,7 @@ pub(crate) struct SearchRankingOptions {
     ranker: Option<Ranker>,
     /// Minimum similarity score, 0 to 1.
     #[serde(default)]
-    #[schema(nullable = false, minimum = 0, maximum = 1, default = 0)]
+    #[schema(nullable = false, schema_with = score_threshold_schema)]
     score_threshold: Option<f64>,
 }
 
@@ -1181,7 +1205,7 @@ pub(crate) struct VectorStoreObject {
     #[schema(nullable = false)]
     expires_after: Option<VectorStoreExpirationAfter>,
     /// The Unix timestamp (in seconds) for when the vector store will expire.
-    #[schema(required = true, schema_with = nullable_unixtime_expires_at_schema)]
+    #[schema(schema_with = nullable_unixtime_expires_at_schema)]
     expires_at: Option<i64>,
     /// The Unix timestamp (in seconds) for when the vector store was last
     /// active.
@@ -1617,18 +1641,22 @@ list_response!(
 );
 
 /// Build a list schema without a top-level `type`, as the pin declares it.
+#[expect(
+    deprecated,
+    reason = "the pin uses the 3.0 singular `example` keyword, which `examples` would not reproduce"
+)]
 fn list_schema(item: &str, first_example: &'static str, last_example: &'static str) -> RefOr<Schema> {
     let mut builder = ObjectBuilder::new().schema_type(utoipa::openapi::schema::SchemaType::AnyValue);
     builder = builder
-        .property("object", string_builder().examples([Value::from("list")]))
+        .property("object", string_builder().example(Some(Value::from("list"))))
         .property("data", ArrayBuilder::new().items(Ref::from_schema_name(item)))
-        .property("first_id", string_builder().examples([Value::from(first_example)]))
-        .property("last_id", string_builder().examples([Value::from(last_example)]))
+        .property("first_id", string_builder().example(Some(Value::from(first_example))))
+        .property("last_id", string_builder().example(Some(Value::from(last_example))))
         .property(
             "has_more",
             ObjectBuilder::new()
                 .schema_type(Type::Boolean)
-                .examples([Value::from(false)]),
+                .example(Some(Value::from(false))),
         );
     for field in ["object", "data", "first_id", "last_id", "has_more"] {
         builder = builder.required(field);
@@ -1763,7 +1791,7 @@ pub(crate) struct VectorStoreSearchResultItem {
     /// The name of the vector store file.
     filename: String,
     /// The similarity score for the result.
-    #[schema(minimum = 0, maximum = 1)]
+    #[schema(schema_with = score_schema)]
     score: f64,
     // Attributes of the file.
     attributes: VectorStoreFileAttributes,

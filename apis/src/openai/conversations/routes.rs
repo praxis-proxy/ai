@@ -128,7 +128,7 @@ macro_rules! operation_contract {
                     headers: &[ResponseHeaderSpec {
                         name: "Retry-After",
                         description: "Minimum integer seconds to wait before retrying, when a delay can be computed.",
-                        schema: super::rate_limit::retry_after_schema,
+                        schema: crate::openai::operation::retry_after_schema,
                     }],
                     content: &[MediaTypeSpec::new(JSON_CONTENT_TYPE, schema_binding!(crate::openai::error::ErrorResponse<'static>))],
                 }, $(ResponseSpec {
