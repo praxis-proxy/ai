@@ -21,6 +21,7 @@ use praxis_tls::ClientCertMode;
 mod complexity_policy;
 #[cfg(feature = "complexity-policy")]
 pub use complexity_policy::validate_complexity_policy_pipeline;
+mod semantic;
 
 // -----------------------------------------------------------------------------
 // Pipeline Resolution
@@ -242,6 +243,7 @@ fn build_listener_pipelines(
         )?;
         #[cfg(feature = "complexity-policy")]
         validate_complexity_policy_pipeline(&entries, &chains, &listener.name)?;
+        semantic::validate(&entries, &chains, &listener.name)?;
         let mut pipeline = FilterPipeline::build_with_chains(
             &mut entries,
             &registry,

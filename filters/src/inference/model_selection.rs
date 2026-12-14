@@ -445,10 +445,13 @@ impl HttpFilter for ModelSelectionFilter {
             Ok(parsed) => parsed,
             Err(rejection) => return Ok(FilterAction::Reject(rejection)),
         };
-        let model = match self.select(ctx, &request).await {
-            Ok(model) => model,
-            Err(rejection) => return Ok(FilterAction::Reject(rejection)),
-        };
+        let model =
+            match tracing::Instrument::instrument(self.select(ctx, &request), tracing::info_span!("model_selection"))
+                .await
+            {
+                Ok(model) => model,
+                Err(rejection) => return Ok(FilterAction::Reject(rejection)),
+            };
         let object_is_empty = request.is_empty();
         drop(request);
         if original.as_deref() != Some(model.as_str()) {

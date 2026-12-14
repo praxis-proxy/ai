@@ -3,6 +3,9 @@
 
 //! Real HTTP policy/stamp/authorization/routing with controlled classifier evidence.
 
+#[cfg(feature = "llmd-ext-proc")]
+mod pipeline;
+
 use std::{
     collections::HashMap,
     sync::Arc,
@@ -257,7 +260,7 @@ fn configured_filter<'a>(config: &'a mut serde_yaml::Value, name: &str) -> &'a m
 }
 
 fn registry() -> praxis_filter::FilterRegistry {
-    let mut registry = praxis_ai_filters::build_ai_registry();
+    let mut registry = praxis_ai::build_full_registry(&praxis_test_utils::test_subrequest_client());
     registry
         .register(
             "evidence_fixture",

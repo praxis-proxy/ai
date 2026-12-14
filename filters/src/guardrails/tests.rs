@@ -15,6 +15,144 @@ use super::{
     providers::GuardResult,
 };
 
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "exercises the pre-read, admission and dispatch lifecycle together"
+)]
+async fn deferred_request_screening_waits_for_admission_and_updates_epp_body() {
+    let mut filter = AiGuardrailsFilter::with_verdict(
+        GuardResult::redact_message(0, "masked".into(), "pii".into()),
+        PhaseConfig::default(),
+    )
+    .unwrap();
+    filter.defer_request_processing = true;
+    let req = crate::test_utils::make_request(http::Method::POST, "/v1/chat/completions");
+    let mut ctx = guardrails_context(&req);
+    ctx.current_filter_id = Some(0);
+    let original = bytes::Bytes::from_static(
+        br#"{"model":"reasoning","messages":[{"role":"user","content":"secret"}],"stream":true}"#,
+    );
+    let mut body = Some(original.clone());
+    assert!(matches!(
+        filter.on_request_body(&mut ctx, &mut body, true).await.unwrap(),
+        praxis_filter::FilterAction::Continue
+    ));
+    assert_eq!(
+        body.as_ref().unwrap().as_ptr(),
+        original.as_ptr(),
+        "pre-read must not screen or copy"
+    );
+    ctx.buffered_request_body = body.clone();
+    assert!(matches!(
+        filter.on_request(&mut ctx).await.unwrap(),
+        praxis_filter::FilterAction::Continue
+    ));
+    let screened: serde_json::Value = serde_json::from_slice(ctx.buffered_request_body.as_ref().unwrap()).unwrap();
+    assert_eq!(
+        screened
+            .pointer("/messages/0/content")
+            .and_then(serde_json::Value::as_str),
+        Some("masked"),
+        "EPP must see screened text"
+    );
+    assert_eq!(
+        screened.get("model").and_then(serde_json::Value::as_str),
+        Some("reasoning")
+    );
+    let outcome = filter
+        .on_selected_upstream_request_body(&mut ctx, &mut body)
+        .await
+        .unwrap();
+    assert!(matches!(outcome, praxis_filter::SelectedUpstreamBodyOutcome::Continue));
+    assert_eq!(
+        body, ctx.buffered_request_body,
+        "dispatch must use the same screened payload"
+    );
+}
+
+#[tokio::test]
+async fn deferred_request_screening_fails_closed_if_admission_phase_was_skipped() {
+    let mut filter = AiGuardrailsFilter::with_verdict(
+        GuardResult::Block {
+            reason: "blocked".into(),
+        },
+        PhaseConfig::default(),
+    )
+    .unwrap();
+    filter.defer_request_processing = true;
+    let req = crate::test_utils::make_request(http::Method::POST, "/v1/chat/completions");
+    let mut ctx = guardrails_context(&req);
+    ctx.current_filter_id = Some(0);
+    let mut body = Some(bytes::Bytes::from_static(
+        br#"{"messages":[{"role":"user","content":"secret"}]}"#,
+    ));
+    assert!(matches!(
+        filter
+            .on_selected_upstream_request_body(&mut ctx, &mut body)
+            .await
+            .unwrap(),
+        praxis_filter::SelectedUpstreamBodyOutcome::Reject(_)
+    ));
+    ctx.buffered_request_body = body;
+    assert!(matches!(
+        filter.on_request(&mut ctx).await.unwrap(),
+        praxis_filter::FilterAction::Reject(_)
+    ));
+}
+
+#[test]
+fn deferred_request_screening_requires_request_only_configuration() {
+    for phase in ["{request: false}", "{response: true}", "{tool_results: true}"] {
+        let config = serde_yaml::from_str(&format!("defer_request_processing: true\nprovider: {{type: nemo, endpoint: 'http://127.0.0.1:9/v1/checks'}}\nphase: {phase}")).unwrap();
+        assert!(AiGuardrailsFilter::from_config(&config).is_err());
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies dispatch state isolation and body preservation together"
+)]
+async fn deferred_pass_preserves_later_body_rewrite_and_requires_its_own_instance_state() {
+    let mut filter = AiGuardrailsFilter::with_verdict(GuardResult::Pass, PhaseConfig::default()).unwrap();
+    filter.defer_request_processing = true;
+    let req = crate::test_utils::make_request(http::Method::POST, "/v1/chat/completions");
+    let mut ctx = guardrails_context(&req);
+    ctx.current_filter_id = Some(0);
+    ctx.buffered_request_body = Some(bytes::Bytes::from_static(
+        br#"{"model":"public","messages":[{"role":"user","content":"safe"}]}"#,
+    ));
+    assert!(matches!(
+        filter.on_request(&mut ctx).await.unwrap(),
+        praxis_filter::FilterAction::Continue
+    ));
+    let mut body = Some(bytes::Bytes::from_static(
+        br#"{"model":"backend-alias","messages":[{"role":"user","content":"safe"}]}"#,
+    ));
+    let rewritten = body.clone();
+    ctx.current_filter_id = Some(1);
+    assert!(matches!(
+        filter
+            .on_selected_upstream_request_body(&mut ctx, &mut body)
+            .await
+            .unwrap(),
+        praxis_filter::SelectedUpstreamBodyOutcome::Reject(_)
+    ));
+    ctx.current_filter_id = Some(0);
+    assert!(matches!(
+        filter
+            .on_selected_upstream_request_body(&mut ctx, &mut body)
+            .await
+            .unwrap(),
+        praxis_filter::SelectedUpstreamBodyOutcome::Continue
+    ));
+    assert_eq!(
+        body, rewritten,
+        "a pass must not restore a stale body over a later model translation"
+    );
+}
+
 // =============================================================================
 // Test helpers
 // =============================================================================

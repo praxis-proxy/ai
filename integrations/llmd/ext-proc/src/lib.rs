@@ -77,6 +77,7 @@ use praxis_filter::{
 use serde::Deserialize;
 use tokio::sync::{mpsc as TokioMpsc, oneshot as TokioOneshot};
 use tonic::transport::{Channel, Endpoint};
+use tracing::Instrument as _;
 
 use crate::{
     duplex::{ExchangeConfig, ExchangeError, ExchangeEvent, ExtProcExchange},
@@ -2192,8 +2193,18 @@ impl HttpFilter for ExtProcFilter {
 
     async fn on_request(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
         if self.defer_request_processing {
+            let span = if self.endpoint_picker_protocol {
+                tracing::info_span!("epp")
+            } else {
+                tracing::Span::none()
+            };
             return Ok(
-                match tokio::time::timeout(self.lifecycle_timeout, self.process_deferred_request(ctx)).await {
+                match tokio::time::timeout(
+                    self.lifecycle_timeout,
+                    self.process_deferred_request(ctx).instrument(span),
+                )
+                .await
+                {
                     Ok(result) => self.call_or_reject(result),
                     Err(_) => self.call_or_reject(Err("ext_proc: lifecycle timeout during deferred request".into())),
                 },

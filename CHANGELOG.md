@@ -21,6 +21,9 @@
   instead of `files_api_url`. Existing configurations that set `files_api_url`
   must migrate to a named `cluster` and optional `path` (#2490).
 
+- Support deferred request guardrails after model-aware admission and before
+  endpoint picking. Validate semantic pipeline ordering at startup (#2428).
+
 ### Fixed
 
 - Refuse classifier review on non-Anthropic routes to avoid misclassification
