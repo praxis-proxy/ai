@@ -134,6 +134,47 @@ jobs:
       - name: Unit tests (apis + build-support)
         run: make test-unit-apis
 
+  test-usage-accounting:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust
+        uses: praxis-proxy/conventions/.github/actions/setup-rust@4c5423e4197eadfe606d0397bed190e65ad86cf2 # v0.7.0
+        with:
+          cache-suffix: usage-accounting-cargo
+
+      - name: Verify that WebSockets can be omitted
+        run: |
+          cargo check --locked -p praxis-ai-proxy
+          cargo check --locked -p praxis-ai-proxy --features usage-accounting-postgres
+
+      - name: Lint both WebSocket integration configurations
+        run: |
+          cargo clippy --locked -p praxis-tests-integration --features responses-websocket-filter --test suite -- -D warnings
+          cargo clippy --locked -p praxis-tests-integration --features responses-websocket-filter,usage-accounting-postgres --test suite -- -D warnings
+
+      - name: Exercise WebSockets without a ledger
+        run: make test-usage-accounting-lean
+
+      - name: Verify external PostgreSQL schema, permissions and durable accounting
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$(pg_config --bindir):$PATH"
+          dbdir="$(mktemp -d)"
+          initdb -D "$dbdir/data" -U praxis --auth-local=trust --auth-host=reject
+          pg_ctl -D "$dbdir/data" -l "$dbdir/server.log" -o "-h '' -k $dbdir" -w start
+          trap 'pg_ctl -D "$dbdir/data" -m fast -w stop' EXIT
+          export PRAXIS_USAGE_DATABASE_URL="postgres://praxis@localhost/postgres?host=$dbdir&sslmode=disable"
+          bash tests/integration/usage-accounting.sh bootstrap
+          make test-usage-accounting
+
   test-filters:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
