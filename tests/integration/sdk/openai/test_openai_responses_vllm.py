@@ -638,6 +638,71 @@ def _assert_stream_contract(
     return terminal
 
 
+@qualification_profile("native")
+@requires_real_inference
+@pytest.mark.skipif(
+    os.environ.get("PRAXIS_TEST_MANAGED_WEBSOCKET") != "1",
+    reason="managed Responses WebSocket GPU lane is opt-in",
+)
+def test_managed_websocket_streams_live_vllm(tmp_path):
+    """Run the managed Responses example against native vLLM HTTP/SSE."""
+    port = _free_port()
+    example = "examples/configs/openai/responses/managed-websocket.yaml"
+    config = _load_example_config(example, port, backend_endpoint=_vllm_endpoint())
+    config = config.replace(
+        "x-praxis-ai-model: vllm", f"x-praxis-ai-model: {json.dumps(VLLM_MODEL)}"
+    )
+    config_path = _persist_config(config)
+    log_path = str(tmp_path / "praxis-managed-websocket.log")
+    try:
+        with (
+            open(log_path, "w") as logs,
+            subprocess.Popen(
+                [_find_binary(), "-c", config_path], stdout=logs, stderr=subprocess.STDOUT
+            ) as proc,
+        ):
+            try:
+                _wait_for_proxy(port, proc, log_path)
+                _assert_live_websocket_turn(port)
+            finally:
+                proc.send_signal(signal.SIGINT)
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+    finally:
+        os.unlink(config_path)
+
+
+def _assert_live_websocket_turn(port):
+    credential = base64.b64encode(b"alice:example-password").decode()
+    headers = {"Authorization": f"Basic {credential}"}
+    request = {
+        "model": VLLM_MODEL,
+        "input": "Reply with exactly BLUE and nothing else.",
+        "max_output_tokens": 2048,
+        "temperature": 0,
+        "store": False,
+    }
+    with OpenAI(
+        api_key="unused", base_url=f"http://127.0.0.1:{port}/v1", max_retries=0
+    ) as client:
+        with client.responses.connect(extra_headers=headers) as ws:
+            ws.send({"type": "response.create", **request})
+            events = []
+            for event in ws:
+                assert event.type != "error", event
+                events.append(event)
+                if event.type in TERMINAL_RESPONSE_EVENTS:
+                    break
+            terminal = _assert_stream_contract(events, expected_text="BLUE")
+            assert terminal.status == "completed", terminal
+        posted = client.responses.create(**request, extra_headers=headers)
+        assert posted.status == "completed", posted
+        assert "BLUE" in posted.output_text, posted
+
+
 @qualification_profile("supporting")
 def test_full_flow_config_writer_inherits_root_override(tmp_path, monkeypatch):
     """Keep the converged full-flow writer compatible with the root-run GPU worker."""

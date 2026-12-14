@@ -23,10 +23,11 @@ ARTIFACT = "vllm-qualification"
 START = "<!-- praxis:native-vllm-qualification:start -->"
 END = "<!-- praxis:native-vllm-qualification:end -->"
 OUTCOMES = ("passed", "failed", "skipped", "xfailed", "xpassed", "unexecuted")
+MANAGED_WEBSOCKET_CASE = "test_managed_websocket_streams_live_vllm"
 LIMITATIONS = [
-    {"text": "Selected text and tool behavior over native Responses and Responses-to-Chat HTTP/SSE paths; no complete OpenAI API conformance claim.", "url": None},
+    {"text": "Selected text and tool behavior over native Responses and Responses-to-Chat HTTP/SSE paths. The selected cases record the independent managed WebSocket test for OpenAI SDK 3.x.", "url": None},
     {"text": "Streamed Conversation append remains outside the supported contract.", "url": "https://github.com/praxis-proxy/ai/issues/410"},
-    {"text": "Background, WebSockets, and multimodal models are excluded.", "url": None},
+    {"text": "Background, multimodal models, and WebSocket continuation, recovery, and multiplexing are excluded.", "url": None},
     {"text": "Credentialed provider tests and optional client acceptance are separate evidence.", "url": None},
 ]
 
@@ -222,6 +223,7 @@ def capture(args):
                               path: file_hash(path) for path in (
                                   "examples/configs/openai/responses/agentic-loop.yaml",
                                   "examples/configs/openai/responses/irr-terminal-streaming.yaml",
+                                  "examples/configs/openai/responses/managed-websocket.yaml",
                                   "examples/configs/openai/responses/responses-to-chat-completions.yaml",
                                   "examples/configs/openai/responses/responses-to-chat-completions-reasoning.yaml",
                                   "examples/configs/openai/responses/compact.yaml",
@@ -529,6 +531,9 @@ def totals(report, name):
 
 def render(report, detailed=False):
     status = report.get("status", "unavailable")
+    native = report.get("suites", {}).get("native_responses", {})
+    websocket = next((case for case in native.get("selected", [])
+                      if case.get("sdk_lane") == "3.x" and case.get("id", "").rsplit("::", 1)[-1] == MANAGED_WEBSOCKET_CASE), None)
     lines = [START, "### vLLM Responses gateway qualification", ""]
     if status == "unavailable":
         lines.append("vLLM Responses gateway qualification: unavailable for this release commit. No usable recent ancestor GPU nightly qualification report was found.")
@@ -559,6 +564,8 @@ def render(report, detailed=False):
         config = report.get("configuration", {})
         deps = report.get("suites", {}).get("native_responses", {}).get("dependencies", {})
         lines.append(f"SDK: OpenAI Python `{deps.get('openai') or 'unavailable'}`; config `{config.get('reference_path') or 'unavailable'}` (`{config.get('sha256') or 'unavailable'}`); storage `{config.get('storage_backend') or 'unavailable'}`.")
+        if websocket:
+            lines.append(f"Managed WebSocket independent turn (OpenAI SDK 3.x): {websocket.get('outcome', 'unavailable')}.")
         for name, label in (("native_responses", "Native Responses"),
                             ("translation", "Responses-to-Chat translation"),
                             ("supporting", "Supporting")):
@@ -617,6 +624,8 @@ def render(report, detailed=False):
                         if item.get("outcome") != "passed":
                             reason = (str(item.get("reason", "")).splitlines() or [""])[0][:160]
                             lines.append(f"  - `{item['id']}`: {item.get('outcome')} | {reason}")
+    elif websocket:
+        lines += ["", "Scope includes selected native Responses and Responses-to-Chat HTTP/SSE behavior and independent managed WebSocket turns with OpenAI SDK 3.x. Exclusions include [streamed Conversation append](https://github.com/praxis-proxy/ai/issues/410), background, multimodal models, and WebSocket continuation, recovery, and multiplexing. See the attached `qualification.json` for case reasons and separate client/tool results."]
     else:
         lines += ["", "Limitations: selected text and tool behavior over native Responses and Responses-to-Chat HTTP/SSE paths only; [streamed Conversation append](https://github.com/praxis-proxy/ai/issues/410) and multimodal/background/WebSocket paths are excluded. See the attached `qualification.json` for case reasons and separate client/tool results."]
     lines += [END, ""]

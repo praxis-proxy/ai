@@ -5687,6 +5687,61 @@ async fn on_response_disarms_for_non_sse_content_type() {
     );
 }
 
+#[test]
+fn explicit_identity_weight_overrides_wildcard_encoding() {
+    for (encoding, refuses_identity) in [
+        ("", false),
+        ("gzip", false),
+        ("gzip, identity;q=0", true),
+        ("gzip, *;q=0.000", true),
+        ("gzip, *;q=0, IDENTITY; q=0.1", false),
+    ] {
+        let mut headers = http::HeaderMap::new();
+        headers.append(http::header::ACCEPT_ENCODING, http::HeaderValue::from_static(encoding));
+        assert_eq!(
+            super::refuses_identity_encoding(&headers),
+            refuses_identity,
+            "{encoding}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn single_pass_rejects_sse_that_cannot_restore_client_tools() {
+    for (header, value) in [
+        (http::header::CACHE_CONTROL, "private, no-transform"),
+        (http::header::CONTENT_ENCODING, "gzip"),
+    ] {
+        let (filter, mut ctx) = make_armed_context_with_filter(make_filter_from("single_pass: true"));
+        ctx.extensions.insert(ResponsesState {
+            client_tool_echo: Some(ClientToolEcho {
+                tools: vec![json!({"type":"custom", "name":"edit"})],
+                tool_choice: serde_json::Value::Null,
+            }),
+            ..ResponsesState::default()
+        });
+        let resp = Box::leak(Box::new(crate::test_utils::make_response()));
+        resp.status = http::StatusCode::EARLY_HINTS;
+        ctx.response_header = Some(resp);
+        assert!(matches!(
+            filter.on_response(&mut ctx).await.unwrap(),
+            FilterAction::Continue
+        ));
+        assert!(StreamEventsFilter::is_armed(&ctx));
+        let resp = ctx.response_header.as_mut().unwrap();
+        resp.status = http::StatusCode::OK;
+        resp.headers.insert(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("text/event-stream"),
+        );
+        resp.headers.insert(header, http::HeaderValue::from_static(value));
+        assert!(
+            matches!(filter.on_response(&mut ctx).await.unwrap(), FilterAction::Reject(rejection) if rejection.status == 502)
+        );
+        assert!(!StreamEventsFilter::is_armed(&ctx));
+    }
+}
+
 #[tokio::test]
 async fn on_response_stays_armed_for_sse_with_charset() {
     let (filter, mut ctx) = make_armed_context();
@@ -6179,6 +6234,7 @@ fn responses_event(event_type: &str, mut payload: serde_json::Value) -> crate::o
 impl StreamEventsFilter {
     fn test_filter() -> Self {
         Self {
+            single_pass: false,
             parser_config: crate::openai::sse::SseParserConfig {
                 max_buffer_bytes: 10_485_760,
                 max_events: 100_000,

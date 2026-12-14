@@ -75,6 +75,10 @@ pub(crate) struct OperationClassifierConfig {
     /// Header names for the classified operation.
     #[serde(default)]
     pub headers: OperationHeaders,
+    /// Use the buffered HTTP callout phase to publish the operation before
+    /// routing. Such chains have no standalone request-head phase.
+    #[serde(default)]
+    pub buffered_http_callout: bool,
 }
 
 /// Validated configuration with parsed header names.
@@ -85,6 +89,8 @@ pub(crate) struct ValidatedConfig {
 
     /// Parsed operation header name, when enabled.
     pub operation_header: Option<http::HeaderName>,
+    /// Whether the classifier runs in a buffered callout's pre-read phase.
+    pub buffered_http_callout: bool,
 }
 
 /// Validate configuration and pre-parse header names.
@@ -123,6 +129,7 @@ pub(crate) fn build_config(config: &OperationClassifierConfig) -> Result<Validat
     Ok(ValidatedConfig {
         application_protocol_header,
         operation_header,
+        buffered_http_callout: config.buffered_http_callout,
     })
 }
 

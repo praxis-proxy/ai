@@ -32,6 +32,7 @@ import http.server
 import json
 import os
 from pathlib import Path
+from queue import Queue
 from typing import ClassVar
 import signal
 import socket
@@ -4333,3 +4334,101 @@ def test_document_extraction_rejects_json_escaping_expansion(conversation_backen
     assert response.status == "completed"
     assert "small document" in json.dumps(captured[-1][1])
     assert "file_data" not in json.dumps(captured[-1][1])
+
+
+@pytest.mark.skipif(
+    os.environ.get("PRAXIS_TEST_MANAGED_WEBSOCKET") != "1",
+    reason="requires openai-responses-websocket and the SDK websockets extra",
+)
+def test_managed_responses_websocket_sdk_observes_shutdown(tmp_path):
+    """A live SDK turn releases its unfinished HTTP backend during proxy drain."""
+    pytest.importorskip("websockets")
+    if not hasattr(OpenAI(api_key="unused").responses, "connect"):
+        pytest.skip("OpenAI SDK has no Responses WebSocket client")
+    disconnected: Queue[bytes | Exception] = Queue(maxsize=1)
+    received: Queue[tuple[str, str, dict]] = Queue(maxsize=1)
+
+    class GatedInference(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            received.put_nowait((self.path, self.headers["Authorization"], body))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            payload = (
+                'event: response.created\n'
+                'data: {"type":"response.created","sequence_number":0,'
+                '"response":{"id":"resp_sdk_ws","status":"in_progress","output":[]}}\n\n'
+            ).encode()
+            self.wfile.write(f"{len(payload):x}\r\n".encode() + payload + b"\r\n")
+            self.wfile.flush()
+            self.close_connection = True
+            self.connection.settimeout(8)
+            try:
+                disconnected.put_nowait(self.connection.recv(1))
+            except ConnectionResetError:
+                disconnected.put_nowait(b"")
+            except OSError as error:
+                disconnected.put_nowait(error)
+
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), GatedInference) as backend:
+        thread = threading.Thread(target=backend.serve_forever)
+        thread.start()
+        try:
+            _check_managed_websocket_shutdown(tmp_path, backend.server_port, received, disconnected)
+        finally:
+            backend.shutdown()
+            thread.join()
+
+
+def _check_managed_websocket_shutdown(tmp_path, backend_port, received, disconnected):
+    ports = _ReservedPorts(1)
+    (port,) = ports.ports
+    config = tmp_path / "websocket.yaml"
+    example = (
+        Path(__file__).resolve().parents[4]
+        / "examples/configs/openai/responses/managed-websocket.yaml"
+    )
+    yaml = example.read_text()
+    yaml = yaml.replace("127.0.0.1:8080", f"127.0.0.1:{port}")
+    yaml = yaml.replace("127.0.0.1:3001", f"127.0.0.1:{backend_port}")
+    config.write_text(yaml, encoding="utf-8")
+    ports.release()
+    proc = subprocess.Popen(
+        [_find_binary(), "-c", str(config)],
+        text=True,
+    )
+    try:
+        _wait_for_proxy(port, proc)
+        credential = base64.b64encode(b"alice:example-password").decode()
+        with OpenAI(
+            api_key="unused", base_url=f"http://127.0.0.1:{port}/v1", max_retries=0
+        ) as client:
+            with client.responses.connect(extra_headers={"Authorization": f"Basic {credential}"}) as ws:
+                ws.send({"type": "response.create", "model": "vllm", "input": "background", "background": True})
+                error = ws.recv()
+                assert error.type == "error", error
+                assert error.status == 400
+                assert error.error.code == "invalid_request"
+                assert "background" in error.error.message
+                ws.send({"type": "response.create", "model": "vllm", "input": "SDK turn", "store": False})
+                first = ws.recv()
+                assert first.type == "response.created", first
+                assert first.sequence_number == 0
+                assert first.response.id == "resp_sdk_ws"
+                path, authorization, body = received.get(timeout=1)
+                assert path == "/v1/responses"
+                assert authorization == "Bearer synthetic-vllm-key"
+                assert body["stream"] is True
+                assert body["input"] == "SDK turn"
+                proc.send_signal(signal.SIGINT)
+                assert disconnected.get(timeout=10) == b""
+                assert proc.wait(timeout=20) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()

@@ -18,7 +18,8 @@ Pipeline overview for filters under `apis/src/openai/responses/`.
 - **`openai_responses_request`** — Processes a Responses request body once and initializes state.
 - **`openai_responses_store`** — Persists Responses API responses to the configured response store backend.
 - **`openai_responses_to_chat_completions`** — Translates canonical Responses create requests for a Chat Completions backend.
-- **`openai_stream_events`** — Composes the current IRR execution into one logical Responses stream.
+- **`openai_responses_websocket`** — Claim authenticated WebSocket upgrades on `/v1/responses` and submit each `response.create` through a configured streaming HTTP filter chain.
+- **`openai_stream_events`** — Composes inference events into one logical Responses stream.
 - **`openai_tool_parse`** — Parses tool definitions and `tool_choice` from Responses API request bodies and promotes routing facts to metadata and filter results without mutating the body.
 - **`openai_web_search_dispatch`** — Web search filter for model-driven `web_search_call` dispatch.
 
@@ -41,6 +42,7 @@ Body-phase columns show `Access / Mode` when the hook is implemented. When ordin
 | `openai_responses_request` | — | ReadOnly / StreamBuffer | ReadOnly / StreamBuffer | — | — | ReadOnly / Stream |
 | `openai_responses_store` | ✓ | ReadOnly / StreamBuffer | ReadOnly / StreamBuffer | — | ✓ | ReadOnly / Stream |
 | `openai_responses_to_chat_completions` | — | — | — | ReadWrite / StreamBuffer | ✓ | ReadWrite / Stream |
+| `openai_responses_websocket` | ✓ | — | — | — | — | — |
 | `openai_stream_events` | ✓ | ReadOnly / Stream | — | — | ✓ | ReadWrite / Stream |
 | `openai_tool_parse` | ✓ | ReadOnly / StreamBuffer | ReadOnly / StreamBuffer | — | — | — |
 | `openai_web_search_dispatch` | — | ReadOnly / StreamBuffer | — | — | — | — |

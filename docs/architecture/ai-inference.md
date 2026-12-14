@@ -226,6 +226,63 @@ values or environment variables.
 - `apis/src/anthropic/`:
   Anthropic Messages format filter
 
+## Managed Responses WebSocket
+
+Use the [managed WebSocket example](../../examples/configs/openai/responses/managed-websocket.yaml)
+to serve independent `response.create` turns at `GET /v1/responses` over an
+authenticated WebSocket. The same listener accepts HTTP `POST /v1/responses`.
+Use an ordinary passthrough listener to forward the upgrade to a WebSocket backend.
+
+Core pins the filter generation and verified principal at upgrade. Configure
+the same tenant and issuer in the claimant and the outbound `state_owner`
+filter to scope each HTTP operation to that principal. The outbound chain
+applies operation policy, selects the inference cluster, and injects its
+credentials. Place any policies that must evaluate each turn in this chain.
+Core callouts skip request-head hooks. The example uses `ai_operation` in
+buffered callout mode so it publishes the Responses operation before body
+filters and request-phase routing.
+
+The loopback example uses Basic authentication in the request phase, after
+the bounded HTTP POST body pre-read. Core's policy filter runs earlier and
+requires body processing, which Core rejects on a WebSocket upgrade. Use an
+authentication boundary before this listener when it serves untrusted clients.
+The managed endpoint rejects handshakes carrying `Origin`.
+
+The bridge sends an ordinary streaming Responses POST. The configured HTTP
+filters own request preparation, tool parsing, and canonical SSE events.
+The adapter sends one JSON text message per event and waits
+for socket capacity before pulling more body data. It releases the terminal
+event after the HTTP response lifecycle finishes.
+Standalone HTTP stream normalization honors `Cache-Control: no-transform`.
+The WebSocket adapter rejects protected SSE with status 502 because sending
+JSON events requires changing the representation.
+When a stream needs client tool restoration, `no-transform` on the request
+returns HTTP 400 before dispatch. An encoded upstream stream or upstream `no-transform`
+returns HTTP 502.
+When it rewrites a stream, the terminal event replaces any upstream HTTP/2
+trailers, whose digests would describe the original bytes.
+The 32 MiB callout ceiling counts filtered output. An equivalent cap on
+upstream bytes needs Core to apply the limit before response filters run.
+
+The outbound chain supports one inference exchange. The filtered subrequest
+executor rejects terminal filters such as `iterative_request_router` during
+chain binding, so hosted multi-round tool execution needs Core support for
+terminal responses in an outbound chain. Core's managed HTTP caller also
+projects only `AuthenticatedIdentity` and the executor skips pipeline extension
+preparation. Local persistence and hydration need the per-listener
+`ResponseStoreRegistry` to be available to each callout. WebSocket turns
+require `store: false`. Continuation, recovery, and
+multiplexing are tracked in [#2457](https://github.com/praxis-proxy/ai/issues/2457).
+
+If inference times out between writes, the adapter allows up to one second
+within the session lifetime to send a `response_timeout` error. A timed-out
+socket write closes the session because delivery is uncertain.
+
+Peer disconnect and the application timeout cancel the active streaming body
+in the session future. Core drops that future on shutdown or a transport
+cutoff. Core needs to await the notified application on those paths to join
+upstream disposal before releasing the session.
+
 ## Related
 
 - [OpenAI Responses retained-payload budget](responses-retained-payload.md)

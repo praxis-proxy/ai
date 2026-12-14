@@ -112,12 +112,10 @@ pub(crate) fn run(args: &Args) {
 
 /// Discover all filters under the responses directory.
 fn discover_filters(responses_dir: &Path) -> Vec<FilterMeta> {
-    let mut filters = Vec::new();
-
-    let top_mod = responses_dir.join("mod.rs");
-    if top_mod.is_file() {
-        filters.extend(extract_filters_from_file(&top_mod));
-    }
+    let mut filters: Vec<_> = collect_rs_files(responses_dir)
+        .iter()
+        .flat_map(|file| extract_filters_from_file(file))
+        .collect();
 
     let Ok(entries) = fs::read_dir(responses_dir) else {
         return filters;

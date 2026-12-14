@@ -166,6 +166,8 @@ mod openai_responses_store;
 mod openai_responses_store_postgres;
 #[cfg(any(feature = "store-postgres", feature = "store-postgres-cert-auth"))]
 mod openai_responses_store_postgres_mtls;
+#[cfg(feature = "openai-responses-websocket")]
+mod openai_responses_websocket;
 #[cfg(all(feature = "store-sqlite", feature = "openai-file-resolve-filter"))]
 mod openai_retained_file_resolve;
 #[cfg(feature = "store-sqlite")]

@@ -25,6 +25,7 @@ default = []
 # extraction, client-tool compatibility, file search and web search dispatch.
 # Experimental and off by default because of its size and coupling.
 openai-responses = ["experimental"]
+openai-responses-websocket = ["openai-responses", "praxis-filter/managed-websocket"]
 # Ephemeral agent orchestration, separately opted in from the Responses API.
 openai-agentic-loop = ["openai-responses", "experimental"]
 # Generated OpenAPI description and utoipa contract schemas for Responses API.
@@ -71,7 +72,7 @@ mcp = ["mcp-client", "dep:jsonschema"]
 # MCP tool resolution and dispatch through the rmcp client (approvals persist).
 openai-mcp-tools = ["store", "mcp"]
 # Every OpenAI group, including experimental capabilities, without a backend.
-openai-all = ["openai-agentic-loop", "openai-file-resolve-filter", "openai-conversations", "openai-files", "openai-compact", "openai-mcp-tools", "openai-responses-openapi"]
+openai-all = ["openai-responses-websocket", "openai-agentic-loop", "openai-file-resolve-filter", "openai-conversations", "openai-files", "openai-compact", "openai-mcp-tools", "openai-responses-openapi"]
 # Every non-experimental capability. Experimental OpenAI groups stay opt-in.
 full = []
 # Passive marker activated by experimental capabilities; enables none itself.

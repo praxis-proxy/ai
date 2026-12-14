@@ -1270,6 +1270,7 @@ mod tests {
                 vec!["responses_native_passthrough"],
                 vec!["responses_native_passthrough"],
                 vec!["responses_native_passthrough"],
+                vec!["responses_native_passthrough"],
                 vec!["openai_responses_to_chat_completions"],
                 vec!["openai_responses_to_chat_completions"],
                 vec!["openai_responses_to_chat_completions"],
@@ -1400,6 +1401,7 @@ mod tests {
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::LiveCovered,
                 CoverageStatus::LiveCovered,
+                CoverageStatus::SyntheticOnly,
                 CoverageStatus::LiveCovered,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
@@ -1492,9 +1494,9 @@ mod tests {
                 CoverageStatus::SyntheticOnly,
             ]
         );
-        assert_eq!(report.features_total, 124, "manifest feature inventory count");
-        assert_eq!(report.scenarios_total, 94, "manifest scenario inventory count");
-        assert_eq!(report.recordings_total, 99, "manifest recording inventory count");
+        assert_eq!(report.features_total, 125, "manifest feature inventory count");
+        assert_eq!(report.scenarios_total, 95, "manifest scenario inventory count");
+        assert_eq!(report.recordings_total, 100, "manifest recording inventory count");
         assert_eq!(
             scenarios.keys().collect::<Vec<_>>(),
             vec![
@@ -1585,6 +1587,7 @@ mod tests {
                 "responses/object-document-input",
                 "responses/resolved-function-file-input",
                 "responses/responses-to-chat-completions-reasoning-agentic",
+                "responses/single-pass-streaming",
                 "routing/respect-client",
                 "vertex/anthropic-wire-translation",
                 "vertex/bounded-stream-limits",
@@ -1594,7 +1597,7 @@ mod tests {
                 "vertex/thought-usage",
             ]
         );
-        assert_eq!(manifest.features.len(), 124, "manifest must declare every feature");
+        assert_eq!(manifest.features.len(), 125, "manifest must declare every feature");
         assert_eq!(manifest.version, 1);
         assert_eq!(
             manifest
@@ -1761,6 +1764,10 @@ mod tests {
                         "responses/native-basic-nonstream".to_owned(),
                         "responses/native-basic-stream".to_owned(),
                     ]
+                ),
+                (
+                    &"responses.native.single_pass_streaming".to_owned(),
+                    &vec!["responses/single-pass-streaming".to_owned()]
                 ),
                 (
                     &"responses.native.tool_call".to_owned(),

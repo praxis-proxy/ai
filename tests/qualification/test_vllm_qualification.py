@@ -824,6 +824,17 @@ class QualificationTest(unittest.TestCase):
         self.assertIn("OpenAI Python `2.9.0`", notes)
         self.assertIn("Credentialed Tools: skipped", notes)
 
+    def test_release_notes_include_recorded_managed_websocket_case(self):
+        recorded = report()
+        recorded["suites"]["native_responses"]["selected"].append({
+            "id": "test_openai_responses_vllm.py::test_managed_websocket_streams_live_vllm",
+            "sdk_lane": "3.x",
+            "outcome": "passed",
+        })
+        notes = qualification.render(recorded)
+        self.assertIn("Managed WebSocket independent turn (OpenAI SDK 3.x): passed", notes)
+        self.assertIn("WebSocket continuation, recovery, and multiplexing", notes)
+
     def test_backend_image_provenance_is_reported_only_when_recorded(self):
         # The suite reuses the published GPU image when it matches the checkout
         # and builds otherwise, so the note has to say which happened -- and a

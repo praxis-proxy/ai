@@ -45,6 +45,7 @@ use super::{
     bounded_json_size, enforce_agentic_stream_guard,
     error::{responses_error_body, responses_error_rejection},
     state::ResponsesState,
+    strip_rewritten_representation,
 };
 use crate::{
     RecordAiMetadata as _,
@@ -1091,13 +1092,7 @@ fn has_unsupported_success_representation(ctx: &HttpFilterContext<'_>) -> bool {
 /// Remove representation metadata invalidated by replacing a finite body.
 fn prepare_transformed_response_headers(ctx: &mut HttpFilterContext<'_>) {
     if let Some(response) = &mut ctx.response_header {
-        response.headers.remove(http::header::CONTENT_LENGTH);
-        response.headers.remove(http::header::CONTENT_ENCODING);
-        response.headers.remove(http::header::CONTENT_RANGE);
-        response.headers.remove(http::header::ETAG);
-        for header in ["content-digest", "content-md5", "digest", "repr-digest"] {
-            response.headers.remove(header);
-        }
+        strip_rewritten_representation(&mut response.headers);
         response.headers.insert(
             http::header::CONTENT_TYPE,
             http::HeaderValue::from_static("application/json"),
@@ -1134,13 +1129,7 @@ fn stream_identity(ctx: &HttpFilterContext<'_>) -> Option<(String, u64)> {
 /// preserving the `text/event-stream` media type shared by both SSE formats.
 fn prepare_transformed_stream_headers(ctx: &mut HttpFilterContext<'_>) {
     if let Some(response) = &mut ctx.response_header {
-        response.headers.remove(http::header::CONTENT_LENGTH);
-        response.headers.remove(http::header::CONTENT_ENCODING);
-        response.headers.remove(http::header::CONTENT_RANGE);
-        response.headers.remove(http::header::ETAG);
-        for header in ["content-digest", "content-md5", "digest", "repr-digest"] {
-            response.headers.remove(header);
-        }
+        strip_rewritten_representation(&mut response.headers);
         response.headers.insert(
             http::header::CONTENT_TYPE,
             http::HeaderValue::from_static("text/event-stream"),

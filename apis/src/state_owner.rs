@@ -21,8 +21,8 @@ use http::header::HeaderName;
 pub use praxis_ai_store::StateOwner;
 use praxis_ai_store::validate_component;
 use praxis_filter::{
-    BodyAccess, FilterAction, FilterError, HttpFilter, HttpFilterContext, Rejection, RequestExtensions,
-    TrustedHeaderMutation, parse_filter_config,
+    AuthenticatedIdentity, BodyAccess, FilterAction, FilterError, HttpFilter, HttpFilterContext, Rejection,
+    RequestExtensions, TrustedHeaderMutation, parse_filter_config,
 };
 use serde::Deserialize;
 
@@ -87,6 +87,13 @@ enum StateOwnerConfig {
         /// Stable namespace assigned to every request in this pipeline.
         tenant_id: String,
     },
+    /// Scope state to a principal established by in-process authentication.
+    Authenticated {
+        /// Tenant namespace assigned to the authentication domain.
+        tenant_id: String,
+        /// Stable identifier for the authentication domain.
+        issuer: String,
+    },
     /// Strict owner isolation sourced from a trusted assertion header.
     TrustedOwner {
         /// Exact header name carrying the versioned assertion.
@@ -139,6 +146,8 @@ struct OwnerStaticComponentConfig {
 enum OwnerSource {
     /// One shared owner for an explicitly configured tenant namespace.
     Static(StateOwner),
+    /// Use the verified principal's subject within a configured namespace.
+    Authenticated(AuthenticatedOwnerScope),
     /// Versioned assertion from a trusted upstream boundary.
     TrustedHeader(HeaderName),
     /// Owner assembled from independently configured trusted component sources.
@@ -150,6 +159,51 @@ enum OwnerSource {
         /// Stable subject source.
         subject: OwnerComponentSource,
     },
+}
+
+/// State namespace for a single authentication domain.
+#[derive(Clone, Debug)]
+struct AuthenticatedOwnerScope {
+    /// Tenant assigned by the operator.
+    tenant_id: Arc<str>,
+    /// Issuer assigned by the operator.
+    issuer: Arc<str>,
+}
+
+impl AuthenticatedOwnerScope {
+    /// Validate the operator-supplied namespace.
+    fn new(tenant_id: String, issuer: String) -> Result<Self, FilterError> {
+        validate_component("tenant", &tenant_id)?;
+        validate_component("issuer", &issuer)?;
+        Ok(Self {
+            tenant_id: tenant_id.into(),
+            issuer: issuer.into(),
+        })
+    }
+
+    /// Derive the owner exclusively from a verified subject and this namespace.
+    fn owner(&self, identity: Option<&AuthenticatedIdentity>) -> Option<StateOwner> {
+        let subject = identity?.subject_id();
+        StateOwner::from_trusted_parts(Arc::clone(&self.tenant_id), Arc::clone(&self.issuer), subject).ok()
+    }
+
+    /// Require the verified subject even when an owner is already present.
+    fn install(&self, ctx: &mut HttpFilterContext<'_>) -> FilterAction {
+        let identity = ctx.extensions.get::<AuthenticatedIdentity>();
+        if let Some(owner) = ctx.extensions.get::<StateOwner>() {
+            if owner.tenant_id() == self.tenant_id.as_ref()
+                && owner.issuer() == self.issuer.as_ref()
+                && identity.is_some_and(|identity| identity.subject_id() == owner.subject())
+            {
+                return FilterAction::Continue;
+            }
+        } else if let Some(owner) = self.owner(identity) {
+            ctx.extensions.insert(owner);
+            log_owner_decision("allow", "authenticated", "valid");
+            return FilterAction::Continue;
+        }
+        FilterAction::Reject(Rejection::status(403))
+    }
 }
 
 /// Validated runtime source for one owner component.
@@ -207,7 +261,10 @@ fn ensure_distinct_component_headers(sources: [&OwnerComponentSource; 3]) -> Res
 /// `single_tenant` assigns the same tenant, issuer, and `shared` subject to every
 /// request. It is suitable only when the whole deployment is one trust domain;
 /// it cannot provide per-user attribution, cache separation, or state isolation.
-/// Shared multi-user deployments must use `trusted_owner` or `trusted_headers`.
+/// Shared multi-user deployments need distinct owners for their principals.
+/// In `authenticated` mode, establish a verified identity before this filter
+/// runs, including before body pre-read on body-first routes. Use the same
+/// namespace whenever the same authentication domain accesses stored state.
 /// Agentic routers can snapshot request headers before the parent protocol
 /// commits body-phase removals, so each destination-owned IRR step must begin
 /// with `project_state_owner_headers`; it consumes the carried transport metadata,
@@ -246,6 +303,15 @@ fn ensure_distinct_component_headers(sources: [&OwnerComponentSource; 3]) -> Res
 /// mode: single_tenant
 /// tenant_id: local
 /// ```
+///
+/// # Verified-principal YAML configuration
+///
+/// ```yaml
+/// filter: state_owner
+/// mode: authenticated
+/// tenant_id: team-a
+/// issuer: urn:example:gateway
+/// ```
 pub struct StateOwnerFilter {
     /// Validated source used to populate the request context.
     source: OwnerSource,
@@ -265,6 +331,9 @@ impl StateOwnerFilter {
         let config: StateOwnerConfig = parse_filter_config("state_owner", value)?;
         let source = match config {
             StateOwnerConfig::SingleTenant { tenant_id } => single_tenant_source(tenant_id)?,
+            StateOwnerConfig::Authenticated { tenant_id, issuer } => {
+                OwnerSource::Authenticated(AuthenticatedOwnerScope::new(tenant_id, issuer)?)
+            },
             StateOwnerConfig::TrustedOwner { header } => {
                 OwnerSource::TrustedHeader(parse_header_name("header", &header)?)
             },
@@ -291,12 +360,16 @@ impl StateOwnerFilter {
     /// Resolve and install the owner, rejecting invalid or absent assertions.
     fn resolve(&self, ctx: &mut HttpFilterContext<'_>, body_phase: bool) -> FilterAction {
         if ctx.extensions.get::<StateOwner>().is_some() {
+            if let OwnerSource::Authenticated(scope) = &self.source {
+                return scope.install(ctx);
+            }
             self.queue_header_removal(ctx, body_phase);
             return FilterAction::Continue;
         }
 
         let (owner, source) = match &self.source {
             OwnerSource::Static(owner) => (owner.clone(), "single_tenant"),
+            OwnerSource::Authenticated(scope) => return scope.install(ctx),
             OwnerSource::TrustedHeader(header) => match resolve_trusted_header(ctx, header, body_phase) {
                 Ok(owner) => (owner, "trusted_header"),
                 Err(action) => return action,
@@ -338,7 +411,7 @@ impl StateOwnerFilter {
 /// Capture the bounded set of ingress headers consumed by one owner source.
 fn ingress_headers(source: &OwnerSource) -> Arc<[HeaderName]> {
     match source {
-        OwnerSource::Static(_) => Arc::from([]),
+        OwnerSource::Static(_) | OwnerSource::Authenticated(_) => Arc::from([]),
         OwnerSource::TrustedHeader(header) => Arc::from([header.clone()]),
         OwnerSource::TrustedComponents {
             tenant,

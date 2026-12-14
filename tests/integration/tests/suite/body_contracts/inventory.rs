@@ -65,6 +65,10 @@ const NON_REQUEST_MUTATORS: &[(&str, &str)] = &[
         "openai_responses_store",
         "persists responses without rewriting requests",
     ),
+    (
+        "openai_responses_websocket",
+        "opens a managed session and creates new HTTP callouts without rewriting inbound HTTP bodies",
+    ),
     ("openai_stream_events", "parses response SSE only"),
     ("a2a", "reads protocol facts into metadata and headers"),
     ("callout_credentials", "captures credentials in request-scoped context"),

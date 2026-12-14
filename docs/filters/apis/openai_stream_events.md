@@ -3,11 +3,11 @@
 
 # `openai_stream_events`
 
-Composes the current IRR execution into one logical Responses stream.
+Composes inference events into one logical Responses stream.
 
 ## Configuration Notes
 
-Must run inside an `iterative_request_router` step. Running it elsewhere is a misconfiguration and fails closed at request time. Place it after `load_balancer` so IRR body hooks run with a selected peer when needed. `timeout_secs` is an absolute deadline from the first SSE chunk; each chunk recaps that absolute cutoff onto the live body through [`praxis_filter::HttpFilterContext::cap_stream_deadline`].
+Use inside an `iterative_request_router` step for multi-round inference. Set `single_pass: true` to use the same event serializer and terminal accumulation in a single HTTP exchange without a router loop. Single-pass streaming clients must allow identity in `Accept-Encoding`.
 
 All fields are optional; omitted values fall back to [`SseParserConfig`] defaults.
 
@@ -15,9 +15,10 @@ All fields are optional; omitted values fall back to [`SseParserConfig`] default
 
 | Field | Type | Required | Description |
 |-------|------|---------|-------------|
+| `single_pass` | bool | no | Compose one inference stream outside an iterative request router. Enable for a single-pass pipeline, including managed WebSocket callouts. |
 | `max_buffer_bytes` | integer | no | Maximum bytes buffered for incomplete SSE lines/data across chunk boundaries. Default: 10 MiB. |
 | `max_events` | integer | no | Maximum number of SSE events before the parser errors. Default: 100,000. |
-| `timeout_secs` | integer | no | Maximum seconds from the first SSE chunk to stream completion. The parser enforces this absolute deadline when chunks or end-of-stream arrive. Before the first chunk, cluster `read_timeout_ms` applies; `timeout_secs` does not start until the first SSE chunk. Each later chunk calls [`praxis_filter::HttpFilterContext::cap_stream_deadline`] with the absolute cutoff so downstream backpressure cannot restart a relative per-read timer past the deadline. A tighter cluster `read_timeout_ms` is left in place. Default: 300 (5 minutes). |
+| `timeout_secs` | integer | no | Stream timeout measured from the first SSE chunk. Filtered callouts enforce the cutoff during upstream reads. A proxied HTTP listener checks it when body callbacks run. Set the cluster's `read_timeout_ms` to bound stalls on a listener and waits for the first chunk in both paths. Default: 300 (5 minutes). |
 | `max_tool_call_argument_bytes` | integer | no | Maximum bytes accepted per function-call argument string from `function_call_arguments.delta` or `function_call_arguments.done` events. Default: 1 MiB. |
 | `max_accumulated_bytes` | integer | no | Maximum aggregate bytes accumulated across streaming output items and function-call argument buffers before the stream fails closed. Bounds total process memory even when every individual event is within `max_buffer_bytes`. Default: 64 MiB. |
 | `max_output_items` | integer | no | Maximum number of streaming output items accumulated before the stream fails closed. Default: 100,000. |
@@ -27,6 +28,7 @@ All fields are optional; omitted values fall back to [`SseParserConfig`] default
 ```yaml
 filter: openai_stream_events
 # All fields optional:
+# single_pass: false
 # max_buffer_bytes: 10485760
 # max_events: 100000
 # timeout_secs: 300

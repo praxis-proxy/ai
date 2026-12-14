@@ -1,0 +1,35 @@
+# Canonical Responses SSE through one native HTTP inference exchange.
+# Build with --features openai-responses.
+
+listeners:
+  - name: ai-gateway
+    address: "127.0.0.1:8080"
+    filter_chains: [responses-stream]
+
+filter_chains:
+  - name: responses-stream
+    filters:
+      - filter: ai_operation
+      - filter: openai_responses_request
+        on_invalid: reject
+      - filter: openai_stream_events
+        single_pass: true
+      - filter: openai_responses_proxy
+      - filter: router
+        routes:
+          - path: /v1/responses
+            cluster: inference
+      - filter: load_balancer
+        clusters:
+          - name: inference
+
+clusters:
+  - name: inference
+    read_timeout_ms: 60000
+    http:
+      application_protocol: openai_responses
+      application_provider: vllm
+    endpoints: ["127.0.0.1:3001"]
+
+insecure_options:
+  allow_private_endpoints: true # example proxies to a local backend

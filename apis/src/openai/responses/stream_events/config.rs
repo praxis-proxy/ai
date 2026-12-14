@@ -17,6 +17,11 @@ use crate::{json_body::MAX_JSON_BODY_BYTES, openai::sse::SseParserConfig};
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct StreamEventsConfig {
+    /// Compose one inference stream outside an iterative request router.
+    /// Enable for a single-pass pipeline, including managed WebSocket callouts.
+    #[serde(default)]
+    pub single_pass: bool,
+
     /// Maximum bytes buffered for incomplete SSE lines/data across
     /// chunk boundaries. Default: 10 MiB.
     #[serde(default)]
@@ -27,16 +32,11 @@ pub(crate) struct StreamEventsConfig {
     #[serde(default)]
     pub max_events: Option<usize>,
 
-    /// Maximum seconds from the first SSE chunk to stream completion.
-    ///
-    /// The parser enforces this absolute deadline when chunks or
-    /// end-of-stream arrive. Before the first chunk, cluster
-    /// `read_timeout_ms` applies; `timeout_secs` does not start until
-    /// the first SSE chunk. Each later chunk calls
-    /// [`praxis_filter::HttpFilterContext::cap_stream_deadline`] with the
-    /// absolute cutoff so downstream backpressure cannot restart a relative
-    /// per-read timer past the deadline. A tighter cluster `read_timeout_ms`
-    /// is left in place. Default: 300 (5 minutes).
+    /// Stream timeout measured from the first SSE chunk. Filtered callouts
+    /// enforce the cutoff during upstream reads. A proxied HTTP listener
+    /// checks it when body callbacks run. Set the cluster's `read_timeout_ms`
+    /// to bound stalls on a listener and waits for the first chunk in both
+    /// paths. Default: 300 (5 minutes).
     #[serde(default)]
     pub timeout_secs: Option<u64>,
 
