@@ -255,7 +255,18 @@ jobs:
           cache-suffix: ci-split-registry
           cache-target: "false"
 
+      - name: Install pinned Claude Code CLI
+        env:
+          # Keep in sync with tests/integration/fixtures/claude-code-cli/pin.toml;
+          # `cargo xtask check-pins` enforces both install steps.
+          CLAUDE_CODE_PINNED_VERSION: "2.1.337"
+        run: |
+          npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_PINNED_VERSION}"
+          claude --version | grep -F "$CLAUDE_CODE_PINNED_VERSION"
+
       - name: Experimental-filter integration tests
+        env:
+          PRAXIS_TEST_CLAUDE_CODE_BIN: claude
         run: make test-integration-experimental
 
   # ----------------------------------------------------------------------------
@@ -636,6 +647,12 @@ jobs:
 
       - name: Run Anthropic MCP connector Python SDK tests
         run: uv run tests/integration/sdk/anthropic/test_anthropic_mcp_connector.py -s
+
+      - name: Build experimental classifier review
+        run: cargo build -p praxis-ai-proxy --features anthropic-classifier-review-filter
+
+      - name: Run Anthropic classifier review Python SDK tests
+        run: uv run tests/integration/sdk/anthropic/test_anthropic_classifier_review.py -s
 
       - name: Build experimental Vertex adapter
         run: cargo build -p praxis-ai-proxy --features vertex-anthropic-filter

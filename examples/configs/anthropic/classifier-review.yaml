@@ -1,0 +1,66 @@
+# Anthropic Messages -> vLLM, with Claude Code's auto-mode review served by Praxis
+#
+# Serves Claude Code's auto-mode tool-call review in Praxis with an
+# operator-configured classifier model, so auto mode works behind vLLM.
+#
+# In auto mode, Claude Code asks the server to review each tool call (the
+# `safeguards` field with a `dangerous-tool-use-*` anthropic-beta value) and
+# expects the verdicts in `safeguard_results`. Only Anthropic's API performs
+# that review. Behind vLLM, Claude Code refuses every action that needs it,
+# unless developers set CLAUDE_CODE_AUTO_MODE_SERVER=0.
+#
+# `anthropic_classifier_review` serves the review instead: it removes the
+# review from the request, forwards the rest to vLLM, asks the classifier
+# model on the `classifier` cluster to judge the response's tool calls, and
+# returns the verdicts in `safeguard_results`. A flagged call is refused by
+# Claude Code; an unflagged one runs without a prompt.
+#
+# The classifier decides which commands run unattended on developer machines.
+# Serve a model you trust for that judgment, and test it against your
+# developers' workloads before enabling auto mode on this route.
+#
+# Run vLLM's Anthropic Messages API on 127.0.0.1:8000 and a classifier model's
+# Chat Completions API on 127.0.0.1:8001, then:
+#   cargo run -p praxis-ai-proxy --features anthropic-classifier-review-filter -- \
+#     -c examples/configs/anthropic/classifier-review.yaml
+#
+#   ANTHROPIC_BASE_URL=http://127.0.0.1:8080 claude --permission-mode auto
+
+listeners:
+  - name: anthropic-gateway
+    address: "127.0.0.1:8080"
+    filter_chains: [classifier-review]
+
+clusters:
+  - name: classifier
+    endpoints:
+      - "127.0.0.1:8001"
+
+filter_chains:
+  - name: classifier-review
+    filters:
+      # FIRST: removes the review before any filter that would refuse it, and,
+      # because response filters run in reverse, sees the final response.
+      - filter: anthropic_classifier_review
+        cluster: classifier
+        model: Qwen/Qwen3-8B
+        on_failure: unsupported
+
+      - filter: anthropic_messages_request
+        on_invalid: continue
+
+      - filter: router
+        routes:
+          - path_prefix: "/v1/messages"
+            cluster: messages-backend
+
+      - filter: load_balancer
+        clusters:
+          - name: messages-backend
+            http:
+              application_provider: vllm
+            endpoints:
+              - "127.0.0.1:8000"
+
+      # Still refuses the MCP connector for vLLM; the served review passes.
+      - filter: anthropic_messages_protocol

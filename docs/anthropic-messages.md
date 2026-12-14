@@ -146,11 +146,25 @@ earlier in the chain; without it, only the beta value is refused. Inside an
 `iterative_request_router` step, the caller's original `anthropic-beta` value
 counts too. The Chat Completions translation always refuses the pair.
 
-Set `CLAUDE_CODE_AUTO_MODE_SERVER=0` for every Claude Code client that uses
-auto mode through these routes. Claude Code then classifies actions with its
-own model requests through Praxis, which consume inference like any other
-request. Without it, Claude Code retries without the pair after the refusal.
-If feature-flag fetching is off, for example because `DISABLE_TELEMETRY` or
+A route has two ways to keep auto mode working:
+
+- **Serve the review in Praxis.** The experimental
+  [`anthropic_classifier_review`](filters/agents/anthropic_classifier_review.md)
+  filter (feature `anthropic-classifier-review-filter`) removes the pair
+  before the request is forwarded, asks a classifier model on a cluster you
+  configure to judge the response's tool calls, and returns the verdicts in
+  `safeguard_results`. The refusals above then step aside. Claude Code runs a
+  call the classifier does not flag without a prompt and refuses a flagged
+  one, so serve a classifier model you trust to decide which commands run
+  unattended. See
+  [`examples/configs/anthropic/classifier-review.yaml`](../examples/configs/anthropic/classifier-review.yaml).
+- **Have clients classify.** Set `CLAUDE_CODE_AUTO_MODE_SERVER=0` for every
+  Claude Code client that uses auto mode. Claude Code then classifies actions
+  with its own model requests through Praxis, which consume inference like
+  any other request.
+
+With neither, Claude Code retries without the pair after the refusal. If
+feature-flag fetching is off, for example because `DISABLE_TELEMETRY` or
 `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` is set, it then denies every action
 that needs the review rather than classifying the action itself. See
 [Anthropic's auto-mode classifier documentation](https://code.claude.com/docs/en/auto-mode-classifier-billing).
@@ -597,7 +611,8 @@ translation also:
   400 that names it, unless `anthropic_mcp_connector` resolved it earlier in
   the step (see [MCP connector](#mcp-connector)).
 - Rejects Claude Code's server-side classifier review (`safeguards` or a
-  `dangerous-tool-use-*` beta value) with a 400 that names both (see
+  `dangerous-tool-use-*` beta value) with a 400 that names both, unless
+  `anthropic_classifier_review` serves it (see
   [Server-side classifier review](#server-side-classifier-review)).
 - Rejects with a 400 `service_tier`, `container`, `inference_geo`, and
   `mcp_servers`, whose effect the translated response cannot report, and the

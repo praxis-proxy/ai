@@ -194,7 +194,8 @@ const CLAUDE_SITES: &[Site] = &[
     site(manifest::CLAUDE, "claude-code-releases/{v}/linux-x64/claude\"", 1),
     site(manifest::CLAUDE, "claude-code-releases/{v}/manifest.json", 1),
     site(HARNESS, "CLAUDE_CODE_PINNED_VERSION: &str = \"{v}\";", 1),
-    site(INTEGRATION, "CLAUDE_CODE_PINNED_VERSION: \"{v}\"", 1),
+    // The core and experimental-filter integration jobs each install the client.
+    site(INTEGRATION, "CLAUDE_CODE_PINNED_VERSION: \"{v}\"", 2),
 ];
 
 /// `OpenCode` 1.x version sites.

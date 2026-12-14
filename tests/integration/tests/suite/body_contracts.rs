@@ -625,6 +625,79 @@ async fn anthropic_web_search_appends_only_messages_and_retains_tool_schemas() {
     }
 }
 
+#[cfg(feature = "anthropic-classifier-review-filter")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn anthropic_classifier_review_removes_only_safeguards() {
+    let body = BODY.replace(
+        "\"stream\": true",
+        "\"stream\": true, \"safeguards\": [{\"type\":\"dangerous_tool_use\",\"classifier_context\":{\"v\":1}}]",
+    );
+    for chunked in [false, true] {
+        let mut backend = start_scripted_http_backend(
+            "POST",
+            "/v1/messages",
+            vec![HttpServerAction::Json {
+                body: "{}".to_owned(),
+                status: 200,
+            }],
+        )
+        .await;
+        let config = Config::from_yaml(&format!(
+            r#"listeners:
+  - name: test
+    address: 127.0.0.1:{}
+    filter_chains: [test]
+clusters:
+  - name: classifier
+    endpoints: ["127.0.0.1:9"]
+filter_chains:
+  - name: test
+    filters:
+      - filter: anthropic_classifier_review
+        cluster: classifier
+        model: guard
+      - filter: router
+        routes:
+          - path_prefix: /
+            cluster: backend
+      - filter: load_balancer
+        clusters:
+          - name: backend
+            endpoints: ['127.0.0.1:{}']
+insecure_options:
+  allow_private_endpoints: true
+  allow_private_upstreams: true
+"#,
+            free_port(),
+            backend.port()
+        ))
+        .expect("classifier review pipeline must parse");
+        let proxy = start_proxy(&config);
+        let response = send_raw(
+            proxy.addr(),
+            "/v1/messages",
+            body.as_bytes(),
+            chunked,
+            &[("anthropic-beta", "dangerous-tool-use-2026-09-03")],
+        )
+        .await;
+        assert!(response.starts_with(b"HTTP/1.1 200"), "the served request must succeed");
+        let forwarded = match tokio::time::timeout(Duration::from_secs(5), backend.next_event())
+            .await
+            .unwrap()
+        {
+            Some(HttpBackendEvent::Request(request)) => request.body,
+            event => panic!("the backend must receive the request: {event:?}"),
+        };
+        assert_json_changes_only(body.as_bytes(), &forwarded, &["/safeguards"]);
+        let value: Value = serde_json::from_slice(&forwarded).expect("upstream body must be JSON");
+        assert!(
+            value.get("safeguards").is_none(),
+            "the review must not reach the backend"
+        );
+    }
+}
+
 #[cfg(feature = "anthropic-mcp-connector-filter")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn anthropic_mcp_connector_rewrites_only_tools_servers_and_messages() {
