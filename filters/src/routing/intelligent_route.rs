@@ -2582,6 +2582,25 @@ mod tests {
     }
 
     #[test]
+    fn a_startup_overlay_with_an_unusable_secret_name_fails_the_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("routing-config.json");
+        let overlay = |name: &str| {
+            format!(
+                r#"{{"local_site":"a","candidates":[{{"kind":"inference_model","name":"m","site":"s","cluster":"c","credential":{{"strategy":"bearer_token","secretRef":{{"name":"{name}","namespace":"n","key":"k"}}}}}}]}}"#
+            )
+        };
+        let yaml = format!("overlay_file: {}\nreload:\n  enabled: false\n", path.display());
+
+        std::fs::write(&path, overlay("openai-provider")).unwrap();
+        assert!(parse(&yaml).is_ok(), "a Kubernetes name loads");
+
+        std::fs::write(&path, overlay("OpenAI_Provider")).unwrap();
+        let err = parse_err(&yaml);
+        assert!(err.to_string().contains("secretRef"), "{err}");
+    }
+
+    #[test]
     fn from_config_overlay_file_missing() {
         let yaml = "overlay_file: /nonexistent/routing-config.json\nreload:\n  enabled: false\n";
         let err = parse_err(yaml);

@@ -84,6 +84,24 @@ fn a_management_path_reaches_its_cluster_through_the_binding() {
 }
 
 #[test]
+fn a_fallback_step_may_leave_the_cluster_its_parent_bound() {
+    let primary = StatefulCapturingBackend::new(vec![(503, "{}".to_owned())]).start_with_shutdown();
+    let fallback = StatefulCapturingBackend::new(vec![(200, "{}".to_owned())]).start_with_shutdown();
+    let yaml = fallback_chain(primary.port(), fallback.port());
+    let config = Config::from_yaml(&yaml).expect("the chain must parse");
+    let proxy = praxis_test_utils::start_proxy(&config);
+
+    let raw = http_send(
+        proxy.addr(),
+        &json_post("/v1/chat/completions", r#"{"model":"gpt-4o","messages":[]}"#),
+    );
+
+    assert_eq!(parse_status(&raw), 200, "{raw}");
+    assert_eq!(primary.requests().len(), 1, "the bound cluster is tried first");
+    assert_eq!(fallback.requests().len(), 1, "the fallback answers");
+}
+
+#[test]
 fn a_filter_with_its_own_upstream_credential_is_refused() {
     let injectors = [
         (
@@ -206,6 +224,45 @@ insecure_options:
 "#,
         listener = free_port(),
         policy = policy.display(),
+    )
+}
+
+/// A chain that binds `primary`, then falls back to a step that routes itself.
+fn fallback_chain(primary: u16, fallback: u16) -> String {
+    format!(
+        r#"
+listeners:
+  - name: default
+    address: "127.0.0.1:{listener}"
+    filter_chains: [main]
+filter_chains:
+  - name: main
+    filters:
+      - filter: router
+        routes: [{{ path_prefix: /, cluster: primary }}]
+      - filter: iterative_request_router
+        initial_step: primary
+        steps:
+          - name: primary
+            filters:
+              - filter: load_balancer
+                cluster_source: bound_upstream
+                clusters: [{{ name: primary, endpoints: ["127.0.0.1:{primary}"] }}]
+            on_result: [{{ status: [503], next: fallback }}, {{ default: true, done: true }}]
+          - name: fallback
+            filters:
+              - filter: model_to_header
+                header: X-Model
+              - filter: intelligent_route
+                local_site: site-a
+                candidates: [{{ kind: inference_model, name: gpt-4o, site: site-a, cluster: fallback }}]
+              - filter: load_balancer
+                clusters: [{{ name: fallback, endpoints: ["127.0.0.1:{fallback}"] }}]
+            on_result: [{{ default: true, done: true }}]
+insecure_options:
+  allow_private_endpoints: true
+"#,
+        listener = free_port(),
     )
 }
 
