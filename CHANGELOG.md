@@ -26,6 +26,23 @@
 - `credential_inject`, `aws_sigv4_sign`, `azure_ad` and `gcp_adc` cannot share a
   pipeline with a `policy` filter that binds routed credentials.
 
+### Changed
+
+- `openai_chat_completions_to_anthropic` reads the provider's credential
+  reference from the route decision instead of
+  `intelligent_route.credential.*` metadata. A custom router ahead of it must
+  publish a decision.
+- The provider routing and fallback examples set provider keys with a `policy`
+  filter.
+
+### Deprecated
+
+- `credential_inject`. Set provider keys with a `policy` filter after the
+  router; the
+  [provider credentials guide](https://github.com/praxis-proxy/policy/blob/main/docs/content/guides/provider-credentials.md)
+  shows how to move each entry. FIPS builds and
+  `projected_credential_mount_base` have no replacement yet.
+
 ### Fixed
 
 - Preserve explicit prompt-cache breakpoints on function-result text when

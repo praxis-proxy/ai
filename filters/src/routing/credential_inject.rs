@@ -123,6 +123,10 @@ use super::{
     },
 };
 
+/// Logged whenever the filter is configured.
+const DEPRECATED: &str = "credential_inject is deprecated; set provider credentials with a `policy` filter after the \
+     router. FIPS builds and projected_credential_mount_base have no replacement yet";
+
 /// Maximum credential references accepted by one filter instance.
 const MAX_CREDENTIALS: usize = 1024;
 
@@ -365,6 +369,13 @@ fn trim_projected_cache(entries: &mut ProjectedCacheEntries, target_len: usize) 
 /// Replaces caller credentials with the upstream credential selected by
 /// `intelligent_route` or `provider_route`.
 ///
+/// Deprecated: a `policy` filter after the router sets the same credential and
+/// also decides which route and caller may use it. The
+/// [provider credentials guide](https://github.com/praxis-proxy/policy/blob/main/docs/content/guides/provider-credentials.md)
+/// shows how to move each entry. Keep this filter for now in FIPS builds, which
+/// have no `policy` filter, and with `projected_credential_mount_base`, which
+/// resolves Secrets the configuration does not name.
+///
 /// Reads `intelligent_route.credential.*` filter metadata written by the preceding
 /// routing filter, looks up the configured token, removes caller authorization,
 /// and sets exactly one provider credential header (a bearer `Authorization`
@@ -418,6 +429,7 @@ impl CredentialInjectFilter {
         if cfg.credentials.is_empty() && cfg.projected_credential_mount_base.is_none() {
             return Err("credential_inject: empty credentials requires projected_credential_mount_base".into());
         }
+        tracing::warn!("{DEPRECATED}");
         if let Some(base) = &cfg.projected_credential_mount_base {
             validate_projected_mount_base(base)?;
         }
@@ -1057,6 +1069,20 @@ mod tests {
     // -------------------------------------------------------------------------
     // Config Validation
     // -------------------------------------------------------------------------
+
+    #[test]
+    fn configuring_the_filter_warns_that_it_is_deprecated() {
+        let output = crate::test_utils::capture_log_output(|| {
+            parse("credentials:\n  - { name: n, namespace: ns, key: k, value: secret-token }\n").unwrap();
+        });
+
+        assert_eq!(
+            output.matches(&format!("WARN message={DEPRECATED}")).count(),
+            1,
+            "{output}"
+        );
+        assert!(!output.contains("secret-token"), "{output}");
+    }
 
     #[test]
     fn empty_credentials_require_projected_mount_base() {

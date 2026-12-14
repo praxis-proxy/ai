@@ -4,12 +4,14 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use http::{HeaderValue, StatusCode};
-use praxis_filter::{FilterAction, Response, SelectedUpstreamBodyOutcome};
+use praxis_filter::{
+    CredentialReference, CredentialRequirement, CredentialStrategy, FilterAction, Response, RouteDecision,
+    RouteDecisionPublisher, SelectedUpstreamBodyOutcome,
+};
 use serde_json::{Value, json};
 
 use super::{
-    BOUND_PREFIX, CREDENTIAL_KEY, CREDENTIAL_NAME, CREDENTIAL_NAMESPACE, CREDENTIAL_STRATEGY,
-    OpenaiChatCompletionsToAnthropicFilter, RESPONSE_ARMED, request::translate_request, response,
+    BOUND_PREFIX, OpenaiChatCompletionsToAnthropicFilter, RESPONSE_ARMED, request::translate_request, response,
 };
 use crate::RecordAiMetadata as _;
 
@@ -650,6 +652,66 @@ async fn default_config_translates_selected_anthropic_request() {
 }
 
 #[tokio::test]
+async fn an_anthropic_candidate_needs_an_api_key_decision() {
+    let filter = OpenaiChatCompletionsToAnthropicFilter::from_config(&serde_yaml::from_str("{}").unwrap()).unwrap();
+    let request = crate::test_utils::make_request(http::Method::POST, "/v1/chat/completions");
+
+    for (strategy, accepted) in [
+        (Some(CredentialStrategy::ApiKey), true),
+        (Some(CredentialStrategy::Bearer), false),
+        (None, false),
+    ] {
+        let mut ctx = crate::test_utils::make_filter_context(&request);
+        selected_profile_metadata_with_format(&mut ctx, "messages");
+        publish_decision(&mut ctx, strategy);
+
+        let action = filter.on_request(&mut ctx).await.unwrap();
+
+        assert_eq!(matches!(action, FilterAction::Continue), accepted, "{strategy:?}");
+        let bound = |field: &str| ctx.filter_metadata.get(&format!("{BOUND_PREFIX}{field}"));
+        let expected = accepted.then_some(["apikey", "anthropic-key", "tenant-a", "api-key"]);
+        for (index, field) in [
+            "credential_strategy",
+            "credential_name",
+            "credential_namespace",
+            "credential_key",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(
+                bound(field),
+                expected.map(|values| values[index]),
+                "{strategy:?} {field}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn credential_metadata_does_not_stand_in_for_a_decision() {
+    let filter = OpenaiChatCompletionsToAnthropicFilter::from_config(&serde_yaml::from_str("{}").unwrap()).unwrap();
+    let request = crate::test_utils::make_request(http::Method::POST, "/v1/chat/completions");
+    let mut ctx = crate::test_utils::make_filter_context(&request);
+    selected_profile_metadata_with_format(&mut ctx, "messages");
+    for (field, value) in [
+        ("strategy", "apikey"),
+        ("name", "anthropic-key"),
+        ("namespace", "tenant-a"),
+        ("key", "api-key"),
+    ] {
+        ctx.record_ai_metadata(format!("intelligent_route.credential.{field}"), value);
+    }
+
+    let action = filter.on_request(&mut ctx).await.unwrap();
+
+    assert!(
+        matches!(&action, FilterAction::Reject(rejection) if rejection.status == 503),
+        "{action:?}"
+    );
+}
+
+#[tokio::test]
 async fn openai_candidate_rewrites_only_the_selected_target_model() {
     let config: serde_yaml::Value = serde_yaml::from_str("{}").unwrap();
     let filter = OpenaiChatCompletionsToAnthropicFilter::from_config(&config).unwrap();
@@ -1037,10 +1099,20 @@ fn anthropic_json_response() -> &'static [u8] {
 
 fn selected_profile_metadata(ctx: &mut praxis_filter::HttpFilterContext<'_>) {
     selected_profile_metadata_with_format(ctx, "messages");
-    ctx.record_ai_metadata(CREDENTIAL_STRATEGY, "apikey");
-    ctx.record_ai_metadata(CREDENTIAL_NAME, "anthropic-key");
-    ctx.record_ai_metadata(CREDENTIAL_NAMESPACE, "tenant-a");
-    ctx.record_ai_metadata(CREDENTIAL_KEY, "api-key");
+    publish_decision(ctx, Some(CredentialStrategy::ApiKey));
+}
+
+/// Publish the decision of a router that chose an Anthropic candidate.
+fn publish_decision(ctx: &mut praxis_filter::HttpFilterContext<'_>, strategy: Option<CredentialStrategy>) {
+    let credential = match strategy {
+        Some(strategy) => CredentialRequirement::Required {
+            reference: CredentialReference::kubernetes_secret("anthropic-key", "tenant-a", "api-key").unwrap(),
+            strategy,
+        },
+        None => CredentialRequirement::NotRequired,
+    };
+    let decision = RouteDecision::new("intelligent_route", "anthropic", "model/provider", credential).unwrap();
+    RouteDecisionPublisher::new().publish(ctx, decision).unwrap();
 }
 
 fn selected_profile_metadata_with_format(ctx: &mut praxis_filter::HttpFilterContext<'_>, format: &str) {

@@ -6,7 +6,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
-use crate::test_utils::{make_filter_context, make_request};
+use crate::test_utils::{capture_log_output, make_filter_context, make_request};
 
 #[test]
 fn endpoint_guard_is_limited_to_chat_completions() {
@@ -122,41 +122,6 @@ fn auto_route_inserts_an_escaped_model_into_an_empty_object() {
         body.as_deref().unwrap(),
         b" { \"model\":\"large\\\"quoted\\\\model\"} \n"
     );
-}
-
-/// Capture all tracing levels without a formatter's callsite filtering.
-/// Keep another dispatcher alive so parallel callsite registration consults
-/// the capture dispatcher instead of another test thread's default.
-fn capture_log_output(run: impl FnOnce()) -> String {
-    use std::fmt::Write as _;
-
-    use tracing_subscriber::layer::SubscriberExt as _;
-
-    struct Capture(Arc<std::sync::Mutex<String>>);
-    struct Fields<'a>(&'a mut String);
-
-    impl tracing::field::Visit for Fields<'_> {
-        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-            write!(self.0, " {}={value:?}", field.name()).unwrap();
-        }
-    }
-
-    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Capture {
-        fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
-            let mut line = event.metadata().level().to_string();
-            event.record(&mut Fields(&mut line));
-            let mut output = self.0.lock().unwrap();
-            output.push_str(&line);
-            output.push('\n');
-        }
-    }
-
-    let interest_guard = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-    let output = Arc::new(std::sync::Mutex::new(String::new()));
-    let subscriber = tracing_subscriber::registry().with(Capture(Arc::clone(&output)));
-    tracing::subscriber::with_default(subscriber, run);
-    drop(interest_guard);
-    std::mem::take(&mut *output.lock().unwrap())
 }
 
 /// Deterministic policy/transport stand-in, with an observable invocation count.

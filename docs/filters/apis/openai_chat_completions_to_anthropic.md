@@ -7,7 +7,7 @@ Translates OpenAI Chat Completions requests only when the selected `ExternalMode
 
 ## Configuration Notes
 
-The trusted profile is emitted by `intelligent_route`, never inferred from a request header or model name. The selected Secret is injected later by `credential_inject`.
+The trusted profile is emitted by `intelligent_route`, never inferred from a request header or model name. An Anthropic candidate needs an `apikey` credential, which a later filter sets: `policy`, or the deprecated `credential_inject`.
 
 For Anthropic candidates, non-streaming JSON response chunks are retained in bounded request-local state until they can be translated. The separate SSE filter converts event chunks incrementally, and OpenAI-compatible response chunks remain unchanged.
 
@@ -15,7 +15,7 @@ Installing this filter enables translation for selected Anthropic providers.
 
 `api_version` selects the backend contract independently of caller headers. It defaults to `2023-06-01`. Supported sampling fields are preserved under either version; the backend owns version-specific parameter validation. Unknown versions fail configuration parsing. OpenAI-compatible candidates and native Messages passthrough are unaffected. Translated requests carry only text, image, and tool blocks, so they never contain the assistant `document` blocks or user text citations that `2026-10-21` rejects.
 
-Anthropic candidates have the caller's `authorization` and `x-api-key` removed; `credential_inject` installs the selected provider credential.
+Anthropic candidates have the caller's `authorization` and `x-api-key` removed, so the later filter's provider credential is the only one sent.
 
 The compatibility contract defaults an omitted token limit to 4096 and ignores `user` and `seed` after validating their types. Anthropic Messages returns a single choice. Requests for `n > 1` receive HTTP 400 unless `allow_lossy_features` includes `multiple_choices`. With tools, `parallel_tool_calls: false` limits the provider to one tool call per turn.
 

@@ -6,7 +6,7 @@
 #
 # API version: `api_version: "2026-10-21"` overrides caller headers and the
 # co-configured native `default_version`. The caller's `Authorization` is
-# removed and a dummy fixture key is injected as `x-api-key`.
+# removed and `policy` sets a dummy fixture key as `x-api-key`.
 
 listeners:
   - name: proxy
@@ -39,14 +39,9 @@ filter_chains:
       - filter: anthropic_messages_protocol
         default_version: "2023-06-01"
 
-      - filter: credential_inject
-        credentials:
-          - name: anthropic-fixture-secret
-            namespace: grid-fixture
-            key: api-key
-            strategy: apikey
-            header: x-api-key
-            value: fixture-only-dummy-token
+      # Sets the key of the Secret the overlay names.
+      - filter: policy
+        config_path: examples/configs/openai-selected-provider-fixture.ppe.yaml
 
       - filter: load_balancer
         clusters:

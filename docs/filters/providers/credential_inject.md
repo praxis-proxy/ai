@@ -7,6 +7,8 @@ Replaces caller credentials with the upstream credential selected by `intelligen
 
 ## Configuration Notes
 
+Deprecated: a `policy` filter after the router sets the same credential and also decides which route and caller may use it. The [provider credentials guide](https://github.com/praxis-proxy/policy/blob/main/docs/content/guides/provider-credentials.md) shows how to move each entry. Keep this filter for now in FIPS builds, which have no `policy` filter, and with `projected_credential_mount_base`, which resolves Secrets the configuration does not name.
+
 Reads `intelligent_route.credential.*` filter metadata written by the preceding routing filter, looks up the configured token, removes caller authorization, and sets exactly one provider credential header (a bearer `Authorization` value, or the raw token in the configured `header` for `apikey`). Token values are never written to metadata, traces, or error bodies. See the module documentation for the complete data flow and configuration.
 
 ## Configuration

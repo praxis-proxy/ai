@@ -100,6 +100,41 @@ pub(crate) mod test_utils {
     /// Deterministic ID generator for tests (seed=0).
     static TEST_ID_GENERATOR: LazyLock<IdGenerator> = LazyLock::new(|| IdGenerator::with_seed(0));
 
+    /// Capture all tracing levels without a formatter's callsite filtering.
+    /// Keep another dispatcher alive so parallel callsite registration consults
+    /// the capture dispatcher instead of another test thread's default.
+    pub(crate) fn capture_log_output(run: impl FnOnce()) -> String {
+        use std::fmt::Write as _;
+
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        struct Capture(std::sync::Arc<std::sync::Mutex<String>>);
+        struct Fields<'a>(&'a mut String);
+
+        impl tracing::field::Visit for Fields<'_> {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                write!(self.0, " {}={value:?}", field.name()).expect("write to a string");
+            }
+        }
+
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Capture {
+            fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+                let mut line = event.metadata().level().to_string();
+                event.record(&mut Fields(&mut line));
+                let mut output = self.0.lock().expect("capture lock");
+                output.push_str(&line);
+                output.push('\n');
+            }
+        }
+
+        let interest_guard = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let output = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let subscriber = tracing_subscriber::registry().with(Capture(std::sync::Arc::clone(&output)));
+        tracing::subscriber::with_default(subscriber, run);
+        drop(interest_guard);
+        std::mem::take(&mut *output.lock().expect("capture lock"))
+    }
+
     /// Build a minimal request for filter unit tests.
     pub(crate) fn make_request(method: Method, path: &str) -> Request {
         Request {

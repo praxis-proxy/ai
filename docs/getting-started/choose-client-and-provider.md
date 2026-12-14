@@ -104,8 +104,8 @@ identity or service-account key source described in
 not supported. Authentication does not select the upstream endpoint or grant
 the identity provider-side permissions.
 
-When the gateway owns provider secrets, follow the routing prerequisites in
-[credential injection](../filters/providers/credential_inject.md). The
+When the gateway owns provider secrets, see
+[provider credentials](../guides/routing.md#provider-credentials). The
 quickstart's caller-key forwarding does not implement that flow.
 
 ## Managed APIs and agent protocols

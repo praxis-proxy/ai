@@ -59,10 +59,29 @@ For a changing provider catalog, start from the
 [intelligent routing example](../../examples/configs/intelligent-route-inference.yaml)
 or the [overlay configuration](../../examples/configs/intelligent-route-overlay.yaml).
 The order is `model_to_header`, then `intelligent_route`, then selected-provider
-adapters where needed, then `credential_inject` and endpoint selection. The
-[projected-secret example](../../examples/configs/intelligent-route-projected-credentials.yaml)
-supplies gateway-owned credentials without keys in YAML; `credential_inject` is
-a different mechanism from core `credential_injection`.
+adapters where needed, then `policy` and endpoint selection.
+
+### Provider credentials
+
+A `policy` filter after the router sets the key of the chosen provider and
+removes the caller's. Its policy document lists the Secrets a router may name,
+the clusters each key may go to, and the routes and callers that may use it.
+See the [example policy](../../examples/configs/provider-route.ppe.yaml) and the
+[provider credentials guide](https://github.com/praxis-proxy/policy/blob/main/docs/content/guides/provider-credentials.md).
+
+In an `iterative_request_router` chain, authenticate callers in a `policy` ahead
+of the router filter. Steps after the first start without the caller's headers,
+so the `policy` in a step only sets the provider's key, as in the
+[fallback example](../../examples/configs/inference/fallback-with-provider-translation.yaml).
+
+`credential_inject` is deprecated and logs a warning at startup. Two cases still
+need it: FIPS builds, which have no `policy` filter, and Secrets that appear
+after startup, as in the
+[projected-secret example](../../examples/configs/intelligent-route-projected-credentials.yaml).
+A pipeline cannot use it together with a `policy` that sets provider keys. Core
+`credential_injection` is a different mechanism, for a key tied to one cluster.
+
+### Eligibility and affinity
 
 Before deploying, read the [routing reference](../filters/routing/intelligent_route.md):
 capability matching, admission, serving snapshots, and selection policy all
@@ -93,7 +112,7 @@ and temporary configurations, and unset any provider keys in the proxy shell.
 - [`model_to_provider`](../filters/routing/model_to_provider.md)
 - [`model_to_header`](../filters/routing/model_to_header.md)
 - [`intelligent_route`](../filters/routing/intelligent_route.md)
-- [`credential_inject`](../filters/providers/credential_inject.md)
+- [`credential_inject`](../filters/providers/credential_inject.md) (deprecated)
 - [`provider_route`](../filters/routing/provider_route.md)
 
 Core filters such as `router`, `headers`, `credential_injection`, and
