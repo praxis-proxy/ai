@@ -5,7 +5,10 @@
 //!
 //! A server with `discover: true` contributes the tools its own `tools/list`
 //! returns, cached per `(caller, server)`. Servers can show different tools
-//! to different callers, so every caller has its own catalog.
+//! to different callers, so every caller has its own catalog. Stateless
+//! policy-bound invocations use request-local catalogs instead: their
+//! configured outbound chain may observe downstream identity that is not
+//! represented in the empty forwarded-header cache key.
 //!
 //! Each listed tool is checked before any client sees it: it needs a name and
 //! an object input schema. Which tools a caller may see and call is a policy
@@ -32,8 +35,9 @@ use std::{
 use async_trait::async_trait;
 use http::HeaderMap;
 use metrics::counter;
-use praxis_ai_apis::mcp_session::{
-    MAX_LISTING_RESPONSE_BYTES, McpListingError, McpListingLimits, McpToolPage, paginate_tools,
+use praxis_ai_apis::{
+    hash::Sha256,
+    mcp_session::{MAX_LISTING_RESPONSE_BYTES, McpListingError, McpListingLimits, McpToolPage, paginate_tools},
 };
 use praxis_core::subrequest::SubRequestClient;
 use praxis_filter::FilterPipeline;
@@ -66,19 +70,31 @@ pub(crate) const STALE_GRACE: Duration = Duration::from_secs(30);
 // CatalogCaller
 // -----------------------------------------------------------------------------
 
-/// Whose catalog a discovered listing belongs to.
-///
-/// Today this is the fingerprint of the forwarded credential headers, the
-/// same value backend sessions are bound to. Once the policy filter publishes
-/// a verified identity (#2191 Phase 4), build it from that identity instead,
-/// so a refreshed or re-minted token keeps the caller's catalog.
+/// Legacy callers are scoped by the fingerprint of their forwarded credential
+/// headers, the same value backend sessions are bound to. Policy-bound
+/// stateful lookups are scoped by gateway session; stateless lookups bypass
+/// this cache because their outbound chain can observe identity not represented
+/// in the forwarded-header key.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub(crate) struct CatalogCaller(CredentialFingerprint);
+pub(crate) enum CatalogCaller {
+    /// Legacy caller scope derived from forwarded headers.
+    Forwarded(CredentialFingerprint),
+    /// Policy-bound scope derived from a signed gateway session.
+    GatewaySession(CredentialFingerprint),
+}
 
 impl CatalogCaller {
     /// The caller presenting `forwarded` credential headers.
     pub(crate) fn from_forwarded(forwarded: &HeaderMap) -> Self {
-        Self(credential_fingerprint(forwarded))
+        Self::Forwarded(credential_fingerprint(forwarded))
+    }
+
+    /// A policy-bound stateful caller identified by its gateway session.
+    pub(crate) fn from_gateway_session(gateway: &str) -> Self {
+        let mut hasher = Sha256::new();
+        hasher.update(b"praxis-ai/mcp-broker/discovery-cache/gateway-session/v1\0");
+        hasher.update(gateway.as_bytes());
+        Self::GatewaySession(hasher.finish())
     }
 }
 
@@ -717,7 +733,7 @@ pub(crate) struct BrokerView<'a> {
 
 /// Request-scoped facts discovery runs with.
 pub(crate) struct DiscoveryRun<'a> {
-    /// Callout carrying the caller's forwarded credential and the deadline.
+    /// Callout carrying only approved forwarded headers and the deadline.
     pub callout: BackendCallout,
     /// Profile-specific scope.
     pub scope: RunScope<'a>,
@@ -732,6 +748,8 @@ pub(crate) enum RunScope<'a> {
         backend: &'a BackendSessions,
         /// Client gateway session id.
         gateway: &'a str,
+        /// Trusted subject bound to the gateway session, or `None` for anonymous.
+        subject_id: Option<&'a str>,
         /// Protocol version offered to backends.
         version: &'a str,
     },
@@ -746,7 +764,9 @@ pub(crate) enum RunScope<'a> {
 pub(crate) struct CallerListings {
     /// Whose listings these are.
     caller: CatalogCaller,
-    /// Each server's cached listing, in configuration order.
+    /// Whether successful or failed discoveries may be retained in the cache.
+    cache_enabled: bool,
+    /// Each server's listing, in configuration order.
     listings: Vec<Option<ServerTools>>,
     /// Discovering servers with no listing younger than `max_age`.
     pub needed: Vec<usize>,
@@ -821,7 +841,16 @@ impl Discovery {
 
     /// The caller's cached listings, marking them used.
     pub(crate) fn cached(&self, forwarded: &HeaderMap) -> CallerListings {
-        let caller = CatalogCaller::from_forwarded(forwarded);
+        self.cached_for(CatalogCaller::from_forwarded(forwarded))
+    }
+
+    /// The policy-bound stateful caller's listings, keyed by gateway session.
+    pub(crate) fn cached_for_gateway_session(&self, gateway: &str) -> CallerListings {
+        self.cached_for(CatalogCaller::from_gateway_session(gateway))
+    }
+
+    /// Read all server entries in the caller's catalog namespace.
+    fn cached_for(&self, caller: CatalogCaller) -> CallerListings {
         let now = Instant::now();
         let mut listings = Vec::with_capacity(self.servers.len());
         let mut failures = Vec::with_capacity(self.servers.len());
@@ -842,11 +871,32 @@ impl Discovery {
         }
         CallerListings {
             caller,
+            cache_enabled: true,
             listings,
             needed,
             stale,
             failures,
             served_until,
+        }
+    }
+
+    /// Start a fresh, request-local catalog lookup without reading or writing
+    /// the shared cache. Use when the outbound discovery chain can observe
+    /// caller-specific downstream attributes that the cache key cannot scope.
+    pub(crate) fn uncached(&self) -> CallerListings {
+        CallerListings {
+            caller: CatalogCaller::from_forwarded(&HeaderMap::new()),
+            cache_enabled: false,
+            listings: vec![None; self.servers.len()],
+            needed: self
+                .servers
+                .iter()
+                .enumerate()
+                .filter_map(|(index, settings)| settings.as_ref().map(|_| index))
+                .collect(),
+            stale: Vec::new(),
+            failures: vec![None; self.servers.len()],
+            served_until: vec![None; self.servers.len()],
         }
     }
 
@@ -861,7 +911,9 @@ impl Discovery {
         for (index, result) in results {
             match result.and_then(|listing| self.vet_listing(view, index, listing)) {
                 Ok(tools) => {
-                    self.cache.store(listings.caller, index, Arc::clone(&tools), now);
+                    if listings.cache_enabled {
+                        self.cache.store(listings.caller, index, Arc::clone(&tools), now);
+                    }
                     listings.stale.retain(|stale| *stale != index);
                     if let Some(slot) = listings.listings.get_mut(index) {
                         *slot = Some(tools);
@@ -869,7 +921,9 @@ impl Discovery {
                     listings.set_failure(index, None);
                 },
                 Err(error) => {
-                    self.cache.defer(listings.caller, index, &error, now);
+                    if listings.cache_enabled {
+                        self.cache.defer(listings.caller, index, &error, now);
+                    }
                     if error.revokes() || listings.expired(index, now) {
                         listings.drop_listing(index);
                     }
@@ -884,7 +938,9 @@ impl Discovery {
     pub(crate) fn fail_needed(&self, view: BrokerView<'_>, listings: &mut CallerListings, error: &DiscoveryError) {
         let now = Instant::now();
         for index in std::mem::take(&mut listings.needed) {
-            self.cache.defer(listings.caller, index, error, now);
+            if listings.cache_enabled {
+                self.cache.defer(listings.caller, index, error, now);
+            }
             if error.revokes() || listings.expired(index, now) {
                 listings.drop_listing(index);
             }
@@ -930,6 +986,7 @@ impl Discovery {
             RunScope::Session {
                 backend,
                 gateway,
+                subject_id,
                 version,
             } => {
                 let key = BackendSessionKey {
@@ -939,6 +996,7 @@ impl Discovery {
                 let session = SessionListing {
                     backend,
                     key: &key,
+                    subject_id,
                     version,
                 };
                 Box::pin(session.list(backend.pages(), target, &run.callout, self.limits)).await
@@ -1073,6 +1131,8 @@ struct SessionListing<'a> {
     backend: &'a BackendSessions,
     /// Session map key.
     key: &'a BackendSessionKey,
+    /// Trusted subject bound to the gateway session, or `None` for anonymous.
+    subject_id: Option<&'a str>,
     /// Protocol version offered when a session is opened.
     version: &'a str,
 }
@@ -1094,7 +1154,7 @@ impl SessionListing<'_> {
         loop {
             let (slot, init) = self
                 .backend
-                .ensure_session(self.key, target, self.version, callout)
+                .ensure_session(self.key, target, self.version, callout, self.subject_id)
                 .await
                 .map_err(DiscoveryError::Backend)?;
             let result = list_server_tools(pages, target, ListingScope::Session(&init), callout, limits).await;
@@ -1323,6 +1383,7 @@ mod tests {
         assert!(cached.tools.is_some(), "the empty listing is still served when read");
         let listings = CallerListings {
             caller: caller("Bearer a"),
+            cache_enabled: true,
             listings: vec![cached.tools],
             needed: Vec::new(),
             stale: vec![0],

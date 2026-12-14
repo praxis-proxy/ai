@@ -1,0 +1,4 @@
+# SHA-256 of the public demo value mcp-demo-alice. Do not use in production.
+keys:
+  - hash: sha256:3bf23421e8a26de93d2517fbd2c368a0962fe571018575f35e2dcaec3ccdaa94
+    user: alice

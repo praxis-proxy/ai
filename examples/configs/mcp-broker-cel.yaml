@@ -1,0 +1,59 @@
+# MCP Broker CEL Authorization
+#
+# Authorize dynamically discovered MCP tools using PPE CEL rules.
+#
+# Authenticate with Authorization: Bearer mcp-demo-alice on this loopback listener.
+# Both backends must advertise a tool named lookup. Replace the public demo key
+# with your identity provider before exposing the listener.
+#
+#   cargo run -p praxis-ai-proxy -- -c examples/configs/mcp-broker-cel.yaml
+
+listeners:
+  - name: default
+    address: "127.0.0.1:8080"
+    filter_chains: [main]
+
+clusters:
+  - name: weather-mcp
+    endpoints: ["127.0.0.1:3001"]
+  - name: calendar-mcp
+    endpoints: ["127.0.0.1:3002"]
+
+filter_chains:
+  - name: main
+    filters:
+      - filter: policy
+        name: mcp-authn
+        config_path: examples/configs/mcp-broker-cel-identity.ppe.yaml
+      - filter: mcp
+        name: mcp-classify
+      - filter: mcp
+        name: mcp-resolve
+        phase: resolve
+        path: /mcp
+        protocol_profile: stateless
+        servers:
+          - name: weather
+            cluster: weather-mcp
+            path: /mcp
+            tool_prefix: weather_
+            discover: true
+          - name: calendar
+            cluster: calendar-mcp
+            path: /mcp
+            tool_prefix: calendar_
+            discover: true
+      - filter: policy
+        name: mcp-authz
+        mode: authorize
+        config_path: examples/configs/mcp-broker-cel.ppe.yaml
+      - filter: mcp
+        name: mcp-dispatch
+        phase: dispatch
+      - filter: load_balancer
+        clusters:
+          - name: weather-mcp
+          - name: calendar-mcp
+
+insecure_options:
+  allow_private_endpoints: true # example proxies to local backends

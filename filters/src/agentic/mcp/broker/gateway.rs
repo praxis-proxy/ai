@@ -22,6 +22,10 @@
 //! rejected from then on, live or ended. Forgetting state can therefore only
 //! end ids, never revive one; a client whose live id expires this way gets
 //! `404` and re-initializes.
+//!
+//! The opt-in resolve-phase mode also MAC-binds each gateway ID to its
+//! namespace and authenticated subject (or anonymous scope). The binding is
+//! hashed into the tag input and never appears in the ID.
 
 use std::{
     collections::BTreeSet,
@@ -32,7 +36,7 @@ use std::{
 };
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use praxis_ai_apis::hash::{HmacSha256, SHA256_LEN, private_random_bytes, random_bytes};
+use praxis_ai_apis::hash::{HmacSha256, SHA256_LEN, Sha256, private_random_bytes, random_bytes};
 use zeroize::Zeroizing;
 
 // -----------------------------------------------------------------------------
@@ -63,6 +67,20 @@ const MAX_ENDED: usize = 16_384;
 
 /// Signed part of a gateway session id.
 type Payload = [u8; PAYLOAD_LEN];
+/// Domain separator for gateway sessions scoped to the resolving subject in the resolve/dispatch split.
+const RESOLVE_PHASE_NAMESPACE: &[u8] = b"praxis-ai/mcp-broker/resolve-phase/session/v1";
+
+/// How a gateway session's tag is scoped.
+#[derive(Clone, Copy)]
+enum SessionBinding<'a> {
+    /// Existing unbound session behavior.
+    Unbound,
+    /// Opt-in session bound to the resolving subject, or anonymous.
+    ResolvePhase {
+        /// Verified subject, when authentication produced one.
+        subject_id: Option<&'a str>,
+    },
+}
 
 /// Ended-session state.
 #[derive(Default)]
@@ -123,18 +141,33 @@ impl GatewaySessions {
         })
     }
 
-    /// Issue a new gateway session id.
+    /// Issue a new gateway session id with the existing unbound semantics.
     ///
     /// # Errors
     ///
     /// Returns [`IssueError`] if the payload or its tag cannot be produced;
     /// the caller must not hand out an unsigned id.
     pub(crate) fn issue(&self) -> Result<String, IssueError> {
+        self.issue_with_binding(SessionBinding::Unbound)
+    }
+
+    /// Issue an ID bound to the resolving subject, used by the resolve/dispatch split.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IssueError`] if the payload or its tag cannot be produced;
+    /// the caller must not hand out an unsigned id.
+    pub(crate) fn issue_scoped(&self, subject_id: Option<&str>) -> Result<String, IssueError> {
+        self.issue_with_binding(SessionBinding::ResolvePhase { subject_id })
+    }
+
+    /// Issue a gateway ID with the requested scope.
+    fn issue_with_binding(&self, binding: SessionBinding<'_>) -> Result<String, IssueError> {
         let mut payload: Payload = [0; PAYLOAD_LEN];
         let (sequence, random) = payload.split_at_mut(SEQUENCE_LEN);
         sequence.copy_from_slice(&self.next.fetch_add(1, Ordering::Relaxed).to_be_bytes());
         random_bytes(random).map_err(|_error| IssueError)?;
-        let tag = HmacSha256::mac(self.key.as_ref(), &payload).map_err(|_error| IssueError)?;
+        let tag = self.tag(&payload, binding)?;
         let mut id = String::with_capacity(PREFIX.len() + 1 + 22 + 43);
         id.push_str(PREFIX);
         URL_SAFE_NO_PAD.encode_string(payload, &mut id);
@@ -145,14 +178,34 @@ impl GatewaySessions {
 
     /// Whether `id` was issued by this instance and has not been ended.
     pub(crate) fn is_live(&self, id: &str) -> bool {
-        self.verified_sequence(id)
+        self.is_live_with_binding(id, SessionBinding::Unbound)
+    }
+
+    /// Whether `id` belongs to the bound resolving subject and is live.
+    pub(crate) fn is_live_scoped(&self, id: &str, subject_id: Option<&str>) -> bool {
+        self.is_live_with_binding(id, SessionBinding::ResolvePhase { subject_id })
+    }
+
+    /// Verify the configured binding before consulting ended-session state.
+    fn is_live_with_binding(&self, id: &str, binding: SessionBinding<'_>) -> bool {
+        self.verified_sequence(id, binding)
             .is_some_and(|sequence| self.lock().is_live(sequence))
     }
 
     /// End a live session, returning `false` when `id` was never issued or
     /// was already ended.
     pub(crate) fn end(&self, id: &str) -> bool {
-        let Some(sequence) = self.verified_sequence(id) else {
+        self.end_with_binding(id, SessionBinding::Unbound)
+    }
+
+    /// End a resolve-phase session only for its bound subject.
+    pub(crate) fn end_scoped(&self, id: &str, subject_id: Option<&str>) -> bool {
+        self.end_with_binding(id, SessionBinding::ResolvePhase { subject_id })
+    }
+
+    /// Record a tombstone only if the session belongs to this binding.
+    fn end_with_binding(&self, id: &str, binding: SessionBinding<'_>) -> bool {
+        let Some(sequence) = self.verified_sequence(id, binding) else {
             return false;
         };
         let mut state = self.lock();
@@ -169,17 +222,39 @@ impl GatewaySessions {
     }
 
     /// The sequence number of an id whose tag verifies under this instance's
-    /// key. Malformed ids and ids signed by another key yield `None`, as does
-    /// a MAC failure (fail closed).
-    fn verified_sequence(&self, id: &str) -> Option<u64> {
+    /// key and `binding`. Malformed ids, wrong scopes, ids signed by another
+    /// key, and MAC failures yield `None`.
+    fn verified_sequence(&self, id: &str, binding: SessionBinding<'_>) -> Option<u64> {
         let (payload, tag) = id.strip_prefix(PREFIX)?.split_once(SEPARATOR)?;
         let payload: Payload = decode_exact(payload)?;
         let tag: [u8; SHA256_LEN] = decode_exact(tag)?;
-        if !HmacSha256::verify(self.key.as_ref(), &payload, &tag).ok()? {
+        if !self.verify_tag(&payload, &tag, binding) {
             return None;
         }
         let (sequence, _) = payload.split_first_chunk::<SEQUENCE_LEN>()?;
         Some(u64::from_be_bytes(*sequence))
+    }
+
+    /// MAC the payload and the optional, hidden policy-session binding.
+    fn tag(&self, payload: &Payload, binding: SessionBinding<'_>) -> Result<[u8; SHA256_LEN], IssueError> {
+        match binding {
+            SessionBinding::Unbound => HmacSha256::mac(self.key.as_ref(), payload).map_err(|_error| IssueError),
+            SessionBinding::ResolvePhase { subject_id } => {
+                let input = scoped_payload(payload, subject_id);
+                HmacSha256::mac(self.key.as_ref(), &input).map_err(|_error| IssueError)
+            },
+        }
+    }
+
+    /// Verify the MAC for the payload and requested scope.
+    fn verify_tag(&self, payload: &Payload, tag: &[u8; SHA256_LEN], binding: SessionBinding<'_>) -> bool {
+        match binding {
+            SessionBinding::Unbound => HmacSha256::verify(self.key.as_ref(), payload, tag).unwrap_or(false),
+            SessionBinding::ResolvePhase { subject_id } => {
+                let input = scoped_payload(payload, subject_id);
+                HmacSha256::verify(self.key.as_ref(), &input, tag).unwrap_or(false)
+            },
+        }
     }
 
     /// Lock the ended state, recovering from a poisoned lock: every update
@@ -187,6 +262,31 @@ impl GatewaySessions {
     fn lock(&self) -> MutexGuard<'_, Ended> {
         self.ended.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
+}
+
+/// Append a big-endian `u64` length followed by the supplied bytes.
+fn update_framed(hasher: &mut Sha256, bytes: &[u8]) {
+    hasher.update(&u64::try_from(bytes.len()).unwrap_or(u64::MAX).to_be_bytes());
+    hasher.update(bytes);
+}
+
+/// Combine the signed payload with a hidden, length-framed subject binding.
+fn scoped_payload(payload: &Payload, subject_id: Option<&str>) -> [u8; PAYLOAD_LEN + SHA256_LEN] {
+    let mut context = Sha256::new();
+    update_framed(&mut context, RESOLVE_PHASE_NAMESPACE);
+    match subject_id {
+        Some(subject_id) => {
+            context.update(&[1]);
+            update_framed(&mut context, subject_id.as_bytes());
+        },
+        None => context.update(&[0]),
+    }
+    let subject_binding = context.finish();
+
+    let mut input = [0; PAYLOAD_LEN + SHA256_LEN];
+    input[..PAYLOAD_LEN].copy_from_slice(payload);
+    input[PAYLOAD_LEN..].copy_from_slice(&subject_binding);
+    input
 }
 
 /// Decode unpadded base64url into exactly `N` bytes on the stack.
@@ -229,6 +329,82 @@ mod tests {
             id.bytes().all(|b| (0x21..=0x7E).contains(&b)),
             "ids are visible ASCII, as the transport requires"
         );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the same ID is exercised across verification and teardown"
+    )]
+    fn resolve_phase_ids_are_bound_to_the_trusted_subject() {
+        let sessions = GatewaySessions::new().unwrap();
+        let alice = sessions.issue_scoped(Some("alice")).unwrap();
+
+        assert!(
+            sessions.is_live_scoped(&alice, Some("alice")),
+            "the issuing subject can use its gateway session"
+        );
+        assert!(
+            !sessions.is_live_scoped(&alice, Some("bob")),
+            "a different authenticated subject cannot use the session"
+        );
+        assert!(
+            !sessions.is_live_scoped(&alice, None),
+            "an anonymous request cannot use an authenticated session"
+        );
+        assert!(
+            !sessions.is_live(&alice),
+            "legacy validation cannot accept a scoped session"
+        );
+        assert!(
+            !sessions.end_scoped(&alice, Some("bob")),
+            "a different subject cannot end the session"
+        );
+        assert!(
+            sessions.is_live_scoped(&alice, Some("alice")),
+            "a failed DELETE leaves the owner's session live"
+        );
+        assert!(
+            sessions.end_scoped(&alice, Some("alice")),
+            "the authenticated owner can end the session"
+        );
+        assert!(
+            !sessions.is_live_scoped(&alice, Some("alice")),
+            "DELETE ends the scoped session"
+        );
+    }
+
+    #[test]
+    fn resolve_phase_anonymous_sessions_are_distinct_from_authenticated_sessions() {
+        let sessions = GatewaySessions::new().unwrap();
+        let anonymous = sessions.issue_scoped(None).unwrap();
+        let authenticated = sessions.issue_scoped(Some("alice")).unwrap();
+
+        assert!(sessions.is_live_scoped(&anonymous, None));
+        assert!(!sessions.is_live_scoped(&anonymous, Some("alice")));
+        assert!(sessions.is_live_scoped(&authenticated, Some("alice")));
+        assert!(!sessions.is_live_scoped(&authenticated, None));
+    }
+
+    #[test]
+    fn resolve_phase_ended_session_memory_stays_bounded() {
+        let sessions = GatewaySessions::with_capacity(1).unwrap();
+        let older_live = sessions.issue_scoped(Some("alice")).unwrap();
+        let first = sessions.issue_scoped(Some("alice")).unwrap();
+        let second = sessions.issue_scoped(Some("alice")).unwrap();
+        let newer_live = sessions.issue_scoped(Some("alice")).unwrap();
+
+        assert!(sessions.end_scoped(&first, Some("alice")));
+        assert!(sessions.end_scoped(&second, Some("alice")));
+
+        assert_eq!(sessions.lock().ended.len(), 1, "ended-session memory stays capped");
+        assert!(
+            !sessions.is_live_scoped(&older_live, Some("alice")),
+            "forgetting an old tombstone cannot revive earlier sessions"
+        );
+        assert!(!sessions.is_live_scoped(&first, Some("alice")));
+        assert!(!sessions.is_live_scoped(&second, Some("alice")));
+        assert!(sessions.is_live_scoped(&newer_live, Some("alice")));
     }
 
     #[test]

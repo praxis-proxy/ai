@@ -11,19 +11,21 @@ use std::{
 };
 
 use async_trait::async_trait;
+use base64::Engine as _;
 use bytes::Bytes;
 use http::HeaderValue;
 use praxis_ai_apis::mcp_session::McpToolPage;
-use praxis_filter::{FilterAction, HttpFilter as _};
+use praxis_filter::{FilterAction, HttpFilter as _, PreparedMcpTool};
 use serde_json::{Value, json};
 
 use super::{
-    BackendSessions, McpBrokerFilter,
+    BackendSessions, McpBrokerFilter, ResolvedToolCall,
     backend::{
         BackendCallout, BackendInit, BackendTarget, InitializeFailure, IssuedSession, McpBackendClient, McpBackendError,
     },
-    config::{McpBrokerConfig, build_config},
+    config::{BrokerPhase, McpBrokerConfig, build_config},
     discovery::{Discovery, ListingScope, METRIC_DISCOVERY_FAILURES_TOTAL, McpToolPages},
+    finalize_resolved_call,
 };
 
 // -----------------------------------------------------------------------------
@@ -36,6 +38,31 @@ enum Script {
     Pages(Vec<Vec<Value>>),
     /// Fail every page.
     Fail(McpBackendError),
+}
+
+/// A real, Core-constructed `AuthenticatedIdentity` mapped from `subject_id`.
+///
+/// `AuthenticatedIdentity` has no publicly constructible form outside
+/// `praxis-filter`, so this runs a throwaway `basic_auth` authentication
+/// (mapping the subject's username to its verified identity) and keeps only
+/// the resulting value, decoupled from any header on the real test request.
+async fn authenticated_identity(subject_id: &str) -> praxis_filter::AuthenticatedIdentity {
+    let yaml = serde_yaml::from_str(&format!(
+        "filter: basic_auth\ncredentials:\n  - username: {subject_id}\n    password: test-password\n"
+    ))
+    .unwrap();
+    let auth = praxis_filter::BasicAuthFilter::from_config(&yaml).unwrap();
+    let mut req = crate::test_utils::make_request(http::Method::GET, "/");
+    let credential = base64::engine::general_purpose::STANDARD.encode(format!("{subject_id}:test-password"));
+    req.headers
+        .insert("authorization", format!("Basic {credential}").parse().unwrap());
+    let mut ctx = crate::test_utils::make_filter_context(&req);
+    ctx.current_filter_id = Some(999);
+    assert!(matches!(
+        auth.on_request(&mut ctx).await.unwrap(),
+        FilterAction::Continue
+    ));
+    ctx.extensions.remove::<praxis_filter::AuthenticatedIdentity>().unwrap()
 }
 
 /// One `tools/list` page request.
@@ -52,6 +79,7 @@ struct PageRequest {
 #[derive(Default)]
 struct ScriptedBackend {
     initialized: Mutex<Vec<String>>,
+    initialization_authorizations: Mutex<Vec<String>>,
     pages: Mutex<Vec<PageRequest>>,
     scripts: Mutex<HashMap<String, Script>>,
     /// Pending one-off failures returned before the script, by cluster.
@@ -102,6 +130,10 @@ impl ScriptedBackend {
             .filter(|c| *c == cluster)
             .count()
     }
+
+    fn initialization_authorizations(&self) -> Vec<String> {
+        self.initialization_authorizations.lock().unwrap().clone()
+    }
 }
 
 fn authorization(callout: &BackendCallout) -> String {
@@ -119,8 +151,12 @@ impl McpBackendClient for ScriptedBackend {
         &self,
         target: BackendTarget<'_>,
         protocol_version: &str,
-        _callout: &BackendCallout,
+        callout: &BackendCallout,
     ) -> Result<BackendInit, InitializeFailure> {
+        self.initialization_authorizations
+            .lock()
+            .unwrap()
+            .push(authorization(callout));
         let mut initialized = self.initialized.lock().unwrap();
         initialized.push(target.cluster.to_string());
         let n = initialized.len();
@@ -235,6 +271,7 @@ fn current_broker(backend: &Arc<ScriptedBackend>, yaml: &str) -> McpBrokerFilter
         Some(crate::isolated_subrequest_client(1)),
         &settings,
         validated.supported_versions.clone(),
+        validated.phase == BrokerPhase::Resolve,
     )
     .unwrap();
     let discovery = validated
@@ -246,6 +283,15 @@ fn current_broker(backend: &Arc<ScriptedBackend>, yaml: &str) -> McpBrokerFilter
 
 const STATELESS_YAML: &str = r#"
 protocol_profile: stateless
+servers:
+  - name: weather
+    cluster: weather-mcp
+    tool_prefix: "weather_"
+    discover: true
+"#;
+const RESOLVE_STATELESS_YAML: &str = r#"
+protocol_profile: stateless
+phase: resolve
 servers:
   - name: weather
     cluster: weather-mcp
@@ -316,6 +362,28 @@ async fn issue(filter: &McpBrokerFilter) -> String {
         .unwrap()
 }
 
+/// Like [`issue`], but for `phase: resolve` brokers, whose gateway ids are
+/// bound to the resolving subject.
+async fn issue_for(filter: &McpBrokerFilter, subject_id: &str) -> String {
+    let req = crate::test_utils::make_request(http::Method::POST, "/mcp");
+    let mut ctx = crate::test_utils::make_filter_context(&req);
+    ctx.current_filter_id = Some(0);
+    ctx.extensions.insert(authenticated_identity(subject_id).await);
+    let mut body = Some(Bytes::from(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#.to_owned(),
+    ));
+    let action = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap();
+    let FilterAction::Reject(rejection) = action else {
+        panic!("initialize must answer locally");
+    };
+    rejection
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("mcp-session-id"))
+        .map(|(_, value)| value.clone())
+        .unwrap()
+}
+
 fn json_of(action: &FilterAction) -> (u16, Value) {
     let FilterAction::Reject(rejection) = action else {
         panic!("expected a local answer");
@@ -347,6 +415,275 @@ async fn listed_names(filter: &McpBrokerFilter, req: &praxis_filter::Request) ->
 // -----------------------------------------------------------------------------
 // Current Profile
 // -----------------------------------------------------------------------------
+const RESOLVE_CURRENT_YAML: &str = r#"
+phase: resolve
+backend_sessions:
+  forward_headers: []
+  max_sessions: 16
+servers:
+  - name: weather
+    cluster: weather-mcp
+    tool_prefix: "weather_"
+    discover: true
+  - name: calendar
+    cluster: calendar-mcp
+    tool_prefix: "cal_"
+    tools:
+      - name: create_event
+"#;
+
+#[tokio::test]
+async fn resolve_current_prepares_on_the_discovery_session_and_dispatch_forwards_it() {
+    let backend = Arc::new(ScriptedBackend::default());
+    backend.serve("weather-mcp", &["forecast"]);
+    let filter = current_broker(&backend, RESOLVE_CURRENT_YAML);
+    let session = issue_for(&filter, "alice").await;
+
+    let cold_request = request(Some(&session), "Bearer inbound-secret");
+    let mut body = Some(Bytes::from(call("weather_forecast")));
+    let mut ctx = crate::test_utils::make_filter_context(&cold_request);
+    ctx.current_filter_id = Some(0);
+    ctx.extensions.insert(authenticated_identity("alice").await);
+    let action = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap();
+    assert!(
+        matches!(action, FilterAction::Continue),
+        "the listed tool should resolve"
+    );
+    let facts = ctx.extensions.get::<PreparedMcpTool>().unwrap();
+    assert_eq!(facts.name, "forecast");
+    assert_eq!(facts.server_id, "weather");
+    assert_eq!(
+        ctx.filter_metadata.get("mcp.method"),
+        Some("tools/call"),
+        "the parsed MCP method must be available before authorization"
+    );
+
+    let discovery_requests = backend.page_requests("weather-mcp");
+    assert_eq!(discovery_requests.len(), 1);
+    assert_eq!(backend.initialize_count("weather-mcp"), 1);
+    assert!(
+        discovery_requests[0].authorization.is_empty(),
+        "resolve-phase discovery must not forward inbound authorization"
+    );
+    assert!(
+        backend.initialization_authorizations().iter().all(String::is_empty),
+        "resolve-phase discovery handshakes must not forward inbound authorization"
+    );
+    let discovery_session = discovery_requests[0].scope.clone();
+
+    // Dispatch finishes the call once authorized, using only the target and
+    // session resolution already acquired: a broker-private call into
+    // `finalize_resolved_call` stands in for the real authorization gate,
+    // which only a trusted Core policy stage can satisfy (exercised in
+    // integration).
+    let Some(resolved) = ctx.extensions.remove::<ResolvedToolCall>() else {
+        panic!("resolve must publish the exact target");
+    };
+    assert_eq!(resolved.exposed_name, "weather_forecast");
+    assert_eq!(resolved.tool.original_name, "forecast");
+
+    let mut post_policy_value: Value = serde_json::from_str(
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"weather_forecast","arguments":{"city":"after-policy"}}}"#,
+    )
+    .unwrap();
+    let mut forwarded_body = Some(Bytes::from(post_policy_value.to_string()));
+    let action = finalize_resolved_call(&mut ctx, &mut post_policy_value, &mut forwarded_body, &resolved);
+    assert!(matches!(action, FilterAction::Release));
+    assert_eq!(ctx.cluster.as_deref(), Some("weather-mcp"));
+    assert!(
+        ctx.request.headers.get("authorization").is_some(),
+        "invocation credentials remain on the already-authorized request"
+    );
+    let invocation_session = ctx
+        .request_headers_to_set
+        .iter()
+        .find(|(name, _)| name.as_str() == "mcp-session-id")
+        .map(|(_, value)| value.to_str().unwrap().to_owned())
+        .unwrap();
+    assert_eq!(
+        invocation_session, discovery_session,
+        "dispatch reuses the session resolution already acquired, not a new lookup"
+    );
+    let forwarded: Value = serde_json::from_slice(forwarded_body.as_ref().unwrap()).unwrap();
+    assert_eq!(forwarded["params"]["name"], "forecast");
+    assert_eq!(
+        forwarded["params"]["arguments"],
+        json!({"city": "after-policy"}),
+        "forwarding preserves arguments a policy stage changed after resolution"
+    );
+
+    let warm_request = request(Some(&session), "Bearer inbound-secret");
+    let mut warm_body = Some(Bytes::from(call("weather_forecast")));
+    let mut warm_ctx = crate::test_utils::make_filter_context(&warm_request);
+    warm_ctx.current_filter_id = Some(0);
+    warm_ctx.extensions.insert(authenticated_identity("alice").await);
+    let action = filter
+        .on_request_body(&mut warm_ctx, &mut warm_body, true)
+        .await
+        .unwrap();
+    assert!(matches!(action, FilterAction::Continue));
+    assert_eq!(
+        backend.page_requests("weather-mcp").len(),
+        1,
+        "the same gateway session may reuse its bounded caller catalog"
+    );
+
+    let other_session = issue_for(&filter, "bob").await;
+    let other_request = request(Some(&other_session), "Bearer inbound-secret");
+    let mut other_body = Some(Bytes::from(call("weather_forecast")));
+    let mut other_ctx = crate::test_utils::make_filter_context(&other_request);
+    other_ctx.current_filter_id = Some(0);
+    other_ctx.extensions.insert(authenticated_identity("bob").await);
+    let action = filter
+        .on_request_body(&mut other_ctx, &mut other_body, true)
+        .await
+        .unwrap();
+    assert!(matches!(action, FilterAction::Continue));
+    assert_eq!(
+        backend.page_requests("weather-mcp").len(),
+        2,
+        "catalogs are partitioned by gateway session"
+    );
+}
+
+#[tokio::test]
+async fn resolve_current_rejects_missing_session_and_bad_version_before_discovery() {
+    let backend = Arc::new(ScriptedBackend::default());
+    backend.serve("weather-mcp", &["forecast"]);
+    let filter = current_broker(&backend, RESOLVE_CURRENT_YAML);
+
+    let missing_session = request(None, "Bearer inbound-secret");
+    let mut static_body = Some(Bytes::from(call("cal_create_event")));
+    let mut ctx = crate::test_utils::make_filter_context(&missing_session);
+    ctx.current_filter_id = Some(0);
+    ctx.extensions.insert(authenticated_identity("alice").await);
+    let action = filter.on_request_body(&mut ctx, &mut static_body, true).await.unwrap();
+    assert!(matches!(action, FilterAction::Reject(rejection) if rejection.status == 400));
+    assert!(backend.page_requests("weather-mcp").is_empty());
+
+    let session = issue_for(&filter, "alice").await;
+    let mut bad_version = request(Some(&session), "Bearer inbound-secret");
+    bad_version
+        .headers
+        .insert("mcp-protocol-version", "unsupported".parse().unwrap());
+    let mut ctx = crate::test_utils::make_filter_context(&bad_version);
+    ctx.current_filter_id = Some(0);
+    ctx.extensions.insert(authenticated_identity("alice").await);
+    let mut body = Some(Bytes::from(call("weather_forecast")));
+    let action = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap();
+    assert!(matches!(action, FilterAction::Reject(rejection) if rejection.status == 400));
+    assert!(backend.page_requests("weather-mcp").is_empty());
+}
+
+#[tokio::test]
+async fn resolve_fails_closed_without_a_verified_identity() {
+    let current_backend = Arc::new(ScriptedBackend::default());
+    current_backend.serve("weather-mcp", &["forecast"]);
+    let current_filter = current_broker(&current_backend, RESOLVE_CURRENT_YAML);
+    let anonymous_request = request(None, "Bearer inbound-secret");
+    let mut body = Some(Bytes::from(call("weather_forecast")));
+    let mut ctx = crate::test_utils::make_filter_context(&anonymous_request);
+    ctx.current_filter_id = Some(0);
+    let action = current_filter.on_request_body(&mut ctx, &mut body, true).await.unwrap();
+    assert!(
+        matches!(action, FilterAction::Reject(rejection) if rejection.status == 401),
+        "an anonymous request must not trigger discovery or a backend handshake"
+    );
+    assert!(current_backend.page_requests("weather-mcp").is_empty());
+
+    let stateless_backend = Arc::new(ScriptedBackend::default());
+    stateless_backend.serve("weather-mcp", &["forecast"]);
+    let stateless_filter = stateless_broker(&stateless_backend, RESOLVE_STATELESS_YAML);
+    let req = stateless_request("tools/call", Some("weather_forecast"));
+    let mut ctx = crate::test_utils::make_filter_context(&req);
+    ctx.current_filter_id = Some(0);
+    let mut body = Some(Bytes::from(stateless_body(
+        "tools/call",
+        r#""name":"weather_forecast","arguments":{},"#,
+    )));
+    let action = stateless_filter
+        .on_request_body(&mut ctx, &mut body, true)
+        .await
+        .unwrap();
+    assert!(
+        matches!(action, FilterAction::Reject(rejection) if rejection.status == 401),
+        "an anonymous request must not trigger discovery"
+    );
+    assert!(stateless_backend.page_requests("weather-mcp").is_empty());
+}
+
+#[tokio::test]
+async fn resolve_stateless_uses_fresh_uncached_discovery() {
+    let backend = Arc::new(ScriptedBackend::default());
+    backend.serve("weather-mcp", &["forecast"]);
+    let filter = stateless_broker(&backend, RESOLVE_STATELESS_YAML);
+    let body = stateless_body("tools/call", r#""name":"weather_forecast","arguments":{},"#);
+
+    for _ in 0..2 {
+        let req = stateless_request("tools/call", Some("weather_forecast"));
+        let mut ctx = crate::test_utils::make_filter_context(&req);
+        ctx.current_filter_id = Some(0);
+        ctx.extensions.insert(authenticated_identity("alice").await);
+        let mut body = Some(Bytes::from(body.clone()));
+        let action = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap();
+        assert!(
+            matches!(action, FilterAction::Continue),
+            "the listed tool should resolve"
+        );
+        assert_eq!(
+            ctx.extensions.get::<PreparedMcpTool>().map(|facts| facts.name.as_str()),
+            Some("forecast")
+        );
+    }
+
+    let pages = backend.page_requests("weather-mcp");
+    assert_eq!(pages.len(), 2, "resolve-phase catalogs are not reused across requests");
+    assert!(
+        pages.iter().all(|page| page.authorization.is_empty()),
+        "stateless discovery must not forward the inbound authorization header"
+    );
+}
+
+#[tokio::test]
+async fn resolve_stateless_validates_before_discovery() {
+    let backend = Arc::new(ScriptedBackend::default());
+    backend.serve("weather-mcp", &["forecast"]);
+    let filter = stateless_broker(&backend, RESOLVE_STATELESS_YAML);
+    let body = stateless_body("tools/call", r#""name":"weather_forecast","arguments":{},"#);
+
+    let mut bad_method = stateless_request("tools/call", Some("weather_forecast"));
+    bad_method.headers.insert("mcp-method", "tools/list".parse().unwrap());
+    let mut ctx = crate::test_utils::make_filter_context(&bad_method);
+    ctx.current_filter_id = Some(0);
+    let mut bad_method_body = Some(Bytes::from(body.clone()));
+    let action = filter
+        .on_request_body(&mut ctx, &mut bad_method_body, true)
+        .await
+        .unwrap();
+    assert!(matches!(action, FilterAction::Reject(rejection) if rejection.status == 400));
+    assert!(
+        backend.page_requests("weather-mcp").is_empty(),
+        "header and body disagreement must stop before discovery"
+    );
+
+    let req = stateless_request("tools/call", Some("weather_forecast"));
+    let mut ctx = crate::test_utils::make_filter_context(&req);
+    ctx.current_filter_id = Some(0);
+    let mut invalid_id = Some(Bytes::from(
+        stateless_body("tools/call", r#""name":"weather_forecast","arguments":{},"#)
+            .replace(r#""id":4"#, r#""id":null"#),
+    ));
+    let action = filter.on_request_body(&mut ctx, &mut invalid_id, true).await.unwrap();
+    let FilterAction::Reject(rejection) = action else {
+        panic!("expected a local answer");
+    };
+    let response: Value = serde_json::from_slice(rejection.body.as_ref().unwrap()).unwrap();
+    assert_eq!(response["error"]["code"], -32600);
+    assert!(
+        backend.page_requests("weather-mcp").is_empty(),
+        "an invalid JSON-RPC id must stop before discovery"
+    );
+}
 
 #[tokio::test]
 async fn tools_list_discovers_inside_the_callers_backend_session() {

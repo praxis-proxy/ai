@@ -1,0 +1,16 @@
+# Permit weather lookups with a nonempty city. Deny calendar lookups.
+global:
+  pdp:
+    - kind: cel
+
+routes:
+  - tool: [weather_lookup, calendar_lookup]
+    authorization:
+      pre_invocation:
+        - cel:
+            expr: >-
+              custom.mcp.method == 'tools/call' &&
+              subject.id == 'alice' &&
+              mcp.tool.server_id == 'weather' &&
+              mcp.tool.name == 'lookup' &&
+              has(args.city) && size(args.city) > 0

@@ -104,6 +104,36 @@ pub(crate) enum InvalidToolPolicy {
 }
 
 // -----------------------------------------------------------------------------
+// BrokerPhase
+// -----------------------------------------------------------------------------
+
+/// Which part of the resolve/dispatch split a broker filter instance plays.
+///
+/// `Combined` (the default) resolves and forwards a `tools/call` in one
+/// instance, exactly as a broker without authorization facts always has.
+/// `Resolve` and `Dispatch` split that work across two instances placed on
+/// either side of an authorization-only policy stage in the same chain:
+/// `Resolve` owns `servers:` (and `backend_sessions:`/`discovery:`), finds
+/// the called tool, publishes trusted facts for CEL, and defers forwarding;
+/// `Dispatch` configures none of those, consuming the exact target `Resolve`
+/// published and forwarding it once a downstream authorization stage has
+/// approved it. See `praxis_filter::RequestPolicyStage`.
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum BrokerPhase {
+    /// Resolves and forwards every method in one instance.
+    #[default]
+    Combined,
+    /// Resolves `tools/call` targets and answers every other method
+    /// directly, without forwarding a call. Requires `servers:`.
+    Resolve,
+    /// Forwards a `tools/call` a `Resolve` instance resolved earlier in this
+    /// chain, once it is authorized. Configures no `servers:`,
+    /// `backend_sessions:`, or `discovery:` of its own.
+    Dispatch,
+}
+
+// -----------------------------------------------------------------------------
 // ToolConfig
 // -----------------------------------------------------------------------------
 
@@ -178,10 +208,10 @@ pub(super) struct McpServerConfig {
 /// Settings shared by every server with `discover: true`.
 ///
 /// Current-profile discovery runs inside the caller's backend sessions, so
-/// its credential, transport, and response ceiling come from
-/// `backend_sessions`. The stateless-only fields configure the transport for
-/// the stateless profile, which forwards no client header: discovery there
-/// carries only what the server's cluster and `outbound_filters` add.
+/// its transport and response ceiling come from `backend_sessions`. In
+/// `phase: resolve`, `forward_headers` must be empty; only cluster/operator
+/// outbound authentication is sent. The stateless-only fields configure the
+/// stateless profile's transport, which forwards no client header.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct DiscoveryConfig {
@@ -321,6 +351,9 @@ pub(super) struct McpBrokerConfig {
     pub cache_scope: Option<CacheScope>,
     /// Cache TTL in milliseconds for stateless responses. Requires `protocol_profile: stateless`.
     pub cache_ttl_ms: Option<u64>,
+    /// Which part of the resolve/dispatch split this instance plays.
+    #[serde(default)]
+    pub phase: BrokerPhase,
     /// Fallback MCP protocol version. When omitted, derived from the profile.
     pub default_version: Option<String>,
     /// Runtime tool discovery settings for servers with `discover: true`.
@@ -359,6 +392,8 @@ pub(super) struct ValidatedBrokerConfig {
     pub cache_scope: CacheScope,
     /// Cache TTL in milliseconds for stateless responses.
     pub cache_ttl_ms: u64,
+    /// Which part of the resolve/dispatch split this instance plays.
+    pub phase: BrokerPhase,
     /// Fallback MCP protocol version.
     pub default_version: String,
     /// Runtime tool discovery settings, when any server discovers.
@@ -472,11 +507,8 @@ pub(super) fn build_config(cfg: McpBrokerConfig) -> Result<(ValidatedBrokerConfi
     validate_max_body_bytes("mcp_broker", cfg.max_body_bytes)?;
 
     let profile = cfg.protocol_profile;
-
-    let backend_sessions = validate_profile_fields(profile, &cfg)?;
-
+    let backend_sessions = validate_broker_profile(&cfg)?;
     let catalog = validate_and_build_catalog(&cfg)?;
-
     let discovery = validate_discovery(profile, &cfg)?;
 
     let default_version = cfg
@@ -503,11 +535,41 @@ pub(super) fn build_config(cfg: McpBrokerConfig) -> Result<(ValidatedBrokerConfi
         discovery,
         max_body_bytes: cfg.max_body_bytes,
         path: cfg.path,
+        phase: cfg.phase,
         protocol_profile: profile,
         supported_versions,
     };
 
     Ok((validated, catalog))
+}
+
+/// Validate profile settings and the discovery credential boundary for the
+/// resolve/dispatch split.
+fn validate_broker_profile(cfg: &McpBrokerConfig) -> Result<Option<ValidatedBackendSessions>, FilterError> {
+    if cfg.phase == BrokerPhase::Dispatch {
+        if !cfg.servers.is_empty() {
+            return Err("mcp: phase: dispatch must not configure servers".into());
+        }
+        if cfg.discovery.is_some() {
+            return Err("mcp: phase: dispatch must not configure discovery".into());
+        }
+        if cfg.backend_sessions.is_some() {
+            return Err("mcp: phase: dispatch must not configure backend_sessions".into());
+        }
+    }
+    let require_scoped_sessions = cfg.phase == BrokerPhase::Resolve && cfg.protocol_profile == ProtocolProfile::Current;
+    if require_scoped_sessions && cfg.backend_sessions.is_none() {
+        return Err("mcp: phase: resolve requires backend_sessions in protocol_profile 'current'".into());
+    }
+    let backend_sessions = validate_profile_fields(cfg.protocol_profile, cfg)?;
+    if require_scoped_sessions
+        && backend_sessions
+            .as_ref()
+            .is_some_and(|settings| !settings.forward_headers.is_empty())
+    {
+        return Err("mcp: backend_sessions.forward_headers must be empty when phase: resolve is enabled".into());
+    }
+    Ok(backend_sessions)
 }
 
 /// Validate server definitions and build the static tool catalog.
@@ -754,7 +816,8 @@ fn validate_discovery_limits(settings: &DiscoveryConfig) -> Result<(), FilterErr
 }
 
 /// Current-profile discovery runs in backend sessions: require them, and
-/// reject the stateless-only transport fields.
+/// reject the stateless-only transport fields. Policy-bound discovery also
+/// requires an empty `backend_sessions.forward_headers` allowlist.
 fn validate_current_discovery(cfg: &McpBrokerConfig, settings: &DiscoveryConfig) -> Result<(), FilterError> {
     if cfg.backend_sessions.is_none() {
         return Err("mcp: discover: true requires backend_sessions in protocol_profile 'current'".into());
@@ -1118,6 +1181,7 @@ schema:
         assert!(cfg.servers.is_empty());
         assert!(cfg.cache_scope.is_none());
         assert!(cfg.cache_ttl_ms.is_none());
+        assert_eq!(cfg.phase, BrokerPhase::Combined);
         assert!(cfg.default_version.is_none());
         assert!(cfg.supported_versions.is_none());
     }
@@ -1633,6 +1697,76 @@ cache_ttl_ms: 120000
         let (validated, _) = build_config(cfg).unwrap();
         assert_eq!(validated.cache_scope, CacheScope::Private);
         assert_eq!(validated.cache_ttl_ms, 120_000);
+    }
+
+    #[test]
+    fn resolve_phase_requires_current_sessions_and_empty_forward_headers() {
+        let current_without_sessions: McpBrokerConfig = serde_yaml::from_str("phase: resolve").unwrap();
+        assert!(
+            build_config(current_without_sessions)
+                .unwrap_err()
+                .to_string()
+                .contains("phase: resolve requires backend_sessions")
+        );
+
+        let current_with_default_headers: McpBrokerConfig =
+            serde_yaml::from_str("phase: resolve\nbackend_sessions: {}").unwrap();
+        assert!(
+            build_config(current_with_default_headers)
+                .unwrap_err()
+                .to_string()
+                .contains("backend_sessions.forward_headers must be empty")
+        );
+
+        let current_with_forwarded_headers: McpBrokerConfig =
+            serde_yaml::from_str("phase: resolve\nbackend_sessions:\n  forward_headers: [x-user]").unwrap();
+        assert!(
+            build_config(current_with_forwarded_headers)
+                .unwrap_err()
+                .to_string()
+                .contains("backend_sessions.forward_headers must be empty")
+        );
+
+        let current: McpBrokerConfig =
+            serde_yaml::from_str("phase: resolve\nbackend_sessions:\n  forward_headers: []").unwrap();
+        assert!(build_config(current).is_ok());
+
+        let stateless: McpBrokerConfig = serde_yaml::from_str("protocol_profile: stateless\nphase: resolve").unwrap();
+        assert!(build_config(stateless).is_ok());
+    }
+
+    #[test]
+    fn dispatch_phase_rejects_its_own_servers_discovery_and_backend_sessions() {
+        let with_servers: McpBrokerConfig =
+            serde_yaml::from_str("phase: dispatch\nservers:\n  - name: s\n    cluster: c").unwrap();
+        assert!(
+            build_config(with_servers)
+                .unwrap_err()
+                .to_string()
+                .contains("phase: dispatch must not configure servers")
+        );
+
+        let with_backend_sessions: McpBrokerConfig =
+            serde_yaml::from_str("phase: dispatch\nbackend_sessions: {}").unwrap();
+        assert!(
+            build_config(with_backend_sessions)
+                .unwrap_err()
+                .to_string()
+                .contains("phase: dispatch must not configure backend_sessions")
+        );
+
+        let with_discovery: McpBrokerConfig =
+            serde_yaml::from_str("phase: dispatch\ndiscovery:\n  outbound_filters: []\n  max_response_bytes: 1024")
+                .unwrap();
+        assert!(
+            build_config(with_discovery)
+                .unwrap_err()
+                .to_string()
+                .contains("phase: dispatch must not configure discovery")
+        );
+
+        let minimal: McpBrokerConfig = serde_yaml::from_str("phase: dispatch").unwrap();
+        assert!(build_config(minimal).is_ok());
     }
 
     #[test]

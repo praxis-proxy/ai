@@ -5,6 +5,7 @@
 
 use base64::Engine as _;
 use bytes::Bytes;
+use praxis_filter::PreparedMcpTool;
 
 use super::{
     config::{McpBrokerConfig, McpServerConfig, build_config, validate_server_clusters, validate_server_paths},
@@ -2541,6 +2542,223 @@ async fn stateless_array_client_capabilities_rejected() {
 // -----------------------------------------------------------------------------
 
 #[tokio::test]
+async fn resolve_publishes_tool_facts_and_target() {
+    let filter = make_resolve_stateless_broker_filter();
+    let request = make_stateless_mcp_request("tools/call", Some("weather_get_weather"));
+    let mut ctx = crate::test_utils::make_filter_context(&request);
+    ctx.current_filter_id = Some(17);
+    ctx.extensions.insert(authenticated_identity("alice").await);
+    let mut body = Some(Bytes::from(stateless_body_with_params(
+        "tools/call",
+        1,
+        r#""name":"weather_get_weather","arguments":{"city":"Dublin"}"#,
+    )));
+
+    let action = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap();
+
+    assert!(
+        matches!(action, FilterAction::Continue),
+        "a known valid call should resolve"
+    );
+    let facts = ctx.extensions.get::<PreparedMcpTool>().expect("prepared tool facts");
+    assert_eq!(facts.name, "get_weather");
+    assert_eq!(facts.server_id, "weather");
+    assert_eq!(
+        ctx.filter_metadata.get("mcp.method"),
+        Some("tools/call"),
+        "the parsed MCP method must be available before authorization"
+    );
+    let resolved = ctx
+        .extensions
+        .get::<ResolvedToolCall>()
+        .expect("the exact resolved catalog target must be published");
+    assert_eq!(resolved.exposed_name, "weather_get_weather");
+    assert_eq!(resolved.request_id, serde_json::json!(1));
+    assert_eq!(resolved.tool.cluster, "weather-mcp");
+}
+
+#[tokio::test]
+async fn resolve_fails_closed_without_a_verified_identity() {
+    let filter = make_resolve_stateless_broker_filter();
+    let request = make_stateless_mcp_request("tools/call", Some("weather_get_weather"));
+    let mut ctx = crate::test_utils::make_filter_context(&request);
+    ctx.current_filter_id = Some(17);
+    let mut body = Some(Bytes::from(stateless_body_with_params(
+        "tools/call",
+        1,
+        r#""name":"weather_get_weather","arguments":{}"#,
+    )));
+
+    let action = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap();
+
+    assert!(
+        matches!(action, FilterAction::Reject(rejection) if rejection.status == 401),
+        "an anonymous request must not resolve a tool target"
+    );
+    assert!(ctx.extensions.get::<ResolvedToolCall>().is_none());
+}
+
+/// Resolution's target survives a catalog change between resolution and
+/// dispatch, and the `tools/call` dispatch forwards preserves a policy
+/// stage's post-resolution argument rewrite: exercised as a broker-private
+/// call into [`finalize_resolved_call`], standing in for the real
+/// authorization gate that only a trusted Core policy stage can satisfy
+/// (`consume_resolved_call`'s gate is covered separately, and the full
+/// authorized path is exercised in integration).
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "exercise one call across resolution, catalog change, and dispatch"
+)]
+async fn finalize_resolved_call_uses_the_retained_target_despite_a_later_catalog_change() {
+    let mut filter = make_resolve_stateless_broker_filter();
+    let request = make_stateless_mcp_request("tools/call", Some("weather_get_weather"));
+    let mut ctx = crate::test_utils::make_filter_context(&request);
+    ctx.current_filter_id = Some(17);
+    ctx.extensions.insert(authenticated_identity("alice").await);
+    let mut prepared_body = Some(Bytes::from(stateless_body_with_params(
+        "tools/call",
+        1,
+        r#""name":"weather_get_weather","arguments":{"city":"before-policy"}"#,
+    )));
+
+    let action = filter
+        .on_request_body(&mut ctx, &mut prepared_body, true)
+        .await
+        .unwrap();
+    assert!(matches!(action, FilterAction::Continue));
+    let resolved = ctx
+        .extensions
+        .remove::<ResolvedToolCall>()
+        .expect("resolve must publish the exact target");
+
+    let replacement_tool = CatalogTool {
+        annotations: None,
+        backend_path: "/changed".to_owned(),
+        cluster: "changed-mcp".to_owned(),
+        description: None,
+        exposed_name: "weather_get_weather".to_owned(),
+        extra: serde_json::Map::new(),
+        input_schema: serde_json::json!({"type": "object"}),
+        original_name: "changed_backend_name".to_owned(),
+        server_index: 0,
+        server_name: "changed".to_owned(),
+    };
+    let replacement_tools: ServerTools = vec![replacement_tool].into();
+    filter.static_catalog = CallerCatalog::assemble(&[replacement_tools]);
+
+    let mut post_policy_value: serde_json::Value = serde_json::from_str(&stateless_body_with_params(
+        "tools/call",
+        1,
+        r#""name":"weather_get_weather","arguments":{"city":"after-policy","limit":3}"#,
+    ))
+    .unwrap();
+    let mut body = Some(Bytes::from(post_policy_value.to_string()));
+    let action = finalize_resolved_call(&mut ctx, &mut post_policy_value, &mut body, &resolved);
+
+    assert!(matches!(action, FilterAction::Release));
+    assert_eq!(
+        ctx.cluster.as_deref(),
+        Some("weather-mcp"),
+        "routes using the retained target, not the changed catalog"
+    );
+    assert_eq!(ctx.rewritten_path.as_deref(), Some("/mcp"));
+    let forwarded: serde_json::Value = serde_json::from_slice(body.as_ref().unwrap()).unwrap();
+    assert_eq!(forwarded["params"]["name"], "get_weather");
+    assert_eq!(
+        forwarded["params"]["arguments"],
+        serde_json::json!({"city": "after-policy", "limit": 3}),
+        "forwarding preserves arguments a policy stage changed after resolution"
+    );
+}
+
+#[tokio::test]
+async fn dispatch_fails_closed_without_resolution() {
+    let filter = make_dispatch_broker_filter();
+    let request = make_stateless_mcp_request("tools/call", Some("weather_get_weather"));
+    let mut ctx = crate::test_utils::make_filter_context(&request);
+    ctx.current_filter_id = Some(23);
+    let mut body = Some(Bytes::from(stateless_body_with_params(
+        "tools/call",
+        1,
+        r#""name":"weather_get_weather","arguments":{}"#,
+    )));
+
+    let action = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap();
+
+    assert!(
+        matches!(action, FilterAction::Reject(rejection) if rejection.status == 500),
+        "dispatch without a published resolution must fail closed"
+    );
+    assert!(ctx.cluster.is_none(), "no backend target may be selected");
+}
+
+#[tokio::test]
+async fn dispatch_fails_closed_without_authorization() {
+    let resolve_filter = make_resolve_stateless_broker_filter();
+    let dispatch_filter = make_dispatch_broker_filter();
+    let request = make_stateless_mcp_request("tools/call", Some("weather_get_weather"));
+    let mut ctx = crate::test_utils::make_filter_context(&request);
+    ctx.current_filter_id = Some(17);
+    ctx.extensions.insert(authenticated_identity("alice").await);
+    let mut body = Some(Bytes::from(stateless_body_with_params(
+        "tools/call",
+        1,
+        r#""name":"weather_get_weather","arguments":{}"#,
+    )));
+    let action = resolve_filter.on_request_body(&mut ctx, &mut body, true).await.unwrap();
+    assert!(matches!(action, FilterAction::Continue));
+
+    // No authZ stage ran on this chain, so no `AuthorizedMcpTool` extension
+    // exists: a skipped authZ stage must fail closed, never dispatch anyway.
+    ctx.current_filter_id = Some(23);
+    let action = dispatch_filter
+        .on_request_body(&mut ctx, &mut body, true)
+        .await
+        .unwrap();
+
+    assert!(
+        matches!(action, FilterAction::Reject(rejection) if rejection.status == 500),
+        "a skipped authorization stage must fail closed"
+    );
+    assert!(ctx.cluster.is_none(), "a never-authorized target must never dispatch");
+}
+
+#[tokio::test]
+async fn dispatch_fails_closed_on_changed_request_id() {
+    let resolve_filter = make_resolve_stateless_broker_filter();
+    let dispatch_filter = make_dispatch_broker_filter();
+    let request = make_stateless_mcp_request("tools/call", Some("weather_get_weather"));
+    let mut ctx = crate::test_utils::make_filter_context(&request);
+    ctx.current_filter_id = Some(17);
+    ctx.extensions.insert(authenticated_identity("alice").await);
+    let mut body = Some(Bytes::from(stateless_body_with_params(
+        "tools/call",
+        1,
+        r#""name":"weather_get_weather","arguments":{}"#,
+    )));
+    let action = resolve_filter.on_request_body(&mut ctx, &mut body, true).await.unwrap();
+    assert!(matches!(action, FilterAction::Continue));
+
+    let mut body = Some(Bytes::from(stateless_body_with_params(
+        "tools/call",
+        2,
+        r#""name":"weather_get_weather","arguments":{}"#,
+    )));
+    ctx.current_filter_id = Some(23);
+    let action = dispatch_filter
+        .on_request_body(&mut ctx, &mut body, true)
+        .await
+        .unwrap();
+
+    assert!(
+        matches!(action, FilterAction::Reject(rejection) if rejection.status == 500),
+        "dispatch must stay bound to the original JSON-RPC request id"
+    );
+    assert!(ctx.cluster.is_none(), "a changed route key must never dispatch");
+}
+
+#[tokio::test]
 async fn stateless_tools_call_known_tool_releases_with_cluster() {
     let filter = make_stateless_broker_filter();
     let req = make_stateless_mcp_request("tools/call", Some("weather_get_weather"));
@@ -2930,6 +3148,43 @@ fn make_broker_filter_with_versions(version: &str) -> McpBrokerFilter {
 fn make_stateless_broker_filter() -> McpBrokerFilter {
     let yaml = format!("protocol_profile: stateless\n{BROKER_SERVERS_YAML}");
     build_broker_filter_from_yaml(&yaml)
+}
+
+fn make_resolve_stateless_broker_filter() -> McpBrokerFilter {
+    let yaml = format!("protocol_profile: stateless\nphase: resolve\n{BROKER_SERVERS_YAML}");
+    build_broker_filter_from_yaml(&yaml)
+}
+
+/// `phase: dispatch` configures no `servers:`, `backend_sessions:`, or
+/// `discovery:` of its own; it consumes the target a `phase: resolve`
+/// instance published elsewhere in the chain.
+fn make_dispatch_broker_filter() -> McpBrokerFilter {
+    build_broker_filter_from_yaml("phase: dispatch")
+}
+
+/// A real, Core-constructed `AuthenticatedIdentity` mapped from `subject_id`.
+///
+/// `AuthenticatedIdentity` has no publicly constructible form outside
+/// `praxis-filter`, so this runs a throwaway `basic_auth` authentication
+/// (mapping the subject's username to its verified identity) and keeps only
+/// the resulting value, decoupled from any header on the real test request.
+async fn authenticated_identity(subject_id: &str) -> AuthenticatedIdentity {
+    let yaml = serde_yaml::from_str(&format!(
+        "filter: basic_auth\ncredentials:\n  - username: {subject_id}\n    password: test-password\n"
+    ))
+    .unwrap();
+    let auth = praxis_filter::BasicAuthFilter::from_config(&yaml).unwrap();
+    let mut req = crate::test_utils::make_request(http::Method::GET, "/");
+    let credential = base64::engine::general_purpose::STANDARD.encode(format!("{subject_id}:test-password"));
+    req.headers
+        .insert("authorization", format!("Basic {credential}").parse().unwrap());
+    let mut ctx = crate::test_utils::make_filter_context(&req);
+    ctx.current_filter_id = Some(999);
+    assert!(matches!(
+        auth.on_request(&mut ctx).await.unwrap(),
+        FilterAction::Continue
+    ));
+    ctx.extensions.remove::<AuthenticatedIdentity>().unwrap()
 }
 
 fn build_broker_filter_from_yaml(yaml: &str) -> McpBrokerFilter {

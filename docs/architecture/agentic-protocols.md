@@ -103,6 +103,44 @@ Each server entry has a name, upstream cluster, path prefix, tool prefix (for
 namespace isolation), and tool list. `tools/list` returns the tools of all
 configured servers as one catalog.
 
+### CEL authorization for tool calls
+
+Configure the chain in execution order:
+
+1. `policy` authenticates callers for the MCP endpoint.
+2. The `mcp` classifier reads the public tool name for PPE `tool:` routes.
+3. `mcp` with `phase: resolve` finds the target. On a catalog miss, it can
+   discover tools without sending the invocation.
+4. `policy` with `mode: authorize` runs the separate tool policy using the
+   verified identity and resolved tool.
+5. `mcp` with `phase: dispatch` sends the call to that target without looking it
+   up again. Configure the servers only on the resolve stage. If you use
+   several resolvers, make their conditions mutually exclusive.
+
+Keep authentication, authorization, and dispatch unconditional in this
+chain. Conditions can select which resolver runs.
+
+CEL reads the original backend tool name as `mcp.tool.name`, the configured
+server name as `mcp.tool.server_id`, and the JSON-RPC method as
+`custom.mcp.method`. It can also read verified `subject.*` attributes,
+`http.request_headers`, and structured `args`.
+
+CEL `false` or an evaluation error denies under PPE's default settings. If no
+CEL rule applies, the rest of the policy still governs the call. A skipped
+authorization stage cannot dispatch. This chain does not filter `tools/list`.
+
+Discovery runs after authentication and may open a backend session in the
+current profile. Use cluster or outbound-chain credentials. In the current
+profile, set `backend_sessions.forward_headers: []` to keep the inbound bearer
+out of discovery. A denial never sends the tool invocation or its arguments.
+
+Stateless resolvers use a fresh catalog for discovered tools. Current-profile
+resolvers cache discoveries per gateway session. Configure your identity
+provider to map distinct callers to distinct subject IDs so the broker can
+isolate their sessions.
+
+See the [stateless CEL example](../../examples/configs/mcp-broker-cel.yaml).
+
 ### Tool discovery
 
 A server with `discover: true` contributes the tools its own `tools/list`
