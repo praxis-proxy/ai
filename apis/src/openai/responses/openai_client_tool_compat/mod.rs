@@ -2719,10 +2719,10 @@ pub(crate) fn restore_snapshot_tools(response: &mut Value, echo: Option<&ClientT
 /// to its canonical typed item (#1159). Fallible: `Err(LossyRestore)` on the first
 /// lossy item so the caller can fail the response closed. No-op when `output` is
 /// absent or not an array.
-pub(crate) fn restore_snapshot(
+pub(crate) fn restore_snapshot<'a>(
     response: &mut Value,
-    reverse: &HashMap<String, LoweredClientTool>,
-) -> Result<(), LossyRestore> {
+    reverse: &'a HashMap<String, LoweredClientTool>,
+) -> Result<(), LossyRestore<'a>> {
     let Some(items) = response.get_mut("output").and_then(Value::as_array_mut) else {
         return Ok(());
     };
@@ -2734,10 +2734,10 @@ pub(crate) fn restore_snapshot(
 
 /// Restore one output item, re-typing a lowered `function_call` when its name is
 /// in the reverse map.
-pub(crate) fn restore_output_item(
+pub(crate) fn restore_output_item<'a>(
     item: &mut Value,
-    reverse: &HashMap<String, LoweredClientTool>,
-) -> Result<(), LossyRestore> {
+    reverse: &'a HashMap<String, LoweredClientTool>,
+) -> Result<(), LossyRestore<'a>> {
     if item.get("type").and_then(Value::as_str) != Some("function_call") {
         return Ok(());
     }
@@ -3286,33 +3286,36 @@ fn reject_streaming_missing_owner() -> FilterAction {
 /// tool name (never the private lowered wire name, which must not reach the
 /// client even in an error message; see [`LoweredClientTool::original_name`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct LossyRestore {
+pub(crate) struct LossyRestore<'a> {
     /// The canonical output item type the backend call could not be restored to.
     pub(crate) item_type: &'static str,
     /// The client's own declared tool name, not the private lowered wire name.
-    pub(crate) original_name: String,
+    /// Borrowed from the reverse map's `LoweredClientTool` rather than cloned —
+    /// a namespace member's declared name has no upper bound, so this error path
+    /// copies it only once, at `bounded_display_name`'s rendering boundary.
+    pub(crate) original_name: &'a str,
 }
 
-impl LossyRestore {
+impl<'a> LossyRestore<'a> {
     /// Build a lossy-restore failure naming `item_type` and `lowered`'s client-declared
     /// (never private lowered) tool name.
-    fn new(item_type: &'static str, lowered: &LoweredClientTool) -> Self {
+    fn new(item_type: &'static str, lowered: &'a LoweredClientTool) -> Self {
         Self {
             item_type,
-            original_name: lowered.original_name.clone(),
+            original_name: &lowered.original_name,
         }
     }
 }
 
 /// Reject a response whose lowered call cannot be restored losslessly.
-fn reject_lossy_restore(failure: &LossyRestore) -> FilterAction {
+fn reject_lossy_restore(failure: &LossyRestore<'_>) -> FilterAction {
     FilterAction::Reject(responses_error_rejection(
         502,
         "server_error",
         &format!(
             "backend returned a {} function call for tool '{}' that cannot be restored losslessly",
             failure.item_type,
-            bounded_display_name(&failure.original_name)
+            bounded_display_name(failure.original_name)
         ),
     ))
 }

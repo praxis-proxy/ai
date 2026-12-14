@@ -206,7 +206,7 @@ fn plan_one_event(
     {
         let mut response = response_object.clone();
         restore_snapshot_tools(&mut response, echo);
-        restore_snapshot(&mut response, reverse).map_err(|failure: LossyRestore| {
+        restore_snapshot(&mut response, reverse).map_err(|failure: LossyRestore<'_>| {
             client_tool_restore_error(
                 "response-snapshot",
                 &format!("response snapshot contains a lossy lowered {}", failure.item_type),

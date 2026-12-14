@@ -6492,7 +6492,7 @@ fn namespace_custom_call_without_call_id_fails_closed() {
         failure,
         LossyRestore {
             item_type: "custom_tool_call",
-            original_name: "freeform".to_owned()
+            original_name: "freeform"
         },
         "the error reports custom_tool_call for the client's declared tool",
     );
@@ -6585,7 +6585,7 @@ fn restore_snapshot_restores_output_items_and_reports_lossy_type() {
         restore_snapshot(&mut bad, &reverse),
         Err(LossyRestore {
             item_type: "custom_tool_call",
-            original_name: "run_python".to_owned()
+            original_name: "run_python"
         }),
     );
 }

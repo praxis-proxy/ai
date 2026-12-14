@@ -2940,7 +2940,7 @@ fn restore_terminal_client_tools(state: &mut ResponsesState) -> Result<(), SsePa
             });
         }
         restore_snapshot(&mut state.response_object, &state.client_tool_lowering).map_err(
-            |failure: LossyRestore| SseParseError::ClientToolRestore {
+            |failure: LossyRestore<'_>| SseParseError::ClientToolRestore {
                 key: "terminal".to_owned(),
                 reason: format!("lossy restore of {}", failure.item_type),
             },
