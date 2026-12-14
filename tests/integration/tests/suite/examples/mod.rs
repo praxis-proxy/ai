@@ -3,6 +3,8 @@
 
 //! Integration tests for example configurations.
 
+#[cfg(feature = "complexity-policy")]
+mod complexity_policy;
 mod operation_classifier;
 mod test_utils;
 #[expect(unreachable_pub)]

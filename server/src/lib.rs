@@ -18,6 +18,8 @@ pub mod store_provision;
 mod subrequest;
 pub(crate) mod watcher;
 pub use pipelines::resolve_pipelines;
+#[cfg(feature = "complexity-policy")]
+pub use pipelines::validate_complexity_policy_pipeline;
 #[cfg(feature = "_store-backend")]
 pub use pipelines::validate_pipelines_with_store_wiring;
 #[cfg(feature = "openai-responses")]

@@ -150,7 +150,7 @@ dependencies = [
  "lazy_static",
  "murmur3",
  "once_cell",
- "parking_lot",
+ "parking_lot 0.12.5",
  "typed-arena",
  "uuid",
 ]
@@ -1301,9 +1301,9 @@ dependencies = [
  "cfg-if",
  "crossbeam-utils",
  "hashbrown 0.14.5",
- "lock_api",
+ "lock_api 0.4.14",
  "once_cell",
- "parking_lot_core",
+ "parking_lot_core 0.9.12",
 ]
 
 [[package]]
@@ -1684,7 +1684,7 @@ checksum = "cf5efcf77a4da27927d3ab0509dec5b0954bb3bc59da5a1de9e52642ebd4cdf9"
 dependencies = [
  "ahash",
  "num_cpus",
- "parking_lot",
+ "parking_lot 0.12.5",
  "seize",
 ]
 
@@ -1796,8 +1796,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1d930c203dd0b6ff06e0201a4a2fe9149b43c684fd4420555b26d21b1a02956f"
 dependencies = [
  "futures-core",
- "lock_api",
- "parking_lot",
+ "lock_api 0.4.14",
+ "parking_lot 0.12.5",
 ]
 
 [[package]]
@@ -2751,9 +2751,9 @@ dependencies = [
 
 [[package]]
 name = "libc"
-version = "0.2.189"
+version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2"
+checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "libsqlite3-sys"
@@ -2817,6 +2817,15 @@ name = "lock_api"
 version = "0.4.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "224399e74b87b5f3557511d98dff8b14089b3dadafcab6bb93eab67d3aace965"
+dependencies = [
+ "scopeguard",
+]
+
+[[package]]
+name = "lock_api"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "65d91b22da179613dcf4d6ec8349563f52a363f6849e03b00dd0a185ec4a59af"
 dependencies = [
  "scopeguard",
 ]
@@ -3077,7 +3086,7 @@ dependencies = [
  "equivalent",
  "event-listener",
  "futures-util",
- "parking_lot",
+ "parking_lot 0.12.5",
  "portable-atomic",
  "smallvec",
  "tagptr",
@@ -3300,9 +3309,9 @@ dependencies = [
 
 [[package]]
 name = "object_store"
-version = "0.14.2"
+version = "0.14.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f1796bc93603f78c5760a69f2d58badc9618d22adade0a95385bb2adbae4eb94"
+checksum = "051c2a7c924939feca727590c50b06d1dbe6cd3842f017c5229980cfabbf9c89"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -3315,11 +3324,10 @@ dependencies = [
  "futures-util",
  "http",
  "http-body-util",
- "humantime",
+ "httparse",
  "hyper",
  "itertools 0.15.0",
- "md-5",
- "parking_lot",
+ "parking_lot 0.13.0",
  "percent-encoding",
  "quick-xml",
  "rand",
@@ -3471,8 +3479,18 @@ version = "0.12.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "93857453250e3077bd71ff98b6a65ea6621a19bb0f559a85248955ac12c45a1a"
 dependencies = [
- "lock_api",
- "parking_lot_core",
+ "lock_api 0.4.14",
+ "parking_lot_core 0.9.12",
+]
+
+[[package]]
+name = "parking_lot"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a9cf937ca4e1d0b7578784559063422fc39ae7c5a00f02471f2614d5486fd226"
+dependencies = [
+ "lock_api 0.5.0",
+ "parking_lot_core 0.10.0",
 ]
 
 [[package]]
@@ -3483,7 +3501,19 @@ checksum = "2621685985a2ebf1c516881c026032ac7deafcda1a2c9b7850dc81e3dfcb64c1"
 dependencies = [
  "cfg-if",
  "libc",
- "redox_syscall",
+ "redox_syscall 0.5.18",
+ "smallvec",
+ "windows-link",
+]
+
+[[package]]
+name = "parking_lot_core"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9cfff060068cc18aa7815010fcaf80c68c7fb9e85fc7f5c0f9bf142c21d19826"
+dependencies = [
+ "libc",
+ "redox_syscall 0.9.5",
  "smallvec",
  "windows-link",
 ]
@@ -3640,7 +3670,7 @@ checksum = "439ee305def115ba05938db6eb1644ff94165c5ab5e9420d1c1bcedbba909391"
 
 [[package]]
 name = "praxis-ai-apis"
-version = "0.15.0"
+version = "0.15.1"
 dependencies = [
  "allocation-counter",
  "arc-swap",
@@ -3689,7 +3719,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-ai-benchmarks"
-version = "0.15.0"
+version = "0.15.1"
 dependencies = [
  "allocation-counter",
  "criterion",
@@ -3703,7 +3733,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-ai-build-support"
-version = "0.15.0"
+version = "0.15.1"
 dependencies = [
  "cargo_metadata",
  "tempfile",
@@ -3711,7 +3741,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-ai-filters"
-version = "0.15.0"
+version = "0.15.1"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -3759,7 +3789,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-ai-llmd-ext-proc"
-version = "0.15.0"
+version = "0.15.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3788,7 +3818,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-ai-proxy"
-version = "0.15.0"
+version = "0.15.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3823,7 +3853,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-ai-store"
-version = "0.15.0"
+version = "0.15.1"
 dependencies = [
  "async-trait",
  "dashmap",
@@ -3837,7 +3867,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-ai-store-backends"
-version = "0.15.0"
+version = "0.15.1"
 dependencies = [
  "allocation-counter",
  "async-trait",
@@ -3859,7 +3889,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-ai-store-lifecycle"
-version = "0.15.0"
+version = "0.15.1"
 dependencies = [
  "async-trait",
  "dashmap",
@@ -4062,7 +4092,7 @@ dependencies = [
  "metrics",
  "notify",
  "openssl",
- "parking_lot",
+ "parking_lot 0.12.5",
  "percent-encoding",
  "praxis-policy",
  "praxis-proxy-core",
@@ -4133,7 +4163,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-test-utils"
-version = "0.15.0"
+version = "0.15.1"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -4179,7 +4209,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-tests-environment"
-version = "0.15.0"
+version = "0.15.1"
 dependencies = [
  "praxis-ai-proxy",
  "praxis-proxy-core",
@@ -4189,7 +4219,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-tests-integration"
-version = "0.15.0"
+version = "0.15.1"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -4221,7 +4251,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-tests-schema"
-version = "0.15.0"
+version = "0.15.1"
 dependencies = [
  "praxis-proxy-core",
  "praxis-proxy-filter",
@@ -4511,9 +4541,9 @@ dependencies = [
 
 [[package]]
 name = "quick-xml"
-version = "0.41.0"
+version = "0.42.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e660451e55124f798a69a5af3f49ccfbefbd41910eefd25caf2393e1f3473ec1"
+checksum = "41b1177fdf999d2321d3fb46ff47159d9c1fb9ad66a4879f8c50a0b504615e9b"
 dependencies = [
  "memchr",
  "serde",
@@ -4539,7 +4569,7 @@ dependencies = [
  "log",
  "lru 0.18.5",
  "once_cell",
- "parking_lot",
+ "parking_lot 0.12.5",
  "quixotic-plecostomus-core",
  "quixotic-plecostomus-error",
  "quixotic-plecostomus-header-serde",
@@ -4583,7 +4613,7 @@ dependencies = [
  "once_cell",
  "openssl-probe 0.1.6",
  "ouroboros",
- "parking_lot",
+ "parking_lot 0.12.5",
  "percent-encoding",
  "quixotic-plecostomus-error",
  "quixotic-plecostomus-http",
@@ -4654,7 +4684,7 @@ dependencies = [
  "flurry",
  "hashbrown 0.15.5",
  "log",
- "parking_lot",
+ "parking_lot 0.12.5",
  "rand",
  "tokio",
 ]
@@ -4670,7 +4700,7 @@ dependencies = [
  "futures",
  "log",
  "lru 0.18.5",
- "parking_lot",
+ "parking_lot 0.12.5",
  "quixotic-plecostomus-timeout",
  "tokio",
 ]
@@ -4749,7 +4779,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39a87584d90963472790ad0a72590974cf966793b047fecf8866d6f9debb351d"
 dependencies = [
  "once_cell",
- "parking_lot",
+ "parking_lot 0.12.5",
  "pin-project-lite",
  "thread_local",
  "tokio",
@@ -4876,6 +4906,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "redox_syscall"
+version = "0.9.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "580c875845b41ecb1564ad1ae4703044cef774145e3d7a94dc2b3fa7c97868fd"
+dependencies = [
+ "bitflags 2.13.2",
+]
+
+[[package]]
 name = "ref-cast"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4907,7 +4946,7 @@ dependencies = [
  "hashbrown 0.17.1",
  "itoa",
  "micromap",
- "parking_lot",
+ "parking_lot 0.12.5",
  "percent-encoding",
  "serde_json",
 ]
@@ -5742,7 +5781,7 @@ version = "0.9.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3763264f6b73151db08c50ff20d7d8a0b8796e021cdea7ceedad07b80155fa0e"
 dependencies = [
- "lock_api",
+ "lock_api 0.4.14",
 ]
 
 [[package]]
@@ -5935,7 +5974,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bf776ba3fa74f83bf4b63c3dcbbf82173db2632ed8452cb2d891d33f459de70f"
 dependencies = [
  "new_debug_unreachable",
- "parking_lot",
+ "parking_lot 0.12.5",
  "phf_shared 0.11.3",
  "precomputed-hash",
 ]
@@ -7271,7 +7310,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.15.0"
+version = "0.15.1"
 dependencies = [
  "chrono",
  "clap",

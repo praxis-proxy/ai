@@ -25,6 +25,9 @@
   `intelligent_route.*` and `provider_route.*` metadata keys are unchanged.
 - `credential_inject`, `aws_sigv4_sign`, `azure_ad` and `gcp_adc` cannot share a
   pipeline with a `policy` filter that binds routed credentials.
+- Add opt-in complexity-to-model policy with revision-qualified margins, permitted
+  fallback targets, residency validation and publication-bound routing (#2339).
+  Classifier and authoritative publication integration remain separate dependencies.
 
 ### Changed
 
@@ -45,6 +48,9 @@
 
 ### Fixed
 
+- Use resolved file metadata when an OpenAI Responses function-result filename
+  is null, so text files are extracted just as when the filename is omitted.
+  Preserve prompt-cache breakpoints when extracted files become text (#2167).
 - Preserve explicit prompt-cache breakpoints on function-result text when
   translating OpenAI Responses requests to Chat Completions, without redundant
   copies of large tool-result payloads (#2180).
