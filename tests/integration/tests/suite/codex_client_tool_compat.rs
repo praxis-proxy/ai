@@ -260,13 +260,34 @@ async fn assert_fixture_restores_losslessly_buffered(fixture_name: &str, db_labe
     );
 
     for name in &plain_names {
-        assert!(
-            backend_tools
-                .iter()
-                .any(|tool| tool["name"] == *name && tool["type"] == "function"),
-            "plain tool {name} should reach the backend unlowered under its original name: {backend_body}"
+        let declared = declared_tools
+            .iter()
+            .find(|tool| tool["name"] == *name && tool["type"] == "function")
+            .unwrap_or_else(|| panic!("fixture should declare the plain tool {name}: {fixture_name}"));
+        let forwarded = backend_tools
+            .iter()
+            .find(|tool| tool["name"] == *name && tool["type"] == "function")
+            .unwrap_or_else(|| {
+                panic!("plain tool {name} should reach the backend unlowered under its original name: {backend_body}")
+            });
+        assert_eq!(
+            forwarded, declared,
+            "plain tool {name} must reach the backend byte-for-byte unchanged, not just under the same name and type"
         );
     }
+
+    let declared_web_search = declared_tools
+        .iter()
+        .find(|tool| tool["type"] == "web_search")
+        .unwrap_or_else(|| panic!("fixture should declare a hosted web_search tool: {fixture_name}"));
+    let forwarded_web_search = backend_tools
+        .iter()
+        .find(|tool| tool["type"] == "web_search")
+        .unwrap_or_else(|| panic!("hosted web_search tool should reach the backend unchanged: {backend_body}"));
+    assert_eq!(
+        forwarded_web_search, declared_web_search,
+        "hosted web_search tool must reach the backend byte-for-byte unchanged"
+    );
 }
 
 /// Codex's real (non-MCP) default-profile first request restores `apply_patch` and
