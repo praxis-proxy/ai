@@ -74,10 +74,19 @@ filter_chains:
 
               # Executes MCP assignments from the preceding model response.
               - filter: openai_mcp_connector
+                # Accept MCP tools that name their own `server_url`.
+                require_connector: false
                 max_calls_per_round: 32
                 max_parallel_calls: 8
                 max_result_bytes: 1048576
                 max_total_result_bytes: 8388608
+                # Request-named servers run this chain; it must hold `policy`.
+                outbound_chain:
+                  name: mcp-egress
+                  filters:
+                    - filter: policy
+                      config_path: examples/configs/openai/responses/mcp-egress.ppe.yaml
+                      body_access: read_only
 
               # Must remain after all local dispatchers and before the loop
               # owner. request:false makes the first IRR round inert: general

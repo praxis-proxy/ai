@@ -112,6 +112,7 @@ class RecordingBackend(BaseHTTPRequestHandler):
     matched_stop_stream_once: str | None = None
     untranslatable_reply_once: str | None = None
     untranslatable_stream_once: str | None = None
+    mid_stream_error_once: dict | None = None
     reasoning_reply_once = False
     reasoning_stream_once = False
     fragmented_stream_once = False
@@ -161,7 +162,11 @@ class RecordingBackend(BaseHTTPRequestHandler):
                 self.wfile.flush()
             return
         if body.get("stream"):
-            if RecordingBackend.matched_stop_stream_once is not None:
+            if RecordingBackend.mid_stream_error_once is not None:
+                error = RecordingBackend.mid_stream_error_once
+                RecordingBackend.mid_stream_error_once = None
+                self._send_mid_stream_error(error)
+            elif RecordingBackend.matched_stop_stream_once is not None:
                 stop_sequence = RecordingBackend.matched_stop_stream_once
                 RecordingBackend.matched_stop_stream_once = None
                 self._send_matched_stop_stream(stop_sequence)
@@ -335,6 +340,35 @@ class RecordingBackend(BaseHTTPRequestHandler):
         self.wfile.flush()
         time.sleep(0.1)
         self.wfile.write(chunks[1])
+        self.wfile.flush()
+
+    def _send_mid_stream_error(self, error: dict):
+        """Send one content chunk, then an in-band Chat Completions error object."""
+        content = {
+            "id": "chatcmpl-stub",
+            "object": "chat.completion.chunk",
+            "created": 1_700_000_000,
+            "model": MODEL,
+            "choices": [{
+                "index": 0,
+                "delta": {"role": "assistant", "content": "partial"},
+                "finish_reason": None,
+            }],
+        }
+        first = f"data: {json.dumps(content)}\n\n".encode()
+        second = f"data: {json.dumps({'error': error})}\n\n".encode()
+        self.send_response(200)
+        self.send_header("content-type", "text/event-stream")
+        self.send_header("cache-control", "no-cache")
+        self.send_header("content-length", str(len(first) + len(second)))
+        self.end_headers()
+
+        # Flush the content first so the error arrives after the downstream
+        # streaming response has begun.
+        self.wfile.write(first)
+        self.wfile.flush()
+        time.sleep(0.1)
+        self.wfile.write(second)
         self.wfile.flush()
 
     def _send_untranslatable_stream(self, kind: str):
@@ -1531,12 +1565,14 @@ class TestResponseUsage:
 
 
 class TestResponseValidation:
-    def test_unrecognized_upstream_error_type_is_normalized(self, anthropic_client):
+    @pytest.mark.parametrize("stream", [False, True])
+    def test_unrecognized_upstream_error_type_is_normalized(self, anthropic_client, stream):
         RecordingBackend.error_response_once = True
         try:
             with pytest.raises(APIStatusError) as excinfo:
                 anthropic_client.messages.create(
                     model=MODEL,
+                    stream=stream,
                     max_tokens=64,
                     messages=[{"role": "user", "content": "Hi"}],
                 )
@@ -1544,6 +1580,7 @@ class TestResponseValidation:
             RecordingBackend.error_response_once = False
 
         error = excinfo.value
+        assert error.body["error"]["message"] == "stubbed upstream failure"
         assert error.status_code == 500, "an unrecognized upstream error must surface as HTTP 500"
         assert error.body["error"]["type"] == "api_error", "the Anthropic error type must normalize to api_error"
 
@@ -1943,6 +1980,40 @@ class TestStreamingResponseValidation:
         [upstream] = RecordingBackend.bodies
         assert upstream["stream"] is True, (
             f"{kind} must be exercised through a forwarded streaming request"
+        )
+
+    def test_mid_stream_error_object_terminates_stream(self, anthropic_client):
+        RecordingBackend.bodies.clear()
+        RecordingBackend.mid_stream_error_once = {
+            "message": "upstream model crashed",
+            "type": "rate_limit_error",
+        }
+        events = []
+        try:
+            with pytest.raises(APIStatusError) as excinfo:
+                with anthropic_client.messages.stream(
+                    model=MODEL,
+                    max_tokens=64,
+                    messages=[{"role": "user", "content": "Hi"}],
+                ) as stream:
+                    events.extend(stream)
+        finally:
+            RecordingBackend.mid_stream_error_once = None
+
+        error = excinfo.value
+        assert error.body.get("type") == "error", "the error event needs the Anthropic envelope"
+        assert error.body.get("error", {}).get("type") == "rate_limit_error", (
+            "the upstream error category must reach the client"
+        )
+        assert error.body.get("error", {}).get("message") == "upstream model crashed", (
+            "the upstream error message must reach the client"
+        )
+        assert not any(event.type == "message_stop" for event in events), (
+            "a failed generation must terminate without message_stop"
+        )
+        [upstream] = RecordingBackend.bodies
+        assert upstream["stream"] is True, (
+            "the error must be exercised through a forwarded streaming request"
         )
 
 

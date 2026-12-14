@@ -6,11 +6,14 @@
 //! This module deliberately does not classify request bodies. Callers must
 //! provide the request-head identity published by `ai_operation`.
 
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 use thiserror::Error;
 
 mod redaction;
+mod response;
 pub use redaction::{GuardrailTextLocations, extract_with_locations, redact_native_body};
+pub use response::ReasoningKind;
+use response::{extract_anthropic_response, extract_responses_response};
 
 use crate::{
     anthropic::routes::is_create_message,
@@ -60,7 +63,7 @@ pub enum GuardrailMessageExtractError {
 ///
 /// The operation match is produced from the request head by `ai_operation`.
 /// This function never infers a protocol from JSON fields and never mutates
-/// the supplied body.
+/// the supplied body. Use [`extract_with_locations`] to screen visible reasoning.
 ///
 /// # Errors
 ///
@@ -73,7 +76,15 @@ pub fn extract_guardrail_messages(
     body: &[u8],
 ) -> Result<Vec<Value>, GuardrailMessageExtractError> {
     let mut json = parse_guardrail_body(operation, direction, body)?;
-    extract_parsed_guardrail_messages(operation, direction, &mut json)
+    let mut locations = GuardrailTextLocations::new(operation, direction);
+    let messages = extract_parsed_guardrail_messages(operation, direction, &mut json, &mut locations)?;
+    // This legacy API cannot communicate a reasoning target's screening policy.
+    if locations.has_visible_reasoning() {
+        return Err(GuardrailMessageExtractError::UnsupportedContent(
+            "visible reasoning requires typed locations",
+        ));
+    }
+    Ok(messages)
 }
 
 /// Parse once after validating the trusted operation's transport.
@@ -93,12 +104,13 @@ fn parse_guardrail_body(
     serde_json::from_slice(body).map_err(GuardrailMessageExtractError::InvalidJson)
 }
 
-/// Borrow native fields so the same document can verify text locations.
+/// Keep writable native fields for location verification and move screen-only reasoning.
 /// Chat extraction retains its existing ownership transfer.
 fn extract_parsed_guardrail_messages(
     operation: AiOperationMatch,
     direction: GuardrailMessageDirection,
     json: &mut Value,
+    locations: &mut GuardrailTextLocations,
 ) -> Result<Vec<Value>, GuardrailMessageExtractError> {
     if is_create_chat_completion(operation.application_protocol, operation.operation_id) {
         return match direction {
@@ -109,13 +121,13 @@ fn extract_parsed_guardrail_messages(
     if is_create_response(operation.application_protocol, operation.operation_id) {
         return match direction {
             GuardrailMessageDirection::Request => extract_responses_request(json),
-            GuardrailMessageDirection::Response => extract_responses_response(json),
+            GuardrailMessageDirection::Response => extract_responses_response(json, locations),
         };
     }
     if is_create_message(operation.application_protocol, operation.operation_id) {
         return match direction {
             GuardrailMessageDirection::Request => extract_anthropic_request(json),
-            GuardrailMessageDirection::Response => extract_anthropic_response(json),
+            GuardrailMessageDirection::Response => extract_anthropic_response(json, locations),
         };
     }
 
@@ -209,95 +221,6 @@ fn validate_text_guardrail_messages(
     Ok(())
 }
 
-/// Extract text and function calls from an OpenAI Responses response.
-#[expect(
-    clippy::too_many_lines,
-    reason = "validates each supported OpenAI Responses output item in one pass"
-)]
-fn extract_responses_response(json: &Value) -> Result<Vec<Value>, GuardrailMessageExtractError> {
-    let output = json
-        .get("output")
-        .and_then(Value::as_array)
-        .ok_or(GuardrailMessageExtractError::InvalidShape(
-            "OpenAI Responses response output",
-        ))?;
-    if output.is_empty() {
-        return Err(GuardrailMessageExtractError::InvalidShape(
-            "OpenAI Responses response output",
-        ));
-    }
-
-    let mut messages = Vec::new();
-    for item in output {
-        let item_type = item.get("type").and_then(Value::as_str).unwrap_or_default();
-        match item_type {
-            "message" => {
-                let role =
-                    item.get("role")
-                        .and_then(Value::as_str)
-                        .ok_or(GuardrailMessageExtractError::InvalidShape(
-                            "OpenAI Responses output message role",
-                        ))?;
-                if role != "assistant" {
-                    return Err(GuardrailMessageExtractError::InvalidShape(
-                        "OpenAI Responses output message role",
-                    ));
-                }
-                let content = extract_responses_text(item.get("content"))?;
-                if !content.is_empty() {
-                    messages.push(json!({"role": role, "content": content}));
-                }
-            },
-            "function_call" => {
-                let call_id = required_string(item, "call_id", "OpenAI Responses function call")?;
-                let name = required_string(item, "name", "OpenAI Responses function call")?;
-                let arguments = required_string(item, "arguments", "OpenAI Responses function call")?;
-                messages.push(json!({
-                    "role": "assistant",
-                    "content": null,
-                    "tool_calls": [{
-                        "id": call_id,
-                        "type": "function",
-                        "function": {"name": name, "arguments": arguments}
-                    }]
-                }));
-            },
-            "reasoning" => validate_responses_reasoning(item)?,
-            _ => {
-                return Err(GuardrailMessageExtractError::UnsupportedContent(
-                    "OpenAI Responses output",
-                ));
-            },
-        }
-    }
-
-    if messages.is_empty() {
-        return Err(GuardrailMessageExtractError::InvalidShape(
-            "OpenAI Responses response text output",
-        ));
-    }
-    Ok(messages)
-}
-
-/// Skip opaque reasoning state only; visible reasoning needs its own screening policy.
-fn validate_responses_reasoning(item: &Value) -> Result<(), GuardrailMessageExtractError> {
-    for field in ["summary", "content"] {
-        match item.get(field) {
-            None | Some(Value::Null) => {},
-            Some(Value::Array(parts)) if parts.is_empty() => {},
-            Some(Value::Array(_)) => {
-                return Err(GuardrailMessageExtractError::UnsupportedContent(
-                    "OpenAI Responses reasoning",
-                ));
-            },
-            Some(_) => {
-                return Err(GuardrailMessageExtractError::InvalidShape("OpenAI Responses reasoning"));
-            },
-        }
-    }
-    Ok(())
-}
-
 /// Extract the textual content of an OpenAI Responses message.
 fn extract_responses_text(content: Option<&Value>) -> Result<String, GuardrailMessageExtractError> {
     let parts = content
@@ -357,25 +280,6 @@ fn extract_anthropic_request(json: &Value) -> Result<Vec<Value>, GuardrailMessag
     Ok(messages)
 }
 
-/// Extract the assistant message from an Anthropic Messages response.
-fn extract_anthropic_response(json: &Value) -> Result<Vec<Value>, GuardrailMessageExtractError> {
-    let object = json
-        .as_object()
-        .ok_or(GuardrailMessageExtractError::InvalidShape("Anthropic response"))?;
-    let role = required_string(json, "role", "Anthropic response role")?;
-    if role != "assistant" {
-        return Err(GuardrailMessageExtractError::InvalidShape("Anthropic response role"));
-    }
-    let content = object
-        .get("content")
-        .ok_or(GuardrailMessageExtractError::InvalidShape("Anthropic text content"))?;
-    let content = extract_anthropic_text(content)?;
-    if content.is_empty() {
-        return Err(GuardrailMessageExtractError::InvalidShape("Anthropic response content"));
-    }
-    Ok(vec![canonical_text_message(role.to_owned(), content)])
-}
-
 /// Extract the textual content of an Anthropic Messages value.
 /// Canonical messages own their text while the native fields remain available
 /// for location verification, so string content is copied at this boundary.
@@ -428,6 +332,8 @@ fn required_string<'a>(
 #[expect(clippy::indexing_slicing, reason = "tests assert known extractor output")]
 #[expect(clippy::unwrap_used, reason = "tests")]
 mod tests {
+    use serde_json::json;
+
     use super::*;
     use crate::operation::{ApplicationProtocol, PathParameterOffsets, RequestBody};
 
@@ -450,7 +356,8 @@ mod tests {
     ) {
         let bytes = serde_json::to_vec(body).unwrap();
         let mut parsed = parse_guardrail_body(operation, direction, &bytes).unwrap();
-        let messages = extract_parsed_guardrail_messages(operation, direction, &mut parsed).unwrap();
+        let mut locations = GuardrailTextLocations::new(operation, direction);
+        let messages = extract_parsed_guardrail_messages(operation, direction, &mut parsed, &mut locations).unwrap();
         assert_eq!(messages.as_slice(), expected);
         assert_eq!(&parsed, body, "location checks must see the original native fields");
         let (located, _) = extract_with_locations(operation, direction, &bytes).unwrap();
@@ -520,6 +427,37 @@ mod tests {
                 "stop_details":{"type":"refusal","category":"general_harms","explanation":"details"}}),
             &[json!({"role":"assistant","content":"café"})],
         );
+    }
+
+    #[test]
+    fn response_extraction_moves_the_original_reasoning_string() {
+        for (operation, body, path) in [
+            (
+                operation("openai_responses", "createResponse"),
+                json!({"output":[{"type":"reasoning","summary":[{"type":"summary_text","text":"café"}]}]}),
+                "/output/0/summary/0/text",
+            ),
+            (
+                operation("anthropic_messages", "messages_post"),
+                json!({"role":"assistant","content":[{"type":"thinking","signature":"opaque","thinking":"café"}]}),
+                "/content/0/thinking",
+            ),
+        ] {
+            let direction = GuardrailMessageDirection::Response;
+            let mut parsed = body;
+            let original = parsed.pointer(path).and_then(Value::as_str).unwrap().as_ptr();
+            let mut locations = GuardrailTextLocations::new(operation, direction);
+            let messages =
+                extract_parsed_guardrail_messages(operation, direction, &mut parsed, &mut locations).unwrap();
+            let content = messages[0]["content"].as_str().unwrap();
+            assert_eq!(content, "café", "the checked reasoning must preserve the original text");
+            assert_eq!(
+                content.as_ptr(),
+                original,
+                "the checked text must reuse the parsed allocation"
+            );
+            assert_eq!(parsed.pointer(path), Some(&Value::Null), "the source string was moved");
+        }
     }
 
     #[test]
@@ -650,32 +588,15 @@ mod tests {
     }
 
     #[test]
-    fn responses_output_rejects_visible_reasoning() {
-        for reasoning in [
-            json!({"type":"reasoning","summary":[{"type":"summary_text","text":"secret summary"}]}),
-            json!({"type":"reasoning","content":[{"type":"reasoning_text","text":"secret reasoning"}]}),
-            json!({"type":"reasoning","summary":[{"type":"unknown","text":"secret summary"}]}),
-        ] {
-            for output in [
-                json!([reasoning, {"type":"message","role":"assistant","content":[{"type":"output_text","text":"safe"}]}]),
-                json!([{"type":"message","role":"assistant","content":[{"type":"output_text","text":"safe"}]}, reasoning]),
-            ] {
-                let body = serde_json::to_vec(&json!({"output":output})).unwrap();
-                let error = extract_guardrail_messages(
-                    operation("openai_responses", "createResponse"),
-                    GuardrailMessageDirection::Response,
-                    &body,
-                )
-                .unwrap_err();
-                assert!(
-                    matches!(
-                        error,
-                        GuardrailMessageExtractError::UnsupportedContent("OpenAI Responses reasoning")
-                    ),
-                    "visible reasoning must reject the entire response regardless of its output position"
-                );
-            }
-        }
+    fn untyped_extraction_requires_reasoning_aware_caller() {
+        let body = br#"{"output":[{"type":"reasoning","summary":[{"type":"summary_text","text":"summary"}]}]}"#;
+        let error = extract_guardrail_messages(
+            operation("openai_responses", "createResponse"),
+            GuardrailMessageDirection::Response,
+            body,
+        )
+        .unwrap_err();
+        assert!(matches!(error, GuardrailMessageExtractError::UnsupportedContent(_)));
     }
 
     #[test]
@@ -723,32 +644,6 @@ mod tests {
     }
 
     #[test]
-    fn anthropic_response_rejects_thinking_alongside_text() {
-        for thinking in [
-            json!({"type":"thinking","thinking":"secret reasoning","signature":"opaque"}),
-            json!({"type":"redacted_thinking","data":"opaque"}),
-        ] {
-            let body = serde_json::to_vec(&json!({"role":"assistant","content":[
-                thinking, {"type":"text","text":"answer"}
-            ]}))
-            .unwrap();
-            let error = extract_guardrail_messages(
-                operation("anthropic_messages", "messages_post"),
-                GuardrailMessageDirection::Response,
-                &body,
-            )
-            .unwrap_err();
-            assert!(
-                matches!(
-                    error,
-                    GuardrailMessageExtractError::UnsupportedContent("Anthropic message")
-                ),
-                "Anthropic thinking blocks must reject the response even when normal text is present"
-            );
-        }
-    }
-
-    #[test]
     fn anthropic_text_blocks_become_canonical_messages() {
         let messages = extract_guardrail_messages(
             operation("anthropic_messages", "messages_post"),
@@ -780,6 +675,47 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(error, GuardrailMessageExtractError::InvalidShape(_)));
+    }
+
+    #[test]
+    fn untyped_anthropic_response_requires_reasoning_aware_caller_for_readable_thinking() {
+        let error = extract_guardrail_messages(
+            operation("anthropic_messages", "messages_post"),
+            GuardrailMessageDirection::Response,
+            br#"{"role":"assistant","content":[{"type":"thinking","thinking":"step","signature":"opaque"},{"type":"text","text":"answer"}]}"#,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                GuardrailMessageExtractError::UnsupportedContent("visible reasoning requires typed locations")
+            ),
+            "the untyped API must reject visible thinking even when the answer is readable"
+        );
+    }
+
+    #[test]
+    fn untyped_anthropic_response_extracts_the_answer_beside_opaque_thinking() {
+        for opaque in [
+            json!({"type":"thinking","thinking":"","signature":"opaque"}),
+            json!({"type":"redacted_thinking","data":"opaque"}),
+        ] {
+            let body = serde_json::to_vec(&json!({
+                "role": "assistant", "content": [opaque, {"type":"text","text":"answer"}]
+            }))
+            .unwrap();
+            let messages = extract_guardrail_messages(
+                operation("anthropic_messages", "messages_post"),
+                GuardrailMessageDirection::Response,
+                &body,
+            )
+            .unwrap();
+            assert_eq!(
+                messages,
+                vec![json!({"role":"assistant","content":"answer"})],
+                "opaque thinking must leave the answer as the only checkable text"
+            );
+        }
     }
 
     #[test]

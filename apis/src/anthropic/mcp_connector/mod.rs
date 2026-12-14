@@ -151,13 +151,34 @@ struct StreamEnvelope {
 /// response carries `mcp_tool_use` / `mcp_tool_result` blocks for every call.
 ///
 /// A client server is matched to an operator connector by URL. Unmatched URLs
-/// are rejected unless `allow_client_servers` is set. With `stream: true`, model blocks stream as they arrive.
+/// are rejected unless `allow_client_servers` is set; they then run
+/// `outbound_chain`, which must be configured and hold a `policy` filter with
+/// no conditions and `failure_mode: closed` (checked at config load), carry the URL's host as `Host` before the chain
+/// runs, and receive only the entry's own `authorization_token`. A
+/// `broker_path` connector is matched by name instead: the
+/// `mcp_servers[].name` must equal the connector `id`, and the entry's `url`
+/// is neither matched nor dialed.
+/// With `stream: true`, model blocks stream as they arrive.
 /// Executed calls produce `mcp_tool_result` blocks and the client receives
 /// one message lifecycle with usage summed across inference rounds.
 ///
 /// `outbound_chain` (an inline chain or a top-level `filter_chains` name) runs
-/// around every MCP exchange; Praxis binds it to this filter instance and
-/// rejects a chain that buffers response bodies.
+/// around every MCP exchange; Praxis binds it to this filter instance. The
+/// transport stages and validates each destination first, except for a
+/// `broker_path` connector, whose destination the chain's `mcp` broker and
+/// `load_balancer` select. Praxis rejects a chain that buffers response
+/// bodies, and, when any connector sets `broker_path`, a chain that can
+/// neither select a destination nor answer locally. A filter with a
+/// `broker_path` connector accepts only `broker_path` connectors and keeps
+/// `allow_client_servers` off, and its calls fail when no `outbound_chain` is
+/// configured. The broker forwards an entry's `authorization_token` to every
+/// server behind it.
+///
+/// Known limitation: one request cannot use a `broker_path` connector and a
+/// server matched by no connector. A filter with a `broker_path` connector
+/// rejects such servers. To offer both, serve them on two routes: one filter
+/// with broker connectors, one with `allow_client_servers: true`. This can be
+/// revisited if the use case comes up.
 ///
 /// # YAML
 ///
@@ -262,13 +283,15 @@ impl AnthropicMcpConnectorFilter {
 
     /// Acquire the MCP callout or fail closed.
     fn callout(&self, ctx: &HttpFilterContext<'_>) -> Result<mcp_client::McpCallout, Rejection> {
-        mcp_client::McpCallout::from_context(ctx, Arc::clone(&self.outbound)).ok_or_else(|| {
-            wire::error_rejection(
-                500,
-                wire::ErrorType::Api,
-                "no sub-request client is available for MCP callouts",
-            )
-        })
+        mcp_client::McpCallout::from_context(ctx, Arc::clone(&self.outbound))
+            .map(|callout| callout.with_broker_connectors(Arc::clone(&self.config.broker_connectors)))
+            .ok_or_else(|| {
+                wire::error_rejection(
+                    500,
+                    wire::ErrorType::Api,
+                    "no sub-request client is available for MCP callouts",
+                )
+            })
     }
 
     /// Select the operator-allowed headers forwarded to connectors.
@@ -498,7 +521,7 @@ impl AnthropicMcpConnectorFilter {
             context.as_ref(),
             self.config.timeout,
             self.config.max_tools,
-            callout,
+            &callout.for_entry(entry),
         )
         .await;
         match result {
@@ -783,11 +806,13 @@ impl HttpFilter for AnthropicMcpConnectorFilter {
         "anthropic_mcp_connector"
     }
 
-    /// Opt into Core's per-instance `outbound_chain`. Every exchange stages
-    /// the connector's URL.
+    /// Opt into Core's per-instance `outbound_chain`. A `broker_path`
+    /// connector stages no destination, so a chain serving one must select it
+    /// or answer locally; Core checks that at load. Otherwise every exchange
+    /// stages the server's URL.
     fn outbound_http_requirements(&self) -> Option<praxis_filter::OutboundHttpRequirements> {
         Some(praxis_filter::OutboundHttpRequirements {
-            caller_stages_destination: true,
+            caller_stages_destination: self.config.broker_connectors.is_empty(),
             requires_streaming: true,
         })
     }

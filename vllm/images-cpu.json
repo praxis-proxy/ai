@@ -1,0 +1,73 @@
+{
+  "$comment": [
+    "Single source of truth for every model-baked vLLM CPU image published to",
+    "ghcr.io/praxis-proxy/vllm-cpu. vllm-cpu-container.yaml expands this file",
+    "into its build matrix; the consuming workflows read one entry each through",
+    "the vllm-image-spec action.",
+    "",
+    "`base_image` is the digest-pinned upstream CPU image the Containerfile",
+    "builds FROM; cargo xtask bump-pins rewrites it and the Containerfile's FROM",
+    "in lockstep with the GPU pin (same upstream vLLM release).",
+    "",
+    "These pins MUST stay single-sourced. resolve-vllm-gpu-image decides whether",
+    "a consumer can reuse the published image by comparing the image's provenance",
+    "labels against the model and revision it was asked for, so a consumer that",
+    "carried its own copy of a pin would silently rebuild from source every run",
+    "the moment the two drifted."
+  ],
+  "registry": "ghcr.io/praxis-proxy/vllm-cpu",
+  "base_image": "docker.io/vllm/vllm-openai-cpu:v0.34.0@sha256:1640fdc27ae499572f611ffd4dc55e0b07ce97608f33566d5834c98671b115d4",
+  "images": {
+    "chat": {
+      "$comment": [
+        "Default image. Qwen3-0.6B is the model the CPU Responses suite",
+        "(critical_vllm) serves, small enough for the hosted GitHub runners.",
+        "Revision pinned to c1899de289a04d12100db370d81485cdf75e47ca, the revision",
+        "the Decisions lane has always served, so the lane's behavior does not",
+        "move when upstream publishes new weights. Tool calling rides the hermes",
+        "parser like the GPU text image; the 0.6B model is weaker but passes the",
+        "critical subset. 0.4 RAM reservation: the official CPU image's worker",
+        "needs more than the ~0.32 floor, and 0.4 is what the Decisions lane",
+        "runs.",
+        "",
+        "The extra serve flags are the boot hardening the Decisions lane runs",
+        "with (#2278, #2272): on a contended hosted runner the inductor compile",
+        "outlasts any readiness window, so serve eager with a bounded KV cache",
+        "instead of compiling."
+      ],
+      "tag": "Qwen3-0.6B",
+      "model": "Qwen/Qwen3-0.6B",
+      "revision": "c1899de289a04d12100db370d81485cdf75e47ca",
+      "served_model_name": "Qwen/Qwen3-0.6B",
+      "max_model_len": "4096",
+      "gpu_memory_utilization": "0.4",
+      "tool_call_parser": "hermes",
+      "reasoning_parser": "deepseek_r1",
+      "extra_serve_args": "--enforce-eager --kv-cache-memory-bytes 1073741824 --max-num-seqs 4 --max-num-batched-tokens 512",
+      "require_api_key": false,
+      "validation": "responses",
+      "praxis_build_args": "--no-default-features --features standard,openai-all,store-sqlite",
+      "publish_latest": true
+    },
+    "embeddings": {
+      "$comment": [
+        "Embeddings companion. Served with --runner pooling and a 512-token",
+        "context, matching vllm-embeddings.yaml. Revision pinned so the nightly",
+        "qualification compares against fixed weights."
+      ],
+      "tag": "granite-embedding-125m-english",
+      "model": "ibm-granite/granite-embedding-125m-english",
+      "revision": "4ab61ffd423be45cd932b21a7c696063d82bf45f",
+      "served_model_name": "ibm-granite/granite-embedding-125m-english",
+      "max_model_len": "512",
+      "gpu_memory_utilization": "0.4",
+      "tool_call_parser": "",
+      "reasoning_parser": "",
+      "extra_serve_args": "--runner pooling",
+      "require_api_key": false,
+      "validation": "embeddings",
+      "praxis_build_args": "--locked",
+      "publish_latest": false
+    }
+  }
+}

@@ -580,6 +580,7 @@ fn mcp_mock_direct_field_schema_validated_at_startup() {
         input_schema: serde_json::json!({"type": "string"}),
         name: "bad".to_owned(),
         annotations: None,
+        result_text: None,
     };
     let config = McpMockConfig {
         tools: vec![bad_tool],
@@ -644,6 +645,47 @@ fn mcp_mock_stateless_omits_session_header() {
 
     let session_id = parse_header(&raw, "MCP-Session-Id");
     assert!(session_id.is_none(), "stateless server should not emit MCP-Session-Id");
+}
+
+#[test]
+fn mcp_mock_tool_result_text_defaults_to_the_tool_name() {
+    let config = McpMockConfig {
+        tools: vec![McpToolFixture::new("get_weather")],
+        ..McpMockConfig::default()
+    };
+    let server = start_mcp_mock_server_with_config(config);
+
+    let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_weather","arguments":{}}}"#;
+    let raw = json_post_raw(&server.endpoint(), server.path(), body, &[]);
+
+    let json: Value = serde_json::from_str(&parse_body(&raw)).unwrap();
+    assert_eq!(
+        json["result"]["content"][0]["text"], "mock result for get_weather",
+        "an unconfigured tool keeps the default content text"
+    );
+}
+
+#[test]
+fn mcp_mock_tool_result_text_returns_the_configured_marker() {
+    let marker = "MCP_MARKER_0123456789abcdef";
+    let config = McpMockConfig {
+        tools: vec![
+            McpToolFixture::new("get_weather").with_result_text(marker),
+            McpToolFixture::new("create_event"),
+        ],
+        ..McpMockConfig::default()
+    };
+    let server = start_mcp_mock_server_with_config(config);
+
+    let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_weather","arguments":{}}}"#;
+    let raw = json_post_raw(&server.endpoint(), server.path(), body, &[]);
+
+    let json: Value = serde_json::from_str(&parse_body(&raw)).unwrap();
+    assert_eq!(
+        json["result"]["content"][0]["text"], marker,
+        "the configured marker must be the returned content text"
+    );
+    assert_eq!(json["result"]["isError"], false, "a configured marker still succeeds");
 }
 
 #[test]

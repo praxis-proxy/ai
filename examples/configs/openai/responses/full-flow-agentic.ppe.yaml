@@ -1,0 +1,9 @@
+# Policy for full-flow-agentic.yaml: routes match the broker's tool names.
+# A tool no route names is admitted, so deny each tool callers must not run.
+routes:
+  - tool: get_weather
+    authorization:
+      pre_invocation: ["allow"]
+  - tool: delete_forecast
+    authorization:
+      pre_invocation: ["deny"]

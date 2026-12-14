@@ -21,7 +21,7 @@ const MAX_CONNECTOR_URL_LEN: usize = 2048;
 /// exchanges stage no destination and the `outbound_chain` selects one. The
 /// reserved `.invalid` name keeps it unresolvable. Goes away with `server_url`
 /// (#2191 Phase 6).
-#[cfg(feature = "openai-mcp-tools")]
+#[cfg(any(feature = "openai-mcp-tools", feature = "anthropic-mcp-connector"))]
 const BROKER_LABEL_HOST: &str = "mcp-broker.invalid";
 
 // -----------------------------------------------------------------------------
@@ -30,11 +30,6 @@ const BROKER_LABEL_HOST: &str = "mcp-broker.invalid";
 
 /// Configuration for a named MCP connector, dialed at its `server_url` or
 /// served by the `mcp` broker at its `broker_path`.
-#[cfg(any(feature = "openai-mcp-tools", test))]
-#[cfg_attr(
-    not(feature = "openai-mcp-tools"),
-    expect(dead_code, reason = "tests parse it; only openai_mcp_connector reads every field")
-)]
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ConnectorConfig {
@@ -47,7 +42,10 @@ pub(crate) struct ConnectorConfig {
     /// Path of the `mcp` broker in the filter's `outbound_chain` that serves
     /// this connector, in place of `server_url`; the broker selects the MCP
     /// server. When one connector sets it, every connector must, and the
-    /// filter must set `require_connector: true`.
+    /// filter must reject client-selected servers: `require_connector: true`
+    /// for `openai_mcp_connector`, `allow_client_servers: false` (the default)
+    /// for `anthropic_mcp_connector`, which then selects the connector by
+    /// `mcp_servers[].name`.
     #[serde(default)]
     pub broker_path: Option<String>,
     /// Operator policy for tools from this connector. Defaults to `deny` and is
@@ -57,68 +55,6 @@ pub(crate) struct ConnectorConfig {
     /// enforce write restrictions at the service or with scoped credentials.
     #[serde(default)]
     pub tool_policy: ConnectorToolPolicyConfig,
-}
-
-/// Configuration for a named MCP connector dialed at its `server_url`.
-#[cfg(any(feature = "anthropic-mcp-connector", test))]
-#[cfg_attr(
-    not(feature = "anthropic-mcp-connector"),
-    expect(dead_code, reason = "tests parse it; only anthropic_mcp_connector reads every field")
-)]
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct UrlConnectorConfig {
-    /// Connector identifier referenced in requests.
-    pub id: String,
-    /// MCP server URL for this connector.
-    pub server_url: String,
-    /// Operator policy for tools from this connector. Defaults to `deny` and is
-    /// enforced in protected mode: `allow_all` admits every tool, while
-    /// `read_only` admits only tools the service affirmatively classifies as
-    /// read-only. This classification does not itself prevent side effects;
-    /// enforce write restrictions at the service or with scoped credentials.
-    #[serde(default)]
-    pub tool_policy: ConnectorToolPolicyConfig,
-}
-
-/// The identity and target fields every connector config type validates.
-pub(crate) trait ConnectorTarget {
-    /// Connector identifier.
-    fn id(&self) -> &str;
-    /// Configured server URL, empty when unset.
-    fn server_url(&self) -> &str;
-    /// Configured broker path, if the type supports one.
-    fn broker_path(&self) -> Option<&str>;
-}
-
-#[cfg(any(feature = "openai-mcp-tools", test))]
-impl ConnectorTarget for ConnectorConfig {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn server_url(&self) -> &str {
-        &self.server_url
-    }
-
-    fn broker_path(&self) -> Option<&str> {
-        self.broker_path.as_deref()
-    }
-}
-
-#[cfg(any(feature = "anthropic-mcp-connector", test))]
-impl ConnectorTarget for UrlConnectorConfig {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn server_url(&self) -> &str {
-        &self.server_url
-    }
-
-    fn broker_path(&self) -> Option<&str> {
-        None
-    }
 }
 
 /// Operator policy for tools supplied by one connector. Defaults to `deny`.
@@ -178,7 +114,7 @@ impl ToolAdmissionConfig {
     }
 }
 
-#[cfg(feature = "openai-mcp-tools")]
+#[cfg(any(feature = "openai-mcp-tools", feature = "anthropic-mcp-connector"))]
 impl ConnectorConfig {
     /// The URL that identifies this connector's target: its `server_url`, or
     /// for a broker connector an internal label whose path is `broker_path`.
@@ -191,7 +127,7 @@ impl ConnectorConfig {
 }
 
 /// Validate connector configuration entries.
-pub(crate) fn validate_connectors<C: ConnectorTarget>(filter: &str, connectors: &[C]) -> Result<(), FilterError> {
+pub(crate) fn validate_connectors(filter: &str, connectors: &[ConnectorConfig]) -> Result<(), FilterError> {
     if connectors.len() > MAX_CONNECTORS {
         return Err(format!(
             "{filter}: too many connectors: {} exceeds limit of {MAX_CONNECTORS}",
@@ -202,24 +138,60 @@ pub(crate) fn validate_connectors<C: ConnectorTarget>(filter: &str, connectors: 
     let mut seen_ids = HashSet::new();
     for connector in connectors {
         validate_single_connector(filter, connector)?;
-        if !seen_ids.insert(connector.id()) {
-            return Err(format!("{filter}: duplicate connector id \"{}\"", connector.id()).into());
+        if !seen_ids.insert(connector.id.as_str()) {
+            return Err(format!("{filter}: duplicate connector id \"{}\"", connector.id).into());
         }
     }
     Ok(())
 }
 
 /// Validate a single connector's ID and its URL or broker path.
-fn validate_single_connector(filter: &str, connector: &impl ConnectorTarget) -> Result<(), FilterError> {
-    let id = connector.id();
+fn validate_single_connector(filter: &str, connector: &ConnectorConfig) -> Result<(), FilterError> {
+    let id = connector.id.as_str();
     validate_connector_id(filter, id)?;
-    match connector.broker_path() {
-        Some(_) if !connector.server_url().is_empty() => {
+    match connector.broker_path.as_deref() {
+        Some(_) if !connector.server_url.is_empty() => {
             Err(format!("{filter}: connector \"{id}\" sets both server_url and broker_path; set one").into())
         },
         Some(path) => validate_broker_path(filter, path, id),
-        None => validate_connector_server_url(filter, connector.server_url(), id),
+        None => validate_connector_server_url(filter, &connector.server_url, id),
     }
+}
+
+/// Keep URL-dialed exchanges out of a chain that holds the `mcp` broker.
+///
+/// A `broker_path` connector needs an `outbound_chain` holding the broker, and
+/// every MCP exchange of the filter instance runs through that chain. A
+/// URL-dialed exchange there could reach the broker, which would answer it or
+/// add broker session headers to it. So an instance with a `broker_path`
+/// connector accepts only `broker_path` connectors and must reject
+/// client-selected servers; `client_servers_rule` names the setting that does
+/// so in the calling filter.
+pub(crate) fn validate_broker_dial_mode(
+    filter: &str,
+    connectors: &[ConnectorConfig],
+    accepts_client_servers: bool,
+    client_servers_rule: &str,
+) -> Result<(), FilterError> {
+    if connectors.iter().all(|connector| connector.broker_path.is_none()) {
+        return Ok(());
+    }
+    if let Some(url_connector) = connectors.iter().find(|connector| connector.broker_path.is_none()) {
+        return Err(format!(
+            "{filter}: connector \"{}\" sets server_url while another connector sets broker_path; \
+             set broker_path on every connector or on none",
+            url_connector.id
+        )
+        .into());
+    }
+    if accepts_client_servers {
+        return Err(format!(
+            "{filter}: broker_path connectors require {client_servers_rule}, so client-selected servers never \
+             run through the broker's outbound_chain"
+        )
+        .into());
+    }
+    Ok(())
 }
 
 /// Validate a broker path: an absolute path with no query or fragment that
@@ -299,7 +271,7 @@ mod tests {
         serde_yaml::from_str(yaml).unwrap()
     }
 
-    #[cfg(feature = "openai-mcp-tools")]
+    #[cfg(any(feature = "openai-mcp-tools", feature = "anthropic-mcp-connector"))]
     #[test]
     fn broker_path_connector_gets_an_unresolvable_label_url() {
         let parsed = connectors("[{id: tools, broker_path: /mcp}]");
@@ -309,15 +281,23 @@ mod tests {
     }
 
     #[test]
-    fn url_connectors_require_server_url_and_reject_broker_path() {
-        let broker = serde_yaml::from_str::<Vec<UrlConnectorConfig>>("[{id: tools, broker_path: /mcp}]")
+    fn broker_connectors_reject_url_connectors_and_client_servers() {
+        let mixed =
+            connectors("[{id: tools, broker_path: /mcp}, {id: web, server_url: 'https://mcp.example.com/mcp'}]");
+        let error = validate_broker_dial_mode("f", &mixed, false, "rule")
             .unwrap_err()
             .to_string();
-        assert!(broker.contains("broker_path"), "{broker}");
-        let missing = serde_yaml::from_str::<Vec<UrlConnectorConfig>>("[{id: tools}]")
+        assert!(error.contains("connector \"web\" sets server_url"), "{error}");
+
+        let brokered = connectors("[{id: tools, broker_path: /mcp}]");
+        let error = validate_broker_dial_mode("f", &brokered, true, "the rule")
             .unwrap_err()
             .to_string();
-        assert!(missing.contains("server_url"), "{missing}");
+        assert!(error.contains("require the rule"), "{error}");
+        validate_broker_dial_mode("f", &brokered, false, "rule").unwrap();
+
+        let urls = connectors("[{id: web, server_url: 'https://mcp.example.com/mcp'}]");
+        validate_broker_dial_mode("f", &urls, true, "rule").unwrap();
     }
 
     #[test]

@@ -98,8 +98,9 @@ with its reason. A new path the plugin cannot attribute is reported as
 
 The native suite, translation suite, supporting checks, credentialed tools,
 simulator, and optional Claude/Codex acceptance are separate entries. Optional
-acceptance records each scenario's step outcomes and available client logs;
-Anthropic SDK scenarios also include selected/deselected pytest cases and
+acceptance records each scenario's step outcome and available client logs.
+Codex and Claude Code scenarios add per-assertion outcomes with client and
+backend provenance under each case's `capabilities`; Anthropic SDK scenarios also include selected/deselected pytest cases and
 reasons. The report qualifies selected text and tool behavior over native and
 translated HTTP/SSE paths, not the complete OpenAI API. Streamed Conversation
 append is tracked by [#410](https://github.com/praxis-proxy/ai/issues/410);

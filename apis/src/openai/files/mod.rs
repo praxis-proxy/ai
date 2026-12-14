@@ -48,7 +48,8 @@ pub use openapi::implementation_openapi_json;
 pub use praxis_ai_store::{CatalogError, FileCatalog};
 #[cfg(feature = "openai-files")]
 pub use service::{
-    DefaultFileService, FileDownload, FileService, FileServiceConfigError, FileServiceError, FileUploadSession,
+    DefaultFileService, FileDownload, FileService, FileServiceConfigError, FileServiceError, FileServiceLimits,
+    FileUploadSession,
 };
 #[cfg(feature = "openai-files-s3")]
 pub use store::S3FileStore;

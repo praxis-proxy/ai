@@ -17,6 +17,11 @@ use praxis_filter::{FilterPipeline, FilterRegistry};
 use praxis_protocol::ListenerPipelines;
 use praxis_tls::ClientCertMode;
 
+#[cfg(feature = "complexity-policy")]
+mod complexity_policy;
+#[cfg(feature = "complexity-policy")]
+pub use complexity_policy::validate_complexity_policy_pipeline;
+
 // -----------------------------------------------------------------------------
 // Pipeline Resolution
 // -----------------------------------------------------------------------------
@@ -222,6 +227,8 @@ fn build_listener_pipelines(
         let request_body_limit = agentic_request_body_cap(config.body_limits.max_request_bytes, budget_policy);
         #[cfg(not(feature = "openai-responses"))]
         let request_body_limit = config.body_limits.max_request_bytes;
+        #[cfg(any(feature = "openai-mcp-tools", feature = "anthropic-mcp-connector-filter"))]
+        crate::mcp_request_named::validate_request_named_mcp_servers(&entries, &chains, &listener.name)?;
         #[cfg(feature = "token-rate-limit-filter")]
         validate_shared_token_quota_pipeline(&entries, &chains, &listener.name)?;
         #[cfg(feature = "llmd-ext-proc")]
@@ -236,6 +243,8 @@ fn build_listener_pipelines(
             &listener.name,
         )?;
         validate_token_count_auto_pipeline(&entries, &listener.name)?;
+        #[cfg(feature = "complexity-policy")]
+        validate_complexity_policy_pipeline(&entries, &chains, &listener.name)?;
         let mut pipeline = FilterPipeline::build_with_chains(
             &mut entries,
             &registry,
@@ -288,6 +297,7 @@ fn validate_endpoint_picker_runtime(
     let is_endpoint_picker =
         |entry: &FilterEntry| entry.filter_type == "ext_proc" && config_bool(entry, "endpoint_picker_protocol");
     let enabled = entries.iter().any(&is_endpoint_picker)
+        || direct_irr_step_contains(entries, &is_endpoint_picker)?
         || branch_contains(entries, chains, &mut HashSet::new(), &is_endpoint_picker);
     if enabled {
         return Err(format!(
@@ -304,10 +314,18 @@ fn validate_endpoint_picker_runtime(
 /// Response-body hooks run in reverse declaration order, so a filter listed
 /// after `ext_proc` handles each chunk first. EPP accounts for the bytes the
 /// worker sent; one that can rewrite them, such as a protocol translator, must
-/// be listed before `ext_proc`. Branch filters never run body hooks, so only
-/// top-level entries matter. Each later entry is built the way the listener
-/// builds it, so filters that bind an outbound chain are checked too.
+/// be listed before `ext_proc`. This ordering applies to the top-level
+/// listener pipeline; branch filters never run body hooks. EPP response
+/// conditions, however, are also invalid in direct IRR step pipelines because
+/// both their response-header and response-body hooks run there.
+///
+/// Each later top-level entry is built the way the listener builds it, so
+/// filters that bind an outbound chain are checked too.
 #[cfg(feature = "llmd-ext-proc")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "validates ordering against the same dependencies used by listener construction"
+)]
 fn validate_endpoint_picker_response_order(
     entries: &[FilterEntry],
     registry: &FilterRegistry,
@@ -316,9 +334,12 @@ fn validate_endpoint_picker_response_order(
     clusters: &[praxis_core::config::Cluster],
     listener_name: &str,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let Some(picker) = entries
+    validate_endpoint_picker_response_conditions(entries, listener_name)?;
+
+    let Some((picker, _)) = entries
         .iter()
-        .position(|entry| entry.filter_type == "ext_proc" && config_bool(entry, "endpoint_picker_protocol"))
+        .enumerate()
+        .find(|(_, entry)| entry.filter_type == "ext_proc" && config_bool(entry, "endpoint_picker_protocol"))
     else {
         return Ok(());
     };
@@ -366,6 +387,65 @@ fn validate_token_count_auto_pipeline(
     Ok(())
 }
 
+/// Reject conditional EPP filters in the listener and in direct IRR steps.
+///
+/// Core builds every IRR step as a nested pipeline, so its EPP response hooks
+/// have the same header-before-body lifecycle invariant. Core rejects nested
+/// IRRs and branch chains in a step, so this needs to inspect only the direct
+/// `steps[].filters` entries.
+#[cfg(feature = "llmd-ext-proc")]
+fn validate_endpoint_picker_response_conditions(
+    entries: &[FilterEntry],
+    listener_name: &str,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let conditional_epp = |entry: &FilterEntry| {
+        entry.filter_type == "ext_proc"
+            && config_bool(entry, "endpoint_picker_protocol")
+            && !entry.response_conditions.is_empty()
+    };
+    if entries.iter().any(&conditional_epp) || direct_irr_step_contains(entries, &conditional_epp)? {
+        return Err(format!(
+            "listener '{listener_name}': ext_proc with endpoint_picker_protocol requires empty response_conditions"
+        )
+        .into());
+    }
+
+    Ok(())
+}
+
+/// Whether a direct IRR step contains an entry accepted by `matches`.
+///
+/// Core rejects an IRR nested in a step, so its direct step filters are the
+/// only nested pipelines that this listener-level validation must inspect.
+#[cfg(feature = "llmd-ext-proc")]
+fn direct_irr_step_contains(
+    entries: &[FilterEntry],
+    matches: &impl Fn(&FilterEntry) -> bool,
+) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+    for entry in entries {
+        if entry.filter_type != "iterative_request_router" {
+            continue;
+        }
+        let Some(steps) = entry.config.get("steps").and_then(serde_yaml::Value::as_sequence) else {
+            continue;
+        };
+        for step in steps {
+            let Some(filters) = step.get("filters").and_then(serde_yaml::Value::as_sequence) else {
+                continue;
+            };
+            let step_entries: Vec<FilterEntry> = filters
+                .iter()
+                .cloned()
+                .map(serde_yaml::from_value)
+                .collect::<Result<_, _>>()?;
+            if step_entries.iter().any(matches) {
+                return Ok(true);
+            }
+        }
+    }
+
+    Ok(false)
+}
 /// Check a reloaded configuration against the runtime the process started with.
 ///
 /// `runtime.work_stealing` is read once at startup. A reload that sets it keeps
@@ -1103,6 +1183,125 @@ filter_chains:
 
     #[cfg(feature = "llmd-ext-proc")]
     #[test]
+    fn resolve_pipelines_enforces_endpoint_picker_response_conditions() {
+        let config = |response_conditions: &str| {
+            Config::from_yaml(&format!(
+                r#"
+listeners:
+  - name: inference
+    address: "127.0.0.1:8080"
+    filter_chains: [main]
+filter_chains:
+  - name: main
+    filters:
+      - filter: ext_proc
+        target: "http://127.0.0.1:50051"
+        endpoint_picker_protocol: true
+{response_conditions}        processing_mode:
+          request_body_mode: full_duplex_streamed
+          response_header_mode: send
+          response_body_mode: full_duplex_streamed
+"#
+            ))
+            .expect("endpoint picker config should parse")
+        };
+        let client = test_client();
+        let registry = crate::build_full_registry(&client);
+        let conditional = config("        response_conditions:\n          - when:\n              status: [200]\n");
+        let error = resolve_pipelines(
+            &conditional,
+            &registry,
+            &empty_health_registry(),
+            &empty_kv_stores(),
+            &empty_inflight_registry(),
+            &client,
+        )
+        .err()
+        .expect("conditional endpoint picker must fail listener construction");
+        assert!(
+            error
+                .to_string()
+                .contains("ext_proc with endpoint_picker_protocol requires empty response_conditions"),
+            "unexpected error: {error}"
+        );
+
+        let unconditional = config("");
+        resolve_pipelines(
+            &unconditional,
+            &registry,
+            &empty_health_registry(),
+            &empty_kv_stores(),
+            &empty_inflight_registry(),
+            &client,
+        )
+        .expect("unconditional endpoint picker should build successfully");
+    }
+
+    #[cfg(feature = "llmd-ext-proc")]
+    #[test]
+    fn resolve_pipelines_enforces_endpoint_picker_response_conditions_in_irr_step() {
+        let config = |response_conditions: &str| {
+            Config::from_yaml(&format!(
+                r#"
+listeners:
+  - name: inference
+    address: "127.0.0.1:8080"
+    filter_chains: [main]
+filter_chains:
+  - name: main
+    filters:
+      - filter: iterative_request_router
+        initial_step: call-worker
+        steps:
+          - name: call-worker
+            filters:
+              - filter: ext_proc
+                target: "http://127.0.0.1:50051"
+                endpoint_picker_protocol: true
+{response_conditions}                processing_mode:
+                  request_body_mode: full_duplex_streamed
+                  response_header_mode: send
+                  response_body_mode: full_duplex_streamed
+"#
+            ))
+            .expect("IRR endpoint picker config should parse")
+        };
+        let client = test_client();
+        let registry = crate::build_full_registry(&client);
+        let conditional = config(
+            "                response_conditions:\n                  - when:\n                      status: [200]\n",
+        );
+        let error = resolve_pipelines(
+            &conditional,
+            &registry,
+            &empty_health_registry(),
+            &empty_kv_stores(),
+            &empty_inflight_registry(),
+            &client,
+        )
+        .err()
+        .expect("conditional endpoint picker in an IRR step must fail listener construction");
+        assert!(
+            error
+                .to_string()
+                .contains("ext_proc with endpoint_picker_protocol requires empty response_conditions"),
+            "unexpected error: {error}"
+        );
+
+        let unconditional = config("");
+        resolve_pipelines(
+            &unconditional,
+            &registry,
+            &empty_health_registry(),
+            &empty_kv_stores(),
+            &empty_inflight_registry(),
+            &client,
+        )
+        .expect("unconditional endpoint picker in an IRR step should build successfully");
+    }
+
+    #[cfg(feature = "llmd-ext-proc")]
+    #[test]
     fn endpoint_picker_rejects_a_response_rewriter_listed_after_it() {
         let picker = r#"
 - filter: ext_proc
@@ -1146,6 +1345,56 @@ filter_chains:
                     "unexpected error: {error}"
                 );
             }
+        }
+    }
+
+    #[cfg(feature = "llmd-ext-proc")]
+    #[test]
+    fn endpoint_picker_rejects_response_conditions() {
+        let picker = r#"
+- filter: ext_proc
+  target: "http://127.0.0.1:50051"
+  endpoint_picker_protocol: true
+  processing_mode:
+    request_body_mode: full_duplex_streamed
+    response_header_mode: send
+    response_body_mode: full_duplex_streamed
+"#;
+        let cases = [
+            (
+                "header condition on the first EPP",
+                format!(
+                    "{picker}\n  response_conditions:\n    - when:\n        headers:\n          content-type: text/event-stream\n"
+                ),
+            ),
+            (
+                "status condition on the first EPP",
+                format!("{picker}\n  response_conditions:\n    - when:\n        status: [200]\n"),
+            ),
+            (
+                "condition on a later EPP",
+                format!("{picker}{picker}\n  response_conditions:\n    - unless:\n        status: [500]\n"),
+            ),
+        ];
+        let client = test_client();
+        let registry = crate::build_full_registry(&client);
+        for (case, yaml) in cases {
+            let entries: Vec<FilterEntry> = serde_yaml::from_str(&yaml).expect("entries should parse");
+            let error = validate_endpoint_picker_response_order(
+                &entries,
+                &registry,
+                &HashMap::new(),
+                &InsecureOptions::default(),
+                &[],
+                "inference",
+            )
+            .expect_err("endpoint picker response conditions must be rejected");
+            assert!(
+                error
+                    .to_string()
+                    .contains("ext_proc with endpoint_picker_protocol requires empty response_conditions"),
+                "unexpected error for {case}: {error}"
+            );
         }
     }
 

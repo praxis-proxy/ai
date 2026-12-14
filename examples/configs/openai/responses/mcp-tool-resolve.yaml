@@ -110,12 +110,21 @@ filter_chains:
           - name: inference
             filters:
               - filter: openai_mcp_connector
+                # Accept MCP tools that name their own `server_url`.
+                require_connector: false
                 discovery_timeout_ms: 5000
                 connectors:
                   - id: corp_drive
                     server_url: https://drive-mcp.internal:8443/mcp
                   - id: internal_search
                     server_url: https://search-mcp.internal:8443/mcp
+                # Request-named servers run this chain; it must hold `policy`.
+                outbound_chain:
+                  name: mcp-egress
+                  filters:
+                    - filter: policy
+                      config_path: examples/configs/openai/responses/mcp-egress.ppe.yaml
+                      body_access: read_only
 
               - filter: openai_responses_proxy
                 name: inference

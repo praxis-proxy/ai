@@ -33,6 +33,7 @@ WORKFLOWS = (
     ("openresponses-conformance.yaml", "OpenResponses conformance", "Responses translation against CPU vLLM"),
     ("container.yaml", "Container", "Container build and runtime smoke tests"),
     ("vllm-gpu-container.yaml", "vLLM GPU images", "Model image builds and smoke tests"),
+    ("vllm-cpu-container.yaml", "vLLM CPU images", "Model image builds with live Responses and embeddings validation before publishing"),
     ("fips.yaml", "FIPS", "UBI image checks, FIPS host proof, Responses and Conversations mTLS coverage"),
     ("coverage.yaml", "Coverage", "Instrumented Rust tests"),
     ("msrv.yaml", "MSRV", "Minimum supported Rust compilation"),
@@ -41,6 +42,7 @@ WORKFLOWS = (
     ("documentation.yaml", "Documentation", "Rustdoc checks"),
     ("unicode-safety.yaml", "Unicode safety", "Hidden Unicode checks"),
     ("nightly.yaml", "Nightly", "Scheduled lint, documentation, tests, and audit"),
+    ("claude-code-latest.yaml", "Claude Code Latest Stable", "Weekly CPU Messages -> Chat Completions run against npm latest within the pinned major series; translated route only"),
 )
 FAILURES = {"failure", "cancelled", "timed_out", "action_required", "startup_failure", "stale"}
 # pull_request runs may check out a synthetic merge rather than head_sha.

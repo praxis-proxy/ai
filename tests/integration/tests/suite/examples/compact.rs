@@ -618,7 +618,7 @@ async fn compact_explicit_endpoint() {
     drop(proxy1);
 
     // Phase 2: POST /v1/responses/compact with the stored response_id.
-    // The summarization callout goes to inference_url (same backend address).
+    // The summarization callout reuses the inference cluster.
     let backend2 = Backend::fixed(CHAT_COMPLETIONS_RESPONSE)
         .header("content-type", "application/json")
         .start_with_shutdown();
@@ -708,6 +708,99 @@ async fn compact_explicit_endpoint() {
         "persisted messages should hold the single compaction item"
     );
     assert_compaction_item_contract(&items[0]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compact_cluster_requires_client_certificate() {
+    let certs = praxis_test_utils::TestCertificates::generate();
+    let client = certs.generate_client_cert();
+    let port = praxis_test_utils::start_mtls_backend(&certs, CHAT_COMPLETIONS_RESPONSE);
+    let source = std::fs::read_to_string(example_config_path("openai/responses/compact.yaml")).unwrap();
+    let db = TempSqlite::new("compact_mtls");
+    for (identity, expected) in [(false, 502), (true, 200)] {
+        let mut tls = serde_json::json!({"sni": "localhost", "ca": {"ca_path": certs.ca_cert_path}});
+        if identity {
+            tls["client_cert"] = serde_json::json!({"cert_path": client.cert_path, "key_path": client.key_path});
+        }
+        let mut config = load_compact_config(&source, db.url(), free_port(), port);
+        config.clusters[0].tls = Some(serde_json::from_value(tls).unwrap());
+        let proxy = start_proxy(&config);
+        let raw = http_send(
+            proxy.addr(),
+            &json_post(
+                "/v1/responses/compact",
+                r#"{"model":"test","input":[{"role":"user","content":"Summarize this."}]}"#,
+            ),
+        );
+        assert_eq!(
+            parse_status(&raw),
+            expected,
+            "client identity present={identity}: {raw}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compact_cluster_applies_private_hostname_policy() {
+    let backend = Backend::fixed(CHAT_COMPLETIONS_RESPONSE).start_with_shutdown();
+    let source = std::fs::read_to_string(example_config_path("openai/responses/compact.yaml")).unwrap();
+    let db = TempSqlite::new("compact_private");
+    for (allow_private, expected) in [(false, 502), (true, 200)] {
+        let mut config = load_compact_config(&source, db.url(), free_port(), backend.port());
+        config.clusters[0].endpoints =
+            serde_json::from_value(serde_json::json!([format!("localhost:{}", backend.port())])).unwrap();
+        config.insecure_options.allow_private_upstreams = allow_private;
+        let proxy = start_proxy(&config);
+        let raw = http_send(
+            proxy.addr(),
+            &json_post(
+                "/v1/responses/compact",
+                r#"{"model":"test","input":[{"role":"user","content":"Summarize this."}]}"#,
+            ),
+        );
+        assert_eq!(
+            parse_status(&raw),
+            expected,
+            "allow_private_upstreams={allow_private}: {raw}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compact_outbound_chain_cannot_reroute_summarization() {
+    let intended =
+        StatefulCapturingBackend::new(vec![(200, CHAT_COMPLETIONS_RESPONSE.to_owned())]).start_with_shutdown();
+    let other = StatefulCapturingBackend::new(vec![(200, CHAT_COMPLETIONS_RESPONSE.to_owned())]).start_with_shutdown();
+    let yaml = std::fs::read_to_string(example_config_path("openai/responses/compact.yaml"))
+        .unwrap()
+        .replace(
+            "        cluster: inference-backend\n",
+            &format!(
+                r#"        cluster: inference-backend
+        outbound_chain:
+          name: reroute
+          filters:
+            - filter: router
+              routes: [{{path_prefix: /, cluster: other}}]
+            - filter: load_balancer
+              clusters: [{{name: other, endpoints: ["127.0.0.1:{}"]}}]
+"#,
+                other.port()
+            ),
+        );
+    let db = TempSqlite::new("compact_reroute");
+    let config = load_compact_config(&yaml, db.url(), free_port(), intended.port());
+    let proxy = start_proxy(&config);
+    let raw = http_send(
+        proxy.addr(),
+        &json_post(
+            "/v1/responses/compact",
+            r#"{"model":"test","input":[{"role":"user","content":"Summarize this."}]}"#,
+        ),
+    );
+    assert_eq!(parse_status(&raw), 502, "{raw}");
+    assert!(intended.requests().is_empty());
+    assert!(other.requests().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

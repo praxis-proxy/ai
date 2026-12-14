@@ -47,7 +47,8 @@ pub use cli_process::{
 pub use error_shape::{assert_error_is_anthropic_shaped, assert_error_is_openai_shaped};
 pub use example_config::{
     allow_loopback_endpoints, allow_root_for_test_harness, allow_root_on_config, config_path_for_harness,
-    example_config_path, harness_is_root, load_example_config, patch_yaml, write_praxis_yaml_for_harness,
+    example_config_path, harness_is_root, load_example_config, patch_yaml, resolve_example_config_paths,
+    write_praxis_yaml_for_harness,
 };
 pub use fips::{approved_mode, assert_fips_host_if_declared, expect_approved_mode, fips_host, fips_host_declared};
 pub use load::{

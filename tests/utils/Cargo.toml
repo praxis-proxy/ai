@@ -8,6 +8,7 @@ readme = "../../README.md"
 publish = false
 
 [features]
+complexity-policy = ["praxis-ai-proxy/complexity-policy"]
 # Feature passthroughs mirroring praxis-ai-proxy (see its Cargo.toml). The
 # default is `full`; experimental filter suites require explicit opt-in.
 default = ["full"]
@@ -37,6 +38,7 @@ llmd-ext-proc = [
     "dep:praxis-ai-llmd-ext-proc",
     "dep:tokio-stream",
     "dep:tonic",
+    "dep:prost-wkt-types",
 ]
 vertex-anthropic-filter = ["praxis-ai-proxy/vertex-anthropic-filter"]
 anthropic-mcp-connector-filter = ["praxis-ai-proxy/anthropic-mcp-connector-filter"]
@@ -76,7 +78,7 @@ thiserror = { workspace = true }
 async-trait = { workspace = true }
 bytes = { workspace = true }
 pingora-core = { workspace = true }
-prost-wkt-types = { workspace = true, features = ["vendored-protox"] }
+prost-wkt-types = { workspace = true, features = ["vendored-protox"], optional = true }
 tokio = { workspace = true, features = ["rt", "net", "io-util", "time", "sync", "process"] }
 tokio-stream = { workspace = true, optional = true }
 tonic = { workspace = true, optional = true }

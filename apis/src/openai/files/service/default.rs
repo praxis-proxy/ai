@@ -28,12 +28,10 @@ pub enum FileServiceConfigError {
     UploadDeadlineOutOfRange,
 }
 
-/// Default implementation of the Files service.
-pub struct DefaultFileService {
-    /// Metadata catalog.
-    catalog: Arc<dyn FileCatalog>,
-    /// Byte store.
-    store: Arc<dyn FileStore>,
+/// Per-upload limits of [`DefaultFileService`], validated once at construction
+/// so that building a service from them cannot fail.
+#[derive(Debug, Clone, Copy)]
+pub struct FileServiceLimits {
     /// Time allowed for reservation, streaming, publication, and normal completion.
     upload_timeout: Duration,
     /// Time allowed for catalog completion recovery or failed upload cleanup.
@@ -44,8 +42,8 @@ pub struct DefaultFileService {
     max_file_bytes: u64,
 }
 
-impl DefaultFileService {
-    /// Create a service with a catalog, a byte store, and per-upload limits.
+impl FileServiceLimits {
+    /// Validate the limits.
     ///
     /// `upload_timeout` covers reservation through normal catalog completion.
     /// `reconciliation_timeout` extends that deadline for retrying a timed-out
@@ -59,8 +57,6 @@ impl DefaultFileService {
     /// Returns [`FileServiceConfigError`] if `upload_timeout` is zero or the
     /// combined timeouts cannot be added to the current monotonic clock reading.
     pub fn new(
-        catalog: Arc<dyn FileCatalog>,
-        store: Arc<dyn FileStore>,
         upload_timeout: Duration,
         reconciliation_timeout: Duration,
         max_file_bytes: u64,
@@ -73,19 +69,34 @@ impl DefaultFileService {
             .filter(|&duration| Instant::now().checked_add(duration).is_some())
             .ok_or(FileServiceConfigError::UploadDeadlineOutOfRange)?;
         Ok(Self {
-            catalog,
-            store,
             upload_timeout,
             reconciliation_timeout,
             max_upload_duration,
             max_file_bytes,
         })
     }
+}
+
+/// Default implementation of the Files service.
+pub struct DefaultFileService {
+    /// Metadata catalog.
+    catalog: Arc<dyn FileCatalog>,
+    /// Byte store.
+    store: Arc<dyn FileStore>,
+    /// Per-upload limits.
+    limits: FileServiceLimits,
+}
+
+impl DefaultFileService {
+    /// Create a service with a catalog, a byte store, and validated per-upload limits.
+    pub fn new(catalog: Arc<dyn FileCatalog>, store: Arc<dyn FileStore>, limits: FileServiceLimits) -> Self {
+        Self { catalog, store, limits }
+    }
 
     /// Maximum active upload duration, including reconciliation.
     /// The reaper's abandonment threshold must exceed this by a safety margin.
     pub const fn max_upload_duration(&self) -> Duration {
-        self.max_upload_duration
+        self.limits.max_upload_duration
     }
 }
 
@@ -157,11 +168,14 @@ mod tests {
     use praxis_ai_store_backends::{PgTlsConfig, PostgresFileCatalog};
     use sqlx::{AssertSqlSafe, PgPool};
 
-    use super::DefaultFileService;
+    use super::{DefaultFileService, FileServiceLimits};
     use crate::openai::files::{
         FileInfo, FileList, FileListOrder, FilePurpose, FileService as _, FileServiceError, FileStore as _,
         FileUploadMetadata, UploadPurpose, store::object_store_adapter::ObjectStoreFileStore,
     };
+
+    /// Distinguish fixtures created in the same clock tick.
+    static NEXT_TABLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
     /// Per-tenant quota, far above anything the tests store.
     const LIMIT: u64 = 1_000_000;
@@ -191,22 +205,27 @@ mod tests {
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos();
-            let table = format!("files_svc_{nanos}");
+            let sequence = NEXT_TABLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let pid = std::process::id();
+            let table = format!("files_svc_{pid:x}_{nanos:x}_{sequence:x}");
             let tls = PgTlsConfig {
                 ssl_mode: Some(SslMode::Disable),
                 ..PgTlsConfig::default()
             };
-            let catalog = Arc::new(PostgresFileCatalog::new(&url, &table, &tls, None, LIMIT).await.unwrap());
+            let catalog = Arc::new(
+                PostgresFileCatalog::new(&url, &table, &tls, None, LIMIT, "s3:b/")
+                    .await
+                    .unwrap(),
+            );
             let pool = PgPool::connect(&url).await.unwrap();
             let store = Arc::new(ObjectStoreFileStore::new(InMemory::new()));
+            let limits =
+                FileServiceLimits::new(Duration::from_mins(15), Duration::from_secs(10), max_file_bytes).unwrap();
             let service = DefaultFileService::new(
                 Arc::<PostgresFileCatalog>::clone(&catalog),
                 Arc::<ObjectStoreFileStore>::clone(&store),
-                Duration::from_mins(15),
-                Duration::from_secs(10),
-                max_file_bytes,
-            )
-            .unwrap();
+                limits,
+            );
             Self {
                 catalog,
                 service,
