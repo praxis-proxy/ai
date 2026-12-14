@@ -574,14 +574,12 @@ jobs:
           # https://github.com/triton-lang/triton-cpu/pull/350 ships in this
           # image.
           env-args: -e PYTHONFAULTHANDLER=1 -e TRITON_INTERPRET=1
-          # Eager mode and a bounded KV cache keep cold CPU startup from
-          # outlasting the engine core's shared-memory broadcast window (#2278).
-          # No --revision: the baked image already serves
+          # Eager boot and the bounded KV cache come from the manifest's
+          # extra_serve_args (see images-cpu.json) so the lane cannot drift
+          # from what the publisher serves; --dtype float32 stays
+          # Decisions-only. No --revision: the baked image already serves
           # c1899de289a04d12100db370d81485cdf75e47ca from a local path.
-          extra-args: >-
-            --dtype float32
-            --enforce-eager --kv-cache-memory-bytes 1073741824
-            --max-num-seqs 4 --max-num-batched-tokens 512
+          extra-args: ${{ steps.vllm_image.outputs.extra-serve-args }} --dtype float32
 
       - name: Wait for vLLM
         id: wait-vllm
@@ -608,12 +606,10 @@ jobs:
           max-model-len: "2048"
           gpu-memory-utilization: "0.4"
           env-args: -e PYTHONFAULTHANDLER=1 -e TRITON_INTERPRET=1
-          # Same hardening as the first start above. The baked image already
-          # carries c1899de289a04d12100db370d81485cdf75e47ca, so no --revision.
-          extra-args: >-
-            --dtype float32
-            --enforce-eager --kv-cache-memory-bytes 1073741824
-            --max-num-seqs 4 --max-num-batched-tokens 512
+          # Same hardening as the first start above, read from the manifest
+          # the same way. The baked image already carries
+          # c1899de289a04d12100db370d81485cdf75e47ca, so no --revision.
+          extra-args: ${{ steps.vllm_image.outputs.extra-serve-args }} --dtype float32
 
       - name: Wait for vLLM after the merge queue retry
         id: wait-vllm-retry
