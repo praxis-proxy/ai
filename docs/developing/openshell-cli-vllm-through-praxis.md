@@ -350,7 +350,7 @@ podman build -f examples/openshell/Containerfile.harnesses -t localhost/praxis-h
   --build-arg HARNESS_PACKAGES="@openai/codex@<pin>" examples/openshell
 
 PRAXIS_TEST_OPENSHELL_BIN="$(command -v openshell)" \
-  cargo test -p praxis-tests-integration --features openai-agentic-loop,store-sqlite \
+  cargo test -p praxis-tests-integration --features openai-all,store-sqlite \
   --test suite \
   examples::openshell_sandboxed_coding_clients::pinned_codex_edits_and_verifies_file_inside_openshell_sandbox \
   -- --exact --nocapture

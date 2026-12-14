@@ -1121,10 +1121,16 @@ fn is_credential_probe(event: &HttpBackendEvent) -> bool {
 
 /// Drain every backend event observed during the sandbox run, failing on
 /// unexpected requests, WebSocket upgrades, or script exhaustion.
+///
+/// Only a single leading `GET /v1/models` probe before the first `/v1/responses`
+/// turn is ignored; any duplicate or post-startup `GET /v1/models` panics as an
+/// unexpected client request.
 fn collect_backend_requests(events: Vec<HttpBackendEvent>) -> Vec<CapturedHttpRequest> {
     let mut requests = Vec::new();
+    let mut saw_probe = false;
     for event in events {
-        if is_credential_probe(&event) {
+        if requests.is_empty() && !saw_probe && is_credential_probe(&event) {
+            saw_probe = true;
             continue;
         }
         match event {
@@ -1147,6 +1153,138 @@ fn collect_backend_requests(events: Vec<HttpBackendEvent>) -> Vec<CapturedHttpRe
         }
     }
     requests
+}
+
+/// Whether `body.input` carries the `exec_command` verification output marker.
+///
+/// Mirrors `codex_http::history_carries_mcp_result`: a `function_call_output`
+/// item's `output` may be either a plain string or an array of content parts
+/// carrying `text`, so both shapes are inspected directly.
+fn turn_carries_verify_output(body: &serde_json::Value) -> bool {
+    body["input"].as_array().is_some_and(|items| {
+        items.iter().any(|item| {
+            item["type"] == "function_call_output"
+                && item["call_id"].as_str() == Some(OPENSHELL_VERIFY_CALL_ID)
+                && match &item["output"] {
+                    serde_json::Value::String(out) => out.contains(OPENSHELL_VERIFY_MARKER),
+                    serde_json::Value::Array(parts) => parts.iter().any(|part| {
+                        part["text"]
+                            .as_str()
+                            .is_some_and(|text| text.contains(OPENSHELL_VERIFY_MARKER))
+                    }),
+                    _ => false,
+                }
+        })
+    })
+}
+
+fn dummy_captured_request() -> CapturedHttpRequest {
+    CapturedHttpRequest {
+        body: bytes::Bytes::new(),
+        headers: http::HeaderMap::new(),
+        method: "POST".to_owned(),
+        path: "/v1/responses".to_owned(),
+        query: None,
+    }
+}
+
+#[test]
+fn collect_backend_requests_accepts_single_leading_credential_probe() {
+    let events = vec![
+        HttpBackendEvent::UnexpectedRequest {
+            method: "GET".to_owned(),
+            path: "/v1/models".to_owned(),
+        },
+        HttpBackendEvent::Request(dummy_captured_request()),
+    ];
+    let requests = collect_backend_requests(events);
+    assert_eq!(requests.len(), 1);
+}
+
+#[test]
+#[should_panic(expected = "unexpected backend request during OpenShell Codex edit: GET /v1/models")]
+fn collect_backend_requests_rejects_post_request_credential_probe() {
+    let events = vec![
+        HttpBackendEvent::Request(dummy_captured_request()),
+        HttpBackendEvent::UnexpectedRequest {
+            method: "GET".to_owned(),
+            path: "/v1/models".to_owned(),
+        },
+    ];
+    drop(collect_backend_requests(events));
+}
+
+#[test]
+#[should_panic(expected = "unexpected backend request during OpenShell Codex edit: GET /v1/models")]
+fn collect_backend_requests_rejects_duplicate_leading_credential_probe() {
+    let events = vec![
+        HttpBackendEvent::UnexpectedRequest {
+            method: "GET".to_owned(),
+            path: "/v1/models".to_owned(),
+        },
+        HttpBackendEvent::UnexpectedRequest {
+            method: "GET".to_owned(),
+            path: "/v1/models".to_owned(),
+        },
+    ];
+    drop(collect_backend_requests(events));
+}
+
+#[test]
+fn turn_carries_verify_output_accepts_string_and_array_shapes() {
+    let string_body = serde_json::json!({
+        "input": [{
+            "type": "function_call_output",
+            "call_id": OPENSHELL_VERIFY_CALL_ID,
+            "output": format!("exit 0\n{OPENSHELL_VERIFY_MARKER}\n"),
+        }]
+    });
+    assert!(turn_carries_verify_output(&string_body));
+
+    let array_body = serde_json::json!({
+        "input": [{
+            "type": "function_call_output",
+            "call_id": OPENSHELL_VERIFY_CALL_ID,
+            "output": [{"type": "input_text", "text": OPENSHELL_VERIFY_MARKER}],
+        }]
+    });
+    assert!(turn_carries_verify_output(&array_body));
+
+    let wrong_marker = serde_json::json!({
+        "input": [{
+            "type": "function_call_output",
+            "call_id": OPENSHELL_VERIFY_CALL_ID,
+            "output": [{"type": "input_text", "text": "unrelated"}],
+        }]
+    });
+    assert!(!turn_carries_verify_output(&wrong_marker));
+
+    let wrong_call_id = serde_json::json!({
+        "input": [{
+            "type": "function_call_output",
+            "call_id": "call_other",
+            "output": OPENSHELL_VERIFY_MARKER,
+        }]
+    });
+    assert!(!turn_carries_verify_output(&wrong_call_id));
+
+    let wrong_item_type = serde_json::json!({
+        "input": [{
+            "type": "message",
+            "call_id": OPENSHELL_VERIFY_CALL_ID,
+            "output": OPENSHELL_VERIFY_MARKER,
+        }]
+    });
+    assert!(!turn_carries_verify_output(&wrong_item_type));
+
+    let metadata_only_marker = serde_json::json!({
+        "input": [{
+            "type": "function_call_output",
+            "call_id": OPENSHELL_VERIFY_CALL_ID,
+            "output": [{"type": "input_text", "label": OPENSHELL_VERIFY_MARKER, "text": "unrelated"}],
+        }]
+    });
+    assert!(!turn_carries_verify_output(&metadata_only_marker));
 }
 
 #[test]
@@ -1377,15 +1515,7 @@ echo "{OPENSHELL_POST_CHECK_MARKER}"
     let turn3: serde_json::Value =
         serde_json::from_slice(&requests[2].body).expect("turn 3 backend body should be JSON");
     assert!(
-        turn3["input"].as_array().is_some_and(|items| {
-            items.iter().any(|item| {
-                item["type"] == "function_call_output"
-                    && item["call_id"].as_str() == Some(OPENSHELL_VERIFY_CALL_ID)
-                    && item["output"]
-                        .as_str()
-                        .is_some_and(|out| out.contains(OPENSHELL_VERIFY_MARKER))
-            })
-        }),
+        turn_carries_verify_output(&turn3),
         "turn 3 must carry exec_command output containing {OPENSHELL_VERIFY_MARKER} from inside the sandbox"
     );
 }
