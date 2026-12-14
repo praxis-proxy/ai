@@ -4,6 +4,7 @@
 //! Deserialized YAML configuration types for the external metering filter.
 
 use praxis_ai_apis::credential_source::CredentialSource;
+use praxis_core::config::ChainRef;
 use praxis_filter::FilterError;
 use serde::Deserialize;
 
@@ -22,8 +23,8 @@ const DEFAULT_SOURCE: &str = "ai-gateway";
 ///
 /// ```yaml
 /// filter: external_metering
-/// metering_url: "http://metering-service:8080"
-/// allow_private_endpoint: false
+/// cluster: metering
+/// path: /
 /// timeout_seconds: 5
 /// feature_key: "inference-tokens"
 /// source: "ai-gateway"
@@ -37,20 +38,18 @@ const DEFAULT_SOURCE: &str = "ai-gateway";
 /// ```
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "independent billing and model-policy controls"
-)]
 pub(super) struct ExternalMeteringConfig {
-    /// Base URL of the external metering service (required).
-    pub metering_url: String,
+    /// Metering service declared in top-level `clusters`.
+    pub cluster: String,
 
-    /// Allow the metering endpoint to resolve to non-public addresses
-    /// (loopback, private, link-local). Defaults to `false`, so callouts
-    /// are rejected before connecting unless the operator opts in. Cloud
-    /// metadata, unspecified, and multicast addresses remain blocked.
-    #[serde(default)]
-    pub allow_private_endpoint: bool,
+    /// Base path prepended to the entitlement and events API paths. Defaults to `/`. Must start with `/` and contain
+    /// no query or fragment.
+    #[serde(default = "root_path")]
+    pub path: String,
+
+    /// Named or inline filter chain run around both metering calls. Defaults to an empty chain.
+    #[serde(default = "default_outbound_chain")]
+    pub outbound_chain: ChainRef,
 
     /// HTTP timeout in seconds for all metering calls.
     #[serde(default = "default_timeout_seconds")]
@@ -151,8 +150,18 @@ pub(super) struct ExternalMeteringConfig {
 
 /// Validate config at construction time.
 pub(super) fn validate_config(cfg: &ExternalMeteringConfig) -> Result<(), FilterError> {
-    if cfg.metering_url.is_empty() {
-        return Err("external_metering: metering_url must not be empty".into());
+    if cfg.cluster.trim().is_empty() {
+        return Err("external_metering: cluster must not be empty".into());
+    }
+    if !cfg.path.starts_with('/')
+        || cfg.path.contains(['?', '#'])
+        || cfg.path.parse::<http::uri::PathAndQuery>().is_err()
+    {
+        return Err(format!(
+            "external_metering: cluster '{}': path must be an absolute path without query or fragment",
+            cfg.cluster
+        )
+        .into());
     }
 
     if cfg.timeout_seconds == 0 {
@@ -207,4 +216,17 @@ fn default_identity_header_prefix() -> String {
 /// Serde default for `identity_metadata_namespace`.
 fn default_identity_metadata_namespace() -> String {
     DEFAULT_IDENTITY_METADATA_NAMESPACE.to_owned()
+}
+
+/// Default base path for the metering API.
+fn root_path() -> String {
+    "/".to_owned()
+}
+
+/// Use a passthrough chain when no outbound filters are configured.
+fn default_outbound_chain() -> ChainRef {
+    ChainRef::Inline {
+        name: "external_metering_outbound".to_owned(),
+        filters: Vec::new(),
+    }
 }

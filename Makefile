@@ -254,7 +254,7 @@ test-responses-features:
 		uv run tests/integration/sdk/openai/test_openai_conversations.py \
 		-k 'passthrough_chain_forwards_create or agentic_loop_requires_separate_feature'
 	PRAXIS_TEST_BINARY=$(abspath $(or $(CARGO_TARGET_DIR),target)/debug/praxis-ai) PRAXIS_TEST_RESPONSES_ONLY=1 \
-		uv run --script tests/integration/sdk/openai/test_cloud_gateway_access.py -k responses-to-chat
+		uv run --script tests/integration/sdk/openai/test_cloud_gateway_access.py -k 'responses-to-chat or native-responses'
 
 test-feature-isolation: test-responses-features
 	@for group in openai-responses openai-agentic-loop openai-file-resolve-filter openai-mcp-tools; do \
@@ -353,7 +353,7 @@ test-s3-file-store: test-s3-file-store-unit test-s3-file-store-e2e
 
 test-s3-file-store-unit:
 	cargo test -p praxis-ai-apis --no-default-features --features openai-files-s3 \
-		--lib openai::files::store $(if $(V),-- --nocapture)
+		--lib openai::files $(if $(V),-- --nocapture)
 
 test-s3-file-store-e2e: | require-container-engine
 	CONTAINER_ENGINE="$(CONTAINER_ENGINE)" V="$(V)" \

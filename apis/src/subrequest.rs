@@ -18,7 +18,7 @@
 //! Callers select the DNS resolution policy by the destination hostname's
 //! provenance, not by the helper name: [`UrlResolutionPolicy::OperatorCached`]
 //! for operator-configured hosts (metering, web/file search, MCP connectors,
-//! compaction, token endpoints, generic callouts) and
+//! token endpoints, generic callouts) and
 //! [`UrlResolutionPolicy::ClientPerCall`] for client-selected hosts (input
 //! file URLs, direct MCP `server_url` targets).
 //!

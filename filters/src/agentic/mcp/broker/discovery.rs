@@ -117,13 +117,14 @@ pub(crate) struct CallerCatalog {
     /// Whether a listing is older than `max_age`, served while its
     /// rediscovery fails.
     stale: bool,
-    /// Every server whose discovery failed, when discovery left the caller
-    /// no tools at all.
-    outage: Option<Box<[ServerFailure]>>,
+    /// Servers whose most recent discovery for the caller failed.
+    discovery_failures: Vec<ServerFailure>,
+    /// Every server discovers its tools and failed with no usable listing.
+    outage: bool,
 }
 
 /// A discovering server whose last discovery for the caller failed.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize)]
 pub(crate) struct ServerFailure {
     /// Configured server name.
     pub server: String,
@@ -161,7 +162,8 @@ impl CallerCatalog {
         Self {
             servers: kept,
             stale: false,
-            outage: None,
+            discovery_failures: Vec::new(),
+            outage: false,
         }
     }
 
@@ -174,7 +176,12 @@ impl CallerCatalog {
     /// one's discovery failed for this caller with no listing left to serve.
     /// A server answering with an empty list is not a failure.
     pub(crate) fn outage(&self) -> Option<&[ServerFailure]> {
-        self.outage.as_deref()
+        self.outage.then_some(self.discovery_failures())
+    }
+
+    /// Failed discoveries for this `tools/list` response, in configuration order.
+    pub(crate) fn discovery_failures(&self) -> &[ServerFailure] {
+        &self.discovery_failures
     }
 
     /// Every tool, server by server.
@@ -886,12 +893,19 @@ impl Discovery {
         }
     }
 
-    /// The caller's catalog, reporting an outage when every server
-    /// discovers its tools and each one failed with no listing to serve.
-    pub(crate) fn catalog(&self, view: BrokerView<'_>, listings: &CallerListings) -> CallerCatalog {
+    /// The caller's catalog. A `tools/list` response also reports discovery failures.
+    pub(crate) fn catalog(
+        &self,
+        view: BrokerView<'_>,
+        listings: &CallerListings,
+        report_failures: bool,
+    ) -> CallerCatalog {
         let mut catalog = listings.catalog(view);
-        if self.servers.iter().all(Option::is_some) {
-            catalog.outage = listings.outage(view);
+        if report_failures {
+            catalog.discovery_failures = listings.discovery_failures(view);
+            catalog.outage = self.servers.iter().all(Option::is_some)
+                && listings.listings.iter().all(Option::is_none)
+                && catalog.discovery_failures.len() == view.servers.len();
         }
         catalog
     }
@@ -1008,16 +1022,12 @@ impl CallerListings {
         }
     }
 
-    /// Every server's failure, when none has a listing to serve and each
-    /// one's last discovery failed.
-    fn outage(&self, view: BrokerView<'_>) -> Option<Box<[ServerFailure]>> {
-        if self.listings.iter().any(Option::is_some) {
-            return None;
-        }
+    /// Failed discoveries, including attempts deferred during the retry interval.
+    fn discovery_failures(&self, view: BrokerView<'_>) -> Vec<ServerFailure> {
         view.servers
             .iter()
             .zip(&self.failures)
-            .map(|(server, failure)| {
+            .filter_map(|(server, failure)| {
                 failure.map(|reason| ServerFailure {
                     server: server.name.clone(),
                     reason,

@@ -26,26 +26,83 @@ mod filter_tests {
 
     use crate::{callout::HttpCalloutFilter, test_utils::make_filter_context};
 
-    /// Build a test filter, explicitly opting local mock endpoints into the
-    /// private-address policy while leaving public-target fixtures unchanged.
     fn test_filter(config: &serde_yaml::Value) -> Result<Box<dyn HttpFilter>, FilterError> {
-        let mut config = config.clone();
-        let needs_private_opt_in = config
-            .get("target")
-            .and_then(|target| target.get("url"))
-            .and_then(serde_yaml::Value::as_str)
-            .is_some_and(|url| {
-                praxis_ai_apis::callout_target::validate_configured_http_target(
-                    "http_callout test",
-                    url,
-                    praxis_ai_apis::callout_target::AddressPolicy::PublicOnly,
-                )
-                .is_err()
-            });
-        if needs_private_opt_in {
-            config["target"]["allow_private_addresses"] = serde_yaml::Value::Bool(true);
+        build_filter(config, "127.0.0.1:8080")
+    }
+
+    fn build_filter(config: &serde_yaml::Value, endpoint: &str) -> Result<Box<dyn HttpFilter>, FilterError> {
+        use std::sync::{Arc, Mutex};
+
+        use praxis_core::config::InsecureOptions;
+        use praxis_filter::{FilterEntry, FilterPipeline, FilterRegistry};
+
+        struct Placeholder;
+        #[async_trait::async_trait]
+        impl HttpFilter for Placeholder {
+            fn name(&self) -> &'static str {
+                "http_callout"
+            }
+
+            async fn on_request(
+                &self,
+                _: &mut praxis_filter::HttpFilterContext<'_>,
+            ) -> Result<FilterAction, FilterError> {
+                Ok(FilterAction::Continue)
+            }
         }
-        HttpCalloutFilter::from_config(&config)
+
+        /// Keeps the outbound request phase pending until the callout deadline.
+        struct PendingCallout;
+
+        #[async_trait::async_trait]
+        impl HttpFilter for PendingCallout {
+            fn name(&self) -> &'static str {
+                "test_pending_callout"
+            }
+
+            async fn on_request(
+                &self,
+                _: &mut praxis_filter::HttpFilterContext<'_>,
+            ) -> Result<FilterAction, FilterError> {
+                std::future::pending().await
+            }
+        }
+
+        let slot = Arc::new(Mutex::new(None));
+        let capture = Arc::clone(&slot);
+        let mut registry = FilterRegistry::with_builtins();
+        registry
+            .register_chain_binding(
+                "http_callout",
+                Arc::new(move |config, binding| {
+                    *capture.lock().unwrap() = Some(HttpCalloutFilter::from_config(config, binding)?);
+                    let placeholder: Box<dyn HttpFilter> = Box::new(Placeholder);
+                    Ok(placeholder)
+                }),
+            )
+            .unwrap();
+        registry
+            .register(
+                "test_pending_callout",
+                praxis_filter::FilterFactory::Http(Arc::new(|_| Ok(Box::new(PendingCallout)))),
+            )
+            .unwrap();
+        let mut entry = config.clone();
+        entry["filter"] = "http_callout".into();
+        let mut entries: [FilterEntry; 1] = [serde_yaml::from_value(entry).unwrap()];
+        let clusters = serde_yaml::from_str::<Vec<_>>(&format!("- name: policy\n  endpoints: ['{endpoint}']")).unwrap();
+        let insecure = InsecureOptions {
+            allow_private_endpoints: true,
+            ..Default::default()
+        };
+        FilterPipeline::build_with_chains(
+            &mut entries,
+            &registry,
+            &std::collections::HashMap::new(),
+            &insecure,
+            &clusters,
+        )?;
+        Ok(slot.lock().unwrap().take().unwrap())
     }
 
     // -------------------------------------------------------------------------
@@ -55,10 +112,10 @@ mod filter_tests {
     #[test]
     fn config_valid_minimal() {
         let yaml = serde_yaml::from_str::<serde_yaml::Value>(
-            r#"
+            "
             target:
-              url: "http://example.com/api"
-            "#,
+              cluster: policy
+            ",
         )
         .unwrap();
 
@@ -69,44 +126,10 @@ mod filter_tests {
     #[test]
     fn config_missing_target() {
         let yaml = serde_yaml::from_str::<serde_yaml::Value>("{}").unwrap();
-        let err = HttpCalloutFilter::from_config(&yaml).err().expect("expected error");
+        let err = test_filter(&yaml).err().expect("expected error");
         assert!(
             err.to_string().contains("target"),
             "should mention missing target: {err}"
-        );
-    }
-
-    #[test]
-    fn config_invalid_url_no_scheme() {
-        let yaml = serde_yaml::from_str::<serde_yaml::Value>(
-            r#"
-            target:
-              url: "example.com/api"
-            "#,
-        )
-        .unwrap();
-
-        let err = HttpCalloutFilter::from_config(&yaml).err().expect("expected error");
-        assert!(
-            err.to_string().contains("invalid") || err.to_string().contains("http or https"),
-            "should reject URL without scheme: {err}"
-        );
-    }
-
-    #[test]
-    fn config_invalid_url_template() {
-        let yaml = serde_yaml::from_str::<serde_yaml::Value>(
-            r#"
-            target:
-              url: "https://${HOST}/api"
-            "#,
-        )
-        .unwrap();
-
-        let err = HttpCalloutFilter::from_config(&yaml).err().expect("expected error");
-        assert!(
-            err.to_string().contains("template"),
-            "should reject template URL: {err}"
         );
     }
 
@@ -115,7 +138,7 @@ mod filter_tests {
         let yaml = serde_yaml::from_str::<serde_yaml::Value>(
             r#"
             target:
-              url: "http://example.com/api"
+              cluster: policy
             response:
               extract:
                 - json_path: "$[invalid"
@@ -124,7 +147,7 @@ mod filter_tests {
         )
         .unwrap();
 
-        let err = HttpCalloutFilter::from_config(&yaml).err().expect("expected error");
+        let err = test_filter(&yaml).err().expect("expected error");
         assert!(
             err.to_string().contains("invalid JSONPath"),
             "should reject invalid JSONPath: {err}"
@@ -136,7 +159,7 @@ mod filter_tests {
         let yaml = serde_yaml::from_str::<serde_yaml::Value>(
             r#"
             target:
-              url: "http://example.com/api"
+              cluster: policy
             response:
               extract:
                 - json_path: "$.flagged"
@@ -145,7 +168,7 @@ mod filter_tests {
         )
         .unwrap();
 
-        let err = HttpCalloutFilter::from_config(&yaml).err().expect("expected error");
+        let err = test_filter(&yaml).err().expect("expected error");
         assert!(
             err.to_string().contains("invalid result_key"),
             "should reject invalid result key at config time: {err}"
@@ -157,7 +180,7 @@ mod filter_tests {
         let yaml = serde_yaml::from_str::<serde_yaml::Value>(
             r#"
             target:
-              url: "http://example.com/api"
+              cluster: policy
               headers:
                 - name: "Authorization"
                   value: "Bearer ${PRAXIS_TEST_MISSING_VAR_ABC123}"
@@ -165,7 +188,7 @@ mod filter_tests {
         )
         .unwrap();
 
-        let err = HttpCalloutFilter::from_config(&yaml).err().expect("expected error");
+        let err = test_filter(&yaml).err().expect("expected error");
         assert!(
             err.to_string().contains("not set"),
             "should fail on unset env var: {err}"
@@ -173,34 +196,17 @@ mod filter_tests {
     }
 
     #[test]
-    fn config_non_http_scheme_rejected() {
-        let yaml = serde_yaml::from_str::<serde_yaml::Value>(
-            r#"
-            target:
-              url: "ftp://example.com/file"
-            "#,
-        )
-        .unwrap();
-
-        let err = HttpCalloutFilter::from_config(&yaml).err().expect("expected error");
-        assert!(
-            err.to_string().contains("http or https"),
-            "should reject non-http scheme: {err}"
-        );
-    }
-
-    #[test]
     fn config_rejects_unknown_fields() {
         let yaml = serde_yaml::from_str::<serde_yaml::Value>(
-            r#"
+            "
             target:
-              url: "http://example.com/api"
+              cluster: policy
             unknown_field: true
-            "#,
+            ",
         )
         .unwrap();
 
-        let err = HttpCalloutFilter::from_config(&yaml).err().expect("expected error");
+        let err = test_filter(&yaml).err().expect("expected error");
         assert!(
             err.to_string().contains("unknown_field") || err.to_string().contains("unknown field"),
             "should reject unknown fields: {err}"
@@ -210,16 +216,16 @@ mod filter_tests {
     #[test]
     fn config_rejects_max_body_bytes_above_limit() {
         let yaml = serde_yaml::from_str::<serde_yaml::Value>(
-            r#"
+            "
             target:
-              url: "http://example.com/api"
+              cluster: policy
             request:
               max_body_bytes: 209715200
-            "#,
+            ",
         )
         .unwrap();
 
-        let err = HttpCalloutFilter::from_config(&yaml).err().expect("expected error");
+        let err = test_filter(&yaml).err().expect("expected error");
         assert!(
             err.to_string().contains("exceeds limit"),
             "should reject max_body_bytes above limit: {err}"
@@ -229,16 +235,16 @@ mod filter_tests {
     #[test]
     fn config_accepts_max_body_bytes_at_limit() {
         let yaml = serde_yaml::from_str::<serde_yaml::Value>(
-            r#"
+            "
             target:
-              url: "http://example.com/api"
+              cluster: policy
             request:
               max_body_bytes: 104857600
-            "#,
+            ",
         )
         .unwrap();
 
-        let filter = HttpCalloutFilter::from_config(&yaml);
+        let filter = test_filter(&yaml);
         assert!(filter.is_ok(), "max_body_bytes at exactly 100 MiB should be accepted");
     }
 
@@ -246,15 +252,15 @@ mod filter_tests {
     fn config_rejects_status_on_error_out_of_range() {
         for bad in ["0", "99", "100", "200", "204", "302", "399", "600", "65535"] {
             let yaml = serde_yaml::from_str::<serde_yaml::Value>(&format!(
-                r#"
+                "
                 target:
-                  url: "http://example.com/api"
+                  cluster: policy
                 status_on_error: {bad}
-                "#,
+                ",
             ))
             .unwrap();
 
-            let err = HttpCalloutFilter::from_config(&yaml)
+            let err = test_filter(&yaml)
                 .err()
                 .unwrap_or_else(|| panic!("status_on_error={bad} should be rejected"));
             assert!(
@@ -267,56 +273,15 @@ mod filter_tests {
     #[test]
     fn config_accepts_valid_status_on_error() {
         let yaml = serde_yaml::from_str::<serde_yaml::Value>(
-            r#"
+            "
             target:
-              url: "http://example.com/api"
+              cluster: policy
             status_on_error: 503
-            "#,
+            ",
         )
         .unwrap();
 
-        assert!(
-            HttpCalloutFilter::from_config(&yaml).is_ok(),
-            "a valid HTTP status should be accepted"
-        );
-    }
-
-    #[test]
-    fn config_rejects_userinfo_in_url() {
-        // Embedded credentials could leak into logs or be forwarded to the
-        // callout target; both `user:pass@host` and bare `user@host` must
-        // be rejected at config time.
-        for bad in ["http://user:pass@example.com/api", "http://user@example.com/api"] {
-            let yaml = serde_yaml::from_str::<serde_yaml::Value>(&format!(
-                r#"
-                target:
-                  url: "{bad}"
-                "#,
-            ))
-            .unwrap();
-
-            let err = HttpCalloutFilter::from_config(&yaml)
-                .err()
-                .unwrap_or_else(|| panic!("URL with userinfo should be rejected: {bad}"));
-            assert!(
-                err.to_string().contains("embedded credentials"),
-                "error should mention embedded credentials for {bad}: {err}"
-            );
-        }
-    }
-
-    #[test]
-    fn config_rejects_private_ip_url_without_opt_in() {
-        let yaml = serde_yaml::from_str::<serde_yaml::Value>(
-            r#"
-            target:
-              url: "http://127.0.0.1:8080/api"
-            "#,
-        )
-        .unwrap();
-
-        let filter = HttpCalloutFilter::from_config(&yaml);
-        assert!(filter.is_err(), "private/loopback URL should require explicit opt-in");
+        assert!(test_filter(&yaml).is_ok(), "a valid HTTP status should be accepted");
     }
 
     #[test]
@@ -328,7 +293,7 @@ mod filter_tests {
         let yaml = serde_yaml::from_str::<serde_yaml::Value>(
             r#"
             target:
-              url: "http://example.com/api"
+              cluster: policy
               forward_headers:
                 - "connection"
                 - "x-allowed"
@@ -337,7 +302,7 @@ mod filter_tests {
         .unwrap();
 
         assert!(
-            HttpCalloutFilter::from_config(&yaml).is_ok(),
+            test_filter(&yaml).is_ok(),
             "a disallowed forward_header should warn, not fail config"
         );
     }
@@ -347,43 +312,14 @@ mod filter_tests {
     // -------------------------------------------------------------------------
 
     #[test]
-    fn target_parse_https_preserves_target_components() {
-        let target =
-            praxis_ai_apis::callout_target::validate_http_target("http_callout", "https://example.com:8443/api")
-                .unwrap();
-
-        assert_eq!(target.scheme(), "https");
-        assert_eq!(target.host_str(), Some("example.com"));
-        assert_eq!(target.port(), Some(8443));
-        assert_eq!(target.path(), "/api");
-    }
-
-    #[test]
-    fn target_parse_rejects_userinfo() {
-        assert!(
-            praxis_ai_apis::callout_target::validate_http_target("http_callout", "https://user:pass@example.com/api",)
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn target_parse_rejects_non_http_scheme() {
-        assert!(praxis_ai_apis::callout_target::validate_http_target("http_callout", "file:///tmp/secret").is_err());
-    }
-
-    // -------------------------------------------------------------------------
-    // Phase Handling
-    // -------------------------------------------------------------------------
-
-    #[test]
     fn phase_request_headers_body_access_is_none() {
         let yaml = serde_yaml::from_str::<serde_yaml::Value>(
-            r#"
+            "
             target:
-              url: "http://example.com/api"
+              cluster: policy
             request:
               phase: request_headers
-            "#,
+            ",
         )
         .unwrap();
 
@@ -395,12 +331,12 @@ mod filter_tests {
     #[test]
     fn phase_request_body_access_is_readonly() {
         let yaml = serde_yaml::from_str::<serde_yaml::Value>(
-            r#"
+            "
             target:
-              url: "http://example.com/api"
+              cluster: policy
             request:
               phase: request_body
-            "#,
+            ",
         )
         .unwrap();
 
@@ -424,10 +360,10 @@ mod filter_tests {
         // filter-docs generator can discover it; guard against drift from
         // the internal FILTER_NAME const.
         let yaml = serde_yaml::from_str::<serde_yaml::Value>(
-            r#"
+            "
             target:
-              url: "http://example.com/api"
-            "#,
+              cluster: policy
+            ",
         )
         .unwrap();
 
@@ -439,10 +375,10 @@ mod filter_tests {
     #[test]
     fn needs_request_context_is_true() {
         let yaml = serde_yaml::from_str::<serde_yaml::Value>(
-            r#"
+            "
             target:
-              url: "http://example.com/api"
-            "#,
+              cluster: policy
+            ",
         )
         .unwrap();
 
@@ -467,10 +403,11 @@ mod filter_tests {
             .mount(&mock_server)
             .await;
 
-        let yaml = serde_yaml::from_str::<serde_yaml::Value>(&format!(
+        let yaml = serde_yaml::from_str::<serde_yaml::Value>(
             r#"
             target:
-              url: "{}/guard"
+              cluster: policy
+              path: /guard
             request:
               phase: request_headers
             response:
@@ -480,11 +417,10 @@ mod filter_tests {
                 - json_path: "$.score"
                   result_key: "score"
             "#,
-            mock_server.uri()
-        ))
+        )
         .unwrap();
 
-        let filter = test_filter(&yaml).unwrap();
+        let filter = build_filter(&yaml, &mock_server.address().to_string()).unwrap();
 
         let req = praxis_filter::Request {
             method: http::Method::POST,
@@ -514,43 +450,42 @@ mod filter_tests {
 
         Mock::given(method("POST"))
             .and(path("/guard"))
-            .respond_with(ResponseTemplate::new(500))
+            .respond_with(ResponseTemplate::new(502))
             .mount(&mock_server)
             .await;
 
-        let yaml = serde_yaml::from_str::<serde_yaml::Value>(&format!(
-            r#"
+        let yaml = serde_yaml::from_str::<serde_yaml::Value>(
+            "
             target:
-              url: "{}/guard"
+              cluster: policy
+              path: /guard
             request:
               phase: request_headers
             on_failure: open
             status_on_error: 403
-            "#,
-            mock_server.uri()
-        ))
+            circuit_breaker: {failure_threshold: 1, recovery_timeout: 60s}
+            ",
+        )
         .unwrap();
 
-        let filter = test_filter(&yaml).unwrap();
+        let filter = build_filter(&yaml, &mock_server.address().to_string()).unwrap();
 
         let req = praxis_filter::Request {
             method: http::Method::POST,
             uri: "/test".parse().unwrap(),
             headers: http::HeaderMap::new(),
         };
-        let mut ctx = make_filter_context(&req);
-
-        let action = filter.on_request(&mut ctx).await.unwrap();
-        assert!(
-            matches!(action, FilterAction::Reject(r) if r.status == 500),
-            "a completed non-2xx callout should forward its own status (500), \
-             not status_on_error and not fail-open Continue"
+        for _ in 0..2 {
+            let mut ctx = make_filter_context(&req);
+            let action = filter.on_request(&mut ctx).await.unwrap();
+            assert!(matches!(action, FilterAction::Reject(r) if r.status == 502));
+        }
+        assert_eq!(
+            mock_server.received_requests().await.unwrap().len(),
+            2,
+            "a completed HTTP 502 must leave the transport breaker closed"
         );
     }
-
-    // -------------------------------------------------------------------------
-    // Non-JSON Response
-    // -------------------------------------------------------------------------
 
     #[tokio::test]
     async fn non_json_response_body_skips_extraction() {
@@ -562,10 +497,11 @@ mod filter_tests {
             .mount(&mock_server)
             .await;
 
-        let yaml = serde_yaml::from_str::<serde_yaml::Value>(&format!(
+        let yaml = serde_yaml::from_str::<serde_yaml::Value>(
             r#"
             target:
-              url: "{}/guard"
+              cluster: policy
+              path: /guard
             request:
               phase: request_headers
             response:
@@ -573,11 +509,10 @@ mod filter_tests {
                 - json_path: "$.flagged"
                   result_key: "flagged"
             "#,
-            mock_server.uri()
-        ))
+        )
         .unwrap();
 
-        let filter = test_filter(&yaml).unwrap();
+        let filter = build_filter(&yaml, &mock_server.address().to_string()).unwrap();
 
         let req = praxis_filter::Request {
             method: http::Method::POST,
@@ -609,20 +544,21 @@ mod filter_tests {
         let addr = listener.local_addr().unwrap();
         drop(listener);
 
-        let yaml = serde_yaml::from_str::<serde_yaml::Value>(&format!(
+        let yaml = serde_yaml::from_str::<serde_yaml::Value>(
             r#"
             target:
-              url: "http://{addr}/guard"
+              cluster: policy
+              path: /guard
               timeout: "500ms"
             request:
               phase: request_headers
             on_failure: closed
             status_on_error: 403
             "#,
-        ))
+        )
         .unwrap();
 
-        let filter = test_filter(&yaml).unwrap();
+        let filter = build_filter(&yaml, &addr.to_string()).unwrap();
 
         let req = praxis_filter::Request {
             method: http::Method::POST,
@@ -644,19 +580,20 @@ mod filter_tests {
         let addr = listener.local_addr().unwrap();
         drop(listener);
 
-        let yaml = serde_yaml::from_str::<serde_yaml::Value>(&format!(
+        let yaml = serde_yaml::from_str::<serde_yaml::Value>(
             r#"
             target:
-              url: "http://{addr}/guard"
+              cluster: policy
+              path: /guard
               timeout: "500ms"
             request:
               phase: request_headers
             on_failure: open
             "#,
-        ))
+        )
         .unwrap();
 
-        let filter = test_filter(&yaml).unwrap();
+        let filter = build_filter(&yaml, &addr.to_string()).unwrap();
 
         let req = praxis_filter::Request {
             method: http::Method::POST,
@@ -688,21 +625,21 @@ mod filter_tests {
             .mount(&mock_server)
             .await;
 
-        let yaml = serde_yaml::from_str::<serde_yaml::Value>(&format!(
-            r#"
+        let yaml = serde_yaml::from_str::<serde_yaml::Value>(
+            "
             target:
-              url: "{}/guard"
+              cluster: policy
+              path: /guard
             request:
               phase: request_headers
               max_body_bytes: 1024
             on_failure: closed
             status_on_error: 502
-            "#,
-            mock_server.uri()
-        ))
+            ",
+        )
         .unwrap();
 
-        let filter = test_filter(&yaml).unwrap();
+        let filter = build_filter(&yaml, &mock_server.address().to_string()).unwrap();
 
         let req = praxis_filter::Request {
             method: http::Method::POST,
@@ -719,40 +656,121 @@ mod filter_tests {
     }
 
     // -------------------------------------------------------------------------
-    // SSRF / DNS-rebinding (allow_private_addresses)
+    // Cluster targets and outbound chains
     // -------------------------------------------------------------------------
 
+    #[test]
+    fn rejects_invalid_cluster_targets() {
+        for (target, expected) in [
+            ("{url: 'https://example.com'}", "cluster"),
+            ("{}", "cluster"),
+            ("{cluster: missing}", "missing"),
+            (
+                "{cluster: policy, allow_private_addresses: true}",
+                "allow_private_addresses",
+            ),
+            ("{cluster: policy, path: relative}", "policy"),
+            ("{cluster: policy, path: '/x?q'}", "policy"),
+            ("{cluster: policy, path: '/x#f'}", "policy"),
+        ] {
+            let config = serde_yaml::from_str(&format!("target: {target}")).unwrap();
+            let error = test_filter(&config).err().unwrap().to_string();
+            assert!(error.contains("http_callout") && error.contains(expected), "{error}");
+        }
+    }
+
     #[tokio::test]
-    async fn private_target_requires_explicit_opt_in() {
-        // A live server on loopback that would answer 200 if reached. With
-        // allow_private_addresses: false, resolve_peer must reject the
-        // loopback peer *before* any request, so the callout fails and
-        // on_failure: closed surfaces as Reject(status_on_error).
-        let mock_server = MockServer::start().await;
+    async fn outbound_credential_reaches_the_staged_cluster_at_the_default_path() {
+        let mock = MockServer::start().await;
         Mock::given(method("POST"))
-            .and(path("/guard"))
-            .respond_with(ResponseTemplate::new(200))
-            .mount(&mock_server)
+            .and(path("/"))
+            .and(wiremock::matchers::header("authorization", "Bearer policy-key"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&mock)
             .await;
-
-        let yaml = serde_yaml::from_str::<serde_yaml::Value>(&format!(
-            r#"
-            target:
-              url: "{}/guard"
-              allow_private_addresses: false
-            request:
-              phase: request_headers
-            on_failure: closed
-            status_on_error: 502
-            "#,
-            mock_server.uri()
-        ))
+        let config = serde_yaml::from_str(
+            "target: {cluster: policy}
+request: {phase: request_headers}
+outbound_chain:
+  name: authenticate
+  filters:
+    - filter: credential_injection
+      clusters:
+        - name: policy
+          header: authorization
+          value: 'Bearer policy-key'",
+        )
         .unwrap();
+        let filter = build_filter(&config, &mock.address().to_string()).unwrap();
+        let req = praxis_filter::Request {
+            method: http::Method::GET,
+            uri: "/downstream".parse().unwrap(),
+            headers: http::HeaderMap::new(),
+        };
+        let mut ctx = make_filter_context(&req);
+        assert!(matches!(
+            filter.on_request(&mut ctx).await.unwrap(),
+            FilterAction::Continue
+        ));
+    }
 
-        assert!(
-            HttpCalloutFilter::from_config(&yaml).is_err(),
-            "a literal private target must fail configuration without the opt-in"
-        );
+    #[tokio::test]
+    async fn outbound_chain_cannot_select_another_cluster() {
+        let mock = MockServer::start().await;
+        let config = serde_yaml::from_str(
+            "target: {cluster: policy}
+request: {phase: request_headers}
+status_on_error: 409
+outbound_chain:
+  name: redirect
+  filters:
+    - filter: router
+      routes: [{path_prefix: '/', cluster: other}]",
+        )
+        .unwrap();
+        let filter = build_filter(&config, &mock.address().to_string()).unwrap();
+        let req = praxis_filter::Request {
+            method: http::Method::GET,
+            uri: "/".parse().unwrap(),
+            headers: http::HeaderMap::new(),
+        };
+        let mut ctx = make_filter_context(&req);
+        let action = filter.on_request(&mut ctx).await.unwrap();
+        assert!(matches!(action, FilterAction::Reject(r) if r.status == 409));
+        assert!(mock.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn outbound_request_deadline_honors_on_failure() {
+        let mock = MockServer::start().await;
+        let req = praxis_filter::Request {
+            method: http::Method::GET,
+            uri: "/".parse().unwrap(),
+            headers: http::HeaderMap::new(),
+        };
+        for mode in ["open", "closed"] {
+            let config = serde_yaml::from_str(&format!(
+                "target: {{cluster: policy, timeout: 100ms}}
+request: {{phase: request_headers}}
+on_failure: {mode}
+status_on_error: 409
+outbound_chain:
+  name: pending
+  filters:
+    - filter: test_pending_callout"
+            ))
+            .unwrap();
+            let filter = build_filter(&config, &mock.address().to_string()).unwrap();
+            let mut ctx = make_filter_context(&req);
+            let action = filter.on_request(&mut ctx).await.unwrap();
+            if mode == "open" {
+                assert!(matches!(action, FilterAction::Continue), "timeout should fail open");
+            } else {
+                assert!(matches!(action, FilterAction::Reject(r) if r.status == 409));
+            }
+        }
+        assert!(mock.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -764,20 +782,19 @@ mod filter_tests {
             .mount(&mock_server)
             .await;
 
-        let yaml = serde_yaml::from_str::<serde_yaml::Value>(&format!(
-            r#"
+        let yaml = serde_yaml::from_str::<serde_yaml::Value>(
+            "
             target:
-              url: "{}/guard"
-              allow_private_addresses: true
+              cluster: policy
+              path: /guard
             request:
               phase: request_headers
             on_failure: closed
-            "#,
-            mock_server.uri()
-        ))
+            ",
+        )
         .unwrap();
 
-        let filter = test_filter(&yaml).unwrap();
+        let filter = build_filter(&yaml, &mock_server.address().to_string()).unwrap();
 
         let req = praxis_filter::Request {
             method: http::Method::POST,
@@ -807,21 +824,21 @@ mod filter_tests {
             .mount(&mock_server)
             .await;
 
-        let yaml = serde_yaml::from_str::<serde_yaml::Value>(&format!(
+        let yaml = serde_yaml::from_str::<serde_yaml::Value>(
             r#"
             target:
-              url: "{}/slow"
+              cluster: policy
+              path: /slow
               timeout: "100ms"
             request:
               phase: request_headers
             on_failure: closed
             status_on_error: 504
             "#,
-            mock_server.uri()
-        ))
+        )
         .unwrap();
 
-        let filter = test_filter(&yaml).unwrap();
+        let filter = build_filter(&yaml, &mock_server.address().to_string()).unwrap();
 
         let req = praxis_filter::Request {
             method: http::Method::POST,
@@ -852,20 +869,20 @@ mod filter_tests {
             .mount(&mock_server)
             .await;
 
-        let yaml = serde_yaml::from_str::<serde_yaml::Value>(&format!(
-            r#"
+        let yaml = serde_yaml::from_str::<serde_yaml::Value>(
+            "
             target:
-              url: "{}/guard"
+              cluster: policy
+              path: /guard
             request:
               phase: request_headers
             on_failure: closed
             max_depth: 1
-            "#,
-            mock_server.uri()
-        ))
+            ",
+        )
         .unwrap();
 
-        let filter = test_filter(&yaml).unwrap();
+        let filter = build_filter(&yaml, &mock_server.address().to_string()).unwrap();
 
         let mut headers = http::HeaderMap::new();
         headers.insert("x-praxis-iterative-depth", "1".parse().unwrap());
@@ -899,20 +916,20 @@ mod filter_tests {
             .mount(&mock_server)
             .await;
 
-        let yaml = serde_yaml::from_str::<serde_yaml::Value>(&format!(
+        let yaml = serde_yaml::from_str::<serde_yaml::Value>(
             r#"
             target:
-              url: "{}/guard"
+              cluster: policy
+              path: /guard
               forward_headers:
                 - "x-custom"
             request:
               phase: request_headers
             "#,
-            mock_server.uri()
-        ))
+        )
         .unwrap();
 
-        let filter = test_filter(&yaml).unwrap();
+        let filter = build_filter(&yaml, &mock_server.address().to_string()).unwrap();
 
         let mut headers = http::HeaderMap::new();
         headers.insert("x-custom", "my-value".parse().unwrap());
@@ -940,10 +957,11 @@ mod filter_tests {
             .mount(&mock_server)
             .await;
 
-        let yaml = serde_yaml::from_str::<serde_yaml::Value>(&format!(
+        let yaml = serde_yaml::from_str::<serde_yaml::Value>(
             r#"
             target:
-              url: "{}/guard"
+              cluster: policy
+              path: /guard
               forward_headers:
                 - "x-auth-user"
                 - "x-user-id"
@@ -951,10 +969,9 @@ mod filter_tests {
             request:
               phase: request_headers
             "#,
-            mock_server.uri()
-        ))
+        )
         .unwrap();
-        let filter = test_filter(&yaml).unwrap();
+        let filter = build_filter(&yaml, &mock_server.address().to_string()).unwrap();
 
         let mut headers = http::HeaderMap::new();
         headers.insert("x-auth-user", "raw-assertion".parse().unwrap());
@@ -993,20 +1010,20 @@ mod filter_tests {
             .mount(&mock_server)
             .await;
 
-        let yaml = serde_yaml::from_str::<serde_yaml::Value>(&format!(
+        let yaml = serde_yaml::from_str::<serde_yaml::Value>(
             r#"
             target:
-              url: "{}/guard"
+              cluster: policy
+              path: /guard
               forward_headers:
                 - "x-auth-user"
                 - "x-user-id"
             request:
               phase: request_body
             "#,
-            mock_server.uri()
-        ))
+        )
         .unwrap();
-        let filter = test_filter(&yaml).unwrap();
+        let filter = build_filter(&yaml, &mock_server.address().to_string()).unwrap();
 
         let mut headers = http::HeaderMap::new();
         headers.insert("x-auth-user", "raw-assertion".parse().unwrap());
@@ -1047,21 +1064,21 @@ mod filter_tests {
             .mount(&mock_server)
             .await;
 
-        let yaml = serde_yaml::from_str::<serde_yaml::Value>(&format!(
+        let yaml = serde_yaml::from_str::<serde_yaml::Value>(
             r#"
             target:
-              url: "{}/guard"
+              cluster: policy
+              path: /guard
               headers:
                 - name: "Host"
                   value: "attacker.example"
             request:
               phase: request_headers
             "#,
-            mock_server.uri()
-        ))
+        )
         .unwrap();
 
-        let filter = test_filter(&yaml).unwrap();
+        let filter = build_filter(&yaml, &mock_server.address().to_string()).unwrap();
         let req = praxis_filter::Request {
             method: http::Method::POST,
             uri: "/test".parse().unwrap(),
@@ -1091,21 +1108,21 @@ mod filter_tests {
             .mount(&mock_server)
             .await;
 
-        let yaml = serde_yaml::from_str::<serde_yaml::Value>(&format!(
+        let yaml = serde_yaml::from_str::<serde_yaml::Value>(
             r#"
             target:
-              url: "{}/guard"
+              cluster: policy
+              path: /guard
             request:
               phase: request_headers
             response:
               inject_headers:
                 - "x-guard-id"
             "#,
-            mock_server.uri()
-        ))
+        )
         .unwrap();
 
-        let filter = test_filter(&yaml).unwrap();
+        let filter = build_filter(&yaml, &mock_server.address().to_string()).unwrap();
 
         let req = praxis_filter::Request {
             method: http::Method::POST,
@@ -1137,21 +1154,21 @@ mod filter_tests {
             .mount(&mock_server)
             .await;
 
-        let yaml = serde_yaml::from_str::<serde_yaml::Value>(&format!(
+        let yaml = serde_yaml::from_str::<serde_yaml::Value>(
             r#"
             target:
-              url: "{}/guard"
+              cluster: policy
+              path: /guard
             request:
               phase: request_headers
             response:
               inject_headers:
                 - "x-guard-id"
             "#,
-            mock_server.uri()
-        ))
+        )
         .unwrap();
 
-        let filter = test_filter(&yaml).unwrap();
+        let filter = build_filter(&yaml, &mock_server.address().to_string()).unwrap();
 
         let req = praxis_filter::Request {
             method: http::Method::POST,
@@ -1177,12 +1194,12 @@ mod filter_tests {
     #[tokio::test]
     async fn request_body_phase_skips_on_request() {
         let yaml = serde_yaml::from_str::<serde_yaml::Value>(
-            r#"
+            "
             target:
-              url: "http://example.com/api"
+              cluster: policy
             request:
               phase: request_body
-            "#,
+            ",
         )
         .unwrap();
 
@@ -1212,10 +1229,11 @@ mod filter_tests {
             .mount(&mock_server)
             .await;
 
-        let yaml = serde_yaml::from_str::<serde_yaml::Value>(&format!(
+        let yaml = serde_yaml::from_str::<serde_yaml::Value>(
             r#"
             target:
-              url: "{}/guard"
+              cluster: policy
+              path: /guard
             request:
               phase: request_body
             response:
@@ -1223,11 +1241,10 @@ mod filter_tests {
                 - json_path: "$.flagged"
                   result_key: "flagged"
             "#,
-            mock_server.uri()
-        ))
+        )
         .unwrap();
 
-        let filter = test_filter(&yaml).unwrap();
+        let filter = build_filter(&yaml, &mock_server.address().to_string()).unwrap();
 
         let req = praxis_filter::Request {
             method: http::Method::POST,
@@ -1247,12 +1264,12 @@ mod filter_tests {
     #[tokio::test]
     async fn request_body_phase_skips_non_eos() {
         let yaml = serde_yaml::from_str::<serde_yaml::Value>(
-            r#"
+            "
             target:
-              url: "http://example.com/api"
+              cluster: policy
             request:
               phase: request_body
-            "#,
+            ",
         )
         .unwrap();
 
@@ -1291,10 +1308,11 @@ mod filter_tests {
             .mount(&mock_server)
             .await;
 
-        let yaml = serde_yaml::from_str::<serde_yaml::Value>(&format!(
+        let yaml = serde_yaml::from_str::<serde_yaml::Value>(
             r#"
             target:
-              url: "{}/guard"
+              cluster: policy
+              path: /guard
               body:
                 messages: "$.messages"
             request:
@@ -1304,11 +1322,10 @@ mod filter_tests {
                 - json_path: "$.flagged"
                   result_key: "flagged"
             "#,
-            mock_server.uri()
-        ))
+        )
         .unwrap();
 
-        let filter = test_filter(&yaml).unwrap();
+        let filter = build_filter(&yaml, &mock_server.address().to_string()).unwrap();
 
         let req = praxis_filter::Request {
             method: http::Method::POST,
@@ -1339,10 +1356,11 @@ mod filter_tests {
         let addr = listener.local_addr().unwrap();
         drop(listener);
 
-        let yaml = serde_yaml::from_str::<serde_yaml::Value>(&format!(
+        let yaml = serde_yaml::from_str::<serde_yaml::Value>(
             r#"
             target:
-              url: "http://{addr}/guard"
+              cluster: policy
+              path: /guard
               timeout: "500ms"
             request:
               phase: request_headers
@@ -1352,10 +1370,10 @@ mod filter_tests {
               failure_threshold: 2
               recovery_timeout: "60s"
             "#,
-        ))
+        )
         .unwrap();
 
-        let filter = test_filter(&yaml).unwrap();
+        let filter = build_filter(&yaml, &addr.to_string()).unwrap();
 
         // Fire enough requests to trip the breaker via connect failures.
         for _ in 0..3 {
@@ -1370,6 +1388,10 @@ mod filter_tests {
 
         // After the breaker trips, requests should be rejected
         // without attempting a connection.
+        let mock = MockServer::builder()
+            .listener(std::net::TcpListener::bind(addr).unwrap())
+            .start()
+            .await;
         let req = praxis_filter::Request {
             method: http::Method::POST,
             uri: "/test".parse().unwrap(),
@@ -1381,6 +1403,7 @@ mod filter_tests {
             matches!(action, FilterAction::Reject(r) if r.status == 503),
             "circuit breaker should reject after threshold"
         );
+        assert!(mock.received_requests().await.unwrap().is_empty());
     }
 
     // -------------------------------------------------------------------------
@@ -1397,10 +1420,11 @@ mod filter_tests {
             .mount(&mock_server)
             .await;
 
-        let yaml = serde_yaml::from_str::<serde_yaml::Value>(&format!(
+        let yaml = serde_yaml::from_str::<serde_yaml::Value>(
             r#"
             target:
-              url: "{}/guard"
+              cluster: policy
+              path: /guard
             request:
               phase: request_headers
             response:
@@ -1408,11 +1432,10 @@ mod filter_tests {
                 - json_path: "$.count"
                   result_key: "count"
             "#,
-            mock_server.uri()
-        ))
+        )
         .unwrap();
 
-        let filter = test_filter(&yaml).unwrap();
+        let filter = build_filter(&yaml, &mock_server.address().to_string()).unwrap();
 
         let req = praxis_filter::Request {
             method: http::Method::POST,
@@ -1436,10 +1459,11 @@ mod filter_tests {
             .mount(&mock_server)
             .await;
 
-        let yaml = serde_yaml::from_str::<serde_yaml::Value>(&format!(
+        let yaml = serde_yaml::from_str::<serde_yaml::Value>(
             r#"
             target:
-              url: "{}/guard"
+              cluster: policy
+              path: /guard
             request:
               phase: request_headers
             response:
@@ -1447,11 +1471,10 @@ mod filter_tests {
                 - json_path: "$.field"
                   result_key: "field"
             "#,
-            mock_server.uri()
-        ))
+        )
         .unwrap();
 
-        let filter = test_filter(&yaml).unwrap();
+        let filter = build_filter(&yaml, &mock_server.address().to_string()).unwrap();
 
         let req = praxis_filter::Request {
             method: http::Method::POST,
@@ -1483,20 +1506,20 @@ mod filter_tests {
             .mount(&mock_server)
             .await;
 
-        let yaml = serde_yaml::from_str::<serde_yaml::Value>(&format!(
+        let yaml = serde_yaml::from_str::<serde_yaml::Value>(
             r#"
             target:
-              url: "{}/guard"
+              cluster: policy
+              path: /guard
               forward_headers:
                 - "x-custom"
             request:
               phase: request_headers
             "#,
-            mock_server.uri()
-        ))
+        )
         .unwrap();
 
-        let filter = test_filter(&yaml).unwrap();
+        let filter = build_filter(&yaml, &mock_server.address().to_string()).unwrap();
 
         // Downstream request omits the configured forward header.
         let req = praxis_filter::Request {
@@ -1530,21 +1553,21 @@ mod filter_tests {
 
         // `proxy-authorization` is hop-by-hop/sensitive (disallowed); `x-ok`
         // is an ordinary header that should forward normally.
-        let yaml = serde_yaml::from_str::<serde_yaml::Value>(&format!(
+        let yaml = serde_yaml::from_str::<serde_yaml::Value>(
             r#"
             target:
-              url: "{}/guard"
+              cluster: policy
+              path: /guard
               forward_headers:
                 - "proxy-authorization"
                 - "x-ok"
             request:
               phase: request_headers
             "#,
-            mock_server.uri()
-        ))
+        )
         .unwrap();
 
-        let filter = test_filter(&yaml).unwrap();
+        let filter = build_filter(&yaml, &mock_server.address().to_string()).unwrap();
 
         // The client supplies BOTH headers downstream.
         let mut headers = http::HeaderMap::new();
@@ -1584,10 +1607,11 @@ mod filter_tests {
             .mount(&mock_server)
             .await;
 
-        let yaml = serde_yaml::from_str::<serde_yaml::Value>(&format!(
+        let yaml = serde_yaml::from_str::<serde_yaml::Value>(
             r#"
             target:
-              url: "{}/guard"
+              cluster: policy
+              path: /guard
               forward_headers:
                 - "keep-alive"
                 - "proxy-connection"
@@ -1596,11 +1620,10 @@ mod filter_tests {
             request:
               phase: request_headers
             "#,
-            mock_server.uri()
-        ))
+        )
         .unwrap();
 
-        let filter = test_filter(&yaml).unwrap();
+        let filter = build_filter(&yaml, &mock_server.address().to_string()).unwrap();
 
         let mut headers = http::HeaderMap::new();
         headers.insert("keep-alive", "timeout=5".parse().unwrap());
@@ -1649,21 +1672,21 @@ mod filter_tests {
             .mount(&mock_server)
             .await;
 
-        let yaml = serde_yaml::from_str::<serde_yaml::Value>(&format!(
+        let yaml = serde_yaml::from_str::<serde_yaml::Value>(
             r#"
             target:
-              url: "{}/guard"
+              cluster: policy
+              path: /guard
               forward_headers:
                 - "x-smuggle"
                 - "x-ok"
             request:
               phase: request_headers
             "#,
-            mock_server.uri()
-        ))
+        )
         .unwrap();
 
-        let filter = test_filter(&yaml).unwrap();
+        let filter = build_filter(&yaml, &mock_server.address().to_string()).unwrap();
 
         let mut headers = http::HeaderMap::new();
         headers.insert("connection", "x-smuggle".parse().unwrap());
@@ -1710,10 +1733,11 @@ mod filter_tests {
             .mount(&mock_server)
             .await;
 
-        let yaml = serde_yaml::from_str::<serde_yaml::Value>(&format!(
+        let yaml = serde_yaml::from_str::<serde_yaml::Value>(
             r#"
             target:
-              url: "{}/guard"
+              cluster: policy
+              path: /guard
               body:
                 messages: "$.messages"
             request:
@@ -1723,11 +1747,10 @@ mod filter_tests {
                 - json_path: "$.flagged"
                   result_key: "flagged"
             "#,
-            mock_server.uri()
-        ))
+        )
         .unwrap();
 
-        let filter = test_filter(&yaml).unwrap();
+        let filter = build_filter(&yaml, &mock_server.address().to_string()).unwrap();
 
         let req = praxis_filter::Request {
             method: http::Method::POST,
@@ -1755,15 +1778,15 @@ mod filter_tests {
     #[test]
     fn config_rejects_unknown_target_field() {
         let yaml = serde_yaml::from_str::<serde_yaml::Value>(
-            r#"
+            "
             target:
-              url: "http://example.com/api"
+              cluster: policy
               bogus: true
-            "#,
+            ",
         )
         .unwrap();
 
-        let err = HttpCalloutFilter::from_config(&yaml).err().expect("expected error");
+        let err = test_filter(&yaml).err().expect("expected error");
         assert!(
             err.to_string().contains("bogus") || err.to_string().contains("unknown field"),
             "should reject unknown target field: {err}"
@@ -1773,16 +1796,16 @@ mod filter_tests {
     #[test]
     fn config_rejects_unknown_response_field() {
         let yaml = serde_yaml::from_str::<serde_yaml::Value>(
-            r#"
+            "
             target:
-              url: "http://example.com/api"
+              cluster: policy
             response:
               bogus: true
-            "#,
+            ",
         )
         .unwrap();
 
-        let err = HttpCalloutFilter::from_config(&yaml).err().expect("expected error");
+        let err = test_filter(&yaml).err().expect("expected error");
         assert!(
             err.to_string().contains("bogus") || err.to_string().contains("unknown field"),
             "should reject unknown response field: {err}"
@@ -1794,7 +1817,7 @@ mod filter_tests {
         let yaml = serde_yaml::from_str::<serde_yaml::Value>(
             r#"
             target:
-              url: "http://example.com/api"
+              cluster: policy
             circuit_breaker:
               failure_threshold: 3
               recovery_timeout: "30s"
@@ -1803,7 +1826,7 @@ mod filter_tests {
         )
         .unwrap();
 
-        let err = HttpCalloutFilter::from_config(&yaml).err().expect("expected error");
+        let err = test_filter(&yaml).err().expect("expected error");
         assert!(
             err.to_string().contains("bogus") || err.to_string().contains("unknown field"),
             "should reject unknown circuit_breaker field: {err}"

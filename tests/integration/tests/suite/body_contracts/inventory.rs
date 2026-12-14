@@ -184,6 +184,7 @@ fn unclassified_filters(registry: &FilterRegistry, covered: &BTreeSet<String>) -
 
 /// Audited request/body and canonical-outbound-state mutators.
 const REQUEST_MUTATORS: &[&str] = &[
+    "model_selection",
     "stream_usage_inject",
     "model_to_provider",
     "llmisvc_model_provider_resolver",
@@ -253,6 +254,8 @@ fn every_request_mutator_has_an_active_witness() {
 ))]
 fn active_witnesses() -> BTreeSet<String> {
     let mut names = BTreeSet::new();
+    let _ = super::model_selection_changes_only_the_effective_model;
+    names.insert("model_selection".to_owned());
     let _ = super::same_format_mutations_change_only_owned_fields;
     for case in super::mutation_cases() {
         let before: serde_json::Value = serde_json::from_str(&case.body).unwrap();

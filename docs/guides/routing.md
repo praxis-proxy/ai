@@ -1,5 +1,8 @@
 # Route models and providers
 
+For administrator-controlled semantic opt-in and explicit client-model intent,
+see the [model-selection ADR](../architecture/model-selection.md).
+
 Pick one filter to own routing: a static alias needs no provider registry, and
 a dynamic provider catalog does. Routing selects an endpoint and may rewrite
 the model string; neither translates the protocol.

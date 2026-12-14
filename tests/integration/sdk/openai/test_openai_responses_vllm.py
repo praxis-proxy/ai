@@ -410,14 +410,23 @@ def _write_full_flow_config(
         # deterministic mock while the shared inference backend keeps serving real
         # model turns, so the mock records summarizer callouts alone. The 3001
         # cluster was already rewritten to ``resolved_backend`` by the loader.
-        compact_anchor = (
-            f'inference_url: "http://{resolved_backend}/v1/chat/completions"'
-        )
+        compact_anchor = "        cluster: chat-completions-backend\n        # Summarizer"
         assert config.count(compact_anchor) == 1, config
         config = config.replace(
             compact_anchor,
-            f'inference_url: "http://127.0.0.1:{compact_inference_port}'
-            '/v1/chat/completions"',
+            "        cluster: compact-mock\n"
+            "        path: /summary\n"
+            "        outbound_chain:\n"
+            "          name: compact-outbound\n"
+            "          filters:\n"
+            "            - filter: headers\n"
+            "              request_set: [{name: x-summarizer, value: compact}]\n"
+            "        # Summarizer",
+        )
+        config = config.replace(
+            "\nclusters:\n",
+            f'\nclusters:\n  - name: compact-mock\n    endpoints: ["127.0.0.1:{compact_inference_port}"]\n',
+            1,
         )
     if compact_default_model is not None:
         # The summarizer callout body's model defaults to the compact filter's
@@ -1195,8 +1204,13 @@ class CompactionHandler(BaseHTTPRequestHandler):
 
     requests: ClassVar[list[dict]] = []
 
+    transports: ClassVar[list[tuple[str, str | None, str | None]]] = []
+
     def do_POST(self):
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        type(self).transports.append(
+            (self.path, self.headers.get("x-summarizer"), self.headers.get("Authorization"))
+        )
         type(self).requests.append(json.loads(body))
         payload = json.dumps(
             {
@@ -2751,6 +2765,162 @@ def compact_client(compact_proxy):
     )
 
 
+@pytest.fixture()
+def interrupted_web_search_client(tmp_path, request, monkeypatch):
+    """Run the hosted-search example against isolated Chat and search servers."""
+    class Backend(ChatCaptureHandler):
+        captured_bodies = []
+        raw_stream = None
+        finite_choices = None
+
+        def do_POST(self):
+            if self.captured_bodies:
+                _set_search_completion(type(self), None, "stop")
+            super().do_POST()
+
+    class Search(BaseHTTPRequestHandler):
+        calls = []
+
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            self.calls.append(self.path)
+            payload = b'{"web":{"results":[{"title":"Local result","url":"https://example.com/","description":"fixture-answer"}]}}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    servers = []
+    for handler in (Backend, Search):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        request.addfinalizer(server.server_close)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        request.addfinalizer(server.shutdown)
+        servers.append(server)
+    port = _free_port()
+    config = Path("examples/configs/openai/responses/web-search-chat-completions.yaml").read_text()
+    config = config.replace("127.0.0.1:8080", f"127.0.0.1:{port}")
+    config = config.replace("127.0.0.1:3001", f"127.0.0.1:{servers[0].server_port}")
+    config = config.replace("provider: brave", "provider: brave\n" +
+                            f'                base_url: "http://127.0.0.1:{servers[1].server_port}"')
+    monkeypatch.setenv("WEB_SEARCH_API_KEY", "local-fixture")
+    config_path = _persist_config(config)
+    request.addfinalizer(lambda: os.unlink(config_path))
+    log_path = tmp_path / "praxis.log"
+    with log_path.open("w") as log_file:
+        proc = subprocess.Popen([_find_binary(), "-c", config_path],
+                                stdout=log_file, stderr=subprocess.STDOUT)
+        try:
+            _wait_for_proxy(port, proc, str(log_path))
+            with _make_openai_client(port, timeout=15) as client:
+                yield client, Backend, Search.calls
+        finally:
+            proc.send_signal(signal.SIGINT)
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+
+
+def _set_search_completion(backend, arguments, finish_reason):
+    message = {"role": "assistant", "content": "fixture-answer"}
+    if arguments is not None:
+        message = {"role": "assistant", "content": None, "tool_calls": [{
+            "id": "call_search", "type": "function",
+            "function": {"name": "web_search", "arguments": arguments},
+        }]}
+    backend.finite_choices = [{"index": 0, "message": message, "finish_reason": finish_reason}]
+    deltas = [message]
+    if arguments is not None:
+        # Classify from name-only fragments, then retain that classification
+        # while consuming argument-only fragments (including empty arguments).
+        deltas = [{"tool_calls": [{"index": 0, "id": "call_search", "type": "function",
+                                   "function": {"name": "web_"}}]},
+                  {"tool_calls": [{"index": 0, "function": {"name": "search"}}]}]
+        midpoint = len(arguments) // 2
+        deltas.extend({"tool_calls": [{"index": 0, "function": {"arguments": part}}]}
+                      for part in (arguments[:midpoint], arguments[midpoint:]))
+    frames = [{"id": "chatcmpl_search", "object": "chat.completion.chunk", "model": VLLM_MODEL,
+               "choices": [{"index": 0, "delta": part, "finish_reason": reason}]}
+              for part, reason in [*((delta, None) for delta in deltas), ({}, finish_reason)]]
+    backend.raw_stream = ("".join("data: " + json.dumps(frame) + "\n\n" for frame in frames)
+                          + "data: [DONE]\n\n").encode()
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["finite", "streaming"])
+@pytest.mark.parametrize("finish_reason,reason", [("length", "max_output_tokens"),
+                                                 ("content_filter", "content_filter")])
+@pytest.mark.parametrize("arguments", ['{"queries":["par', "", '{"queries":["complete"]}'],
+                         ids=["truncated", "empty", "complete-json"])
+def test_interrupted_web_search_preserves_incomplete(
+    interrupted_web_search_client, stream, finish_reason, reason, arguments,
+):
+    client, backend, searches = interrupted_web_search_client
+    _set_search_completion(backend, arguments, finish_reason)
+    response = client.responses.create(model=VLLM_MODEL, input="Search", store=False,
+                                       stream=stream, tools=[{"type": "web_search"}],
+                                       max_output_tokens=16)
+    if stream:
+        events = _collect_stream(response)
+        terminals = [event for event in events if event.type in TERMINAL_RESPONSE_EVENTS]
+        assert [event.type for event in terminals] == ["response.incomplete"]
+        response = terminals[0].response
+        done = [event.item.model_dump(exclude_none=True) for event in events
+                if event.type == "response.output_item.done"]
+        assert done == [item.model_dump(exclude_none=True) for item in response.output]
+        assert [event.output_index for event in events if event.type == "response.output_item.done"] == [0]
+        assert not any(event.type.startswith("response.web_search_call.") for event in events), (
+            "an interrupted argument string must not claim search execution progress"
+        )
+    assert response.status == "incomplete"
+    assert response.incomplete_details.reason == reason
+    item, = response.output
+    assert item.type == "web_search_call"
+    assert item.status == "failed"
+    assert item.model_dump(exclude_none=True).get("action") is None
+    assert searches == [], "an interrupted call must never reach the search provider"
+    assert len(backend.captured_bodies) == 1, "an interrupted response must not resume inference"
+    assert backend.captured_bodies[0]["max_completion_tokens"] == 16
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["finite", "streaming"])
+def test_completed_web_search_still_executes(interrupted_web_search_client, stream):
+    client, backend, searches = interrupted_web_search_client
+    _set_search_completion(backend, '{"queries":["complete"]}', "tool_calls")
+    response = client.responses.create(model=VLLM_MODEL, input="Search", store=False,
+                                       stream=stream, tools=[{"type": "web_search"}])
+    if stream:
+        events = _collect_stream(response)
+        assert events[-1].type == "response.completed"
+        response = events[-1].response
+    assert response.status == "completed"
+    assert response.output_text == "fixture-answer"
+    assert len(searches) == 1
+    assert len(backend.captured_bodies) == 2
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["finite", "streaming"])
+def test_malformed_completed_web_search_still_fails(interrupted_web_search_client, stream):
+    client, backend, searches = interrupted_web_search_client
+    _set_search_completion(backend, '{"queries":["par', "tool_calls")
+    options = dict(model=VLLM_MODEL, input="Search", store=False,
+                   stream=stream, tools=[{"type": "web_search"}])
+    if stream:
+        events = _collect_stream(client.responses.create(**options))
+        assert events[-1].type == "response.failed"
+        assert events[-1].response.error.code == "server_error"
+    else:
+        with pytest.raises(APIStatusError) as error:
+            client.responses.create(**options)
+        assert error.value.status_code == 500
+    assert searches == []
+    assert len(backend.captured_bodies) == 1
+
+
 @pytest.fixture(scope="session")
 def web_search_chat_streaming_proxy(
     tmp_path_factory, request, search_server, backend_endpoint, nemo_guardrails_server
@@ -3753,14 +3923,17 @@ class TestOpenAIResponsesVLLM:
             f"filename); got input_text parts: {reentry_texts!r}"
         )
 
-    def test_hosted_web_search_enforces_allowed_domains(self, witness_tool_client):
+    @pytest.mark.parametrize("max_tool_calls", [None, 1], ids=["no-response-cap", "response-cap"])
+    def test_hosted_web_search_enforces_allowed_domains(self, witness_tool_client, max_tool_calls):
         """Native hosted search drops provider results outside ``allowed_domains`` (#1768).
 
         The Brave mock returns one result inside and one outside the allow-list.
         Only the allowed result may reach the model re-entry or the public
         ``action.sources``; the provider cannot be trusted to apply the filter.
+        Exercise dispatch with and without response-wide tool-call admission.
         """
         client, forwarded = witness_tool_client
+        tool_limit = {} if max_tool_calls is None else {"max_tool_calls": max_tool_calls}
         BraveSearchHandler.reset()
         BraveSearchHandler.extra_results = [
             {
@@ -3775,9 +3948,9 @@ class TestOpenAIResponsesVLLM:
                 input="DOMAIN-FILTER-1768",
                 tools=[{"type": "web_search", "filters": {"allowed_domains": ["example.com"]}}],
                 include=["web_search_call.action.sources"],
-                max_tool_calls=1,
                 store=False,
                 extra_headers={"x-user-brave-key": "controlled-test-only"},
+                **tool_limit,
             )
             assert response.status == "completed", (
                 "the filtered response should complete: "
@@ -6047,6 +6220,7 @@ class TestResponsesCompactionVLLM:
         assert len(CompactionHandler.requests) == before + 1, (
             "a valid explicit compact must make exactly one summarization callout"
         )
+        assert CompactionHandler.transports[-1] == ("/summary", "compact", None)
         conversation = CompactionHandler.requests[-1]["messages"][1]["content"]
         assert safe_summary in conversation, "the reasoning summary must reach the summarizer"
         assert raw_reasoning not in conversation, (
@@ -11397,9 +11571,6 @@ def streaming_mcp_failure_client(
         backend_endpoint=backend_endpoint,
         mcp_endpoint=f"http://127.0.0.1:{dead_mcp_port}/mcp",
         nemo_port=nemo_guardrails_server,
-        # The broker reports a failed backend discovery as an empty tool list;
-        # this test covers the connector's own listing-failure lifecycle.
-        url_connector=True,
     )
     binary = _find_binary()
 
@@ -11445,14 +11616,8 @@ class TestStreamingMcpDiscoveryFailureVLLM:
     stream -- and, when ``store`` is effective, the failed resource must be
     retrievable via the SDK.
 
-    The failure is triggered through the operator-configured connector when
-    its URL points at a dead loopback port. The agentic config enables
-    ``insecure_options.allow_private_upstreams``, so the loopback MCP callout
-    passes SSRF validation and the refused connection is classified as a
-    genuine *runtime* discovery failure (-> 200 SSE lifecycle) rather than a
-    local SSRF policy rejection (-> HTTP error). Discovery failures
-    short-circuit in the request phase, so vLLM is never contacted -- this
-    test validates the proxy + SDK streaming contract, not model inference.
+    The configured broker discovers tools from a dead loopback endpoint.
+    The broker returns a JSON-RPC error to the connector before inference.
 
     Complements the Rust integration suite, which asserts the raw SSE bytes:
     here we prove the official OpenAI Python SDK parses those frames into a
@@ -11497,6 +11662,7 @@ class TestStreamingMcpDiscoveryFailureVLLM:
         assert event_types[0] == "response.created", event_types
         assert event_types[-1] == "response.failed", event_types
         assert "response.mcp_list_tools.failed" in event_types, event_types
+        assert "response.mcp_list_tools.completed" not in event_types, event_types
 
         # The terminal response carries the failure, not a partial success.
         assert failed_response is not None, event_types

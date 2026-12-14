@@ -294,6 +294,7 @@ impl HttpFilter for TokenUsageMetricsFilter {
 
 fn resolve_model<'a>(ctx: &'a HttpFilterContext<'_>) -> Option<&'a str> {
     [
+        "model_selection.effective_model",
         MODEL_PROVIDER_CLIENT_MODEL_METADATA,
         "openai_responses_request.model",
         "openai_chat_completions_request.model",
@@ -494,6 +495,25 @@ mod tests {
         ctx.record_ai_metadata(MODEL_PROVIDER_CLIENT_MODEL_METADATA, "gpt-4o");
         ctx.record_ai_metadata("openai_chat_completions_request.model", "provider-model");
         assert_eq!(resolve_model(&ctx), Some("gpt-4o"));
+    }
+
+    #[tokio::test]
+    async fn effective_selection_wins_and_still_obeys_model_allowlist() {
+        for (selected, expected) in [("claude-sonnet-4", "claude-sonnet-4"), ("unlisted-selected", "other")] {
+            let filter = filter();
+            let req = make_request(http::Method::POST, "/v1/chat/completions");
+            let mut ctx = make_filter_context(&req);
+            ctx.record_ai_metadata(DEFAULT_TENANT_METADATA_KEY, "alice");
+            ctx.record_ai_metadata("model_selection.effective_model", selected);
+            ctx.record_ai_metadata(MODEL_PROVIDER_CLIENT_MODEL_METADATA, "gpt-4o");
+            request(&filter, &mut ctx).await;
+            set_counts(&mut ctx, 1, 2, 3);
+            assert_eq!(resolve_model(&ctx), Some(selected));
+            let snapshot = emit(&filter, &mut ctx);
+            assert_eq!(value(&snapshot, "alice", expected, "total"), Some(3));
+            assert_eq!(value(&snapshot, "alice", "gpt-4o", "total"), None);
+            assert_eq!(value(&snapshot, "alice", "unknown", "total"), None);
+        }
     }
 
     #[tokio::test]

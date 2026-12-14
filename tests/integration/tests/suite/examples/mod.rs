@@ -94,6 +94,7 @@ mod mcp_broker_human_approval;
 mod mcp_kuadrant_gateway;
 #[cfg(all(feature = "model-catalog-filter", feature = "basic-auth-filter"))]
 mod model_catalog;
+pub(super) mod model_selection;
 mod model_to_header;
 mod model_to_header_body_limits;
 mod model_to_header_trust_existing;
