@@ -273,6 +273,35 @@ async fn streaming_request_is_accepted_and_selects_streaming_transport() {
     );
 }
 
+#[tokio::test]
+async fn initial_request_over_max_body_bytes_is_rejected_before_processing() {
+    let filter = test_filter_with_max_body_bytes(1024);
+    let request = make_request(Method::POST, "/v1/messages");
+    let mut ctx = make_filter_context(&request);
+    let mut body = Some(Bytes::from(
+        json!({
+            "model": "test",
+            "max_tokens": 32,
+            "messages": [{"role": "user", "content": "x".repeat(4096)}]
+        })
+        .to_string(),
+    ));
+
+    let action = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap();
+
+    let FilterAction::Reject(rejection) = action else {
+        panic!("an oversized initial request must be rejected, got {action:?}");
+    };
+    assert_eq!(rejection.status, 413);
+    assert!(
+        rejection
+            .body
+            .as_ref()
+            .is_some_and(|body| { String::from_utf8_lossy(body).contains("invalid_request_error") }),
+        "the rejection must use the Anthropic invalid-request envelope"
+    );
+}
+
 #[test]
 fn always_declares_streaming_capability() {
     // The transport is chosen per request, so the filter always advertises the

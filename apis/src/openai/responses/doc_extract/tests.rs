@@ -827,6 +827,52 @@ async fn function_call_output_input_file_extracted() {
     );
 }
 
+#[test]
+fn extraction_preserves_prompt_cache_breakpoints_in_input_and_history() {
+    for from_history in [false, true] {
+        for breakpoint in [
+            Some(serde_json::json!({"mode": "explicit", "ttl": "30m"})),
+            Some(serde_json::json!({"mode": "explicit", "ttl": "12h"})),
+            Some(serde_json::Value::Null),
+            None,
+        ] {
+            let mut part = serde_json::json!({
+                "type": "input_file", "filename": "result.txt", "file_data": text_file_data("tool output")
+            });
+            let mut expected = serde_json::json!({"type": "input_text", "text": "[Source: result.txt]\ntool output"});
+            if let Some(breakpoint) = breakpoint {
+                // Separate expected metadata remains available after the input owner is rewritten.
+                part["prompt_cache_breakpoint"] = breakpoint.clone();
+                expected["prompt_cache_breakpoint"] = breakpoint;
+            }
+            let mut messages = MessageHistory::from(vec![serde_json::json!({
+                "type": "function_call_output", "call_id": "call_123", "output": [part]
+            })]);
+            let original = messages.clone();
+            let mut budget = ExtractionBudget::new(&make_filter().config);
+
+            if from_history {
+                extract_history(&mut messages, 1, &mut budget).unwrap();
+            } else {
+                assert_eq!(
+                    extract_item_parts(messages.get_mut(0).unwrap(), &mut budget).unwrap(),
+                    1
+                );
+            }
+
+            assert_eq!(
+                messages[0]["output"],
+                serde_json::json!([expected]),
+                "history={from_history}"
+            );
+            assert_eq!(
+                original[0]["output"][0]["type"], "input_file",
+                "shared source history is unchanged"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn file_id_only_skipped() {
     let filter = make_filter();

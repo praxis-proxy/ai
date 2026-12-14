@@ -26,6 +26,7 @@ use std::time::Duration;
 
 use praxis_ai_store::{CatalogError, PoolConfig};
 use praxis_core::id::IdGenerator;
+pub use schema::StoreBindingMismatch;
 
 use crate::{
     PgTlsConfig,
@@ -78,6 +79,10 @@ impl PostgresFileCatalog {
     /// `SslMode::VerifyFull`. See [`PgTlsConfig`] for the
     /// certificate-authentication compliance profile.
     ///
+    /// `store_id` identifies the byte store (bucket and prefix) this catalog
+    /// serves. The first build binds it; a later build with another identity
+    /// fails with a [`StoreBindingMismatch`] inside [`CatalogError::Backend`].
+    ///
     /// `tenant_limit_bytes` is the single per-tenant quota: one limit for
     /// every tenant, no overrides and no file-count limit. It must not exceed
     /// `i64::MAX`, the range of the `BIGINT` column that charges it.
@@ -87,15 +92,23 @@ impl PostgresFileCatalog {
     /// Returns [`CatalogError::Backend`] (classified non-retryable) if
     /// `tenant_limit_bytes` exceeds `i64::MAX`, before any connection is made.
     ///
+    /// Returns [`CatalogError::Backend`] wrapping a [`StoreBindingMismatch`] if
+    /// the catalog is already bound to a different `store_id`.
+    ///
     /// Returns [`CatalogError::Backend`] if the connection fails (classified
     /// unavailable) or schema initialization fails (classified
     /// non-retryable), with the connection URL redacted.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is a distinct connection or catalog setting"
+    )]
     pub async fn new(
         database_url: &str,
         files_table: &str,
         tls: &PgTlsConfig<'_>,
         pool_config: Option<&PoolConfig>,
         tenant_limit_bytes: u64,
+        store_id: &str,
     ) -> Result<Self, CatalogError> {
         let tenant_limit_bytes = validate_tenant_limit(tenant_limit_bytes)?;
         let options = pg_connect_options(database_url, tls).map_err(|e| non_retryable(database_url, &e))?;
@@ -109,9 +122,12 @@ impl PostgresFileCatalog {
                 )))
             })?;
 
-        Box::pin(schema::initialize_files_schema(&pool, files_table))
+        Box::pin(schema::initialize_files_schema(&pool, files_table, store_id))
             .await
-            .map_err(|e| non_retryable(database_url, &e))?;
+            .map_err(|e| match e {
+                schema::InitializationError::Binding(mismatch) => CatalogError::Backend(Box::new(mismatch)),
+                schema::InitializationError::Store(e) => non_retryable(database_url, &e),
+            })?;
 
         tracing::info!(files = files_table, "postgres file catalog initialized");
         Ok(Self {

@@ -1051,7 +1051,7 @@ fn output_len_for_part(part_type: &str, source: ReferenceSource<'_>, resolved: &
 /// For `input_file` with `FileId`, writes raw base64 to `file_data`.
 /// For `input_file` with `FileUrl`, writes a data URI to `file_data`.
 /// For `input_image`, writes a `data:` URL to `image_url`.
-/// Populates `filename` from metadata when not already user-provided.
+/// Uses metadata for an absent or null `filename`, preserving explicit strings.
 #[expect(clippy::too_many_lines, reason = "explicit branching per part type and source")]
 fn rewrite_part(part: &mut serde_json::Value, part_type: &str, source: ReferenceKind, resolved: ResolvedFile) {
     let Some(obj) = part.as_object_mut() else {
@@ -1075,7 +1075,7 @@ fn rewrite_part(part: &mut serde_json::Value, part_type: &str, source: Reference
     match (part_type, source) {
         ("input_file", ReferenceKind::FileId) => {
             obj.insert("file_data".to_owned(), serde_json::Value::String(base64));
-            if !obj.contains_key("filename")
+            if obj.get("filename").is_none_or(serde_json::Value::is_null)
                 && let Some(filename) = filename
             {
                 obj.insert("filename".to_owned(), serde_json::Value::String(filename));
@@ -1084,7 +1084,7 @@ fn rewrite_part(part: &mut serde_json::Value, part_type: &str, source: Reference
         ("input_file", ReferenceKind::FileUrl) => {
             let data_uri = format!("data:{content_type};base64,{base64}");
             obj.insert("file_data".to_owned(), serde_json::Value::String(data_uri));
-            if !obj.contains_key("filename")
+            if obj.get("filename").is_none_or(serde_json::Value::is_null)
                 && let Some(filename) = filename
             {
                 obj.insert("filename".to_owned(), serde_json::Value::String(filename));
@@ -1938,43 +1938,75 @@ mod tests {
 
     #[test]
     fn rewrite_part_preserves_user_filename_on_input_file() {
-        let mut part = serde_json::json!({
-            "type": "input_file",
-            "file_id": "file-abc",
-            "filename": "user-provided.pdf"
-        });
-        let resolved = ResolvedFile {
-            base64: "JVBER".to_owned(),
-            content_type: "application/pdf".to_owned(),
-            filename: Some("api-filename.pdf".to_owned()),
-        };
-        rewrite_part(&mut part, "input_file", ReferenceKind::FileId, resolved);
+        for source in [ReferenceKind::FileId, ReferenceKind::FileUrl] {
+            for filename in ["user-provided.pdf", ""] {
+                let mut part = serde_json::json!({
+                    "type": "input_file",
+                    "filename": filename
+                });
+                let resolved = ResolvedFile {
+                    base64: "JVBER".to_owned(),
+                    content_type: "application/pdf".to_owned(),
+                    filename: Some("api-filename.pdf".to_owned()),
+                };
+                rewrite_part(&mut part, "input_file", source, resolved);
 
-        assert_eq!(
-            part["filename"].as_str().unwrap(),
-            "user-provided.pdf",
-            "user-provided filename should take precedence over metadata"
-        );
+                assert_eq!(
+                    part["filename"].as_str(),
+                    Some(filename),
+                    "explicit string filenames must take precedence over metadata for {source:?}"
+                );
+            }
+        }
     }
 
     #[test]
     fn rewrite_part_populates_filename_from_metadata() {
-        let mut part = serde_json::json!({
-            "type": "input_file",
-            "file_id": "file-abc"
-        });
-        let resolved = ResolvedFile {
-            base64: "SGVsbG8=".to_owned(),
-            content_type: "text/plain".to_owned(),
-            filename: Some("test.txt".to_owned()),
-        };
-        rewrite_part(&mut part, "input_file", ReferenceKind::FileId, resolved);
+        for source in [ReferenceKind::FileId, ReferenceKind::FileUrl] {
+            for filename in [None, Some(serde_json::Value::Null)] {
+                let mut part = serde_json::json!({"type": "input_file"});
+                if let Some(filename) = filename {
+                    part["filename"] = filename;
+                }
+                let resolved = ResolvedFile {
+                    base64: "SGVsbG8=".to_owned(),
+                    content_type: "text/plain".to_owned(),
+                    filename: Some("test.txt".to_owned()),
+                };
+                rewrite_part(&mut part, "input_file", source, resolved);
 
-        assert_eq!(
-            part["filename"].as_str().unwrap(),
-            "test.txt",
-            "filename should be populated from metadata when not provided by user"
-        );
+                assert_eq!(
+                    part["filename"].as_str(),
+                    Some("test.txt"),
+                    "missing and null filenames must use metadata for {source:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rewrite_part_without_metadata_filename_preserves_missing_or_null() {
+        for source in [ReferenceKind::FileId, ReferenceKind::FileUrl] {
+            for filename in [None, Some(serde_json::Value::Null)] {
+                let mut part = serde_json::json!({"type": "input_file"});
+                if filename.is_some() {
+                    part["filename"] = serde_json::Value::Null;
+                }
+                let resolved = ResolvedFile {
+                    base64: "SGVsbG8=".to_owned(),
+                    content_type: "text/plain".to_owned(),
+                    filename: None,
+                };
+                rewrite_part(&mut part, "input_file", source, resolved);
+
+                assert_eq!(
+                    part.get("filename"),
+                    filename.as_ref(),
+                    "a missing metadata filename must not invent a name for {source:?}"
+                );
+                assert!(part["file_data"].is_string(), "resolved content must remain available");
+            }
+        }
     }
 
     #[test]
