@@ -456,7 +456,7 @@ VLLM_MODEL=Qwen/Qwen3-8B VLLM_TEST_BACKEND=live \
   regression, the headless `opencode run` and `pi --print` forms, each
   OpenCode major's credential recipes, and how the 2.x plugin and pi's
   credential recipe behave when they fail.
-- [`vllm/README.md`](../../vllm/README.md): GPU container build, run, health
-  check, and hardware/model rationale.
+- [`vllm/README.md`](../../vllm/README.md): vLLM container build, run, health
+  check, and hardware/model rationale (GPU and CPU).
 - [llmd-integration-testing.md](llmd-integration-testing.md): adjacent CPU-side
   `llm-d-inference-sim` tests.
