@@ -17,6 +17,11 @@ use praxis_filter::{FilterPipeline, FilterRegistry};
 use praxis_protocol::ListenerPipelines;
 use praxis_tls::ClientCertMode;
 
+#[cfg(feature = "complexity-policy")]
+mod complexity_policy;
+#[cfg(feature = "complexity-policy")]
+pub use complexity_policy::validate_complexity_policy_pipeline;
+
 // -----------------------------------------------------------------------------
 // Pipeline Resolution
 // -----------------------------------------------------------------------------
@@ -237,6 +242,8 @@ fn build_listener_pipelines(
             &config.clusters,
             &listener.name,
         )?;
+        #[cfg(feature = "complexity-policy")]
+        validate_complexity_policy_pipeline(&entries, &chains, &listener.name)?;
         let mut pipeline = FilterPipeline::build_with_chains(
             &mut entries,
             &registry,
