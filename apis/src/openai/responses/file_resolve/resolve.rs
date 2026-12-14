@@ -600,11 +600,15 @@ impl FilesApiClient {
         // Box the transport future so its frame stays off the resolution stack.
         match outbound {
             Some(outbound) => Box::pin(self.client.get_via_chain(target, request_headers, max_bytes, outbound)).await,
-            None => Err(ApiClientError::Transport {
-                source: crate::subrequest::SubRequestError::InvalidRequest(
-                    "missing Files API callout scope".to_owned(),
-                ),
-            }),
+            None => {
+                tracing::error!("Files API resolution reached a file ID without staging its callout scope");
+                debug_assert!(false, "file ID pre-scan must stage the Files API callout scope");
+                Err(ApiClientError::Transport {
+                    source: crate::subrequest::SubRequestError::InvalidRequest(
+                        "missing Files API callout scope".to_owned(),
+                    ),
+                })
+            },
         }
     }
 

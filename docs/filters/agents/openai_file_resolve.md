@@ -11,7 +11,7 @@ The inference backend must support the resulting inline content part. This filte
 
 This filter resolves references inside Responses requests; it does not proxy client-facing Files API operations. Route `/v1/files` and its subresources to the configured Files API with the standard `router` and `load_balancer` filters.
 
-The top-level Files API cluster supplies endpoint policy and TLS for metadata and content requests. The caller-scoped credential, when configured, is injected only on attempts to that cluster.
+The top-level Files API cluster supplies endpoint policy and TLS for metadata and content requests. The caller-scoped credential, when configured, is injected only on attempts to that cluster. It replaces any `Authorization` value written by the outbound chain, including `credential_injection`. This precedence applies only to resolver callouts.
 
 ## Configuration
 

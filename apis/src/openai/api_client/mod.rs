@@ -119,8 +119,9 @@ fn should_copy_forward_header(name: &http::HeaderName, request_headers: &HeaderM
 impl ApiClient {
     /// Build a new client from validated configuration.
     ///
-    /// The base URL should already be validated with
-    /// [`validate_base_url`].
+    /// Validate a URL base with [`validate_base_url`] before construction.
+    /// For Files API cluster callouts, validate the origin-form path prefix
+    /// with `validate_files_api_path` while binding the cluster.
     pub(crate) fn new(config: ApiClientConfig) -> Self {
         let ApiClientConfig {
             api_base,
@@ -280,23 +281,26 @@ impl ApiClient {
         body: Bytes,
         max_response_bytes: usize,
     ) -> Result<SubResponse, ApiClientError> {
+        let Some((origin, address_policy)) = &self.direct_target else {
+            return Err(ApiClientError::Transport {
+                source: SubRequestError::InvalidRequest(
+                    "cluster-path clients require a bound Files API callout".to_owned(),
+                ),
+            });
+        };
         let candidate_origin = ::url::Url::parse(url)
             .map_err(|_error| ApiClientError::Transport {
                 source: SubRequestError::InvalidRequest("malformed callout URL".to_owned()),
             })?
             .origin()
             .ascii_serialization();
-        let Some((_, address_policy)) = self
-            .direct_target
-            .as_ref()
-            .filter(|(origin, _)| *origin == candidate_origin)
-        else {
+        if *origin != candidate_origin {
             return Err(ApiClientError::Transport {
                 source: SubRequestError::InvalidRequest(
                     "callout URL changed the configured credential origin".to_owned(),
                 ),
             });
-        };
+        }
         let request = SubRequest {
             method,
             uri: http::Uri::default(),

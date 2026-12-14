@@ -116,7 +116,9 @@ use crate::{
 ///
 /// The top-level Files API cluster supplies endpoint policy and TLS for
 /// metadata and content requests. The caller-scoped credential, when
-/// configured, is injected only on attempts to that cluster.
+/// configured, is injected only on attempts to that cluster. It replaces
+/// any `Authorization` value written by the outbound chain, including
+/// `credential_injection`. This precedence applies only to resolver callouts.
 ///
 /// # YAML
 ///

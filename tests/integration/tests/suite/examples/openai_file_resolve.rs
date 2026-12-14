@@ -74,7 +74,11 @@ fn files_api_cluster_requires_client_certificate() {
 
 #[test]
 fn files_api_cluster_applies_literal_and_hostname_private_policies() {
-    let files = start_files_api_stub();
+    let ipv4 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let files = ipv4.local_addr().unwrap().port();
+    let ipv6 = TcpListener::bind(("::1", files)).unwrap();
+    serve_files_api(ipv4);
+    serve_files_api(ipv6);
     let inference = StatefulCapturingBackend::new(vec![(200, "{}".to_owned())]).start_with_shutdown();
     for endpoint in [format!("127.0.0.1:{files}"), "169.254.169.254:80".to_owned()] {
         let mut config = cluster_example(files, inference.port());
@@ -570,6 +574,11 @@ filter_chains:
             - filter: project_state_owner_headers
               tenant_header: x-tenant-id
               subject_header: x-user-id
+            - filter: credential_injection
+              clusters:
+                - name: files-api
+                  header: Authorization
+                  value: "Bearer operator-default"
             - filter: headers
               request_set:
                 - name: x-file-callout
@@ -660,14 +669,16 @@ fn start_files_api_stub_with_auth_requirements(require_scoped_context: bool) -> 
 pub(super) fn start_files_api_stub() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
+    serve_files_api(listener);
+    port
+}
 
+fn serve_files_api(listener: TcpListener) {
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             std::thread::spawn(move || handle_files_api_request(stream));
         }
     });
-
-    port
 }
 
 fn handle_files_api_request_auth(mut stream: std::net::TcpStream, require_scoped_context: bool) {
