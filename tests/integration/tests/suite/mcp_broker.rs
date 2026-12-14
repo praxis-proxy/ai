@@ -1247,7 +1247,8 @@ mod stateless_policy {
         net::TcpStream,
         path::Path,
         sync::mpsc,
-        time::Duration,
+        thread::sleep,
+        time::{Duration, Instant},
     };
 
     use openssl::sha::sha256;
@@ -1263,6 +1264,137 @@ mod stateless_policy {
 
     /// Prefix of the two local fixture credentials.
     const KEY_PREFIX: &str = "mcp-test-";
+
+    #[test]
+    fn access_log_records_allowed_and_denied_tool_calls() {
+        const TOOL: &str = "weather_get_weather";
+
+        let weather = super::start_discovering_tool_backend("get_weather");
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("access.ndjson");
+        write_policy(
+            dir.path(),
+            r#"routes:
+  - tool: weather_get_weather
+    authorization:
+      pre_invocation:
+        - "require(subject.id == 'alice')"
+    assertions:
+      request:
+        headers:
+          - name: x-audit-caller
+            from: subject.id
+"#,
+        );
+        let mut config = stateless_policy_config(
+            free_port(),
+            &dir.path().join("policy.yaml"),
+            &[("weather-mcp", weather.port())],
+            r#"      - filter: mcp
+        name: mcp-broker
+        path: /mcp
+        protocol_profile: stateless
+        servers:
+          - name: weather
+            cluster: weather-mcp
+            path: /mcp
+            tool_prefix: "weather_"
+            tools:
+              - name: get_weather
+                description: Get current weather"#,
+        );
+        let filters: Vec<_> = serde_yaml::from_str(&format!(
+            r#"
+- filter: trace_context
+- filter: access_log
+  fields:
+    - request_id
+    - trace_id
+    - status
+    - cluster
+    - upstream
+    - metadata.mcp.method
+    - metadata.mcp.name
+    - response_header.x-policy-violation
+    - request_header.x-audit-caller
+  response_headers: [x-policy-violation]
+  request_headers: [x-audit-caller]
+  sink:
+    type: file
+    path: "{}"
+"#,
+            log_path.display(),
+        ))
+        .unwrap();
+        config.filter_chains[0].filters.splice(..0, filters);
+        let proxy = start_proxy(&config);
+
+        let body = stateless_rpc_body(1, "tools/call", Some(r#""name":"weather_get_weather","arguments":{}"#));
+        for (index, (caller, status)) in [(Some("alice"), 200), (Some("bob"), 200), (None, 401)]
+            .into_iter()
+            .enumerate()
+        {
+            let request = match caller {
+                Some(caller) => policy_post("localhost", caller, &body, "tools/call", Some(TOOL)),
+                None => stateless_post_with_headers("/mcp", &body, "tools/call", Some(TOOL), "Host: localhost\r\n"),
+            };
+            let response = http_send(proxy.addr(), &request);
+            assert_eq!(parse_status(&response), status, "{caller:?}: {response}");
+
+            let record = read_access_record(&log_path, index + 1);
+            assert_eq!(record["status"], status.to_string(), "{caller:?}: {record}");
+            assert_eq!(record["metadata.mcp.method"], "tools/call", "{caller:?}: {record}");
+            assert_eq!(record["metadata.mcp.name"], TOOL, "{caller:?}: {record}");
+            let request_id = record["request_id"].as_str().expect("logged request ID");
+            assert!(!request_id.is_empty() && request_id != "-", "{caller:?}: {record}");
+
+            let requests = weather.requests();
+            assert_eq!(requests.len(), 1, "only Alice's call should reach weather");
+            if caller == Some("alice") {
+                let result: Value = serde_json::from_str(&parse_body(&response)).unwrap();
+                assert_eq!(result["result"]["content"][0]["text"], "get_weather");
+                let upstream_headers = format!("{}\r\n\r\n", requests[0].headers);
+                assert_eq!(
+                    parse_header(&upstream_headers, "x-request-id").as_deref(),
+                    Some(request_id)
+                );
+                assert_eq!(record["cluster"], "weather-mcp");
+                assert_eq!(record["upstream"], format!("127.0.0.1:{}", weather.port()));
+                assert_eq!(record["request_header.x-audit-caller"], "alice");
+                assert_eq!(
+                    parse_header(&upstream_headers, "x-audit-caller").as_deref(),
+                    Some("alice")
+                );
+            } else {
+                assert_eq!(record["cluster"], "-", "{caller:?}: {record}");
+                assert_eq!(record["upstream"], "-", "{caller:?}: {record}");
+                if caller == Some("bob") {
+                    let denied: Value = serde_json::from_str(&parse_body(&response)).unwrap();
+                    assert_eq!(denied["error"]["code"], -32001, "{denied}");
+                }
+                assert!(
+                    parse_header(&response, "x-policy-violation").is_some(),
+                    "{caller:?}: {response}"
+                );
+            }
+        }
+    }
+
+    fn read_access_record(path: &Path, expected_count: usize) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let log = fs::read_to_string(path).unwrap();
+            if log.ends_with('\n') && log.lines().count() >= expected_count {
+                assert_eq!(log.lines().count(), expected_count, "access log:\n{log}");
+                return serde_json::from_str(log.lines().next_back().unwrap()).expect("valid NDJSON access record");
+            }
+            assert!(
+                Instant::now() < deadline,
+                "expected {expected_count} access records:\n{log}"
+            );
+            sleep(Duration::from_millis(20));
+        }
+    }
 
     #[test]
     fn elicitation_retry_checks_policy_and_reaches_the_same_server() {
