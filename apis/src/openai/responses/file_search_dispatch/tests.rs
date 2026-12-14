@@ -20,9 +20,8 @@ use serde_json::{Value, json};
 
 use super::{
     client::{
-        ContentChunk, ContentChunkType, FileSearchClient, FileSearchClientConfig, MAX_CONCURRENT_SEARCHES,
-        MAX_QUERY_BYTES, MAX_SEARCH_REQUEST_BYTES, MAX_VECTOR_STORE_ID_BYTES, SearchResult, VectorStoreSearchRequest,
-        request_error,
+        ContentChunk, ContentChunkType, MAX_CONCURRENT_SEARCHES, MAX_QUERY_BYTES, MAX_SEARCH_REQUEST_BYTES,
+        MAX_VECTOR_STORE_ID_BYTES, SearchResult, VectorStoreSearchRequest, request_error,
     },
     config::{FileSearchFilterConfig, ValidatedConfig, build_config_with_client},
     *,
@@ -60,14 +59,14 @@ fn retained_file_fanout_cap_has_exact_preflight_boundary() {
 fn minimal_config_uses_safe_defaults() {
     let raw: FileSearchFilterConfig = serde_yaml::from_str(
         r#"
-        vector_store_url: "https://8.8.8.8"
+        cluster: vector-stores
         outbound_chain: vector_store_chain
         "#,
     )
     .unwrap();
     let config = build_config_with_client(&raw, test_subrequest_client()).unwrap();
 
-    assert_eq!(config.base_url, "https://8.8.8.8");
+    assert_eq!(config.base_path, "");
     assert_eq!(config.max_response_bytes, 10_485_760);
     assert_eq!(config.max_total_response_bytes, 67_108_864);
     assert_eq!(config.max_state_bytes, 52_428_800);
@@ -77,13 +76,14 @@ fn minimal_config_uses_safe_defaults() {
 #[test]
 fn config_rejects_unknown_and_removed_circuit_breaker_fields() {
     for yaml in [
-        "outbound_chain: vector_store_chain\nvector_store_url: https://8.8.8.8\nunknown: true\n",
-        "outbound_chain: vector_store_chain\nvector_store_url: https://8.8.8.8\ncircuit_breaker: {}\n",
-        "outbound_chain: vector_store_chain\nvector_store_url: https://8.8.8.8\nsearch_template: '{query}'\n",
-        "outbound_chain: vector_store_chain\nvector_store_url: https://8.8.8.8\nannotation_template: '{content}'\n",
-        "outbound_chain: vector_store_chain\nvector_store_url: https://8.8.8.8\ncontext_template: '{results}'\n",
+        "outbound_chain: vector_store_chain\ncluster: vector-stores\nunknown: true\n",
+        "outbound_chain: vector_store_chain\ncluster: vector-stores\ncircuit_breaker: {}\n",
+        "outbound_chain: vector_store_chain\ncluster: vector-stores\nsearch_template: '{query}'\n",
+        "outbound_chain: vector_store_chain\ncluster: vector-stores\nannotation_template: '{content}'\n",
+        "outbound_chain: vector_store_chain\ncluster: vector-stores\ncontext_template: '{results}'\n",
+        "cluster: vector-stores\nvector_store_url: https://8.8.8.8\n",
         // The removed per-filter SSRF opt-in is now an unknown field.
-        "outbound_chain: vector_store_chain\nvector_store_url: https://8.8.8.8\nallow_private_url: true\n",
+        "outbound_chain: vector_store_chain\ncluster: vector-stores\nallow_private_url: true\n",
     ] {
         assert!(
             serde_yaml::from_str::<FileSearchFilterConfig>(yaml).is_err(),
@@ -93,52 +93,28 @@ fn config_rejects_unknown_and_removed_circuit_breaker_fields() {
 }
 
 #[test]
-fn config_rejects_ambiguous_or_invalid_urls() {
-    for url in [
+fn config_rejects_invalid_paths() {
+    for path in [
         "",
-        "ftp://8.8.8.8",
-        "https://user:pass@8.8.8.8",
-        "https://8.8.8.8?token=x",
-        "https://8.8.8.8#fragment",
-        "http://[2606:4700:4700::1111]garbage",
-        "http://[::1",
+        "relative",
+        "https://other.example",
+        "//other.example",
+        "/api/../files",
+        "/api/%2e%2e/files",
+        r"/api\other",
+        "/api?token=x",
+        "/api#fragment",
+        "/a b",
     ] {
-        let result = parse_config(&format!("vector_store_url: '{url}'\n"));
-        assert!(result.is_err(), "URL must be rejected: {url}");
+        let error = parse_config(&format!("cluster: vector-stores\npath: '{path}'\n"))
+            .err()
+            .expect("invalid path must fail");
+        let message = error.to_string();
+        assert!(message.contains("openai_file_search_dispatch"));
+        assert!(message.contains("vector-stores"));
+        assert!(message.contains("path must start"));
     }
-}
-
-#[test]
-fn config_defers_permitted_private_targets_to_the_connect_time_ssrf_gate() {
-    // Private/loopback literals and DNS names all pass config-time structural
-    // validation. SSRF is decided at connect time by `prepare_url_target`, which
-    // honours `insecure_options.allow_private_upstreams`; startup cannot see that
-    // flag, so it must not reject a literal private target here (that would make
-    // the central opt-in unable to ever permit one).
-    for url in [
-        "http://localhost:8001",
-        "http://127.0.0.1:8001",
-        "http://10.0.0.1:8001",
-        "http://169.254.1.1:8001",
-        "http://100.64.0.1:8001",
-        "http://0.7.8.9:8001",
-        "http://[::1]:8001",
-        "http://[::ffff:10.0.0.1]:8001",
-        "http://vector-store.example:8001",
-    ] {
-        assert!(
-            parse_config(&format!("vector_store_url: '{url}'\n")).is_ok(),
-            "private-address gating is deferred to the runtime hook: {url}"
-        );
-    }
-}
-
-#[test]
-fn config_rejects_cloud_metadata_before_runtime() {
-    assert!(
-        parse_config("vector_store_url: 'http://169.254.169.254:8001'\n").is_err(),
-        "cloud metadata must remain blocked independently of the runtime private-target opt-in"
-    );
+    assert!(parse_config("cluster: vector-stores\npath: /api/v2/\n").is_ok());
 }
 
 #[tokio::test]
@@ -161,11 +137,10 @@ async fn build_config_with_client_shares_connector_circuit_state() {
         }),
         usize::MAX,
     );
-    // Any structurally-valid target passes config-time validation; the callout
-    // still inherits the shared connector's circuit.
+    // The cluster callout inherits the shared connector’s circuit.
     let raw: FileSearchFilterConfig = serde_yaml::from_str(
         "
-vector_store_url: http://vector-store.test
+cluster: vector-stores
 outbound_chain: vector_store_chain
 ",
     )
@@ -194,12 +169,12 @@ outbound_chain: vector_store_chain
 #[test]
 fn config_validates_timeouts_and_budgets() {
     for yaml in [
-        "vector_store_url: https://8.8.8.8\ntimeout_ms: 0\n",
-        "vector_store_url: https://8.8.8.8\nmax_response_bytes: 0\n",
-        "vector_store_url: https://8.8.8.8\nmax_total_response_bytes: 0\n",
-        "vector_store_url: https://8.8.8.8\nmax_response_bytes: 100\nmax_total_response_bytes: 99\n",
-        "vector_store_url: https://8.8.8.8\nmax_state_bytes: 0\n",
-        "vector_store_url: https://8.8.8.8\nmax_state_bytes: 268435457\n",
+        "cluster: vector-stores\ntimeout_ms: 0\n",
+        "cluster: vector-stores\nmax_response_bytes: 0\n",
+        "cluster: vector-stores\nmax_total_response_bytes: 0\n",
+        "cluster: vector-stores\nmax_response_bytes: 100\nmax_total_response_bytes: 99\n",
+        "cluster: vector-stores\nmax_state_bytes: 0\n",
+        "cluster: vector-stores\nmax_state_bytes: 268435457\n",
     ] {
         assert!(parse_config(yaml).is_err(), "invalid bound must fail: {yaml}");
     }
@@ -993,7 +968,7 @@ async fn ranking_filters_rewrite_policy_and_safe_path_are_sent_to_vector_store()
 #[tokio::test]
 async fn scoped_credentials_stay_pinned_to_config_upstream_despite_hostile_store_id() {
     // The vector-store destination is derived solely from operator config
-    // (`vector_store_url`); a client/model-controlled `vector_store_id` only fills
+    // (`cluster`); a client/model-controlled `vector_store_id` only fills
     // a single, percent-encoded path segment. A store ID crafted to look like an
     // alternate authority must not retarget the callout: the scoped credential
     // has to reach the config-pinned upstream and nowhere else. The 0.5.6 executor
@@ -1047,6 +1022,79 @@ async fn scoped_credentials_stay_pinned_to_config_upstream_despite_hostile_store
         request_line.contains("evil%2Eexample%2Ecom%2Fsteal"),
         "store ID must be percent-encoded into one path segment; got:\n{request_line}"
     );
+}
+
+#[tokio::test]
+async fn outbound_chain_cannot_read_or_retarget_scoped_credential() {
+    let intended = MockServer::json(200, &json!({"data": []}));
+    let other = MockServer::json(200, &json!({"data": []}));
+    let seen = Arc::new(AtomicUsize::new(0));
+    let mut registry = FilterRegistry::with_builtins();
+    let seen_in_filter = Arc::clone(&seen);
+    registry
+        .register_chain_binding(
+            "assert_no_credential",
+            Arc::new(move |_, _| Ok(Box::new(InspectCredential(Arc::clone(&seen_in_filter))))),
+        )
+        .unwrap();
+    let retarget = format!(
+        "- filter: router\n  routes: [{{path_prefix: /, cluster: other}}]\n- filter: load_balancer\n  clusters: [{{name: other, endpoints: ['127.0.0.1:{}']}}]",
+        other.port,
+    );
+    for chain in [retarget.as_str(), ""] {
+        let mut entries: Vec<FilterEntry> =
+            serde_yaml::from_str(&format!("- filter: assert_no_credential\n{chain}")).unwrap();
+        let outbound = FilterPipeline::build_with_chains(
+            &mut entries,
+            &registry,
+            &HashMap::new(),
+            &praxis_core::config::InsecureOptions {
+                allow_private_endpoints: true,
+                ..Default::default()
+            },
+            &[],
+        )
+        .unwrap();
+        let filter =
+            make_concrete_filter_with_outbound(intended.port, "user_credential: ogx_files\n", Arc::new(outbound));
+        let mut ctx = make_context(Some(one_pending_state(&["vs-a"])));
+        let mut credentials = CalloutCredentials::new();
+        credentials.insert("ogx_files".to_owned(), SecretString::from("Bearer scoped-user-a"));
+        ctx.extensions.insert(credentials);
+
+        assert!(matches!(dispatch(&filter, &mut ctx).await, FilterAction::Continue));
+        let state = ctx.extensions.get::<ResponsesState>().unwrap();
+        if chain.is_empty() {
+            assert!(state.dispatch_failure.is_none());
+            let requests = intended.requests();
+            assert_eq!(requests.len(), 1);
+            assert!(
+                requests[0]
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer scoped-user-a\r\n")
+            );
+        } else {
+            assert_eq!(state.dispatch_failure.as_ref().unwrap().status, 502);
+            assert!(intended.requests().is_empty());
+        }
+        assert!(other.requests().is_empty());
+    }
+    assert_eq!(seen.load(Ordering::Relaxed), 2);
+}
+
+struct InspectCredential(Arc<AtomicUsize>);
+
+#[async_trait::async_trait]
+impl HttpFilter for InspectCredential {
+    fn name(&self) -> &'static str {
+        "assert_no_credential"
+    }
+
+    async fn on_request(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+        assert!(!ctx.request.headers.contains_key(http::header::AUTHORIZATION));
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Ok(FilterAction::Continue)
+    }
 }
 
 #[tokio::test]
@@ -1394,14 +1442,12 @@ async fn whole_call_timeout_covers_slow_response_body() {
 
 #[tokio::test]
 async fn runtime_ssrf_gate_rejects_private_target_without_opt_in() {
-    // The store resolves to a loopback address. Without
-    // `allow_private_upstreams` on the outbound pipeline, the connect-time
-    // `prepare_url_target` hook must reject it before any dial. The closed policy
-    // records a 502 dispatch failure and leaves the call unreconciled, and the
-    // store never receives a request.
     let server = MockServer::json(200, &one_result("file-a", "a.txt", 0.9, "unreached"));
-    let filter =
-        make_concrete_filter_with_outbound(server.port, "on_failure: closed\n", deny_private_outbound_pipeline());
+    let filter = make_filter_for_endpoint(
+        &format!("localhost:{}", server.port),
+        "on_failure: closed\n",
+        test_outbound_pipeline(),
+    );
     let mut ctx = make_context(Some(one_pending_state(&["vs-a"])));
 
     assert!(matches!(dispatch(&filter, &mut ctx).await, FilterAction::Continue));
@@ -1964,12 +2010,8 @@ fn translate_skips_non_file_search() {
 // -----------------------------------------------------------------------------
 
 fn parse_config(yaml: &str) -> Result<ValidatedConfig, FilterError> {
-    // `outbound_chain` is a required field; inject a named reference so URL and
-    // budget assertions exercise `build_config_with_client` without every caller
-    // repeating the chain line.
-    let yaml = format!("outbound_chain: vector_store_chain\n{yaml}");
     let raw: FileSearchFilterConfig =
-        serde_yaml::from_str(&yaml).map_err(|error| -> FilterError { error.to_string().into() })?;
+        serde_yaml::from_str(yaml).map_err(|error| -> FilterError { error.to_string().into() })?;
     build_config_with_client(&raw, test_subrequest_client())
 }
 
@@ -1978,23 +2020,11 @@ fn test_subrequest_client() -> SubRequestClient {
     crate::subrequest::isolated_client(4)
 }
 
-/// An outbound pipeline that permits loopback/private upstreams so tests can
-/// dial the in-process `MockServer` on `127.0.0.1`. Production wires this policy
-/// from `insecure_options.allow_private_upstreams`; here we opt in explicitly.
+/// Default outbound policy. Literal loopback endpoints are enabled by the
+/// cluster fixture, while private hostname resolution is denied here.
 fn test_outbound_pipeline() -> Arc<FilterPipeline> {
     let registry = FilterRegistry::with_builtins();
-    let mut pipeline = FilterPipeline::build(&mut [], &registry).expect("empty pipeline builds");
-    pipeline.set_allow_private_upstreams(true);
-    Arc::new(pipeline)
-}
-
-/// An outbound pipeline that does not permit private upstreams, mirroring the
-/// default `insecure_options` posture. The connect-time SSRF hook rejects any
-/// resolved private/loopback address dialed through it.
-fn deny_private_outbound_pipeline() -> Arc<FilterPipeline> {
-    let registry = FilterRegistry::with_builtins();
-    let pipeline = FilterPipeline::build(&mut [], &registry).expect("empty pipeline builds");
-    Arc::new(pipeline)
+    Arc::new(FilterPipeline::build(&mut [], &registry).expect("empty pipeline builds"))
 }
 
 /// An outbound pipeline whose single `headers` filter stamps a request header on
@@ -2009,8 +2039,7 @@ fn outbound_pipeline_stamping_header(name: &str, value: &str) -> Arc<FilterPipel
         ))
         .expect("headers filter entry parses"),
     ];
-    let mut pipeline = FilterPipeline::build(&mut entries, &registry).expect("headers pipeline builds");
-    pipeline.set_allow_private_upstreams(true);
+    let pipeline = FilterPipeline::build(&mut entries, &registry).expect("headers pipeline builds");
     Arc::new(pipeline)
 }
 
@@ -2028,8 +2057,7 @@ fn outbound_pipeline_projecting_owner() -> Arc<FilterPipeline> {
         )
         .expect("state-owner projection entry parses"),
     ];
-    let mut pipeline = FilterPipeline::build(&mut entries, &registry).expect("owner projection pipeline builds");
-    pipeline.set_allow_private_upstreams(true);
+    let pipeline = FilterPipeline::build(&mut entries, &registry).expect("owner projection pipeline builds");
     Arc::new(pipeline)
 }
 
@@ -2068,28 +2096,52 @@ fn make_concrete_filter_with_outbound(
     extra: &str,
     outbound: Arc<FilterPipeline>,
 ) -> FileSearchDispatchFilter {
-    // Parse budgets/policy through the real config path with a DNS placeholder URL,
-    // then repoint the client at the in-process `MockServer`. The supplied outbound
-    // pipeline decides whether the runtime SSRF hook allows the loopback dial.
-    let yaml = format!("vector_store_url: 'http://vector-store.test'\noutbound_chain: vector_store_chain\n{extra}");
-    let raw: FileSearchFilterConfig = serde_yaml::from_str(&yaml).unwrap();
+    make_filter_for_endpoint(&format!("127.0.0.1:{port}"), extra, outbound)
+}
+
+fn make_filter_for_endpoint(endpoint: &str, extra: &str, outbound: Arc<FilterPipeline>) -> FileSearchDispatchFilter {
+    let raw: FileSearchFilterConfig = serde_yaml::from_str(&format!("cluster: vector-stores\n{extra}")).unwrap();
     let validated = build_config_with_client(&raw, test_subrequest_client()).unwrap();
-    let client = FileSearchClient::new(FileSearchClientConfig {
-        base_url: format!("http://127.0.0.1:{port}"),
-        credential_authority: format!("127.0.0.1:{port}"),
-        subrequest_client: validated.subrequest_client,
-        forward_header_names: validated.forward_header_names,
-        on_failure: validated.on_failure,
-        max_response_bytes: validated.max_response_bytes,
-        max_total_response_bytes: validated.max_total_response_bytes,
-        timeout: validated.timeout,
-    });
-    FileSearchDispatchFilter {
-        client,
-        outbound,
-        max_state_bytes: validated.max_state_bytes,
-        on_failure: validated.on_failure,
-        user_credential_slot: validated.user_credential,
+    let cluster: praxis_core::config::Cluster =
+        serde_yaml::from_str(&format!("name: vector-stores\nendpoints: ['{endpoint}']")).unwrap();
+    let resolved = Arc::new(Mutex::new(None));
+    let sink = Arc::clone(&resolved);
+    let mut registry = FilterRegistry::with_builtins();
+    registry
+        .register_chain_binding(
+            "capture_cluster",
+            Arc::new(move |_, ctx| {
+                *sink.lock().unwrap() = Some(ctx.cluster("vector-stores")?);
+                Ok(Box::new(ClusterCapture))
+            }),
+        )
+        .unwrap();
+    let mut entries = [serde_yaml::from_str("filter: capture_cluster").unwrap()];
+    FilterPipeline::build_with_chains(
+        &mut entries,
+        &registry,
+        &HashMap::new(),
+        &praxis_core::config::InsecureOptions {
+            allow_private_endpoints: true,
+            ..Default::default()
+        },
+        &[cluster],
+    )
+    .unwrap();
+    let cluster = resolved.lock().unwrap().take().unwrap();
+    FileSearchDispatchFilter::build(validated, outbound, cluster)
+}
+
+struct ClusterCapture;
+
+#[async_trait::async_trait]
+impl HttpFilter for ClusterCapture {
+    fn name(&self) -> &'static str {
+        "capture_cluster"
+    }
+
+    async fn on_request(&self, _ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+        Ok(FilterAction::Continue)
     }
 }
 

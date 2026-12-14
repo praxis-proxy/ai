@@ -371,8 +371,7 @@ async fn file_search_lowering_changes_only_the_hosted_tool_and_choice() {
         "\"store\": false",
         "\"tool_choice\": {\"type\":\"file_search\"},\n \"store\": false",
     );
-    let filters =
-        chain("openai_file_search_dispatch\n  vector_store_url: http://127.0.0.1:9\n- filter: openai_responses_proxy");
+    let filters = chain("openai_file_search_dispatch\n  cluster: vector-stores\n- filter: openai_responses_proxy");
     for chunked in [false, true] {
         let forwarded = super::forward(&filters, "/v1/responses", body.as_bytes(), chunked).await;
         let actual = changed(&body, &forwarded, &["/tools/2", "/tool_choice"]);

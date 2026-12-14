@@ -6,14 +6,12 @@
 use std::time::Duration;
 
 use praxis_core::config::ChainRef;
-use praxis_filter::FilterError;
+use praxis_filter::{FilterError, has_dot_dot_traversal};
 use serde::Deserialize;
-use url::Url;
 
 use super::client::MAX_CONCURRENT_SEARCHES;
 use crate::{
-    callout_identity::credential_authority, callout_policy::OnFailure, json_body::MAX_JSON_BODY_BYTES,
-    openai::api_client, subrequest::SubRequestClient,
+    callout_policy::OnFailure, json_body::MAX_JSON_BODY_BYTES, openai::api_client, subrequest::SubRequestClient,
 };
 
 // -----------------------------------------------------------------------------
@@ -49,32 +47,18 @@ const DEFAULT_TIMEOUT_MS: u64 = 5_000;
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct FileSearchFilterConfig {
-    /// Outbound filter chain every vector-store sub-request runs through.
-    ///
-    /// The chain carries cross-cutting concerns (observability, credential
-    /// injection, security) and is bound into a prebuilt pipeline at
-    /// registration time via [`ChainBindingContext::bind_chain`]. The
-    /// destination is supplied by `vector_store_url`, so the chain never needs
-    /// an upstream-selecting filter. Private-address gating is centralized in
-    /// `insecure_options.allow_private_upstreams`. Cloud metadata,
-    /// unspecified, and multicast addresses remain blocked by that opt-in.
-    ///
-    /// Optional. Callouts always run through the shared sub-request executor;
-    /// this chain only adds filters along the way. When omitted it defaults to
-    /// an empty inline chain (pure passthrough) via `default_outbound_chain`.
-    /// Provide it only to attach cross-cutting concerns.
-    ///
-    /// When provided, it may be defined inline (`outbound_chain: { name: ...,
-    /// filters: [...] }`) or as a named reference to a top-level `filter_chains`
-    /// entry. The production pipeline builder carries the chain-binding context
-    /// into `iterative_request_router` steps, so both forms resolve consistently.
-    ///
-    /// [`ChainBindingContext::bind_chain`]: praxis_filter::ChainBindingContext::bind_chain
+    /// Inline outbound filters or a named top-level `filter_chains` reference.
+    /// Defaults to an empty chain. The bound cluster supplies the destination,
+    /// TLS, and address policy for every callout. A filter that changes the
+    /// selected cluster causes the callout to fail.
     #[serde(default = "default_outbound_chain")]
     pub outbound_chain: ChainRef,
 
     /// Optional callout-credential slot. When configured, every vector-store
     /// request uses that caller-scoped value as its `Authorization` header.
+    /// The executor injects it after the outbound chain for the configured
+    /// cluster only, including retries to other endpoints in that cluster.
+    /// Include only endpoints authorized to receive the same caller credential.
     #[serde(default)]
     pub user_credential: Option<String>,
 
@@ -102,8 +86,19 @@ pub(crate) struct FileSearchFilterConfig {
     /// the effective timeout is capped by the router's remaining deadline.
     pub timeout_ms: Option<u64>,
 
-    /// Base URL for the vector store API.
-    pub vector_store_url: String,
+    /// Vector-store destination declared in top-level `clusters:`. Configure
+    /// the cluster's `tls:` block for HTTPS. Port 443 alone uses plaintext.
+    pub cluster: String,
+
+    /// Base path for the vector-store API. Defaults to `/`.
+    /// Starts with a single slash and excludes query strings, fragments, backslashes, and parent-directory segments.
+    #[serde(default = "default_path")]
+    pub path: String,
+}
+
+/// Default vector-store API base path.
+fn default_path() -> String {
+    "/".to_owned()
 }
 
 /// Default `outbound_chain` when the field is omitted: an empty inline chain.
@@ -123,11 +118,8 @@ fn default_outbound_chain() -> ChainRef {
 
 /// Validated configuration.
 pub(crate) struct ValidatedConfig {
-    /// Vector-store API base URL (trailing slash stripped).
-    pub base_url: String,
-
-    /// Exact authority to which a caller-scoped credential may be injected.
-    pub credential_authority: String,
+    /// Vector-store API base path with trailing slashes removed.
+    pub base_path: String,
 
     /// Optional caller-scoped credential slot required by this callout.
     pub user_credential: Option<String>,
@@ -161,8 +153,7 @@ pub(crate) fn build_config_with_client(
     cfg: &FileSearchFilterConfig,
     client: SubRequestClient,
 ) -> Result<ValidatedConfig, FilterError> {
-    let base_url = parse_vector_store_url(&cfg.vector_store_url)?;
-    let credential_authority = credential_authority("openai_file_search_dispatch", &base_url)?;
+    validate_base_path(&cfg.path, &cfg.cluster)?;
     if cfg.user_credential.as_ref().is_some_and(String::is_empty) {
         return Err("openai_file_search_dispatch: user_credential must not be empty".into());
     }
@@ -189,8 +180,7 @@ pub(crate) fn build_config_with_client(
         .collect();
 
     Ok(ValidatedConfig {
-        base_url,
-        credential_authority,
+        base_path: cfg.path.trim_end_matches('/').to_owned(),
         user_credential: cfg.user_credential.clone(),
         subrequest_client: client,
         forward_header_names,
@@ -205,6 +195,22 @@ pub(crate) fn build_config_with_client(
 // -----------------------------------------------------------------------------
 // Private helpers
 // -----------------------------------------------------------------------------
+
+/// Validate the configured prefix before joining it with the cluster's HTTP base path.
+fn validate_base_path(path: &str, cluster: &str) -> Result<(), FilterError> {
+    if !path.starts_with('/')
+        || path.starts_with("//")
+        || path.contains(['?', '#', '\\'])
+        || path.parse::<http::Uri>().is_err()
+        || has_dot_dot_traversal(path)
+    {
+        return Err(format!(
+            "openai_file_search_dispatch: cluster '{cluster}': path must start with a single / and contain no query, fragment, backslash, or parent-directory segment"
+        )
+        .into());
+    }
+    Ok(())
+}
 
 /// Resolve and validate the combined continuation-state limit.
 fn validated_state_limit(configured: Option<usize>) -> Result<usize, FilterError> {
@@ -267,27 +273,6 @@ fn validated_timeout(configured: Option<u64>) -> Result<u64, FilterError> {
     Ok(timeout_ms)
 }
 
-/// Parse the URL, reject structurally-unsafe targets, and return the
-/// normalized base URL with any trailing slash stripped.
-///
-/// Structural validation always rejects a non-`http(s)` scheme, embedded
-/// userinfo, and a query or fragment. Private-address gating is *not* decided
-/// here: `allow_private = true` defers permitted private/loopback decisions to
-/// the connect-time
-/// `prepare_url_target` hook, which is the sole SSRF gate and honours the
-/// outbound pipeline's `insecure_options.allow_private_upstreams`. Cloud
-/// metadata, unspecified, and multicast targets remain blocked. Deciding it
-/// at startup would be unable to see that flag (it is applied later via
-/// `apply_insecure_options`), so a literal private target could never be
-/// permitted even with the central opt-in set.
-fn parse_vector_store_url(raw: &str) -> Result<String, FilterError> {
-    api_client::validate_base_url("openai_file_search_dispatch", raw, true)?;
-    let url = Url::parse(raw).map_err(|error| -> FilterError {
-        format!("openai_file_search_dispatch: vector_store_url is not a valid URL: {error}").into()
-    })?;
-    Ok(url.as_str().trim_end_matches('/').to_owned())
-}
-
 #[cfg(test)]
 #[expect(clippy::allow_attributes, reason = "blanket test suppressions")]
 #[allow(clippy::unwrap_used, reason = "tests")]
@@ -305,7 +290,7 @@ mod tests {
     fn config_defaults_omitted_outbound_chain_to_empty_inline() {
         // `outbound_chain` is optional: omitting it yields an empty inline chain
         // (pure passthrough) rather than a config error.
-        let cfg: FileSearchFilterConfig = serde_yaml::from_str("vector_store_url: http://vector-store:8321\n").unwrap();
+        let cfg: FileSearchFilterConfig = serde_yaml::from_str("cluster: vector-stores\n").unwrap();
         assert!(
             matches!(&cfg.outbound_chain, ChainRef::Inline { filters, .. } if filters.is_empty()),
             "omitted outbound_chain should default to an empty inline chain"
@@ -313,18 +298,17 @@ mod tests {
     }
 
     #[test]
-    fn config_accepts_user_credential_and_validates_exact_authority() {
+    fn config_accepts_user_credential() {
         let cfg: FileSearchFilterConfig =
-            serde_yaml::from_str("vector_store_url: https://ogx.example:8443\nuser_credential: ogx_files\n").unwrap();
+            serde_yaml::from_str("cluster: vector-stores\nuser_credential: ogx_files\n").unwrap();
         let validated = build_config_with_client(&cfg, crate::subrequest::isolated_client(1)).unwrap();
         assert_eq!(validated.user_credential.as_deref(), Some("ogx_files"));
-        assert_eq!(validated.credential_authority, "ogx.example:8443");
     }
 
     #[test]
     fn config_rejects_ambient_authorization_with_user_credential() {
         let cfg: FileSearchFilterConfig = serde_yaml::from_str(
-            "vector_store_url: https://ogx.example\nuser_credential: ogx_files\nforward_headers: [authorization]\n",
+            "cluster: vector-stores\nuser_credential: ogx_files\nforward_headers: [authorization]\n",
         )
         .unwrap();
         assert!(build_config_with_client(&cfg, crate::subrequest::isolated_client(1)).is_err());

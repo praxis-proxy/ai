@@ -6,20 +6,17 @@
 use std::{
     fmt, io,
     mem::size_of,
-    net::SocketAddr,
     sync::{Arc, LazyLock},
     time::{Duration, Instant},
 };
 
 use bytes::Bytes;
 use http::HeaderMap;
-use praxis_core::connectivity::{
-    PreparedSubrequest, PreparedTarget, UrlResolutionPolicy, prepare_url_target_with_policy,
-};
 use praxis_filter::{
-    CalloutOutcome, CalloutResponse, FilterPipeline, FilteredSubrequestExecutor, RequestExtensions, StagedUpstream,
-    StagedUpstreamFallback, SubRequest, SubrequestRuntime,
+    CalloutOutcome, CalloutResponse, ClusterRef, DeferredCredential, FilterPipeline, FilteredSubrequestExecutor,
+    PendingCredentials, RequestExtensions, StagedCluster, SubRequest, SubrequestRuntime,
 };
+use secrecy::ExposeSecret as _;
 use serde::{
     Deserialize, Deserializer, Serialize,
     de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor},
@@ -29,7 +26,6 @@ use serde_json::{Value, value::RawValue};
 use crate::{
     callout_identity::CalloutIdentity,
     callout_policy::OnFailure,
-    callout_target::AddressPolicy,
     http_hop::{connection_nominates_header, is_hop_by_hop},
     openai::api_client::resource_url,
     subrequest::SubRequestClient,
@@ -441,11 +437,11 @@ impl SearchBatch {
 
 /// Construction parameters for [`FileSearchClient`].
 pub(crate) struct FileSearchClientConfig {
-    /// Vector-store API base URL (trailing slash stripped).
-    pub base_url: String,
+    /// Vector-store API base path with trailing slashes removed.
+    pub base_path: String,
 
-    /// Exact configured authority for deferred caller credentials.
-    pub credential_authority: String,
+    /// Bound vector-store cluster.
+    pub cluster: ClusterRef,
 
     /// Shared sub-request transport driving the outbound chain.
     pub subrequest_client: SubRequestClient,
@@ -485,11 +481,11 @@ pub(crate) struct CalloutTransport<'a> {
 
 /// Client for vector store search API.
 pub(crate) struct FileSearchClient {
-    /// Vector-store API base URL (trailing slash stripped).
-    base_url: String,
+    /// Vector-store API base path with trailing slashes removed.
+    base_path: String,
 
-    /// Exact configured authority for deferred caller credentials.
-    credential_authority: String,
+    /// Bound vector-store cluster.
+    cluster: ClusterRef,
 
     /// Shared sub-request transport driving the outbound chain.
     subrequest_client: SubRequestClient,
@@ -514,8 +510,8 @@ impl FileSearchClient {
     /// Create a new client.
     pub fn new(config: FileSearchClientConfig) -> Self {
         Self {
-            base_url: config.base_url,
-            credential_authority: config.credential_authority,
+            base_path: config.base_path,
+            cluster: config.cluster,
             subrequest_client: config.subrequest_client,
             forward_header_names: config.forward_header_names,
             on_failure: config.on_failure,
@@ -573,11 +569,6 @@ impl FileSearchClient {
             .identity
             .deadline(execution_started, self.timeout)
             .saturating_duration_since(execution_started);
-        // Read the SSRF policy once from the bound outbound pipeline. The
-        // executor's transport pins the resolved literal address and so never
-        // re-runs the private-IP check (literal targets bypass it), making the
-        // `prepare_url_target` validation hook the sole runtime SSRF gate.
-        let allow_private = transport.outbound.allow_private_upstreams();
         // One executor drives the whole fan-out: `run` takes `&self`, so the
         // concurrent sub-requests share a single transport and downstream
         // projection. Outbound headers are identical across specs, so they are
@@ -642,7 +633,6 @@ impl FileSearchClient {
                     transport.outbound,
                     transport.identity,
                     &outbound_headers,
-                    allow_private,
                 )
             });
             let chunk_results = futures::future::join_all(futures).await;
@@ -703,7 +693,6 @@ impl FileSearchClient {
         outbound: &Arc<FilterPipeline>,
         identity: &CalloutIdentity,
         outbound_headers: &HeaderMap,
-        allow_private: bool,
     ) -> Result<SearchResponse, FileSearchError> {
         deadline_remaining(execution_timeout, execution_started, spec.store_id)?;
         let request = self.build_request(spec, execution_started, execution_timeout)?;
@@ -718,7 +707,6 @@ impl FileSearchClient {
                 outbound,
                 identity,
                 outbound_headers,
-                allow_private,
             )
             .await?;
         parse_response_body_with_deadline(
@@ -769,7 +757,7 @@ impl FileSearchClient {
         execution_started: Instant,
         execution_timeout: Duration,
     ) -> Result<PreparedSearchRequest, FileSearchError> {
-        let url = self.search_url(spec.store_id)?;
+        let uri = self.search_uri(spec.store_id)?;
         if spec.query.len() > MAX_QUERY_BYTES {
             return Err(request_error(
                 spec.store_id,
@@ -782,70 +770,10 @@ impl FileSearchClient {
                 .map_err(|message| request_error(spec.store_id, message))?;
         let body = serialize_bounded_request(&request_body, spec.store_id, execution_started, execution_timeout)?;
 
-        Ok(PreparedSearchRequest { body, url })
+        Ok(PreparedSearchRequest { body, uri })
     }
 
-    /// Resolve and validate the vector-store URL under the shared deadline.
-    ///
-    /// Because the returned [`PreparedTarget`] is later staged as a
-    /// [`StagedUpstream`] (plus a [`StagedUpstreamFallback`] carrying the full
-    /// resolved set) pinning the resolved literal addresses, the executor's
-    /// transport never re-runs DNS resolution, so this `prepare_url_target`
-    /// validation hook is the sole runtime SSRF gate: unless the outbound
-    /// pipeline opts into `insecure_options.allow_private_upstreams`, it rejects
-    /// the whole resolved address set if any entry is private or reserved.
-    /// Vetting the whole set together closes the resolve-then-dial race — every
-    /// address the executor may dial (the primary, and any fallback the executor
-    /// tries after a refused connection) was vetted here. The large resolver
-    /// future is boxed so it stays off this call's stack frame.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "target preparation threads the deadline, deadline clock, and SSRF policy"
-    )]
-    async fn prepare_search_target(
-        &self,
-        url: &str,
-        store_id: &str,
-        execution_started: Instant,
-        execution_timeout: Duration,
-        deadline: Instant,
-        allow_private: bool,
-    ) -> Result<PreparedTarget, FileSearchError> {
-        let remaining = deadline_remaining(execution_timeout, execution_started, store_id)?;
-        let address_policy = AddressPolicy::from_allow_private(allow_private);
-        // The vector-store host is operator-configured, so it resolves through
-        // the shared DNS cache.
-        tokio::time::timeout(
-            remaining,
-            Box::pin(prepare_url_target_with_policy(
-                url,
-                deadline,
-                |addresses: &[SocketAddr]| {
-                    if addresses.iter().any(|address| address_policy.blocks(&address.ip())) {
-                        return Err::<(), Box<dyn std::error::Error + Send + Sync>>(
-                            "vector-store target resolved to an address blocked by outbound policy".into(),
-                        );
-                    }
-                    Ok(())
-                },
-                UrlResolutionPolicy::OperatorCached,
-            )),
-        )
-        .await
-        .map_err(|_elapsed| execution_deadline_error(store_id))?
-        .map_err(|_error| request_error(store_id, "vector-store target preparation failed"))
-    }
-
-    /// Execute a callout through the outbound chain with a deadline covering
-    /// target preparation and body collection.
-    ///
-    /// The destination is prepared from the search URL and staged as a
-    /// [`StagedUpstream`] (with a [`StagedUpstreamFallback`] carrying the full
-    /// validated address set so a refused connection falls back to the next
-    /// resolved address) so the outbound chain carries only cross-cutting
-    /// filters and never resolves a cluster. The SSRF gate lives in
-    /// [`Self::prepare_search_target`]. A streaming response is rejected —
-    /// file-search requires a buffered body.
+    /// Run a buffered callout to the bound cluster under the shared deadline.
     #[expect(
         clippy::too_many_arguments,
         clippy::too_many_lines,
@@ -861,46 +789,32 @@ impl FileSearchClient {
         outbound: &Arc<FilterPipeline>,
         identity: &CalloutIdentity,
         outbound_headers: &HeaderMap,
-        allow_private: bool,
     ) -> Result<Bytes, FileSearchError> {
         let deadline = execution_started
             .checked_add(execution_timeout)
             .ok_or_else(|| execution_deadline_error(store_id))?;
-        let target = self
-            .prepare_search_target(
-                &request.url,
-                store_id,
-                execution_started,
-                execution_timeout,
-                deadline,
-                allow_private,
-            )
-            .await?;
-        let staged = StagedUpstream::from_prepared_target(&target)
-            .map_err(|_error| request_error(store_id, "vector-store upstream preparation failed"))?;
-        // Stage the full validated address set so the executor can fall back
-        // past a refused connection to the next resolved address, preserving the
-        // DNS behavior of the low-level transport. Built before `bind` consumes
-        // the target.
-        let fallback = StagedUpstreamFallback::from_prepared_target(&target);
-
-        let prepared = target.bind(SubRequest {
+        let request = SubRequest {
             method: http::Method::POST,
-            uri: http::Uri::default(),
+            uri: request.uri,
             headers: outbound_headers.clone(),
             body: Bytes::from(request.body),
-        });
+        };
         let mut extensions = RequestExtensions::default();
-        extensions.insert(staged);
-        extensions.insert(fallback);
-        identity
-            .stage_header_credential_into(&mut extensions, &self.credential_authority, http::header::AUTHORIZATION)
-            .map_err(|_error| request_error(store_id, "vector-store credential staging failed"))?;
+        extensions.insert(StagedCluster::new(&self.cluster));
+        identity.project_context_into(&mut extensions);
+        if let Some(secret) = identity.user_credential() {
+            let credential =
+                DeferredCredential::for_cluster(&self.cluster, http::header::AUTHORIZATION, secret.expose_secret())
+                    .map_err(|_error| request_error(store_id, "vector-store credential staging failed"))?;
+            let mut pending = PendingCredentials::new();
+            pending.push(credential);
+            extensions.insert(pending);
+        }
 
         self.run_outbound(
             executor,
             outbound,
-            &prepared,
+            &request,
             extensions,
             store_id,
             execution_started,
@@ -925,7 +839,7 @@ impl FileSearchClient {
         &self,
         executor: &FilteredSubrequestExecutor,
         outbound: &Arc<FilterPipeline>,
-        prepared: &PreparedSubrequest,
+        request: &SubRequest,
         extensions: RequestExtensions,
         store_id: &str,
         execution_started: Instant,
@@ -935,7 +849,7 @@ impl FileSearchClient {
         let remaining = deadline_remaining(execution_timeout, execution_started, store_id)?;
         let outcome = tokio::time::timeout(
             remaining,
-            Box::pin(executor.run_classified(outbound, prepared.request(), extensions, deadline)),
+            Box::pin(executor.run_classified(outbound, request, extensions, deadline)),
         )
         .await
         .map_err(|_elapsed| execution_deadline_error(store_id))?
@@ -992,8 +906,8 @@ impl FileSearchClient {
             .min(remaining_specs)
     }
 
-    /// Build a search URL without treating a store ID as path syntax.
-    fn search_url(&self, store_id: &str) -> Result<String, FileSearchError> {
+    /// Build an origin-form search URI without treating a store ID as path syntax.
+    fn search_uri(&self, store_id: &str) -> Result<http::Uri, FileSearchError> {
         if store_id.len() > MAX_VECTOR_STORE_ID_BYTES {
             return Err(request_error(
                 store_id,
@@ -1007,8 +921,10 @@ impl FileSearchClient {
             ));
         }
 
-        resource_url(&self.base_url, "v1/vector_stores", store_id, Some("search"))
-            .map_err(|error| request_error(store_id, error.to_string()))
+        resource_url(&self.base_path, "v1/vector_stores", store_id, Some("search"))
+            .map_err(|error| request_error(store_id, error.to_string()))?
+            .try_into()
+            .map_err(|_error| request_error(store_id, "invalid vector-store search URI"))
     }
 }
 
@@ -1031,8 +947,8 @@ struct PreparedSearchRequest {
     /// Pre-serialized JSON request body.
     body: Vec<u8>,
 
-    /// Fully encoded search URL.
-    url: String,
+    /// Fully encoded search URI.
+    uri: http::Uri,
 }
 
 /// Process-wide admission retained through aggregation and timed-out decoders.

@@ -1047,6 +1047,44 @@ provider:
         serde_yaml::from_str(yaml).expect("file_search_dispatch entry parses")
     }
 
+    #[cfg(feature = "openai-responses")]
+    fn file_search_cluster() -> praxis_core::config::Cluster {
+        serde_yaml::from_str("name: vector-stores\nendpoints: ['8.8.8.8:443']").expect("test cluster")
+    }
+
+    #[cfg(feature = "openai-responses")]
+    #[test]
+    fn file_search_callout_rejects_invalid_destination_configuration() {
+        let registry = build_ai_registry();
+        for (fields, detail) in [
+            ("vector_store_url: https://example.com", "vector_store_url"),
+            ("path: /api", "missing field `cluster`"),
+            ("cluster: absent-store", "absent-store"),
+            (
+                "cluster: vector-stores\npath: /api?query=1",
+                "cluster 'vector-stores': path",
+            ),
+        ] {
+            let mut entries = [file_search_entry(&format!(
+                "filter: openai_file_search_dispatch\n{fields}"
+            ))];
+            let Err(error) = FilterPipeline::build_with_chains(
+                &mut entries,
+                &registry,
+                &HashMap::new(),
+                &InsecureOptions::default(),
+                &[file_search_cluster()],
+            ) else {
+                panic!("unexpected success for {fields}");
+            };
+            let message = error.to_string();
+            assert!(
+                message.contains("openai_file_search_dispatch") && message.contains(detail),
+                "{message}"
+            );
+        }
+    }
+
     /// `openai_file_search_dispatch` is a chain-binding filter: it resolves its
     /// `outbound_chain` into a prebuilt pipeline at build time. An inline chain
     /// referencing an unknown filter type cannot be built, so the whole pipeline
@@ -1059,7 +1097,7 @@ provider:
         let mut entries = vec![file_search_entry(
             "\
 filter: openai_file_search_dispatch
-vector_store_url: https://8.8.8.8
+cluster: vector-stores
 outbound_chain:
   name: broken-outbound
   filters:
@@ -1067,8 +1105,13 @@ outbound_chain:
 ",
         )];
         let chains = HashMap::new();
-        let result =
-            FilterPipeline::build_with_chains(&mut entries, &registry, &chains, &InsecureOptions::default(), &[]);
+        let result = FilterPipeline::build_with_chains(
+            &mut entries,
+            &registry,
+            &chains,
+            &InsecureOptions::default(),
+            &[file_search_cluster()],
+        );
         assert!(
             result.is_err(),
             "an outbound chain referencing an unknown filter must fail the pipeline build"
@@ -1174,7 +1217,7 @@ outbound_chain:
         let mut entries = vec![file_search_entry(
             "\
 filter: openai_file_search_dispatch
-vector_store_url: https://8.8.8.8
+cluster: vector-stores
 outbound_chain:
   name: ok-outbound
   filters:
@@ -1185,8 +1228,14 @@ outbound_chain:
 ",
         )];
         let chains = HashMap::new();
-        FilterPipeline::build_with_chains(&mut entries, &registry, &chains, &InsecureOptions::default(), &[])
-            .expect("a resolvable outbound chain must build");
+        FilterPipeline::build_with_chains(
+            &mut entries,
+            &registry,
+            &chains,
+            &InsecureOptions::default(),
+            &[file_search_cluster()],
+        )
+        .expect("a resolvable outbound chain must build");
     }
 
     /// A named outbound chain remains resolvable when the callout is nested in
@@ -1210,7 +1259,7 @@ outbound_chain:
     - name: inference
       filters:
         - filter: openai_file_search_dispatch
-          vector_store_url: https://8.8.8.8
+          cluster: vector-stores
           outbound_chain: vector-store-outbound
       on_result:
         - default: true
@@ -1229,7 +1278,13 @@ outbound_chain:
         .expect("named outbound chain should parse");
         let chains = HashMap::from([("vector-store-outbound", chain_entries.as_slice())]);
 
-        FilterPipeline::build_with_chains(&mut entries, &registry, &chains, &InsecureOptions::default(), &[])
-            .expect("named outbound chain should resolve inside the IRR step");
+        FilterPipeline::build_with_chains(
+            &mut entries,
+            &registry,
+            &chains,
+            &InsecureOptions::default(),
+            &[file_search_cluster()],
+        )
+        .expect("named outbound chain should resolve inside the IRR step");
     }
 }

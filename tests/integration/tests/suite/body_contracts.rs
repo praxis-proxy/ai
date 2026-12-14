@@ -258,7 +258,7 @@ fn stateful_filters() -> Vec<&'static str> {
         "openai_doc_extract\n  allow_pre_security_callout: true",
         "openai_responses_proxy",
         "openai_client_tool_compat\n- filter: openai_responses_proxy",
-        "openai_file_search_dispatch\n  vector_store_url: http://127.0.0.1:9\n- filter: openai_responses_proxy",
+        "openai_file_search_dispatch\n  cluster: vector-stores\n- filter: openai_responses_proxy",
         "openai_web_search_dispatch\n  provider: you\n  api_key:\n    value: synthetic-test-key\n  outbound_chain:\n    name: search\n    filters:\n      - filter: request_id\n- filter: openai_responses_proxy",
     ];
     #[cfg(feature = "store")]
@@ -492,7 +492,7 @@ fn capture_config(filters: &str, backend_port: u16) -> Config {
         "      - filter: load_balancer\n        clusters:\n          - name: backend\n".to_owned()
     };
     Config::from_yaml(&format!(
-        "clusters:\n  - name: backend\n    endpoints: ['127.0.0.1:{backend_port}']\nlisteners:\n  - name: test\n    address: 127.0.0.1:{}\n    filter_chains: [test]\nfilter_chains:\n  - name: test\n    filters:\n{filters}{router}{load_balancer}insecure_options:\n  allow_private_endpoints: true\n  allow_private_upstreams: true\n",
+        "clusters:\n  - name: backend\n    endpoints: ['127.0.0.1:{backend_port}']\n  - name: vector-stores\n    endpoints: ['127.0.0.1:9']\nlisteners:\n  - name: test\n    address: 127.0.0.1:{}\n    filter_chains: [test]\nfilter_chains:\n  - name: test\n    filters:\n{filters}{router}{load_balancer}insecure_options:\n  allow_private_endpoints: true\n  allow_private_upstreams: true\n",
         free_port()
     )).expect("body contract pipeline must parse")
 }

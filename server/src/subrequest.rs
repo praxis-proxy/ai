@@ -251,20 +251,25 @@ runtime:
         // must be built through `build_with_chains` (which supplies the
         // `ChainBindingContext`) rather than the plain `create` path. `outbound_chain`
         // is optional: omitting it defaults to an empty inline chain, which still
-        // binds through the same path — so this also exercises the default. A DNS
-        // target passes config-time URL validation; the factory captures the shared
-        // client without dialing.
+        // binds through the same path. The factory binds a declared cluster
+        // and captures the shared client without dialing.
         let mut entries: Vec<FilterEntry> = serde_yaml::from_str(
             "
 - filter: openai_file_search_dispatch
-  vector_store_url: http://vector-store.test
+  cluster: vector-stores
   on_failure: closed
 ",
         )
         .unwrap();
-        let chains: HashMap<&str, &[FilterEntry]> = HashMap::new();
-        FilterPipeline::build_with_chains(&mut entries, &registry, &chains, &InsecureOptions::default(), &[])
-            .expect("file-search factory should build against the shared client");
+        let cluster = serde_yaml::from_str("name: vector-stores\nendpoints: ['vector-store.test:80']").unwrap();
+        FilterPipeline::build_with_chains(
+            &mut entries,
+            &registry,
+            &HashMap::new(),
+            &InsecureOptions::default(),
+            &[cluster],
+        )
+        .expect("file-search factory should build against the shared client");
     }
 
     #[tokio::test]

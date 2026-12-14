@@ -438,13 +438,10 @@ def _write_full_flow_config(
             f"default_model: {compact_default_model}",
         )
     if vector_store_endpoint is not None:
-        # Retarget the IRR openai_file_search_dispatch at the test vector store
-        # (a recording shim or OGX directly). The deferred ogx_files credential
-        # binds to this authority, so Authorization is injected at the callout.
-        anchor = "vector_store_url: http://127.0.0.1:3002"
+        anchor = '  - name: vector-stores\n    endpoints: ["127.0.0.1:3002"]'
         assert config.count(anchor) == 1, config
         config = config.replace(
-            anchor, f"vector_store_url: http://{vector_store_endpoint}"
+            anchor, f'  - name: vector-stores\n    endpoints: ["{vector_store_endpoint}"]'
         )
     if files_api_path is not None:
         anchor = "      - filter: openai_file_resolve\n        cluster: files-api\n"
@@ -11993,6 +11990,172 @@ def vector_store():
             except Exception:
                 pass
         client.close()
+
+
+def test_file_search_cluster_base_path_through_sdk(tmp_path):
+    """Exercise the shipped pipeline with deterministic Responses and search backends."""
+    rounds = [
+        {
+            "id": "fs_1",
+            "type": "file_search_call",
+            "status": "searching",
+            "queries": ["Q4"],
+        },
+        {
+            "id": "msg_final",
+            "type": "message",
+            "role": "assistant",
+            "status": "completed",
+            "content": [
+                {
+                    "type": "output_text",
+                    "text": "Revenue grew <|file-q4|>",
+                    "annotations": [],
+                }
+            ],
+        },
+    ]
+    searches = []
+    inference_credentials = []
+
+    class Backend(BaseHTTPRequestHandler):
+        def do_POST(self):
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if self.server is vector_store:
+                searches.append(
+                    (
+                        self.path,
+                        self.headers["X-Vector-Store-Client"],
+                        self.headers["Authorization"],
+                        request,
+                    )
+                )
+                response = {
+                    "data": [
+                        {
+                            "file_id": "file-q4",
+                            "filename": "q4.txt",
+                            "score": 0.99,
+                            "content": [{"type": "text", "text": "Revenue grew."}],
+                        }
+                    ]
+                }
+            else:
+                inference_credentials.append(
+                    (self.headers["Authorization"], self.headers["X-User-OGX-Key"])
+                )
+                response = {
+                    "id": f"resp_{len(rounds)}",
+                    "object": "response",
+                    "status": "completed",
+                    "output": [rounds.pop(0)],
+                    "usage": {
+                        "input_tokens": 10,
+                        "output_tokens": 5,
+                        "total_tokens": 15,
+                    },
+                }
+            body = json.dumps(response).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with (
+        ThreadingHTTPServer(("127.0.0.1", 0), Backend) as model,
+        ThreadingHTTPServer(("127.0.0.1", 0), Backend) as vector_store,
+    ):
+        port = _free_port()
+        config = _load_example_config(
+            "examples/configs/openai/responses/file-search-dispatch.yaml",
+            port,
+            backend_endpoint=f"127.0.0.1:{model.server_port}",
+        )
+        for before, after in (
+            (
+                'endpoints: ["127.0.0.1:8001"]',
+                f'endpoints: ["127.0.0.1:{vector_store.server_port}"]',
+            ),
+            (
+                "cluster: vector-stores\n",
+                (
+                    "cluster: vector-stores\n                path: /search-api/\n"
+                    "                user_credential: ogx_files\n"
+                ),
+            ),
+            (
+                "                forward_headers:\n                  - authorization\n",
+                "",
+            ),
+            (
+                "      - filter: ai_operation\n",
+                (
+                    "      - filter: callout_credentials\n"
+                    "        credentials:\n"
+                    "          - slot: ogx_files\n"
+                    "            source_header: x-user-ogx-key\n"
+                    "      - filter: ai_operation\n"
+                ),
+            ),
+        ):
+            assert config.count(before) == 1, before
+            config = config.replace(before, after, 1)
+        config_path = tmp_path / "praxis.yaml"
+        config_path.write_text(config)
+        log_path = tmp_path / "praxis.log"
+        threads = [
+            threading.Thread(target=server.serve_forever, daemon=True)
+            for server in (model, vector_store)
+        ]
+        for thread in threads:
+            thread.start()
+        try:
+            with (
+                log_path.open("w") as log,
+                subprocess.Popen(
+                    [_find_binary(), "-c", str(config_path)],
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                ) as proc,
+            ):
+                try:
+                    _wait_for_proxy(port, proc, log_path)
+                    with _make_openai_client(
+                        port,
+                        timeout=15,
+                        default_headers={"x-user-ogx-key": "Bearer scoped-search-key"},
+                    ) as client:
+                        result = client.responses.create(
+                            model="llama-3.3-70b",
+                            input="What happened in Q4?",
+                            tools=[
+                                {"type": "file_search", "vector_store_ids": ["vs_q4"]}
+                            ],
+                            include=["file_search_call.results"],
+                        )
+                finally:
+                    proc.terminate()
+                    proc.wait(timeout=10)
+        finally:
+            for server, thread in zip((model, vector_store), threads, strict=True):
+                server.shutdown()
+                thread.join()
+
+    assert not rounds
+    assert len(searches) == 1
+    path, outbound_header, credential, request = searches[0]
+    assert inference_credentials == [("Bearer test", None)] * 2
+    assert credential == "Bearer scoped-search-key"
+    assert path == "/search-api/v1/vector_stores/vs_q4/search"
+    assert outbound_header == "praxis-ai-gateway"
+    assert request["query"] == "Q4"
+    assert request["rewrite_query"] is False
+    call, message = result.output
+    assert call.type == "file_search_call"
+    assert call.status == "completed"
+    assert call.results[0].file_id == "file-q4"
+    assert message.content[0].annotations[0].file_id == "file-q4"
 
 
 @pytest.fixture(scope="session")

@@ -35,7 +35,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use http::HeaderMap;
 use praxis_filter::{
-    BodyAccess, BodyMode, ChainBindingContext, FilterAction, FilterError, FilterPipeline, HttpFilter,
+    BodyAccess, BodyMode, ChainBindingContext, ClusterRef, FilterAction, FilterError, FilterPipeline, HttpFilter,
     HttpFilterContext, IterationState, SubrequestRuntime, parse_filter_config,
 };
 use serde_json::Value;
@@ -145,17 +145,25 @@ impl FileSearchDispatchFilter {
         client: SubRequestClient,
         ctx: &ChainBindingContext<'_>,
     ) -> Result<Box<dyn HttpFilter>, FilterError> {
+        if config.get("vector_store_url").is_some() {
+            return Err(
+                "openai_file_search_dispatch: vector_store_url was removed; configure cluster and optional path".into(),
+            );
+        }
         let cfg: FileSearchFilterConfig = parse_filter_config("openai_file_search_dispatch", config)?;
-        let outbound = ctx.bind_chain(&cfg.outbound_chain)?;
         let validated = build_config_with_client(&cfg, client)?;
-        Ok(Self::build(validated, Arc::new(outbound)))
+        let cluster = ctx
+            .cluster(&cfg.cluster)
+            .map_err(|error| format!("openai_file_search_dispatch: cluster '{}': {error}", cfg.cluster))?;
+        let outbound = ctx.bind_chain(&cfg.outbound_chain)?;
+        Ok(Box::new(Self::build(validated, Arc::new(outbound), cluster)))
     }
 
     /// Assemble a filter from validated config and a bound outbound pipeline.
-    fn build(validated: ValidatedConfig, outbound: Arc<FilterPipeline>) -> Box<dyn HttpFilter> {
+    fn build(validated: ValidatedConfig, outbound: Arc<FilterPipeline>, cluster: ClusterRef) -> Self {
         let client = FileSearchClient::new(FileSearchClientConfig {
-            base_url: validated.base_url,
-            credential_authority: validated.credential_authority,
+            base_path: validated.base_path,
+            cluster,
             subrequest_client: validated.subrequest_client,
             forward_header_names: validated.forward_header_names,
             on_failure: validated.on_failure,
@@ -164,13 +172,13 @@ impl FileSearchDispatchFilter {
             timeout: validated.timeout,
         });
 
-        Box::new(Self {
+        Self {
             client,
             outbound,
             max_state_bytes: validated.max_state_bytes,
             on_failure: validated.on_failure,
             user_credential_slot: validated.user_credential,
-        })
+        }
     }
 
     /// Apply one completed search batch to request-scoped response state.
