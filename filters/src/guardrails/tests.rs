@@ -10,8 +10,9 @@ use praxis_filter::{HttpFilter, HttpFilterContext};
 #[cfg(feature = "openai-responses")]
 use super::filter::record_local_tool_verdict;
 use super::{
-    config::{AiGuardrailsConfig, PhaseConfig, ProviderType},
-    filter::{AiGuardrailsFilter, ResponseScreening},
+    config::{AiGuardrailsConfig, PhaseConfig, ProviderType, SelectionMode},
+    filter::AiGuardrailsFilter,
+    http_checks::{ResponseScreening, response_screening},
     providers::GuardResult,
 };
 
@@ -314,7 +315,7 @@ fn mark_request_body(ctx: &mut HttpFilterContext<'_>) {
 
 /// The response-phase decision recorded for filter 0.
 fn screening(ctx: &HttpFilterContext<'_>) -> Option<ResponseScreening> {
-    ctx.get_filter_state::<ResponseScreening>().copied()
+    response_screening(ctx)
 }
 
 /// The body is one JSON value and is not space-padded out to a longer length.
@@ -2500,9 +2501,15 @@ provider:
     )
     .unwrap();
 
-    assert_eq!(parsed.provider.provider_type, ProviderType::Nemo);
+    assert_eq!(parsed.selection_mode, SelectionMode::Static);
+    assert_eq!(parsed.providers.len(), 1);
+    assert_eq!(
+        parsed.providers.get("default").map(|p| &p.provider_type),
+        Some(&ProviderType::Nemo)
+    );
+    assert_eq!(parsed.checks.len(), 1);
     assert!(
-        matches!(&parsed.outbound_chain, praxis_core::config::ChainRef::Inline { filters, .. } if filters.is_empty()),
+        matches!(&parsed.default_outbound_chain, praxis_core::config::ChainRef::Inline { filters, .. } if filters.is_empty()),
         "omitted outbound_chain should default to an empty inline chain"
     );
 }
@@ -2541,8 +2548,10 @@ phase:
     )
     .unwrap();
 
-    assert!(!parsed.phase.request, "overridden request should be false");
-    assert!(parsed.phase.response, "overridden response should be true");
+    assert_eq!(parsed.selection_mode, SelectionMode::Static);
+    let phase = parsed.checks.first().and_then(|c| c.phase.as_ref()).unwrap();
+    assert!(!phase.request, "overridden request should be false");
+    assert!(phase.response, "overridden response should be true");
 }
 
 // =============================================================================
@@ -3665,5 +3674,661 @@ async fn reasoning_and_answer_at_the_check_limit_are_all_screened() {
         body,
         Some(original),
         "every target passed, so the original bytes should be returned"
+    );
+}
+
+// =============================================================================
+// Catalog mode & per-request GuardrailSelection tests (RHAISTRAT-3857)
+// =============================================================================
+
+fn catalog_filter(yaml: &str) -> Box<dyn HttpFilter> {
+    let parsed: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
+    AiGuardrailsFilter::from_config(&parsed).unwrap()
+}
+
+#[test]
+#[expect(clippy::too_many_lines, reason = "covers all catalog startup validation invariants")]
+fn catalog_config_validation_rejects_invalid_catalogs() {
+    let invalid_cases: &[(&str, &str)] = &[
+        (
+            "duplicate check ids",
+            r#"
+providers:
+  nemo-a:
+    type: nemo
+    endpoint: "http://127.0.0.1:8000/v1/checks"
+checks:
+  - id: "dup"
+    provider_ref: "nemo-a"
+  - id: "dup"
+    provider_ref: "nemo-a"
+"#,
+        ),
+        (
+            "mixing single provider with catalog",
+            r#"
+provider:
+  type: nemo
+  endpoint: "http://127.0.0.1:8000/v1/checks"
+checks: []
+"#,
+        ),
+        (
+            "providers without checks",
+            r#"
+providers:
+  nemo-a:
+    type: nemo
+    endpoint: "http://127.0.0.1:8000/v1/checks"
+"#,
+        ),
+        (
+            "top-level phase in catalog mode",
+            r#"
+providers:
+  nemo-a:
+    type: nemo
+    endpoint: "http://127.0.0.1:8000/v1/checks"
+checks:
+  - id: "c1"
+    provider_ref: "nemo-a"
+phase:
+  request: true
+"#,
+        ),
+        (
+            "unavailable check with provider_ref",
+            r#"
+providers:
+  nemo-a:
+    type: nemo
+    endpoint: "http://127.0.0.1:8000/v1/checks"
+checks:
+  - id: "bad-unavail"
+    unavailable: true
+    provider_ref: "nemo-a"
+"#,
+        ),
+        (
+            "active check missing provider_ref",
+            r#"
+providers:
+  nemo-a:
+    type: nemo
+    endpoint: "http://127.0.0.1:8000/v1/checks"
+checks:
+  - id: "missing-ref"
+"#,
+        ),
+        (
+            "active check referencing unknown provider",
+            r#"
+providers:
+  nemo-a:
+    type: nemo
+    endpoint: "http://127.0.0.1:8000/v1/checks"
+checks:
+  - id: "unknown-ref"
+    provider_ref: "nemo-missing"
+"#,
+        ),
+        (
+            "empty config_ids on check",
+            r#"
+providers:
+  nemo-a:
+    type: nemo
+    endpoint: "http://127.0.0.1:8000/v1/checks"
+checks:
+  - id: "empty-configs"
+    provider_ref: "nemo-a"
+    config_ids: []
+"#,
+        ),
+        (
+            "zero timeout_ms on check",
+            r#"
+providers:
+  nemo-a:
+    type: nemo
+    endpoint: "http://127.0.0.1:8000/v1/checks"
+checks:
+  - id: "zero-timeout"
+    provider_ref: "nemo-a"
+    timeout_ms: 0
+"#,
+        ),
+        (
+            "all phases disabled on check",
+            r#"
+providers:
+  nemo-a:
+    type: nemo
+    endpoint: "http://127.0.0.1:8000/v1/checks"
+checks:
+  - id: "no-phase"
+    provider_ref: "nemo-a"
+    phase:
+      request: false
+      response: false
+"#,
+        ),
+        (
+            "plaintext ca_file on catalog provider",
+            r#"
+providers:
+  nemo-a:
+    type: nemo
+    endpoint: "http://nemo.default.svc:8000/v1/checks"
+    tls:
+      ca_file: "/tmp/ca.crt"
+checks:
+  - id: "c1"
+    provider_ref: "nemo-a"
+"#,
+        ),
+    ];
+
+    for (label, yaml) in invalid_cases {
+        let parsed: Result<serde_yaml::Value, _> = serde_yaml::from_str(yaml);
+        let value = parsed.unwrap();
+        assert!(
+            AiGuardrailsFilter::from_config(&value).is_err(),
+            "invalid catalog case '{label}' must fail fast"
+        );
+    }
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies full security pipeline validation and nested wiring"
+)]
+fn catalog_mode_pipeline_passes_security_validation_and_wires_nested_pipelines() {
+    use std::collections::HashMap;
+
+    use praxis_core::config::{InsecureOptions, SkipPipelineChecks};
+    use praxis_filter::{FilterEntry, FilterPipeline};
+
+    let dir = tempfile::tempdir().unwrap();
+    let token = dir.path().join("token");
+    std::fs::write(&token, "catalog-sa-token").unwrap();
+    let ca = dir.path().join("ca.crt");
+    let key = rcgen::KeyPair::generate().unwrap();
+    let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    std::fs::write(&ca, params.self_signed(&key).unwrap().pem()).unwrap();
+
+    let registry = crate::build_ai_registry();
+    let yaml = format!(
+        r#"
+- filter: ai_operation
+- filter: model_to_header
+- filter: ai_guardrails
+  providers:
+    nemo-a:
+      type: nemo
+      endpoint: "https://nemo-a.infra.svc:8443/v1/checks"
+      tls:
+        ca_file: "{ca}"
+      token_file: "{token}"
+    nemo-b:
+      type: nemo
+      endpoint: "https://nemo-b.infra.svc:8443/v1/checks"
+  checks:
+    - id: "in-1"
+      provider_ref: "nemo-a"
+      config_ids: ["pii"]
+      phase:
+        request: true
+        response: false
+    - id: "out-1"
+      provider_ref: "nemo-b"
+      config_ids: ["toxicity"]
+      phase:
+        request: false
+        response: true
+    - id: "closed-1"
+      unavailable: true
+"#,
+        ca = ca.display(),
+        token = token.display()
+    );
+    let mut entries: Vec<FilterEntry> = serde_yaml::from_str(&yaml).unwrap();
+    let pipeline = FilterPipeline::build_with_chains(
+        &mut entries,
+        &registry,
+        &HashMap::new(),
+        &InsecureOptions::default(),
+        &[],
+    )
+    .expect("catalog pipeline must build");
+
+    let errors = pipeline.ordering_errors(&entries, false, &SkipPipelineChecks::default());
+    assert!(
+        errors.is_empty(),
+        "unconditional SecurityClass::Security catalog pipeline must pass validation: {errors:?}"
+    );
+
+    let files = pipeline.referenced_files();
+    assert!(files.contains(&ca), "referenced_files must include provider CA file");
+    assert!(
+        files.contains(&token),
+        "referenced_files must include provider token file"
+    );
+
+    // failure_mode: open on catalog ai_guardrails must fail validation.
+    let mut open_entries: Vec<FilterEntry> = serde_yaml::from_str(
+        r#"
+- filter: ai_guardrails
+  failure_mode: open
+  providers:
+    nemo-a:
+      type: nemo
+      endpoint: "https://nemo-a.infra.svc:8443/v1/checks"
+  checks:
+    - id: "in-1"
+      provider_ref: "nemo-a"
+"#,
+    )
+    .unwrap();
+    let open_pipeline = FilterPipeline::build_with_chains(
+        &mut open_entries,
+        &registry,
+        &HashMap::new(),
+        &InsecureOptions::default(),
+        &[],
+    )
+    .unwrap();
+    let open_errors = open_pipeline.ordering_errors(&open_entries, false, &SkipPipelineChecks::default());
+    assert!(
+        open_errors
+            .iter()
+            .any(|e| e.contains("ai_guardrails") && e.contains("failure_mode: open")),
+        "open ai_guardrails catalog must fail security validation: {open_errors:?}"
+    );
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies absent, unknown, and unavailable fail-closed cases"
+)]
+async fn catalog_absent_selection_unknown_id_and_unavailable_fail_closed_before_nemo() {
+    let mock = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::any())
+        .respond_with(wiremock::ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&mock)
+        .await;
+
+    let filter = catalog_filter(&format!(
+        r#"
+providers:
+  nemo-a:
+    type: nemo
+    endpoint: "{}/v1/checks"
+checks:
+  - id: "known-input"
+    provider_ref: "nemo-a"
+    phase:
+      request: true
+      response: false
+  - id: "closed-check"
+    unavailable: true
+"#,
+        mock.uri()
+    ));
+
+    let req = crate::test_utils::make_request(http::Method::POST, "/v1/chat/completions");
+    let chat_body = bytes::Bytes::from_static(br#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#);
+
+    // 1. Absent GuardrailSelection -> 500 fail closed.
+    let mut ctx_absent = guardrails_context(&req);
+    let mut body = Some(chat_body.clone());
+    let action = filter.on_request_body(&mut ctx_absent, &mut body, true).await.unwrap();
+    assert!(matches!(action, praxis_filter::FilterAction::Reject(r) if r.status == 500));
+
+    // 2. Unknown check ID -> 403 guardrail_unavailable.
+    let mut ctx_unknown = guardrails_context(&req);
+    ctx_unknown
+        .extensions
+        .insert(super::GuardrailSelection::new(["does-not-exist"]));
+    let mut body = Some(chat_body.clone());
+    let action = filter.on_request_body(&mut ctx_unknown, &mut body, true).await.unwrap();
+    let rej = as_rejection(action);
+    assert_eq!(rej.status, 403);
+    assert!(String::from_utf8_lossy(rej.body.as_deref().unwrap_or_default()).contains("guardrail_unavailable"));
+
+    // 3. Unavailable check ID -> 403 guardrail_unavailable.
+    let mut ctx_unavail = guardrails_context(&req);
+    ctx_unavail
+        .extensions
+        .insert(super::GuardrailSelection::new(["known-input", "closed-check"]));
+    let mut body = Some(chat_body);
+    let action = filter.on_request_body(&mut ctx_unavail, &mut body, true).await.unwrap();
+    let rej = as_rejection(action);
+    assert_eq!(rej.status, 403);
+    assert!(String::from_utf8_lossy(rej.body.as_deref().unwrap_or_default()).contains("guardrail_unavailable"));
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies empty selection skip and 422 wire-format isolation"
+)]
+async fn catalog_empty_selection_skips_parsing_and_unsupported_ops_fail_with_422() {
+    let mock = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::any())
+        .respond_with(wiremock::ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&mock)
+        .await;
+
+    let filter = catalog_filter(&format!(
+        r#"
+providers:
+  nemo-a:
+    type: nemo
+    endpoint: "{}/v1/checks"
+checks:
+  - id: "in-1"
+    provider_ref: "nemo-a"
+    phase:
+      request: true
+      response: false
+  - id: "out-1"
+    provider_ref: "nemo-a"
+    phase:
+      request: false
+      response: true
+"#,
+        mock.uri()
+    ));
+
+    // Explicit empty selection on /v1/embeddings (no AiOperationMatch) skips parsing cleanly.
+    let emb_req = crate::test_utils::make_request(http::Method::POST, "/v1/embeddings");
+    let mut ctx_empty = crate::test_utils::make_filter_context(&emb_req);
+    ctx_empty.extensions.insert(super::GuardrailSelection::empty());
+    let mut emb_body = Some(bytes::Bytes::from_static(br#"{"model":"emb","input":"hello world"}"#));
+    let action = filter
+        .on_request_body(&mut ctx_empty, &mut emb_body, true)
+        .await
+        .unwrap();
+    assert!(matches!(action, praxis_filter::FilterAction::Continue));
+
+    // Guarded selection on /v1/embeddings fails closed with 422 before calling NeMo.
+    let mut ctx_guarded_emb = crate::test_utils::make_filter_context(&emb_req);
+    ctx_guarded_emb
+        .extensions
+        .insert(super::GuardrailSelection::new(["in-1"]));
+    let mut emb_body2 = Some(bytes::Bytes::from_static(br#"{"model":"emb","input":"hello world"}"#));
+    let action = filter
+        .on_request_body(&mut ctx_guarded_emb, &mut emb_body2, true)
+        .await
+        .unwrap();
+    assert!(
+        matches!(action, praxis_filter::FilterAction::Reject(r) if r.status == 422),
+        "guarded request on unsupported wire format must return 422"
+    );
+
+    // Output-only check on /v1/embeddings ALSO fails closed with 422 before upstream.
+    let mut ctx_guarded_out = crate::test_utils::make_filter_context(&emb_req);
+    ctx_guarded_out
+        .extensions
+        .insert(super::GuardrailSelection::new(["out-1"]));
+    let mut emb_body3 = Some(bytes::Bytes::from_static(br#"{"model":"emb","input":"hello world"}"#));
+    let action = filter
+        .on_request_body(&mut ctx_guarded_out, &mut emb_body3, true)
+        .await
+        .unwrap();
+    assert!(
+        matches!(action, praxis_filter::FilterAction::Reject(r) if r.status == 422),
+        "response-only check on unsupported wire format must return 422 before upstream"
+    );
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "sets up multi-provider NeMo mocks for forward-order redaction"
+)]
+async fn catalog_executes_checks_in_forward_order_and_propagates_request_redactions() {
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{body_json, method},
+    };
+
+    let mock = MockServer::start().await;
+    // Check 1 ("cfg-first") runs first on raw input and masks SSN.
+    Mock::given(method("POST"))
+        .and(body_json(serde_json::json!({
+            "model": "",
+            "messages": [{"role": "user", "content": "SSN 123 and email a@b.com"}],
+            "guardrails": {"config_ids": ["cfg-first"], "rail_types": ["input"]}
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "status": "modified",
+            "content": "SSN [SSN] and email a@b.com",
+            "rail": "ssn-pii"
+        })))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    // Check 2 ("cfg-second") must receive Check 1's redacted output and mask email.
+    Mock::given(method("POST"))
+        .and(body_json(serde_json::json!({
+            "model": "",
+            "messages": [{"role": "user", "content": "SSN [SSN] and email a@b.com"}],
+            "guardrails": {"config_ids": ["cfg-second"], "rail_types": ["input"]}
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "status": "modified",
+            "content": "SSN [SSN] and email [EMAIL]",
+            "rail": "email-pii"
+        })))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    let filter = catalog_filter(&format!(
+        r#"
+providers:
+  nemo-shared:
+    type: nemo
+    endpoint: "{}/v1/checks"
+checks:
+  - id: "z-first-in-catalog"
+    provider_ref: "nemo-shared"
+    config_ids: ["cfg-first"]
+    phase:
+      request: true
+      response: false
+  - id: "a-second-in-catalog"
+    provider_ref: "nemo-shared"
+    config_ids: ["cfg-second"]
+    phase:
+      request: true
+      response: false
+"#,
+        mock.uri()
+    ));
+
+    let req = crate::test_utils::make_request(http::Method::POST, "/v1/chat/completions");
+    let mut ctx = guardrails_context(&req);
+    // Selection IDs intentionally alphabetically opposite to catalog declaration order.
+    ctx.extensions.insert(super::GuardrailSelection::new([
+        "a-second-in-catalog",
+        "z-first-in-catalog",
+    ]));
+
+    let mut body = Some(bytes::Bytes::from_static(
+        br#"{"model":"m","messages":[{"role":"user","content":"SSN 123 and email a@b.com"}]}"#,
+    ));
+    let action = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap();
+    assert!(matches!(action, praxis_filter::FilterAction::Continue));
+
+    let rewritten: serde_json::Value = serde_json::from_slice(body.as_ref().unwrap()).unwrap();
+    assert_eq!(
+        json_str(&rewritten, "/messages/0/content"),
+        Some("SSN [SSN] and email [EMAIL]")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies selective buffering, 422 gate, and output chaining"
+)]
+async fn catalog_selective_response_buffering_and_output_redaction_chaining() {
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{body_json, method},
+    };
+
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(body_json(serde_json::json!({
+            "model": "",
+            "messages": [{"role": "assistant", "content": "secret1 secret2"}],
+            "guardrails": {"config_ids": ["out-1"], "rail_types": ["output"]}
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "status": "modified",
+            "content": "[MASK1] secret2",
+            "rail": "mask1"
+        })))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(body_json(serde_json::json!({
+            "model": "",
+            "messages": [{"role": "assistant", "content": "[MASK1] secret2"}],
+            "guardrails": {"config_ids": ["out-2"], "rail_types": ["output"]}
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "status": "modified",
+            "content": "[MASK1] [MASK2]",
+            "rail": "mask2"
+        })))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    let filter = catalog_filter(&format!(
+        r#"
+providers:
+  nemo-shared:
+    type: nemo
+    endpoint: "{}/v1/checks"
+checks:
+  - id: "in-only"
+    provider_ref: "nemo-shared"
+    config_ids: ["in-1"]
+    phase:
+      request: true
+      response: false
+  - id: "out-first"
+    provider_ref: "nemo-shared"
+    config_ids: ["out-1"]
+    phase:
+      request: false
+      response: true
+  - id: "out-second"
+    provider_ref: "nemo-shared"
+    config_ids: ["out-2"]
+    phase:
+      request: false
+      response: true
+"#,
+        mock.uri()
+    ));
+
+    // 1. Input-only check does NOT upgrade response_body_mode and allows text/event-stream.
+    let req = crate::test_utils::make_request(http::Method::POST, "/v1/chat/completions");
+    let mut ctx_in = guardrails_context(&req);
+    ctx_in.current_filter_id = Some(0);
+    ctx_in.extensions.insert(super::GuardrailSelection::new(["in-only"]));
+    // Use empty messages so NeMo isn't invoked for input check, with stream: true.
+    let mut stream_body = Some(bytes::Bytes::from_static(
+        br#"{"model":"m","messages":[],"stream":true}"#,
+    ));
+    let action = filter
+        .on_request_body(&mut ctx_in, &mut stream_body, true)
+        .await
+        .unwrap();
+    assert!(matches!(action, praxis_filter::FilterAction::Continue));
+
+    let mut sse_resp = crate::test_utils::make_response();
+    sse_resp.headers.insert(
+        http::header::CONTENT_TYPE,
+        http::HeaderValue::from_static("text/event-stream"),
+    );
+    ctx_in.response_header = Some(&mut sse_resp);
+    let resp_action = filter.on_response(&mut ctx_in).await.unwrap();
+    assert!(matches!(resp_action, praxis_filter::FilterAction::Continue));
+    assert!(
+        matches!(ctx_in.response_body_mode, praxis_filter::BodyMode::Stream),
+        "Input-only selection must keep response_body_mode in Stream for SSE pass-through"
+    );
+
+    // 2. Output checks reject stream: true with 422 before calling NeMo.
+    let mut ctx_stream_reject = guardrails_context(&req);
+    ctx_stream_reject.current_filter_id = Some(0);
+    ctx_stream_reject
+        .extensions
+        .insert(super::GuardrailSelection::new(["out-first"]));
+    let mut stream_body2 = Some(bytes::Bytes::from_static(
+        br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"stream":true}"#,
+    ));
+    let reject_action = filter
+        .on_request_body(&mut ctx_stream_reject, &mut stream_body2, true)
+        .await
+        .unwrap();
+    assert!(matches!(reject_action, praxis_filter::FilterAction::Reject(r) if r.status == 422));
+
+    // 3. Output checks upgrade response_body_mode to StreamBuffer and chain redactions in order.
+    let mut ctx_out = guardrails_context(&req);
+    ctx_out.current_filter_id = Some(0);
+    ctx_out
+        .extensions
+        .insert(super::GuardrailSelection::new(["out-second", "out-first"]));
+    let mut non_stream = Some(bytes::Bytes::from_static(
+        br#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#,
+    ));
+    assert!(matches!(
+        filter
+            .on_request_body(&mut ctx_out, &mut non_stream, true)
+            .await
+            .unwrap(),
+        praxis_filter::FilterAction::Continue
+    ));
+    let mut json_resp = crate::test_utils::make_response();
+    json_resp.headers.insert(
+        http::header::CONTENT_TYPE,
+        http::HeaderValue::from_static("application/json"),
+    );
+    ctx_out.response_header = Some(&mut json_resp);
+    assert!(matches!(
+        filter.on_response(&mut ctx_out).await.unwrap(),
+        praxis_filter::FilterAction::Continue
+    ));
+    assert!(matches!(
+        ctx_out.response_body_mode,
+        praxis_filter::BodyMode::StreamBuffer { .. }
+    ));
+
+    let mut resp_body = Some(chat_completion_response("secret1 secret2"));
+    assert!(matches!(
+        filter.on_response_body(&mut ctx_out, &mut resp_body, true).unwrap(),
+        praxis_filter::FilterAction::Continue
+    ));
+    let rewritten: serde_json::Value = serde_json::from_slice(resp_body.as_ref().unwrap()).unwrap();
+    assert_eq!(
+        json_str(&rewritten, "/choices/0/message/content"),
+        Some("[MASK1] [MASK2]")
     );
 }

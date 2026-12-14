@@ -5,8 +5,13 @@
 
 pub(super) mod nemo;
 
-use std::{fmt, sync::Arc, time::Instant};
+use std::{
+    fmt,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
+use praxis_ai_apis::guardrail_messages::GuardrailTextLocations;
 use praxis_filter::SubrequestRuntime;
 
 // -----------------------------------------------------------------------------
@@ -75,6 +80,7 @@ impl GuardResult {
     /// Returns the status label written to [`FilterResultSet`].
     ///
     /// [`FilterResultSet`]: praxis_filter::FilterResultSet
+    #[cfg(test)]
     pub fn status_label(&self) -> &'static str {
         match self {
             Self::Pass => "passed",
@@ -107,6 +113,20 @@ pub(crate) struct GuardCalloutRuntime<'a> {
     pub deadline: Instant,
     /// Outbound filter chain bound to the guardrails filter.
     pub outbound: &'a Arc<praxis_filter::FilterPipeline>,
+}
+
+/// Per-check evaluation options passed to a shared guardrail provider.
+#[derive(Clone, Copy)]
+pub(crate) struct CheckOptions<'a> {
+    /// Whether the checked messages come from the request or the response.
+    pub phase: GuardPhase,
+    /// Native text locations for Responses or Anthropic bodies (`None` for Chat Completions
+    /// or local tool results).
+    pub native: Option<&'a GuardrailTextLocations>,
+    /// Optional `config_ids` list that overrides the provider's default list.
+    pub config_ids: Option<&'a [String]>,
+    /// Optional per-check timeout that overrides the provider's default timeout.
+    pub timeout: Option<Duration>,
 }
 
 // -----------------------------------------------------------------------------

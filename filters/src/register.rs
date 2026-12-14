@@ -585,9 +585,8 @@ fn register_ai_guardrails(registry: &mut FilterRegistry, subrequest_client: Opti
             std::sync::Arc::new(move |config: &serde_yaml::Value, ctx: &ChainBindingContext<'_>| {
                 let cfg: crate::guardrails::config::AiGuardrailsConfig =
                     praxis_filter::parse_filter_config("ai_guardrails", config)?;
-                let outbound = std::sync::Arc::new(ctx.bind_chain(&cfg.outbound_chain)?);
                 let client = shared_client.clone().unwrap_or_else(|| isolated_client.clone());
-                AiGuardrailsFilter::build(cfg, outbound, client)
+                AiGuardrailsFilter::build_with_binding(cfg, ctx, &client)
             }),
             praxis_filter::SecurityClass::Security,
         )
