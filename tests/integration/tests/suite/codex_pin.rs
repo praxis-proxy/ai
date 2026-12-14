@@ -169,9 +169,23 @@ fn candidate_flag_reaches_the_live_search_steps() {
     }
     let script = std::fs::read_to_string(repo_root().join(".github/scripts/codex_web_search.sh"))
         .expect("codex_web_search.sh should be readable");
+    let preserved = script
+        .lines()
+        .find_map(|line| line.trim_start().strip_prefix("sudo --preserve-env="))
+        .map(|rest| {
+            rest.trim_end()
+                .strip_suffix('\\')
+                .unwrap_or_else(|| rest.trim_end())
+                .trim()
+        })
+        .unwrap_or_else(|| panic!("codex_web_search.sh must run the suite binary through `sudo --preserve-env=...`"));
     assert!(
-        script.contains("PRAXIS_TEST_CODEX_CANDIDATE"),
-        "codex_web_search.sh must preserve PRAXIS_TEST_CODEX_CANDIDATE across its sudo boundary"
+        preserved
+            .split(',')
+            .map(str::trim)
+            .any(|entry| entry == "PRAXIS_TEST_CODEX_CANDIDATE"),
+        "codex_web_search.sh's `sudo --preserve-env` list must carry PRAXIS_TEST_CODEX_CANDIDATE across \
+         the sudo boundary; preserved entries: {preserved:?}"
     );
 }
 
