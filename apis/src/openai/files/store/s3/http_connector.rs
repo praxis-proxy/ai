@@ -23,7 +23,7 @@ use object_store::{
         HttpResponseBody, HttpService,
     },
 };
-use praxis_core::config::{ChainRef, Cluster, UpstreamAuthority};
+use praxis_core::config::ChainRef;
 use praxis_filter::{
     CalloutOutcome, CalloutResponse, CalloutResponseTooLarge, CalloutTransportFailure, ChainBindingContext, ClusterRef,
     FilterError, FilterPipeline, FilteredSubrequestExecutor, RequestExtensions, StagedCluster, StagedResponseMode,
@@ -49,7 +49,7 @@ pub struct SubRequestHttpConnector {
     client: SubRequestClient,
     /// Cluster resolved against the active pipeline generation.
     cluster: ClusterRef,
-    /// Signing origin derived from the cluster declaration at build time.
+    /// Signing origin derived from the resolved cluster at build time.
     endpoint: Uri,
     /// Shared with the owner so Core can install runtime resources before serving.
     outbound: Arc<Mutex<Arc<FilterPipeline>>>,
@@ -66,23 +66,20 @@ impl fmt::Debug for SubRequestHttpConnector {
 impl SubRequestHttpConnector {
     /// Resolve a named cluster and outbound chain during pipeline construction.
     ///
-    /// `cluster` must be the top-level declaration from the same configuration
-    /// used to create `binding`. The store derives its signing endpoint from
-    /// that declaration because `ClusterRef` only exposes the cluster name.
-    ///
     /// # Errors
     /// Returns a config error if the cluster or chain cannot be resolved, or
     /// if the cluster has no fixed signing authority or rewrites the path.
     pub fn bind(
         binding: &ChainBindingContext<'_>,
         client: SubRequestClient,
-        cluster: &Cluster,
+        cluster_name: &str,
         chain: &ChainRef,
     ) -> Result<Self, FilterError> {
-        let endpoint = signing_endpoint(cluster)?;
+        let cluster = binding.cluster(cluster_name)?;
+        let endpoint = signing_endpoint(&cluster)?;
         Ok(Self {
             client,
-            cluster: binding.cluster(&cluster.name)?,
+            cluster,
             endpoint,
             outbound: Arc::new(Mutex::new(Arc::new(binding.bind_chain(chain)?))),
         })
@@ -106,26 +103,20 @@ impl SubRequestHttpConnector {
     }
 }
 
-/// Derive the SDK endpoint from the declared authority and require it to match
-/// what Core will put on the wire after selection. The SDK normalizes its URL
-/// before signing, including lowercasing DNS names and removing default ports.
-fn signing_endpoint(cluster: &Cluster) -> Result<Uri, FilterError> {
-    let authority = cluster
-        .http
-        .authority
-        .as_ref()
-        .and_then(UpstreamAuthority::literal)
-        .ok_or_else(|| -> FilterError {
-            format!("S3 cluster '{}' requires a fixed http.authority", cluster.name).into()
-        })?;
-    if cluster.http.normalized_base_path().is_some() {
-        return Err(format!("S3 cluster '{}' cannot set http.base_path", cluster.name).into());
+/// Derive the SDK endpoint from the authority Core will send. The SDK
+/// lowercases DNS names and removes default ports before signing.
+fn signing_endpoint(cluster: &ClusterRef) -> Result<Uri, FilterError> {
+    let authority = cluster.authority().ok_or_else(|| -> FilterError {
+        format!("S3 cluster '{}' requires a fixed http.authority", cluster.name()).into()
+    })?;
+    if cluster.base_path().is_some() {
+        return Err(format!("S3 cluster '{}' cannot set http.base_path", cluster.name()).into());
     }
-    let scheme = if cluster.tls.is_some() { "https" } else { "http" };
+    let scheme = if cluster.uses_tls() { "https" } else { "http" };
     let invalid_authority = || -> FilterError {
         format!(
             "S3 cluster '{}' requires a canonical host and optional non-default port in http.authority",
-            cluster.name
+            cluster.name()
         )
         .into()
     };

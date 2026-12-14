@@ -14,7 +14,6 @@ use async_trait::async_trait;
 use praxis_ai_store::FileCatalog;
 #[cfg(feature = "openai-files-s3")]
 use praxis_core::config::ChainRef;
-use praxis_core::config::Cluster;
 #[cfg(feature = "openai-files-s3")]
 use praxis_filter::FilterPipeline;
 use praxis_filter::{
@@ -119,8 +118,7 @@ impl OpenaiFilesFilter {
     ///
     /// An unknown cluster, an unresolvable credential source and invalid
     /// service limits all fail here, so config load and hot reload reject them
-    /// rather than a request. Pass the same top-level `clusters` declarations
-    /// that the pipeline builder uses so the store can derive its signing origin.
+    /// rather than a request.
     ///
     /// # Errors
     ///
@@ -130,14 +128,13 @@ impl OpenaiFilesFilter {
     pub fn from_config_with_binding(
         config: &serde_yaml::Value,
         ctx: &ChainBindingContext<'_>,
-        clusters: &[Cluster],
         client: SubRequestClient,
     ) -> Result<Box<dyn HttpFilter>, FilterError> {
         let cfg: FilesConfig = parse_filter_config(FILES_FILTER_NAME, config)?;
         validate_config(&cfg)?;
         let limits = FileServiceLimits::new(cfg.upload_timeout, cfg.reconciliation_timeout, cfg.max_file_bytes)
             .map_err(|error| FilterError::from(format!("{FILES_FILTER_NAME}: {error}")))?;
-        build_filter(&cfg, ctx, clusters, client, limits)
+        build_filter(&cfg, ctx, client, limits)
     }
 }
 
@@ -146,21 +143,16 @@ impl OpenaiFilesFilter {
 fn build_filter(
     cfg: &FilesConfig,
     ctx: &ChainBindingContext<'_>,
-    clusters: &[Cluster],
     client: SubRequestClient,
     limits: FileServiceLimits,
 ) -> Result<Box<dyn HttpFilter>, FilterError> {
     let super::config::StoreConfig::S3(store) = &cfg.store;
-    let cluster = clusters
-        .iter()
-        .find(|cluster| cluster.name.as_ref() == store.cluster)
-        .ok_or_else(|| -> FilterError { format!("{FILES_FILTER_NAME}: unknown cluster '{}'", store.cluster).into() })?;
     // The SDK signs before dispatch, so the internal chain leaves the request intact.
     let chain = ChainRef::Inline {
         name: STORE_CHAIN_NAME.to_owned(),
         filters: Vec::new(),
     };
-    let transport = SubRequestHttpConnector::bind(ctx, client, cluster, &chain)?;
+    let transport = SubRequestHttpConnector::bind(ctx, client, &store.cluster, &chain)?;
     let store = build_s3_file_store(store, transport.signing_endpoint().to_string(), transport.clone())?;
     Ok(Box::new(OpenaiFilesFilter {
         store,
@@ -174,7 +166,6 @@ fn build_filter(
 fn build_filter(
     _cfg: &FilesConfig,
     _ctx: &ChainBindingContext<'_>,
-    _clusters: &[Cluster],
     _client: SubRequestClient,
     _limits: FileServiceLimits,
 ) -> Result<Box<dyn HttpFilter>, FilterError> {
@@ -673,22 +664,16 @@ mod tests {
     /// over a top-level cluster named `s3`.
     #[cfg(feature = "_store-postgres")]
     fn build_pipeline(yaml: &str) -> Result<FilterPipeline, FilterError> {
-        let clusters: Arc<[Cluster]> = Arc::new([serde_yaml::from_str(
+        let clusters = [serde_yaml::from_str(
             "name: s3\nendpoints: [\"s3.example.com:443\"]\nhttp: { authority: s3.example.com }\ntls: {}",
         )
-        .unwrap()]);
-        let filter_clusters = Arc::clone(&clusters);
+        .unwrap()];
         let mut registry = FilterRegistry::with_builtins();
         registry
             .register_chain_binding(
                 "openai_files",
-                Arc::new(move |config, ctx| {
-                    OpenaiFilesFilter::from_config_with_binding(
-                        config,
-                        ctx,
-                        &filter_clusters,
-                        crate::subrequest::isolated_client(1),
-                    )
+                Arc::new(|config, ctx| {
+                    OpenaiFilesFilter::from_config_with_binding(config, ctx, crate::subrequest::isolated_client(1))
                 }),
             )
             .unwrap();

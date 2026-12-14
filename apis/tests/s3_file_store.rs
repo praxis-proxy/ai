@@ -95,8 +95,7 @@ mod tests {
         )?;
         let output = Arc::new(Mutex::new(None));
         let capture = Arc::clone(&output);
-        let clusters = Arc::new([cluster]);
-        let cluster_lookup = Arc::clone(&clusters);
+        let cluster_name = Arc::clone(&cluster.name);
         registry.register_chain_binding(
             "bind_s3",
             Arc::new(move |_, ctx| {
@@ -108,8 +107,7 @@ mod tests {
                     praxis_tls::provider::install();
                     SubRequestClient::with_max_response_bytes(SubRequestConnector::new(4, None), RESPONSE_LIMIT_BYTES)
                 });
-                let [cluster] = &*cluster_lookup;
-                let connector = SubRequestHttpConnector::bind(ctx, client.clone(), cluster, &chain)?;
+                let connector = SubRequestHttpConnector::bind(ctx, client.clone(), &cluster_name, &chain)?;
                 *capture.lock().expect("connector slot") = Some(connector.clone());
                 Ok(Box::new(BindS3(connector)))
             }),
@@ -122,7 +120,7 @@ mod tests {
                 allow_private_endpoints: true,
                 ..InsecureOptions::default()
             },
-            &clusters[..],
+            &[cluster],
         )?;
         // The connector inherits listener policy via the nested pipeline visitor.
         pipeline.set_allow_private_upstreams(allow_private);
@@ -391,6 +389,7 @@ mod tests {
     #[test]
     fn signing_authority_and_base_path_are_validated_during_pipeline_build() {
         for (http, expected) in [
+            ("", "requires a fixed http.authority"),
             ("authority: { from: endpoint }", "requires a fixed http.authority"),
             ("authority: 's3.test:80'", "requires a canonical host"),
             (
@@ -405,6 +404,16 @@ mod tests {
             let error = bind_connector(cluster, true).expect_err("reject invalid signing config");
             assert!(error.to_string().contains(expected), "{error}");
         }
+    }
+
+    #[test]
+    fn resolved_tls_and_authority_supply_the_signing_endpoint() {
+        let cluster = serde_yaml::from_str(
+            "name: files-s3\nendpoints: ['127.0.0.1:9000']\nhttp: { authority: 's3.test:8443', base_path: '/' }\ntls: {}",
+        )
+        .expect("test cluster");
+        let connector = bind_connector(cluster, true).expect("bind S3 connector");
+        assert_eq!(connector.signing_endpoint(), "https://s3.test:8443/");
     }
 
     fn listing_keys(response: &Value, field: &str) -> Vec<String> {
