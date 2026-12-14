@@ -12,6 +12,12 @@ on:
       - "tests/integration/sdk/openai/*responses_acceptance*.py"
       - ".github/actions/start-vllm/**"
       - ".github/actions/wait-vllm/**"
+      - ".github/actions/prepare-vllm-gpu-image/**"
+      - ".github/actions/resolve-vllm-gpu-image/**"
+      - ".github/actions/build-vllm-gpu/**"
+      - ".github/actions/vllm-image-spec/**"
+      - "vllm/images-cpu.json"
+      - "vllm/Containerfile.cpu"
       - ".github/workflows/openresponses-conformance.yaml"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -28,6 +34,12 @@ on:
       - "tests/integration/sdk/openai/*responses_acceptance*.py"
       - ".github/actions/start-vllm/**"
       - ".github/actions/wait-vllm/**"
+      - ".github/actions/prepare-vllm-gpu-image/**"
+      - ".github/actions/resolve-vllm-gpu-image/**"
+      - ".github/actions/build-vllm-gpu/**"
+      - ".github/actions/vllm-image-spec/**"
+      - "vllm/images-cpu.json"
+      - "vllm/Containerfile.cpu"
       - ".github/workflows/openresponses-conformance.yaml"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -44,8 +56,6 @@ permissions: {}
 
 env:
   CARGO_TERM_COLOR: always
-  VLLM_IMAGE: "quay.io/opendatahub/vllm-cpu:Qwen3-0.6B-granite-embedding-125m-english@sha256:0212dc82981178033cb71c7477ba8ad1998fb6c0b1ee40646119fb9724ac951b"
-  VLLM_MODEL: "Qwen/Qwen3-0.6B"
 
 jobs:
   changes:
@@ -73,6 +83,12 @@ jobs:
             'tests/integration/sdk/openai/*responses_acceptance*.py' \
             '.github/actions/start-vllm/' \
             '.github/actions/wait-vllm/' \
+            '.github/actions/prepare-vllm-gpu-image/' \
+            '.github/actions/resolve-vllm-gpu-image/' \
+            '.github/actions/build-vllm-gpu/' \
+            '.github/actions/vllm-image-spec/' \
+            'vllm/images-cpu.json' \
+            'vllm/Containerfile.cpu' \
             '.github/workflows/openresponses-conformance.yaml' \
             'Cargo.toml' 'Cargo.lock' 'Makefile')
           if [ -n "$CHANGED" ]; then
@@ -92,6 +108,7 @@ jobs:
     timeout-minutes: 35
     permissions:
       contents: read
+      packages: read
     steps:
       - name: Free up disk space
         run: |
@@ -109,11 +126,40 @@ jobs:
       - name: Install bun (pinned)
         uses: ./.github/actions/setup-openresponses-bun
 
+      - name: Prepare model-baked vLLM CPU image
+        id: vllm_image
+        uses: ./.github/actions/prepare-vllm-gpu-image
+        with:
+          key: chat
+          manifest: vllm/images-cpu.json
+          containerfile: vllm/Containerfile.cpu
+          runtime: docker
+          registry-username: ${{ github.actor }}
+          registry-token: ${{ secrets.GITHUB_TOKEN }}
+          hugging-face-token: ${{ secrets.HUGGING_FACE_HUB_TOKEN }}
+
       - name: Start vLLM
         uses: ./.github/actions/start-vllm
         with:
-          image: ${{ env.VLLM_IMAGE }}
-          model: ${{ env.VLLM_MODEL }}
+          image: ${{ steps.vllm_image.outputs.image }}
+          model: ${{ steps.vllm_image.outputs.served-model-name }}
+          model-path: ${{ steps.vllm_image.outputs.model-path }}
+          # The image is local after the step above; there is nothing to pull.
+          pull: "false"
+          # The official CPU image's worker needs the shm headroom to survive.
+          device-args: --shm-size=4g --cap-add=SYS_NICE
+          # Faulthandler keeps a worker fault distinguishable from a kill. No
+          # TRITON_INTERPRET here: the interpreter crashes in vLLM 0.34's
+          # sampling kernels, which this suite's sampled requests hit.
+          env-args: -e PYTHONFAULTHANDLER=1
+          gpu-memory-utilization: ${{ steps.vllm_image.outputs.gpu-memory-utilization }}
+          max-model-len: ${{ steps.vllm_image.outputs.max-model-len }}
+          # Eager boot flags (bounded KV cache, see images-cpu.json): the
+          # inductor compile can outlast any readiness window on a contended
+          # hosted runner.
+          extra-args: ${{ steps.vllm_image.outputs.extra-serve-args }}
+          tool-call-parser: ${{ steps.vllm_image.outputs.tool-call-parser }}
+          reasoning-parser: ${{ steps.vllm_image.outputs.reasoning-parser }}
 
       - name: Build Praxis
         run: cargo build -p praxis-ai-proxy --no-default-features --features standard,openai-all,store-sqlite
@@ -131,6 +177,9 @@ jobs:
       - name: Run OpenResponses conformance
         env:
           PRAXIS_AI_BIN: target/debug/praxis-ai
+          # The gateway serves the image under its manifest's served-model-name;
+          # the test's Qwen3-0.6B default only holds while that entry does.
+          VLLM_MODEL: ${{ steps.vllm_image.outputs.served-model-name }}
           VLLM_BASE_URL: http://127.0.0.1:8000
           OPENRESPONSES_SUITE_DIR: ${{ runner.temp }}/openresponses
         run: |
