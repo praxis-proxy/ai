@@ -1,0 +1,70 @@
+# Managed Responses with OIDC and a verified WSS provider
+#
+# Enforce shared PostgreSQL budgets using signed access tokens and cluster credentials.
+# Build with responses-websocket-filter,usage-accounting-postgres.
+# Supply the issuer snapshots, provider CA and environment secrets from the deployment.
+listeners:
+  - name: responses
+    address: "127.0.0.1:8443"
+    tls:
+      certificates:
+        - cert_path: /etc/praxis/tls/tls.crt
+          key_path: /etc/praxis/tls/tls.key
+    upgrade_policy:
+      default: deny
+      protocols:
+        websocket: passthrough
+    filter_chains: [responses]
+clusters:
+  - name: inference
+    endpoints: ["provider.example.org:443"]
+    tls:
+      sni: provider.example.org
+      verify: true
+      ca:
+        ca_path: /etc/praxis/tls/provider-ca.crt
+filter_chains:
+  - name: provider-auth
+    filters:
+      - filter: credential_injection
+        clusters:
+          - name: inference
+            header: Authorization
+            header_prefix: "Bearer "
+            env_var: PRAXIS_PROVIDER_KEY
+  - name: responses
+    filters:
+      - filter: static_response
+        conditions:
+          - unless:
+              path: /v1/responses
+        status: 404
+      - filter: responses_websocket
+        cluster: inference
+        outbound_filters: provider-auth
+        subjects: [support-agent]
+        models: [example-model]
+        accounting:
+          reserve_tokens: 1000
+          # Size this for the provider's actual text prompt template.
+          input_overhead_tokens: 8
+          policy:
+            backend:
+              type: postgres
+              url_env: PRAXIS_USAGE_DATABASE_URL
+            tenant: north
+            project: support
+            identity:
+              source: oidc
+              issuer: https://issuer.example.org
+              audience: praxis
+              role: inference
+              jwks_file: /etc/praxis/identity/jwks.json
+              revocations_file: /etc/praxis/identity/revocations.json
+            budgets:
+              window_seconds: 86400
+              tenant: 100000
+              project: 50000
+              subject: 10000
+        metering:
+          enabled: true

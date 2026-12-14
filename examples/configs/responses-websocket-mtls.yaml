@@ -1,0 +1,52 @@
+# Managed Responses with mutual TLS
+#
+# Charge authenticated text turns against shared tenant, project and workload budgets.
+# Build with responses-websocket-filter,usage-accounting-postgres and provision external PostgreSQL first.
+listeners:
+  - name: responses
+    address: "127.0.0.1:8443"
+    tls:
+      certificates:
+        - cert_path: /etc/praxis/tls/tls.crt
+          key_path: /etc/praxis/tls/tls.key
+      client_ca:
+        ca_path: /etc/praxis/tls/client-ca.crt
+      client_cert_mode: require
+    upgrade_policy:
+      default: deny
+      protocols:
+        websocket: passthrough
+    filter_chains: [responses]
+filter_chains:
+  - name: responses
+    filters:
+      - filter: static_response
+        conditions:
+          - unless:
+              path: /v1/responses
+        status: 404
+      - filter: responses_websocket
+        upstream: "127.0.0.1:9000"
+        subjects: [support-agent]
+        models: [example-model]
+        accounting:
+          reserve_tokens: 1000
+          input_overhead_tokens: 8
+          policy:
+            backend:
+              type: postgres
+              url_env: PRAXIS_USAGE_DATABASE_URL
+            tenant: north
+            project: support
+            identity:
+              source: mtls
+              subject: support-agent
+              # Replace with the SHA-256 digest of the authenticated leaf certificate.
+              certificates: ["0000000000000000000000000000000000000000000000000000000000000000"]
+            budgets:
+              window_seconds: 86400
+              tenant: 100000
+              project: 50000
+              subject: 10000
+        metering:
+          enabled: true

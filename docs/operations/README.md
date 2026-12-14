@@ -4,6 +4,9 @@ Get a [guide](../guides/README.md) working first, then carry its exact binary,
 configuration, credentials, and backend assumptions into deployment. This page
 is the deployment checklist; the section also includes:
 
+- [Shared budgets](usage-accounting.md) covers the optional PostgreSQL driver,
+  OIDC, certificate validation, recovery and tool accounting for future
+  Kuadrant MCP Gateway integration.
 - [Capacity planning](capacity-planning.md): file descriptors and admission.
 - [FIPS 140-3 deployment](fips.md).
 - Response store maintenance: [schema migration](store/schema-migration.md) and

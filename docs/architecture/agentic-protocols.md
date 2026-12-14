@@ -59,6 +59,11 @@ and add protocol-specific extraction on top.
 The `mcp` filter extracts Model Context Protocol metadata and can act as a tool
 catalog broker.
 
+For **future Kuadrant MCP Gateway integration**, the current Praxis classifier
+supports [fixed tool fees](../operations/usage-accounting.md#enforce-the-budget)
+before broker dispatch. The classifier can share a ledger with WebSocket turns.
+This path runs independently of a Kuadrant MCP Gateway deployment.
+
 ### Metadata extraction
 
 From the JSON-RPC envelope, the filter extracts:

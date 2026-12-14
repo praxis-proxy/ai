@@ -151,9 +151,18 @@ fn default_session_present_header() -> Option<String> {
 // -----------------------------------------------------------------------------
 
 /// YAML configuration for the MCP filter.
+///
+/// For future Kuadrant MCP Gateway integration, the Praxis classifier can charge a
+/// fixed fee for `tools/call`. Place `accounting` on the classifier before any broker.
+/// Set `on_invalid` and `header_validation.mismatch` to `reject`. See
+/// [shared budgets](../../operations/usage-accounting.md#select-storage-independently).
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct McpConfig {
+    /// Optional classifier fees for future Kuadrant MCP Gateway integration. Requires a compiled ledger backend.
+    #[cfg(feature = "usage-accounting")]
+    pub(super) accounting: Option<super::accounting::ToolAccounting>,
+
     /// Header validation settings.
     #[serde(default)]
     pub header_validation: HeaderValidation,
@@ -184,9 +193,25 @@ fn default_max_body_bytes() -> usize {
 // Config Validation
 // -----------------------------------------------------------------------------
 
+/// Permissive classification could bypass accounting on invalid JSON-RPC bodies.
+#[cfg(feature = "usage-accounting")]
+fn validate_accounting(cfg: &McpConfig) -> Result<(), FilterError> {
+    if let Some(accounting) = &cfg.accounting {
+        if !matches!(cfg.on_invalid, OnInvalidBehavior::Reject)
+            || cfg.header_validation.mismatch != MismatchBehavior::Reject
+        {
+            return Err("MCP accounting requires strict body and header validation".into());
+        }
+        accounting.validate().map_err(anyhow::Error::into_boxed_dyn_error)?;
+    }
+    Ok(())
+}
+
 /// Validate and build the final configuration.
 pub(crate) fn build_config(cfg: McpConfig) -> Result<McpConfig, FilterError> {
     validate_max_body_bytes("mcp", cfg.max_body_bytes)?;
+    #[cfg(feature = "usage-accounting")]
+    validate_accounting(&cfg)?;
     validate_mcp_promotion_header("method", cfg.headers.method.as_deref(), "x-praxis-mcp-method")?;
     validate_mcp_promotion_header("name", cfg.headers.name.as_deref(), "x-praxis-mcp-name")?;
     validate_mcp_promotion_header("kind", cfg.headers.kind.as_deref(), "x-praxis-mcp-kind")?;

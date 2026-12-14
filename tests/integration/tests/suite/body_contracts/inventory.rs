@@ -116,6 +116,10 @@ const NON_REQUEST_MUTATORS: &[(&str, &str)] = &[
         "reads input for policy callouts and publishes results to metadata",
     ),
     ("token_rate_limit", "reads usage and enforces admission limits"),
+    (
+        "responses_websocket",
+        "processes application messages only after a WebSocket upgrade",
+    ),
     ("token_ceiling", "reads input and rejects over-budget requests"),
     ("inflight_tracker", "tracks concurrent inference requests"),
 ];

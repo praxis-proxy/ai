@@ -13,5 +13,5 @@ Place this after `intelligent_route` and before the request converter. The filte
 
 | Field | Type | Required | Description |
 |-------|------|---------|-------------|
-| `max_partial_event_bytes` | integer | yes | Maximum incomplete event bytes retained across response chunks. |
-| `max_tool_blocks` | integer | yes | Maximum Anthropic tool blocks retained for one response. |
+| `max_partial_event_bytes` | integer | no | Maximum incomplete event bytes retained across response chunks. |
+| `max_tool_blocks` | integer | no | Maximum Anthropic tool blocks retained for one response. |

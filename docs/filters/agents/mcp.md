@@ -15,6 +15,8 @@ Methods requiring a name selector (`tools/call`, `resources/read`, `prompts/get`
 
 Writes `mcp.*` and `json_rpc.*` entries to the filter result set for branch chain conditions.
 
+For future Kuadrant MCP Gateway integration, the Praxis classifier can charge a fixed fee for `tools/call`. Place `accounting` on the classifier before any broker. Set `on_invalid` and `header_validation.mismatch` to `reject`. See [shared budgets](../../operations/usage-accounting.md#select-storage-independently).
+
 In the stateless profile, `tools/call` routes to the configured backend cluster by exposed tool name, stripping the public prefix from `params.name` and repairing the forwarded `Mcp-Name` header before forwarding.
 
 In the current profile, `tools/call` returns `-32601` unless `backend_sessions` is configured. With it, the broker lazily runs the backend `initialize` / `notifications/initialized` handshake once per `(Mcp-Session-Id, server)` pair at the server's top-level cluster, keeping every later exchange on the endpoint `initialize` reached, then forwards the call to that cluster with the backend `Mcp-Session-Id`. A backend `404` means that backend session expired: the broker drops the mapping, answers the call with a `-32603` JSON-RPC error whose `data.reason` is `session_expired`, and reinitializes on the next call. A `404` from a backend that issued no session is answered with `data.reason` `rejected` instead. The gateway session stays valid. The broker answers a request the server sends on an open response stream, such as `ping`, within that stream's `max_connections` slot; every other exchange needs a free slot. Server clusters must be declared in top-level `clusters:`; an undeclared one fails config load.
@@ -31,6 +33,9 @@ Supports two protocol profiles: `current` (session-based, default) and `stateles
 
 | Field | Type | Required | Description |
 |-------|------|---------|-------------|
+| `accounting` | object | no | Optional classifier fees for future Kuadrant MCP Gateway integration. Requires a compiled ledger backend. |
+| `accounting.policy` | AccountingConfig | yes | Shared [identity, storage and budgets](../../operations/usage-accounting.md). |
+| `accounting.tools` | object<string, integer> | yes | Fixed admission fee for each allowed tool. |
 | `header_validation` | object | no | Header validation settings. |
 | `header_validation.mismatch` | `reject` \| `ignore` | no | Behavior when header value conflicts with body-derived value. |
 | `header_validation.missing` | `ignore` \| `synthesize` \| `reject` | no | Behavior when expected MCP headers are absent. |

@@ -89,6 +89,16 @@ token-rate-limit-filter = ["experimental", "dep:redis", "dep:thiserror"]
 # Experimental: lets PPE select and evaluate weighted quota plugins over the
 # final normalized per-request token usage snapshot.
 token-quota-filter = ["experimental", "policy-engine", "dep:ppe"]
+# Shared tool accounting for future Kuadrant MCP Gateway integration and managed WebSockets.
+usage-accounting = ["experimental", "dep:uuid", "dep:anyhow", "dep:openssl", "tokio/fs", "tokio/io-util"]
+# Storage drivers are opt-in and independent of the Responses history store.
+usage-accounting-postgres = ["usage-accounting", "dep:sqlx", "sqlx/postgres", "sqlx/tls-native-tls", "sqlx/postgres-password-auth"]
+# Managed upgrades include optional PPE hooks and the shared contract.
+# Durable accounting requires a separately selected storage driver.
+responses-websocket-filter = [
+    "experimental", "policy-engine", "ppe/experimental-quota", "praxis-filter/managed-websocket",
+    "usage-accounting", "dep:tokio-tungstenite",
+]
 # Experimental pre-forward input/output token ceiling guard.  Kept separate
 # from token-rate-limit-filter because static request admission must fail
 # closed independently of quota-backend health.
@@ -112,6 +122,10 @@ praxis-main = ["praxis-ai-apis/praxis-main"]
 workspace = true
 
 [dependencies]
+sqlx = { workspace = true, optional = true }
+anyhow = { workspace = true, optional = true }
+tokio-tungstenite = { workspace = true, optional = true }
+uuid = { workspace = true, optional = true }
 arc-swap = { workspace = true }
 async-trait = { workspace = true }
 aws-credential-types = { workspace = true, optional = true }

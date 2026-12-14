@@ -3741,6 +3741,7 @@ dependencies = [
 name = "praxis-ai-filters"
 version = "0.15.1"
 dependencies = [
+ "anyhow",
  "arc-swap",
  "async-trait",
  "aws-credential-types",
@@ -3771,15 +3772,18 @@ dependencies = [
  "serde_json",
  "serde_json_canonicalizer",
  "serde_json_path",
+ "sqlx",
  "tempfile",
  "thiserror",
  "tiktoken-rs",
  "tokio",
  "tokio-rustls",
+ "tokio-tungstenite",
  "tokio-util",
  "tracing",
  "tracing-subscriber",
  "url",
+ "uuid",
  "wiremock",
  "yaml_serde",
  "zeroize",
@@ -3907,6 +3911,7 @@ dependencies = [
  "praxis-policy-apl-runtime",
  "praxis-policy-builtins",
  "praxis-policy-core",
+ "tracing",
 ]
 
 [[package]]
@@ -4145,6 +4150,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "tungstenite",
  "yaml_serde",
 ]
 

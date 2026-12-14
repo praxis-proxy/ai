@@ -17,6 +17,81 @@ Configs use local ports (`3000`, `3001`, ...) for
 upstreams — start a real backend or stub on those ports
 before sending requests.
 
+## Managed Responses WebSockets
+
+- **Connection** — Praxis verifies the caller before the upgrade. The Rust filter
+  authorizes the caller. Pingora hands the upgraded socket to the filter’s session handler.
+- **Enforcement** — The handler limits incoming messages and bytes per socket.
+  Before forwarding each turn, it can either check the caller’s quota through
+  PPE and Limitador or reserve units against tenant, project and caller budgets.
+- **Accounting** — PPE reports token usage to Limitador. In durable mode, the
+  ledger settles the reservation against reported usage. Both modes track the
+  caller’s budget across sockets and reconnects within the same quota window.
+  Local limits and metering work without either mode.
+
+Build `praxis-ai` with `cargo build -p praxis-ai-proxy --features responses-websocket-filter`
+for ingress controls and metering without a database driver. To run the durable
+examples below, add the driver at build time and select it in each policy.
+
+```sh
+cargo build -p praxis-ai-proxy --features responses-websocket-filter,usage-accounting-postgres
+```
+
+The [OIDC and WSS listener](configs/responses-websocket-oidc.yaml) and
+[mTLS listener](configs/responses-websocket-mtls.yaml) can use the same external
+PostgreSQL budget. The [tool classifier](configs/mcp-tool-budgets.yaml) prepares
+for future Kuadrant MCP Gateway integration. It runs in Praxis today.
+Follow the [setup and recovery guide](../docs/operations/usage-accounting.md)
+before starting the server.
+
+The diagram shows the optional durable accounting path with external PostgreSQL.
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant A as Praxis AI
+    participant D as External PostgreSQL
+    participant P as Provider or tool
+    C->>A: Upgrade /v1/responses over TLS
+    A->>A: Verify mTLS or signed token and scope
+    A-->>C: 101 Switching Protocols
+    loop Each response.create
+        C->>A: Text turn and UUID
+        A->>A: Check identity, input cost, rate and model
+        A->>D: Reserve against tenant, project and subject
+        alt Duplicate, over budget, policy mismatch or unavailable
+            A-->>C: Local error
+        else Debit committed
+            A->>P: Core verifies WSS and sends cluster credentials
+            A->>D: Commit dispatch marker before sending a turn
+            A->>P: Send bounded text turn
+            P-->>A: Created and text events
+            A-->>C: Check each delta before forwarding
+            P-->>A: Terminal event with usage
+            A->>D: Record validated usage with bounded retries
+            D-->>A: Confirm settlement
+            A-->>C: Deliver allowed text or report the delivery limit
+        end
+    end
+    Note over A,D: Refund unused holds and review uncertain writes
+    Note over C,P: Tool adapter for future Kuadrant MCP Gateway integration
+    C->>A: HTTPS tools/call and idempotency key
+    A->>A: Verify identity once and validate the tool
+    A->>D: Debit fixed fee against the same budgets
+    alt New debit committed
+        A->>P: Forward tool call
+        P-->>A: Tool result
+        A-->>C: Tool result
+    else Rejected
+        A-->>C: HTTP error without tool dispatch
+    end
+```
+
+[Limitador quotas](configs/responses-websocket.yaml) use a separate mode
+with PPE checks and reports. That example also requires `basic-auth-filter`
+and `PRAXIS_WS_KEY` for local authentication. Both modes support
+[configurable metering](../docs/filters/control/responses_websocket.md).
+
 ## Flow visualizers
 
 Some configs ship a companion **flow visualizer** — a single, self-contained
@@ -63,6 +138,7 @@ for how these are authored and regenerated.
 | [mcp-classifier-routing.yaml](configs/mcp-classifier-routing.yaml) | Routes MCP requests by body-derived method and tool name |
 | [mcp-session-broker.yaml](configs/mcp-session-broker.yaml) | MCP broker for stateful backends with runtime tool discovery |
 | [mcp-stateless-broker.yaml](configs/mcp-stateless-broker.yaml) | Configurable stateless MCP broker using the final MCP 2026-07-28 stateless profile |
+| [mcp-tool-budgets.yaml](configs/mcp-tool-budgets.yaml) | Charge tools/call through the Praxis classifier for future Kuadrant MCP Gateway integration |
 | [model-catalog.yaml](configs/model-catalog.yaml) | Serve GET /v1/models from the proxy in the OpenAI or Anthropic format, built from what the upstream clusters serve and filtered by the caller |
 | [model-selection.yaml](configs/model-selection.yaml) | Run with small and reasoning-large OpenAI-compatible backends on 3000/3001. A reasoning prompt with model: small still routes to small |
 | [model-to-header-routing.yaml](configs/model-to-header-routing.yaml) | Routes LLM API requests to different backends based on the "model" field in the JSON request body |
@@ -78,6 +154,9 @@ for how these are authored and regenerated.
 | [project-state-owner-headers.yaml](configs/project-state-owner-headers.yaml) | Demonstrates the production boundary used when an external authenticator injects separate tenant and subject headers. `state_owner` consumes those assertions into an immutable internal owner and strips the inbound copies. `project_state_owner_headers` then recreates destination-specific headers from that normalized context |
 | [prompt-enrichment.yaml](configs/prompt-enrichment.yaml) | Injects system messages into OpenAI-compatible chat completion requests before forwarding to the upstream provider |
 | [provider-route.yaml](configs/provider-route.yaml) | This listener requires downstream mTLS. `peer_identity_trust` authenticates and authorizes the edge gateway before AI-owned x-ai-routing-* fields can influence provider-local routing |
+| [responses-websocket-mtls.yaml](configs/responses-websocket-mtls.yaml) | Charge authenticated text turns against shared tenant, project and workload budgets |
+| [responses-websocket-oidc.yaml](configs/responses-websocket-oidc.yaml) | Enforce shared PostgreSQL budgets using signed access tokens and cluster credentials |
+| [responses-websocket.yaml](configs/responses-websocket.yaml) | Authenticate once, limit each response.create and meter validated usage |
 | [stream-usage-inject.yaml](configs/stream-usage-inject.yaml) | Ensures every streaming OpenAI Chat Completions request carries stream_options.include_usage = true so the upstream response includes token usage in the final SSE event |
 | [time-to-first-token.yaml](configs/time-to-first-token.yaml) | Measures the elapsed time from request receipt to the first non-empty SSE body chunk and records a praxis_ai_ttft_seconds Prometheus histogram labeled by model |
 | [token-ceiling.yaml](configs/token-ceiling.yaml) | Place token_ceiling after any request translation or prompt enrichment so it evaluates the final provider-bound JSON body |

@@ -1,0 +1,52 @@
+# MCP tool budgets for future Kuadrant MCP Gateway integration
+#
+# Charge tools/call through the Praxis classifier for future Kuadrant MCP Gateway integration.
+# Build with usage-accounting-postgres and provision external PostgreSQL first.
+listeners:
+  - name: mcp
+    address: "127.0.0.1:8444"
+    tls:
+      certificates:
+        - cert_path: /etc/praxis/tls/tls.crt
+          key_path: /etc/praxis/tls/tls.key
+      client_ca:
+        ca_path: /etc/praxis/tls/client-ca.crt
+      client_cert_mode: require
+    filter_chains: [mcp]
+filter_chains:
+  - name: mcp
+    filters:
+      - filter: mcp
+        on_invalid: reject
+        header_validation:
+          mismatch: reject
+          missing: synthesize
+        accounting:
+          tools:
+            lookup: 25
+          policy:
+            backend:
+              type: postgres
+              url_env: PRAXIS_USAGE_DATABASE_URL
+            tenant: north
+            project: support
+            identity:
+              source: mtls
+              subject: support-agent
+              # Replace with the SHA-256 digest of the authenticated leaf certificate.
+              certificates: ["0000000000000000000000000000000000000000000000000000000000000000"]
+            budgets:
+              window_seconds: 86400
+              tenant: 100000
+              project: 50000
+              subject: 10000
+      - filter: router
+        routes:
+          - path_prefix: "/"
+            cluster: tools
+      - filter: load_balancer
+        clusters:
+          - name: tools
+            endpoints: ["127.0.0.1:9001"]
+insecure_options:
+  allow_private_endpoints: true # local tool backend in this example

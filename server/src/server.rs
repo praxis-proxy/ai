@@ -139,6 +139,9 @@ fn boot_server(
         Arc::clone(&state.health_slot),
     );
 
+    #[cfg(feature = "usage-accounting-postgres")]
+    crate::accounting_health::register(&mut server);
+
     let _watcher = spawn_watcher(config_path, config, registry, state);
 
     info!("starting server");

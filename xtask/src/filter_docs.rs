@@ -1129,10 +1129,11 @@ fn parse_config_fields(s: &syn::ItemStruct) -> Option<Vec<RawField>> {
         fields
             .named
             .iter()
+            .filter(|f| !has_serde_attr(&f.attrs, "skip") && !has_serde_attr(&f.attrs, "skip_deserializing"))
             .map(|f| RawField {
                 name: serde_field_name(f, rename_all),
                 doc: extract_doc_comment(&f.attrs),
-                has_default: has_serde_default(&f.attrs),
+                has_default: has_serde_default(&s.attrs) || has_serde_default(&f.attrs),
                 deserialize_with: serde_deserialize_with(&f.attrs),
                 flatten: has_serde_attr(&f.attrs, "flatten"),
                 requirement_hint: RequirementHint::Normal,
@@ -1966,6 +1967,7 @@ const DOC_CATEGORY_OVERRIDES: &[(&str, &str)] = &[
     ("openai_responses_rehydrate", "agents"),
     ("openai_responses_store", "agents"),
     ("openai_web_search_dispatch", "agents"),
+    ("responses_websocket", "control"),
     ("token_ceiling", "control"),
 ];
 
@@ -2250,6 +2252,24 @@ mod tests {
             "estimate_tokens",
             "non-raw idents pass through"
         );
+    }
+
+    #[test]
+    fn schema_omits_runtime_handles_and_respects_container_defaults() {
+        let input: syn::ItemStruct = syn::parse_quote! {
+            #[serde(default, deny_unknown_fields)]
+            struct Example {
+                enabled: bool,
+                #[serde(skip)]
+                ledger: RuntimeHandle,
+                #[serde(skip_deserializing)]
+                internal: String,
+            }
+        };
+        let fields = parse_config_fields(&input).unwrap();
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0].name, "enabled");
+        assert!(fields[0].has_default);
     }
 
     #[test]

@@ -45,6 +45,8 @@ use crate::{
 pub fn register_ai_filters(registry: &mut FilterRegistry, subrequest_client: Option<&SubRequestClient>) {
     #[cfg(feature = "token-quota-filter")]
     crate::token_quota::register_factory();
+    #[cfg(feature = "responses-websocket-filter")]
+    crate::responses_websocket::register(registry, subrequest_client);
     register_agentic_filters(registry, subrequest_client);
     #[cfg(feature = "aws-sigv4-filter")]
     register_aws_filters(registry);
@@ -953,6 +955,11 @@ provider:
             cfg!(feature = "vertex-anthropic-filter"),
         );
         assert_experimental_registration(&names, "token_rate_limit", cfg!(feature = "token-rate-limit-filter"));
+        assert_experimental_registration(
+            &names,
+            "responses_websocket",
+            cfg!(feature = "responses-websocket-filter"),
+        );
         assert_experimental_registration(&names, "token_ceiling", cfg!(feature = "token-ceiling-filter"));
         assert_experimental_registration(&names, "inflight_tracker", cfg!(feature = "inflight-tracker-filter"));
         assert_experimental_registration(&names, "model_catalog", cfg!(feature = "model-catalog-filter"));

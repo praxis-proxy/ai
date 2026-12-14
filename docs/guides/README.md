@@ -23,7 +23,8 @@ every optional filter. Use a model your backend actually serves.
 | Request guardrails | [Screen requests with guardrails](guardrails.md) | NeMo service and OpenAI-compatible backend |
 | Usage metrics and metering | [Observe and meter token usage](token-usage.md) | OpenAI-compatible backend; metering service for balance checks |
 | Token budgets and ceilings | [Limit token usage](token-limits.md) | Feature-enabled build; budget backend for rate limiting |
-| Managed Responses and tool execution | [Experimental managed path](managed-responses.md) | Inference and selected tool services; writable store |
+| Limit and meter Responses WebSocket turns | [WebSocket policies](../operations/usage-accounting.md#choose-how-to-enforce-quotas) | Verified caller and WebSocket provider. Shared quotas use Limitador or an external ledger. |
+| Managed HTTP Responses and tool execution | [Experimental managed path](managed-responses.md) | Inference and selected tool services; writable store |
 
 Shared provider prerequisites are in [Connect cloud provider adapters](providers/README.md).
 

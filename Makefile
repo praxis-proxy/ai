@@ -29,8 +29,8 @@ LINT_FMT_CARGO = PATH="$$(dirname "$$(rustup which --toolchain nightly cargo)"):
 # Experimental filter features are package-specific and off by default.
 # Basic Auth is exposed by praxis-ai-proxy and forwarded by the integration-test
 # crate; it is not a praxis-ai-filters feature.
-FILTER_EXPERIMENTAL_FEATURES := complexity-policy,azure-ad-filter,gcp-adc-filter,http-callout-filter,token-rate-limit-filter,token-quota-filter,token-ceiling-filter,inflight-tracker-filter,model-catalog-filter,vertex-anthropic-filter,anthropic-mcp-connector-filter
-INTEGRATION_EXPERIMENTAL_FEATURES := complexity-policy,azure-ad-filter,basic-auth-filter,gcp-adc-filter,http-callout-filter,token-rate-limit-filter,token-quota-filter,token-ceiling-filter,inflight-tracker-filter,model-catalog-filter,vertex-anthropic-filter,anthropic-mcp-connector-filter
+FILTER_EXPERIMENTAL_FEATURES := complexity-policy,azure-ad-filter,gcp-adc-filter,http-callout-filter,token-rate-limit-filter,token-quota-filter,responses-websocket-filter,token-ceiling-filter,inflight-tracker-filter,model-catalog-filter,vertex-anthropic-filter,anthropic-mcp-connector-filter
+INTEGRATION_EXPERIMENTAL_FEATURES := complexity-policy,azure-ad-filter,basic-auth-filter,gcp-adc-filter,http-callout-filter,token-rate-limit-filter,token-quota-filter,responses-websocket-filter,token-ceiling-filter,inflight-tracker-filter,model-catalog-filter,vertex-anthropic-filter,anthropic-mcp-connector-filter
 # Experimental praxis-ai-apis features, whose unit tests live in that crate.
 APIS_EXPERIMENTAL_FEATURES := vertex-anthropic,anthropic-mcp-connector
 # Release and container builds exclude experimental Responses and agents.
@@ -60,7 +60,7 @@ endif
 
 .PHONY: all build release check clean \
 	test test-unit test-unit-apis test-unit-filters test-unit-proxy \
-	test-schema test-integration test-integration-core test-integration-experimental \
+	test-schema test-usage-accounting test-usage-accounting-lean test-usage-accounting-features test-integration test-integration-core test-integration-experimental \
 	test-inference-fixtures test-inference-fixtures-core test-inference-xtask \
 	bench-model-to-provider bench-model-to-header \
 	test-anthropic-sdk test-anthropic-sdk-v1 test-anthropic-sdk-v2 \
@@ -154,6 +154,33 @@ test-unit-filters:
 	cargo test -p praxis-ai-filters $(_NOCAPTURE)
 	cargo test -p praxis-ai-filters --features full,openai-all,store-postgres $(_NOCAPTURE)
 	cargo test -p praxis-ai-filters --features full,openai-all,store-postgres,$(FILTER_EXPERIMENTAL_FEATURES) $(_NOCAPTURE)
+
+# Check the binary's normal dependencies without unifying unrelated workspace features.
+test-usage-accounting-features:
+	@set -eu; \
+	for features in default usage-accounting responses-websocket-filter usage-accounting-postgres responses-websocket-filter,usage-accounting-postgres; do \
+		graph="$$(cargo tree --locked -p praxis-ai-proxy --features "$$features" --edges normal --prefix none --format '{p}')"; \
+		case "$$features" in \
+			*usage-accounting-postgres*) \
+				echo "$$graph" | grep -q '^sqlx-postgres v' || { echo "Missing PostgreSQL driver in $$features"; exit 1; } ;; \
+			*) \
+				if echo "$$graph" | grep -Eq '^sqlx(-[^ ]+)? v'; then echo "Unexpected SQLx dependency in $$features"; exit 1; fi ;; \
+		esac; \
+		case "$$features" in \
+			*responses-websocket-filter*) \
+				echo "$$graph" | grep -q '^tokio-tungstenite v' || { echo "Missing WebSocket client in $$features"; exit 1; } ;; \
+			*) \
+				if echo "$$graph" | grep -q '^tokio-tungstenite v'; then echo "Unexpected WebSocket client in $$features"; exit 1; fi ;; \
+		esac; \
+		echo "Checked $$features"; \
+	done
+
+test-usage-accounting-lean: test-usage-accounting-features
+	bash tests/integration/usage-accounting.sh lean
+
+# Requires a disposable database with the accounting schema already installed.
+test-usage-accounting: test-usage-accounting-features
+	bash tests/integration/usage-accounting.sh postgres
 
 bench-model-to-provider:
 	cargo test --locked --release -p praxis-ai-filters --lib \
@@ -288,7 +315,7 @@ test-integration-experimental:
 	cargo build -p praxis-ai-proxy --bin praxis-ai --features openai-all,store-all,$(INTEGRATION_EXPERIMENTAL_FEATURES)
 	PRAXIS_AI_BIN=$(abspath $(or $(CARGO_TARGET_DIR),target)/debug/praxis-ai) \
 	cargo test -p praxis-tests-integration --features openai-all,store-all,$(INTEGRATION_EXPERIMENTAL_FEATURES) --test suite \
-		-- examples::azure_ad examples::gcp_adc examples::lakera_guard examples::token_rate_limit examples::token_quota examples::token_ceiling examples::inflight_tracking \
+		-- examples::azure_ad examples::gcp_adc examples::lakera_guard examples::token_rate_limit examples::token_quota examples::responses_websocket examples::token_ceiling examples::inflight_tracking \
 		examples::complexity_policy examples::model_catalog examples::vertex_anthropic examples::anthropic_mcp_connector examples::anthropic_mcp_request_named_servers body_contracts \
 		$(if $(V),--nocapture)
 
@@ -443,7 +470,7 @@ lint: lint-clippy lint-xtask
 lint-clippy: setup-lint-toolchains
 	$(LINT_CARGO) clippy --workspace --all-targets -- -D warnings
 	$(LINT_CARGO) clippy --workspace --all-targets \
-		--features $(STORE_ALL_WORKSPACE_FEATURES),xtask/openai-all,praxis-ai-proxy/complexity-policy,praxis-tests-integration/complexity-policy,praxis-ai-proxy/azure-ad-filter,praxis-ai-proxy/basic-auth-filter,praxis-ai-proxy/gcp-adc-filter,praxis-ai-proxy/http-callout-filter,praxis-ai-proxy/token-rate-limit-filter,praxis-ai-proxy/token-quota-filter,praxis-ai-proxy/token-ceiling-filter,praxis-ai-proxy/inflight-tracker-filter,praxis-ai-proxy/model-catalog-filter,praxis-ai-proxy/vertex-anthropic-filter,praxis-tests-integration/azure-ad-filter,praxis-tests-integration/basic-auth-filter,praxis-tests-integration/gcp-adc-filter,praxis-tests-integration/http-callout-filter,praxis-tests-integration/token-rate-limit-filter,praxis-tests-integration/token-quota-filter,praxis-tests-integration/token-ceiling-filter,praxis-tests-integration/inflight-tracker-filter,praxis-tests-integration/model-catalog-filter,praxis-tests-integration/vertex-anthropic-filter \
+		--features $(STORE_ALL_WORKSPACE_FEATURES),xtask/openai-all,praxis-ai-proxy/complexity-policy,praxis-tests-integration/complexity-policy,praxis-ai-proxy/azure-ad-filter,praxis-ai-proxy/basic-auth-filter,praxis-ai-proxy/gcp-adc-filter,praxis-ai-proxy/http-callout-filter,praxis-ai-proxy/token-rate-limit-filter,praxis-ai-proxy/token-quota-filter,praxis-ai-proxy/responses-websocket-filter,praxis-ai-proxy/token-ceiling-filter,praxis-ai-proxy/inflight-tracker-filter,praxis-ai-proxy/model-catalog-filter,praxis-ai-proxy/vertex-anthropic-filter,praxis-tests-integration/azure-ad-filter,praxis-tests-integration/basic-auth-filter,praxis-tests-integration/gcp-adc-filter,praxis-tests-integration/http-callout-filter,praxis-tests-integration/token-rate-limit-filter,praxis-tests-integration/token-quota-filter,praxis-tests-integration/responses-websocket-filter,praxis-tests-integration/token-ceiling-filter,praxis-tests-integration/inflight-tracker-filter,praxis-tests-integration/model-catalog-filter,praxis-tests-integration/vertex-anthropic-filter \
 		-- -D warnings
 	$(LINT_CARGO) clippy -p praxis-ai-apis --all-targets --no-default-features \
 		--features openai-files-s3 -- -D warnings
@@ -1067,6 +1094,9 @@ help:
 	@echo "  test-store-features-test        run store API tests and TLS graph checks"
 	@echo "  test-responses-features  independent experimental gates and Responses-only SDK smoke tests"
 	@echo "  test-schema          schema validation tests"
+	@echo "  test-usage-accounting-features  check optional driver dependencies"
+	@echo "  test-usage-accounting-lean  managed WebSocket tests without a database"
+	@echo "  test-usage-accounting     managed WebSocket tests against an external test database"
 	@echo "  test-integration          full integration suite (core + experimental + RustFS S3)"
 	@echo "  test-integration-core     store-all integration suite"
 	@echo "  test-integration-experimental experimental-filter integration suite"

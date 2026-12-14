@@ -70,6 +70,7 @@ Screen content, guard identity headers, bound token use, track in-flight work, a
 | [`external_metering`](control/external_metering.md) | Integrates with an external metering service for pre-request balance checks and post-response token usage reporting. |
 | [`identity_header_guard`](control/identity_header_guard.md) | Captures request headers matching a configured prefix into `filter_metadata` and removes them from the upstream request. |
 | [`inflight_tracker`](control/inflight_tracker.md) | Tracks live request counts and reserved tokens per model. |
+| [`responses_websocket`](control/responses_websocket.md) | Limit and meter independent text turns on a managed Responses WebSocket. |
 | [`token_ceiling`](control/token_ceiling.md) | Rejects provider-bound requests whose estimated serialized request body or requested output exceeds configured limits. Missing output-limit fields are rejected when `max_output_tokens` is configured; this strict behavior prevents providers from applying an unbounded model default. At least one of `max_input_tokens` or `max_output_tokens` is required, and `max_body_bytes` defaults to 2 MiB. |
 | [`token_rate_limit`](control/token_rate_limit.md) | Token-denominated rate limiter: reserves an estimated cost at admission, reconciles against actual usage after the response completes. Evaluates an ordered list of rules, each with its own optional match condition, algorithm choice, and budget. |
 

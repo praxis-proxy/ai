@@ -3,6 +3,8 @@
 
 //! Server bootstrap for Praxis AI.
 
+#[cfg(feature = "usage-accounting-postgres")]
+mod accounting_health;
 mod fd_limit;
 #[cfg(any(feature = "openai-mcp-tools", feature = "anthropic-mcp-connector-filter"))]
 mod mcp_request_named;

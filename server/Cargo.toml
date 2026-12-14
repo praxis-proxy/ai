@@ -76,6 +76,11 @@ basic-auth-filter = ["praxis-filter/basic-auth-filter", "experimental"]
 # Experimental: the token_rate_limit filter (see praxis-ai-filters).
 token-rate-limit-filter = ["praxis-ai-filters/token-rate-limit-filter", "experimental"]
 token-quota-filter = ["praxis-ai-filters/token-quota-filter", "experimental"]
+# The accounting contract and managed WebSockets build without a database client.
+# Select the optional external ledger independently of response-history storage.
+usage-accounting = ["praxis-ai-filters/usage-accounting", "experimental"]
+usage-accounting-postgres = ["usage-accounting", "praxis-ai-filters/usage-accounting-postgres"]
+responses-websocket-filter = ["praxis-ai-filters/responses-websocket-filter", "praxis-protocol/managed-websocket", "experimental"]
 token-ceiling-filter = ["praxis-ai-filters/token-ceiling-filter", "experimental"]
 # Experimental: the inflight_tracker filter (see praxis-ai-filters).
 inflight-tracker-filter = ["praxis-ai-filters/inflight-tracker-filter", "experimental"]

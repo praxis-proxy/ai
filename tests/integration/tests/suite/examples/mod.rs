@@ -200,6 +200,10 @@ mod provider_route;
 mod rehydrate;
 #[cfg(feature = "openai-responses")]
 mod responses_routing;
+#[cfg(feature = "responses-websocket-filter")]
+mod responses_websocket;
+#[cfg(all(feature = "responses-websocket-filter", feature = "usage-accounting-postgres"))]
+mod responses_websocket_oidc;
 #[cfg(all(
     feature = "openai-agentic-loop",
     feature = "openai-compact",

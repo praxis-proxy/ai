@@ -1,0 +1,49 @@
+# Managed Responses WebSockets
+#
+# Authenticate once, limit each response.create and meter validated usage.
+#
+# Build: cargo build -p praxis-ai-proxy --features responses-websocket-filter,basic-auth-filter
+# Set PRAXIS_WS_KEY in the server environment. The provider speaks WebSocket
+# on /v1/responses. The Limitador policy keys the responses-websocket
+# namespace by descriptors[0]['sub']. Use a dedicated upgrade listener.
+listeners:
+  - name: responses
+    address: "127.0.0.1:8080"
+    upgrade_policy:
+      default: deny
+      protocols:
+        websocket: passthrough
+    filter_chains: [responses]
+
+clusters:
+  - name: quota
+    endpoints: ["127.0.0.1:9090"]
+
+insecure_options:
+  allow_private_endpoints: true # local Limitador in this example
+
+filter_chains:
+  - name: responses
+    filters:
+      - filter: basic_auth
+        strip_authorization: true
+        credentials:
+          - username: alice
+            env_var: PRAXIS_WS_KEY
+      - filter: static_response
+        conditions:
+          - unless:
+              path: /v1/responses
+        status: 404
+      - filter: responses_websocket
+        upstream: "127.0.0.1:9000"
+        subjects: [alice]
+        models: [example-model]
+        quota:
+          enabled: true
+          cluster: quota
+          namespace: responses-websocket
+          missing_usage_charge: 1000
+        metering:
+          enabled: true
+          prometheus: true

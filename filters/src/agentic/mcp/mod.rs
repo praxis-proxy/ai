@@ -3,6 +3,9 @@
 
 //! MCP protocol filter for body-aware routing and static catalog behavior.
 
+#[cfg(feature = "usage-accounting")]
+/// Future Kuadrant MCP Gateway integration can reuse the same tool admission boundary.
+mod accounting;
 mod broker;
 pub(crate) mod config;
 pub(crate) mod envelope;
@@ -121,6 +124,10 @@ impl McpFilter {
         fallback_client: Option<praxis_core::subrequest::SubRequestClient>,
     ) -> Result<Box<dyn HttpFilter>, FilterError> {
         if broker::McpBrokerFilter::matches_config(config) {
+            #[cfg(feature = "usage-accounting")]
+            if config.get("accounting").is_some() {
+                return Err("tool accounting requires the MCP classifier before the broker".into());
+            }
             return broker::McpBrokerFilter::from_config_with_binding(config, binding, fallback_client);
         }
 
@@ -154,6 +161,12 @@ impl HttpFilter for McpFilter {
     }
 
     async fn on_request(&self, _ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+        #[cfg(feature = "usage-accounting")]
+        if let Some(accounting) = &self.config.accounting
+            && let Err(status) = Box::pin(accounting.authorize(_ctx)).await
+        {
+            return Ok(FilterAction::Reject(Rejection::status(status)));
+        }
         Ok(FilterAction::Continue)
     }
 
@@ -193,6 +206,13 @@ impl HttpFilter for McpFilter {
             &mut ctx.extra_request_headers,
         );
         promote_filter_results(ctx, &parsed.envelope, &mcp_envelope)?;
+
+        #[cfg(feature = "usage-accounting")]
+        if let Some(accounting) = &self.config.accounting
+            && let Err(status) = Box::pin(accounting.admit(ctx, &mcp_envelope)).await
+        {
+            return Ok(FilterAction::Reject(Rejection::status(status)));
+        }
 
         trace!(
             mcp_method = mcp_envelope.method.as_str(),

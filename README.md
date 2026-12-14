@@ -38,6 +38,16 @@ For verified CLI edits, permission modes and compaction outcomes by model and AP
 
 ## What can it do?
 
+- **Control usage inside a session.** The opt-in
+  [Responses WebSocket filter](docs/filters/control/responses_websocket.md)
+  checks each text turn, supports signed access tokens and opens verified
+  WSS connections through named clusters. Build with
+  `responses-websocket-filter` for metering and ingress limits. Add
+  `usage-accounting-postgres` for durable budgets across replicas.
+  [Tool accounting](docs/operations/usage-accounting.md) prepares the Praxis
+  classifier for future Kuadrant MCP Gateway integration.
+  See the [request flow](examples/README.md#managed-responses-websockets)
+  and [how to disable individual components](docs/operations/usage-accounting.md#disable-one-component).
 - **Route by what a request contains.** Classify OpenAI Responses, Chat
   Completions, and Anthropic Messages traffic; select backends by API format,
   model, or MCP tool name. See the

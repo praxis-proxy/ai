@@ -110,6 +110,9 @@ tracked in [#1717](https://github.com/praxis-proxy/ai/issues/1717).
 | `openai-compact` | `openai_responses_compact` | `tiktoken-rs`, a store backend |
 | `openai-mcp-tools` | `openai_mcp_connector` | `rmcp`, a store backend |
 | `openai-all` | every OpenAI group above, without choosing a store backend | |
+| `usage-accounting` | Shared [accounting contract](operations/usage-accounting.md) and tool adapter for future Kuadrant MCP Gateway integration | OpenSSL, no database driver, experimental |
+| `usage-accounting-postgres` | Opt-in durable ledger for externally managed PostgreSQL. Select `backend.type: postgres` under `accounting.policy` | `usage-accounting`, SQLx PostgreSQL and native TLS, experimental |
+| `responses-websocket-filter` | [`responses_websocket`](filters/control/responses_websocket.md) with verified WSS, metering and optional PPE quotas. Add a driver to use durable budgets and the policy's OIDC mapping | `usage-accounting`, managed WebSockets and rustls, experimental |
 | `full` | every non-experimental filter (currently `standard`) | |
 
 All the OpenAI groups above depend on experimental Responses. The
