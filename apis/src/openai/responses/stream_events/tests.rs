@@ -35,6 +35,27 @@ use crate::{
 };
 
 #[test]
+fn interrupted_search_without_an_action_does_not_wait_for_execution_phases() {
+    let req = make_request(http::Method::POST, "/v1/responses");
+    let ctx = make_filter_context(&req);
+    let item = json!({"id": "call_search", "type": "web_search_call", "status": "failed"});
+    let event = crate::openai::sse::responses::ResponsesEvent::OutputItemDone(json!({
+        "type": "response.output_item.done", "output_index": 0, "item": item
+    }));
+    assert!(super::expected_phase_events(&item).is_empty());
+    assert!(!super::is_premature_local_tool_done(&ctx, &event));
+    let dispatched = json!({"id": "call_search", "type": "web_search_call", "status": "failed",
+        "action": {"type": "search", "queries": ["complete"]}});
+    assert_eq!(
+        super::expected_phase_events(&dispatched),
+        vec![
+            "response.web_search_call.in_progress",
+            "response.web_search_call.searching"
+        ]
+    );
+}
+
+#[test]
 fn terminal_event_moves_response_payload_without_a_full_tree_clone() {
     let req = make_request(http::Method::POST, "/v1/responses");
     let mut ctx = make_filter_context(&req);
