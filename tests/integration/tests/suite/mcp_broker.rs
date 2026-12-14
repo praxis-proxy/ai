@@ -7,8 +7,9 @@ use std::collections::HashMap;
 
 use praxis_core::config::Config;
 use praxis_test_utils::{
-    free_port, http_send, load_example_config, parse_body, parse_status, start_backend_with_shutdown,
-    start_echo_backend, start_header_echo_backend, start_proxy, start_uri_echo_backend,
+    StatefulCapturingGuard, free_port, http_get, http_send, load_example_config, parse_body, parse_status,
+    start_backend_with_shutdown, start_body_aware_backend, start_echo_backend, start_header_echo_backend, start_proxy,
+    start_uri_echo_backend, wait_for_http,
 };
 
 // -----------------------------------------------------------------------------
@@ -402,14 +403,17 @@ fn mcp_stateless_discovery_outage_returns_502() {
     // The only server discovers its tools and nothing listens on its port.
     let proxy_port = free_port();
     let dead_port = free_port();
+    let metrics_address = format!("127.0.0.1:{}", free_port());
     let yaml = format!(
         r#"
+admin:
+  metrics_address: "{metrics_address}"
 listeners:
   - name: default
     address: "127.0.0.1:{proxy_port}"
     filter_chains: [main]
 clusters:
-  - name: weather-mcp
+  - name: mcp-metrics-outage
     endpoints: ["127.0.0.1:{dead_port}"]
 filter_chains:
   - name: main
@@ -420,23 +424,34 @@ filter_chains:
         discovery:
           timeout_ms: 2000
         servers:
-          - name: weather
-            cluster: weather-mcp
+          - name: mcp-metrics-outage
+            cluster: mcp-metrics-outage
             path: /mcp
             tool_prefix: "weather_"
             discover: true
       - filter: load_balancer
         clusters:
-          - name: weather-mcp
+          - name: mcp-metrics-outage
 insecure_options:
   allow_private_endpoints: true
 "#
     );
     let proxy = start_proxy(&Config::from_yaml(&yaml).unwrap());
+    wait_for_http(&metrics_address);
 
     let raw = http_send(
         proxy.addr(),
         &stateless_post("/mcp", &stateless_rpc_body(9, "tools/list", None), "tools/list", None),
+    );
+    let metrics = scrape_metrics(&metrics_address);
+    assert_eq!(
+        metric_sample(
+            &metrics,
+            "praxis_ai_mcp_broker_discovery_failures_total",
+            &[r#"server="mcp-metrics-outage""#, r#"reason="rejected""#],
+        ),
+        Some("1"),
+        "one rejected discovery call must be counted for this server:\n{metrics}"
     );
 
     assert_eq!(parse_status(&raw), 502, "every upstream failed: {raw}");
@@ -450,7 +465,7 @@ insecure_options:
                 "code": -32603,
                 "message": "tool discovery failed",
                 // The chain answers the refused dial with 502, a rejection.
-                "data": {"servers": [{"server": "weather", "reason": "rejected"}]},
+                "data": {"servers": [{"server": "mcp-metrics-outage", "reason": "rejected"}]},
             },
         }),
         "an outage must not read as an empty catalog"
@@ -968,6 +983,125 @@ fn mcp_current_initialize_still_returns_session_header() {
         raw.contains("mcp-session-id:"),
         "current profile initialize must still return session header"
     );
+}
+
+// -----------------------------------------------------------------------------
+// Stateless Metrics
+// -----------------------------------------------------------------------------
+
+#[test]
+fn mcp_stateless_list_and_call_report_metrics() {
+    let weather = start_metrics_backend("get_weather");
+    let calendar = start_metrics_backend("list_events");
+    let weather_endpoint = format!("127.0.0.1:{}", weather.port());
+    let metrics_address = format!("127.0.0.1:{}", free_port());
+    let yaml = format!(
+        r#"
+admin:
+  metrics_address: "{metrics_address}"
+listeners:
+  - name: default
+    address: "127.0.0.1:{proxy_port}"
+    filter_chains: [main]
+clusters:
+  - name: mcp-metrics-weather
+    endpoints: ["{weather_endpoint}"]
+  - name: mcp-metrics-calendar
+    endpoints: ["127.0.0.1:{calendar_port}"]
+filter_chains:
+  - name: main
+    filters:
+      - filter: mcp
+        path: /mcp
+        protocol_profile: stateless
+        servers:
+          - name: mcp-metrics-weather
+            cluster: mcp-metrics-weather
+            path: /mcp
+            tool_prefix: "weather_"
+            discover: true
+          - name: mcp-metrics-calendar
+            cluster: mcp-metrics-calendar
+            path: /mcp
+            tool_prefix: "cal_"
+            discover: true
+      - filter: load_balancer
+        clusters:
+          - name: mcp-metrics-weather
+          - name: mcp-metrics-calendar
+insecure_options:
+  allow_private_endpoints: true
+"#,
+        proxy_port = free_port(),
+        calendar_port = calendar.port(),
+    );
+    let proxy = start_proxy(&Config::from_yaml(&yaml).unwrap());
+    wait_for_http(&metrics_address);
+
+    let list_body = stateless_rpc_body(1, "tools/list", None);
+    let list = http_send(proxy.addr(), &stateless_post("/mcp", &list_body, "tools/list", None));
+    assert_eq!(parse_status(&list), 200, "tools/list: {list}");
+    let catalog: serde_json::Value = serde_json::from_str(&parse_body(&list)).unwrap();
+    let tools = catalog["result"]["tools"].as_array().unwrap();
+    for name in ["weather_get_weather", "cal_list_events"] {
+        assert!(tools.iter().any(|tool| tool["name"] == name), "tools/list: {catalog}");
+    }
+    let after_list = scrape_metrics(&metrics_address);
+
+    let call_body = stateless_rpc_body(2, "tools/call", Some(r#""name":"weather_get_weather","arguments":{}"#));
+    let call = http_send(
+        proxy.addr(),
+        &stateless_post("/mcp", &call_body, "tools/call", Some("weather_get_weather")),
+    );
+    assert_eq!(parse_status(&call), 200, "tools/call: {call}");
+    let result: serde_json::Value = serde_json::from_str(&parse_body(&call)).unwrap();
+    assert_eq!(result["result"]["content"][0]["text"], "get_weather");
+    let after_call = scrape_metrics(&metrics_address);
+
+    let labels = [
+        r#"cluster="mcp-metrics-weather""#,
+        &format!(r#"endpoint="{weather_endpoint}""#),
+        r#"status_class="2xx""#,
+    ];
+    assert_eq!(
+        metric_sample(&after_list, "praxis_upstream_requests_total", &labels).unwrap_or("0"),
+        "0",
+        "discovery must leave the forwarded request counter at zero:\n{after_list}"
+    );
+    assert_eq!(
+        metric_sample(&after_call, "praxis_upstream_requests_total", &labels),
+        Some("1"),
+        "one forwarded call must be counted for the weather endpoint:\n{after_call}"
+    );
+}
+
+/// Serve stateless discovery and tool results for a single tool.
+fn start_metrics_backend(tool: &'static str) -> StatefulCapturingGuard {
+    use serde_json::{Value, json};
+
+    start_body_aware_backend(move |body| {
+        let request: Value = serde_json::from_str(body).unwrap();
+        let result = match request["method"].as_str() {
+            Some("tools/list") => json!({
+                "resultType": "complete",
+                "tools": [{"name": tool, "inputSchema": {"type": "object"}}],
+                "ttlMs": 300_000,
+                "cacheScope": "public",
+            }),
+            Some("tools/call") => {
+                assert_eq!(
+                    request["params"]["name"], tool,
+                    "the backend must receive its original tool name"
+                );
+                json!({"resultType": "complete", "content": [{"type": "text", "text": tool}]})
+            },
+            _ => panic!("unexpected MCP request: {request}"),
+        };
+        (
+            200,
+            json!({"jsonrpc": "2.0", "id": request["id"], "result": result}).to_string(),
+        )
+    })
 }
 
 #[cfg(feature = "policy-engine")]
@@ -1546,6 +1680,28 @@ insecure_options:
 // -----------------------------------------------------------------------------
 // Test Utilities
 // -----------------------------------------------------------------------------
+
+/// Scrape the proxy's Prometheus metrics listener.
+fn scrape_metrics(address: &str) -> String {
+    let (status, body) = http_get(address, "/metrics", None);
+    assert_eq!(status, 200, "the metrics listener should serve /metrics: {body}");
+    body
+}
+
+/// Find a labeled sample regardless of how the recorder orders its labels.
+fn metric_sample<'a>(metrics: &'a str, name: &str, labels: &[&str]) -> Option<&'a str> {
+    metrics.lines().find_map(|line| {
+        let (sample, value) = line.split_once(' ')?;
+        let (sample_name, sample_labels) = sample.split_once('{')?;
+        let sample_labels = sample_labels.strip_suffix('}')?;
+        (sample_name == name
+            && sample_labels.split(',').count() == labels.len()
+            && labels
+                .iter()
+                .all(|label| sample_labels.split(',').any(|actual| actual == *label)))
+        .then_some(value)
+    })
+}
 
 /// Stateless request metadata fragment for `params._meta`.
 const STATELESS_META: &str = concat!(
