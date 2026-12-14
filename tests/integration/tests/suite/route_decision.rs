@@ -3,10 +3,17 @@
 
 //! `intelligent_route` decisions, as `policy` and `load_balancer` read them.
 
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
 use praxis_core::config::Config;
 use praxis_test_utils::{
     StatefulCapturingBackend, StatefulCapturingGuard, free_port, http_send, json_post, parse_status,
 };
+use tempfile::TempDir;
 
 /// Keys for the two providers, and the clusters each may go to.
 const POLICY: &str = "
@@ -76,6 +83,47 @@ fn a_management_path_reaches_its_cluster_through_the_binding() {
     );
 }
 
+#[test]
+fn a_filter_with_its_own_upstream_credential_is_refused() {
+    let injectors = [
+        (
+            "credential_inject",
+            "credentials: [{ name: openai-provider, namespace: grid, key: token, value: own-key }]",
+        ),
+        #[cfg(feature = "aws-sigv4-filter")]
+        (
+            "aws_sigv4_sign",
+            "{ region: us-east-1, service: bedrock, host: bedrock.example.com, \
+             access_key_env_var: CARGO_PKG_NAME, secret_key_env_var: CARGO_PKG_VERSION }",
+        ),
+        #[cfg(feature = "azure-ad-filter")]
+        (
+            "azure_ad",
+            "{ tenant_id: tenant, client_id: client, scope: \"https://cognitiveservices.azure.com/.default\", \
+             client_secret_env_var: CARGO_PKG_NAME }",
+        ),
+        #[cfg(feature = "gcp-adc-filter")]
+        ("gcp_adc", "source: metadata"),
+    ];
+    let secrets = provider_secrets();
+    let policy = write_policy(&secrets);
+
+    resolve(&chain(&policy, "", [1, 2, 3])).expect("the chain must build without another injector");
+    for (name, config) in injectors {
+        let mut entry: serde_yaml::Mapping = serde_yaml::from_str(config).expect("injector config");
+        entry.insert("filter".into(), name.into());
+        let entry = serde_json::to_string(&entry).expect("injector entry");
+
+        let error = resolve(&chain(&policy, &format!("- {entry}"), [1, 2, 3]))
+            .expect_err("a second upstream credential must fail the build");
+
+        assert!(
+            error.contains(&format!("filter '{name}' injects an upstream credential")),
+            "{name}: {error}"
+        );
+    }
+}
+
 // -----------------------------------------------------------------------------
 // Test Utilities
 // -----------------------------------------------------------------------------
@@ -86,7 +134,7 @@ struct Gateway {
     management: StatefulCapturingGuard,
     openai: StatefulCapturingGuard,
     proxy: praxis_test_utils::ProxyGuard,
-    _secrets: tempfile::TempDir,
+    _secrets: TempDir,
 }
 
 impl Gateway {
@@ -95,10 +143,27 @@ impl Gateway {
         let [openai, anthropic, management] =
             std::array::from_fn(|_| StatefulCapturingBackend::new(vec![(200, "{}".to_owned())]).start_with_shutdown());
         let secrets = provider_secrets();
-        let policy = secrets.path().join("policy.yaml");
-        std::fs::write(&policy, POLICY.replace("MOUNT", &secrets.path().display().to_string())).expect("write policy");
-        let yaml = format!(
-            r#"
+        let yaml = chain(
+            &write_policy(&secrets),
+            "",
+            [openai.port(), anthropic.port(), management.port()],
+        );
+        let config = Config::from_yaml(&yaml).expect("the chain must parse");
+        let proxy = praxis_test_utils::start_proxy(&config);
+        Self {
+            anthropic,
+            management,
+            openai,
+            proxy,
+            _secrets: secrets,
+        }
+    }
+}
+
+/// A chain that binds routed credentials, with `injector` as one more filter.
+fn chain(policy: &Path, injector: &str, [openai, anthropic, management]: [u16; 3]) -> String {
+    format!(
+        r#"
 listeners:
   - name: default
     address: "127.0.0.1:{listener}"
@@ -129,6 +194,7 @@ filter_chains:
               secretRef: {{ name: anthropic-provider, namespace: grid, key: api-key }}
       - filter: policy
         config_path: {policy}
+      {injector}
       - filter: load_balancer
         cluster_source: bound_upstream
         clusters:
@@ -138,26 +204,36 @@ filter_chains:
 insecure_options:
   allow_private_endpoints: true
 "#,
-            listener = free_port(),
-            policy = policy.display(),
-            openai = openai.port(),
-            anthropic = anthropic.port(),
-            management = management.port(),
-        );
-        let config = Config::from_yaml(&yaml).expect("the chain must parse");
-        let proxy = praxis_test_utils::start_proxy(&config);
-        Self {
-            anthropic,
-            management,
-            openai,
-            proxy,
-            _secrets: secrets,
-        }
-    }
+        listener = free_port(),
+        policy = policy.display(),
+    )
+}
+
+/// Build every filter of `yaml` without serving it.
+fn resolve(yaml: &str) -> Result<(), String> {
+    let config = Config::from_yaml(yaml).map_err(|error| error.to_string())?;
+    let client = praxis_test_utils::test_subrequest_client();
+    praxis_ai::resolve_pipelines(
+        &config,
+        &praxis_ai::build_full_registry(&client),
+        &Arc::new(HashMap::new()),
+        &praxis_core::kv::KvStoreRegistry::new(),
+        &praxis_ai::InFlightRegistry::new(),
+        &client,
+    )
+    .map(drop)
+    .map_err(|error| error.to_string())
+}
+
+/// Write the policy beside the keys it reads.
+fn write_policy(secrets: &TempDir) -> PathBuf {
+    let path = secrets.path().join("policy.yaml");
+    std::fs::write(&path, POLICY.replace("MOUNT", &secrets.path().display().to_string())).expect("write policy");
+    path
 }
 
 /// Both providers' keys, laid out as Secret mounts.
-fn provider_secrets() -> tempfile::TempDir {
+fn provider_secrets() -> TempDir {
     let dir = tempfile::tempdir().expect("temporary directory");
     for (secret, key, value) in [
         ("openai-provider", "token", "sk-openai"),

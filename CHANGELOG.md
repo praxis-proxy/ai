@@ -23,8 +23,8 @@
   cluster, the candidate, the credential it needs and the overlay revision. A
   `policy` filter after them can bind that provider's key. The
   `intelligent_route.*` and `provider_route.*` metadata keys are unchanged.
-- `credential_inject` cannot share a pipeline with a `policy` filter that binds
-  routed credentials.
+- `credential_inject`, `aws_sigv4_sign`, `azure_ad` and `gcp_adc` cannot share a
+  pipeline with a `policy` filter that binds routed credentials.
 
 ### Fixed
 
