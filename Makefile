@@ -348,7 +348,7 @@ test-postgres-integration:
 
 # The API unit tests use an in-memory store but compile only with the S3 gate.
 # The live lane supplies HTTP transport and crypto only in this explicit test
-# command; the production openai-files-s3 feature remains aws-base only.
+# command; the production openai-files-s3 feature uses aws-core.
 test-s3-file-store: test-s3-file-store-unit test-s3-file-store-e2e
 
 test-s3-file-store-unit:
@@ -1080,7 +1080,7 @@ help:
 	@echo "  test-postgres-unit       postgres store unit tests (needs DATABASE_URL)"
 	@echo "  test-postgres-integration postgres store integration tests (needs container engine)"
 	@echo "  test-s3-file-store       S3 unit tests and live RustFS FileStore E2E (needs Docker/Podman and AWS CLI)"
-	@echo "  test-s3-file-store-unit  S3 adapter unit tests with production aws-base feature"
+	@echo "  test-s3-file-store-unit  S3 adapter unit tests with production aws-core feature"
 	@echo "  test-s3-file-store-e2e   live RustFS FileStore E2E (needs Docker/Podman and AWS CLI; port 9000)"
 	@echo "  test-token-rate-limit-valkey-unit        token_rate_limit Valkey unit tests (needs TOKEN_RATE_LIMIT_VALKEY_URL)"
 	@echo "  test-token-rate-limit-valkey-integration token_rate_limit Valkey integration test (needs TOKEN_RATE_LIMIT_VALKEY_URL)"
