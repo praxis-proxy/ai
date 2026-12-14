@@ -14,14 +14,17 @@
     feature = "openai-vector-stores"
 ))]
 #[cfg_attr(
-    not(any(
-        feature = "openai-conversations",
-        feature = "openai-files",
-        feature = "openai-responses-openapi"
-    )),
+    all(
+        not(test),
+        not(any(
+            feature = "openai-conversations",
+            feature = "openai-files",
+            feature = "openai-responses-openapi"
+        ))
+    ),
     expect(
         dead_code,
-        reason = "the Vector Stores registry and OpenAPI document consume the contract machinery in a later change"
+        reason = "the Vector Stores OpenAPI document consumes the contract machinery in a later change"
     )
 )]
 mod openapi;
@@ -48,21 +51,7 @@ pub(crate) mod conformance;
 
 #[cfg(feature = "openai-conversations")]
 pub(crate) use openapi::ResponseHeaderSpec;
-#[cfg(all(
-    test,
-    any(
-        feature = "openai-conversations",
-        feature = "openai-files",
-        feature = "openai-vector-stores"
-    )
-))]
-#[cfg_attr(
-    not(any(feature = "openai-conversations", feature = "openai-files")),
-    expect(
-        unused_imports,
-        reason = "the Vector Stores OpenAPI tests consume this in a later change"
-    )
-)]
+#[cfg(all(test, any(feature = "openai-conversations", feature = "openai-files")))]
 pub(crate) use openapi::collect_component_references;
 #[cfg(any(
     feature = "openai-conversations",
@@ -90,13 +79,6 @@ pub(crate) use openapi::{
     feature = "openai-files",
     feature = "openai-vector-stores"
 ))]
-#[cfg_attr(
-    not(any(feature = "openai-conversations", feature = "openai-files")),
-    expect(
-        unused_imports,
-        reason = "the Vector Stores registry consumes these in a later change"
-    )
-)]
 pub(crate) use openapi::{ParameterLocation, ParameterSpec, path_parameter, query_parameter};
 
 use crate::operation::{

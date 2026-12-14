@@ -66,17 +66,6 @@ impl SchemaBinding {
 }
 
 /// Bind a concrete Rust contract type to its generated component schema.
-#[cfg_attr(
-    all(
-        not(test),
-        not(any(
-            feature = "openai-conversations",
-            feature = "openai-files",
-            feature = "openai-responses-openapi"
-        ))
-    ),
-    expect(unused_macros, reason = "the Vector Stores DTOs consume this in a later change")
-)]
 macro_rules! schema_binding {
     ($schema:ty) => {
         $crate::openai::operation::SchemaBinding::new(
@@ -95,10 +84,6 @@ pub(crate) use schema_binding;
     feature = "openai-files",
     feature = "openai-vector-stores"
 ))]
-#[cfg_attr(
-    not(any(feature = "openai-conversations", feature = "openai-files")),
-    expect(unused_macros, reason = "the Vector Stores registry consumes this in a later change")
-)]
 macro_rules! path_parameter {
     ($name:literal, $description:literal) => {
         $crate::openai::operation::ParameterSpec::new(
@@ -128,10 +113,6 @@ pub(crate) use path_parameter;
     feature = "openai-files",
     feature = "openai-vector-stores"
 ))]
-#[cfg_attr(
-    not(any(feature = "openai-conversations", feature = "openai-files")),
-    expect(unused_macros, reason = "the Vector Stores registry consumes this in a later change")
-)]
 macro_rules! query_parameter {
     ($name:literal, $schema:ty, $description:literal) => {
         $crate::openai::operation::ParameterSpec::new(
@@ -431,11 +412,7 @@ const fn required(value: bool) -> Required {
 
 /// Collect every `#/components/schemas/...` reference in a JSON document.
 #[cfg(test)]
-#[cfg(any(
-    feature = "openai-conversations",
-    feature = "openai-files",
-    feature = "openai-vector-stores"
-))]
+#[cfg(any(feature = "openai-conversations", feature = "openai-files"))]
 pub(crate) fn collect_component_references<'a>(value: &'a JsonValue, references: &mut Vec<&'a str>) {
     match value {
         JsonValue::Object(object) => {
