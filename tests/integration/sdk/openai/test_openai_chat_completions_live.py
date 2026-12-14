@@ -175,6 +175,26 @@ def test_responses_stream_reports_text_and_completion(client):
     assert event_types[-1] == "response.completed"
 
 
+def test_responses_client_can_close_stream_and_continue(client):
+    with client.responses.create(
+        model=MODEL,
+        input="List the numbers 1 through 20, one per line.",
+        max_output_tokens=64,
+        store=False,
+        stream=True,
+    ) as stream:
+        first_delta = next(
+            event for event in stream if event.type == "response.output_text.delta"
+        )
+        assert first_delta.delta
+
+    follow_up = client.responses.create(
+        model=MODEL, input="Reply with OK.", max_output_tokens=32, store=False,
+    )
+    assert follow_up.status == "completed"
+    assert follow_up.output_text
+
+
 def test_responses_function_result_continues_without_storage(client):
     conversation = [{"role": "user", "content": "Call status, then copy its result verbatim."}]
     response = client.responses.create(

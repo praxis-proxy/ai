@@ -36,7 +36,8 @@ fn load_floor_config(proxy_port: u16, model_port: u16, db_url: &str) -> praxis_c
         proxy_port,
         &HashMap::from([("127.0.0.1:3001", model_port)]),
     ));
-    praxis_core::config::Config::from_yaml(&patched).expect("parse mcp-approval-floor config")
+    praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&patched))
+        .expect("parse mcp-approval-floor config")
 }
 
 /// The MCP tool fixture shared by the approval round-trip tests.

@@ -8,6 +8,7 @@ readme = "../../README.md"
 publish = false
 
 [features]
+complexity-policy = ["praxis-ai-proxy/complexity-policy", "praxis-test-utils/complexity-policy"]
 # Feature passthroughs mirroring praxis-ai-proxy (see its Cargo.toml). The
 # default is `full`; experimental filter suites require explicit opt-in.
 default = ["full"]
@@ -84,6 +85,7 @@ nix = { workspace = true }
 openssl = { workspace = true }
 praxis-core = { workspace = true }
 praxis-ai-proxy = { workspace = true }
+praxis-ai-filters = { workspace = true }
 praxis-filter = { workspace = true }
 praxis-test-utils = { workspace = true }
 # The FIPS behavior tests build listener configs directly to observe what the

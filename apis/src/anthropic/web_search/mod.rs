@@ -1062,6 +1062,13 @@ impl HttpFilter for AnthropicWebSearchFilter {
         let Some(bytes) = body.as_deref() else {
             return Ok(FilterAction::Continue);
         };
+        if bytes.len() > self.max_body_bytes {
+            return Ok(FilterAction::Reject(wire::error_rejection(
+                413,
+                wire::ErrorType::InvalidRequest,
+                "Web search request body exceeds a size limit set by the platform administrator.",
+            )));
+        }
         let request: RequestEnvelope<'_> = match serde_json::from_slice(bytes) {
             Ok(value) => value,
             Err(_) => return Ok(FilterAction::Continue),

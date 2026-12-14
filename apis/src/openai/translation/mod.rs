@@ -1489,6 +1489,62 @@ mod tests {
     }
 
     #[test]
+    fn chat_response_text_materializes_defaults_and_preserves_explicit_formats() {
+        let default = json!({"format": {"type": "text"}});
+        let explicit_schema = json!({
+            "format": {
+                "type": "json_schema",
+                "name": "answer",
+                "description": "An answer",
+                "strict": true,
+                "schema": {"type": "object", "properties": {"answer": {"type": "string"}}}
+            },
+            "verbosity": "high"
+        });
+        let cases = [
+            (None, default.clone()),
+            (Some(Value::Null), default.clone()),
+            (Some(json!({})), default.clone()),
+            (Some(json!({"format": null})), default),
+            (
+                Some(json!({"verbosity": "low"})),
+                json!({"format": {"type": "text"}, "verbosity": "low"}),
+            ),
+            (
+                Some(json!({"format": null, "verbosity": "medium"})),
+                json!({"format": {"type": "text"}, "verbosity": "medium"}),
+            ),
+            (
+                Some(json!({"format": {"type": "text"}, "verbosity": "high"})),
+                json!({"format": {"type": "text"}, "verbosity": "high"}),
+            ),
+            (
+                Some(json!({"format": {"type": "json_object"}, "verbosity": "low"})),
+                json!({"format": {"type": "json_object"}, "verbosity": "low"}),
+            ),
+            (Some(explicit_schema.clone()), explicit_schema),
+        ];
+        let fixture = chat_completion_response_fixture();
+        let completion = &fixture["response"];
+        for (text, expected) in cases {
+            let mut request = json!({"model": "gpt-4o-mini", "input": "hello"});
+            if let Some(text) = text {
+                request["text"] = text;
+            }
+            let context =
+                super::chat_completions::ResponseContext::from_responses_request(&request, "resp_text".to_owned(), 7);
+            let finite = super::chat_completions::chat_response_to_response_resource(completion, &context).unwrap();
+            let in_progress = super::chat_completions::in_progress_response_resource(&context).unwrap();
+
+            assert_eq!(finite["text"], expected, "finite response for {request}");
+            assert_eq!(
+                in_progress["text"], expected,
+                "streaming lifecycle response for {request}"
+            );
+        }
+    }
+
+    #[test]
     fn chat_tool_calls_and_content_filter_map_to_responses_items() {
         let tool_response = json!({
             "id": "chatcmpl-tool",
@@ -1572,6 +1628,37 @@ mod tests {
             })
         );
         assert_eq!(mapped["tools"], request["tools"]);
+    }
+
+    #[test]
+    fn interrupted_private_web_search_preserves_incomplete_without_an_action() {
+        for tool_type in ["web_search", "web_search_preview"] {
+            let request = json!({"model": "m", "tools": [{"type": tool_type}]});
+            let context =
+                super::chat_completions::ResponseContext::from_responses_request(&request, "resp_ws".to_owned(), 0);
+            for (finish_reason, reason) in [("length", "max_output_tokens"), ("content_filter", "content_filter")] {
+                for arguments in ["", "{\"queries\":[\"par", "{\"queries\":[\"complete\"]}"] {
+                    let response = json!({"id": "c1", "object": "chat.completion", "model": "m", "choices": [{
+                        "finish_reason": finish_reason,
+                        "message": {"role": "assistant", "content": "Before search", "tool_calls": [{
+                            "id": "call_ws", "type": "function",
+                            "function": {"name": "web_search", "arguments": arguments}
+                        }]}
+                    }]});
+                    let mapped =
+                        super::chat_completions::chat_response_to_response_resource(&response, &context).unwrap();
+                    assert_eq!(mapped["status"], "incomplete");
+                    assert_eq!(mapped["incomplete_details"], json!({"reason": reason}));
+                    assert_eq!(mapped["output"][0]["content"][0]["text"], "Before search");
+                    assert_eq!(
+                        mapped["output"][1],
+                        json!({
+                            "id": "call_ws", "type": "web_search_call", "status": "failed"
+                        })
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -2027,6 +2114,85 @@ mod tests {
     }
 
     #[test]
+    fn function_call_output_cache_breakpoints_preserve_part_boundaries() {
+        for (first, last) in [(true, false), (false, true), (true, true)] {
+            let mut parts = vec![
+                json!({"type": "input_text", "text": "first "}),
+                json!({"type": "input_text", "text": "result"}),
+            ];
+            if first {
+                parts[0]["prompt_cache_breakpoint"] = json!({"mode": "explicit", "ttl": "30m"});
+            }
+            if last {
+                parts[1]["prompt_cache_breakpoint"] = json!({"mode": "explicit", "ttl": "12h"});
+            }
+            let input = vec![
+                json!({"type": "function_call", "call_id": "c1", "name": "f", "arguments": "{}"}),
+                json!({"type": "function_call_output", "call_id": "c1", "output": parts}),
+            ];
+            let request = json!({
+                "model": "m", "input": input,
+                "prompt_cache_options": {"mode": "explicit", "ttl": "30m"}
+            });
+            let expected: Vec<Value> = parts
+                .into_iter()
+                .map(|mut part| {
+                    part["type"] = json!("text");
+                    part
+                })
+                .collect();
+            for mapped in [map(&request), map_state(&request, &input, &[], &json!("auto"))] {
+                assert_eq!(
+                    mapped["messages"][1],
+                    json!({"role": "tool", "tool_call_id": "c1", "content": expected}),
+                    "both request and canonical-state translation must retain each marked boundary"
+                );
+                assert_eq!(mapped["prompt_cache_options"], request["prompt_cache_options"]);
+            }
+        }
+    }
+
+    #[test]
+    fn function_call_output_null_breakpoints_and_empty_parts_still_collapse() {
+        for (output, expected) in [
+            (json!([]), ""),
+            (
+                json!([
+                    {"type": "input_text", "text": "first ", "prompt_cache_breakpoint": null},
+                    {"type": "input_text", "text": "result"}
+                ]),
+                "first result",
+            ),
+        ] {
+            let mapped = map(&json!({
+                "input": [{"type": "function_call_output", "call_id": "c1", "output": output}]
+            }));
+            assert_eq!(mapped["messages"][0]["content"], expected);
+        }
+    }
+
+    #[test]
+    fn function_call_output_orphan_preserves_empty_marked_part() {
+        for call_id in [None, Some(Value::Null)] {
+            let mut item = json!({"type": "function_call_output", "output": [
+                {"type": "input_text", "text": "", "prompt_cache_breakpoint": {"mode": "explicit"}},
+                {"type": "input_text", "text": "result"}
+            ]});
+            if let Some(call_id) = call_id {
+                item["call_id"] = call_id;
+            }
+            let mapped = map(&json!({"input": [item]}));
+            assert_eq!(
+                mapped["messages"],
+                json!([{"role": "user", "content": [
+                    {"type": "text", "text": "", "prompt_cache_breakpoint": {"mode": "explicit"}},
+                    {"type": "text", "text": "result"}
+                ]}])
+            );
+        }
+    }
+
+    #[test]
     fn function_call_output_unsupported_shapes_fail_closed() {
         for output in [json!(42), json!({"result": 42}), json!(true), Value::Null] {
             let error = map_error(&json!({
@@ -2055,6 +2221,17 @@ mod tests {
             ),
             (json!([{"type": "output_text", "text": "result"}]), "output_text"),
             (json!([null]), "unknown"),
+            (
+                json!([{"type": "input_text", "text": 42, "prompt_cache_breakpoint": {"mode": "explicit"}}]),
+                "input_text requires a string `text` field",
+            ),
+            (
+                json!([
+                    {"type": "input_text", "text": "prefix", "prompt_cache_breakpoint": {"mode": "explicit"}},
+                    {"type": "input_image", "image_url": "data:image/png;base64,AA=="}
+                ]),
+                "input_image",
+            ),
         ] {
             let error = map_error(&json!({
                 "model": "m",

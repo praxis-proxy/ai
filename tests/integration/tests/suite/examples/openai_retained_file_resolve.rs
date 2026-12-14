@@ -39,7 +39,8 @@ fn agentic_file_config(
         proxy_port,
         &HashMap::from([("127.0.0.1:3001", model_port), ("127.0.0.1:9999", files_port)]),
     );
-    praxis_core::config::Config::from_yaml(&patched).expect("parse agentic file config")
+    praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&patched))
+        .expect("parse agentic file config")
 }
 
 #[test]

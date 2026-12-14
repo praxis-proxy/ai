@@ -22,6 +22,7 @@ name = "praxis-ai"
 path = "src/main.rs"
 
 [features]
+complexity-policy = ["praxis-ai-filters/complexity-policy", "experimental"]
 default = ["full"]
 # Default-on filters that sit behind a gate so minimal builds can drop them.
 standard = ["aws-sigv4-filter", "policy-engine"]

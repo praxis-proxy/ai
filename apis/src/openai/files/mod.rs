@@ -8,7 +8,7 @@
 //! service implements upload, retrieval, listing, download, and deletion.
 //! The `openai_files` filter serves metadata and deletion locally, plus
 //! downloads when supplied with a Files service. Production registration
-//! and byte-store provisioning are tracked in #504.
+//! and S3 transport are tracked in #504.
 
 #[cfg(feature = "openai-files")]
 mod config;
@@ -48,7 +48,8 @@ pub use openapi::implementation_openapi_json;
 pub use praxis_ai_store::{CatalogError, FileCatalog};
 #[cfg(feature = "openai-files")]
 pub use service::{
-    DefaultFileService, FileDownload, FileService, FileServiceConfigError, FileServiceError, FileUploadSession,
+    DefaultFileService, FileDownload, FileService, FileServiceConfigError, FileServiceError, FileServiceLimits,
+    FileUploadSession,
 };
 #[cfg(feature = "openai-files-s3")]
 pub use store::S3FileStore;

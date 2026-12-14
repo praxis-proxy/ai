@@ -55,7 +55,8 @@ jobs:
             ]);
 
             const retryDelaysMs = [1000, 2000, 4000];
-            let socketRetries = 0;
+            const retryableStatuses = new Set([500, 502, 503, 504]);
+            let fetchRetries = 0;
             while (true) {
               let checkRuns;
               try {
@@ -65,14 +66,16 @@ jobs:
                   ref: sha,
                   per_page: 100,
                 });
-                socketRetries = 0;
+                fetchRetries = 0;
               } catch (error) {
-                // Octokit wraps the fetch socket error as the request error's cause.
-                if (error.cause?.code !== 'UND_ERR_SOCKET' || socketRetries >= retryDelaysMs.length) {
+                // Discard an incomplete paginated snapshot and retry transient API failures.
+                const socketClosed = error.cause?.code === 'UND_ERR_SOCKET';
+                if ((!socketClosed && !retryableStatuses.has(error.status)) || fetchRetries >= retryDelaysMs.length) {
                   throw error;
                 }
-                const delayMs = retryDelaysMs[socketRetries++];
-                core.warning(`Checks API connection closed. Retrying in ${delayMs / 1000}s.`);
+                const delayMs = retryDelaysMs[fetchRetries++];
+                const reason = error.cause?.code ?? `HTTP ${error.status}`;
+                core.warning(`Checks API request failed (${reason}). Retrying in ${delayMs / 1000}s.`);
                 await new Promise(resolve => setTimeout(resolve, delayMs));
                 continue;
               }

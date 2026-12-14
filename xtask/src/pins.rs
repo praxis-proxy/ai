@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Praxis Contributors
 
 //! `cargo xtask check-pins` — validate the pinned coding clients and vLLM
-//! backend image across every file that records them.
+//! base images across every file that records them.
 //!
 //! The manifests under `tests/integration/fixtures/*/pin.toml` are the source
 //! of truth. This checks that every harness constant, workflow env, checksum

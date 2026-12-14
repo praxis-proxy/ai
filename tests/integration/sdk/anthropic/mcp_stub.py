@@ -50,7 +50,7 @@ def _free_port() -> int:
 class McpStub:
     """A threaded MCP server exposing ``get_weather`` and ``delete_city``."""
 
-    def __init__(self, tools: list[dict] | None = None):
+    def __init__(self, tools: list[dict] | None = None, *, fail_discovery: bool = False):
         self.port = _free_port()
         self.requests: list[dict] = []
         self.headers: list[dict] = []
@@ -102,7 +102,12 @@ class McpStub:
                     }
                     self._reply(200, {"jsonrpc": "2.0", "id": message["id"], "result": result}, session=True)
                 elif method == "tools/list":
-                    self._reply(200, {"jsonrpc": "2.0", "id": message["id"], "result": {"tools": tools}})
+                    reply = {"jsonrpc": "2.0", "id": message["id"]}
+                    if fail_discovery:
+                        reply["error"] = {"code": -32603, "message": "stub discovery failed"}
+                    else:
+                        reply["result"] = {"tools": tools}
+                    self._reply(200, reply)
                 elif method == "tools/call":
                     params = message.get("params", {})
                     text = weather_result(params.get("arguments") or {})

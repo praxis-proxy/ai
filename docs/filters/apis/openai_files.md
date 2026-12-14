@@ -7,7 +7,7 @@ Serves Files metadata, downloads, and deletion for the caller's tenant.
 
 ## Configuration Notes
 
-`GET /v1/files`, `GET /v1/files/{file_id}` and `DELETE /v1/files/{file_id}` use the file catalog. With an injected Files service, `GET /v1/files/{file_id}/content` streams the file as `application/octet-stream` after a catalog lookup, with `X-Content-Type-Options: nosniff` and `Content-Disposition: attachment` using a sanitized catalog filename. Uploads continue down the pipeline, as do downloads when the filter only has a catalog.
+`GET /v1/files`, `GET /v1/files/{file_id}` and `DELETE /v1/files/{file_id}` use the file catalog. With an injected Files service, `GET /v1/files/{file_id}/content` streams the file as `application/octet-stream` after a catalog lookup, with `X-Content-Type-Options: nosniff` and `Content-Disposition: attachment` using a sanitized catalog filename. Uploads continue down the pipeline, as do downloads when the filter is built from YAML with the placeholder S3 transport.
 
 To support transfers up to the Files maximum, set the top-level `body_limits.max_response_bytes` to at least the maximum file size. Set `body_limits.max_request_bytes` high enough for the full multipart upload, including the file, form fields, and multipart overhead. Both limits default to 10 MiB. If a stored file exceeds the response limit, its download can be cut off after it starts. See [Praxis body limits](https://praxis.fast/praxis/v0.8.0/operating/configuration/#payload-size-limits).
 
@@ -15,7 +15,7 @@ A delete hides the file at once and marks it for physical deletion. The backgrou
 
 Place `state_owner` earlier in the chain to establish a trusted owner. Local requests without one return 401. Missing, expired, pending, failed, deleted and other tenants' files return 404. Invalid request parameters return 400. Catalog and byte-store failures before streaming return a generic 500. A failure during streaming terminates the response.
 
-Production registration and byte-store provisioning are tracked in #504.
+Production use requires working S3 transport and filter registration (#504). The `store` identity is `s3:{bucket}/{prefix}`. The catalog binds to it on first start, and a start or reload with a different bucket or prefix against the same `files_table` fails. The bucket must be unversioned and have a lifecycle rule that aborts incomplete multipart uploads.
 
 Unknown fields are rejected so a misspelled setting fails at pipeline construction.
 
@@ -35,6 +35,20 @@ Unknown fields are rejected so a misspelled setting fails at pipeline constructi
 | `catalog.postgres.ssl_client_key` | string (secret) | no | Path to the PEM-encoded PKCS#8 private key for `ssl_client_cert`. |
 | `catalog.postgres.require_certificate_authentication` | bool | no | Enforce the certificate-authentication compliance profile. |
 | `catalog.postgres.allow_private_database_url` | bool | no | Allow `PostgreSQL` URLs that target local-sensitive addresses (local development and tests only). |
+| `store` | object | yes | Byte store settings: exactly one backend key. |
+| `store.s3` | object | yes | An S3-compatible object store reached through a top-level `clusters:` entry. |
+| `store.s3.cluster` | string | yes | Name of the top-level cluster that carries the store endpoint. |
+| `store.s3.bucket` | string | yes | Bucket name. Part of the store identity. |
+| `store.s3.prefix` | string | no | Optional key prefix inside the bucket. Part of the store identity. Normalized on parse: one trailing `/` is removed. |
+| `store.s3.region` | string | yes | Region used for request signing. |
+| `store.s3.multipart_lifecycle_configured` | bool | no | Operator attestation that the bucket aborts incomplete multipart uploads. Must be `true`. |
+| `store.s3.credentials` | object | yes | Static credentials, each from a shared credential source. Read once when the filter is built: a rotated secret file or an expired session token has no effect until the pipeline is rebuilt, so byte-store requests can fail until the configuration reloads or the proxy restarts. |
+| `store.s3.credentials.access_key_id` | CredentialSource | yes | Access key id. |
+| `store.s3.credentials.secret_access_key` | CredentialSource | yes | Secret access key. |
+| `store.s3.credentials.session_token` | CredentialSource | no | Optional session token for temporary credentials. |
+| `max_file_bytes` | integer | no | Maximum size of one file in bytes. Defaults to 512 MiB. |
+| `upload_timeout` | Duration | no | Time allowed for one upload, from quota reservation through catalog completion (humantime, for example `15m`). Defaults to 5 minutes. |
+| `reconciliation_timeout` | Duration | no | Extra time to recover a timed-out catalog completion or to clean up a failed upload; `0s` leaves cleanup to the reaper. Defaults to 10 seconds. |
 
 ## Example
 
@@ -50,4 +64,15 @@ Unknown fields are rejected so a misspelled setting fails at pipeline constructi
       tenant_quota_bytes: 10737418240
       # optional: pool, ssl_mode, ssl_root_cert, ssl_client_cert, ssl_client_key,
       #           require_certificate_authentication, allow_private_database_url
+  store:
+    s3:
+      cluster: s3 # a top-level `clusters:` entry
+      bucket: praxis-files
+      prefix: files/ # optional; with the bucket, identifies the store
+      region: us-east-1
+      multipart_lifecycle_configured: true # required attestation
+      credentials: # each: value | env_var | file
+        access_key_id: { env_var: S3_ACCESS_KEY_ID }
+        secret_access_key: { file: /run/secrets/s3/secret_access_key }
+        session_token: { env_var: S3_SESSION_TOKEN } # optional
 ```

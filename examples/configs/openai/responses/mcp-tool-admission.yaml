@@ -103,11 +103,20 @@ filter_chains:
           - name: inference
             filters:
               - filter: openai_mcp_connector
+                # Accept MCP tools that name their own `server_url`.
+                require_connector: false
                 discovery_timeout_ms: 5000
                 # Operator-owned metadata admission. Defaults to advisory; protected mode
                 # enforces each connector's configured tool_policy (default: deny).
                 tool_admission:
                   mode: protected
+                # Request-named servers run this chain; it must hold `policy`.
+                outbound_chain:
+                  name: mcp-egress
+                  filters:
+                    - filter: policy
+                      config_path: examples/configs/openai/responses/mcp-egress.ppe.yaml
+                      body_access: read_only
 
               - filter: openai_responses_proxy
                 name: inference

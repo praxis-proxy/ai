@@ -59,7 +59,9 @@ use std::{
 use async_trait::async_trait;
 use base64::Engine as _;
 use bytes::Bytes;
-use praxis_ai_apis::{RecordAiMetadata as _, promotion::contains_control_chars};
+use praxis_ai_apis::{
+    RecordAiMetadata as _, mcp_session::DISCOVERY_FAILURES_META_KEY, promotion::contains_control_chars,
+};
 use praxis_core::{
     config::{ChainRef, FilterEntry, InsecureOptions},
     subrequest::{DEPTH_HEADER, SubRequestClient},
@@ -83,7 +85,7 @@ use self::{
     config::{CacheScope, CatalogTool, McpBrokerConfig, McpServerConfig, ValidatedBackendSessions, build_config},
     discovery::{
         BrokerView, CallerCatalog, CalloutSettings, Discovery, DiscoveryError, DiscoveryRun, McpToolPages, RunScope,
-        ServerTools,
+        ServerFailure, ServerTools,
     },
     gateway::GatewaySessions,
     sessions::{
@@ -227,7 +229,9 @@ struct ForwardedCall {
 /// with a `-32603` JSON-RPC error whose `data.reason` is `session_expired`,
 /// and reinitializes on the next call. A `404` from a backend that issued no
 /// session is answered with `data.reason` `rejected` instead. The gateway
-/// session stays valid.
+/// session stays valid. The broker answers a request the server sends on an
+/// open response stream, such as `ping`, within that stream's
+/// `max_connections` slot; every other exchange needs a free slot.
 /// Server clusters must be declared in top-level `clusters:`; an undeclared
 /// one fails config load.
 ///
@@ -249,6 +253,17 @@ struct ForwardedCall {
 /// (`hidden: true`), and never adds a tool. A listing older than
 /// `discovery.max_age_ms` is rediscovered before it is used; a failure keeps
 /// it for at most 30 seconds more, and a backend `401` or `403` drops it.
+///
+/// When every server discovers its tools and none has a listing for the
+/// caller because each discovery failed, `tools/list` answers JSON-RPC
+/// `-32603` `tool discovery failed` instead of an empty list, with HTTP `200`
+/// in the current profile and `502` in the stateless profile.
+/// `error.data.servers` names each failed server with a reason label, such as
+/// `timeout`, `transport`, or `rejected`. A static server, a surviving
+/// listing, or a server that lists no tools keeps the answer a success.
+/// A successful list includes `result._meta["io.github.praxis-proxy/discoveryFailures"]`
+/// when discovery failed for any server, using the same `{server, reason}`
+/// entries. This includes failed refreshes while an aged listing is still served.
 ///
 /// # YAML
 ///
@@ -396,28 +411,22 @@ impl McpBrokerFilter {
             },
             None => None,
         };
-        Ok(Box::new(Self::build(
-            &validated,
-            catalog,
-            &servers_cfg,
-            backend,
-            discovery,
-        )))
+        Ok(Self::build(&validated, catalog, &servers_cfg, backend, discovery))
     }
 
-    /// Assemble the filter from validated parts.
+    /// Allocate the filter from validated parts, outside the binding stack frame.
     fn build(
         validated: &config::ValidatedBrokerConfig,
         catalog: Vec<CatalogTool>,
         servers: &[McpServerConfig],
         backend: Option<BackendSessions>,
         discovery: Option<Discovery>,
-    ) -> Self {
+    ) -> Box<Self> {
         let json_rpc_config = super::build_json_rpc_config(validated.max_body_bytes);
         let static_tools = group_by_server(catalog, servers.len());
         let static_catalog = CallerCatalog::assemble(&static_tools);
 
-        Self {
+        Box::new(Self {
             backend,
             // Discovered tools are per caller, so no intermediary may share
             // a stateless listing between callers.
@@ -445,7 +454,7 @@ impl McpBrokerFilter {
             static_catalog,
             static_tools,
             supported_versions: validated.supported_versions.clone(),
-        }
+        })
     }
 
     /// The backend chains this broker owns: the session chain, which
@@ -497,7 +506,10 @@ impl McpBrokerFilter {
         let action = match method_str {
             "initialize" => self.handle_initialize(ctx, value, envelope),
             "tools/list" => match self.caller_catalog(ctx, envelope, None).await {
-                Ok(catalog) => handle_tools_list(&catalog, envelope)?,
+                Ok(catalog) => match catalog.outage() {
+                    Some(failed) => discovery_outage_action(envelope, 200, failed),
+                    None => handle_tools_list(&catalog, envelope),
+                },
                 Err(action) => action,
             },
             "tools/call" => self.handle_current_tools_call(ctx, value, envelope, body).await,
@@ -703,18 +715,22 @@ impl McpBrokerFilter {
             listings.only(owner);
         }
         if listings.needed.is_empty() {
-            return Ok(listings.catalog(view));
+            return Ok(discovery.catalog(view, &listings, wanted.is_none()));
         }
         let Some(callout) = callout else {
-            discovery.fail_needed(view, &listings, &DiscoveryError::Backend(McpBackendError::Transport));
-            return Ok(listings.catalog(view));
+            discovery.fail_needed(
+                view,
+                &mut listings,
+                &DiscoveryError::Backend(McpBackendError::Transport),
+            );
+            return Ok(discovery.catalog(view, &listings, wanted.is_none()));
         };
         let run = DiscoveryRun { callout, scope };
         Box::pin(discovery.discover(view, &run, &mut listings)).await;
         if let RunScope::Session { backend, .. } = run.scope {
             backend.retire(&self.servers, &run.callout);
         }
-        Ok(listings.catalog(view))
+        Ok(discovery.catalog(view, &listings, wanted.is_none()))
     }
 
     /// Where this request's discoveries run, or the action rejecting it.
@@ -1103,19 +1119,22 @@ impl McpBrokerFilter {
             Ok(catalog) => catalog,
             Err(action) => return action,
         };
-        let tools: Vec<serde_json::Value> = catalog.tools().map(catalog_tool_to_json).collect();
-
-        let response = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": id_value(envelope),
-            "result": {
-                "cacheScope": self.cache_scope.as_str(),
-                "resultType": "complete",
-                "tools": tools,
-                // A catalog served from an aged listing must not be reused.
-                "ttlMs": if catalog.is_stale() { 0 } else { self.cache_ttl_ms },
-            },
-        });
+        if let Some(failed) = catalog.outage() {
+            return discovery_outage_action(envelope, 502, failed);
+        }
+        let mut result = tools_list_result(&catalog);
+        result.insert("cacheScope".to_owned(), serde_json::json!(self.cache_scope.as_str()));
+        result.insert("resultType".to_owned(), serde_json::json!("complete"));
+        // A catalog served from an aged listing must not be reused.
+        result.insert(
+            "ttlMs".to_owned(),
+            serde_json::json!(if catalog.is_stale() { 0 } else { self.cache_ttl_ms }),
+        );
+        let response = serde_json::Value::Object(serde_json::Map::from_iter([
+            ("jsonrpc".to_owned(), serde_json::json!("2.0")),
+            ("id".to_owned(), id_value(envelope)),
+            ("result".to_owned(), serde_json::Value::Object(result)),
+        ]));
 
         trace!(tool_count = catalog.len(), "serving stateless tools/list");
 
@@ -2164,25 +2183,57 @@ fn initialize_response_body(envelope: &JsonRpcEnvelope, protocol_version: &str) 
     })
 }
 
+/// The `tools/list` answer when discovery left the caller no tools:
+/// `-32603` naming each failed server and its reason label, never a
+/// backend payload, so a client does not cache an outage as an empty list.
+fn discovery_outage_action(envelope: &JsonRpcEnvelope, http_status: u16, failed: &[ServerFailure]) -> FilterAction {
+    warn!(servers = failed.len(), "mcp tool discovery failed for every server");
+    let response = serde_json::json!({
+        "jsonrpc": "2.0",
+        "error": {
+            "code": ERR_INTERNAL,
+            "message": "tool discovery failed",
+            "data": { "servers": failed },
+        },
+        "id": id_value(envelope),
+    });
+    FilterAction::Reject(
+        Rejection::status(http_status)
+            .with_header("content-type", "application/json")
+            .with_body(Bytes::from(response.to_string())),
+    )
+}
+
 /// Returns the caller's aggregated catalog.
-fn handle_tools_list(catalog: &CallerCatalog, envelope: &JsonRpcEnvelope) -> Result<FilterAction, FilterError> {
-    let tools_json = serialize_catalog(catalog)?;
+fn handle_tools_list(catalog: &CallerCatalog, envelope: &JsonRpcEnvelope) -> FilterAction {
+    let result = serde_json::Value::Object(tools_list_result(catalog));
     let id_json = format_id_json(envelope);
-    let response_body = format!(r#"{{"jsonrpc":"2.0","id":{id_json},"result":{{"tools":{tools_json}}}}}"#,);
+    let response_body = format!(r#"{{"jsonrpc":"2.0","id":{id_json},"result":{result}}}"#);
 
     trace!(tool_count = catalog.len(), "serving aggregated tools/list");
 
-    Ok(FilterAction::Reject(
+    FilterAction::Reject(
         Rejection::status(200)
             .with_header("content-type", "application/json")
             .with_body(Bytes::from(response_body)),
-    ))
+    )
 }
 
-/// Serialize the tool catalog to JSON.
-fn serialize_catalog(catalog: &CallerCatalog) -> Result<String, FilterError> {
-    let tools: Vec<serde_json::Value> = catalog.tools().map(catalog_tool_to_json).collect();
-    serde_json::to_string(&tools).map_err(|e| FilterError::from(format!("mcp: failed to serialize tool catalog: {e}")))
+/// Build the result fields common to both protocol profiles.
+fn tools_list_result(catalog: &CallerCatalog) -> serde_json::Map<String, serde_json::Value> {
+    let mut result = serde_json::Map::new();
+    result.insert(
+        "tools".to_owned(),
+        serde_json::Value::Array(catalog.tools().map(catalog_tool_to_json).collect()),
+    );
+    let failures = catalog.discovery_failures();
+    if !failures.is_empty() {
+        result.insert(
+            "_meta".to_owned(),
+            serde_json::json!({ DISCOVERY_FAILURES_META_KEY: failures }),
+        );
+    }
+    result
 }
 
 /// Produces the MCP tool object shape expected by `tools/list` responses.

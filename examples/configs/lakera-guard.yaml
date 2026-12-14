@@ -33,21 +33,21 @@ listeners:
     address: "0.0.0.0:8080"
     filter_chains: [safety-check, routing]
 
+clusters:
+  - name: lakera
+    endpoints: ["api.lakera.ai:443"]
+    tls: { sni: api.lakera.ai }
+
 filter_chains:
   - name: safety-check
     filters:
       - filter: http_callout
+        outbound_chain: lakera-auth
         target:
-          url: "https://api.lakera.ai/v2/guard"
-          # This callout targets a public API. Reject it at request time
-          # if the host ever resolves to a private/loopback/link-local
-          # address (SSRF / DNS-rebinding hardening). Set this to true
-          # only when deliberately pointing at a trusted private service.
-          allow_private_addresses: false
+          cluster: lakera
+          path: /v2/guard
           timeout: "2s"
           headers:
-            - name: "Authorization"
-              value: "Bearer ${LAKERA_API_KEY}"
             - name: "Content-Type"
               value: "application/json"
           body:
@@ -80,6 +80,15 @@ filter_chains:
                   - filter: static_response
                     status: 403
                     body: "request blocked by content safety"
+
+  - name: lakera-auth
+    filters:
+      - filter: credential_injection
+        clusters:
+          - name: lakera
+            header: Authorization
+            header_prefix: "Bearer "
+            env_var: LAKERA_API_KEY
 
   - name: routing
     filters:
