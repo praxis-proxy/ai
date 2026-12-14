@@ -1,14 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Praxis Contributors
 
-//! `object_store` transport over the shared Praxis subrequest client.
+//! Staged S3 callouts. The SDK endpoint supplies the `SigV4` authority, and the
+//! bound cluster supplies the actual destination and connection policy.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    fmt,
+    sync::{Arc, Mutex, PoisonError},
+    time::{Duration, Instant},
+};
 
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use futures::{StreamExt as _, stream};
-use http::{Method, StatusCode, Uri, Version};
+use http::{Method, StatusCode, Uri, header};
 use http_body::Frame;
 use http_body_util::{BodyExt as _, StreamBody};
 use object_store::{
@@ -18,85 +23,132 @@ use object_store::{
         HttpResponseBody, HttpService,
     },
 };
-use praxis_core::{
-    config::UpstreamHttpVersion,
-    connectivity::{ConnectionOptions, PreparedSubrequest, UrlTargetError, prepare_url_target_with_policy},
-    subrequest::{StreamLimits, StreamingSubResponse},
+use praxis_core::config::{ChainRef, Cluster, UpstreamAuthority};
+use praxis_filter::{
+    CalloutOutcome, CalloutResponse, CalloutResponseTooLarge, CalloutTransportFailure, ChainBindingContext, ClusterRef,
+    FilterError, FilterPipeline, FilteredSubrequestExecutor, RequestExtensions, StagedCluster, StagedResponseMode,
+    StreamingResponseBody, SubRequestResponseMode, SubrequestRuntime,
 };
 use sync_wrapper::SyncStream;
-use tokio::time::Instant;
 
 use crate::{
-    callout_target::AddressPolicy,
     openai::files::store::object_store_adapter::StreamFileDownload,
-    subrequest::{SubRequest, SubRequestClient, SubRequestError, UrlResolutionPolicy, address_policy_hook},
+    subrequest::{SubRequest, SubRequestClient},
 };
 
-/// HTTP connector for `object_store` using the Praxis connection pool and TLS.
+/// HTTP connector for S3 requests signed by `object_store` with explicit credentials.
 ///
-/// Pass it to [`AmazonS3Builder::with_http_connector`](object_store::aws::AmazonS3Builder::with_http_connector).
-/// Targets come from the store's trusted configuration and credential providers.
-/// The connector applies Praxis address policy to every resolved target and
-/// returns redirects to `object_store`. Configure credentials explicitly when
-/// the default credential chain would need a blocked metadata endpoint.
-///
-/// [`ClientOptions`] controls cleartext HTTP, timeouts, and HTTP/2-only mode.
-/// Praxis supplies DNS, certificate verification, and pooling. The connector
-/// uses a 30-second header and idle timeout when no timeout is configured.
-/// Successful [`S3FileStore`](super::S3FileStore) downloads stream without the
-/// client's buffered response ceiling. The ceiling applies to all other bodies.
-#[derive(Debug)]
+/// Use [`Self::signing_endpoint`] for the SDK endpoint and pass this connector
+/// to [`AmazonS3Builder::with_http_connector`](object_store::aws::AmazonS3Builder::with_http_connector).
+/// The cluster supplies DNS, endpoint selection, TLS, and connection policy.
+/// Outbound filters must preserve the signed request's method, URI, headers,
+/// and body. Use the cluster's retry policy for retries.
+#[derive(Clone)]
 pub struct SubRequestHttpConnector {
-    /// Shared transport supplied by the embedding application.
+    /// Shared executor transport.
     client: SubRequestClient,
-    /// Whether to allow private store endpoints.
-    address_policy: AddressPolicy,
+    /// Cluster resolved against the active pipeline generation.
+    cluster: ClusterRef,
+    /// Signing origin derived from the cluster declaration at build time.
+    endpoint: Uri,
+    /// Shared with the owner so Core can install runtime resources before serving.
+    outbound: Arc<Mutex<Arc<FilterPipeline>>>,
+}
+
+impl fmt::Debug for SubRequestHttpConnector {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SubRequestHttpConnector")
+            .field("cluster", &self.cluster.name())
+            .finish_non_exhaustive()
+    }
 }
 
 impl SubRequestHttpConnector {
-    /// Use the supplied client with public addresses only.
-    #[must_use]
-    pub const fn new(client: SubRequestClient) -> Self {
-        Self {
+    /// Resolve a named cluster and outbound chain during pipeline construction.
+    ///
+    /// `cluster` must be the top-level declaration from the same configuration
+    /// used to create `binding`. The store derives its signing endpoint from
+    /// that declaration because `ClusterRef` only exposes the cluster name.
+    ///
+    /// # Errors
+    /// Returns a config error if the cluster or chain cannot be resolved, or
+    /// if the cluster has no fixed signing authority or rewrites the path.
+    pub fn bind(
+        binding: &ChainBindingContext<'_>,
+        client: SubRequestClient,
+        cluster: &Cluster,
+        chain: &ChainRef,
+    ) -> Result<Self, FilterError> {
+        let endpoint = signing_endpoint(cluster)?;
+        Ok(Self {
             client,
-            address_policy: AddressPolicy::PublicOnly,
-        }
+            cluster: binding.cluster(&cluster.name)?,
+            endpoint,
+            outbound: Arc::new(Mutex::new(Arc::new(binding.bind_chain(chain)?))),
+        })
     }
 
-    /// Allow private addresses for stores on a trusted internal network.
+    /// The origin to sign against with the SDK, derived from `http.authority`.
     #[must_use]
-    pub const fn with_allow_private_addresses(mut self, allow: bool) -> Self {
-        self.address_policy = AddressPolicy::from_allow_private(allow);
-        self
+    pub const fn signing_endpoint(&self) -> &Uri {
+        &self.endpoint
     }
+
+    /// Forward the owning filter's `visit_nested_pipelines` callback during
+    /// pipeline configuration so Core can install cluster runtime policy.
+    pub fn visit_outbound_pipeline(&self, visitor: &mut dyn FnMut(&mut FilterPipeline)) {
+        let mut outbound = self.outbound.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(pipeline) = Arc::get_mut(&mut outbound) {
+            visitor(pipeline);
+        } else {
+            debug_assert!(false, "S3 outbound pipeline must be configured before serving");
+        }
+    }
+}
+
+/// Derive the SDK endpoint from the declared authority and require it to match
+/// what Core will put on the wire after selection. The SDK normalizes its URL
+/// before signing, including lowercasing DNS names and removing default ports.
+fn signing_endpoint(cluster: &Cluster) -> Result<Uri, FilterError> {
+    let authority = cluster
+        .http
+        .authority
+        .as_ref()
+        .and_then(UpstreamAuthority::literal)
+        .ok_or_else(|| -> FilterError {
+            format!("S3 cluster '{}' requires a fixed http.authority", cluster.name).into()
+        })?;
+    if cluster.http.normalized_base_path().is_some() {
+        return Err(format!("S3 cluster '{}' cannot set http.base_path", cluster.name).into());
+    }
+    let scheme = if cluster.tls.is_some() { "https" } else { "http" };
+    let invalid_authority = || -> FilterError {
+        format!(
+            "S3 cluster '{}' requires a canonical host and optional non-default port in http.authority",
+            cluster.name
+        )
+        .into()
+    };
+    let endpoint = format!("{scheme}://{authority}/");
+    let url = url::Url::parse(&endpoint).map_err(|_error| invalid_authority())?;
+    if authority.contains('@') || &url[url::Position::BeforeHost..url::Position::AfterPort] != authority {
+        return Err(invalid_authority());
+    }
+    endpoint.parse().map_err(|_error| invalid_authority())
 }
 
 impl HttpConnector for SubRequestHttpConnector {
     fn connect(&self, options: &ClientOptions) -> object_store::Result<HttpClient> {
         validate_options(options)?;
-        let connect_timeout = option_duration(options, ClientConfigKey::ConnectTimeout)?;
-        let http_version = if option_enabled(options, ClientConfigKey::Http2Only)? {
-            UpstreamHttpVersion::H2
-        } else {
-            UpstreamHttpVersion::H1
-        };
+        let timeout = option_duration(options, ClientConfigKey::Timeout)?.unwrap_or(Duration::from_secs(30));
         Ok(HttpClient::new(SubRequestHttpService {
-            client: self.client.clone(),
-            address_policy: self.address_policy,
-            allow_http: option_enabled(options, ClientConfigKey::AllowHttp)?,
-            timeout: option_duration(options, ClientConfigKey::Timeout)?,
-            connection: Arc::new(ConnectionOptions {
-                connection_timeout: connect_timeout,
-                total_connection_timeout: connect_timeout,
-                read_timeout: option_duration(options, ClientConfigKey::ReadTimeout)?,
-                http_version,
-                ..ConnectionOptions::default()
-            }),
+            connector: self.clone(),
+            timeout,
         }))
     }
 }
 
-/// Reject settings that would replace Praxis DNS or TLS policy or add a proxy.
+/// Reject settings that would replace cluster DNS or TLS policy or add a proxy.
 fn validate_options(options: &ClientOptions) -> object_store::Result<()> {
     let proxy_keys = [
         ClientConfigKey::ProxyUrl,
@@ -109,7 +161,8 @@ fn validate_options(options: &ClientOptions) -> object_store::Result<()> {
         || option_enabled(options, ClientConfigKey::NoSystemCertificates)?
     {
         return Err(object_store::Error::NotSupported {
-            source: "S3 DNS and TLS settings are supplied by Praxis and the connector uses direct connections".into(),
+            source: "S3 DNS and TLS settings are supplied by the cluster and the connector uses direct connections"
+                .into(),
         });
     }
     Ok(())
@@ -141,138 +194,152 @@ fn invalid_option(key: ClientConfigKey) -> object_store::Error {
     }
 }
 
-/// Connected service with the client options for this store or credential provider.
+/// SDK-facing service operating on the configured S3 cluster.
 #[derive(Debug)]
 struct SubRequestHttpService {
-    /// Shared pool, admission limits, and TLS trust.
-    client: SubRequestClient,
-    /// Address validation for DNS results and address literals.
-    address_policy: AddressPolicy,
-    /// Whether the store opted into cleartext HTTP.
-    allow_http: bool,
-    /// Overall request timeout, including reading the response body.
-    timeout: Option<Duration>,
-    /// Connection and read timeouts for this service.
-    connection: Arc<ConnectionOptions>,
+    /// Binding shared by every exchange.
+    connector: SubRequestHttpConnector,
+    /// Deadline for one S3 exchange, including streaming delivery.
+    timeout: Duration,
 }
-
-/// A finite bound for the header exchange and stream idle time.
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[async_trait]
 impl HttpService for SubRequestHttpService {
-    #[expect(
-        clippy::large_stack_frames,
-        reason = "boxed Praxis preparation and transport futures"
-    )]
     async fn call(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
+        require_signed_origin(&req, self.connector.signing_endpoint())?;
         let (parts, body) = req.into_parts();
         let stream_download = parts.method == Method::GET && parts.extensions.get::<StreamFileDownload>().is_some();
-        let url = target_url(&parts.uri, self.allow_http)?;
-        let deadline = Instant::now()
-            .checked_add(self.timeout.unwrap_or(DEFAULT_TIMEOUT))
-            .ok_or_else(|| http_error(HttpErrorKind::Unknown, "invalid S3 request timeout"))?;
-        let target = Box::pin(prepare_url_target_with_policy(
-            url.as_str(),
-            deadline.into_std(),
-            address_policy_hook(self.address_policy),
-            UrlResolutionPolicy::OperatorCached,
-        ))
-        .await
-        .map_err(|error| target_error(&error))?;
-        let prepared = target.bind(SubRequest {
+        let mut extensions = RequestExtensions::default();
+        extensions.insert(StagedCluster::new(&self.connector.cluster));
+        if stream_download {
+            extensions.insert(StagedResponseMode(SubRequestResponseMode::Streaming));
+        }
+        let request = SubRequest {
             method: parts.method,
-            uri: parts.uri,
+            uri: Uri::from(
+                parts
+                    .uri
+                    .into_parts()
+                    .path_and_query
+                    .unwrap_or(http::uri::PathAndQuery::from_static("/")),
+            ),
             headers: parts.headers,
             body: request_bytes(body).await?,
-        });
-
-        let response = Box::pin(self.send(&prepared, deadline)).await?;
-        self.response(response, deadline, stream_download)
+        };
+        self.send(&request, extensions).await
     }
+}
+
+/// Reject unsigned SDK requests and signing origins outside this store's binding.
+fn require_signed_origin(request: &HttpRequest, endpoint: &Uri) -> Result<(), HttpError> {
+    let uri = request.uri();
+    if uri.scheme() != endpoint.scheme()
+        || uri.authority().map(http::uri::Authority::as_str) != endpoint.authority().map(http::uri::Authority::as_str)
+    {
+        return Err(http_error(
+            HttpErrorKind::Unknown,
+            "S3 signing origin does not match the cluster",
+        ));
+    }
+    if !request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .is_some_and(|authorization| authorization.as_bytes().starts_with(b"AWS4-HMAC-SHA256 "))
+    {
+        return Err(http_error(
+            HttpErrorKind::Unknown,
+            "S3 cluster requests require SigV4 authorization",
+        ));
+    }
+    Ok(())
 }
 
 impl SubRequestHttpService {
-    /// Try another validated address only after a pre-send connection failure.
-    #[expect(
-        clippy::large_stack_frames,
-        reason = "the large Praxis transport future is boxed before polling"
-    )]
-    async fn send(&self, prepared: &PreparedSubrequest, deadline: Instant) -> Result<StreamingSubResponse, HttpError> {
-        let limits = StreamLimits {
-            idle_timeout: self.connection.read_timeout.or(self.timeout).unwrap_or(DEFAULT_TIMEOUT),
-            max_stream_duration: None,
-            max_total_bytes: None,
-        };
-        for mut peer in prepared.peers() {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(exchange_error(&SubRequestError::DeadlineExceeded));
-            }
-            peer.connection = Arc::clone(&self.connection);
-            peer.trust_anchors = self.client.upstream_ca();
-            match Box::pin(
-                self.client
-                    .send_streaming(&peer, prepared.request(), remaining, limits.clone(), None),
-            )
+    /// Run the signed origin-form request through the cluster's outbound pipeline.
+    #[expect(clippy::large_stack_frames, reason = "the executor future is boxed before polling")]
+    async fn send(&self, request: &SubRequest, extensions: RequestExtensions) -> Result<HttpResponse, HttpError> {
+        let now = Instant::now();
+        let deadline = now
+            .checked_add(self.timeout)
+            .ok_or_else(|| http_error(HttpErrorKind::Unknown, "invalid S3 request timeout"))?;
+        let buffered_limit = self.connector.client.max_response_bytes();
+        let outbound = Arc::clone(&self.connector.outbound.lock().unwrap_or_else(PoisonError::into_inner));
+        let executor = FilteredSubrequestExecutor::for_callout_with_limits(
+            self.connector.client.clone(),
+            SubrequestRuntime::new(None, false, None, now),
+            0,
+            buffered_limit,
+            usize::MAX,
+            self.timeout,
+        );
+        let result = Box::pin(executor.run_classified_detailed(&outbound, request, extensions, deadline))
             .await
-            {
-                Ok(response) => return Ok(response),
-                Err(SubRequestError::Connect(_) | SubRequestError::CircuitOpen { .. }) => {},
-                Err(error) => return Err(exchange_error(&error)),
-            }
-        }
-        Err(http_error(HttpErrorKind::Connect, "S3 connection failed"))
-    }
-
-    /// Turn the pull-based Praxis response into an HTTP body, with no read-ahead.
-    fn response(
-        &self,
-        mut response: StreamingSubResponse,
-        deadline: Instant,
-        stream_download: bool,
-    ) -> Result<HttpResponse, HttpError> {
-        if self.timeout.is_some() {
-            response.body.cap_stream_deadline(deadline);
-        }
-        let status = StatusCode::from_u16(response.status)
-            .map_err(|_error| http_error(HttpErrorKind::Decode, "invalid S3 response status"))?;
-        // The SDK collects GET errors and credential responses into memory.
-        let max_bytes = (!(stream_download && status.is_success())).then(|| self.client.max_response_bytes());
-        let body = stream::try_unfold(Box::new(response.body), move |mut body| async move {
-            let chunk = body.next_chunk().await.map_err(|error| exchange_error(&error))?;
-            if max_bytes.is_some_and(|limit| body.received_bytes() > limit) {
-                Box::pin(body.cancel()).await;
-                return Err(http_error(HttpErrorKind::Unknown, "S3 response exceeds byte limit"));
-            }
-            Ok(chunk.map(|bytes| (Frame::data(bytes), body)))
-        });
-        // The SDK requires Sync. Polling the stream still takes exclusive access.
-        let mut response_head = HttpResponse::new(HttpResponseBody::new(StreamBody::new(SyncStream::new(body))));
-        *response_head.status_mut() = status;
-        *response_head.headers_mut() = response.headers;
-        if self.connection.http_version == UpstreamHttpVersion::H2 {
-            *response_head.version_mut() = Version::HTTP_2;
-        }
-        Ok(response_head)
+            .map_err(|_error| http_error(HttpErrorKind::Unknown, "S3 callout failed"))?;
+        callout_response(result, buffered_limit)
     }
 }
 
-/// Normalize the target just as the SDK's signer does for the Host header.
-fn target_url(uri: &Uri, allow_http: bool) -> Result<url::Url, HttpError> {
-    match uri.scheme_str() {
-        Some("https") => {},
-        Some("http") if allow_http => {},
-        Some("http") => return Err(http_error(HttpErrorKind::Unknown, "S3 endpoint requires HTTPS")),
-        _ => return Err(http_error(HttpErrorKind::Unknown, "invalid S3 endpoint scheme")),
+/// Convert the executor's result back into an SDK response or transport error.
+fn callout_response(
+    result: praxis_filter::ClassifiedCallout,
+    buffered_limit: usize,
+) -> Result<HttpResponse, HttpError> {
+    if let Some(failure) = result.transport_failure {
+        return Err(exchange_error(failure));
     }
-    if uri
-        .authority()
-        .is_some_and(|authority| authority.as_str().contains('@'))
-    {
-        return Err(http_error(HttpErrorKind::Unknown, "S3 endpoint contains userinfo"));
+    match result.outcome {
+        CalloutOutcome::Response(CalloutResponse::Buffered(response)) => {
+            response_parts(response, |_, body| body.into())
+        },
+        CalloutOutcome::Response(CalloutResponse::Streaming { response, body }) => {
+            response_parts(response, |status, _| {
+                let limit = if status.is_success() {
+                    usize::MAX
+                } else {
+                    buffered_limit
+                };
+                stream_response(body, limit)
+            })
+        },
+        CalloutOutcome::ResponseTooLarge { .. } => Err(response_too_large()),
+        _ => Err(http_error(HttpErrorKind::Unknown, "S3 callout failed")),
     }
-    url::Url::parse(&uri.to_string()).map_err(|_error| http_error(HttpErrorKind::Unknown, "invalid S3 endpoint"))
+}
+
+/// Preserve the executor's status, version, and headers for the SDK.
+fn response_parts(
+    response: praxis_filter::SubResponse,
+    body: impl FnOnce(StatusCode, Bytes) -> HttpResponseBody,
+) -> Result<HttpResponse, HttpError> {
+    let status = StatusCode::from_u16(response.status)
+        .map_err(|_error| http_error(HttpErrorKind::Decode, "invalid S3 response status"))?;
+    let mut http_response = HttpResponse::new(body(status, response.body));
+    *http_response.status_mut() = status;
+    *http_response.version_mut() = response.version;
+    *http_response.headers_mut() = response.headers;
+    Ok(http_response)
+}
+
+/// Forward chunks as the SDK polls the body. The SDK collects error bodies, so
+/// bound them independently of the download budget after seeing the status.
+fn stream_response(body: Box<dyn StreamingResponseBody>, limit: usize) -> HttpResponseBody {
+    let body = stream::try_unfold((body, 0_usize), move |(mut body, received)| async move {
+        let chunk = body.next_chunk().await.map_err(|error| {
+            if error.is::<CalloutResponseTooLarge>() {
+                response_too_large()
+            } else {
+                http_error(HttpErrorKind::Interrupted, "S3 exchange interrupted")
+            }
+        })?;
+        let Some(bytes) = chunk else { return Ok(None) };
+        let received = received.saturating_add(bytes.len());
+        if received > limit {
+            body.cancel().await;
+            return Err(response_too_large());
+        }
+        Ok(Some((Frame::data(bytes), (body, received))))
+    });
+    HttpResponseBody::new(StreamBody::new(SyncStream::new(body)))
 }
 
 /// Keep a single segment as-is. The pinned client requires contiguous bytes
@@ -292,24 +359,24 @@ async fn request_bytes(body: HttpRequestBody) -> Result<Bytes, HttpError> {
     Ok(bytes.freeze())
 }
 
-/// Keep endpoint details out of SDK retry diagnostics.
-fn target_error(error: &UrlTargetError) -> HttpError {
+/// Preserve transport classification without exposing SDK or transport details.
+fn exchange_error(error: CalloutTransportFailure) -> HttpError {
     match error {
-        UrlTargetError::Resolve(_) => http_error(HttpErrorKind::Connect, "S3 address resolution failed"),
-        UrlTargetError::DeadlineExceeded => exchange_error(&SubRequestError::DeadlineExceeded),
-        _ => http_error(HttpErrorKind::Unknown, "S3 endpoint rejected"),
+        CalloutTransportFailure::AdmissionTimeout | CalloutTransportFailure::DeadlineExceeded => {
+            http_error(HttpErrorKind::Timeout, "S3 request timed out")
+        },
+        CalloutTransportFailure::Connect | CalloutTransportFailure::CircuitOpen => {
+            http_error(HttpErrorKind::Connect, "S3 connection failed")
+        },
+        CalloutTransportFailure::Io => http_error(HttpErrorKind::Interrupted, "S3 exchange interrupted"),
+        CalloutTransportFailure::ResponseTooLarge { .. } => response_too_large(),
+        _ => http_error(HttpErrorKind::Unknown, "S3 exchange failed"),
     }
 }
 
-/// Mark possible post-send failures as retryable only for idempotent requests.
-fn exchange_error(error: &SubRequestError) -> HttpError {
-    match error {
-        SubRequestError::AdmissionTimeout { .. }
-        | SubRequestError::DeadlineExceeded
-        | SubRequestError::StreamIdleTimeout { .. } => http_error(HttpErrorKind::Timeout, "S3 request timed out"),
-        SubRequestError::Io(_) => http_error(HttpErrorKind::Interrupted, "S3 exchange interrupted"),
-        _ => http_error(HttpErrorKind::Unknown, "S3 exchange failed"),
-    }
+/// Translate the buffered or streamed size ceiling into the SDK transport error.
+fn response_too_large() -> HttpError {
+    http_error(HttpErrorKind::Unknown, "S3 response exceeds byte limit")
 }
 
 /// Construct an SDK transport error with a credential-safe message.
@@ -348,18 +415,5 @@ mod tests {
             });
             assert_eq!(allocations.bytes_total, u64::try_from(len).unwrap());
         }
-    }
-
-    #[tokio::test]
-    async fn loopback_requires_a_private_address_opt_in() {
-        let client = SubRequestHttpConnector::new(crate::subrequest::isolated_client(1))
-            .connect(&ClientOptions::new().with_allow_http(true))
-            .unwrap();
-        let request = http::Request::get("http://127.0.0.1:9000/bucket/key")
-            .body(HttpRequestBody::empty())
-            .unwrap();
-        let error = client.execute(request).await.unwrap_err();
-        assert_eq!(error.kind(), HttpErrorKind::Unknown);
-        assert_eq!(error.to_string(), "HTTP error: S3 endpoint rejected");
     }
 }

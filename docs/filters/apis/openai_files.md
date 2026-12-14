@@ -13,7 +13,7 @@ A delete hides the file at once and marks it for physical deletion. The backgrou
 
 The three local operations require a trusted owner: place `state_owner` earlier in the chain. Such a request without one is rejected with 401. Missing, expired, pending, failed, deleted and other tenants' files all return the same 404, for retrieve and delete alike. Query errors return 400 and catalog failures a generic 500; catalog error text never reaches the client or the logs.
 
-Not yet available: the filter is not registered, so the pipeline rejects it until the S3 transport works and registration lands (#504).
+Registration of the filter is tracked in #504.
 
 Unknown fields are rejected so a misspelled setting fails at pipeline construction.
 
@@ -35,7 +35,7 @@ Unknown fields are rejected so a misspelled setting fails at pipeline constructi
 | `catalog.postgres.allow_private_database_url` | bool | no | Allow `PostgreSQL` URLs that target local-sensitive addresses (local development and tests only). |
 | `store` | object | yes | Byte store settings: exactly one backend key. |
 | `store.s3` | object | yes | An S3-compatible object store reached through a top-level `clusters:` entry. |
-| `store.s3.cluster` | string | yes | Name of the top-level cluster that carries the store endpoint. |
+| `store.s3.cluster` | string | yes | Name of the top-level cluster that carries the store endpoint. Set a fixed `http.authority` for `SigV4` using a lowercase host and any non-default port. Leave `http.base_path` unset. |
 | `store.s3.bucket` | string | yes | Bucket name. Part of the store identity. |
 | `store.s3.prefix` | string | no | Optional key prefix inside the bucket. Part of the store identity. Normalized on parse: one trailing `/` is removed. |
 | `store.s3.region` | string | yes | Region used for request signing. |

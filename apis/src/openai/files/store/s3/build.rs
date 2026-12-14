@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Praxis Contributors
 
-//! The shared constructor for the S3 file store described by the filter's
-//! `store:` config. The reaper reuses it.
+//! The constructor for the S3 file store described by the filter's `store:` config.
 
 use std::sync::Arc;
 
-use object_store::{aws::AmazonS3Builder, client::HttpConnector};
+use object_store::{RetryConfig, aws::AmazonS3Builder, client::HttpConnector};
 use praxis_filter::FilterError;
 use zeroize::Zeroizing;
 
@@ -34,10 +33,8 @@ fn resolve(source: &CredentialSource, field: &str) -> Result<Zeroizing<String>, 
 /// Credentials are read now from `cfg.credentials`, so an unset variable or
 /// unreadable file fails here. They are passed to the builder explicitly: the
 /// ambient `AWS_*` variables are never read. Requests are path-style, and
-/// `object_store` owns retries. Keys sit under `cfg.prefix` when it is set.
-///
-/// `endpoint` overrides the AWS endpoint for the region; `None` keeps the
-/// default.
+/// the cluster owns retries. Keys sit under `cfg.prefix` when it is set.
+/// The signing endpoint comes from the cluster's fixed HTTP authority.
 ///
 /// # Errors
 ///
@@ -45,7 +42,7 @@ fn resolve(source: &CredentialSource, field: &str) -> Result<Zeroizing<String>, 
 /// client cannot be built.
 pub(crate) fn build_s3_file_store(
     cfg: &S3StoreConfig,
-    endpoint: Option<&str>,
+    endpoint: String,
     connector: impl HttpConnector,
 ) -> Result<Arc<dyn FileStore>, FilterError> {
     let credentials = &cfg.credentials;
@@ -57,7 +54,7 @@ pub(crate) fn build_s3_file_store(
         .map(|source| resolve(source, "session_token"))
         .transpose()?;
     let builder = configure(cfg, &access_key_id, &secret_access_key, connector);
-    let builder = with_optional(builder, session_token.as_ref().map(|token| token.as_str()), endpoint);
+    let builder = with_signing_origin(builder, endpoint, session_token.as_ref().map(|token| token.as_str()));
     let store = if cfg.prefix.is_empty() {
         S3FileStore::new(builder)
     } else {
@@ -81,30 +78,45 @@ fn configure(
         .with_region(&cfg.region)
         .with_access_key_id(access_key_id)
         .with_secret_access_key(secret_access_key)
+        .with_retry(RetryConfig {
+            max_retries: 0,
+            ..RetryConfig::default()
+        })
         .with_http_connector(connector)
 }
 
-/// Apply the session token and endpoint override when present.
+/// Apply the cluster's signing origin and the optional session token.
 ///
 /// Kept apart from [`build_s3_file_store`] because every by-value builder call is a
 /// 1.5 KB stack temporary, and one function holding them all exceeds clippy's
 /// stack-frame limit.
-fn with_optional(mut builder: AmazonS3Builder, token: Option<&str>, endpoint: Option<&str>) -> AmazonS3Builder {
+fn with_signing_origin(builder: AmazonS3Builder, endpoint: String, token: Option<&str>) -> AmazonS3Builder {
+    let builder = builder.with_endpoint(endpoint);
     if let Some(token) = token {
-        builder = builder.with_token(token);
+        builder.with_token(token)
+    } else {
+        builder
     }
-    if let Some(endpoint) = endpoint {
-        builder = builder.with_endpoint(endpoint);
-    }
-    builder
 }
 
 #[cfg(test)]
 #[expect(clippy::allow_attributes, reason = "blanket test suppressions")]
 #[allow(clippy::unwrap_used, clippy::expect_used, reason = "tests")]
 mod tests {
+    use object_store::{ClientOptions, client::HttpClient};
+
     use super::*;
-    use crate::openai::files::store::connector::tests::pending_connector;
+
+    #[derive(Debug)]
+    struct UnusedConnector;
+
+    impl HttpConnector for UnusedConnector {
+        fn connect(&self, _options: &ClientOptions) -> object_store::Result<HttpClient> {
+            Err(object_store::Error::NotSupported {
+                source: "unexpected transport initialization".into(),
+            })
+        }
+    }
 
     fn config(access: &str, secret: &str, extra: &str) -> S3StoreConfig {
         serde_yaml::from_str(&format!(
@@ -116,7 +128,7 @@ mod tests {
     }
 
     fn error_of(cfg: &S3StoreConfig) -> String {
-        build_s3_file_store(cfg, None, pending_connector())
+        build_s3_file_store(cfg, "https://s3.example.com/".to_owned(), UnusedConnector)
             .map(|_| ())
             .unwrap_err()
             .to_string()

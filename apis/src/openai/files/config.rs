@@ -96,7 +96,9 @@ pub(crate) enum StoreConfig {
     expect(dead_code, reason = "read when the store is built")
 )]
 pub(crate) struct S3StoreConfig {
-    /// Name of the top-level cluster that carries the store endpoint.
+    /// Name of the top-level cluster that carries the store endpoint. Set a
+    /// fixed `http.authority` for `SigV4` using a lowercase host and any
+    /// non-default port. Leave `http.base_path` unset.
     pub cluster: String,
 
     /// Bucket name. Part of the store identity.

@@ -10,50 +10,142 @@
 
 #[cfg(test)]
 mod tests {
-    use std::{process::Command, sync::Arc, time::Duration};
+    use std::{
+        process::Command,
+        sync::{Arc, Mutex, OnceLock},
+        time::Duration,
+    };
 
+    use async_trait::async_trait;
     use axum::{
         Router,
         body::Body,
         extract::Request,
         response::Response,
-        routing::{any, get, put},
+        routing::{any, delete, get},
     };
     use bytes::Bytes;
     use futures::{StreamExt as _, stream};
     use http::{Method, StatusCode, header};
     use object_store::{RetryConfig, aws::AmazonS3Builder};
     use praxis_ai_apis::openai::files::{FileStore as _, FileStoreError, S3FileStore, SubRequestHttpConnector};
-    use praxis_core::subrequest::{SubRequestClient, SubRequestConnector};
+    use praxis_core::{
+        config::{ChainRef, Cluster, InsecureOptions},
+        subrequest::{SubRequestClient, SubRequestConnector},
+    };
+    use praxis_filter::{
+        FilterAction, FilterError, FilterFactory, FilterPipeline, FilterRegistry, HttpFilter, HttpFilterContext,
+    };
     use serde_json::Value;
     use tokio::{net::TcpListener, sync::Notify, time::timeout};
 
     const PART_BYTES: usize = 8 * 1024 * 1024;
     const RESPONSE_LIMIT_BYTES: usize = 1024;
 
-    fn test_connector() -> SubRequestHttpConnector {
-        praxis_tls::provider::install();
-        // A complete GET exceeds the buffered limit, so the test must stream it.
-        let client = SubRequestClient::with_max_response_bytes(SubRequestConnector::new(4, None), RESPONSE_LIMIT_BYTES);
-        SubRequestHttpConnector::new(client).with_allow_private_addresses(true)
+    struct CheckOutboundCluster;
+
+    #[async_trait]
+    impl HttpFilter for CheckOutboundCluster {
+        fn name(&self) -> &'static str {
+            "check_outbound_s3_cluster"
+        }
+
+        async fn on_request(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+            assert_eq!(ctx.cluster_name(), Some("files-s3"));
+            ctx.request_headers_to_set
+                .push((header::HeaderName::from_static("x-test-outbound"), "ran".parse()?));
+            Ok(FilterAction::Continue)
+        }
     }
 
-    fn test_store_builder(host: &str) -> AmazonS3Builder {
+    struct BindS3(SubRequestHttpConnector);
+
+    #[async_trait]
+    impl HttpFilter for BindS3 {
+        fn name(&self) -> &'static str {
+            "bind_s3"
+        }
+
+        async fn on_request(&self, _ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+            Ok(FilterAction::Continue)
+        }
+
+        fn visit_nested_pipelines(&mut self, visitor: &mut dyn FnMut(&mut FilterPipeline)) {
+            self.0.visit_outbound_pipeline(visitor);
+        }
+    }
+
+    fn s3_cluster(address: &str, authority: &str) -> Cluster {
+        serde_yaml::from_str(&format!(
+            "name: files-s3\nendpoints: ['{address}']\nhttp: {{ authority: '{authority}' }}"
+        ))
+        .expect("test cluster")
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "builds the real cluster and outbound chain together"
+    )]
+    fn bind_connector(cluster: Cluster, allow_private: bool) -> Result<SubRequestHttpConnector, FilterError> {
+        static CLIENT: OnceLock<SubRequestClient> = OnceLock::new();
+        let mut registry = FilterRegistry::with_builtins();
+        registry.register(
+            "check_outbound_s3_cluster",
+            FilterFactory::Http(Arc::new(|_| Ok(Box::new(CheckOutboundCluster)))),
+        )?;
+        let output = Arc::new(Mutex::new(None));
+        let capture = Arc::clone(&output);
+        let clusters = Arc::new([cluster]);
+        let cluster_lookup = Arc::clone(&clusters);
+        registry.register_chain_binding(
+            "bind_s3",
+            Arc::new(move |_, ctx| {
+                let chain = ChainRef::Inline {
+                    name: "test_s3_outbound".to_owned(),
+                    filters: vec![serde_yaml::from_str("filter: check_outbound_s3_cluster")?],
+                };
+                let client = CLIENT.get_or_init(|| {
+                    praxis_tls::provider::install();
+                    SubRequestClient::with_max_response_bytes(SubRequestConnector::new(4, None), RESPONSE_LIMIT_BYTES)
+                });
+                let [cluster] = &*cluster_lookup;
+                let connector = SubRequestHttpConnector::bind(ctx, client.clone(), cluster, &chain)?;
+                *capture.lock().expect("connector slot") = Some(connector.clone());
+                Ok(Box::new(BindS3(connector)))
+            }),
+        )?;
+        let mut pipeline = FilterPipeline::build_with_chains(
+            &mut [serde_yaml::from_str("filter: bind_s3")?],
+            &registry,
+            &std::collections::HashMap::new(),
+            &InsecureOptions {
+                allow_private_endpoints: true,
+                ..InsecureOptions::default()
+            },
+            &clusters[..],
+        )?;
+        // The connector inherits listener policy via the nested pipeline visitor.
+        pipeline.set_allow_private_upstreams(allow_private);
+        Ok(output.lock().expect("connector slot").take().expect("S3 connector"))
+    }
+
+    fn test_store_builder(connector: SubRequestHttpConnector) -> AmazonS3Builder {
+        let endpoint = connector.signing_endpoint().to_string();
         AmazonS3Builder::new()
             .with_bucket_name("test-bucket")
-            .with_endpoint(format!("http://{host}"))
-            .with_allow_http(true)
+            .with_endpoint(endpoint)
             .with_disable_bulk_delete(true)
             .with_retry(RetryConfig {
                 max_retries: 0,
                 ..Default::default()
             })
-            .with_http_connector(test_connector())
+            .with_http_connector(connector)
     }
 
-    fn signed_test_store(host: &str) -> S3FileStore {
+    fn signed_test_store(address: &str, authority: &str) -> S3FileStore {
+        let connector = bind_connector(s3_cluster(address, authority), true).expect("bind S3 connector");
         S3FileStore::new(
-            test_store_builder(host)
+            test_store_builder(connector)
                 .with_access_key_id("test-access-key")
                 .with_secret_access_key("test-secret-key"),
         )
@@ -70,6 +162,10 @@ mod tests {
     async fn serve_signed_request(req: Request, host: String, release_tail: Arc<Notify>) -> Response {
         assert_eq!(req.uri().path(), "/test-bucket/files/key");
         assert_eq!(req.headers().get(header::HOST).expect("host header"), &host);
+        assert_eq!(
+            req.headers().get("x-test-outbound").expect("outbound chain marker"),
+            "ran"
+        );
         let authorization = req.headers().get(header::AUTHORIZATION).expect("signed request");
         assert!(
             authorization
@@ -124,18 +220,18 @@ mod tests {
         clippy::too_many_lines,
         reason = "exercises the complete upload, download, and delete sequence"
     )]
-    async fn signed_put_get_delete_use_praxis_transport() {
+    async fn signed_put_get_delete_run_through_the_staged_cluster() {
+        const SIGNING_HOST: &str = "s3.test";
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind S3 stub");
-        let host = listener.local_addr().expect("stub address").to_string();
+        let address = listener.local_addr().expect("stub address").to_string();
         let release_tail = Arc::new(Notify::new());
         let router = Router::new().fallback(any({
-            let host = host.clone();
             let release_tail = Arc::clone(&release_tail);
-            move |req| serve_signed_request(req, host.clone(), Arc::clone(&release_tail))
+            move |req| serve_signed_request(req, SIGNING_HOST.to_owned(), Arc::clone(&release_tail))
         }));
         let server = tokio::spawn(async move { axum::serve(listener, router).await.expect("serve S3 stub") });
 
-        let store = signed_test_store(&host);
+        let store = signed_test_store(&address, SIGNING_HOST);
 
         let mut upload = store
             .begin_write("files/key", u64::try_from(UPLOAD_BYTES).expect("upload length"))
@@ -167,7 +263,16 @@ mod tests {
         release_tail.notify_one();
         let mut received = prefix.len();
         while let Some(chunk) = read.next().await {
-            received += chunk.expect("read streamed data").len();
+            let chunk = chunk.expect("read streamed data");
+            for (offset, byte) in chunk.iter().copied().enumerate() {
+                let want = if received + offset < UPLOAD_CHUNK_BYTES {
+                    b'a'
+                } else {
+                    b'b'
+                };
+                assert_eq!(byte, want);
+            }
+            received += chunk.len();
         }
         assert_eq!(received, UPLOAD_BYTES);
         store.delete("files/key").await.expect("send signed delete");
@@ -185,7 +290,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn download_error_body_obeys_response_ceiling() {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "checks both response modes against a single S3 stub"
+    )]
+    async fn error_and_non_download_bodies_obey_the_buffered_ceiling() {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind S3 stub");
         let host = listener.local_addr().expect("stub address").to_string();
         let router = Router::new()
@@ -203,9 +312,13 @@ mod tests {
                     let stream = stream::iter(chunks.map(Ok::<_, std::io::Error>));
                     (StatusCode::NOT_FOUND, Body::from_stream(stream))
                 }),
+            )
+            .route(
+                "/test-bucket/files/oversized-delete",
+                delete(|| async { (StatusCode::BAD_REQUEST, [b'x'; RESPONSE_LIMIT_BYTES + 1]) }),
             );
         let server = tokio::spawn(async move { axum::serve(listener, router).await.expect("serve S3 stub") });
-        let store = signed_test_store(&host);
+        let store = signed_test_store(&host, &host);
 
         let Err(FileStoreError::Backend(source)) = store.read("files/missing").await else {
             panic!("expected an object-not-found error");
@@ -215,40 +328,83 @@ mod tests {
             Some(object_store::Error::NotFound { .. })
         ));
         assert_read_hits_response_ceiling(&store, "files/oversized-error").await;
+        let Err(FileStoreError::Backend(source)) = store.delete("files/oversized-delete").await else {
+            panic!("expected an oversized delete response error");
+        };
+        assert!(
+            source.to_string().contains("S3 response exceeds byte limit"),
+            "{source}"
+        );
         server.abort();
     }
 
     #[tokio::test]
-    async fn credential_get_body_obeys_response_ceiling() {
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind credential and S3 stub");
-        let host = listener.local_addr().expect("stub address").to_string();
-        let router = Router::new()
-            .route("/latest/api/token", put(|| async { "test-token" }))
-            .route(
-                "/latest/meta-data/iam/security-credentials/",
-                get(|| async { "test-role" }),
-            )
-            .route(
-                "/latest/meta-data/iam/security-credentials/test-role",
-                get(|| async {
-                    let credentials = serde_json::json!({
-                        "AccessKeyId": "test-access-key",
-                        "SecretAccessKey": "test-secret-key",
-                        "Token": "test-session-token",
-                        "Expiration": "2099-01-01T00:00:00Z",
-                    });
-                    format!("{:RESPONSE_LIMIT_BYTES$}{credentials}", "")
-                }),
-            )
-            .route("/test-bucket/files/key", get(|| async { "file" }));
-        let server = tokio::spawn(async move { axum::serve(listener, router).await.expect("serve stub") });
-        let store = S3FileStore::new(test_store_builder(&host).with_metadata_endpoint(format!("http://{host}")))
-            .expect("build S3 client with instance credentials");
+    async fn hostname_resolving_to_loopback_requires_private_upstream_permission() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind S3 stub");
+        let port = listener.local_addr().expect("stub address").port();
+        let connector =
+            bind_connector(s3_cluster(&format!("localhost:{port}"), "s3.test"), false).expect("bind cluster");
+        let store = S3FileStore::new(
+            test_store_builder(connector)
+                .with_access_key_id("test-access-key")
+                .with_secret_access_key("test-secret-key"),
+        )
+        .expect("build S3 client");
+        let Err(FileStoreError::Backend(source)) = store.read("files/key").await else {
+            panic!("private endpoint should be blocked");
+        };
+        assert!(source.to_string().contains("S3 connection failed"), "{source}");
+        assert!(timeout(Duration::from_millis(100), listener.accept()).await.is_err());
+    }
 
-        assert_read_hits_response_ceiling(&store, "files/key").await;
-        server.abort();
+    #[tokio::test]
+    async fn signing_origin_mismatch_and_credential_requests_fail_before_dial() {
+        use object_store::{
+            ClientOptions,
+            client::{HttpConnector as _, HttpErrorKind, HttpRequestBody},
+        };
+
+        let connector = bind_connector(s3_cluster("127.0.0.1:9", "s3.test"), true).expect("bind S3 connector");
+        let client = connector.connect(&ClientOptions::new()).expect("build SDK HTTP client");
+        let mismatch = http::Request::get("http://different.test/test-bucket/key")
+            .header(header::AUTHORIZATION, "AWS4-HMAC-SHA256 test-signature")
+            .body(HttpRequestBody::empty())
+            .expect("signed request");
+        let error = client
+            .execute(mismatch)
+            .await
+            .expect_err("reject a different signing host");
+        assert_eq!(error.kind(), HttpErrorKind::Unknown);
+        assert!(error.to_string().contains("signing origin does not match the cluster"));
+
+        let metadata = http::Request::put("http://s3.test/latest/api/token")
+            .body(HttpRequestBody::empty())
+            .expect("metadata request");
+        let error = client
+            .execute(metadata)
+            .await
+            .expect_err("reject a credential-provider call");
+        assert_eq!(error.kind(), HttpErrorKind::Unknown);
+        assert!(error.to_string().contains("require SigV4 authorization"));
+    }
+
+    #[test]
+    fn signing_authority_and_base_path_are_validated_during_pipeline_build() {
+        for (http, expected) in [
+            ("authority: { from: endpoint }", "requires a fixed http.authority"),
+            ("authority: 's3.test:80'", "requires a canonical host"),
+            (
+                "authority: 's3.test', base_path: '/prefix'",
+                "cannot set http.base_path",
+            ),
+        ] {
+            let cluster = serde_yaml::from_str(&format!(
+                "name: files-s3\nendpoints: ['127.0.0.1:9000']\nhttp: {{ {http} }}"
+            ))
+            .expect("test cluster");
+            let error = bind_connector(cluster, true).expect_err("reject invalid signing config");
+            assert!(error.to_string().contains(expected), "{error}");
+        }
     }
 
     fn listing_keys(response: &Value, field: &str) -> Vec<String> {
@@ -301,15 +457,21 @@ mod tests {
         }
 
         fn store_with_credentials(&self, access_key: &str, secret_key: &str) -> S3FileStore {
+            let endpoint: http::Uri = self.endpoint.parse().expect("RustFS endpoint");
+            let authority = endpoint.authority().expect("RustFS authority").as_str();
+            let connector = bind_connector(s3_cluster(authority, authority), true).expect("bind RustFS");
             let builder = AmazonS3Builder::new()
-                .with_endpoint(&self.endpoint)
+                .with_endpoint(connector.signing_endpoint().to_string())
                 .with_region(&self.region)
                 .with_bucket_name(&self.bucket)
                 .with_access_key_id(access_key)
                 .with_secret_access_key(secret_key)
                 .with_virtual_hosted_style_request(false)
-                .with_allow_http(true)
-                .with_http_connector(test_connector());
+                .with_retry(RetryConfig {
+                    max_retries: 0,
+                    ..RetryConfig::default()
+                })
+                .with_http_connector(connector);
             S3FileStore::new(builder).expect("build RustFS S3 client")
         }
 

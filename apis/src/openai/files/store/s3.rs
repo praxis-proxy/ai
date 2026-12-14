@@ -42,13 +42,17 @@ impl S3FileStore {
     /// ```
     /// use object_store::aws::AmazonS3Builder;
     /// use praxis_ai_apis::openai::files::{S3FileStore, SubRequestHttpConnector};
-    /// use praxis_core::subrequest::SubRequestClient;
     ///
     /// fn build_store(
     ///     builder: AmazonS3Builder,
-    ///     client: SubRequestClient,
+    ///     connector: SubRequestHttpConnector,
     /// ) -> object_store::Result<S3FileStore> {
-    ///     S3FileStore::new(builder.with_http_connector(SubRequestHttpConnector::new(client)))
+    ///     let endpoint = connector.signing_endpoint().to_string();
+    ///     S3FileStore::new(
+    ///         builder
+    ///             .with_endpoint(endpoint)
+    ///             .with_http_connector(connector),
+    ///     )
     /// }
     /// ```
     ///

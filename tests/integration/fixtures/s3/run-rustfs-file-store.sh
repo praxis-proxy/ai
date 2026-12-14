@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Praxis Contributors
 
-# Disposable single-bucket RustFS lane for the public S3FileStore API.
+# Disposable single-bucket RustFS lane for the cluster-bound S3FileStore API.
 set -euo pipefail
 
 : "${CONTAINER_ENGINE:?set CONTAINER_ENGINE to docker or podman}"
