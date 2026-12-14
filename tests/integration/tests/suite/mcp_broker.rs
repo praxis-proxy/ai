@@ -1160,9 +1160,8 @@ mod stateless_policy {
         ));
         let call = |id, caller, tenant, arguments| {
             let body = tool_call_body(id, TOOL, arguments);
-            let extra_headers = format!("X-Tenant: {tenant}\r\n");
-            let request =
-                policy_post_with_extra_headers("localhost", caller, &extra_headers, &body, "tools/call", Some(TOOL));
+            let headers = format!("{}X-Tenant: {tenant}\r\n", policy_headers("localhost", caller));
+            let request = stateless_post_with_headers("/mcp", &body, "tools/call", Some(TOOL), &headers);
             let raw = http_send(proxy.addr(), &request);
             (parse_status(&raw), parse_body(&raw))
         };
@@ -1904,24 +1903,11 @@ insecure_options:
 
     /// Build a stateless MCP POST for a fixture caller and virtual host.
     fn policy_post(host: &str, caller: &str, body: &str, method: &str, tool: Option<&str>) -> String {
-        policy_post_with_extra_headers(host, caller, "", body, method, tool)
+        stateless_post_with_headers("/mcp", body, method, tool, &policy_headers(host, caller))
     }
 
-    /// Add caller and operator-controlled headers to a stateless MCP POST.
-    fn policy_post_with_extra_headers(
-        host: &str,
-        caller: &str,
-        extra_headers: &str,
-        body: &str,
-        method: &str,
-        tool: Option<&str>,
-    ) -> String {
-        let headers = format!(
-            "Host: {host}\r\n\
-             Authorization: Bearer {KEY_PREFIX}{caller}\r\n\
-             {extra_headers}"
-        );
-        stateless_post_with_headers("/mcp", body, method, tool, &headers)
+    fn policy_headers(host: &str, caller: &str) -> String {
+        format!("Host: {host}\r\nAuthorization: Bearer {KEY_PREFIX}{caller}\r\n")
     }
 
     /// Build a stateless tools/call with structured arguments.

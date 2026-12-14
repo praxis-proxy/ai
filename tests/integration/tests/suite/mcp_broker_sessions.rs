@@ -1611,16 +1611,14 @@ fn initialize_policy_gateway(addr: &str, caller: &str) -> String {
 /// Build an authenticated `tools/call` to the discovered weather tool.
 #[cfg(feature = "policy-engine")]
 fn policy_tools_call(gateway: &str, id: u64, caller: &str, tenant: &str, arguments: serde_json::Value) -> String {
-    let body = serde_json::json!({
+    let mut request = serde_json::json!({
         "jsonrpc": "2.0",
         "id": id,
         "method": "tools/call",
-        "params": {
-            "name": "weather_radar",
-            "arguments": arguments
-        }
-    })
-    .to_string();
+        "params": {"name": "weather_radar"}
+    });
+    request["params"]["arguments"] = arguments;
+    let body = request.to_string();
     ppe_request(&json_post("/mcp", &body, Some(gateway)), caller, Some(tenant))
 }
 
