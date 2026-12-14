@@ -4,3 +4,6 @@
 //! OpenAI Vector Stores API family.
 
 pub(crate) mod routes;
+
+#[cfg(feature = "openai-vector-stores")]
+pub(crate) mod contracts;
