@@ -8,6 +8,9 @@
   fallback targets, residency validation and publication-bound routing (#2339).
   Classifier and authoritative publication integration remain separate dependencies.
 
+- Support deferred request guardrails after model-aware admission and before
+  endpoint picking. Validate semantic pipeline ordering at startup (#2428).
+
 ### Fixed
 
 - Preserve explicit prompt-cache breakpoints on function-result text when

@@ -17,6 +17,40 @@ use super::load_example_config;
 // -----------------------------------------------------------------------------
 
 #[test]
+fn model_selection_guardrails_example_defers_redaction_and_blocks_dispatch() {
+    let backend = StatefulCapturingBackend::new(vec![(200, "ok".into())]).start_with_shutdown();
+    let nemo = StatefulCapturingBackend::new(vec![
+        (200, r#"{"status":"modified","content":"masked"}"#.into()),
+        (200, r#"{"status":"blocked","content":"secret"}"#.into()),
+    ])
+    .start_with_shutdown();
+    let config = load_example_config(
+        "model-selection-guardrails.yaml",
+        free_port(),
+        HashMap::from([("127.0.0.1:3000", backend.port()), ("127.0.0.1:3001", nemo.port())]),
+    );
+    let proxy = start_proxy(&config);
+    let body = r#"{"model":"small","messages":[{"role":"user","content":"secret"}],"stream":false}"#;
+    let (status, response) = http_post(proxy.addr(), "/v1/chat/completions", body);
+    assert_eq!(status, 200, "{response}");
+    let requests = backend.requests();
+    assert_eq!(requests.len(), 1);
+    let forwarded: serde_json::Value = serde_json::from_str(&requests[0].body).unwrap();
+    assert_eq!(forwarded["model"], "small");
+    assert_eq!(forwarded["messages"][0]["content"], "masked");
+    assert!(
+        requests[0]
+            .headers
+            .to_ascii_lowercase()
+            .contains("x-gateway-model-name: small")
+    );
+    let (status, response) = http_post(proxy.addr(), "/v1/chat/completions", body);
+    assert_eq!(status, 403, "{response}");
+    assert_eq!(nemo.requests().len(), 2);
+    assert_eq!(backend.requests().len(), 1, "blocked content cannot reach inference");
+}
+
+#[test]
 fn nemo_guardrails_config_parses_correctly() {
     let config = load_example_config(
         "nemo-guardrails.yaml",
