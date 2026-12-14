@@ -144,12 +144,20 @@ jobs:
   plan:
     name: Select images to build
     needs: [changes]
+    # Fork PRs run too. The pull_request legs build and validate but never
+    # publish (every push step requires push or workflow_dispatch), nothing
+    # here needs a repository secret -- the models are public, and a fork's
+    # GITHUB_TOKEN is read-only -- and the same build path already runs for
+    # forks in the vllm-integration CPU lanes. Keeping this workflow open to
+    # forks exercises the builder and Containerfile against fork
+    # contributions; the GPU publisher keeps its same-repository gate because
+    # it needs AWS credentials and the runner PAT. Dependabot stays excluded:
+    # its PRs only bump action versions and never change what this validates.
     if: |
       always() &&
       (needs.changes.result == 'skipped' || needs.changes.outputs.relevant == 'true') &&
       (github.event_name != 'pull_request' ||
-        (github.event.pull_request.head.repo.full_name == github.repository &&
-         github.event.pull_request.user.login != 'dependabot[bot]'))
+        github.event.pull_request.user.login != 'dependabot[bot]')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

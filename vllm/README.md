@@ -319,8 +319,11 @@ untested. Triggers:
 
 - **Push to `main`** (when `Containerfile.cpu`, `images-cpu.json`, the shared
   vLLM actions, or the workflow changes) — builds, tests, and pushes.
-- **Same-repository pull request** / **merge queue** — builds and tests only;
-  nothing is pushed.
+- **Pull request** (forks included; Dependabot excluded) / **merge queue** —
+  builds and tests only; nothing is pushed. A fork PR carries no publish
+  credentials and the models are public, so fork contributions exercise the
+  build path here too; the GPU publisher keeps its same-repository gate
+  because it needs AWS credentials and the runner PAT.
 - **Manual (`workflow_dispatch`)** — an `images` input selects `both`
   (default), `chat`, or `embeddings`.
 
