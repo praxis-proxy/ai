@@ -96,17 +96,21 @@ use crate::{
 ///         session_token: { env_var: S3_SESSION_TOKEN } # optional
 /// ```
 pub struct OpenaiFilesFilter {
+    /// Source of the Files service used to handle requests locally.
     service: ServiceSource,
 }
 
+/// Determines whether the filter uses an injected Files service or builds one with the listener's catalog.
 enum ServiceSource {
     /// Supplied Files service that enables local downloads.
     Injected(Arc<dyn FileService>),
     /// Configured byte store paired with the catalog from each request's listener.
     Configured {
+        /// Byte store built from the filter configuration.
         store: Arc<dyn FileStore>,
-        // The chain is empty because `object_store` signs its own requests.
+        /// Outbound pipeline for store callouts. The chain is empty because `object_store` signs its own requests.
         outbound: Arc<FilterPipeline>,
+        /// File size and timeout limits for the Files service.
         limits: FileServiceLimits,
     },
 }
