@@ -78,8 +78,15 @@ on:
           - embeddings
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  # PR runs key on the pull request ref, so a new push still cancels the run it
+  # supersedes. Runs that can publish key on the commit instead: the write-once
+  # :<tag>-<sha> coordinate is shared by every ref pointing at that commit, so
+  # a second run of the same commit (a push to main plus a dispatch on the
+  # branch it came from) must queue behind the first rather than race the
+  # registry check against the push. Only PR runs cancel anything; a queued
+  # publishing run waits for the earlier one.
+  group: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && format('{0}-{1}', github.workflow, github.sha) || format('{0}-{1}', github.workflow, github.ref) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions: {}
 
@@ -431,6 +438,10 @@ jobs:
         env:
           TAG: ${{ matrix.tag }}
           PUBLISH_LATEST: ${{ matrix.publish_latest }}
+          # Same credential pair the login steps used, for the registry-API
+          # existence check below.
+          REGISTRY_USERNAME: ${{ github.actor }}
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           # Three coordinates, same strategy as the GPU images:
@@ -446,13 +457,41 @@ jobs:
           #   :latest           only the manifest's default image claims it, so
           #                     two models cannot race to clobber it.
           "$CONTAINER_RUNTIME" push "${IMAGE_NAME}:${TAG}"
-          if "$CONTAINER_RUNTIME" manifest inspect "${IMAGE_NAME}:${TAG}-${GITHUB_SHA}" > /dev/null 2>&1; then
-            echo "### Kept \`${IMAGE_NAME}:${TAG}-${GITHUB_SHA}\` (rerun: keeping the first validated build)"
-            echo
-          else
-            "$CONTAINER_RUNTIME" tag "${IMAGE_NAME}:${TAG}" "${IMAGE_NAME}:${TAG}-${GITHUB_SHA}"
-            "$CONTAINER_RUNTIME" push "${IMAGE_NAME}:${TAG}-${GITHUB_SHA}"
-          fi
+
+          # Whether the write-once :<tag>-<sha> already exists, asked of the
+          # registry API. `manifest inspect` cannot make this call: a missing
+          # tag and a failed lookup (rate limit, network blip) both exit
+          # nonzero, and mistaking the latter for a miss would overwrite the
+          # build already pinned at that coordinate. 404 is the only answer
+          # that means absent; anything but 200 or 404 fails the step, so an
+          # unconfirmed lookup never publishes.
+          REPO="${IMAGE_NAME#"${REGISTRY}/"}"
+          TOKEN="$(curl -sf --retry 3 \
+            --user "${REGISTRY_USERNAME}:${REGISTRY_TOKEN}" \
+            "https://${REGISTRY}/token?scope=repository:${REPO}:pull&service=${REGISTRY}" \
+            | python3 -c 'import json, sys; print(json.load(sys.stdin)["token"])')" || {
+              echo "::error::could not obtain a ${REGISTRY} pull token to check ${IMAGE_NAME}:${TAG}-${GITHUB_SHA}"
+              exit 1
+            }
+          ACCEPT="application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json"
+          STATUS="$(curl -s -o /dev/null -w '%{http_code}' --retry 3 \
+            -H "Authorization: Bearer ${TOKEN}" -H "Accept: ${ACCEPT}" \
+            "https://${REGISTRY}/v2/${REPO}/manifests/${TAG}-${GITHUB_SHA}")" || STATUS=000
+          case "${STATUS}" in
+            200)
+              echo "### Kept \`${IMAGE_NAME}:${TAG}-${GITHUB_SHA}\` (rerun: keeping the first validated build)"
+              echo
+              ;;
+            404)
+              "$CONTAINER_RUNTIME" tag "${IMAGE_NAME}:${TAG}" "${IMAGE_NAME}:${TAG}-${GITHUB_SHA}"
+              "$CONTAINER_RUNTIME" push "${IMAGE_NAME}:${TAG}-${GITHUB_SHA}"
+              ;;
+            *)
+              echo "::error::${REGISTRY} answered ${STATUS} for \`${IMAGE_NAME}:${TAG}-${GITHUB_SHA}\`; without a confirmed miss the write-once tag is not republished"
+              exit 1
+              ;;
+          esac
+
           if [ "$GITHUB_EVENT_NAME" = "push" ] && [ "$PUBLISH_LATEST" = "true" ]; then
             "$CONTAINER_RUNTIME" tag "${IMAGE_NAME}:${TAG}" "${IMAGE_NAME}:latest"
             "$CONTAINER_RUNTIME" push "${IMAGE_NAME}:latest"
