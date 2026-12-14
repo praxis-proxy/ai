@@ -7,9 +7,9 @@ use std::collections::HashMap;
 
 use praxis_core::config::Config;
 use praxis_test_utils::{
-    StatefulCapturingGuard, free_port, http_get, http_send, load_example_config, parse_body, parse_status,
-    start_backend_with_shutdown, start_body_aware_backend, start_echo_backend, start_header_echo_backend, start_proxy,
-    start_uri_echo_backend, wait_for_http,
+    CapturedRequest, StatefulCapturingGuard, free_port, http_get, http_send, load_example_config, parse_body,
+    parse_header_all, parse_status, start_backend_with_shutdown, start_body_aware_backend, start_echo_backend,
+    start_header_echo_backend, start_proxy, start_uri_echo_backend, wait_for_http,
 };
 
 // -----------------------------------------------------------------------------
@@ -991,8 +991,8 @@ fn mcp_current_initialize_still_returns_session_header() {
 
 #[test]
 fn mcp_stateless_list_and_call_report_metrics() {
-    let weather = start_metrics_backend("get_weather");
-    let calendar = start_metrics_backend("list_events");
+    let weather = start_discovering_tool_backend("get_weather");
+    let calendar = start_discovering_tool_backend("list_events");
     let weather_endpoint = format!("127.0.0.1:{}", weather.port());
     let metrics_address = format!("127.0.0.1:{}", free_port());
     let yaml = format!(
@@ -1076,7 +1076,7 @@ insecure_options:
 }
 
 /// Serve stateless discovery and tool results for a single tool.
-fn start_metrics_backend(tool: &'static str) -> StatefulCapturingGuard {
+fn start_discovering_tool_backend(tool: &'static str) -> StatefulCapturingGuard {
     use serde_json::{Value, json};
 
     start_body_aware_backend(move |body| {
@@ -1102,6 +1102,138 @@ fn start_metrics_backend(tool: &'static str) -> StatefulCapturingGuard {
             json!({"jsonrpc": "2.0", "id": request["id"], "result": result}).to_string(),
         )
     })
+}
+
+// -----------------------------------------------------------------------------
+// Stateless Trace Headers
+// -----------------------------------------------------------------------------
+
+const CLIENT_TRACE_ID: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
+const CLIENT_PARENT_ID: &str = "00f067aa0ba902b7";
+
+#[test]
+fn mcp_stateless_trace_headers_reach_discovery_and_tool_call() {
+    let traced_headers = format!("Host: localhost\r\nTraceparent: 00-{CLIENT_TRACE_ID}-{CLIENT_PARENT_ID}-01\r\n");
+    for (headers, trace_id) in [
+        (traced_headers.as_str(), Some(CLIENT_TRACE_ID)),
+        ("Host: localhost\r\n", None),
+    ] {
+        let backend = start_discovering_tool_backend("get_weather");
+        let proxy = start_proxy(&traced_stateless_broker_config(backend.port()));
+        let list = stateless_rpc_body(1, "tools/list", None);
+        let list_request = stateless_post_with_headers("/mcp", &list, "tools/list", None, headers);
+        let raw = http_send(proxy.addr(), &list_request);
+        assert_eq!(parse_status(&raw), 200, "tools/list: {raw}");
+        let catalog: serde_json::Value = serde_json::from_str(&parse_body(&raw)).unwrap();
+        assert_eq!(
+            catalog["result"]["tools"][0]["name"], "weather_get_weather",
+            "tools/list: {catalog}"
+        );
+
+        let call = stateless_rpc_body(2, "tools/call", Some(r#""name":"weather_get_weather","arguments":{}"#));
+        let call_request =
+            stateless_post_with_headers("/mcp", &call, "tools/call", Some("weather_get_weather"), headers);
+        let raw = http_send(proxy.addr(), &call_request);
+        assert_eq!(parse_status(&raw), 200, "tools/call: {raw}");
+        let result: serde_json::Value = serde_json::from_str(&parse_body(&raw)).unwrap();
+        assert_eq!(
+            result["result"]["content"][0]["text"], "get_weather",
+            "tools/call: {result}"
+        );
+
+        let requests = backend.requests();
+        let [discovery, call] = requests.as_slice() else {
+            panic!(
+                "expected one discovery and one forwarded call, captured {} requests",
+                requests.len()
+            );
+        };
+        assert_trace_headers(call, "tools/call", trace_id);
+        assert_trace_headers(discovery, "tools/list", trace_id);
+    }
+}
+
+#[test]
+fn mcp_stateless_trace_headers_reach_failed_discovery() {
+    let backend = start_body_aware_backend(|_| (500, r#"{"error":"discovery failed"}"#.to_owned()));
+    let proxy = start_proxy(&traced_stateless_broker_config(backend.port()));
+    let headers = format!("Host: localhost\r\nTraceparent: 00-{CLIENT_TRACE_ID}-{CLIENT_PARENT_ID}-01\r\n");
+    let list = stateless_rpc_body(1, "tools/list", None);
+    let request = stateless_post_with_headers("/mcp", &list, "tools/list", None, &headers);
+    let raw = http_send(proxy.addr(), &request);
+    assert_eq!(parse_status(&raw), 502, "failed discovery: {raw}");
+    let error: serde_json::Value = serde_json::from_str(&parse_body(&raw)).unwrap();
+    assert_eq!(error["error"]["code"], -32603, "failed discovery: {error}");
+
+    let requests = backend.requests();
+    let [discovery] = requests.as_slice() else {
+        panic!("expected one failed discovery, captured {} requests", requests.len());
+    };
+    assert_trace_headers(discovery, "tools/list", Some(CLIENT_TRACE_ID));
+}
+
+fn assert_trace_headers(request: &CapturedRequest, method: &str, client_trace_id: Option<&str>) {
+    let body: serde_json::Value = serde_json::from_str(&request.body).unwrap();
+    assert_eq!(body["method"], method, "unexpected upstream request: {body}");
+    let raw_headers = format!("{}\r\n\r\n", request.headers);
+    let traceparents = parse_header_all(&raw_headers, "traceparent");
+    let [traceparent] = traceparents.as_slice() else {
+        panic!("{method} must carry one traceparent, got {traceparents:?}");
+    };
+    let fields = traceparent.split('-').collect::<Vec<_>>();
+    let ["00", trace_id, parent_id, _] = fields.as_slice() else {
+        panic!("invalid traceparent on {method}: {traceparent}");
+    };
+    for (id, len) in [(trace_id, 32), (parent_id, 16)] {
+        assert_eq!(id.len(), len, "invalid traceparent on {method}: {traceparent}");
+        assert!(
+            id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) && id.bytes().any(|b| b != b'0'),
+            "invalid traceparent on {method}: {traceparent}"
+        );
+    }
+    if let Some(client_trace_id) = client_trace_id {
+        assert_eq!(*trace_id, client_trace_id, "{method} must continue the client's trace");
+        assert_ne!(*parent_id, CLIENT_PARENT_ID, "{method} must have a new parent ID");
+    }
+    let request_ids = parse_header_all(&raw_headers, "x-request-id");
+    assert!(
+        matches!(request_ids.as_slice(), [id] if !id.is_empty()),
+        "{method} must carry one request ID"
+    );
+}
+
+fn traced_stateless_broker_config(backend_port: u16) -> Config {
+    let proxy_port = free_port();
+    Config::from_yaml(&format!(
+        r#"
+listeners:
+  - name: default
+    address: "127.0.0.1:{proxy_port}"
+    filter_chains: [main]
+clusters:
+  - name: weather-mcp
+    endpoints: ["127.0.0.1:{backend_port}"]
+filter_chains:
+  - name: main
+    filters:
+      - filter: trace_context
+      - filter: mcp
+        path: /mcp
+        protocol_profile: stateless
+        servers:
+          - name: weather
+            cluster: weather-mcp
+            path: /mcp
+            tool_prefix: "weather_"
+            discover: true
+      - filter: load_balancer
+        clusters:
+          - name: weather-mcp
+insecure_options:
+  allow_private_endpoints: true
+"#,
+    ))
+    .unwrap()
 }
 
 #[cfg(feature = "policy-engine")]
