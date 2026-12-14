@@ -71,12 +71,14 @@ class QualificationTest(unittest.TestCase):
             evidence.write_text(json.dumps({"example": "client-tool-compat.yaml", "client_version": "0.172.0",
                                             "client_model": "gpt-5.5", "transport": "HTTP/SSE",
                                             "sandbox": "danger-full-access", "web_search": "disabled",
+                                            "gateway_filters": ["basic_auth", "iterative_request_router"],
                                             "outcomes": [["verified file edit", "passed"]]}))
             output = Path(directory, "acceptance.json")
             search = Path(directory, "search.json")
             search.write_text(json.dumps({"example": "client-tool-compat.yaml", "client_version": "0.172.0",
                                           "client_model": "gpt-5.5", "transport": "HTTP",
                                           "sandbox": "read-only", "web_search": "live",
+                                          "gateway_filters": ["basic_auth", "iterative_request_router"],
                                           "outcomes": [["cited live search source", "passed"]]}))
             env = {"GITHUB_RUN_ID": "17", "GITHUB_RUN_ATTEMPT": "2", "VLLM_GPU_MODEL": "checkpoint",
                    "CODEX_VLLM_MODEL": "served", "VLLM_GPU_IMAGE": "image", "CODEX_TOOL_CALL_PARSER": "hermes",
@@ -95,6 +97,7 @@ class QualificationTest(unittest.TestCase):
             self.assertEqual(suite["cases"][0]["capabilities"]["checkpoint"], "checkpoint")
             self.assertNotIn("checkout_sha", native["capabilities"])
             self.assertEqual(native["capabilities"]["outcomes"], [["verified file edit", "passed"]])
+            self.assertEqual(native["capabilities"]["gateway_filters"], ["basic_auth", "iterative_request_router"])
             self.assertEqual(native["capabilities"]["served_model"], "served")
             self.assertIsNone(native["capabilities"]["resolved_revision"])
             self.assertEqual(translated, {"id": "codex_translated", "status": "skipped"})

@@ -255,7 +255,7 @@ def capture(args):
 # qualification tests assert the two stay identical.
 CODEX_REQUIRED_SETUP_FIELDS = ("client_version", "client_model", "served_model", "checkpoint",
                                "transport", "sandbox", "web_search", "example")
-CODEX_REQUIRED_LIST_FIELDS = ()
+CODEX_REQUIRED_LIST_FIELDS = ("gateway_filters",)
 CLAUDE_REQUIRED_SETUP_FIELDS = ("client_version", "client_model", "served_model", "checkpoint",
                                 "tool_parser", "reasoning_parser", "permission_mode", "example")
 CLAUDE_REQUIRED_LIST_FIELDS = ("gateway_filters",)

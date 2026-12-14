@@ -196,6 +196,14 @@ class SupportReportTest(unittest.TestCase):
         for item in support.CLAUDE.capabilities:
             self.assertIn(item.label, rows)
 
+    def test_codex_capabilities_match_the_harness_compatibility_rows(self):
+        page = (SCRIPT.parents[2] / "docs/conformance/coding-harness-compatibility.md").read_text()
+        section = page.split("\n## Codex CLI\n", 1)[1].split("\n## ", 1)[0]
+        rows = {line.split(" | ")[0].removeprefix("| ") for line in section.splitlines()
+                if line.startswith("| ") and not line.startswith("| ---")}
+        for item in support.CODEX.capabilities:
+            self.assertIn(item.label, rows)
+
     def test_claude_evidence_renders_per_route_with_provenance(self):
         setup = {
             "client_version": "2.1.332", "client_model": "qwen3-8b", "served_model": "qwen3-8b",
@@ -240,6 +248,7 @@ class SupportReportTest(unittest.TestCase):
             "client_version": "0.170.0", "client_model": "qwen3-8b",
             "served_model": "qwen3-8b", "checkpoint": "Qwen/Qwen3-8B", "transport": "HTTP/SSE",
             "sandbox": "danger-full-access", "web_search": "disabled", "example": "client-tool-compat.yaml",
+            "gateway_filters": ["basic_auth", "iterative_request_router"],
             "outcomes": [["client compaction observed", "passed"], ["post-compaction task completion", "unverified"]],
         }
         live = qualification()
@@ -251,16 +260,21 @@ class SupportReportTest(unittest.TestCase):
             ("failure", evidence, "Unverified"),
             ("success", {**evidence, "outcomes": [["invalid"]]}, "Unverified"),
             ("success", {key: value for key, value in evidence.items() if key != "web_search"}, "Unverified"),
+            ("success", {key: value for key, value in evidence.items() if key != "gateway_filters"}, "Unverified"),
+            ("success", {**evidence, "gateway_filters": []}, "Unverified"),
         ]
         for status, capabilities, expected in variants:
             with self.subTest(status=status, capabilities=capabilities), tempfile.TemporaryDirectory() as directory:
                 case.update(status=status, capabilities=capabilities)
                 write_fixtures(directory, qualification_value=live)
                 _, markdown = generate(arguments(directory, qualification=str(Path(directory) / "qualification.json")))
-                self.assertIn(f"| Compact a session | {expected} | Outside test scope |", markdown)
+                self.assertIn(f"| Trigger client self-compaction | {expected} | Outside test scope |", markdown)
                 self.assertEqual("Tested setups" in markdown, expected == "**Verified**")
-                self.assertIn("| Finish a task after compaction | Unverified | Outside test scope |", markdown)
-                self.assertIn("| Apply a file patch | Unverified | Unverified |", markdown)
+                if expected == "**Verified**":
+                    self.assertIn("filters `basic_auth` → `iterative_request_router`", markdown)
+                self.assertIn("| Finish and verify the task after compaction | Unverified | Outside test scope |", markdown)
+                self.assertIn("| Apply a patch, send the tool result and run a shell verifier | Unverified | Unverified |",
+                              markdown)
 
     def test_codex_web_search_requires_evidence_on_each_route(self):
         live = qualification()
@@ -268,6 +282,7 @@ class SupportReportTest(unittest.TestCase):
             "client_version": "0.170.0", "client_model": "gpt-5.5", "served_model": "qwen3-8b",
             "checkpoint": "Qwen/Qwen3-8B", "transport": "HTTP", "sandbox": "read-only",
             "web_search": "live", "example": "client-tool-compat.yaml",
+            "gateway_filters": ["basic_auth", "iterative_request_router"],
             "outcomes": [["cited live search source", "passed"]],
         }
         cases = live["suites"]["codex_acceptance"]["cases"]
@@ -278,7 +293,11 @@ class SupportReportTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             write_fixtures(directory, qualification_value=live)
             _, markdown = generate(arguments(directory, qualification=str(Path(directory) / "qualification.json")))
-            self.assertIn("| Cite a live web search | **Verified** | Unverified |", markdown)
+            self.assertIn("| Hosted web search from Codex | **Verified** | Unverified |", markdown)
+            self.assertIn("- **Native Responses · Hosted web search from Codex** · Codex 0.170.0, gpt-5.5 → qwen3-8b "
+                          "(Qwen/Qwen3-8B), HTTP, sandbox `read-only`, web search live, "
+                          "example `client-tool-compat.yaml`, filters `basic_auth` → `iterative_request_router`",
+                          markdown)
 
     def test_provenance_mismatch_refuses_live_claims(self):
         with tempfile.TemporaryDirectory() as directory:

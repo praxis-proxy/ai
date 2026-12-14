@@ -84,11 +84,12 @@ These outcomes are **Not validated** for either client, except where the Codex t
 
 ## Read the evidence for your build
 
-The [upstream run][run] publishes qualification.json. Inspect the individual cases under suites.codex_acceptance and suites.claude_acceptance. Case capabilities and provenance identify the executable version, model, parsers, image and gateway filters for each Codex and Claude Code scenario. Runs that predate Claude Code case capabilities record step outcomes only; use the [manifest at the tested commit][claude-pin] for those. For a Praxis release, use its attached support-report.md and support-report.json and check the live-validation commit. The [qualification guide](../developing/vllm-qualification.md) explains ancestor evidence; the [GPU inventory](../developing/gpu-nightly-suite.md) covers OpenCode, pi and SDK lanes.
+The [upstream run][run] publishes qualification.json. Inspect the individual cases under suites.codex_acceptance and suites.claude_acceptance. Case capabilities and provenance identify the executable version, model, parsers, image and gateway filters for each Codex and Claude Code scenario. Runs that predate case capabilities, or that recorded a harness case without its ordered gateway filter list, show step outcomes only; use the [Codex][codex-pin] and [Claude Code][claude-pin] pins at the tested commit for those. For a Praxis release, use its attached support-report.md and support-report.json and check the live-validation commit. The [qualification guide](../developing/vllm-qualification.md) explains ancestor evidence; the [GPU inventory](../developing/gpu-nightly-suite.md) covers OpenCode, pi and SDK lanes.
 
 [run]: https://github.com/praxis-proxy/ai/actions/runs/45546536176
 [build]: https://github.com/praxis-proxy/ai/tree/55e32bae0ed0f6e4b7e1a8cf38a8ad033be9ac19
 [claude-pin]: https://github.com/praxis-proxy/ai/blob/55e32bae0ed0f6e4b7e1a8cf38a8ad033be9ac19/tests/integration/fixtures/claude-code-cli/pin.toml
+[codex-pin]: https://github.com/praxis-proxy/ai/blob/55e32bae0ed0f6e4b7e1a8cf38a8ad033be9ac19/tests/integration/fixtures/codex-cli/pin.toml
 [codex-native]: https://github.com/praxis-proxy/ai/blob/55e32bae0ed0f6e4b7e1a8cf38a8ad033be9ac19/examples/configs/openai/responses/client-tool-compat.yaml
 [codex-native-current]: https://github.com/praxis-proxy/ai/blob/main/examples/configs/openai/responses/client-tool-compat.yaml
 [codex-chat]: https://github.com/praxis-proxy/ai/blob/55e32bae0ed0f6e4b7e1a8cf38a8ad033be9ac19/examples/configs/openai/responses/client-tool-compat-chat-completions.yaml
