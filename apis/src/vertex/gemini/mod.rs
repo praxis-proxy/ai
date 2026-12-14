@@ -555,9 +555,11 @@ fn translate_success_body(model: &str, body: &mut Option<Bytes>) -> Option<Rejec
             None
         },
         Err(response::TransformResponseError::PromptBlocked(block)) => {
-            // Metadata only: the provider message can echo user input.
+            // Metadata only: the provider message can echo user input, and the
+            // raw blockReason is provider-controlled text, so log the bounded
+            // classification instead.
             warn!(
-                block_reason = block.reason.as_str(),
+                block_reason = block.classified_reason(),
                 "Gemini blocked the prompt; passing the block to the client"
             );
             Some(build_prompt_block_rejection(&block))
@@ -1160,6 +1162,47 @@ mod tests {
         assert!(
             message.contains("blockReason: SAFETY"),
             "message must name the provider's block reason, got: {message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn prompt_block_log_field_is_bounded_classification() {
+        // The reviewer's regression case: an oversized or unknown blockReason
+        // must never reach a structured log field; the log carries the
+        // bounded classification instead, while the client error keeps the
+        // provider's exact reason.
+        let oversized = "X".repeat(64 * 1024);
+        let marker = "PRAXIS-BLOCK-REASON-MARKER-2185";
+        let raw = serde_json::json!({
+            "promptFeedback": {
+                "blockReason": format!("{oversized}{marker}"),
+                "blockReasonMessage": marker
+            }
+        })
+        .to_string();
+
+        let yaml: serde_yaml::Value = serde_yaml::from_str("project: p").unwrap();
+        let filter = OpenaiChatCompletionsToVertexaiGeminiFilter::from_config(&yaml).unwrap();
+        let req = make_request(Method::POST, "/v1/chat/completions");
+        let mut ctx = filter_context(&req);
+        translated(&mut ctx, "gemini-2.0-flash", Some(ResponseTranslation::Success));
+
+        let mut body = Some(Bytes::from(raw));
+        let logs = crate::test_utils::capture_log_output(|| {
+            let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+            assert!(
+                matches!(action, FilterAction::Reject(_)),
+                "expected Reject, got: {action:?}"
+            );
+        });
+
+        assert!(
+            logs.contains("block_reason=\"other\""),
+            "unknown block reason must be classified as other: {logs}"
+        );
+        assert!(
+            !logs.contains(marker),
+            "provider-controlled block reason and message must not reach logs: {logs}"
         );
     }
 

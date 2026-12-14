@@ -220,6 +220,37 @@ pub(crate) struct PromptBlock {
     pub(crate) message: String,
 }
 
+impl PromptBlock {
+    /// Bounded classification of `blockReason` for structured logs.
+    ///
+    /// The parser accepts any string, so the raw value is provider-controlled
+    /// and response-sized; logs carry this classification, while the
+    /// client-facing error text keeps the provider's exact reason.
+    pub(crate) fn classified_reason(&self) -> &'static str {
+        classify_block_reason(&self.reason)
+    }
+}
+
+/// Map a provider `blockReason` to a bounded classification for logs.
+///
+/// Known Gemini block reasons pass through; anything else collapses to
+/// `other` so a response-sized provider string never reaches a log field.
+fn classify_block_reason(reason: &str) -> &'static str {
+    match reason {
+        "SAFETY" => "SAFETY",
+        "RECITATION" => "RECITATION",
+        "BLOCKLIST" => "BLOCKLIST",
+        "PROHIBITED_CONTENT" => "PROHIBITED_CONTENT",
+        "IMAGE_SAFETY" => "IMAGE_SAFETY",
+        "IMAGE_PROHIBITED_CONTENT" => "IMAGE_PROHIBITED_CONTENT",
+        "LANGUAGE" => "LANGUAGE",
+        "SEXUALLY_EXPLICIT" => "SEXUALLY_EXPLICIT",
+        "SPII" => "SPII",
+        "OTHER" => "OTHER",
+        _ => "other",
+    }
+}
+
 /// Detect a `promptFeedback` prompt block, the only documented body that
 /// carries a `blockReason` and no candidates.
 fn prompt_block(obj: Option<&Map<String, Value>>) -> Option<PromptBlock> {
@@ -1890,6 +1921,28 @@ mod tests {
                 assert_eq!(block.message, "prompt violates policy");
             },
             TransformResponseError::Untranslatable(msg) => panic!("expected PromptBlocked, got: {msg}"),
+        }
+    }
+
+    #[test]
+    fn prompt_block_reason_classification_is_bounded() {
+        let oversized = "X".repeat(64 * 1024);
+        for (raw, classified) in [
+            ("SAFETY", "SAFETY"),
+            ("OTHER", "OTHER"),
+            ("not-a-documented-reason", "other"),
+            (oversized.as_str(), "other"),
+            ("", "other"),
+        ] {
+            let body = format!(r#"{{"promptFeedback":{{"blockReason":"{raw}"}}}}"#);
+            match transform_response(body.as_bytes(), "gemini-2.0-flash").unwrap_err() {
+                TransformResponseError::PromptBlocked(block) => {
+                    assert_eq!(block.classified_reason(), classified, "raw: `{raw}`");
+                },
+                TransformResponseError::Untranslatable(msg) => {
+                    panic!("expected PromptBlocked, got: {msg}")
+                },
+            }
         }
     }
 
