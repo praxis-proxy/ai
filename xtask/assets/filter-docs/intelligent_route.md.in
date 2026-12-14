@@ -643,10 +643,12 @@ what the gateway accepted and is actually serving.
 
 Candidates may carry a credential reference with `strategy` (`bearer_token` or
 `apikey`) and `secretRef` (`namespace`, `name`, and `key`). The overlay carries
-references, never credential values. `intelligent_route` publishes the selected
-reference as in-process metadata; [credential injection] resolves and applies it
-later. Newly selected credentials must already be available through the configured
-resolver and mounts.
+references, never credential values. `intelligent_route` publishes a route
+decision naming the selected cluster, the candidate and the credential it needs.
+A [policy] filter after it maps that reference to a declared secret and sets the
+provider's key. Newly selected credentials must already be in the policy's
+mapping and mounts. The reference is also copied to in-process metadata for the
+deprecated [credential injection] filter.
 
 A trusted versioned overlay can also supply an inference provider profile:
 `api_format`, `path`, and `target_model`. Profiles require a stable ID and all
@@ -753,6 +755,7 @@ additional configuration and compatibility cases.
 [multi-candidate fixture]: ../../../tests/fixtures/overlay-contract/v1/valid-multi-candidate.json
 [contract fixture manifest]: ../../../tests/fixtures/overlay-contract/v1/manifest.json
 [credential injection]: ../providers/credential_inject.md
+[policy]: https://github.com/praxis-proxy/policy/blob/main/docs/content/guides/provider-credentials.md
 [Anthropic request converter]: ../apis/openai_chat_completions_to_anthropic.md
 [provider routing]: provider_route.md
 [inference example]: ../../../examples/configs/intelligent-route-inference.yaml

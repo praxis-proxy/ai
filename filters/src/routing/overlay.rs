@@ -284,7 +284,8 @@ pub(crate) struct OverlayCandidate {
 
     /// Credential reference projected by the operator.
     ///
-    /// Carried as bounded in-process metadata for `credential_inject`.
+    /// Published in the route decision, and copied to the legacy metadata
+    /// `credential_inject` reads.
     #[serde(default)]
     credential: Option<OverlayCredential>,
 

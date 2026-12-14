@@ -6,10 +6,11 @@
 //! This is intentionally not a second `intelligent_route`: it does not discover,
 //! score, rank, fail over, or maintain sessions. It validates the exact
 //! edge-selected candidate against provider-owned model/path policy, selects a
-//! preconfigured local backend cluster, and emits an optional local credential
-//! reference for `credential_inject`. Edge peer headers are AI-owned,
-//! non-reserved fields that reach this filter only after provider mTLS and
-//! `peer_identity_trust`; this filter removes them before the backend hop.
+//! preconfigured local backend cluster, and publishes a route decision naming
+//! the local credential that cluster needs, for a later `policy` filter. Edge
+//! peer headers are AI-owned, non-reserved fields that reach this filter only
+//! after provider mTLS and `peer_identity_trust`; this filter removes them
+//! before the backend hop.
 
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
@@ -96,7 +97,7 @@ fn default_model_header() -> String {
 struct ProviderRoute {
     /// Backend cluster name.
     cluster: Arc<str>,
-    /// Optional credential reference for `credential_inject`.
+    /// Credential reference for the legacy metadata `credential_inject` reads.
     credential: Option<CandidateCredential>,
     /// The decision published when this route matches.
     decision: RouteDecision,
