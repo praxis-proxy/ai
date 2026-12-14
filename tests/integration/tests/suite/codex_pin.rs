@@ -139,3 +139,68 @@ fn codex_http_lane_runs_the_prebuilt_suite_binary() {
         "the codex-http job must invoke cargo exactly once, for the build outside the namespace"
     );
 }
+
+/// The live web-search steps must propagate the candidate marker to the test.
+///
+/// Both search steps run on a candidate dispatch when `codex_search_only` is
+/// set, and `codex_web_search.sh` re-executes the suite binary through `sudo`,
+/// which resets the environment. The candidate marker only reaches
+/// `CodexLiveConfig::candidate` when the workflow step exports it AND the
+/// script's `--preserve-env` list carries it. Without both, a candidate
+/// search-only dispatch parses `candidate: false`, so
+/// `allows_web_search_xfail` would grade the qwen3-8B citation fallback as a
+/// valid qualification instead of enforcing the exact-citation assertion the
+/// candidate lane promises.
+#[test]
+fn candidate_flag_reaches_the_live_search_steps() {
+    let path = repo_root().join(".github/workflows/vllm-integration.yaml");
+    let yaml = std::fs::read_to_string(&path).expect("workflow should be readable");
+    let job = workflow_job(&yaml, "vllm-gpu-codex-acceptance");
+    for step_name in [
+        "Run Codex live web search (native)",
+        "Run Codex live web search (translated)",
+    ] {
+        let step = workflow_step(&job, step_name);
+        assert!(
+            step.contains("PRAXIS_TEST_CODEX_CANDIDATE: ${{ env.CODEX_CANDIDATE }}"),
+            "the `{step_name}` step must export PRAXIS_TEST_CODEX_CANDIDATE so a candidate \
+             dispatch keeps the full exact-citation assertion"
+        );
+    }
+    let script = std::fs::read_to_string(repo_root().join(".github/scripts/codex_web_search.sh"))
+        .expect("codex_web_search.sh should be readable");
+    let preserved = script
+        .lines()
+        .find_map(|line| line.trim_start().strip_prefix("sudo --preserve-env="))
+        .map(|rest| {
+            rest.trim_end()
+                .strip_suffix('\\')
+                .unwrap_or_else(|| rest.trim_end())
+                .trim()
+        })
+        .unwrap_or_else(|| panic!("codex_web_search.sh must run the suite binary through `sudo --preserve-env=...`"));
+    assert!(
+        preserved
+            .split(',')
+            .map(str::trim)
+            .any(|entry| entry == "PRAXIS_TEST_CODEX_CANDIDATE"),
+        "codex_web_search.sh's `sudo --preserve-env` list must carry PRAXIS_TEST_CODEX_CANDIDATE across \
+         the sudo boundary; preserved entries: {preserved:?}"
+    );
+}
+
+/// The text of the step named `name` in a workflow job, from its `- name:` line
+/// up to the job's next step.
+fn workflow_step(job: &str, name: &str) -> String {
+    let header = format!("- name: {name}");
+    let mut lines = job.lines().skip_while(|line| line.trim() != header);
+    let first = lines
+        .next()
+        .unwrap_or_else(|| panic!("job should have a step named {name:?}"));
+    let step_indent = first.len() - first.trim_start().len();
+    let body = lines.take_while(|line| {
+        let indent = line.len() - line.trim_start().len();
+        line.trim().is_empty() || indent > step_indent
+    });
+    std::iter::once(first).chain(body).collect::<Vec<_>>().join("\n")
+}

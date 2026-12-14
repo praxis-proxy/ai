@@ -410,14 +410,23 @@ def _write_full_flow_config(
         # deterministic mock while the shared inference backend keeps serving real
         # model turns, so the mock records summarizer callouts alone. The 3001
         # cluster was already rewritten to ``resolved_backend`` by the loader.
-        compact_anchor = (
-            f'inference_url: "http://{resolved_backend}/v1/chat/completions"'
-        )
+        compact_anchor = "        cluster: chat-completions-backend\n        # Summarizer"
         assert config.count(compact_anchor) == 1, config
         config = config.replace(
             compact_anchor,
-            f'inference_url: "http://127.0.0.1:{compact_inference_port}'
-            '/v1/chat/completions"',
+            "        cluster: compact-mock\n"
+            "        path: /summary\n"
+            "        outbound_chain:\n"
+            "          name: compact-outbound\n"
+            "          filters:\n"
+            "            - filter: headers\n"
+            "              request_set: [{name: x-summarizer, value: compact}]\n"
+            "        # Summarizer",
+        )
+        config = config.replace(
+            "\nclusters:\n",
+            f'\nclusters:\n  - name: compact-mock\n    endpoints: ["127.0.0.1:{compact_inference_port}"]\n',
+            1,
         )
     if compact_default_model is not None:
         # The summarizer callout body's model defaults to the compact filter's
@@ -1195,8 +1204,13 @@ class CompactionHandler(BaseHTTPRequestHandler):
 
     requests: ClassVar[list[dict]] = []
 
+    transports: ClassVar[list[tuple[str, str | None, str | None]]] = []
+
     def do_POST(self):
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        type(self).transports.append(
+            (self.path, self.headers.get("x-summarizer"), self.headers.get("Authorization"))
+        )
         type(self).requests.append(json.loads(body))
         payload = json.dumps(
             {
@@ -2749,6 +2763,162 @@ def compact_client(compact_proxy):
     return _make_openai_client(
         compact_proxy, default_headers=TRUSTED_OWNER_HEADERS
     )
+
+
+@pytest.fixture()
+def interrupted_web_search_client(tmp_path, request, monkeypatch):
+    """Run the hosted-search example against isolated Chat and search servers."""
+    class Backend(ChatCaptureHandler):
+        captured_bodies = []
+        raw_stream = None
+        finite_choices = None
+
+        def do_POST(self):
+            if self.captured_bodies:
+                _set_search_completion(type(self), None, "stop")
+            super().do_POST()
+
+    class Search(BaseHTTPRequestHandler):
+        calls = []
+
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            self.calls.append(self.path)
+            payload = b'{"web":{"results":[{"title":"Local result","url":"https://example.com/","description":"fixture-answer"}]}}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    servers = []
+    for handler in (Backend, Search):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        request.addfinalizer(server.server_close)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        request.addfinalizer(server.shutdown)
+        servers.append(server)
+    port = _free_port()
+    config = Path("examples/configs/openai/responses/web-search-chat-completions.yaml").read_text()
+    config = config.replace("127.0.0.1:8080", f"127.0.0.1:{port}")
+    config = config.replace("127.0.0.1:3001", f"127.0.0.1:{servers[0].server_port}")
+    config = config.replace("provider: brave", "provider: brave\n" +
+                            f'                base_url: "http://127.0.0.1:{servers[1].server_port}"')
+    monkeypatch.setenv("WEB_SEARCH_API_KEY", "local-fixture")
+    config_path = _persist_config(config)
+    request.addfinalizer(lambda: os.unlink(config_path))
+    log_path = tmp_path / "praxis.log"
+    with log_path.open("w") as log_file:
+        proc = subprocess.Popen([_find_binary(), "-c", config_path],
+                                stdout=log_file, stderr=subprocess.STDOUT)
+        try:
+            _wait_for_proxy(port, proc, str(log_path))
+            with _make_openai_client(port, timeout=15) as client:
+                yield client, Backend, Search.calls
+        finally:
+            proc.send_signal(signal.SIGINT)
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+
+
+def _set_search_completion(backend, arguments, finish_reason):
+    message = {"role": "assistant", "content": "fixture-answer"}
+    if arguments is not None:
+        message = {"role": "assistant", "content": None, "tool_calls": [{
+            "id": "call_search", "type": "function",
+            "function": {"name": "web_search", "arguments": arguments},
+        }]}
+    backend.finite_choices = [{"index": 0, "message": message, "finish_reason": finish_reason}]
+    deltas = [message]
+    if arguments is not None:
+        # Classify from name-only fragments, then retain that classification
+        # while consuming argument-only fragments (including empty arguments).
+        deltas = [{"tool_calls": [{"index": 0, "id": "call_search", "type": "function",
+                                   "function": {"name": "web_"}}]},
+                  {"tool_calls": [{"index": 0, "function": {"name": "search"}}]}]
+        midpoint = len(arguments) // 2
+        deltas.extend({"tool_calls": [{"index": 0, "function": {"arguments": part}}]}
+                      for part in (arguments[:midpoint], arguments[midpoint:]))
+    frames = [{"id": "chatcmpl_search", "object": "chat.completion.chunk", "model": VLLM_MODEL,
+               "choices": [{"index": 0, "delta": part, "finish_reason": reason}]}
+              for part, reason in [*((delta, None) for delta in deltas), ({}, finish_reason)]]
+    backend.raw_stream = ("".join("data: " + json.dumps(frame) + "\n\n" for frame in frames)
+                          + "data: [DONE]\n\n").encode()
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["finite", "streaming"])
+@pytest.mark.parametrize("finish_reason,reason", [("length", "max_output_tokens"),
+                                                 ("content_filter", "content_filter")])
+@pytest.mark.parametrize("arguments", ['{"queries":["par', "", '{"queries":["complete"]}'],
+                         ids=["truncated", "empty", "complete-json"])
+def test_interrupted_web_search_preserves_incomplete(
+    interrupted_web_search_client, stream, finish_reason, reason, arguments,
+):
+    client, backend, searches = interrupted_web_search_client
+    _set_search_completion(backend, arguments, finish_reason)
+    response = client.responses.create(model=VLLM_MODEL, input="Search", store=False,
+                                       stream=stream, tools=[{"type": "web_search"}],
+                                       max_output_tokens=16)
+    if stream:
+        events = _collect_stream(response)
+        terminals = [event for event in events if event.type in TERMINAL_RESPONSE_EVENTS]
+        assert [event.type for event in terminals] == ["response.incomplete"]
+        response = terminals[0].response
+        done = [event.item.model_dump(exclude_none=True) for event in events
+                if event.type == "response.output_item.done"]
+        assert done == [item.model_dump(exclude_none=True) for item in response.output]
+        assert [event.output_index for event in events if event.type == "response.output_item.done"] == [0]
+        assert not any(event.type.startswith("response.web_search_call.") for event in events), (
+            "an interrupted argument string must not claim search execution progress"
+        )
+    assert response.status == "incomplete"
+    assert response.incomplete_details.reason == reason
+    item, = response.output
+    assert item.type == "web_search_call"
+    assert item.status == "failed"
+    assert item.model_dump(exclude_none=True).get("action") is None
+    assert searches == [], "an interrupted call must never reach the search provider"
+    assert len(backend.captured_bodies) == 1, "an interrupted response must not resume inference"
+    assert backend.captured_bodies[0]["max_completion_tokens"] == 16
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["finite", "streaming"])
+def test_completed_web_search_still_executes(interrupted_web_search_client, stream):
+    client, backend, searches = interrupted_web_search_client
+    _set_search_completion(backend, '{"queries":["complete"]}', "tool_calls")
+    response = client.responses.create(model=VLLM_MODEL, input="Search", store=False,
+                                       stream=stream, tools=[{"type": "web_search"}])
+    if stream:
+        events = _collect_stream(response)
+        assert events[-1].type == "response.completed"
+        response = events[-1].response
+    assert response.status == "completed"
+    assert response.output_text == "fixture-answer"
+    assert len(searches) == 1
+    assert len(backend.captured_bodies) == 2
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["finite", "streaming"])
+def test_malformed_completed_web_search_still_fails(interrupted_web_search_client, stream):
+    client, backend, searches = interrupted_web_search_client
+    _set_search_completion(backend, '{"queries":["par', "tool_calls")
+    options = dict(model=VLLM_MODEL, input="Search", store=False,
+                   stream=stream, tools=[{"type": "web_search"}])
+    if stream:
+        events = _collect_stream(client.responses.create(**options))
+        assert events[-1].type == "response.failed"
+        assert events[-1].response.error.code == "server_error"
+    else:
+        with pytest.raises(APIStatusError) as error:
+            client.responses.create(**options)
+        assert error.value.status_code == 500
+    assert searches == []
+    assert len(backend.captured_bodies) == 1
 
 
 @pytest.fixture(scope="session")
@@ -6050,6 +6220,7 @@ class TestResponsesCompactionVLLM:
         assert len(CompactionHandler.requests) == before + 1, (
             "a valid explicit compact must make exactly one summarization callout"
         )
+        assert CompactionHandler.transports[-1] == ("/summary", "compact", None)
         conversation = CompactionHandler.requests[-1]["messages"][1]["content"]
         assert safe_summary in conversation, "the reasoning summary must reach the summarizer"
         assert raw_reasoning not in conversation, (
@@ -11400,9 +11571,6 @@ def streaming_mcp_failure_client(
         backend_endpoint=backend_endpoint,
         mcp_endpoint=f"http://127.0.0.1:{dead_mcp_port}/mcp",
         nemo_port=nemo_guardrails_server,
-        # The broker reports a failed backend discovery as an empty tool list;
-        # this test covers the connector's own listing-failure lifecycle.
-        url_connector=True,
     )
     binary = _find_binary()
 
@@ -11448,14 +11616,8 @@ class TestStreamingMcpDiscoveryFailureVLLM:
     stream -- and, when ``store`` is effective, the failed resource must be
     retrievable via the SDK.
 
-    The failure is triggered through the operator-configured connector when
-    its URL points at a dead loopback port. The agentic config enables
-    ``insecure_options.allow_private_upstreams``, so the loopback MCP callout
-    passes SSRF validation and the refused connection is classified as a
-    genuine *runtime* discovery failure (-> 200 SSE lifecycle) rather than a
-    local SSRF policy rejection (-> HTTP error). Discovery failures
-    short-circuit in the request phase, so vLLM is never contacted -- this
-    test validates the proxy + SDK streaming contract, not model inference.
+    The configured broker discovers tools from a dead loopback endpoint.
+    The broker returns a JSON-RPC error to the connector before inference.
 
     Complements the Rust integration suite, which asserts the raw SSE bytes:
     here we prove the official OpenAI Python SDK parses those frames into a
@@ -11500,6 +11662,7 @@ class TestStreamingMcpDiscoveryFailureVLLM:
         assert event_types[0] == "response.created", event_types
         assert event_types[-1] == "response.failed", event_types
         assert "response.mcp_list_tools.failed" in event_types, event_types
+        assert "response.mcp_list_tools.completed" not in event_types, event_types
 
         # The terminal response carries the failure, not a partial success.
         assert failed_response is not None, event_types
@@ -13191,6 +13354,8 @@ class _FilesApiStubHandler(BaseHTTPRequestHandler):
     """
 
     callout_headers: ClassVar[list[dict[str, str | None]]] = []
+    content_type: ClassVar[str] = "application/pdf"
+    metadata: ClassVar[bytes] = _FILE_RESOLVE_METADATA
 
     def do_GET(self):
         identity = {
@@ -13208,9 +13373,9 @@ class _FilesApiStubHandler(BaseHTTPRequestHandler):
             self.end_headers()
             return
         if self.path == f"/v1/files/{_FILE_RESOLVE_ID}/content":
-            body, ctype = _FILE_RESOLVE_CONTENT, "application/pdf"
+            body, ctype = _FILE_RESOLVE_CONTENT, type(self).content_type
         elif self.path == f"/v1/files/{_FILE_RESOLVE_ID}":
-            body, ctype = _FILE_RESOLVE_METADATA, "application/json"
+            body, ctype = type(self).metadata, "application/json"
         else:
             self.send_response(404)
             self.end_headers()
@@ -13236,6 +13401,7 @@ class _FileUrlStubHandler(BaseHTTPRequestHandler):
     """
 
     requests: ClassVar[int] = 0
+    content_type: ClassVar[str] = "application/pdf"
 
     def do_GET(self):
         type(self).requests += 1
@@ -13264,7 +13430,7 @@ class _FileUrlStubHandler(BaseHTTPRequestHandler):
             self.end_headers()
             return
         self.send_response(200)
-        self.send_header("Content-Type", "application/pdf")
+        self.send_header("Content-Type", type(self).content_type)
         self.send_header("Content-Length", str(len(_FILE_RESOLVE_CONTENT)))
         self.end_headers()
         self.wfile.write(_FILE_RESOLVE_CONTENT)
@@ -13340,6 +13506,12 @@ def file_resolve_stub_env(tmp_path_factory, request, mcp_server):
         file_url_origin=f"http://127.0.0.1:{file_url_port}",
         mcp_endpoint=f"http://127.0.0.1:{mcp_server}/mcp",
     )
+    if getattr(request, "param", "continue") == "reject":
+        config_file = Path(config_path)
+        config = config_file.read_text()
+        marker = "      - filter: openai_doc_extract\n        allow_pre_security_callout: true\n        on_unsupported: continue"
+        assert config.count(marker) == 1
+        config_file.write_text(config.replace(marker, marker.removesuffix("continue") + "reject"))
     started = False
     proc = subprocess.Popen(
         [_find_binary(), "-c", config_path],
@@ -13383,6 +13555,58 @@ def file_resolve_stub_env(tmp_path_factory, request, mcp_server):
 
 class TestFileResolveOutboundChain:
     """SDK coverage for the openai_file_resolve outbound-chain callout."""
+
+    @pytest.mark.parametrize("file_resolve_stub_env", ["continue", "reject"], indirect=True)
+    @pytest.mark.parametrize("filename", [{}, {"filename": None}, {"filename": "custom.txt"}])
+    @pytest.mark.parametrize("reference", ["file_id", "file_url"])
+    def test_function_output_file_filename_fallback(
+        self, file_resolve_stub_env, monkeypatch, filename, reference
+    ):
+        """#2167: a nullable function-result filename must use the resolved name."""
+        client, files_stub, backend, file_url = file_resolve_stub_env
+        metadata = json.loads(_FILE_RESOLVE_METADATA)
+        metadata["filename"] = "notes.txt"
+        monkeypatch.setattr(files_stub, "metadata", json.dumps(metadata).encode())
+        monkeypatch.setattr(files_stub, "content_type", "text/plain")
+        monkeypatch.setattr(_FileUrlStubHandler, "content_type", "text/plain")
+
+        response = client.responses.create(
+            model="gpt-4.1",
+            input=[
+                {
+                    "type": "function_call", "call_id": "call_file",
+                    "name": "retrieve", "arguments": "{}",
+                },
+                {
+                    "type": "function_call_output", "call_id": "call_file",
+                    "output": [{
+                        "type": "input_file",
+                        reference: _FILE_RESOLVE_ID if reference == "file_id" else file_url,
+                        "prompt_cache_breakpoint": {"mode": "explicit", "ttl": "30m"},
+                        **filename,
+                    }],
+                },
+            ],
+            store=False,
+        )
+
+        assert response.status == "completed"
+        assert len(backend.captured) == 1, backend.captured
+        output = backend.captured[0]["input"][1]["output"]
+        source = filename.get("filename") or (
+            "notes.txt" if reference == "file_id" else "document.txt"
+        )
+        assert output == [{
+            "type": "input_text",
+            "text": f"[Source: {source}]\n{_FILE_RESOLVE_CONTENT.decode()}",
+            "prompt_cache_breakpoint": {"mode": "explicit", "ttl": "30m"},
+        }], "missing and null filenames must both extract the resolved text"
+        assert len(files_stub.callout_headers) == (2 if reference == "file_id" else 0), (
+            "only file IDs must fetch metadata and content through the Files API"
+        )
+        assert _FileUrlStubHandler.requests == (1 if reference == "file_url" else 0), (
+            "only file URLs must use the credential-free download path"
+        )
 
     def test_file_id_resolved_via_outbound_chain_not_file_url(
         self, file_resolve_stub_env

@@ -325,7 +325,7 @@ def _full_flow_config(proxy_port, model_port, gateway_url, nemo_port, db_path):
         cfg = cfg.replace(old, new)
 
     replace_exact('127.0.0.1:8080', f'127.0.0.1:{proxy_port}')
-    replace_exact('127.0.0.1:3001', f'127.0.0.1:{model_port}', expected=6)
+    replace_exact('127.0.0.1:3001', f'127.0.0.1:{model_port}', expected=5)
     # The broker reaches the gateway through the trusted-mcp cluster and keeps
     # the /mcp path, so only the cluster endpoint changes.
     gateway = urlparse(gateway_url)

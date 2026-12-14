@@ -109,6 +109,15 @@ pub enum HttpServerAction {
         /// Delay after each non-final event; zero keeps the fast fixture path.
         inter_event_delay: Duration,
     },
+    /// Respond with a chunked transfer-encoded SSE body that ends early.
+    ///
+    /// Every listed event is written, then the connection closes without the
+    /// terminating chunk. Models an upstream that drops mid-stream, so the
+    /// client observes a truncated body instead of a completed one.
+    TruncatedSse {
+        /// Pre-rendered SSE event payload lines, each terminated with `\n\n`.
+        events: Vec<String>,
+    },
 }
 
 /// RAII guard for a scripted HTTP backend.
@@ -170,8 +179,9 @@ pub async fn start_scripted_http_backend(
 /// sequential request.
 ///
 /// Each [`HttpServerAction`] is one response turn. The backend advances to
-/// the next action after the previous one has been delivered. `Json` and
-/// `StreamSse` actions both consume exactly one request.
+/// the next action after the previous one has been delivered. Every
+/// [`HttpServerAction`] variant (`Json`, `StreamSse`, `TruncatedSse`) consumes
+/// exactly one request.
 ///
 /// # Panics
 ///
@@ -490,14 +500,17 @@ async fn execute_turn_action(stream: &mut Stream, action: &HttpServerAction) -> 
             events,
             inter_event_delay,
         } => write_sse_response(stream, events, *inter_event_delay).await,
+        HttpServerAction::TruncatedSse { events } => write_truncated_sse_response(stream, events).await,
         HttpServerAction::Json { status, body } => write_json_response(stream, *status, body).await,
     }
 }
 
+/// HTTP response head shared by complete and truncated chunked SSE responses.
+const SSE_RESPONSE_HEAD: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n";
+
 /// Write a chunked transfer-encoded SSE response.
 async fn write_sse_response(stream: &mut Stream, events: &[String], inter_event_delay: Duration) -> bool {
-    let head = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n";
-    if stream.write_all(head).await.is_err() {
+    if stream.write_all(SSE_RESPONSE_HEAD).await.is_err() {
         return false;
     }
     for (index, event) in events.iter().enumerate() {
@@ -511,6 +524,23 @@ async fn write_sse_response(stream: &mut Stream, events: &[String], inter_event_
     // Terminating chunk
     if stream.write_all(b"0\r\n\r\n").await.is_err() {
         return false;
+    }
+    stream.flush().await.is_ok()
+}
+
+/// Write a chunked SSE response that stops before the terminating chunk.
+///
+/// The connection closes when the caller drops the stream, so the client sees
+/// a chunked body cut off mid-transfer exactly as it would when an upstream
+/// dies after a non-terminal event.
+async fn write_truncated_sse_response(stream: &mut Stream, events: &[String]) -> bool {
+    if stream.write_all(SSE_RESPONSE_HEAD).await.is_err() {
+        return false;
+    }
+    for event in events {
+        if !write_sse_chunk(stream, event).await {
+            return false;
+        }
     }
     stream.flush().await.is_ok()
 }
@@ -1058,6 +1088,38 @@ mod tests {
         assert!(
             parse_request_line("POST /v1/responses HTTP/1.1 extra").is_none(),
             "request line with trailing fields should be rejected"
+        );
+    }
+
+    /// End a chunked SSE body without the terminating chunk.
+    #[tokio::test]
+    async fn scripted_http_backend_truncates_sse_stream() {
+        let mut backend = start_scripted_http_backend(
+            "POST",
+            "/v1/responses",
+            vec![HttpServerAction::TruncatedSse {
+                events: vec!["event: response.created\ndata: {}\n".to_owned()],
+            }],
+        )
+        .await;
+
+        let response = send_request(&backend, "POST", "/v1/responses", "{}").await;
+
+        assert!(
+            response.contains("Transfer-Encoding: chunked"),
+            "truncated stream should still advertise chunked encoding: {response}"
+        );
+        assert!(
+            response.contains("event: response.created"),
+            "listed events should reach the client before truncation: {response}"
+        );
+        assert!(
+            !response.ends_with("0\r\n\r\n"),
+            "truncated stream must omit the terminating chunk: {response}"
+        );
+        assert!(
+            matches!(next_event(&mut backend).await, HttpBackendEvent::Request(_)),
+            "truncated stream should emit a captured request"
         );
     }
 

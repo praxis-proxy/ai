@@ -11,6 +11,8 @@ Normalizes Anthropic Messages protocol headers for native backends.
 
 A request that uses the MCP connector, as published by `anthropic_messages_request`, is rejected with an Anthropic `invalid_request_error` when the selected cluster declares an `application_provider` other than `anthropic`. Place this filter after `load_balancer` for the check to see the selected cluster; an untagged cluster, or a placement before selection, forwards the request unchanged.
 
+A request for Anthropic's server-side classifier review — a `safeguards` body field, as published by `anthropic_messages_request`, or a `dangerous-tool-use-*` `anthropic-beta` value — is rejected on the same condition, with a message that names both and carries a `capability_rejected: beta_header:` token so Claude Code retries without the pair. This filter reads no body: without `anthropic_messages_request` earlier in the chain, only the beta value is detected. Inside an `iterative_request_router` step without its own `anthropic-beta` header, the caller's original value counts, because this filter restores it.
+
 ## Configuration
 
 | Field | Type | Required | Description |

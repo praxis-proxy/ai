@@ -350,6 +350,56 @@ struct SendTransition {
     active_state: Option<ExpectedResponse>,
 }
 
+/// A validated request waiting for capacity in the outbound channel.
+///
+/// This owns the sender, so waiting for its permit does not borrow the
+/// exchange. A response-body session can therefore keep receiving processor
+/// output while outbound flow control delays this request.
+pub(crate) struct PreparedSend {
+    /// Outbound channel whose capacity this request awaits.
+    sender: mpsc::Sender<ProcessingRequest>,
+    /// Validated protocol message to send after reserving capacity.
+    message: ProcessingRequest,
+    /// State-machine transition to apply after sending the message.
+    transition: SendTransition,
+    /// Whether this request must carry the one-time protocol configuration.
+    include_config: bool,
+    /// Processing timeout to begin when the send is committed.
+    timeout: Option<Duration>,
+}
+
+/// A prepared request with an owned outbound-channel permit.
+pub(crate) struct ReservedSend {
+    /// Reserved outbound capacity for the prepared message.
+    permit: mpsc::OwnedPermit<ProcessingRequest>,
+    /// Validated protocol message to commit with the permit.
+    message: ProcessingRequest,
+    /// State-machine transition to apply after the message is committed.
+    transition: SendTransition,
+    /// Whether this request carries the one-time protocol configuration.
+    include_config: bool,
+    /// Processing timeout to begin when the message is committed.
+    timeout: Option<Duration>,
+}
+
+impl PreparedSend {
+    /// Wait for an outbound permit without borrowing the exchange.
+    pub(crate) async fn reserve(self) -> Result<ReservedSend, ExchangeError> {
+        let permit = self
+            .sender
+            .reserve_owned()
+            .await
+            .map_err(|_send_err| ExchangeError::SendFailed)?;
+        Ok(ReservedSend {
+            permit,
+            message: self.message,
+            transition: self.transition,
+            include_config: self.include_config,
+            timeout: self.timeout,
+        })
+    }
+}
+
 // -----------------------------------------------------------------------------
 // Bootstrap State
 // -----------------------------------------------------------------------------
@@ -604,9 +654,60 @@ impl ExtProcExchange {
 
         let timeout = transition.active_state.map(|_| self.message_timeout);
         let tx = self.request_tx.clone().ok_or(ExchangeError::SendFailed)?;
-        let permit = self.reserve_while_bootstrapping(&tx).await?;
+        let permit = self.reserve_while_bootstrapping(tx).await?;
 
-        let checked_deadline = timeout
+        self.commit_prepared_send(ReservedSend {
+            permit,
+            message: msg,
+            transition,
+            include_config,
+            timeout,
+        })
+    }
+
+    /// Validate and build a request for a response-body session that may need
+    /// to wait for outbound flow-control capacity.
+    ///
+    /// Response-body reporting starts only after the response-header exchange
+    /// has established the gRPC response stream. Keeping that prerequisite
+    /// explicit lets the returned future own only a channel sender, rather
+    /// than borrowing this exchange while it waits for a permit.
+    pub(crate) fn prepare_established_send(
+        &self,
+        request: processing_request::Request,
+    ) -> Result<PreparedSend, ExchangeError> {
+        if self.terminal {
+            return Err(ExchangeError::Closed);
+        }
+        if !matches!(&self.bootstrap, BootstrapState::Ready(_)) {
+            return Err(ExchangeError::OrderingViolation(
+                "response-body send requires an established gRPC response stream".to_owned(),
+            ));
+        }
+
+        let transition = self.compute_send_transition(&request)?;
+        let include_config = !self.first_sent;
+        let message = self.processing_request(request, None, include_config);
+        let sender = self.request_tx.clone().ok_or(ExchangeError::SendFailed)?;
+        let timeout = transition.active_state.map(|_| self.message_timeout);
+
+        Ok(PreparedSend {
+            sender,
+            message,
+            transition,
+            include_config,
+            timeout,
+        })
+    }
+
+    /// Atomically commit a previously reserved outbound request.
+    pub(crate) fn commit_prepared_send(&mut self, send: ReservedSend) -> Result<(), ExchangeError> {
+        if self.terminal {
+            return Err(ExchangeError::Closed);
+        }
+
+        let checked_deadline = send
+            .timeout
             .map(|dur| {
                 tokio::time::Instant::now()
                     .checked_add(dur)
@@ -614,13 +715,13 @@ impl ExtProcExchange {
             })
             .transpose()?;
 
-        permit.send(msg);
+        send.permit.send(send.message);
 
         // --- Atomic state commit (no await below) ---
-        if include_config {
+        if send.include_config {
             self.first_sent = true;
         }
-        self.apply_send_transition(&transition, checked_deadline);
+        self.apply_send_transition(&send.transition, checked_deadline);
         Ok(())
     }
 
@@ -674,6 +775,19 @@ impl ExtProcExchange {
         self.request_tx.take();
     }
 
+    /// Reserve the sole outbound slot for a deterministic backpressure test.
+    #[cfg(test)]
+    pub(crate) async fn reserve_outbound_capacity_for_test(
+        &self,
+    ) -> Result<mpsc::OwnedPermit<ProcessingRequest>, ExchangeError> {
+        self.request_tx
+            .clone()
+            .ok_or(ExchangeError::SendFailed)?
+            .reserve_owned()
+            .await
+            .map_err(|_send_err| ExchangeError::SendFailed)
+    }
+
     /// Consume remaining response stream messages to allow clean
     /// h2 stream closure. Prevents `RST_STREAM` on exchange drop
     /// when the server has trailing data.
@@ -713,17 +827,17 @@ impl ExtProcExchange {
     /// [`Pending`]: BootstrapState::Pending
     /// [`Ready`]: BootstrapState::Ready
     #[expect(clippy::too_many_lines, reason = "select! branches with state transitions")]
-    async fn reserve_while_bootstrapping<'a>(
+    async fn reserve_while_bootstrapping(
         &mut self,
-        tx: &'a mpsc::Sender<ProcessingRequest>,
-    ) -> Result<mpsc::Permit<'a, ProcessingRequest>, ExchangeError> {
+        tx: mpsc::Sender<ProcessingRequest>,
+    ) -> Result<mpsc::OwnedPermit<ProcessingRequest>, ExchangeError> {
         loop {
             match self.bootstrap {
                 BootstrapState::Pending(ref mut wrapper) => {
                     let future = wrapper.get_mut();
                     tokio::select! {
                         biased;
-                        permit = tx.reserve() => {
+                        permit = tx.clone().reserve_owned() => {
                             return permit.map_err(|_send_err| {
                                 self.request_tx.take();
                                 ExchangeError::SendFailed
@@ -745,7 +859,7 @@ impl ExtProcExchange {
                     }
                 },
                 BootstrapState::Ready(_) | BootstrapState::Closed => {
-                    return tx.reserve().await.map_err(|_send_err| {
+                    return tx.reserve_owned().await.map_err(|_send_err| {
                         self.request_tx.take();
                         ExchangeError::SendFailed
                     });

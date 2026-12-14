@@ -19,6 +19,9 @@ use super::measure_tools_json_bytes;
 /// cursors cannot loop forever.
 pub const MAX_PAGES: usize = 100;
 
+/// Result metadata key for the broker's failed discovery servers and reason labels.
+pub const DISCOVERY_FAILURES_META_KEY: &str = "io.github.praxis-proxy/discoveryFailures";
+
 /// One page of a `tools/list` result.
 #[derive(Debug, PartialEq)]
 pub struct McpToolPage<T> {

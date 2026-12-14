@@ -62,9 +62,11 @@ impl Upload {
         size_hint: Option<u64>,
     ) -> Result<Self, FileServiceError> {
         let started = Instant::now();
-        let deadline = deadline_after(started, service.upload_timeout)?;
+        let deadline = deadline_after(started, service.limits.upload_timeout)?;
         let reconciliation_deadline = deadline_after(started, service.max_upload_duration())?;
-        let ask = size_hint.unwrap_or(service.max_file_bytes).min(service.max_file_bytes);
+        let ask = size_hint
+            .unwrap_or(service.limits.max_file_bytes)
+            .min(service.limits.max_file_bytes);
         let pending = new_file(owner, filename, ask)?;
         let (reserved, writer) = reserve_and_open(service, &pending, deadline, reconciliation_deadline).await?;
         Ok(Self {
@@ -79,7 +81,7 @@ impl Upload {
             written: 0,
             deadline,
             reconciliation_deadline,
-            reconciliation_timeout: service.reconciliation_timeout,
+            reconciliation_timeout: service.limits.reconciliation_timeout,
         })
     }
 
@@ -238,7 +240,7 @@ async fn reserve_and_open(
         Err(error) => return Err(error),
     };
     if opened.is_err() {
-        let deadline = cleanup_deadline(reconciliation_deadline, service.reconciliation_timeout);
+        let deadline = cleanup_deadline(reconciliation_deadline, service.limits.reconciliation_timeout);
         let cleanup = service.catalog.fail_upload(&pending.owner, &pending.id);
         log_cleanup_result(&before_deadline(deadline, cleanup).await);
     }

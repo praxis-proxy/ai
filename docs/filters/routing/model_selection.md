@@ -11,7 +11,7 @@ Use on an incoming JSON inference chain, before API validation requiring a model
 
 Bypassed requests retain client-supplied routing-header values, including `X-Gateway-Model-Name` with the default configuration. On bypassed requests, either remove or overwrite the configured header in a separate step, or ensure the router's routes do not match it; otherwise clients can choose routes by supplying the header. Model-keyed quota has the same trust boundary: with `header: X-Model` and `key: model`, bypassed requests can choose and rotate their quota bucket. Scope the limiter to requests processed by selection using the same filter-level `conditions`. Requests outside those conditions consume no quota from that limiter. If bypassed operations still need quota, use a separate limiter for them, or keep the shared limiter and remove or overwrite the model header before the limiter runs. Per-rule `match:` supports header values, not method/path conditions. Excluding a header from routing alone does not protect quota identity.
 
-Respect mode preserves body bytes. The subsequent fail-closed model router owns catalog validation (unknown = 404). Auto mode allows an omitted model, removes any supplied model from selector input, and writes its selected model into both body and routing header. A configured selector is required for auto mode; absence returns 503. Its typed JSON input requires numbers representable by `serde_json::Value`. Respect mode borrows the model and leaves unrelated numeric values uninterpreted.
+Respect mode preserves body bytes. The subsequent fail-closed model router owns catalog validation (unknown = 404). Auto mode allows an omitted model, removes any supplied model from selector input, and writes its selected model into both body and routing header. A configured selector is required for auto mode; absence returns 503. Its typed JSON input requires numbers representable by `serde_json::Value`. Respect mode borrows the model and leaves unrelated numeric values uninterpreted. The experimental `complexity-policy` feature can supply that selector through `complexity_policy` configuration. It consumes typed classifier evidence, requires publication-bound `intelligent_route`, and inherits the configured request and buffer ceilings for its selected-upstream route check. The AI listener builder rejects branches before this filter, mutable request conditions on it (only method/path predicates are supported), and nested or repeated complexity selectors. This keeps final verification reachable after pre-read selection. Custom pipeline builders must call `praxis_ai::validate_complexity_policy_pipeline` before building the pipeline. See the complexity-policy example and architecture guide.
 
 Model identities must be strings of 1-256 ASCII bytes without control characters or surrounding whitespace. ASCII is required by downstream trusted-header readers. The validation contract is:
 
@@ -33,6 +33,22 @@ Unlike `model_to_header` (permissive field promotion) and `openai_responses_mode
 
 | Field | Type | Required | Description |
 |-------|------|---------|-------------|
+| `complexity_policy` | object | no | Complexity-only mapping over typed classifier evidence and the published routing overlay. Requires the experimental complexity-policy feature and `auto_route` mode. |
+| `complexity_policy.revision` | string | yes | Operator revision, changed with each policy update. |
+| `complexity_policy.overlay_file` | PathBuf | yes | Same trusted, versioned publication overlay consumed by `intelligent_route`. |
+| `complexity_policy.expected_overlay_scope` | ExpectedOverlayScope | yes | Required publication scope: `network`, `gateway`, `namespace` and `local_site` must all be present and match. |
+| `complexity_policy.allowed_sites` | string[] | yes | Explicit residency boundary; every candidate for a target must be inside it. |
+| `complexity_policy.classifier` | object | yes | Exact tuple used to qualify label and score semantics. |
+| `complexity_policy.classifier.classifier_id` | string | yes | Classifier implementation/mode identity. |
+| `complexity_policy.classifier.model_revision` | string | yes | Model artifact revision. |
+| `complexity_policy.classifier.tokenizer_revision` | string | yes | Tokenizer revision. |
+| `complexity_policy.classifier.taxonomy_revision` | string | yes | Label taxonomy revision. |
+| `complexity_policy.mappings` | object<`SIMPLE` \| `MEDIUM` \| `COMPLEX` \| `REASONING`, Mapping> | yes | Top-label to public-model mapping; supported keys are SIMPLE, MEDIUM, COMPLEX and REASONING. A subset is allowed; an unmapped top label follows `on_failure` rather than a lower-ranked mapping. |
+| `complexity_policy.mappings.model` | string | yes | Published public identity; never a URL, endpoint, or invented cluster. |
+| `complexity_policy.mappings.min_margin` | number | no | Minimum top-minus-second score for the pinned classifier tuple. Any configured value, including zero, requires two scores; omit for top-1 evidence. |
+| `complexity_policy.on_failure` | object<`missing_evidence` \| `abstained` \| `unsupported_input` \| `local_overload` \| `remote_overload` \| `local_deadline` \| `remote_deadline` \| `transport_unavailable` \| `application_unavailable` \| `classifier_rejected` \| `invalid_evidence` \| `revision_mismatch` \| `unknown_label` \| `unmapped_label` \| `missing_margin` \| `low_margin`, `fallback` \| `reject`> | no | Explicit degradation decisions. Missing entries reject with 503 (overload: 429). Each reason maps to `{action: fallback, model: ...}` or `{action: reject, status: ...}`. Local/remote overload must reject; all fallback models use the same publication/residency checks. |
+| `complexity_policy.on_failure.model` | string | one of | Published fallback model. |
+| `complexity_policy.on_failure.status` | integer | one of | Only 429 and 503 are supported by this degradation boundary. |
 | `mode` | `respect_client` \| `auto_route` | no | `respect_client` (default) or `auto_route`. Set on the inference filter chain. |
 | `header` | string | no | Trusted routing header. Defaults to `X-Gateway-Model-Name`. |
 

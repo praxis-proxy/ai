@@ -527,6 +527,11 @@ impl McpCallout {
         }
     }
 
+    /// Whether this callout uses a broker in the bound outbound chain.
+    pub(crate) fn is_broker(&self) -> bool {
+        self.chain_selects
+    }
+
     /// Whether private/loopback MCP destinations are permitted for this callout.
     pub(crate) fn allow_private(&self) -> bool {
         self.allow_private

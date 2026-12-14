@@ -850,6 +850,40 @@ fn body_limit_rejects_before_large_rebuilt_request_reenters_model() {
 }
 
 #[test]
+fn initial_body_limit_rejects_before_model_request() {
+    let fixture = fixture();
+    let model =
+        StatefulCapturingBackend::new(vec![(200, fixture["final_model_response"].to_string())]).start_with_shutdown();
+    let search = SearchStub::start(&fixture["search_response"]);
+    let proxy_port = free_port();
+    let proxy = start_proxy(&load_config_with_limits(
+        proxy_port,
+        model.port(),
+        search.port(),
+        None,
+        Some(1_024),
+    ));
+    let mut request = fixture["initial_request"].clone();
+    request["messages"][0]["content"] = Value::String("x".repeat(4_096));
+
+    let raw = http_send(proxy.addr(), &json_post("/v1/messages", &request.to_string()));
+
+    assert_eq!(parse_status(&raw), 413);
+    let body: Value = serde_json::from_str(&parse_body(&raw)).expect("rejection body must be JSON");
+    assert_eq!(body["error"]["type"], "invalid_request_error");
+    assert_eq!(
+        model.requests().len(),
+        0,
+        "oversized initial body must not reach the model"
+    );
+    assert_eq!(
+        search.request_count(),
+        0,
+        "oversized initial body must not trigger web search"
+    );
+}
+
+#[test]
 fn buffered_oversized_model_response_is_rejected_before_search() {
     // Regression: `response_body_mode()` advertises `Stream` so the filter composes
     // in a streaming-capable step, which drops the executor's per-filter response
