@@ -91,7 +91,8 @@ pub(crate) struct FileSearchFilterConfig {
     pub cluster: String,
 
     /// Base path for the vector-store API. Defaults to `/`.
-    /// Starts with a single slash and excludes query strings, fragments, backslashes, and parent-directory segments.
+    /// Starts with a single slash and excludes query strings, fragments,
+    /// backslashes, repeated slashes, and dot segments.
     #[serde(default = "default_path")]
     pub path: String,
 }
@@ -196,16 +197,19 @@ pub(crate) fn build_config_with_client(
 // Private helpers
 // -----------------------------------------------------------------------------
 
-/// Validate the configured prefix before joining it with the cluster's HTTP base path.
+/// Validate the configured prefix before appending the vector-store search route.
 fn validate_base_path(path: &str, cluster: &str) -> Result<(), FilterError> {
     if !path.starts_with('/')
-        || path.starts_with("//")
+        || path.contains("//")
         || path.contains(['?', '#', '\\'])
         || path.parse::<http::Uri>().is_err()
+        || path
+            .split('/')
+            .any(|segment| segment == "." || segment.eq_ignore_ascii_case("%2e"))
         || has_dot_dot_traversal(path)
     {
         return Err(format!(
-            "openai_file_search_dispatch: cluster '{cluster}': path must start with a single / and contain no query, fragment, backslash, or parent-directory segment"
+            "openai_file_search_dispatch: cluster '{cluster}': path must start with a single / and contain no query, fragment, backslash, repeated slash, or dot segment"
         )
         .into());
     }
