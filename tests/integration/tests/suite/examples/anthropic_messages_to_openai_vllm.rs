@@ -276,6 +276,60 @@ fn transform_vllm_rejects_images_before_text_only_backend() {
     drop(proxy);
 }
 
+/// No Chat Completions backend returns `safeguard_results`, so the translator
+/// refuses Claude Code's server-side classifier review with a 400 naming the
+/// field and beta value, whichever half of the pair the request carries.
+#[test]
+fn transform_vllm_rejects_server_side_classifier_review() {
+    let backend = start_chat_backend();
+    let proxy_port = free_port();
+    let config = transform_vllm_config(proxy_port, backend.port());
+    let proxy = start_proxy(&config);
+    let plain = json!({"model": "claude-opus-4-8", "max_tokens": 64, "messages": [{"role": "user", "content": "Hi"}]});
+    let mut with_field = plain.clone();
+    with_field["safeguards"] = json!({});
+    let beta_line = format!(
+        "{}\r\nanthropic-beta: dangerous-tool-use-2026-09-03",
+        gateway_auth_line()
+    );
+
+    for (case, request, headers) in [
+        ("pair", &with_field, beta_line.clone()),
+        ("field only", &with_field, gateway_auth_line()),
+        ("beta only", &plain, beta_line),
+    ] {
+        let raw = http_send(
+            proxy.addr(),
+            &json_post_with_header("/v1/messages", &request.to_string(), &headers),
+        );
+
+        assert_eq!(
+            parse_status(&raw),
+            400,
+            "{case}: the classifier review must be refused: {raw}"
+        );
+        let error: Value = serde_json::from_str(&parse_body(&raw)).expect("error should be JSON");
+        assert_eq!(error["type"], "error", "{case}");
+        assert_eq!(error["error"]["type"], "invalid_request_error", "{case}");
+        let message = error["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains("`safeguards`"),
+            "{case}: must name the field: {message}"
+        );
+        assert!(
+            message.contains("capability_rejected: beta_header:dangerous-tool-use-2026-09-03"),
+            "{case}: must name the beta value in the token Claude Code recognizes: {message}"
+        );
+    }
+
+    assert!(
+        backend.requests().iter().all(|request| request.method != "POST"),
+        "no classifier-review request may reach the Chat Completions backend"
+    );
+
+    drop(proxy);
+}
+
 #[test]
 fn transform_vllm_preserves_native_count_tokens_when_backend_supports_it() {
     let count_response = r#"{"input_tokens":4}"#;
