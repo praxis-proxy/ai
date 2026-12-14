@@ -92,6 +92,8 @@ pub use responses::{
 };
 #[cfg(feature = "store")]
 pub use responses::{RehydrateFilter, ResponseStoreFilter};
+#[cfg(feature = "openai-vector-stores")]
+pub use vector_stores::implementation_openapi_json as vector_stores_openapi_json;
 pub use vector_stores::routes::{
     VectorStoresOperation, VectorStoresOperationSpec, operation_specs as vector_stores_operation_specs,
 };

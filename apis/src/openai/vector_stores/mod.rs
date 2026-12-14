@@ -7,3 +7,8 @@ pub(crate) mod routes;
 
 #[cfg(feature = "openai-vector-stores")]
 pub(crate) mod contracts;
+#[cfg(feature = "openai-vector-stores")]
+mod openapi;
+
+#[cfg(feature = "openai-vector-stores")]
+pub use openapi::implementation_openapi_json;
