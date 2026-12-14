@@ -1105,10 +1105,10 @@ fn selected_profile_metadata(ctx: &mut praxis_filter::HttpFilterContext<'_>) {
 /// Publish the decision of a router that chose an Anthropic candidate.
 fn publish_decision(ctx: &mut praxis_filter::HttpFilterContext<'_>, strategy: Option<CredentialStrategy>) {
     let credential = match strategy {
-        Some(strategy) => CredentialRequirement::Required {
-            reference: CredentialReference::kubernetes_secret("anthropic-key", "tenant-a", "api-key").unwrap(),
+        Some(strategy) => CredentialRequirement::required(
+            CredentialReference::kubernetes_secret("anthropic-key", "tenant-a", "api-key").unwrap(),
             strategy,
-        },
+        ),
         None => CredentialRequirement::NotRequired,
     };
     let decision = RouteDecision::new("intelligent_route", "anthropic", "model/provider", credential).unwrap();

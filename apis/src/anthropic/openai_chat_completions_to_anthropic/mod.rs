@@ -540,6 +540,7 @@ fn selected_credential(ctx: &HttpFilterContext<'_>) -> Option<SelectedCredential
     let CredentialRequirement::Required {
         reference: CredentialReference::KubernetesSecret(reference),
         strategy,
+        ..
     } = ctx.route_decision().map(RouteDecision::credential)?
     else {
         return None;

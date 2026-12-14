@@ -401,7 +401,7 @@ pub(crate) fn credential_requirement(
                 "{owner}.credential.secretRef{field} is not a name Kubernetes accepts"
             ))
         })?;
-    Ok(CredentialRequirement::Required { reference, strategy })
+    Ok(CredentialRequirement::required(reference, strategy))
 }
 
 /// Validate the promoted model header name.

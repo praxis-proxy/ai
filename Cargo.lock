@@ -3901,7 +3901,7 @@ dependencies = [
 [[package]]
 name = "praxis-policy"
 version = "0.8.0"
-source = "git+https://github.com/araujof/praxis-policy?branch=feat%2Fcredential_injection#55a668ff5e5de33f8f892e344f33261155989914"
+source = "git+https://github.com/araujof/praxis-policy?branch=feat%2Fcredential_injection#2bcfc7bd3c10b62afe68e6ed9eac72a2ab1c9ba4"
 dependencies = [
  "praxis-policy-apl-cmf",
  "praxis-policy-apl-core",
@@ -3913,7 +3913,7 @@ dependencies = [
 [[package]]
 name = "praxis-policy-apl-cmf"
 version = "0.8.0"
-source = "git+https://github.com/araujof/praxis-policy?branch=feat%2Fcredential_injection#55a668ff5e5de33f8f892e344f33261155989914"
+source = "git+https://github.com/araujof/praxis-policy?branch=feat%2Fcredential_injection#2bcfc7bd3c10b62afe68e6ed9eac72a2ab1c9ba4"
 dependencies = [
  "chrono",
  "praxis-policy-apl-core",
@@ -3924,7 +3924,7 @@ dependencies = [
 [[package]]
 name = "praxis-policy-apl-core"
 version = "0.8.0"
-source = "git+https://github.com/araujof/praxis-policy?branch=feat%2Fcredential_injection#55a668ff5e5de33f8f892e344f33261155989914"
+source = "git+https://github.com/araujof/praxis-policy?branch=feat%2Fcredential_injection#2bcfc7bd3c10b62afe68e6ed9eac72a2ab1c9ba4"
 dependencies = [
  "async-trait",
  "futures",
@@ -3940,7 +3940,7 @@ dependencies = [
 [[package]]
 name = "praxis-policy-apl-runtime"
 version = "0.8.0"
-source = "git+https://github.com/araujof/praxis-policy?branch=feat%2Fcredential_injection#55a668ff5e5de33f8f892e344f33261155989914"
+source = "git+https://github.com/araujof/praxis-policy?branch=feat%2Fcredential_injection#2bcfc7bd3c10b62afe68e6ed9eac72a2ab1c9ba4"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3957,7 +3957,7 @@ dependencies = [
 [[package]]
 name = "praxis-policy-builtins"
 version = "0.8.0"
-source = "git+https://github.com/araujof/praxis-policy?branch=feat%2Fcredential_injection#55a668ff5e5de33f8f892e344f33261155989914"
+source = "git+https://github.com/araujof/praxis-policy?branch=feat%2Fcredential_injection#2bcfc7bd3c10b62afe68e6ed9eac72a2ab1c9ba4"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -3994,7 +3994,7 @@ dependencies = [
 [[package]]
 name = "praxis-policy-core"
 version = "0.8.0"
-source = "git+https://github.com/araujof/praxis-policy?branch=feat%2Fcredential_injection#55a668ff5e5de33f8f892e344f33261155989914"
+source = "git+https://github.com/araujof/praxis-policy?branch=feat%2Fcredential_injection#2bcfc7bd3c10b62afe68e6ed9eac72a2ab1c9ba4"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -4023,7 +4023,7 @@ dependencies = [
 [[package]]
 name = "praxis-policy-orchestration"
 version = "0.8.0"
-source = "git+https://github.com/araujof/praxis-policy?branch=feat%2Fcredential_injection#55a668ff5e5de33f8f892e344f33261155989914"
+source = "git+https://github.com/araujof/praxis-policy?branch=feat%2Fcredential_injection#2bcfc7bd3c10b62afe68e6ed9eac72a2ab1c9ba4"
 dependencies = [
  "futures",
  "tokio",
@@ -4032,7 +4032,7 @@ dependencies = [
 [[package]]
 name = "praxis-proxy"
 version = "0.8.0"
-source = "git+https://github.com/araujof/praxis?branch=feat%2Fcredential_injection#cf7a23e58f10522c6dea60a22134e661a5021850"
+source = "git+https://github.com/araujof/praxis?branch=feat%2Fcredential_injection#f0c7cd36718cbd32320e3815b89c12e37558f17a"
 dependencies = [
  "cargo_metadata",
  "clap",
@@ -4053,7 +4053,7 @@ dependencies = [
 [[package]]
 name = "praxis-proxy-core"
 version = "0.8.0"
-source = "git+https://github.com/araujof/praxis?branch=feat%2Fcredential_injection#cf7a23e58f10522c6dea60a22134e661a5021850"
+source = "git+https://github.com/araujof/praxis?branch=feat%2Fcredential_injection#f0c7cd36718cbd32320e3815b89c12e37558f17a"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4080,7 +4080,7 @@ dependencies = [
 [[package]]
 name = "praxis-proxy-filter"
 version = "0.8.0"
-source = "git+https://github.com/araujof/praxis?branch=feat%2Fcredential_injection#cf7a23e58f10522c6dea60a22134e661a5021850"
+source = "git+https://github.com/araujof/praxis?branch=feat%2Fcredential_injection#f0c7cd36718cbd32320e3815b89c12e37558f17a"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -4115,7 +4115,7 @@ dependencies = [
 [[package]]
 name = "praxis-proxy-protocol"
 version = "0.8.0"
-source = "git+https://github.com/araujof/praxis?branch=feat%2Fcredential_injection#cf7a23e58f10522c6dea60a22134e661a5021850"
+source = "git+https://github.com/araujof/praxis?branch=feat%2Fcredential_injection#f0c7cd36718cbd32320e3815b89c12e37558f17a"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -4146,7 +4146,7 @@ dependencies = [
 [[package]]
 name = "praxis-proxy-tls"
 version = "0.8.0"
-source = "git+https://github.com/araujof/praxis?branch=feat%2Fcredential_injection#cf7a23e58f10522c6dea60a22134e661a5021850"
+source = "git+https://github.com/araujof/praxis?branch=feat%2Fcredential_injection#f0c7cd36718cbd32320e3815b89c12e37558f17a"
 dependencies = [
  "arc-swap",
  "notify",

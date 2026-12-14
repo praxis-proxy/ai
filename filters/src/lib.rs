@@ -155,6 +155,7 @@ pub(crate) mod test_utils {
             CredentialRequirement::Required {
                 reference: CredentialReference::KubernetesSecret(secret),
                 strategy,
+                ..
             } => {
                 let strategy = match strategy {
                     CredentialStrategy::ApiKey => "apikey",
