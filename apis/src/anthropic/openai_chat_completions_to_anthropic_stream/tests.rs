@@ -39,7 +39,7 @@ async fn converts_anthropic_sse_incrementally_and_emits_openai_termination_and_u
     let split = EVENTS.find("event: content_block_delta").unwrap();
     let mut first = Some(Bytes::copy_from_slice(&EVENTS.as_bytes()[..split]));
     assert!(matches!(
-        filter.on_response_body(&mut ctx, &mut first, false).unwrap(),
+        filter.on_response_body(&mut ctx, &mut first, false).await.unwrap(),
         FilterAction::Continue
     ));
     let first_output = std::str::from_utf8(first.as_ref().unwrap()).unwrap();
@@ -51,7 +51,7 @@ async fn converts_anthropic_sse_incrementally_and_emits_openai_termination_and_u
     );
     let mut second = Some(Bytes::copy_from_slice(&EVENTS.as_bytes()[split..]));
     assert!(matches!(
-        filter.on_response_body(&mut ctx, &mut second, true).unwrap(),
+        filter.on_response_body(&mut ctx, &mut second, true).await.unwrap(),
         FilterAction::Continue
     ));
     let output = std::str::from_utf8(second.as_ref().unwrap()).unwrap();
@@ -80,7 +80,7 @@ async fn terminal_sse_usage_includes_cached_input() {
     );
     let mut body = Some(Bytes::from(events));
     assert!(matches!(
-        filter.on_response_body(&mut ctx, &mut body, true).unwrap(),
+        filter.on_response_body(&mut ctx, &mut body, true).await.unwrap(),
         FilterAction::Continue
     ));
     let output = std::str::from_utf8(body.as_ref().unwrap()).unwrap();
@@ -104,7 +104,7 @@ async fn maps_refusal_stop_reason_to_content_filter_finish_reason() {
     let events = EVENTS.replace("end_turn", "refusal");
     let mut body = Some(Bytes::from(events));
     assert!(matches!(
-        filter.on_response_body(&mut ctx, &mut body, true).unwrap(),
+        filter.on_response_body(&mut ctx, &mut body, true).await.unwrap(),
         FilterAction::Continue
     ));
     let output = std::str::from_utf8(body.as_ref().unwrap()).unwrap();
@@ -127,7 +127,7 @@ async fn maps_context_window_exhaustion_to_length_finish_reason() {
     let events = EVENTS.replace("end_turn", "model_context_window_exceeded");
     let mut body = Some(Bytes::from(events));
     assert!(matches!(
-        filter.on_response_body(&mut ctx, &mut body, true).unwrap(),
+        filter.on_response_body(&mut ctx, &mut body, true).await.unwrap(),
         FilterAction::Continue
     ));
     let output = std::str::from_utf8(body.as_ref().unwrap()).unwrap();
@@ -157,7 +157,7 @@ async fn converts_tool_deltas_and_stops_after_message_stop() {
     );
     let mut body = Some(Bytes::from_static(events.as_bytes()));
     assert!(matches!(
-        filter.on_response_body(&mut ctx, &mut body, true).unwrap(),
+        filter.on_response_body(&mut ctx, &mut body, true).await.unwrap(),
         FilterAction::Continue
     ));
     let output = std::str::from_utf8(body.as_ref().unwrap()).unwrap();
@@ -188,7 +188,7 @@ async fn leaves_openai_candidate_response_unmodified() {
         let original = Bytes::copy_from_slice(chunk);
         let mut body = Some(original.clone());
         assert!(matches!(
-            filter.on_response_body(&mut ctx, &mut body, eos).unwrap(),
+            filter.on_response_body(&mut ctx, &mut body, eos).await.unwrap(),
             FilterAction::Continue
         ));
         assert_eq!(
@@ -214,7 +214,7 @@ async fn provider_error_event_is_mapped_to_openai_sse_error_and_done() {
     let event = b"event: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\"overloaded\"}}\n\n";
     let mut body = Some(Bytes::from_static(event));
     assert!(matches!(
-        filter.on_response_body(&mut ctx, &mut body, true).unwrap(),
+        filter.on_response_body(&mut ctx, &mut body, true).await.unwrap(),
         FilterAction::Continue
     ));
     let output = std::str::from_utf8(body.as_ref().unwrap()).unwrap();
@@ -252,7 +252,7 @@ async fn partial_record_limit_fails_closed_with_terminal_error() {
         b"event: x\ndata: 123456789012345\ndata: 123456789012345\ndata: 123456789012345\n",
     ));
     assert!(matches!(
-        filter.on_response_body(&mut ctx, &mut body, false).unwrap(),
+        filter.on_response_body(&mut ctx, &mut body, false).await.unwrap(),
         FilterAction::Continue
     ));
     let output = std::str::from_utf8(body.as_ref().unwrap()).unwrap();
@@ -261,7 +261,7 @@ async fn partial_record_limit_fails_closed_with_terminal_error() {
 
     let mut trailing = Some(Bytes::from_static(EVENTS.as_bytes()));
     assert!(matches!(
-        filter.on_response_body(&mut ctx, &mut trailing, true).unwrap(),
+        filter.on_response_body(&mut ctx, &mut trailing, true).await.unwrap(),
         FilterAction::Continue
     ));
     assert_eq!(trailing, Some(Bytes::new()));
@@ -295,7 +295,7 @@ async fn tool_block_limit_describes_the_upstream_response() {
         .as_bytes(),
     ));
     assert!(matches!(
-        filter.on_response_body(&mut ctx, &mut body, true).unwrap(),
+        filter.on_response_body(&mut ctx, &mut body, true).await.unwrap(),
         FilterAction::Continue
     ));
     let output = std::str::from_utf8(body.as_ref().unwrap()).unwrap();

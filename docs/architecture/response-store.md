@@ -147,8 +147,8 @@ The filter spans three Pingora phases, each refining the persistence decision:
   upstream on the response path). At the terminal event, it builds the record
   from accumulated response state, persists it, then flushes the replay log
   before releasing the terminal event.
-- Persists synchronously via `block_in_place` before returning to Pingora (see
-  [Threading model](#threading-model)).
+- Awaits the store write before releasing the completed response, so a
+  following `DELETE` cannot race the upsert.
 - Non-persistable exchanges release chunks via `FilterAction::Release` so
   pass-through traffic is not held.
 
@@ -195,21 +195,6 @@ DDL (schema version 5). The [`ResponseStore`] trait has `append_events`,
 replayability check.
 
 [`ResponseStore`]: ../../store/src/traits.rs
-
-## Threading model
-
-The response body hook (`on_response_body`) is a synchronous `fn`, not
-`async fn`. The filter bridges to the async store trait with:
-
-```rust
-let handle = tokio::runtime::Handle::current();
-tokio::task::block_in_place(|| {
-    handle.block_on(store.upsert_response(record))
-})
-```
-
-The record is durable before the client sees the completed response, so a
-following `DELETE` cannot arrive before the upsert completes.
 
 ## Storage backends
 

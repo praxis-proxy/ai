@@ -1043,7 +1043,7 @@ async fn reconcile_releases_unused_tokens_on_overestimate() {
     ctx.record_ai_metadata(META_TOKEN_TOTAL, "30"); // actual usage was only 30
 
     let mut body = None;
-    drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
     // Reserved 50, actual 30 -> release 20 back -> 70 should now remain.
     // A next 50-token request should succeed (70 >= 50, leaving 20)...
@@ -1075,7 +1075,7 @@ async fn reconcile_draws_more_tokens_on_underestimate_and_can_starve_next_reques
     ctx.record_ai_metadata(META_TOKEN_TOTAL, "90"); // actual usage exceeded the estimate
 
     let mut body = None;
-    drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
     // Reserved 50, actual 90 -> the window now holds 90 of 100 -> only 10 left.
     let mut next_ctx = filter_context(&req);
@@ -1098,7 +1098,7 @@ async fn reconcile_charges_the_estimate_without_token_total_metadata() {
     // No token.total metadata set (e.g. token_count filter not configured upstream).
 
     let mut body = None;
-    drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
     // Settled at the estimate (50 of 100 used): a second 50-token request
     // should still fit exactly...
@@ -1130,7 +1130,7 @@ async fn does_not_reconcile_before_end_of_stream() {
     ctx.record_ai_metadata(META_TOKEN_TOTAL, "5");
 
     let mut body = None;
-    drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
 
     // Reconciliation must not have run yet: 50 tokens are still an active
     // reservation (not settled down to actual=5), so a fresh 50-token
@@ -1164,7 +1164,7 @@ async fn reconcile_is_a_noop_without_prior_admission_metadata() {
     let mut ctx = filter_context(&req);
     // Deliberately skip `on_request` -- `ctx` holds no reservation.
     let mut body = None;
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
 
     // The full 100-token budget must still be there for a real request --
@@ -1194,7 +1194,7 @@ async fn missing_reservation_id_skips_reconciliation() {
     let mut body = None;
     assert!(
         matches!(
-            filter.on_response_body(&mut ctx, &mut body, true).unwrap(),
+            filter.on_response_body(&mut ctx, &mut body, true).await.unwrap(),
             FilterAction::Continue
         ),
         "a skipped settlement still lets the response through"
@@ -1235,7 +1235,7 @@ async fn two_instances_in_one_pipeline_each_settle_their_own_reservation() {
     for (id, filter) in filters.iter().enumerate().rev() {
         ctx.current_filter_id = Some(id);
         let mut body = None;
-        drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
     }
 
     for (id, filter) in filters.iter().enumerate() {
@@ -1532,7 +1532,7 @@ async fn reconciliation_settles_against_the_same_rule_that_admitted_the_request(
         .insert(META_TOKEN_TOTAL, "10")
         .unwrap_or_else(praxis_filter::FilterMetadata::log_loss);
     let mut body = None;
-    drop(filter.on_response_body(&mut first_ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut first_ctx, &mut body, true).await.unwrap());
 
     // 20 + 30 refund = 50 available, enough for one more 40-token request.
     assert!(
@@ -2045,7 +2045,7 @@ async fn valkey_worker_reconciles_usage_off_the_response_path() {
     // up on a network round-trip that has no bearing on this request's
     // own admission) -- so the freed budget becomes visible asynchronously.
     let mut body = None;
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
 
     // 10 (settled) + 85 should just fit under capacity=100 only once the
@@ -2110,7 +2110,7 @@ async fn valkey_failure_open_forwards_once_without_a_reservation_handle() {
     assert_eq!(fail_open(&ctx), Some("bypassed"));
 
     let mut body = None;
-    drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
     assert!(
         fail_open(&ctx).is_none(),
         "fail-open marker must not leak across exchanges"
@@ -2282,7 +2282,7 @@ async fn valkey_token_bucket_worker_reconciles_usage_off_the_response_path() {
     ctx.record_ai_metadata(META_TOKEN_TOTAL, "10"); // actual usage far below the 50-token estimate
 
     let mut body = None;
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
 
     // 10 (settled) + 85 should just fit under capacity=100 only once the
@@ -2782,7 +2782,7 @@ async fn body_dependent_reconciliation_uses_meta_estimate() {
     ctx.record_ai_metadata(META_TOKEN_TOTAL, "200");
 
     let mut resp_body = None;
-    drop(filter.on_response_body(&mut ctx, &mut resp_body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut resp_body, true).await.unwrap());
 
     // Reserved 500 via body, actual 200 -> refund 300 -> 800 remaining.
     // A second 500-token request body should be admitted (800 >= 500).
@@ -3049,7 +3049,7 @@ async fn weighted_cache_hit_refunds_more_than_token_total() {
     set_typed_usage(&mut ctx, 100, 10, 110);
     ctx.record_ai_metadata(META_TOKEN_CACHE_READ, "90");
     let mut body = None;
-    drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
     let mut next_ctx = filter_context(&req);
     assert!(
@@ -3071,7 +3071,7 @@ async fn unweighted_total_of_the_same_cached_request_would_starve_the_window() {
     drop(filter.on_request(&mut ctx).await.unwrap());
     ctx.record_ai_metadata(META_TOKEN_TOTAL, "110");
     let mut body = None;
-    drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
     let mut next_ctx = filter_context(&req);
     assert!(
@@ -3118,7 +3118,7 @@ async fn per_rule_weight_overlay_is_isolated_from_filter_defaults() {
         .insert(META_TOKEN_CACHE_READ, "90")
         .unwrap_or_else(praxis_filter::FilterMetadata::log_loss);
     let mut body = None;
-    drop(filter.on_response_body(&mut cheap_ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut cheap_ctx, &mut body, true).await.unwrap());
 
     let mut cheap_next = filter_context(&cheap_req);
     assert!(
@@ -3141,7 +3141,7 @@ async fn per_rule_weight_overlay_is_isolated_from_filter_defaults() {
         .filter_metadata
         .insert(META_TOKEN_CACHE_READ, "90")
         .unwrap_or_else(praxis_filter::FilterMetadata::log_loss);
-    drop(filter.on_response_body(&mut full_ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut full_ctx, &mut body, true).await.unwrap());
     let mut full_next = filter_context(&full_req);
     assert!(
         matches!(
@@ -3167,7 +3167,7 @@ async fn google_additive_reasoning_does_not_drop_visible_output() {
     set_typed_usage(&mut ctx, 50, 80, 330);
     ctx.record_ai_metadata(META_TOKEN_REASONING, "200");
     let mut body = None;
-    drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
     // 400 - 310 = 90 remaining. A 50-token reserve fits; a third does not.
     let mut next_ctx = filter_context(&req);
@@ -3201,7 +3201,7 @@ async fn openai_nested_reasoning_is_not_double_counted() {
     set_typed_usage(&mut ctx, 120, 800, 920);
     ctx.record_ai_metadata(META_TOKEN_REASONING, "640");
     let mut body = None;
-    drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
     let mut next_ctx = filter_context(&req);
     assert!(
@@ -3220,7 +3220,7 @@ async fn overflow_status_keeps_the_reservation_estimate() {
     set_typed_usage(&mut ctx, 10, 10, 20);
     ctx.record_ai_metadata(META_TOKEN_STATUS, TOKEN_STATUS_OVERFLOW);
     let mut body = None;
-    drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
     // Settled at the 50-token estimate, not the 20 typed cost: 50 of 100 used,
     // a second 50 fits exactly, a third does not.
@@ -3251,7 +3251,7 @@ async fn large_finite_weight_does_not_settle_at_zero() {
     drop(filter.on_request(&mut ctx).await.unwrap());
     set_typed_usage(&mut ctx, 2, 0, 2);
     let mut body = None;
-    drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
     let mut next_ctx = filter_context(&req);
     assert!(
@@ -3276,7 +3276,7 @@ async fn anthropic_cache_write_weight_is_applied() {
     ctx.record_ai_metadata(META_TOKEN_CACHE_READ, "5000");
     ctx.record_ai_metadata(META_TOKEN_CACHE_WRITE, "1000");
     let mut body = None;
-    drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
     // 2000 - 1900 = 100 left. 50 fits, second 50 after that would also fit
     // (100 >= 50, then 50 left), third would fail. Two more 50s then deny.
@@ -3310,7 +3310,7 @@ async fn bedrock_cache_hidden_in_total_is_not_dropped() {
     drop(filter.on_request(&mut ctx).await.unwrap());
     set_typed_usage(&mut ctx, 9, 214, 1289);
     let mut body = None;
-    drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
     let mut next_ctx = filter_context(&req);
     assert!(
@@ -3336,7 +3336,7 @@ async fn bedrock_normalized_cache_breakdown_applies_cached_input_weight() {
     set_typed_usage(&mut ctx, 1075, 214, 1289);
     ctx.record_ai_metadata(META_TOKEN_CACHE_READ, "1066");
     let mut body = None;
-    drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
     let mut second = filter_context(&req);
     assert!(
@@ -3363,7 +3363,7 @@ async fn token_bucket_applies_the_same_weighted_cost() {
     set_typed_usage(&mut ctx, 100, 10, 110);
     ctx.record_ai_metadata(META_TOKEN_CACHE_READ, "90");
     let mut body = None;
-    drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
     // Bucket started at 100, reserved 50, credited back 21 (50-29) → 71.
     // Next 50 fits.
@@ -4231,7 +4231,7 @@ async fn admit_deny_and_settle(filter: &dyn HttpFilter) {
         .insert(META_TOKEN_TOTAL, "40")
         .unwrap_or_else(praxis_filter::FilterMetadata::log_loss);
     let mut body = None;
-    drop(filter.on_response_body(&mut admitted, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut admitted, &mut body, true).await.unwrap());
 }
 
 #[test]
@@ -4470,7 +4470,7 @@ async fn the_decision_span_records_the_admission_and_the_actual_cost() {
     drop(filter.on_request(&mut ctx).await.unwrap());
     ctx.record_ai_metadata(META_TOKEN_TOTAL, "40");
     let mut body = None;
-    drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
     let span = token_rate_limit_span(&capture);
     assert_eq!(field(&span, "token_rate_limit.rule"), Some("default"));
