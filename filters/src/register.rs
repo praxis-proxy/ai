@@ -1085,6 +1085,40 @@ provider:
         }
     }
 
+    #[cfg(feature = "openai-responses")]
+    #[test]
+    fn file_search_config_rejects_cloud_metadata_before_runtime() {
+        let registry = build_ai_registry();
+        let insecure = InsecureOptions {
+            allow_private_endpoints: true,
+            allow_private_upstreams: true,
+            ..InsecureOptions::default()
+        };
+        for endpoint in [
+            "169.254.169.254:80",
+            "[fd00:ec2::254]:80",
+            "[::ffff:169.254.169.254]:80",
+        ] {
+            let cluster = serde_yaml::from_str(&format!(
+                "name: vector-stores\nendpoints: ['127.0.0.1:8001', '{endpoint}']"
+            ))
+            .expect("test cluster");
+            let mut entries = [file_search_entry(
+                "filter: openai_file_search_dispatch\ncluster: vector-stores\nuser_credential: vector_store_token",
+            )];
+            let Err(error) =
+                FilterPipeline::build_with_chains(&mut entries, &registry, &HashMap::new(), &insecure, &[cluster])
+            else {
+                panic!("unexpected success for {endpoint}");
+            };
+            let message = error.to_string();
+            assert!(
+                message.contains("cluster 'vector-stores'") && message.contains("cloud metadata"),
+                "{message}"
+            );
+        }
+    }
+
     /// `openai_file_search_dispatch` is a chain-binding filter: it resolves its
     /// `outbound_chain` into a prebuilt pipeline at build time. An inline chain
     /// referencing an unknown filter type cannot be built, so the whole pipeline

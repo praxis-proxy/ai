@@ -88,6 +88,8 @@ pub(crate) struct FileSearchFilterConfig {
 
     /// Vector-store destination declared in top-level `clusters:`. Configure
     /// the cluster's `tls:` block for HTTPS. Port 443 alone uses plaintext.
+    /// Cluster callouts block cloud metadata addresses even when private
+    /// upstreams are allowed.
     pub cluster: String,
 
     /// Base path for the vector-store API. Defaults to `/`.
