@@ -55,9 +55,10 @@ use crate::{
 /// A delete hides the file at once and marks it for physical deletion. The
 /// proxy server runs a background cleanup for every configured catalog; the
 /// filter itself never deletes bytes. Each pass purges expired, deleted and
-/// failed files from the byte store and releases their quota, and fails
-/// uploads still pending after `upload_timeout` + `reconciliation_timeout` +
-/// 15 minutes. A deleted file's quota stays held until its purge, so lower
+/// failed files from the byte store and releases their quota. Every reaper
+/// treats an upload still pending after 90 minutes as abandoned. This gives
+/// uploads up to 60 minutes for upload and reconciliation, plus a 30-minute
+/// margin. A deleted file's quota stays held until its purge, so lower
 /// `sweep_interval` to release it sooner. Every replica sweeps; the catalog
 /// keeps them from purging a file twice.
 ///
@@ -72,6 +73,19 @@ use crate::{
 /// first start, and a start or reload with a different bucket or prefix against
 /// the same `files_table` fails. The bucket must be unversioned and have a
 /// lifecycle rule that aborts incomplete multipart uploads.
+///
+/// Praxis identifies each file store by its bucket and normalized prefix,
+/// `s3:{bucket}/{prefix}`. The catalog records this identity on first use and
+/// rejects a different bucket or prefix for the same `files_table`.
+///
+/// Use a distinct bucket and prefix combination for each independent S3 store.
+/// All cluster endpoints serving a catalog must reach the same backing store,
+/// including after a reload. The catalog binding check allows cluster changes
+/// with a matching bucket and prefix. If the new cluster reaches a different
+/// store, cleanup can release quota while the original object remains.
+///
+/// Use an unversioned bucket with a lifecycle rule that aborts incomplete
+/// multipart uploads.
 ///
 /// # YAML
 ///
@@ -99,6 +113,9 @@ use crate::{
 ///         secret_access_key: { file: /run/secrets/s3/secret_access_key }
 ///         session_token: { env_var: S3_SESSION_TOKEN } # optional
 /// ```
+///
+/// `max_file_bytes` (default 512 MiB), `upload_timeout` (default `5m`) and
+/// `reconciliation_timeout` (default `10s`) are optional filter-level settings.
 pub struct OpenaiFilesFilter {
     /// Source of the Files service used to handle requests locally.
     service: ServiceSource,

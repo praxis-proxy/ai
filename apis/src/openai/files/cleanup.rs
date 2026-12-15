@@ -34,6 +34,12 @@ pub(crate) const CLEANUP_LEASE: Duration = Duration::from_mins(5);
 /// Bound on one byte-store deletion.
 pub(crate) const STORE_DELETE_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Extra time beyond the longest upload any listener or replica can accept.
+const ABANDON_MARGIN: Duration = Duration::from_mins(30);
+
+/// Shared cutoff for pending rows, including uploads started before a reload.
+const ABANDON_AFTER: Duration = FileServiceLimits::MAX_UPLOAD_DURATION.saturating_add(ABANDON_MARGIN);
+
 /// Resolved settings of the cleanup sweep.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FileCleanupPolicy {
@@ -41,9 +47,6 @@ pub struct FileCleanupPolicy {
     pub sweep_interval: Duration,
     /// Rows handled by one catalog call.
     pub batch_size: NonZeroU32,
-    /// Age after which a pending upload counts as abandoned. It must exceed
-    /// the maximum active upload duration.
-    pub abandon_after: Duration,
     /// Claim lease. It is also the retry delay after a failed byte deletion.
     /// A pass stops handing out deletes half a lease after the claim.
     pub lease: Duration,
@@ -51,15 +54,10 @@ pub struct FileCleanupPolicy {
     pub store_delete_timeout: Duration,
 }
 
-/// Margin added to the longest upload duration before a pending upload counts
-/// as abandoned.
-const ABANDON_MARGIN: Duration = Duration::from_mins(15);
-
 /// Resolve the cleanup policy of one filter entry.
 ///
 /// `sweep_interval` and `sweep_batch_size` come from the config.
-/// `abandon_after` is derived from the upload limits, so it always exceeds the
-/// longest active upload. The lease and the byte-delete bound are constants.
+/// The lease and the byte-delete bound are constants.
 ///
 /// # Errors
 ///
@@ -68,7 +66,12 @@ const ABANDON_MARGIN: Duration = Duration::from_mins(15);
 pub fn cleanup_policy_from_files(filter_config: &serde_yaml::Value) -> Result<FileCleanupPolicy, FilterError> {
     let cfg: FilesConfig = parse_filter_config(FILES_FILTER_NAME, filter_config)?;
     validate_cleanup(&cfg)?;
-    cleanup_policy(&cfg)
+    Ok(FileCleanupPolicy {
+        sweep_interval: cfg.sweep_interval,
+        batch_size: cfg.sweep_batch_size,
+        lease: CLEANUP_LEASE,
+        store_delete_timeout: STORE_DELETE_TIMEOUT,
+    })
 }
 
 /// Validate the cleanup keys of a parsed config.
@@ -81,35 +84,9 @@ pub(crate) fn validate_cleanup(cfg: &FilesConfig) -> Result<(), FilterError> {
     if cfg.sweep_interval.is_zero() {
         return Err(format!("{FILES_FILTER_NAME}: 'sweep_interval' must be greater than zero").into());
     }
-    derive_abandon_after(cfg)?;
-    Ok(())
-}
-
-/// Derive how long a pending upload may sit before it counts as abandoned: the
-/// longest active upload plus [`ABANDON_MARGIN`].
-fn derive_abandon_after(cfg: &FilesConfig) -> Result<Duration, FilterError> {
-    let limits = FileServiceLimits::new(cfg.upload_timeout, cfg.reconciliation_timeout, cfg.max_file_bytes)
-        .map_err(|error| FilterError::from(format!("{FILES_FILTER_NAME}: {error}")))?;
-    limits
-        .max_upload_duration()
-        .checked_add(ABANDON_MARGIN)
-        .ok_or_else(|| FilterError::from(format!("{FILES_FILTER_NAME}: upload timeouts are out of range")))
-}
-
-/// Resolve the cleanup policy of a parsed config.
-///
-/// # Errors
-///
-/// Returns [`FilterError`] when the upload timeouts are out of range.
-pub(crate) fn cleanup_policy(cfg: &FilesConfig) -> Result<FileCleanupPolicy, FilterError> {
-    let abandon_after = derive_abandon_after(cfg)?;
-    Ok(FileCleanupPolicy {
-        sweep_interval: cfg.sweep_interval,
-        batch_size: cfg.sweep_batch_size,
-        abandon_after,
-        lease: CLEANUP_LEASE,
-        store_delete_timeout: STORE_DELETE_TIMEOUT,
-    })
+    FileServiceLimits::new(cfg.upload_timeout, cfg.reconciliation_timeout, cfg.max_file_bytes)
+        .map(|_| ())
+        .map_err(|error| FilterError::from(format!("{FILES_FILTER_NAME}: {error}")))
 }
 
 /// What one [`run_cleanup_pass`] did.
@@ -150,7 +127,7 @@ pub async fn run_cleanup_pass(
     })
     .await
         && drain("fail_abandoned", batch, cancel, &mut stats.failed_abandoned, || {
-            catalog.fail_abandoned_uploads(policy.abandon_after, batch)
+            catalog.fail_abandoned_uploads(ABANDON_AFTER, batch)
         })
         .await
         && purge(catalog, store, policy, cancel, &mut stats).await;
@@ -501,7 +478,6 @@ mod tests {
         FileCleanupPolicy {
             sweep_interval: Duration::from_mins(1),
             batch_size: NonZeroU32::new(batch).unwrap(),
-            abandon_after: Duration::from_mins(1),
             lease: Duration::from_mins(5),
             store_delete_timeout: Duration::from_secs(5),
         }
@@ -536,8 +512,14 @@ mod tests {
     async fn abandoned_pending_upload_is_failed_then_purged() {
         let f = Fixture::new().await;
         f.catalog.create_pending(&new_file("old", &owner(), 100)).await.unwrap();
-        f.catalog.create_pending(&new_file("live", &owner(), 50)).await.unwrap();
-        f.exec("UPDATE {f} SET created_at = 1 WHERE id = 'old'").await;
+        f.catalog
+            .create_pending(&new_file("recent", &owner(), 50))
+            .await
+            .unwrap();
+        f.exec("UPDATE {f} SET created_at = EXTRACT(EPOCH FROM now())::bigint - 91 * 60 WHERE id = 'old'")
+            .await;
+        f.exec("UPDATE {f} SET created_at = EXTRACT(EPOCH FROM now())::bigint - 89 * 60 WHERE id = 'recent'")
+            .await;
 
         let store = FakeStore::default();
         let stats = f.pass(&store, &policy(100)).await;
@@ -551,7 +533,11 @@ mod tests {
             }
         );
         assert_eq!(store.deleted(), ["key-old"]);
-        assert_eq!(f.usage().await, 50, "a live upload keeps its reservation");
+        assert_eq!(
+            f.usage().await,
+            50,
+            "a row younger than 90 minutes keeps its reservation"
+        );
     }
 
     #[tokio::test]
