@@ -1758,6 +1758,105 @@ mod tests {
     }
 
     #[test]
+    fn logprob_byte_validation_borrows_existing_payloads() -> Result<(), super::chat_completions::TranslationError> {
+        let logprobs = [json!({"bytes": [240, 159], "top_logprobs": [
+            {"bytes": []}, {"bytes": [128, 128]}
+        ]})];
+        let mut result = Ok(());
+        let allocations = allocation_counter::measure(|| {
+            result = super::chat_completions::validate_logprob_bytes(&logprobs);
+        });
+        result?;
+        assert_eq!(allocations.bytes_total, 0, "byte validation must borrow token payloads");
+        for logprob in [json!({}), json!({"bytes": [], "top_logprobs": [{}]})] {
+            assert!(matches!(
+                super::chat_completions::validate_logprob_bytes(std::slice::from_ref(&logprob)),
+                Err(super::chat_completions::TranslationError::UnsupportedLogprobBytes)
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn refusal_output_does_not_validate_unused_text_logprobs() -> Result<(), super::chat_completions::TranslationError>
+    {
+        let request = json!({"model": "m", "input": "hi"});
+        let context =
+            super::chat_completions::ResponseContext::from_responses_request(&request, "resp_bytes".to_owned(), 0);
+        let response = json!({"model": "m", "choices": [{"index": 0, "finish_reason": "stop",
+            "message": {"role": "assistant", "content": null, "refusal": "No"},
+            "logprobs": {"content": [{"bytes": null}]}
+        }]});
+        let mapped = super::chat_completions::chat_response_to_response_resource(&response, &context)?;
+        assert_eq!(
+            mapped["output"][0]["content"],
+            json!([{"type": "refusal", "refusal": "No"}])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn chat_response_rejects_unrepresentable_logprob_bytes() {
+        let request = json!({"model": "m", "input": "hi", "top_logprobs": 2});
+        let context =
+            super::chat_completions::ResponseContext::from_responses_request(&request, "resp_bytes".to_owned(), 0);
+        for (case, token_bytes, alternative_bytes) in [
+            ("main token", Value::Null, json!([72, 105])),
+            ("later alternative", json!([72, 105]), Value::Null),
+            ("both", Value::Null, Value::Null),
+            ("non-array main token", json!(false), json!([72, 105])),
+            ("non-array alternative", json!([72, 105]), json!("Hi")),
+        ] {
+            let response = json!({
+                "id": "chatcmpl-bytes", "model": "m", "choices": [{
+                    "index": 0, "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": "HiHi"},
+                    "logprobs": {"content": [
+                        {"token": "Hi", "logprob": -0.1, "bytes": [72, 105], "top_logprobs": []}, {
+                        "token": "Hi", "logprob": -0.1, "bytes": token_bytes,
+                        "top_logprobs": [
+                            {"token": "Hi", "logprob": -0.1, "bytes": [72, 105]},
+                            {"token": "Hi", "logprob": -0.2, "bytes": alternative_bytes}
+                        ]
+                    }]}
+                }]
+            });
+            let result = super::chat_completions::chat_response_to_response_resource(&response, &context);
+            assert!(
+                matches!(
+                    result,
+                    Err(super::chat_completions::TranslationError::UnsupportedLogprobBytes)
+                ),
+                "{case}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn chat_response_preserves_partial_utf8_and_empty_logprob_bytes()
+    -> Result<(), super::chat_completions::TranslationError> {
+        let request = json!({"model": "m", "input": "hi"});
+        let context =
+            super::chat_completions::ResponseContext::from_responses_request(&request, "resp_bytes".to_owned(), 0);
+        let response = json!({
+            "id": "chatcmpl-bytes", "model": "m", "choices": [{
+                "index": 0, "finish_reason": "stop",
+                "message": {"role": "assistant", "content": "\u{fffd}"},
+                "logprobs": {"content": [{
+                    "token": "\u{fffd}", "logprob": -0.1, "bytes": [240, 159],
+                    "top_logprobs": [{"token": "", "logprob": -0.2, "bytes": []}]
+                }]}
+            }]
+        });
+        let mapped = super::chat_completions::chat_response_to_response_resource(&response, &context)?;
+        assert_eq!(
+            mapped["output"][0]["content"][0]["logprobs"], response["choices"][0]["logprobs"]["content"],
+            "integer arrays must survive without re-encoding the displayed token"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn chat_response_logprobs_map_to_output_text_logprobs() {
         let response = json!({
             "id": "chatcmpl-logprobs",

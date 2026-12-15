@@ -58,6 +58,60 @@ fn load_budgeted_chat_config(
 }
 
 #[test]
+fn openai_responses_to_chat_completions_rejects_unrepresentable_logprob_bytes() -> Result<(), Box<dyn std::error::Error>>
+{
+    for (case, token_bytes, alternative_bytes, expected_status) in [
+        ("valid", serde_json::json!([72, 105]), serde_json::json!([72, 105]), 200),
+        ("main_null", serde_json::Value::Null, serde_json::json!([72, 105]), 500),
+        (
+            "alternative_null",
+            serde_json::json!([72, 105]),
+            serde_json::Value::Null,
+            500,
+        ),
+        ("both_null", serde_json::Value::Null, serde_json::Value::Null, 500),
+    ] {
+        let chat = serde_json::json!({
+            "id": "chatcmpl-logprob-bytes", "object": "chat.completion", "model": "m",
+            "created": 0, "choices": [{"index": 0, "finish_reason": "stop",
+                "message": {"role": "assistant", "content": "Hi"},
+                "logprobs": {"content": [{"token": "Hi", "logprob": -0.1, "bytes": token_bytes,
+                    "top_logprobs": [{"token": "Hi", "logprob": -0.2, "bytes": alternative_bytes}]}]}}]
+        });
+        let backend = StatefulCapturingBackend::new(vec![(200, chat.to_string())]).start_with_shutdown();
+        let (config, _db) = load_test_config(case, free_port(), &HashMap::from([("127.0.0.1:3001", backend.port())]));
+        let proxy = start_proxy(&config);
+        let raw = http_send(
+            proxy.addr(),
+            &json_post(
+                "/v1/responses",
+                r#"{"model":"m","input":"hi","stream":false,"store":false,"top_logprobs":1,"include":["message.output_text.logprobs"]}"#,
+            ),
+        );
+        assert_eq!(parse_status(&raw), expected_status, "{case}: {raw}");
+        let body = parse_body(&raw);
+        if expected_status == 200 {
+            let response: serde_json::Value = serde_json::from_str(&body)?;
+            assert_eq!(
+                response["output"][0]["content"][0]["logprobs"],
+                chat["choices"][0]["logprobs"]["content"]
+            );
+        } else {
+            assert!(
+                body.is_empty(),
+                "unsupported token records must not reach the client: {body}"
+            );
+        }
+        let requests = backend.requests();
+        assert_eq!(requests.len(), 1, "{case}");
+        let upstream: serde_json::Value = serde_json::from_str(&requests[0].body)?;
+        assert_eq!(upstream["logprobs"], true);
+        assert_eq!(upstream["top_logprobs"], 1);
+    }
+    Ok(())
+}
+
+#[test]
 fn retained_budget_preserves_buffered_chat_translation() {
     let chat_response = serde_json::json!({
         "id": "chatcmpl_budgeted",

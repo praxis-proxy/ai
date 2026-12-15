@@ -132,6 +132,12 @@ struct ChatStreamOutputHandoff(usize);
 /// status even when search arguments are unfinished. The interrupted search
 /// item has status `failed` and no action, and is never dispatched.
 ///
+/// Token logprobs require integer arrays for `bytes` on both the token and
+/// every top alternative. Chat's nullable byte representation cannot be carried
+/// faithfully into Responses: finite translation fails closed, and streaming
+/// translation emits `response.failed` before emitting the unsupported token.
+/// Retry without requesting logprobs when the backend cannot provide byte arrays.
+///
 /// Configure `path_rewrite` after this filter when the upstream endpoint must
 /// change from `/v1/responses` to `/v1/chat/completions`.
 ///

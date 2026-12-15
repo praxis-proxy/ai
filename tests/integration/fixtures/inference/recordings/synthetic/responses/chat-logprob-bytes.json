@@ -1,0 +1,1135 @@
+{
+  "version": 1,
+  "scenario_id": "responses/chat-logprob-bytes",
+  "protocol": "openai_responses",
+  "provenance": {
+    "kind": "synthetic",
+    "provider": "synthetic",
+    "model": "synthetic-chat-logprobs",
+    "source_id": "controlled-chat-logprob-byte-representations"
+  },
+  "normalization": {
+    "version": 1,
+    "linked_ids": {
+      "chatcmpl-logprob-bytes": "chatcmpl-recorded-0003",
+      "msg_resp_62ae1e2b79f1135ab1ac000000000000_chatcmpl-logprob-bytes": "msg_recorded_0002",
+      "msg_resp_62ae1e2bce12135ab1ac000000000008_chatcmpl-logprob-bytes": "msg_recorded_0005",
+      "msg_resp_62ae1e2c0fdc135ab1ac00000000000a_chatcmpl-logprob-bytes": "msg_recorded_0007",
+      "msg_resp_62ae1e2c4fc8135ab1ac00000000000c_chatcmpl-logprob-bytes": "msg_recorded_0009",
+      "msg_resp_62ae1e2c8bd5135ab1ac00000000000e_chatcmpl-logprob-bytes": "msg_recorded_0011",
+      "resp_62ae1e2b79f1135ab1ac000000000000": "resp_recorded_0001",
+      "resp_62ae1e2bce12135ab1ac000000000008": "resp_recorded_0004",
+      "resp_62ae1e2c0fdc135ab1ac00000000000a": "resp_recorded_0006",
+      "resp_62ae1e2c4fc8135ab1ac00000000000c": "resp_recorded_0008",
+      "resp_62ae1e2c8bd5135ab1ac00000000000e": "resp_recorded_0010"
+    }
+  },
+  "turns": [
+    {
+      "name": "finite-valid",
+      "client": {
+        "request": {
+          "method": "POST",
+          "path": "/v1/responses",
+          "headers": {
+            "content-type": [
+              "application/json"
+            ]
+          },
+          "body": {
+            "kind": "json",
+            "value": {
+              "include": [
+                "message.output_text.logprobs"
+              ],
+              "input": "Hi",
+              "model": "synthetic-chat-logprobs",
+              "store": false,
+              "stream": false,
+              "top_logprobs": 1
+            }
+          }
+        },
+        "response": {
+          "status": 200,
+          "headers": {
+            "content-type": [
+              "application/json"
+            ]
+          },
+          "body": {
+            "kind": "json",
+            "value": {
+              "access_programs": null,
+              "background": false,
+              "completed_at": 0,
+              "created_at": 0,
+              "error": null,
+              "frequency_penalty": 0.0,
+              "id": "resp_recorded_0001",
+              "incomplete_details": null,
+              "input": "Hi",
+              "instructions": null,
+              "max_output_tokens": null,
+              "max_tool_calls": null,
+              "metadata": {},
+              "model": "synthetic-chat-logprobs",
+              "object": "response",
+              "output": [
+                {
+                  "content": [
+                    {
+                      "annotations": [],
+                      "logprobs": [
+                        {
+                          "bytes": [
+                            72,
+                            101,
+                            108,
+                            108,
+                            111
+                          ],
+                          "logprob": -0.1,
+                          "token": "Hello",
+                          "top_logprobs": [
+                            {
+                              "bytes": [
+                                72,
+                                101,
+                                108,
+                                108,
+                                111
+                              ],
+                              "logprob": -0.2,
+                              "token": "Hello"
+                            }
+                          ]
+                        }
+                      ],
+                      "text": "Hello",
+                      "type": "output_text"
+                    }
+                  ],
+                  "id": "msg_recorded_0002",
+                  "role": "assistant",
+                  "status": "completed",
+                  "type": "message"
+                }
+              ],
+              "parallel_tool_calls": true,
+              "presence_penalty": 0.0,
+              "previous_response_id": null,
+              "prompt_cache_key": null,
+              "reasoning": null,
+              "safety_identifier": null,
+              "service_tier": "default",
+              "status": "completed",
+              "store": false,
+              "temperature": 1.0,
+              "text": {
+                "format": {
+                  "type": "text"
+                }
+              },
+              "tool_choice": "auto",
+              "tools": [],
+              "top_logprobs": 1,
+              "top_p": 1.0,
+              "truncation": "disabled",
+              "usage": {
+                "input_tokens": 0,
+                "input_tokens_details": {
+                  "cache_write_tokens": 0,
+                  "cached_tokens": 0
+                },
+                "output_tokens": 0,
+                "output_tokens_details": {
+                  "reasoning_tokens": 0
+                },
+                "total_tokens": 0
+              }
+            }
+          }
+        }
+      },
+      "upstream": {
+        "request": {
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "headers": {
+            "content-type": [
+              "application/json"
+            ]
+          },
+          "body": {
+            "kind": "json",
+            "value": {
+              "logprobs": true,
+              "messages": [
+                {
+                  "content": "Hi",
+                  "role": "user"
+                }
+              ],
+              "model": "synthetic-chat-logprobs",
+              "stream": false,
+              "top_logprobs": 1
+            }
+          }
+        },
+        "response": {
+          "status": 200,
+          "headers": {
+            "content-type": [
+              "application/json"
+            ]
+          },
+          "body": {
+            "kind": "json",
+            "value": {
+              "choices": [
+                {
+                  "finish_reason": "stop",
+                  "index": 0,
+                  "logprobs": {
+                    "content": [
+                      {
+                        "bytes": [
+                          72,
+                          101,
+                          108,
+                          108,
+                          111
+                        ],
+                        "logprob": -0.1,
+                        "token": "Hello",
+                        "top_logprobs": [
+                          {
+                            "bytes": [
+                              72,
+                              101,
+                              108,
+                              108,
+                              111
+                            ],
+                            "logprob": -0.2,
+                            "token": "Hello"
+                          }
+                        ]
+                      }
+                    ]
+                  },
+                  "message": {
+                    "content": "Hello",
+                    "role": "assistant"
+                  }
+                }
+              ],
+              "created": 0,
+              "id": "chatcmpl-recorded-0003",
+              "model": "synthetic-chat-logprobs",
+              "object": "chat.completion"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "finite-main-null",
+      "client": {
+        "request": {
+          "method": "POST",
+          "path": "/v1/responses",
+          "headers": {
+            "content-type": [
+              "application/json"
+            ]
+          },
+          "body": {
+            "kind": "json",
+            "value": {
+              "include": [
+                "message.output_text.logprobs"
+              ],
+              "input": "Hi",
+              "model": "synthetic-chat-logprobs",
+              "store": false,
+              "stream": false,
+              "top_logprobs": 1
+            }
+          }
+        },
+        "response": {
+          "status": 500,
+          "headers": {},
+          "body": {
+            "kind": "empty"
+          }
+        }
+      },
+      "upstream": {
+        "request": {
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "headers": {
+            "content-type": [
+              "application/json"
+            ]
+          },
+          "body": {
+            "kind": "json",
+            "value": {
+              "logprobs": true,
+              "messages": [
+                {
+                  "content": "Hi",
+                  "role": "user"
+                }
+              ],
+              "model": "synthetic-chat-logprobs",
+              "stream": false,
+              "top_logprobs": 1
+            }
+          }
+        },
+        "response": {
+          "status": 200,
+          "headers": {
+            "content-type": [
+              "application/json"
+            ]
+          },
+          "body": {
+            "kind": "json",
+            "value": {
+              "choices": [
+                {
+                  "finish_reason": "stop",
+                  "index": 0,
+                  "logprobs": {
+                    "content": [
+                      {
+                        "bytes": null,
+                        "logprob": -0.1,
+                        "token": "Hello",
+                        "top_logprobs": [
+                          {
+                            "bytes": [
+                              72,
+                              101,
+                              108,
+                              108,
+                              111
+                            ],
+                            "logprob": -0.2,
+                            "token": "Hello"
+                          }
+                        ]
+                      }
+                    ]
+                  },
+                  "message": {
+                    "content": "Hello",
+                    "role": "assistant"
+                  }
+                }
+              ],
+              "created": 0,
+              "id": "chatcmpl-recorded-0003",
+              "model": "synthetic-chat-logprobs",
+              "object": "chat.completion"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "finite-alternative-null",
+      "client": {
+        "request": {
+          "method": "POST",
+          "path": "/v1/responses",
+          "headers": {
+            "content-type": [
+              "application/json"
+            ]
+          },
+          "body": {
+            "kind": "json",
+            "value": {
+              "include": [
+                "message.output_text.logprobs"
+              ],
+              "input": "Hi",
+              "model": "synthetic-chat-logprobs",
+              "store": false,
+              "stream": false,
+              "top_logprobs": 1
+            }
+          }
+        },
+        "response": {
+          "status": 500,
+          "headers": {},
+          "body": {
+            "kind": "empty"
+          }
+        }
+      },
+      "upstream": {
+        "request": {
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "headers": {
+            "content-type": [
+              "application/json"
+            ]
+          },
+          "body": {
+            "kind": "json",
+            "value": {
+              "logprobs": true,
+              "messages": [
+                {
+                  "content": "Hi",
+                  "role": "user"
+                }
+              ],
+              "model": "synthetic-chat-logprobs",
+              "stream": false,
+              "top_logprobs": 1
+            }
+          }
+        },
+        "response": {
+          "status": 200,
+          "headers": {
+            "content-type": [
+              "application/json"
+            ]
+          },
+          "body": {
+            "kind": "json",
+            "value": {
+              "choices": [
+                {
+                  "finish_reason": "stop",
+                  "index": 0,
+                  "logprobs": {
+                    "content": [
+                      {
+                        "bytes": [
+                          72,
+                          101,
+                          108,
+                          108,
+                          111
+                        ],
+                        "logprob": -0.1,
+                        "token": "Hello",
+                        "top_logprobs": [
+                          {
+                            "bytes": null,
+                            "logprob": -0.2,
+                            "token": "Hello"
+                          }
+                        ]
+                      }
+                    ]
+                  },
+                  "message": {
+                    "content": "Hello",
+                    "role": "assistant"
+                  }
+                }
+              ],
+              "created": 0,
+              "id": "chatcmpl-recorded-0003",
+              "model": "synthetic-chat-logprobs",
+              "object": "chat.completion"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "finite-both-null",
+      "client": {
+        "request": {
+          "method": "POST",
+          "path": "/v1/responses",
+          "headers": {
+            "content-type": [
+              "application/json"
+            ]
+          },
+          "body": {
+            "kind": "json",
+            "value": {
+              "include": [
+                "message.output_text.logprobs"
+              ],
+              "input": "Hi",
+              "model": "synthetic-chat-logprobs",
+              "store": false,
+              "stream": false,
+              "top_logprobs": 1
+            }
+          }
+        },
+        "response": {
+          "status": 500,
+          "headers": {},
+          "body": {
+            "kind": "empty"
+          }
+        }
+      },
+      "upstream": {
+        "request": {
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "headers": {
+            "content-type": [
+              "application/json"
+            ]
+          },
+          "body": {
+            "kind": "json",
+            "value": {
+              "logprobs": true,
+              "messages": [
+                {
+                  "content": "Hi",
+                  "role": "user"
+                }
+              ],
+              "model": "synthetic-chat-logprobs",
+              "stream": false,
+              "top_logprobs": 1
+            }
+          }
+        },
+        "response": {
+          "status": 200,
+          "headers": {
+            "content-type": [
+              "application/json"
+            ]
+          },
+          "body": {
+            "kind": "json",
+            "value": {
+              "choices": [
+                {
+                  "finish_reason": "stop",
+                  "index": 0,
+                  "logprobs": {
+                    "content": [
+                      {
+                        "bytes": null,
+                        "logprob": -0.1,
+                        "token": "Hello",
+                        "top_logprobs": [
+                          {
+                            "bytes": null,
+                            "logprob": -0.2,
+                            "token": "Hello"
+                          }
+                        ]
+                      }
+                    ]
+                  },
+                  "message": {
+                    "content": "Hello",
+                    "role": "assistant"
+                  }
+                }
+              ],
+              "created": 0,
+              "id": "chatcmpl-recorded-0003",
+              "model": "synthetic-chat-logprobs",
+              "object": "chat.completion"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "stream-valid",
+      "client": {
+        "request": {
+          "method": "POST",
+          "path": "/v1/responses",
+          "headers": {
+            "content-type": [
+              "application/json"
+            ]
+          },
+          "body": {
+            "kind": "json",
+            "value": {
+              "include": [
+                "message.output_text.logprobs"
+              ],
+              "input": "Hi",
+              "model": "synthetic-chat-logprobs",
+              "store": false,
+              "stream": true,
+              "top_logprobs": 1
+            }
+          }
+        },
+        "response": {
+          "status": 200,
+          "headers": {
+            "content-type": [
+              "text/event-stream"
+            ]
+          },
+          "body": {
+            "kind": "sse",
+            "frames": [
+              {
+                "event": "response.created",
+                "data": "{\"response\":{\"access_programs\":null,\"background\":false,\"completed_at\":null,\"created_at\":0,\"error\":null,\"frequency_penalty\":0.0,\"id\":\"resp_recorded_0004\",\"incomplete_details\":null,\"input\":\"Hi\",\"instructions\":null,\"max_output_tokens\":null,\"max_tool_calls\":null,\"metadata\":{},\"model\":\"synthetic-chat-logprobs\",\"object\":\"response\",\"output\":[],\"parallel_tool_calls\":true,\"presence_penalty\":0.0,\"previous_response_id\":null,\"prompt_cache_key\":null,\"reasoning\":null,\"safety_identifier\":null,\"service_tier\":\"default\",\"status\":\"in_progress\",\"store\":false,\"temperature\":1.0,\"text\":{\"format\":{\"type\":\"text\"}},\"tool_choice\":\"auto\",\"tools\":[],\"top_logprobs\":1,\"top_p\":1.0,\"truncation\":\"disabled\",\"usage\":null},\"sequence_number\":0,\"type\":\"response.created\"}",
+                "id": null,
+                "retry": null
+              },
+              {
+                "event": "response.in_progress",
+                "data": "{\"response\":{\"access_programs\":null,\"background\":false,\"completed_at\":null,\"created_at\":0,\"error\":null,\"frequency_penalty\":0.0,\"id\":\"resp_recorded_0004\",\"incomplete_details\":null,\"input\":\"Hi\",\"instructions\":null,\"max_output_tokens\":null,\"max_tool_calls\":null,\"metadata\":{},\"model\":\"synthetic-chat-logprobs\",\"object\":\"response\",\"output\":[],\"parallel_tool_calls\":true,\"presence_penalty\":0.0,\"previous_response_id\":null,\"prompt_cache_key\":null,\"reasoning\":null,\"safety_identifier\":null,\"service_tier\":\"default\",\"status\":\"in_progress\",\"store\":false,\"temperature\":1.0,\"text\":{\"format\":{\"type\":\"text\"}},\"tool_choice\":\"auto\",\"tools\":[],\"top_logprobs\":1,\"top_p\":1.0,\"truncation\":\"disabled\",\"usage\":null},\"sequence_number\":1,\"type\":\"response.in_progress\"}",
+                "id": null,
+                "retry": null
+              },
+              {
+                "event": "response.output_item.added",
+                "data": "{\"item\":{\"content\":[],\"id\":\"msg_recorded_0005\",\"role\":\"assistant\",\"status\":\"in_progress\",\"type\":\"message\"},\"output_index\":0,\"sequence_number\":2,\"type\":\"response.output_item.added\"}",
+                "id": null,
+                "retry": null
+              },
+              {
+                "event": "response.content_part.added",
+                "data": "{\"content_index\":0,\"item_id\":\"msg_recorded_0005\",\"output_index\":0,\"part\":{\"annotations\":[],\"logprobs\":[],\"text\":\"\",\"type\":\"output_text\"},\"sequence_number\":3,\"type\":\"response.content_part.added\"}",
+                "id": null,
+                "retry": null
+              },
+              {
+                "event": "response.output_text.delta",
+                "data": "{\"content_index\":0,\"delta\":\"A\",\"item_id\":\"msg_recorded_0005\",\"logprobs\":[{\"bytes\":[65],\"logprob\":-0.1,\"token\":\"A\",\"top_logprobs\":[]}],\"output_index\":0,\"sequence_number\":4,\"type\":\"response.output_text.delta\"}",
+                "id": null,
+                "retry": null
+              },
+              {
+                "event": "response.output_text.delta",
+                "data": "{\"content_index\":0,\"delta\":\"Hello\",\"item_id\":\"msg_recorded_0005\",\"logprobs\":[{\"bytes\":[72,101,108,108,111],\"logprob\":-0.1,\"token\":\"Hello\",\"top_logprobs\":[{\"bytes\":[72,101,108,108,111],\"logprob\":-0.2,\"token\":\"Hello\"}]}],\"output_index\":0,\"sequence_number\":5,\"type\":\"response.output_text.delta\"}",
+                "id": null,
+                "retry": null
+              },
+              {
+                "event": "response.output_text.done",
+                "data": "{\"content_index\":0,\"item_id\":\"msg_recorded_0005\",\"logprobs\":[{\"bytes\":[65],\"logprob\":-0.1,\"token\":\"A\",\"top_logprobs\":[]},{\"bytes\":[72,101,108,108,111],\"logprob\":-0.1,\"token\":\"Hello\",\"top_logprobs\":[{\"bytes\":[72,101,108,108,111],\"logprob\":-0.2,\"token\":\"Hello\"}]}],\"output_index\":0,\"sequence_number\":6,\"text\":\"AHello\",\"type\":\"response.output_text.done\"}",
+                "id": null,
+                "retry": null
+              },
+              {
+                "event": "response.content_part.done",
+                "data": "{\"content_index\":0,\"item_id\":\"msg_recorded_0005\",\"output_index\":0,\"part\":{\"annotations\":[],\"logprobs\":[{\"bytes\":[65],\"logprob\":-0.1,\"token\":\"A\",\"top_logprobs\":[]},{\"bytes\":[72,101,108,108,111],\"logprob\":-0.1,\"token\":\"Hello\",\"top_logprobs\":[{\"bytes\":[72,101,108,108,111],\"logprob\":-0.2,\"token\":\"Hello\"}]}],\"text\":\"AHello\",\"type\":\"output_text\"},\"sequence_number\":7,\"type\":\"response.content_part.done\"}",
+                "id": null,
+                "retry": null
+              },
+              {
+                "event": "response.output_item.done",
+                "data": "{\"item\":{\"content\":[{\"annotations\":[],\"logprobs\":[{\"bytes\":[65],\"logprob\":-0.1,\"token\":\"A\",\"top_logprobs\":[]},{\"bytes\":[72,101,108,108,111],\"logprob\":-0.1,\"token\":\"Hello\",\"top_logprobs\":[{\"bytes\":[72,101,108,108,111],\"logprob\":-0.2,\"token\":\"Hello\"}]}],\"text\":\"AHello\",\"type\":\"output_text\"}],\"id\":\"msg_recorded_0005\",\"role\":\"assistant\",\"status\":\"completed\",\"type\":\"message\"},\"output_index\":0,\"sequence_number\":8,\"type\":\"response.output_item.done\"}",
+                "id": null,
+                "retry": null
+              },
+              {
+                "event": "response.completed",
+                "data": "{\"response\":{\"access_programs\":null,\"background\":false,\"completed_at\":0,\"created_at\":0,\"error\":null,\"frequency_penalty\":0.0,\"id\":\"resp_recorded_0004\",\"incomplete_details\":null,\"input\":\"Hi\",\"instructions\":null,\"max_output_tokens\":null,\"max_tool_calls\":null,\"metadata\":{},\"model\":\"synthetic-chat-logprobs\",\"object\":\"response\",\"output\":[{\"content\":[{\"annotations\":[],\"logprobs\":[{\"bytes\":[65],\"logprob\":-0.1,\"token\":\"A\",\"top_logprobs\":[]},{\"bytes\":[72,101,108,108,111],\"logprob\":-0.1,\"token\":\"Hello\",\"top_logprobs\":[{\"bytes\":[72,101,108,108,111],\"logprob\":-0.2,\"token\":\"Hello\"}]}],\"text\":\"AHello\",\"type\":\"output_text\"}],\"id\":\"msg_recorded_0005\",\"role\":\"assistant\",\"status\":\"completed\",\"type\":\"message\"}],\"parallel_tool_calls\":true,\"presence_penalty\":0.0,\"previous_response_id\":null,\"prompt_cache_key\":null,\"reasoning\":null,\"safety_identifier\":null,\"service_tier\":\"default\",\"status\":\"completed\",\"store\":false,\"temperature\":1.0,\"text\":{\"format\":{\"type\":\"text\"}},\"tool_choice\":\"auto\",\"tools\":[],\"top_logprobs\":1,\"top_p\":1.0,\"truncation\":\"disabled\",\"usage\":{\"input_tokens\":0,\"input_tokens_details\":{\"cache_write_tokens\":0,\"cached_tokens\":0},\"output_tokens\":0,\"output_tokens_details\":{\"reasoning_tokens\":0},\"total_tokens\":0}},\"sequence_number\":9,\"type\":\"response.completed\"}",
+                "id": null,
+                "retry": null
+              }
+            ],
+            "done": false
+          }
+        }
+      },
+      "upstream": {
+        "request": {
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "headers": {
+            "content-type": [
+              "application/json"
+            ]
+          },
+          "body": {
+            "kind": "json",
+            "value": {
+              "logprobs": true,
+              "messages": [
+                {
+                  "content": "Hi",
+                  "role": "user"
+                }
+              ],
+              "model": "synthetic-chat-logprobs",
+              "stream": true,
+              "stream_options": {
+                "include_usage": true
+              },
+              "top_logprobs": 1
+            }
+          }
+        },
+        "response": {
+          "status": 200,
+          "headers": {
+            "content-type": [
+              "text/event-stream"
+            ]
+          },
+          "body": {
+            "kind": "sse",
+            "frames": [
+              {
+                "event": null,
+                "data": "{\"choices\":[{\"delta\":{\"content\":\"A\",\"role\":\"assistant\"},\"finish_reason\":null,\"index\":0,\"logprobs\":{\"content\":[{\"bytes\":[65],\"logprob\":-0.1,\"token\":\"A\",\"top_logprobs\":[]}]}}],\"created\":0,\"id\":\"chatcmpl-recorded-0003\",\"model\":\"synthetic-chat-logprobs\",\"object\":\"chat.completion.chunk\"}",
+                "id": null,
+                "retry": null
+              },
+              {
+                "event": null,
+                "data": "{\"choices\":[{\"delta\":{\"content\":\"Hello\"},\"finish_reason\":null,\"index\":0,\"logprobs\":{\"content\":[{\"bytes\":[72,101,108,108,111],\"logprob\":-0.1,\"token\":\"Hello\",\"top_logprobs\":[{\"bytes\":[72,101,108,108,111],\"logprob\":-0.2,\"token\":\"Hello\"}]}]}}],\"created\":0,\"id\":\"chatcmpl-recorded-0003\",\"model\":\"synthetic-chat-logprobs\",\"object\":\"chat.completion.chunk\"}",
+                "id": null,
+                "retry": null
+              },
+              {
+                "event": null,
+                "data": "{\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\",\"index\":0}],\"created\":0,\"id\":\"chatcmpl-recorded-0003\",\"model\":\"synthetic-chat-logprobs\",\"object\":\"chat.completion.chunk\"}",
+                "id": null,
+                "retry": null
+              }
+            ],
+            "done": true
+          }
+        }
+      }
+    },
+    {
+      "name": "stream-main-null",
+      "client": {
+        "request": {
+          "method": "POST",
+          "path": "/v1/responses",
+          "headers": {
+            "content-type": [
+              "application/json"
+            ]
+          },
+          "body": {
+            "kind": "json",
+            "value": {
+              "include": [
+                "message.output_text.logprobs"
+              ],
+              "input": "Hi",
+              "model": "synthetic-chat-logprobs",
+              "store": false,
+              "stream": true,
+              "top_logprobs": 1
+            }
+          }
+        },
+        "response": {
+          "status": 200,
+          "headers": {
+            "content-type": [
+              "text/event-stream"
+            ]
+          },
+          "body": {
+            "kind": "sse",
+            "frames": [
+              {
+                "event": "response.created",
+                "data": "{\"response\":{\"access_programs\":null,\"background\":false,\"completed_at\":null,\"created_at\":0,\"error\":null,\"frequency_penalty\":0.0,\"id\":\"resp_recorded_0006\",\"incomplete_details\":null,\"input\":\"Hi\",\"instructions\":null,\"max_output_tokens\":null,\"max_tool_calls\":null,\"metadata\":{},\"model\":\"synthetic-chat-logprobs\",\"object\":\"response\",\"output\":[],\"parallel_tool_calls\":true,\"presence_penalty\":0.0,\"previous_response_id\":null,\"prompt_cache_key\":null,\"reasoning\":null,\"safety_identifier\":null,\"service_tier\":\"default\",\"status\":\"in_progress\",\"store\":false,\"temperature\":1.0,\"text\":{\"format\":{\"type\":\"text\"}},\"tool_choice\":\"auto\",\"tools\":[],\"top_logprobs\":1,\"top_p\":1.0,\"truncation\":\"disabled\",\"usage\":null},\"sequence_number\":0,\"type\":\"response.created\"}",
+                "id": null,
+                "retry": null
+              },
+              {
+                "event": "response.in_progress",
+                "data": "{\"response\":{\"access_programs\":null,\"background\":false,\"completed_at\":null,\"created_at\":0,\"error\":null,\"frequency_penalty\":0.0,\"id\":\"resp_recorded_0006\",\"incomplete_details\":null,\"input\":\"Hi\",\"instructions\":null,\"max_output_tokens\":null,\"max_tool_calls\":null,\"metadata\":{},\"model\":\"synthetic-chat-logprobs\",\"object\":\"response\",\"output\":[],\"parallel_tool_calls\":true,\"presence_penalty\":0.0,\"previous_response_id\":null,\"prompt_cache_key\":null,\"reasoning\":null,\"safety_identifier\":null,\"service_tier\":\"default\",\"status\":\"in_progress\",\"store\":false,\"temperature\":1.0,\"text\":{\"format\":{\"type\":\"text\"}},\"tool_choice\":\"auto\",\"tools\":[],\"top_logprobs\":1,\"top_p\":1.0,\"truncation\":\"disabled\",\"usage\":null},\"sequence_number\":1,\"type\":\"response.in_progress\"}",
+                "id": null,
+                "retry": null
+              },
+              {
+                "event": "response.output_item.added",
+                "data": "{\"item\":{\"content\":[],\"id\":\"msg_recorded_0007\",\"role\":\"assistant\",\"status\":\"in_progress\",\"type\":\"message\"},\"output_index\":0,\"sequence_number\":2,\"type\":\"response.output_item.added\"}",
+                "id": null,
+                "retry": null
+              },
+              {
+                "event": "response.content_part.added",
+                "data": "{\"content_index\":0,\"item_id\":\"msg_recorded_0007\",\"output_index\":0,\"part\":{\"annotations\":[],\"logprobs\":[],\"text\":\"\",\"type\":\"output_text\"},\"sequence_number\":3,\"type\":\"response.content_part.added\"}",
+                "id": null,
+                "retry": null
+              },
+              {
+                "event": "response.output_text.delta",
+                "data": "{\"content_index\":0,\"delta\":\"A\",\"item_id\":\"msg_recorded_0007\",\"logprobs\":[{\"bytes\":[65],\"logprob\":-0.1,\"token\":\"A\",\"top_logprobs\":[]}],\"output_index\":0,\"sequence_number\":4,\"type\":\"response.output_text.delta\"}",
+                "id": null,
+                "retry": null
+              },
+              {
+                "event": "response.failed",
+                "data": "{\"response\":{\"access_programs\":null,\"background\":false,\"completed_at\":null,\"created_at\":0,\"error\":{\"code\":\"server_error\",\"message\":\"upstream token logprobs cannot be translated to Responses: bytes must be integer arrays. Retry without requesting logprobs.\"},\"frequency_penalty\":0.0,\"id\":\"resp_recorded_0006\",\"incomplete_details\":null,\"input\":\"Hi\",\"instructions\":null,\"max_output_tokens\":null,\"max_tool_calls\":null,\"metadata\":{},\"model\":\"synthetic-chat-logprobs\",\"object\":\"response\",\"output\":[],\"parallel_tool_calls\":true,\"presence_penalty\":0.0,\"previous_response_id\":null,\"prompt_cache_key\":null,\"reasoning\":null,\"safety_identifier\":null,\"service_tier\":\"default\",\"status\":\"failed\",\"store\":false,\"temperature\":1.0,\"text\":{\"format\":{\"type\":\"text\"}},\"tool_choice\":\"auto\",\"tools\":[],\"top_logprobs\":1,\"top_p\":1.0,\"truncation\":\"disabled\",\"usage\":{\"input_tokens\":0,\"input_tokens_details\":{\"cache_write_tokens\":0,\"cached_tokens\":0},\"output_tokens\":0,\"output_tokens_details\":{\"reasoning_tokens\":0},\"total_tokens\":0}},\"sequence_number\":5,\"type\":\"response.failed\"}",
+                "id": null,
+                "retry": null
+              }
+            ],
+            "done": false
+          }
+        }
+      },
+      "upstream": {
+        "request": {
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "headers": {
+            "content-type": [
+              "application/json"
+            ]
+          },
+          "body": {
+            "kind": "json",
+            "value": {
+              "logprobs": true,
+              "messages": [
+                {
+                  "content": "Hi",
+                  "role": "user"
+                }
+              ],
+              "model": "synthetic-chat-logprobs",
+              "stream": true,
+              "stream_options": {
+                "include_usage": true
+              },
+              "top_logprobs": 1
+            }
+          }
+        },
+        "response": {
+          "status": 200,
+          "headers": {
+            "content-type": [
+              "text/event-stream"
+            ]
+          },
+          "body": {
+            "kind": "sse",
+            "frames": [
+              {
+                "event": null,
+                "data": "{\"choices\":[{\"delta\":{\"content\":\"A\",\"role\":\"assistant\"},\"finish_reason\":null,\"index\":0,\"logprobs\":{\"content\":[{\"bytes\":[65],\"logprob\":-0.1,\"token\":\"A\",\"top_logprobs\":[]}]}}],\"created\":0,\"id\":\"chatcmpl-recorded-0003\",\"model\":\"synthetic-chat-logprobs\",\"object\":\"chat.completion.chunk\"}",
+                "id": null,
+                "retry": null
+              },
+              {
+                "event": null,
+                "data": "{\"choices\":[{\"delta\":{\"content\":\"Hello\"},\"finish_reason\":null,\"index\":0,\"logprobs\":{\"content\":[{\"bytes\":null,\"logprob\":-0.1,\"token\":\"Hello\",\"top_logprobs\":[{\"bytes\":[72,101,108,108,111],\"logprob\":-0.2,\"token\":\"Hello\"}]}]}}],\"created\":0,\"id\":\"chatcmpl-recorded-0003\",\"model\":\"synthetic-chat-logprobs\",\"object\":\"chat.completion.chunk\"}",
+                "id": null,
+                "retry": null
+              },
+              {
+                "event": null,
+                "data": "{\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\",\"index\":0}],\"created\":0,\"id\":\"chatcmpl-recorded-0003\",\"model\":\"synthetic-chat-logprobs\",\"object\":\"chat.completion.chunk\"}",
+                "id": null,
+                "retry": null
+              }
+            ],
+            "done": true
+          }
+        }
+      }
+    },
+    {
+      "name": "stream-alternative-null",
+      "client": {
+        "request": {
+          "method": "POST",
+          "path": "/v1/responses",
+          "headers": {
+            "content-type": [
+              "application/json"
+            ]
+          },
+          "body": {
+            "kind": "json",
+            "value": {
+              "include": [
+                "message.output_text.logprobs"
+              ],
+              "input": "Hi",
+              "model": "synthetic-chat-logprobs",
+              "store": false,
+              "stream": true,
+              "top_logprobs": 1
+            }
+          }
+        },
+        "response": {
+          "status": 200,
+          "headers": {
+            "content-type": [
+              "text/event-stream"
+            ]
+          },
+          "body": {
+            "kind": "sse",
+            "frames": [
+              {
+                "event": "response.created",
+                "data": "{\"response\":{\"access_programs\":null,\"background\":false,\"completed_at\":null,\"created_at\":0,\"error\":null,\"frequency_penalty\":0.0,\"id\":\"resp_recorded_0008\",\"incomplete_details\":null,\"input\":\"Hi\",\"instructions\":null,\"max_output_tokens\":null,\"max_tool_calls\":null,\"metadata\":{},\"model\":\"synthetic-chat-logprobs\",\"object\":\"response\",\"output\":[],\"parallel_tool_calls\":true,\"presence_penalty\":0.0,\"previous_response_id\":null,\"prompt_cache_key\":null,\"reasoning\":null,\"safety_identifier\":null,\"service_tier\":\"default\",\"status\":\"in_progress\",\"store\":false,\"temperature\":1.0,\"text\":{\"format\":{\"type\":\"text\"}},\"tool_choice\":\"auto\",\"tools\":[],\"top_logprobs\":1,\"top_p\":1.0,\"truncation\":\"disabled\",\"usage\":null},\"sequence_number\":0,\"type\":\"response.created\"}",
+                "id": null,
+                "retry": null
+              },
+              {
+                "event": "response.in_progress",
+                "data": "{\"response\":{\"access_programs\":null,\"background\":false,\"completed_at\":null,\"created_at\":0,\"error\":null,\"frequency_penalty\":0.0,\"id\":\"resp_recorded_0008\",\"incomplete_details\":null,\"input\":\"Hi\",\"instructions\":null,\"max_output_tokens\":null,\"max_tool_calls\":null,\"metadata\":{},\"model\":\"synthetic-chat-logprobs\",\"object\":\"response\",\"output\":[],\"parallel_tool_calls\":true,\"presence_penalty\":0.0,\"previous_response_id\":null,\"prompt_cache_key\":null,\"reasoning\":null,\"safety_identifier\":null,\"service_tier\":\"default\",\"status\":\"in_progress\",\"store\":false,\"temperature\":1.0,\"text\":{\"format\":{\"type\":\"text\"}},\"tool_choice\":\"auto\",\"tools\":[],\"top_logprobs\":1,\"top_p\":1.0,\"truncation\":\"disabled\",\"usage\":null},\"sequence_number\":1,\"type\":\"response.in_progress\"}",
+                "id": null,
+                "retry": null
+              },
+              {
+                "event": "response.output_item.added",
+                "data": "{\"item\":{\"content\":[],\"id\":\"msg_recorded_0009\",\"role\":\"assistant\",\"status\":\"in_progress\",\"type\":\"message\"},\"output_index\":0,\"sequence_number\":2,\"type\":\"response.output_item.added\"}",
+                "id": null,
+                "retry": null
+              },
+              {
+                "event": "response.content_part.added",
+                "data": "{\"content_index\":0,\"item_id\":\"msg_recorded_0009\",\"output_index\":0,\"part\":{\"annotations\":[],\"logprobs\":[],\"text\":\"\",\"type\":\"output_text\"},\"sequence_number\":3,\"type\":\"response.content_part.added\"}",
+                "id": null,
+                "retry": null
+              },
+              {
+                "event": "response.output_text.delta",
+                "data": "{\"content_index\":0,\"delta\":\"A\",\"item_id\":\"msg_recorded_0009\",\"logprobs\":[{\"bytes\":[65],\"logprob\":-0.1,\"token\":\"A\",\"top_logprobs\":[]}],\"output_index\":0,\"sequence_number\":4,\"type\":\"response.output_text.delta\"}",
+                "id": null,
+                "retry": null
+              },
+              {
+                "event": "response.failed",
+                "data": "{\"response\":{\"access_programs\":null,\"background\":false,\"completed_at\":null,\"created_at\":0,\"error\":{\"code\":\"server_error\",\"message\":\"upstream token logprobs cannot be translated to Responses: bytes must be integer arrays. Retry without requesting logprobs.\"},\"frequency_penalty\":0.0,\"id\":\"resp_recorded_0008\",\"incomplete_details\":null,\"input\":\"Hi\",\"instructions\":null,\"max_output_tokens\":null,\"max_tool_calls\":null,\"metadata\":{},\"model\":\"synthetic-chat-logprobs\",\"object\":\"response\",\"output\":[],\"parallel_tool_calls\":true,\"presence_penalty\":0.0,\"previous_response_id\":null,\"prompt_cache_key\":null,\"reasoning\":null,\"safety_identifier\":null,\"service_tier\":\"default\",\"status\":\"failed\",\"store\":false,\"temperature\":1.0,\"text\":{\"format\":{\"type\":\"text\"}},\"tool_choice\":\"auto\",\"tools\":[],\"top_logprobs\":1,\"top_p\":1.0,\"truncation\":\"disabled\",\"usage\":{\"input_tokens\":0,\"input_tokens_details\":{\"cache_write_tokens\":0,\"cached_tokens\":0},\"output_tokens\":0,\"output_tokens_details\":{\"reasoning_tokens\":0},\"total_tokens\":0}},\"sequence_number\":5,\"type\":\"response.failed\"}",
+                "id": null,
+                "retry": null
+              }
+            ],
+            "done": false
+          }
+        }
+      },
+      "upstream": {
+        "request": {
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "headers": {
+            "content-type": [
+              "application/json"
+            ]
+          },
+          "body": {
+            "kind": "json",
+            "value": {
+              "logprobs": true,
+              "messages": [
+                {
+                  "content": "Hi",
+                  "role": "user"
+                }
+              ],
+              "model": "synthetic-chat-logprobs",
+              "stream": true,
+              "stream_options": {
+                "include_usage": true
+              },
+              "top_logprobs": 1
+            }
+          }
+        },
+        "response": {
+          "status": 200,
+          "headers": {
+            "content-type": [
+              "text/event-stream"
+            ]
+          },
+          "body": {
+            "kind": "sse",
+            "frames": [
+              {
+                "event": null,
+                "data": "{\"choices\":[{\"delta\":{\"content\":\"A\",\"role\":\"assistant\"},\"finish_reason\":null,\"index\":0,\"logprobs\":{\"content\":[{\"bytes\":[65],\"logprob\":-0.1,\"token\":\"A\",\"top_logprobs\":[]}]}}],\"created\":0,\"id\":\"chatcmpl-recorded-0003\",\"model\":\"synthetic-chat-logprobs\",\"object\":\"chat.completion.chunk\"}",
+                "id": null,
+                "retry": null
+              },
+              {
+                "event": null,
+                "data": "{\"choices\":[{\"delta\":{\"content\":\"Hello\"},\"finish_reason\":null,\"index\":0,\"logprobs\":{\"content\":[{\"bytes\":[72,101,108,108,111],\"logprob\":-0.1,\"token\":\"Hello\",\"top_logprobs\":[{\"bytes\":null,\"logprob\":-0.2,\"token\":\"Hello\"}]}]}}],\"created\":0,\"id\":\"chatcmpl-recorded-0003\",\"model\":\"synthetic-chat-logprobs\",\"object\":\"chat.completion.chunk\"}",
+                "id": null,
+                "retry": null
+              },
+              {
+                "event": null,
+                "data": "{\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\",\"index\":0}],\"created\":0,\"id\":\"chatcmpl-recorded-0003\",\"model\":\"synthetic-chat-logprobs\",\"object\":\"chat.completion.chunk\"}",
+                "id": null,
+                "retry": null
+              }
+            ],
+            "done": true
+          }
+        }
+      }
+    },
+    {
+      "name": "stream-both-null",
+      "client": {
+        "request": {
+          "method": "POST",
+          "path": "/v1/responses",
+          "headers": {
+            "content-type": [
+              "application/json"
+            ]
+          },
+          "body": {
+            "kind": "json",
+            "value": {
+              "include": [
+                "message.output_text.logprobs"
+              ],
+              "input": "Hi",
+              "model": "synthetic-chat-logprobs",
+              "store": false,
+              "stream": true,
+              "top_logprobs": 1
+            }
+          }
+        },
+        "response": {
+          "status": 200,
+          "headers": {
+            "content-type": [
+              "text/event-stream"
+            ]
+          },
+          "body": {
+            "kind": "sse",
+            "frames": [
+              {
+                "event": "response.created",
+                "data": "{\"response\":{\"access_programs\":null,\"background\":false,\"completed_at\":null,\"created_at\":0,\"error\":null,\"frequency_penalty\":0.0,\"id\":\"resp_recorded_0010\",\"incomplete_details\":null,\"input\":\"Hi\",\"instructions\":null,\"max_output_tokens\":null,\"max_tool_calls\":null,\"metadata\":{},\"model\":\"synthetic-chat-logprobs\",\"object\":\"response\",\"output\":[],\"parallel_tool_calls\":true,\"presence_penalty\":0.0,\"previous_response_id\":null,\"prompt_cache_key\":null,\"reasoning\":null,\"safety_identifier\":null,\"service_tier\":\"default\",\"status\":\"in_progress\",\"store\":false,\"temperature\":1.0,\"text\":{\"format\":{\"type\":\"text\"}},\"tool_choice\":\"auto\",\"tools\":[],\"top_logprobs\":1,\"top_p\":1.0,\"truncation\":\"disabled\",\"usage\":null},\"sequence_number\":0,\"type\":\"response.created\"}",
+                "id": null,
+                "retry": null
+              },
+              {
+                "event": "response.in_progress",
+                "data": "{\"response\":{\"access_programs\":null,\"background\":false,\"completed_at\":null,\"created_at\":0,\"error\":null,\"frequency_penalty\":0.0,\"id\":\"resp_recorded_0010\",\"incomplete_details\":null,\"input\":\"Hi\",\"instructions\":null,\"max_output_tokens\":null,\"max_tool_calls\":null,\"metadata\":{},\"model\":\"synthetic-chat-logprobs\",\"object\":\"response\",\"output\":[],\"parallel_tool_calls\":true,\"presence_penalty\":0.0,\"previous_response_id\":null,\"prompt_cache_key\":null,\"reasoning\":null,\"safety_identifier\":null,\"service_tier\":\"default\",\"status\":\"in_progress\",\"store\":false,\"temperature\":1.0,\"text\":{\"format\":{\"type\":\"text\"}},\"tool_choice\":\"auto\",\"tools\":[],\"top_logprobs\":1,\"top_p\":1.0,\"truncation\":\"disabled\",\"usage\":null},\"sequence_number\":1,\"type\":\"response.in_progress\"}",
+                "id": null,
+                "retry": null
+              },
+              {
+                "event": "response.output_item.added",
+                "data": "{\"item\":{\"content\":[],\"id\":\"msg_recorded_0011\",\"role\":\"assistant\",\"status\":\"in_progress\",\"type\":\"message\"},\"output_index\":0,\"sequence_number\":2,\"type\":\"response.output_item.added\"}",
+                "id": null,
+                "retry": null
+              },
+              {
+                "event": "response.content_part.added",
+                "data": "{\"content_index\":0,\"item_id\":\"msg_recorded_0011\",\"output_index\":0,\"part\":{\"annotations\":[],\"logprobs\":[],\"text\":\"\",\"type\":\"output_text\"},\"sequence_number\":3,\"type\":\"response.content_part.added\"}",
+                "id": null,
+                "retry": null
+              },
+              {
+                "event": "response.output_text.delta",
+                "data": "{\"content_index\":0,\"delta\":\"A\",\"item_id\":\"msg_recorded_0011\",\"logprobs\":[{\"bytes\":[65],\"logprob\":-0.1,\"token\":\"A\",\"top_logprobs\":[]}],\"output_index\":0,\"sequence_number\":4,\"type\":\"response.output_text.delta\"}",
+                "id": null,
+                "retry": null
+              },
+              {
+                "event": "response.failed",
+                "data": "{\"response\":{\"access_programs\":null,\"background\":false,\"completed_at\":null,\"created_at\":0,\"error\":{\"code\":\"server_error\",\"message\":\"upstream token logprobs cannot be translated to Responses: bytes must be integer arrays. Retry without requesting logprobs.\"},\"frequency_penalty\":0.0,\"id\":\"resp_recorded_0010\",\"incomplete_details\":null,\"input\":\"Hi\",\"instructions\":null,\"max_output_tokens\":null,\"max_tool_calls\":null,\"metadata\":{},\"model\":\"synthetic-chat-logprobs\",\"object\":\"response\",\"output\":[],\"parallel_tool_calls\":true,\"presence_penalty\":0.0,\"previous_response_id\":null,\"prompt_cache_key\":null,\"reasoning\":null,\"safety_identifier\":null,\"service_tier\":\"default\",\"status\":\"failed\",\"store\":false,\"temperature\":1.0,\"text\":{\"format\":{\"type\":\"text\"}},\"tool_choice\":\"auto\",\"tools\":[],\"top_logprobs\":1,\"top_p\":1.0,\"truncation\":\"disabled\",\"usage\":{\"input_tokens\":0,\"input_tokens_details\":{\"cache_write_tokens\":0,\"cached_tokens\":0},\"output_tokens\":0,\"output_tokens_details\":{\"reasoning_tokens\":0},\"total_tokens\":0}},\"sequence_number\":5,\"type\":\"response.failed\"}",
+                "id": null,
+                "retry": null
+              }
+            ],
+            "done": false
+          }
+        }
+      },
+      "upstream": {
+        "request": {
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "headers": {
+            "content-type": [
+              "application/json"
+            ]
+          },
+          "body": {
+            "kind": "json",
+            "value": {
+              "logprobs": true,
+              "messages": [
+                {
+                  "content": "Hi",
+                  "role": "user"
+                }
+              ],
+              "model": "synthetic-chat-logprobs",
+              "stream": true,
+              "stream_options": {
+                "include_usage": true
+              },
+              "top_logprobs": 1
+            }
+          }
+        },
+        "response": {
+          "status": 200,
+          "headers": {
+            "content-type": [
+              "text/event-stream"
+            ]
+          },
+          "body": {
+            "kind": "sse",
+            "frames": [
+              {
+                "event": null,
+                "data": "{\"choices\":[{\"delta\":{\"content\":\"A\",\"role\":\"assistant\"},\"finish_reason\":null,\"index\":0,\"logprobs\":{\"content\":[{\"bytes\":[65],\"logprob\":-0.1,\"token\":\"A\",\"top_logprobs\":[]}]}}],\"created\":0,\"id\":\"chatcmpl-recorded-0003\",\"model\":\"synthetic-chat-logprobs\",\"object\":\"chat.completion.chunk\"}",
+                "id": null,
+                "retry": null
+              },
+              {
+                "event": null,
+                "data": "{\"choices\":[{\"delta\":{\"content\":\"Hello\"},\"finish_reason\":null,\"index\":0,\"logprobs\":{\"content\":[{\"bytes\":null,\"logprob\":-0.1,\"token\":\"Hello\",\"top_logprobs\":[{\"bytes\":null,\"logprob\":-0.2,\"token\":\"Hello\"}]}]}}],\"created\":0,\"id\":\"chatcmpl-recorded-0003\",\"model\":\"synthetic-chat-logprobs\",\"object\":\"chat.completion.chunk\"}",
+                "id": null,
+                "retry": null
+              },
+              {
+                "event": null,
+                "data": "{\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\",\"index\":0}],\"created\":0,\"id\":\"chatcmpl-recorded-0003\",\"model\":\"synthetic-chat-logprobs\",\"object\":\"chat.completion.chunk\"}",
+                "id": null,
+                "retry": null
+              }
+            ],
+            "done": true
+          }
+        }
+      }
+    }
+  ]
+}

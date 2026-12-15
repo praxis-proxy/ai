@@ -10,6 +10,8 @@
 
 ### Fixed
 
+- Reject Chat token logprobs with null byte representations when translating
+  to Responses, including top alternatives and streaming deltas (#2485).
 - Use resolved file metadata when an OpenAI Responses function-result filename
   is null, so text files are extracted just as when the filename is omitted.
   Preserve prompt-cache breakpoints when extracted files become text (#2167).

@@ -1278,6 +1278,7 @@ mod tests {
                 vec!["openai_responses_to_chat_completions"],
                 vec!["openai_responses_to_chat_completions"],
                 vec!["openai_responses_to_chat_completions"],
+                vec!["openai_responses_to_chat_completions"],
                 vec!["responses_agentic_loop"],
                 vec!["responses_agentic_loop"],
                 vec!["responses_agentic_loop"],
@@ -1417,6 +1418,7 @@ mod tests {
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
                 CoverageStatus::LiveCovered,
                 CoverageStatus::LiveCovered,
                 CoverageStatus::SyntheticOnly,
@@ -1492,9 +1494,9 @@ mod tests {
                 CoverageStatus::SyntheticOnly,
             ]
         );
-        assert_eq!(report.features_total, 124, "manifest feature inventory count");
-        assert_eq!(report.scenarios_total, 94, "manifest scenario inventory count");
-        assert_eq!(report.recordings_total, 99, "manifest recording inventory count");
+        assert_eq!(report.features_total, 125, "manifest feature inventory count");
+        assert_eq!(report.scenarios_total, 95, "manifest scenario inventory count");
+        assert_eq!(report.recordings_total, 100, "manifest recording inventory count");
         assert_eq!(
             scenarios.keys().collect::<Vec<_>>(),
             vec![
@@ -1544,6 +1546,7 @@ mod tests {
                 "responses/chat-basic-nonstream",
                 "responses/chat-basic-stream",
                 "responses/chat-file-search",
+                "responses/chat-logprob-bytes",
                 "responses/chat-malformed-compaction",
                 "responses/chat-multi-choice-nonstream",
                 "responses/chat-null-tool-choice",
@@ -1594,7 +1597,7 @@ mod tests {
                 "vertex/thought-usage",
             ]
         );
-        assert_eq!(manifest.features.len(), 124, "manifest must declare every feature");
+        assert_eq!(manifest.features.len(), 125, "manifest must declare every feature");
         assert_eq!(manifest.version, 1);
         assert_eq!(
             manifest
@@ -1798,6 +1801,10 @@ mod tests {
                         "responses/chat-basic-nonstream".to_owned(),
                         "responses/chat-basic-stream".to_owned(),
                     ]
+                ),
+                (
+                    &"responses.chat.logprob_bytes".to_owned(),
+                    &vec!["responses/chat-logprob-bytes".to_owned()]
                 ),
                 (
                     &"responses.chat.multi_choice_rejected".to_owned(),

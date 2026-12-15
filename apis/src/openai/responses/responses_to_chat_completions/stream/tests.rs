@@ -962,6 +962,85 @@ fn partial_frame_after_terminal_fails_at_eof() {
 }
 
 #[test]
+fn unrepresentable_logprob_bytes_fail_before_the_offending_delta() -> Result<(), Box<dyn std::error::Error>> {
+    let body = request_body();
+    for (token_bytes, alternative_bytes) in [
+        (Value::Null, json!([72, 105])),
+        (json!([72, 105]), Value::Null),
+        (Value::Null, Value::Null),
+    ] {
+        let bad = json!({"id": "c1", "object": "chat.completion.chunk", "model": "gpt-4.1-mini",
+            "choices": [{"index": 0, "delta": {"content": "private-token-marker"},
+                "logprobs": {"content": [{"token": "private-token-marker", "logprob": -0.1,
+                    "bytes": token_bytes,
+                    "top_logprobs": [{"token": "Hi", "logprob": -0.2, "bytes": alternative_bytes}]}]}}]});
+        let frame = format!("data: {bad}\n\n");
+        for chunk_size in [1, 7, 64] {
+            for emit_prefix in [false, true] {
+                let mut conv = converter(wide_limits());
+                let mut raw = Vec::new();
+                if emit_prefix {
+                    let prefix = b"data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-4.1-mini\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"safe\"}}]}\n\n";
+                    push(&mut conv, &body, prefix, &mut raw);
+                    assert!(
+                        parse_events(&raw)
+                            .iter()
+                            .any(|(name, value)| { name == "response.output_text.delta" && value["delta"] == "safe" }),
+                        "valid text must be delivered before the next provider chunk"
+                    );
+                }
+                for chunk in frame.as_bytes().chunks(chunk_size) {
+                    push(&mut conv, &body, chunk, &mut raw);
+                }
+                finish(&mut conv, &body, &mut raw);
+                push(&mut conv, &body, b"data: [DONE]\n\n", &mut raw);
+                let events = parse_events(&raw);
+                assert_eq!(events.iter().filter(|(name, _)| name == "response.failed").count(), 1);
+                assert!(!events.iter().any(|(name, _)| name == "response.completed"));
+                let failed = &events.last().ok_or("missing failed event")?.1["response"];
+                assert_eq!(failed["status"], "failed");
+                assert_eq!(failed["output"], json!([]));
+                assert_eq!(failed["error"]["message"], LOGPROB_BYTES_ERROR);
+                assert!(
+                    !std::str::from_utf8(&raw)?.contains("private-token-marker"),
+                    "unsupported token data must never reach a delta or terminal event"
+                );
+                assert_eq!(conv.phase, Phase::Failed);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn integer_logprob_bytes_survive_delta_done_and_terminal_events() -> Result<(), Box<dyn std::error::Error>> {
+    let logprobs = json!([{"token": "Hi", "logprob": -0.1, "bytes": [72, 105],
+        "top_logprobs": [{"token": "Hi", "logprob": -0.2, "bytes": []}]}]);
+    let chunk = json!({"id": "c1", "object": "chat.completion.chunk", "model": "gpt-4.1-mini",
+        "choices": [{"index": 0, "delta": {"content": "Hi"}, "logprobs": {"content": logprobs}}]});
+    let chunk = chunk.to_string();
+    let events = run_stream(
+        &[
+            &chunk,
+            r#"{"id":"c1","object":"chat.completion.chunk","model":"gpt-4.1-mini","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
+        ],
+        wide_limits(),
+    );
+    for name in ["response.output_text.delta", "response.output_text.done"] {
+        let event = &events
+            .iter()
+            .find(|(kind, _)| kind == name)
+            .ok_or("missing text event")?
+            .1;
+        assert_eq!(event["logprobs"], logprobs, "{name}");
+    }
+    let terminal = &events.last().ok_or("missing terminal event")?.1["response"];
+    assert_eq!(terminal["status"], "completed");
+    assert_eq!(terminal["output"][0]["content"][0]["logprobs"], logprobs);
+    Ok(())
+}
+
+#[test]
 fn large_retained_logprobs_trip_the_body_byte_limit() {
     // Each frame carries a single-byte text delta but a large logprobs payload
     // that is cloned into retained message state. Charging only the text delta
@@ -972,7 +1051,7 @@ fn large_retained_logprobs_trip_the_body_byte_limit() {
     };
     let big_token = "a".repeat(120);
     let chunk = format!(
-        r#"{{"id":"c1","object":"chat.completion.chunk","model":"gpt-4.1-mini","choices":[{{"index":0,"delta":{{"content":"a"}},"logprobs":{{"content":[{{"token":"a","logprob":-0.1,"top_logprobs":[{{"token":"{big_token}","logprob":-1.0}}]}}]}}}}]}}"#,
+        r#"{{"id":"c1","object":"chat.completion.chunk","model":"gpt-4.1-mini","choices":[{{"index":0,"delta":{{"content":"a"}},"logprobs":{{"content":[{{"token":"a","logprob":-0.1,"bytes":[97],"top_logprobs":[{{"token":"{big_token}","logprob":-1.0,"bytes":[]}}]}}]}}}}]}}"#,
     );
     // A trailing finish makes the only difference the logprobs accounting: the
     // one-byte text delta alone (charged) never trips the ceiling, so without
