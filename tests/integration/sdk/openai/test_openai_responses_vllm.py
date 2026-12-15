@@ -12179,6 +12179,7 @@ def file_search_filters_env(tmp_path, request, stream, native_call):
         {"type": "gte", "key": "year", "value": 2026},
     ]}}, id="compound"),
 ])
+@qualification_profile("supporting")
 def test_file_search_nullable_filters(file_search_filters_env, filter_fields, stream):
     """Nullable tool filters must become valid search requests on every fan-out."""
     client, model_requests, searches = file_search_filters_env
