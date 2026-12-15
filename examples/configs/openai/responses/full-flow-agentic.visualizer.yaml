@@ -865,7 +865,7 @@ pipeline:
     filter_type: openai_file_resolve
     phase: request-phase pre-security callout; fires only when file_id refs present; gated unless bound_upstream.application_provider=openai
     config:
-      files_api_url: http://127.0.0.1:9999
+      cluster: files-api
       user_credential: ogx_files
       allow_pre_security_callout: true
       outbound_chain: files-api-outbound (project_state_owner_headers x-tenant-id/x-user-id)
@@ -1944,7 +1944,7 @@ pipeline:
   - name: files-api
     endpoints:
     - 127.0.0.1:9999
-    definedIn: direct-services-dispatch load_balancer
+    definedIn: top-level clusters
     routedBy: router path_prefix /v1/files (application_provider direct)
   - name: vector-stores-backend
     endpoints:
@@ -1978,7 +1978,7 @@ pipeline:
   - name: Files API
     endpoint: http://127.0.0.1:9999
     usedBy:
-    - openai_file_resolve callout (files_api_url)
+    - openai_file_resolve callout (cluster)
     - files-api cluster (/v1/files direct-services branch)
     credential: user_credential ogx_files (per-user slot from x-user-ogx-key) injected on file_id callouts; file_url downloads use the separate credential-free resolver
   - name: Vector store

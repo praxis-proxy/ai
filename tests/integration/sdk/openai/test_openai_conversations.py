@@ -8,27 +8,30 @@
 # ]
 # ///
 """
-OpenAI SDK compatibility tests for the openai_conversations filter.
+OpenAI SDK compatibility tests for Conversations and Files downloads.
 
 Starts a Praxis proxy with a file-backed SQLite conversations store,
 then exercises the Conversations API using the official OpenAI Python
-SDK to verify wire-format compatibility.
+SDK to verify wire-format compatibility. Files downloads use a proxy fixture
+with a seeded file.
 
 Usage:
     cargo build -p praxis-ai-proxy --features full,openai-all,store-sqlite
     cargo build -p praxis-test-utils --example conversations_tenant_proxy \
         --features full,openai-all,store-sqlite
+    cargo build -p praxis-test-utils --example files_download_proxy \
+        --features openai-files
     PRAXIS_AI_BIN=target/debug/praxis-ai \
         uv run tests/integration/sdk/openai/test_openai_conversations.py -v
 
-Both builds explicitly opt into experimental OpenAI filters and `store-sqlite`.
-The default `full` feature includes neither.
+The Conversations builds opt into the experimental filters and `store-sqlite`.
 """
 
 import base64
 import http.server
 import json
 import os
+from pathlib import Path
 from typing import ClassVar
 import signal
 import socket
@@ -58,9 +61,9 @@ OWNER_HEADER = "x-authenticated-state-owner"
 PROXY_STARTUP_TIMEOUT = 30.0
 
 
-def _owner_assertion(subject: str) -> str:
+def _owner_assertion(subject: str, tenant: str = "sdk-tenant") -> str:
     payload = json.dumps(
-        ["sdk-tenant", "urn:praxis:sdk-test", subject], separators=(",", ":")
+        [tenant, "urn:praxis:sdk-test", subject], separators=(",", ":")
     ).encode()
     return "v1." + base64.urlsafe_b64encode(payload).decode().rstrip("=")
 
@@ -668,6 +671,147 @@ def _wait_for_proxy(
         f"proxy did not start within {timeout}s"
         + (f" (process status: {process.poll()})" if process is not None else "")
     )
+
+
+@pytest.fixture
+def files_download_client(tmp_path):
+    """Start the Files example proxy with response policies and a controllable read failure."""
+    binary = os.environ.get(
+        "PRAXIS_FILES_TEST_BIN", "target/debug/examples/files_download_proxy"
+    )
+    if not os.path.isfile(binary):
+        if "PRAXIS_FILES_TEST_BIN" in os.environ:
+            pytest.fail(f"PRAXIS_FILES_TEST_BIN={binary!r} not found")
+        pytest.skip("build the files_download_proxy example with --features openai-files")
+
+    port = _free_port()
+    example = Path("examples/configs/openai/files/download.yaml").read_text()
+    access_log = tmp_path / "files-access.jsonl"
+    policies = f"""\
+      - filter: access_log
+        fields: [method, path, status, response_body_bytes]
+        sink:
+          type: file
+          path: {json.dumps(str(access_log))}
+      - filter: headers
+        response_conditions:
+          - when:
+              headers_present: [content-disposition]
+        response_set:
+          - name: x-test-download-policy
+            value: applied
+      - filter: test_download_body_policy
+        conditions:
+          - when:
+              headers:
+                x-test-mask-download: "true"
+"""
+    config_path = tmp_path / "download.yaml"
+    config_path.write_text(
+        example.replace("127.0.0.1:8080", f"127.0.0.1:{port}").replace(
+            "      - filter: openai_files\n", policies + "      - filter: openai_files\n"
+        )
+    )
+    fail_read_signal = tmp_path / "fail-read"
+    with subprocess.Popen(
+        [binary, str(config_path), str(fail_read_signal)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+    ) as proc:
+        try:
+            _wait_for_proxy(port, proc)
+            with OpenAI(
+                api_key="not-needed",
+                base_url=f"http://127.0.0.1:{port}/v1",
+                default_headers={OWNER_HEADER: _owner_assertion("alice")},
+                max_retries=0,
+                timeout=10.0,
+            ) as client:
+                yield client, fail_read_signal, access_log
+        finally:
+            proc.kill()
+
+
+def test_files_download_streams_binary_for_the_authorized_tenant(files_download_client):
+    """Exercise the example's Files filter through the OpenAI streaming client."""
+    client, _, _ = files_download_client
+    headers = {"Authorization": openai.Omit()}
+    metadata = client.files.retrieve("file-download", extra_headers=headers)
+    assert metadata.id == "file-download"
+    assert metadata.bytes == 4
+    assert metadata.filename == "COM¹.report?.bin"
+    with client.files.with_streaming_response.content(
+        "file-download", extra_headers=headers
+    ) as response:
+        assert response.headers["content-type"] == "application/octet-stream"
+        assert response.headers["cache-control"] == "no-store"
+        assert response.headers["x-content-type-options"] == "nosniff"
+        assert response.headers["content-disposition"] == (
+            "attachment; filename=\"_OM_.report_.bin\"; filename*=UTF-8''_OM%C2%B9.report_.bin"
+        )
+        assert b"".join(response.iter_bytes()) == b"a\x00\xffz"
+    with pytest.raises(NotFoundError) as foreign:
+        client.files.content(
+            "file-download",
+            extra_headers={
+                **headers,
+                OWNER_HEADER: _owner_assertion("alice", "other-tenant"),
+            },
+        )
+    with pytest.raises(NotFoundError) as missing:
+        client.files.content("file-missing", extra_headers=headers)
+    assert foreign.value.body["type"] == missing.value.body["type"] == "invalid_request_error"
+    assert "authorization" not in foreign.value.response.request.headers
+    assert foreign.value.response.headers.get("cache-control") == "no-store"
+    assert missing.value.response.headers.get("cache-control") == "no-store"
+    assert "content-disposition" not in missing.value.response.headers
+    assert "x-content-type-options" not in missing.value.response.headers
+
+
+def test_files_download_applies_response_policies_and_logs_access(files_download_client):
+    client, _, access_log = files_download_client
+    with client.files.with_streaming_response.content(
+        "file-download",
+        extra_headers={"Authorization": openai.Omit(), "x-test-mask-download": "true"},
+    ) as response:
+        assert response.headers["x-test-download-policy"] == "applied"
+        assert b"".join(response.iter_bytes()) == b"a\x00*z"
+
+    # The access log sink writes asynchronously after the streamed reply.
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        record, newline, _ = access_log.read_text().partition("\n")
+        if newline:
+            break
+        time.sleep(0.01)
+    else:
+        pytest.fail("no access log record for the streamed download")
+    entry = json.loads(record)
+    assert entry["method"] == "GET"
+    assert entry["path"] == "/v1/files/file-download/content"
+    assert entry["status"] == "200"
+    assert entry["response_body_bytes"] == "4"
+
+
+def test_files_download_delivers_first_chunk_before_read_failure(files_download_client):
+    client, fail_read_signal, _ = files_download_client
+    with client.files.with_streaming_response.content(
+        "file-download-fails", extra_headers={"Authorization": openai.Omit()}
+    ) as response:
+        # The SDK exposes the protocol error from its HTTP transport.
+        if isinstance(response.http_response, httpx.Response):
+            from httpx import RemoteProtocolError
+        else:
+            from httpx2 import RemoteProtocolError
+
+        first_chunk = b"a\x00"
+        chunks = response.iter_bytes(chunk_size=len(first_chunk))
+        # The source stays paused until the SDK receives the first chunk.
+        assert next(chunks) == first_chunk
+        fail_read_signal.touch()
+        with pytest.raises(RemoteProtocolError):
+            next(chunks)
 
 
 def _proxy_env(readiness_port: int) -> dict[str, str]:

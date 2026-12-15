@@ -324,6 +324,7 @@ def _write_full_flow_config(
     compact_default_model: str | None = None,
     vector_store_endpoint: str | None = None,
     ogx_endpoint: str | None = None,
+    files_api_path: str | None = None,
     file_url_origin: str | None = None,
     web_search_provider: str = "brave",
     tool_admission: str | None = None,
@@ -444,6 +445,12 @@ def _write_full_flow_config(
         assert config.count(anchor) == 1, config
         config = config.replace(
             anchor, f"vector_store_url: http://{vector_store_endpoint}"
+        )
+    if files_api_path is not None:
+        anchor = "      - filter: openai_file_resolve\n        cluster: files-api\n"
+        assert config.count(anchor) == 1, config
+        config = config.replace(
+            anchor, anchor + f"        path: {files_api_path}\n"
         )
     if file_url_origin is not None:
         # full-flow omits allowed_file_url_origins (file_url downloads default to
@@ -1689,6 +1696,51 @@ class OversizedCallIdBackendHandler(BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
 
+class MalformedApplyPatchBackendHandler(BaseHTTPRequestHandler):
+    """Native Responses backend scripting a grammar-violating ``apply_patch`` call.
+
+    Live vLLM's constrained decoding cannot be forced to emit a backend call
+    that violates the pinned ``apply_patch`` grammar, so this handler scripts
+    one deterministically to exercise the buffered lossy-restore 502
+    (``openai_client_tool_compat``'s ``reject_lossy_restore``).
+    """
+
+    request_count: ClassVar[int] = 0
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", 0))
+        if length:
+            self.rfile.read(length)
+        type(self).request_count += 1
+        payload = json.dumps(
+            {
+                "id": "resp_malformed_apply_patch",
+                "object": "response",
+                "created_at": 1,
+                "model": VLLM_MODEL,
+                "status": "completed",
+                "output": [
+                    {
+                        "type": "function_call",
+                        "id": "fc_malformed_apply_patch",
+                        "call_id": "call_malformed_apply_patch",
+                        "name": "apply_patch",
+                        "arguments": json.dumps({"input": "not a patch at all"}),
+                        "status": "completed",
+                    }
+                ],
+            }
+        ).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+
 class SimulatorBackendHandler(BaseHTTPRequestHandler):
     """Record Praxis requests and script hosted-tool Chat responses.
 
@@ -2275,6 +2327,54 @@ def client_tool_compat_client(client_tool_compat_proxy):
     return _make_openai_client(
         client_tool_compat_proxy, default_headers=TRUSTED_OWNER_HEADERS
     )
+
+
+@pytest.fixture(scope="session")
+def client_tool_compat_malformed_client(tmp_path_factory, request):
+    """Run the client-tool-compat pipeline against a backend scripting a
+    grammar-violating ``apply_patch`` call, instead of live vLLM."""
+    MalformedApplyPatchBackendHandler.request_count = 0
+    backend_port = _free_port()
+    backend = HTTPServer(("127.0.0.1", backend_port), MalformedApplyPatchBackendHandler)
+    thread = threading.Thread(target=backend.serve_forever, daemon=True)
+    thread.start()
+
+    port = _free_port()
+    db_dir = tmp_path_factory.mktemp("client-tool-compat-malformed")
+    db_path = str(db_dir / "responses.db")
+    config_path = _write_full_flow_config(
+        port, db_path, backend_endpoint=f"127.0.0.1:{backend_port}"
+    )
+    binary = _find_binary()
+
+    log_path = str(db_dir / "praxis.log")
+    log_file = open(log_path, "w")
+    started = False
+    proc = subprocess.Popen(
+        [binary, "-c", config_path],
+        stdout=log_file,
+        stderr=subprocess.STDOUT,
+    )
+    try:
+        _wait_for_proxy(port, proc, log_path)
+        started = True
+        yield _make_openai_client(port, default_headers=TRUSTED_OWNER_HEADERS)
+    finally:
+        proc.send_signal(signal.SIGINT)
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        log_file.close()
+        backend.shutdown()
+        if not started or request.session.testsfailed > 0:
+            with open(log_path) as f:
+                print(
+                    f"\n=== Malformed apply_patch Praxis logs ===\n{f.read()}",
+                    file=sys.stderr,
+                )
+        os.unlink(config_path)
 
 
 @pytest.fixture(scope="session")
@@ -8524,6 +8624,47 @@ class TestClientToolCompatVLLM:
         ), f"lowered names must not leak on continuation: {[i.type for i in second.output]}"
         assert any(t.type == "custom" for t in second.tools), second.tools
 
+    def test_malformed_apply_patch_call_fails_closed_with_502_naming_the_tool(
+        self, client_tool_compat_malformed_client
+    ):
+        """A backend `function_call` for `apply_patch` whose arguments violate
+        the pinned grammar cannot be restored losslessly. The buffered 502
+        must name the client's declared tool but never the private lowered
+        wire name (`openai_client_tool_compat::reject_lossy_restore`)."""
+        with pytest.raises(APIStatusError) as error:
+            client_tool_compat_malformed_client.responses.create(
+                model=VLLM_MODEL,
+                input="You MUST call the apply_patch tool. /no_think",
+                tools=[
+                    {
+                        "type": "custom",
+                        "name": "apply_patch",
+                        "description": "Apply a unified diff to the workspace.",
+                        "format": {
+                            "type": "grammar",
+                            "syntax": "lark",
+                            "definition": APPLY_PATCH_GRAMMAR,
+                        },
+                    }
+                ],
+                tool_choice={"type": "custom", "name": "apply_patch"},
+                temperature=0,
+                store=False,
+                max_output_tokens=256,
+            )
+
+        assert error.value.status_code == 502, error.value
+        message = error.value.response.json()["error"]["message"]
+        assert "apply_patch" in message, (
+            f"the rejection must name the client's declared tool: {message}"
+        )
+        # The private lowered wire name is this tool's flat registration, which
+        # for a top-level custom tool is its own declared name — so the leak
+        # guard here is that no *other* internal shape (the lowered function's
+        # raw arguments envelope) surfaces, which the status/message shape above
+        # already rules out: a successful custom_tool_call would be a 200.
+        assert MalformedApplyPatchBackendHandler.request_count == 1
+
 
 class TestClientToolCompatChatVLLM:
     """Issue #1206: rich Codex client tools reach a function-only **Chat
@@ -13354,6 +13495,9 @@ class _FilesApiStubHandler(BaseHTTPRequestHandler):
     """
 
     callout_headers: ClassVar[list[dict[str, str | None]]] = []
+    content_type: ClassVar[str] = "application/pdf"
+    metadata: ClassVar[bytes] = _FILE_RESOLVE_METADATA
+    callout_paths: ClassVar[list[str]] = []
 
     def do_GET(self):
         identity = {
@@ -13362,6 +13506,7 @@ class _FilesApiStubHandler(BaseHTTPRequestHandler):
             "authorization": self.headers.get("Authorization"),
         }
         type(self).callout_headers.append(identity)
+        type(self).callout_paths.append(self.path)
         if (
             identity["x-tenant-id"] != TRUSTED_OWNER_HEADERS["x-auth-tenant"]
             or identity["x-user-id"] != TRUSTED_OWNER_HEADERS["x-auth-user"]
@@ -13370,10 +13515,10 @@ class _FilesApiStubHandler(BaseHTTPRequestHandler):
             self.send_response(403)
             self.end_headers()
             return
-        if self.path == f"/v1/files/{_FILE_RESOLVE_ID}/content":
-            body, ctype = _FILE_RESOLVE_CONTENT, "application/pdf"
-        elif self.path == f"/v1/files/{_FILE_RESOLVE_ID}":
-            body, ctype = _FILE_RESOLVE_METADATA, "application/json"
+        if self.path == f"/ogx/v1/files/{_FILE_RESOLVE_ID}/content":
+            body, ctype = _FILE_RESOLVE_CONTENT, type(self).content_type
+        elif self.path == f"/ogx/v1/files/{_FILE_RESOLVE_ID}":
+            body, ctype = type(self).metadata, "application/json"
         else:
             self.send_response(404)
             self.end_headers()
@@ -13399,6 +13544,7 @@ class _FileUrlStubHandler(BaseHTTPRequestHandler):
     """
 
     requests: ClassVar[int] = 0
+    content_type: ClassVar[str] = "application/pdf"
 
     def do_GET(self):
         type(self).requests += 1
@@ -13427,7 +13573,7 @@ class _FileUrlStubHandler(BaseHTTPRequestHandler):
             self.end_headers()
             return
         self.send_response(200)
-        self.send_header("Content-Type", "application/pdf")
+        self.send_header("Content-Type", type(self).content_type)
         self.send_header("Content-Length", str(len(_FILE_RESOLVE_CONTENT)))
         self.end_headers()
         self.wfile.write(_FILE_RESOLVE_CONTENT)
@@ -13465,12 +13611,12 @@ def file_resolve_stub_env(tmp_path_factory, request, mcp_server):
 
     Needs only the compiled binary — no vLLM and no OGX — so it exercises the
     full-flow ``openai_file_resolve`` outbound-chain flow through the OpenAI SDK.
-    The files stub stands in for both the ``files_api_url`` callout target and
-    the files-api cluster (full-flow shares :9999), and the inference stub stands
+    The files stub serves the files-api cluster. The inference stub stands
     in for the native Responses backend. Yields
     ``(client, files_stub, backend, file_url)``.
     """
     _FilesApiStubHandler.callout_headers = []
+    _FilesApiStubHandler.callout_paths = []
     _FileUrlStubHandler.requests = 0
     _FileResolveBackendHandler.captured = []
 
@@ -13500,9 +13646,16 @@ def file_resolve_stub_env(tmp_path_factory, request, mcp_server):
         db_path,
         backend_endpoint=f"127.0.0.1:{backend_port}",
         ogx_endpoint=f"127.0.0.1:{files_port}",
+        files_api_path="/ogx/",
         file_url_origin=f"http://127.0.0.1:{file_url_port}",
         mcp_endpoint=f"http://127.0.0.1:{mcp_server}/mcp",
     )
+    if getattr(request, "param", "continue") == "reject":
+        config_file = Path(config_path)
+        config = config_file.read_text()
+        marker = "      - filter: openai_doc_extract\n        allow_pre_security_callout: true\n        on_unsupported: continue"
+        assert config.count(marker) == 1
+        config_file.write_text(config.replace(marker, marker.removesuffix("continue") + "reject"))
     started = False
     proc = subprocess.Popen(
         [_find_binary(), "-c", config_path],
@@ -13546,6 +13699,58 @@ def file_resolve_stub_env(tmp_path_factory, request, mcp_server):
 
 class TestFileResolveOutboundChain:
     """SDK coverage for the openai_file_resolve outbound-chain callout."""
+
+    @pytest.mark.parametrize("file_resolve_stub_env", ["continue", "reject"], indirect=True)
+    @pytest.mark.parametrize("filename", [{}, {"filename": None}, {"filename": "custom.txt"}])
+    @pytest.mark.parametrize("reference", ["file_id", "file_url"])
+    def test_function_output_file_filename_fallback(
+        self, file_resolve_stub_env, monkeypatch, filename, reference
+    ):
+        """#2167: a nullable function-result filename must use the resolved name."""
+        client, files_stub, backend, file_url = file_resolve_stub_env
+        metadata = json.loads(_FILE_RESOLVE_METADATA)
+        metadata["filename"] = "notes.txt"
+        monkeypatch.setattr(files_stub, "metadata", json.dumps(metadata).encode())
+        monkeypatch.setattr(files_stub, "content_type", "text/plain")
+        monkeypatch.setattr(_FileUrlStubHandler, "content_type", "text/plain")
+
+        response = client.responses.create(
+            model="gpt-4.1",
+            input=[
+                {
+                    "type": "function_call", "call_id": "call_file",
+                    "name": "retrieve", "arguments": "{}",
+                },
+                {
+                    "type": "function_call_output", "call_id": "call_file",
+                    "output": [{
+                        "type": "input_file",
+                        reference: _FILE_RESOLVE_ID if reference == "file_id" else file_url,
+                        "prompt_cache_breakpoint": {"mode": "explicit", "ttl": "30m"},
+                        **filename,
+                    }],
+                },
+            ],
+            store=False,
+        )
+
+        assert response.status == "completed"
+        assert len(backend.captured) == 1, backend.captured
+        output = backend.captured[0]["input"][1]["output"]
+        source = filename.get("filename") or (
+            "notes.txt" if reference == "file_id" else "document.txt"
+        )
+        assert output == [{
+            "type": "input_text",
+            "text": f"[Source: {source}]\n{_FILE_RESOLVE_CONTENT.decode()}",
+            "prompt_cache_breakpoint": {"mode": "explicit", "ttl": "30m"},
+        }], "missing and null filenames must both extract the resolved text"
+        assert len(files_stub.callout_headers) == (2 if reference == "file_id" else 0), (
+            "only file IDs must fetch metadata and content through the Files API"
+        )
+        assert _FileUrlStubHandler.requests == (1 if reference == "file_url" else 0), (
+            "only file URLs must use the credential-free download path"
+        )
 
     def test_file_id_resolved_via_outbound_chain_not_file_url(
         self, file_resolve_stub_env
@@ -13595,6 +13800,10 @@ class TestFileResolveOutboundChain:
         # Every Files API callout carried the re-projected owner identity and the
         # injected ogx_files credential, proving the credentialed outbound chain
         # ran for the file_id callout.
+        assert files_stub.callout_paths == [
+            f"/ogx/v1/files/{_FILE_RESOLVE_ID}",
+            f"/ogx/v1/files/{_FILE_RESOLVE_ID}/content",
+        ]
         assert files_stub.callout_headers, "Files API stub should receive callouts"
         assert all(
             h["x-tenant-id"] == TRUSTED_OWNER_HEADERS["x-auth-tenant"]

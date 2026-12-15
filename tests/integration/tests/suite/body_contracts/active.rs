@@ -51,6 +51,7 @@ fn request(input: &str, tools: &str) -> String {
 /// Classify and mutate a complete Responses request before native forwarding.
 /// `openai_mcp_connector` accepting request-named servers, whose calls run an
 /// `outbound_chain` holding `policy`.
+#[cfg(feature = "openai-mcp-tools")]
 fn request_named_mcp_connector() -> String {
     praxis_test_utils::resolve_example_config_paths(
         "- filter: openai_mcp_connector\n  require_connector: false\n  outbound_chain:\n    name: mcp-egress\n    filters:\n      - filter: policy\n        config_path: examples/configs/openai/responses/mcp-egress.ppe.yaml\n        body_access: read_only",
@@ -102,14 +103,24 @@ async fn file_resolution_changes_only_reference_fields() {
             (200, "Hello from file!".to_owned()),
         ])
         .start_with_shutdown();
-        let filters = chain(&format!(
-            "openai_file_resolve\n  allow_pre_security_callout: true\n  files_api_url: http://127.0.0.1:{}",
-            files.port()
-        ));
-        let forwarded = super::forward(&filters, "/v1/responses", body.as_bytes(), chunked).await;
+        let filters = chain("openai_file_resolve\n  allow_pre_security_callout: true\n  cluster: files-api");
+        let inference = StatefulCapturingBackend::new(vec![(200, "{}".to_owned())]).start_with_shutdown();
+        let mut config = super::capture_config(&filters, inference.port());
+        let files_cluster =
+            serde_yaml::from_str(&format!("name: files-api\nendpoints: ['127.0.0.1:{}']", files.port())).unwrap();
+        config.clusters.push(files_cluster);
+        let proxy = praxis_test_utils::start_proxy(&config);
+        let response = super::send_raw(proxy.addr(), "/v1/responses", body.as_bytes(), chunked, &[]).await;
+        assert!(
+            response.starts_with(b"HTTP/1.1 200"),
+            "{}",
+            String::from_utf8_lossy(&response)
+        );
+        let requests = inference.requests();
+        let forwarded = requests[0].body.as_bytes();
         let actual = changed(
             &body,
-            &forwarded,
+            forwarded,
             &[
                 "/input/0/content/0/file_id",
                 "/input/0/content/0/file_data",

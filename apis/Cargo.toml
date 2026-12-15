@@ -51,7 +51,13 @@ openai-conversations = ["store", "dep:jsonschema", "dep:utoipa"]
 openai-files = ["store", "experimental", "dep:utoipa"]
 # Streaming S3 byte storage for Files with OpenSSL signing and caller-supplied
 # HTTP transport.
-openai-files-s3 = ["openai-files", "dep:object_store", "object_store/aws-base"]
+openai-files-s3 = [
+    "openai-files",
+    "dep:object_store",
+    "object_store/aws-core",
+    # object_store 0.14.3 gates STRICT_PATH_ENCODE_SET on aws-base or gcp-base.
+    "object_store/gcp-base",
+]
 # Context compaction with tiktoken token estimation.
 openai-compact = ["store", "dep:tiktoken-rs"]
 # MCP client transport over filtered subrequests and the public session
@@ -140,6 +146,7 @@ schemars = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
 tokio-util = { workspace = true }
+toml = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [[bench]]

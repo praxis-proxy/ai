@@ -135,6 +135,43 @@ fn drifted_vllm_image_is_reported_per_site() {
 }
 
 #[test]
+fn drifted_vllm_cpu_image_is_reported_per_site() {
+    for (path, from, to) in [
+        ("vllm/Containerfile.cpu", "@sha256:", "@sha256:0"),
+        // Drop a space from the anchor but keep the digest parseable, so the
+        // site anchor no longer matches what the manifest carries.
+        (
+            "vllm/images-cpu.json",
+            "\"base_image\": \"docker.io/",
+            "\"base_image\":\"docker.io/",
+        ),
+    ] {
+        let errors = errors_with(path, from, to);
+        assert_reported(&errors, &["vLLM CPU image", path]);
+    }
+}
+
+#[test]
+fn diverging_vllm_release_tags_are_reported() {
+    // Derive the mutation from the current CPU pin so the next valid image
+    // bump keeps the test working; only the release tag changes, to a value
+    // no real release can carry.
+    let repo = Repo::new(workspace_root());
+    let manifests = Manifests::load(&repo).expect("manifests should parse");
+    let cpu = Pin::VllmCpu
+        .current(&manifests)
+        .expect("the CPU image pin should resolve")
+        .to_owned();
+    let (name_tag, digest) = cpu.split_once("@sha256:").expect("the CPU image pin carries a digest");
+    let (name, _) = name_tag
+        .rsplit_once(':')
+        .expect("the CPU image pin carries a release tag");
+    let diverged = format!("{name}:v0.0.0@sha256:{digest}");
+    let errors = errors_with(manifest::IMAGES_CPU, &cpu, &diverged);
+    assert_reported(&errors, &["same upstream release tag"]);
+}
+
+#[test]
 fn diverging_manifest_images_are_reported() {
     for path in [manifest::CLAUDE, manifest::CODEX] {
         let errors = errors_with(path, "base_image = \"docker.io/", "base_image = \"quay.io/");
@@ -358,7 +395,9 @@ mod bump {
 
     use super::super::{
         Repo,
-        bump::{carry_codex_recording, checklist, display_version, names_version},
+        bump::{
+            Outcome, VllmSide, carry_codex_recording, checklist, display_version, names_version, vllm_pair_outcomes,
+        },
         sites::{Pin, Site},
         upstream::{
             is_stable, newest_in_series, newest_release, parse_claude_checksum, parse_hub_digest, parse_release,
@@ -494,7 +533,9 @@ mod bump {
     #[test]
     fn vllm_display_version_is_the_bare_tag() {
         let image = format!("docker.io/vllm/vllm-openai:v0.32.0@sha256:{}", "d".repeat(64));
+        let cpu_image = format!("docker.io/vllm/vllm-openai-cpu:v0.32.0@sha256:{}", "d".repeat(64));
         assert_eq!(display_version(Pin::Vllm, &image), "0.32.0");
+        assert_eq!(display_version(Pin::VllmCpu, &cpu_image), "0.32.0");
         assert_eq!(display_version(Pin::Pi, "1.4.0"), "1.4.0");
     }
 
@@ -609,6 +650,157 @@ mod bump {
                 .pointer("/metadata/codex_cli_version")
                 .and_then(serde_json::Value::as_str),
             Some("1.1.0")
+        );
+    }
+
+    /// A pair side whose repository name is taken from its pinned value.
+    fn vllm_side(pin: Pin, old: &str, digest: Option<&str>) -> VllmSide {
+        let (name_tag, _) = old.split_once('@').expect("test pins carry a digest");
+        let (name, _) = name_tag.rsplit_once(':').expect("test pins carry a tag");
+        VllmSide {
+            pin,
+            old: old.to_owned(),
+            name: name.to_owned(),
+            digest: digest.map(str::to_owned),
+        }
+    }
+
+    /// The new references of every side the pair decided to bump.
+    fn bumped_references(sides: [VllmSide; 2], tag: &str) -> Vec<String> {
+        vllm_pair_outcomes(sides, tag)
+            .into_iter()
+            .filter_map(|outcome| match outcome {
+                Outcome::Bump(update) => Some(update.new),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Both sides' skip reasons; a side that was not skipped is missing here,
+    /// so the length assertion in the caller covers it.
+    fn skipped_reasons(sides: [VllmSide; 2], tag: &str) -> Vec<String> {
+        vllm_pair_outcomes(sides, tag)
+            .into_iter()
+            .filter_map(|outcome| match outcome {
+                Outcome::Skipped(_, reason) => Some(reason),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn vllm_pair_bumps_both_images_to_one_release() {
+        let sides = [
+            vllm_side(
+                Pin::Vllm,
+                "docker.io/vllm/vllm-openai:v0.34.0@sha256:old-gpu",
+                Some("sha256:new-gpu"),
+            ),
+            vllm_side(
+                Pin::VllmCpu,
+                "docker.io/vllm/vllm-openai-cpu:v0.34.0@sha256:old-cpu",
+                Some("sha256:new-cpu"),
+            ),
+        ];
+        assert_eq!(
+            bumped_references(sides, "v0.35.0"),
+            [
+                "docker.io/vllm/vllm-openai:v0.35.0@sha256:new-gpu",
+                "docker.io/vllm/vllm-openai-cpu:v0.35.0@sha256:new-cpu",
+            ],
+            "a release published for both images must bump both sides"
+        );
+    }
+
+    #[test]
+    fn vllm_pair_stays_current_when_both_images_match() {
+        let sides = [
+            vllm_side(
+                Pin::Vllm,
+                "docker.io/vllm/vllm-openai:v0.35.0@sha256:gpu",
+                Some("sha256:gpu"),
+            ),
+            vllm_side(
+                Pin::VllmCpu,
+                "docker.io/vllm/vllm-openai-cpu:v0.35.0@sha256:cpu",
+                Some("sha256:cpu"),
+            ),
+        ];
+        for outcome in vllm_pair_outcomes(sides, "v0.35.0") {
+            assert!(
+                matches!(outcome, Outcome::Current(Pin::Vllm | Pin::VllmCpu, _)),
+                "sides already at the release stay current"
+            );
+        }
+    }
+
+    /// Two pairs, each with exactly one side unpublished: the GPU side, then
+    /// the CPU side.
+    fn pairs_with_one_unpublished_side() -> [[VllmSide; 2]; 2] {
+        [
+            [
+                vllm_side(Pin::Vllm, "docker.io/vllm/vllm-openai:v0.34.0@sha256:old", None),
+                vllm_side(
+                    Pin::VllmCpu,
+                    "docker.io/vllm/vllm-openai-cpu:v0.34.0@sha256:old",
+                    Some("sha256:new-cpu"),
+                ),
+            ],
+            [
+                vllm_side(
+                    Pin::Vllm,
+                    "docker.io/vllm/vllm-openai:v0.34.0@sha256:old",
+                    Some("sha256:new-gpu"),
+                ),
+                vllm_side(Pin::VllmCpu, "docker.io/vllm/vllm-openai-cpu:v0.34.0@sha256:old", None),
+            ],
+        ]
+    }
+
+    #[test]
+    fn vllm_pair_skips_both_when_either_image_is_unpublished() {
+        for sides in pairs_with_one_unpublished_side() {
+            let unpublished = sides
+                .iter()
+                .find(|side| side.digest.is_none())
+                .map(|side| format!("`{}:v0.35.0`", side.name))
+                .expect("each pair has one unpublished side");
+            let reasons = skipped_reasons(sides, "v0.35.0");
+            assert_eq!(reasons.len(), 2, "the published side skips with the unpublished one");
+            assert_eq!(reasons.first(), reasons.last(), "both sides carry the same pair reason");
+            assert!(
+                reasons.first().is_some_and(|reason| reason.contains(&unpublished)),
+                "the reason names the unpublished image: expected `{unpublished}` in {reasons:?}"
+            );
+            assert!(
+                reasons
+                    .first()
+                    .is_some_and(|reason| reason.contains("neither was staged")),
+                "the reason says the pair moved as one: {reasons:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn vllm_pair_can_move_one_side_when_only_its_digest_changed() {
+        // Both images are published for the discovered release; the GPU pin
+        // already carries its digest, the CPU pin does not.
+        let sides = [
+            vllm_side(
+                Pin::Vllm,
+                "docker.io/vllm/vllm-openai:v0.35.0@sha256:gpu",
+                Some("sha256:gpu"),
+            ),
+            vllm_side(
+                Pin::VllmCpu,
+                "docker.io/vllm/vllm-openai-cpu:v0.35.0@sha256:stale",
+                Some("sha256:fresh"),
+            ),
+        ];
+        assert_eq!(
+            bumped_references(sides, "v0.35.0"),
+            ["docker.io/vllm/vllm-openai-cpu:v0.35.0@sha256:fresh"],
+            "only the side whose digest moved bumps; the other stays current"
         );
     }
 }

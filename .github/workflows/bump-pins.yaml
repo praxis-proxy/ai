@@ -4,10 +4,11 @@ name: Bump Pins
 # Weekly pinned-client and vLLM bump, daily Praxis Core refresh
 #
 # Runs `cargo xtask bump-pins`, which moves the pinned coding clients (Claude
-# Code, OpenCode 1.x/2.x, pi, Codex) and the vLLM GPU image to their latest
-# upstream releases, rewrites every site from the manifests, swaps the checksum
-# fixtures, carries the Codex WebSocket recording forward, and validates the
-# result with `check-pins` (see xtask/src/pins/bump.rs).
+# Code, OpenCode 1.x/2.x, pi, Codex) and both vLLM base images (GPU and CPU,
+# in lockstep) to their latest upstream releases, rewrites every site from the
+# manifests, swaps the checksum fixtures, carries the Codex WebSocket recording
+# forward, and validates the result with `check-pins` (see
+# xtask/src/pins/bump.rs).
 #
 # The weekly run opens a draft PR from the `bot/bump-pins` branch whose body
 # is the re-validation checklist. It never auto-merges: lane-tested claims are
@@ -40,7 +41,7 @@ on:
         type: boolean
         default: false
       pins:
-        description: "Space-separated pins to bump (claude opencode opencode-v2 pi codex vllm); empty for all"
+        description: "Space-separated pins to bump (claude opencode opencode-v2 pi codex vllm vllm-cpu); empty for all"
         required: false
         default: ""
 
@@ -57,7 +58,7 @@ env:
   PR_TITLE: >-
     ${{ (github.event.schedule == '37 5 * * *' || inputs.praxis-core == true)
         && 'chore(deps): refresh Praxis Core main pin'
-        || 'chore(pins): bump pinned clients and vLLM image' }}
+        || 'chore(pins): bump pinned clients and vLLM images' }}
 
 jobs:
   bump:

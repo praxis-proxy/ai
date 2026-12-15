@@ -264,7 +264,7 @@ fn stateful_filters() -> Vec<&'static str> {
     #[cfg(feature = "store")]
     filters.push("openai_responses_rehydrate");
     #[cfg(feature = "openai-file-resolve-filter")]
-    filters.push("openai_file_resolve\n  allow_pre_security_callout: true\n  files_api_url: http://127.0.0.1:9");
+    filters.push("openai_file_resolve\n  allow_pre_security_callout: true\n  cluster: backend");
     #[cfg(feature = "openai-mcp-tools")]
     filters.extend(["openai_mcp_connector\n- filter: openai_responses_proxy"]);
     filters
@@ -489,12 +489,10 @@ fn capture_config(filters: &str, backend_port: u16) -> Config {
     let load_balancer = if terminal {
         String::new()
     } else {
-        format!(
-            "      - filter: load_balancer\n        clusters:\n          - name: backend\n            endpoints: ['127.0.0.1:{backend_port}']\n"
-        )
+        "      - filter: load_balancer\n        clusters:\n          - name: backend\n".to_owned()
     };
     Config::from_yaml(&format!(
-        "listeners:\n  - name: test\n    address: 127.0.0.1:{}\n    filter_chains: [test]\nfilter_chains:\n  - name: test\n    filters:\n{filters}{router}{load_balancer}insecure_options:\n  allow_private_endpoints: true\n  allow_private_upstreams: true\n",
+        "clusters:\n  - name: backend\n    endpoints: ['127.0.0.1:{backend_port}']\nlisteners:\n  - name: test\n    address: 127.0.0.1:{}\n    filter_chains: [test]\nfilter_chains:\n  - name: test\n    filters:\n{filters}{router}{load_balancer}insecure_options:\n  allow_private_endpoints: true\n  allow_private_upstreams: true\n",
         free_port()
     )).expect("body contract pipeline must parse")
 }

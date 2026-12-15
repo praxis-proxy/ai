@@ -109,10 +109,14 @@ Details per use case:
   agentic loop transition to its client-tool compatibility example. The native
   case enables `native_tool_compat` to expose search to function-only inference. A host-side
   relay records the real Tavily exchange while the isolated CLI reaches Praxis.
-  A passing case requires a completed CLI answer citing a returned source URL.
+  A passing case requires a clean completed CLI turn and valid Tavily exchanges
+  on every model, plus a completed answer citing an exact returned source URL.
   On a citation mismatch, the search step reports how many URLs Tavily returned,
   how many URL tokens the final answer contained, and whether a trailing slash
-  alone separated any pair. Only an exact URL match passes.
+  alone separated any pair. Only an exact URL match passes, except on the
+  known-limited Qwen3-8B, where the citation is recorded `unverified` instead
+  (see the known-limitation section below; a candidate dispatch never uses that
+  fallback).
   Read the independent `codex_native_search` and `codex_translated_search` results
   in `suites.codex_acceptance.cases`. Fork PRs and compaction-only runs skip both.
 - **Claude Code.** A pinned Claude Code binary completes the same multi-step
@@ -310,6 +314,19 @@ oracle classifies each failure (`WebSearchFailure`):
   answer. On `qwen3-8b` these are skipped with an `XFAIL (...)` line, and
   the child must still run to completion cleanly through Praxis.
 
+The Codex live web-search lanes see the other half of the same limitation.
+Codex declares the hosted `web_search` tool with default tool choice; Qwen3-8B
+opens the search loop and completes its turn — the relay observes real,
+correctly credentialed Tavily exchanges — but does not reliably copy a
+returned source URL into the final answer, citing a URL of its own or none at
+all. Every assertion up to the citation stays hard on every model: a clean
+completed CLI turn through Praxis, HTTP-only transport, and valid
+authenticated Tavily exchanges. Only the exact-citation assertion is XFAIL on
+`WEB_SEARCH_XFAIL_MODEL` (`codex_http.rs`): the case records `cited live
+search source` as `unverified` and logs an `XFAIL (...)` line. A candidate
+dispatch never uses the fallback, so a qualifying model must still cite a
+returned URL verbatim.
+
 Having the proxy force `tool_choice` for the managed web-search tool would let
 this lane drop the XFAIL. That is tracked separately as a possible filter
 feature.
@@ -456,7 +473,7 @@ VLLM_MODEL=Qwen/Qwen3-8B VLLM_TEST_BACKEND=live \
   regression, the headless `opencode run` and `pi --print` forms, each
   OpenCode major's credential recipes, and how the 2.x plugin and pi's
   credential recipe behave when they fail.
-- [`vllm/README.md`](../../vllm/README.md): GPU container build, run, health
-  check, and hardware/model rationale.
+- [`vllm/README.md`](../../vllm/README.md): vLLM container build, run, health
+  check, and hardware/model rationale (GPU and CPU).
 - [llmd-integration-testing.md](llmd-integration-testing.md): adjacent CPU-side
   `llm-d-inference-sim` tests.
