@@ -656,6 +656,7 @@ filter_chains:
       - filter: anthropic_classifier_review
         cluster: classifier
         model: guard
+        system_prompt: POLICY
       - filter: router
         routes:
           - path_prefix: /

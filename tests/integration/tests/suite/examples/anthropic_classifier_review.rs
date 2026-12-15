@@ -10,8 +10,8 @@
 use std::collections::HashMap;
 
 use praxis_test_utils::{
-    StatefulCapturingBackend, StatefulCapturingGuard, free_port, http_send, json_post_with_header, load_example_config,
-    parse_body, parse_status, start_proxy,
+    StatefulCapturingBackend, StatefulCapturingGuard, example_config_path, free_port, http_send, json_post_with_header,
+    load_example_config, parse_body, parse_status, start_proxy,
 };
 use serde_json::{Value, json};
 
@@ -183,5 +183,21 @@ fn classifier_failure_reports_unsupported() {
         streamed_results(&parse_body(&raw)),
         json!([{"type": "dangerous_tool_use", "status": {"type": "unsupported"}}]),
         "the example's on_failure policy is reported to the client"
+    );
+}
+
+#[test]
+fn example_loads_unmodified() {
+    // `load_example_config` adds `allow_private_endpoints`, so read the file
+    // as shipped: its loopback endpoints need the example's own opt-in.
+    let path = example_config_path(EXAMPLE);
+    let yaml = std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("read {path}: {error}"));
+    praxis_core::config::Config::from_yaml(&yaml).expect("the shipped example must load as written");
+
+    let without_opt_in = yaml.replace("allow_private_endpoints: true", "allow_private_endpoints: false");
+    assert_ne!(without_opt_in, yaml, "the example must carry the opt-in");
+    assert!(
+        praxis_core::config::Config::from_yaml(&without_opt_in).is_err(),
+        "the opt-in is what lets the loopback endpoints load"
     );
 }

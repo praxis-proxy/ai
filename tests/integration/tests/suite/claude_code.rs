@@ -717,7 +717,8 @@ impl ReviewRoute {
         let config = self.config(proxy_port, backend_port);
         let config = config.replacen(
             "    filters:",
-            "    filters:\n      - filter: anthropic_classifier_review\n        cluster: classifier\n        model: guard",
+            "    filters:\n      - filter: anthropic_classifier_review\n        cluster: classifier\n        model: guard\n        \
+             system_prompt: POLICY",
             1,
         );
         format!(

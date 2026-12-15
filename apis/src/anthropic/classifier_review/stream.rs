@@ -4,16 +4,18 @@
 //! Incremental review of a streamed Messages response.
 //!
 //! Every event is forwarded as it completes. `tool_use` blocks are assembled
-//! from their deltas; the `message_delta` that carries the stop reason is held
-//! only while the classifier runs, then forwarded with `safeguard_results`
-//! added to its `delta`, where Claude Code reads the verdicts.
+//! from their deltas. [`StreamReview::push`] stops at the `message_delta` that
+//! carries the stop reason and returns it as a [`PendingReview`]; the filter
+//! awaits the classifier, and [`StreamReview::finish`] forwards that event with
+//! `safeguard_results` added to its `delta`, where Claude Code reads the
+//! verdicts, followed by the events after it.
 
 use std::{borrow::Cow, collections::HashMap};
 
-use serde_json::Value;
+use serde_json::{Map, Value, value::RawValue};
 
 use super::{
-    super::tool_stream::{SseParser, StreamError},
+    super::tool_stream::{SseEvent, SseParser, StreamError},
     classify::{SAFEGUARD_RESULTS, ToolCall},
 };
 
@@ -29,13 +31,32 @@ struct OpenCall {
     partial: String,
 }
 
-/// What the review callback is asked to judge.
+/// What the classifier is asked to judge.
 pub(super) struct ReviewInput<'a> {
     /// Complete tool calls of the response, in stream order.
     pub calls: &'a [ToolCall<'static>],
     /// The calls' input exceeded the configured bound, so they cannot be
     /// reviewed.
     pub too_long: bool,
+}
+
+/// Bytes to forward from one chunk, and the terminal event waiting for
+/// verdicts when the chunk reached it.
+pub(super) struct Pushed {
+    /// Events completed before the terminal `message_delta`.
+    pub output: Vec<u8>,
+    /// The terminal `message_delta` and the events after it in the same chunk.
+    pub pending: Option<PendingReview>,
+}
+
+/// The terminal `message_delta`, held while the classifier runs.
+pub(super) struct PendingReview {
+    /// The terminal event's `delta` object, where the verdicts go.
+    event: Value,
+    /// Events of the same chunk that followed it.
+    rest: std::vec::IntoIter<SseEvent>,
+    /// Whether the chunk ended the stream.
+    end_of_stream: bool,
 }
 
 /// Per-response streaming review state, kept in the filter's private state.
@@ -73,36 +94,86 @@ impl StreamReview {
         self.phase == Phase::Reviewed
     }
 
-    /// Feed one response chunk and return the bytes to forward.
+    /// The calls to judge, once [`Self::push`] returned a [`PendingReview`].
+    pub(super) fn input(&self) -> ReviewInput<'_> {
+        ReviewInput {
+            calls: &self.calls,
+            too_long: self.too_long,
+        }
+    }
+
+    /// Feed one response chunk.
     ///
     /// `limit` bounds one SSE event and the response's accumulated tool input.
-    /// `review` runs once, on the terminal `message_delta`, and returns the
-    /// `safeguard_results` value.
-    pub(super) fn push(
-        &mut self,
-        chunk: &[u8],
-        end_of_stream: bool,
-        limit: usize,
-        review: &mut dyn FnMut(ReviewInput<'_>) -> Value,
-    ) -> Vec<u8> {
+    /// Returns the bytes to forward now and, when the chunk reached the
+    /// terminal `message_delta`, the [`PendingReview`] to pass to
+    /// [`Self::finish`] with the verdicts.
+    pub(super) fn push(&mut self, chunk: &[u8], end_of_stream: bool, limit: usize) -> Pushed {
         if self.phase == Phase::Failed {
-            return Vec::new();
+            return Pushed {
+                output: Vec::new(),
+                pending: None,
+            };
         }
         let events = match self.parser.push(chunk, end_of_stream, limit) {
             Ok(events) => events,
             Err(error) => {
                 self.phase = Phase::Failed;
                 self.release();
-                return error_event(&error);
+                return Pushed {
+                    output: error_event(&error),
+                    pending: None,
+                };
             },
         };
         let mut output = Vec::with_capacity(chunk.len());
-        for event in events {
-            let mut data = event.data;
-            if self.phase == Phase::Observing {
-                self.observe(&mut data, limit, review);
+        let pending = self.forward(events.into_iter(), end_of_stream, limit, &mut output);
+        if pending.is_none() && end_of_stream {
+            self.release();
+        }
+        Pushed { output, pending }
+    }
+
+    /// Write `events` to `output` up to the terminal `message_delta`, which is
+    /// returned with the events after it.
+    fn forward(
+        &mut self,
+        mut events: std::vec::IntoIter<SseEvent>,
+        end_of_stream: bool,
+        limit: usize,
+        output: &mut Vec<u8>,
+    ) -> Option<PendingReview> {
+        while let Some(event) = events.next() {
+            if self.phase == Phase::Observing && self.observe(&event.data, limit) {
+                return Some(PendingReview {
+                    event: event.data,
+                    rest: events,
+                    end_of_stream,
+                });
             }
-            write_event(&mut output, &data);
+            write_event(output, &event.data);
+        }
+        None
+    }
+
+    /// Forward the held terminal event with `results` added to its `delta`,
+    /// then the events that followed it.
+    pub(super) fn finish(&mut self, pending: PendingReview, results: Value) -> Vec<u8> {
+        let PendingReview {
+            mut event,
+            rest,
+            end_of_stream,
+        } = pending;
+        // `observe` holds only an event whose `delta` is an object.
+        if let Some(delta) = event.get_mut("delta").and_then(Value::as_object_mut) {
+            delta.insert(SAFEGUARD_RESULTS.to_owned(), results);
+        }
+        self.phase = Phase::Reviewed;
+        self.release();
+        let mut output = Vec::new();
+        write_event(&mut output, &event);
+        for event in rest {
+            write_event(&mut output, &event.data);
         }
         if end_of_stream {
             self.release();
@@ -110,8 +181,9 @@ impl StreamReview {
         output
     }
 
-    /// Track tool calls and attach verdicts to the terminal `message_delta`.
-    fn observe(&mut self, data: &mut Value, limit: usize, review: &mut dyn FnMut(ReviewInput<'_>) -> Value) {
+    /// Track tool calls. Returns `true` for the terminal `message_delta`,
+    /// after closing any open blocks so every call is ready for review.
+    fn observe(&mut self, data: &Value, limit: usize) -> bool {
         match data.get("type").and_then(Value::as_str) {
             Some("content_block_start") => self.open_block(data, limit),
             Some("content_block_delta") => self.append_delta(data, limit),
@@ -120,30 +192,17 @@ impl StreamReview {
                     self.close_block(index);
                 }
             },
-            Some("message_delta") if data.pointer("/delta/stop_reason").is_some_and(Value::is_string) => {
-                self.attach_verdicts(data, review);
+            Some("message_delta") if is_terminal_delta(data) => {
+                let mut open: Vec<u64> = self.open.keys().copied().collect();
+                open.sort_unstable();
+                for index in open {
+                    self.close_block(index);
+                }
+                return true;
             },
             _ => {},
         }
-    }
-
-    /// Close any open blocks, review the calls, and add the verdicts to the
-    /// terminal `message_delta`.
-    fn attach_verdicts(&mut self, data: &mut Value, review: &mut dyn FnMut(ReviewInput<'_>) -> Value) {
-        let mut open: Vec<u64> = self.open.keys().copied().collect();
-        open.sort_unstable();
-        for index in open {
-            self.close_block(index);
-        }
-        let results = review(ReviewInput {
-            calls: &self.calls,
-            too_long: self.too_long,
-        });
-        if let Some(delta) = data.get_mut("delta").and_then(Value::as_object_mut) {
-            delta.insert(SAFEGUARD_RESULTS.to_owned(), results);
-        }
-        self.phase = Phase::Reviewed;
-        self.release();
+        false
     }
 
     /// Record a `tool_use` block start.
@@ -212,7 +271,7 @@ impl StreamReview {
                 call.initial = Value::Null;
             }
             for call in &mut self.calls {
-                call.input = Cow::Owned(Value::Null);
+                call.input = Cow::Borrowed(RawValue::NULL);
             }
             return false;
         }
@@ -220,19 +279,25 @@ impl StreamReview {
     }
 
     /// Move a finished block to the completed calls.
+    ///
+    /// Streamed input is kept as the model wrote it, so the classifier judges
+    /// the same text the client parses, including numbers `serde_json` cannot
+    /// hold exactly. Input that is not valid JSON is sent as a JSON string.
     fn close_block(&mut self, index: u64) {
         let Some(call) = self.open.remove(&index) else {
             return;
         };
         let input = if call.partial.is_empty() {
-            call.initial
+            serde_json::value::to_raw_value(&call.initial)
+        } else if serde_json::from_str::<&RawValue>(&call.partial).is_ok() {
+            RawValue::from_string(call.partial)
         } else {
-            serde_json::from_str(&call.partial).unwrap_or(Value::String(call.partial))
+            serde_json::value::to_raw_value(&call.partial)
         };
         self.calls.push(ToolCall {
             id: Cow::Owned(call.id),
             name: Cow::Owned(call.name),
-            input: Cow::Owned(input),
+            input: input.map_or(Cow::Borrowed(RawValue::NULL), Cow::Owned),
         });
     }
 
@@ -241,6 +306,15 @@ impl StreamReview {
         self.open = HashMap::new();
         self.calls = Vec::new();
     }
+}
+
+/// Whether `data` is the `message_delta` that carries the stop reason, with
+/// the `delta` object the verdicts are added to.
+fn is_terminal_delta(data: &Value) -> bool {
+    data.get("delta")
+        .and_then(Value::as_object)
+        .and_then(|delta: &Map<String, Value>| delta.get("stop_reason"))
+        .is_some_and(Value::is_string)
 }
 
 /// Append one SSE event, named after its `type`.

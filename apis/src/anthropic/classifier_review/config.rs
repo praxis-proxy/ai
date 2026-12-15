@@ -13,17 +13,31 @@ use crate::callout_policy;
 pub(super) const FILTER_NAME: &str = "anthropic_classifier_review";
 
 /// Default classifier callout timeout.
-const DEFAULT_TIMEOUT_MS: u64 = 15_000;
+///
+/// Claude Code 2.1.332 gives its own classifier model requests 60 seconds per
+/// attempt. A timeout denies the turn's calls, so the default matches the
+/// client rather than cutting a slower classifier model short.
+const DEFAULT_TIMEOUT_MS: u64 = 60_000;
 
-/// Default bound on the buffered request, a buffered response, one SSE event,
-/// and the accumulated tool-call input of one response.
+/// Default bound on a buffered response, one SSE event, and the accumulated
+/// tool-call input of one response.
+///
+/// Matches the 16 MiB event and body bounds of
+/// `openai_chat_completions_to_anthropic` and the MCP SSE transport.
 const DEFAULT_MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 /// Default bound on the serialized classifier prompt.
-const DEFAULT_MAX_CLASSIFIER_INPUT_BYTES: usize = 256 * 1024;
+///
+/// Claude Code 2.1.332 budgets `classifier_context` alone to 256,000 bytes
+/// and withholds it above 1,040,000 bytes, so 1 MiB holds the largest context
+/// the client sends; the user text and tool calls share what remains.
+const DEFAULT_MAX_CLASSIFIER_INPUT_BYTES: usize = 1024 * 1024;
 
 /// Default bound on the classifier's buffered response.
-const DEFAULT_MAX_CLASSIFIER_RESPONSE_BYTES: usize = 64 * 1024;
+///
+/// Matches the 1 MiB bound on the other model-backed callouts, Responses
+/// compaction and the `NeMo` guardrails provider.
+const DEFAULT_MAX_CLASSIFIER_RESPONSE_BYTES: usize = 1024 * 1024;
 
 // -----------------------------------------------------------------------------
 // Raw Config
@@ -49,12 +63,12 @@ pub(super) struct ClassifierReviewConfig {
     #[serde(default = "default_outbound_chain")]
     pub outbound_chain: ChainRef,
 
-    /// Replaces the built-in classifier policy prompt. The prompt must ask for
-    /// the JSON verdict object the filter parses.
-    #[serde(default)]
-    pub system_prompt: Option<String>,
+    /// Classifier policy prompt, sent as the system message. It decides which
+    /// calls run without approval, and must ask for the JSON verdict object
+    /// the filter parses.
+    pub system_prompt: String,
 
-    /// Classifier callout timeout in milliseconds. Defaults to 15000.
+    /// Classifier callout timeout in milliseconds. Defaults to 60000.
     #[serde(default)]
     pub timeout_ms: Option<u64>,
 
@@ -62,15 +76,24 @@ pub(super) struct ClassifierReviewConfig {
     #[serde(default)]
     pub on_failure: ReviewFailure,
 
-    /// Bound on the buffered request, a buffered response, one SSE event, and
-    /// the tool-call input of one response. Defaults to 16 MiB.
+    /// Bound on a buffered response, one SSE event, and the tool-call input of
+    /// one response. A larger response is forwarded without
+    /// `safeguard_results`. Defaults to 16 MiB.
     #[serde(default)]
     pub max_body_bytes: Option<usize>,
 
-    /// Bound on the serialized classifier prompt. Larger reviews are reported
-    /// to the client as `input_too_long` without a callout. Defaults to 256 KiB.
+    /// Bound on the serialized classifier prompt. Recent user text fills what
+    /// the context and tool calls leave; a review whose context and calls
+    /// exceed it is reported to the client as `input_too_long` without a
+    /// callout. Size it to the classifier model's context window. Defaults to
+    /// 1 MiB.
     #[serde(default)]
     pub max_classifier_input_bytes: Option<usize>,
+
+    /// Bound on the classifier's response body. A larger response counts as a
+    /// classifier failure. Defaults to 1 MiB.
+    #[serde(default)]
+    pub max_classifier_response_bytes: Option<usize>,
 }
 
 /// Classifier failure policy.
@@ -117,7 +140,7 @@ pub(super) struct ValidatedConfig {
     pub timeout: std::time::Duration,
     /// Failure policy.
     pub on_failure: ReviewFailure,
-    /// Body, event, and tool-input bound.
+    /// Response, event, and tool-input bound.
     pub max_body_bytes: usize,
     /// Classifier prompt bound.
     pub max_classifier_input_bytes: usize,
@@ -129,8 +152,8 @@ pub(super) struct ValidatedConfig {
 ///
 /// # Errors
 ///
-/// Returns [`FilterError`] when the cluster or model is empty, the path is not
-/// origin-form, `timeout_ms` is zero, or a byte bound is zero.
+/// Returns [`FilterError`] when the cluster, model, or system prompt is empty,
+/// the path is not origin-form, `timeout_ms` is zero, or a byte bound is zero.
 pub(super) fn build_config(raw: &ClassifierReviewConfig) -> Result<ValidatedConfig, FilterError> {
     validate_names(raw)?;
     let path = validate_path(&raw.path, &raw.cluster)?;
@@ -141,22 +164,24 @@ pub(super) fn build_config(raw: &ClassifierReviewConfig) -> Result<ValidatedConf
         raw.max_classifier_input_bytes,
         DEFAULT_MAX_CLASSIFIER_INPUT_BYTES,
     )?;
+    let max_classifier_response_bytes = nonzero(
+        "max_classifier_response_bytes",
+        raw.max_classifier_response_bytes,
+        DEFAULT_MAX_CLASSIFIER_RESPONSE_BYTES,
+    )?;
     Ok(ValidatedConfig {
         path,
         model: raw.model.clone(),
-        system_prompt: raw
-            .system_prompt
-            .clone()
-            .unwrap_or_else(|| super::classify::DEFAULT_SYSTEM_PROMPT.to_owned()),
+        system_prompt: raw.system_prompt.clone(),
         timeout: std::time::Duration::from_millis(timeout_ms),
         on_failure: raw.on_failure,
         max_body_bytes,
         max_classifier_input_bytes,
-        max_classifier_response_bytes: DEFAULT_MAX_CLASSIFIER_RESPONSE_BYTES,
+        max_classifier_response_bytes,
     })
 }
 
-/// Reject an empty cluster, model, or replacement prompt.
+/// Reject an empty cluster, model, or system prompt.
 fn validate_names(raw: &ClassifierReviewConfig) -> Result<(), FilterError> {
     if raw.cluster.trim().is_empty() {
         return Err(format!("{FILTER_NAME}: cluster must name a top-level cluster").into());
@@ -164,12 +189,8 @@ fn validate_names(raw: &ClassifierReviewConfig) -> Result<(), FilterError> {
     if raw.model.trim().is_empty() {
         return Err(format!("{FILTER_NAME}: model must not be empty").into());
     }
-    if raw
-        .system_prompt
-        .as_deref()
-        .is_some_and(|prompt| prompt.trim().is_empty())
-    {
-        return Err(format!("{FILTER_NAME}: system_prompt must not be empty when set").into());
+    if raw.system_prompt.trim().is_empty() {
+        return Err(format!("{FILTER_NAME}: system_prompt must not be empty").into());
     }
     Ok(())
 }

@@ -14,6 +14,7 @@
 
 mod classify;
 mod config;
+mod message;
 mod stream;
 
 #[cfg(test)]
@@ -34,9 +35,9 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use http::header::{ACCEPT, ACCEPT_ENCODING, CONTENT_TYPE, HeaderName, HeaderValue};
 use praxis_filter::{
-    BodyAccess, BodyMode, CalloutOutcome, CalloutResponse, ChainBindingContext, ClusterRef, FilterAction, FilterError,
-    FilterPipeline, FilteredSubrequestExecutor, HttpFilter, HttpFilterContext, RequestExtensions, StagedCluster,
-    SubrequestRuntime, parse_filter_config,
+    BodyAccess, BodyMode, CalloutOutcome, CalloutResponse, CalloutTransportFailure, ChainBindingContext,
+    ClassifiedCallout, ClusterRef, FilterAction, FilterError, FilterPipeline, FilteredSubrequestExecutor, HttpFilter,
+    HttpFilterContext, RequestExtensions, StagedCluster, SubrequestRuntime, parse_filter_config,
 };
 use serde_json::Value;
 use tracing::{debug, warn};
@@ -44,7 +45,8 @@ use tracing::{debug, warn};
 use self::{
     classify::{Review, ReviewRequest, ToolCall, Verdict},
     config::{ClassifierReviewConfig, FILTER_NAME, ValidatedConfig, build_config},
-    stream::{ReviewInput, StreamReview},
+    message::Message,
+    stream::StreamReview,
 };
 use super::{has_identity_encoding, safeguards};
 use crate::subrequest::{SubRequest, SubRequestClient};
@@ -63,6 +65,14 @@ struct ReviewState {
     request: ReviewRequest,
     /// How the response body is handled, chosen from its headers.
     mode: ResponseMode,
+}
+
+/// A request body with the served review taken off.
+struct ServedRequest {
+    /// Body to forward.
+    body: Vec<u8>,
+    /// What to review.
+    review: ReviewRequest,
 }
 
 /// Response handling chosen in `on_response`.
@@ -100,20 +110,27 @@ enum ResponseMode {
 /// `anthropic_messages_to_chat_completions` stop refusing the review once this
 /// filter serves it.
 ///
+/// Praxis ships no classifier policy: `system_prompt` decides which calls run
+/// without approval. Evaluate it and the classifier model against your
+/// developers' workloads before enabling auto mode. The classifier sees the
+/// calls, the `classifier_context`, and the most recent user-authored text
+/// that fits in `max_classifier_input_bytes`; tool results and assistant text
+/// are never sent.
+///
 /// When the classifier gives no usable answer, `on_failure: unsupported` tells
 /// the client the review does not run for this session, and
 /// `on_failure: unavailable` refuses only the calls of that response. Calls the
-/// classifier leaves out are refused as `unavailable`, and calls whose prompt
-/// exceeds `max_classifier_input_bytes` as `input_too_long`. A call the
-/// classifier judges more than once is flagged if any verdict flags it. A
-/// streaming response ends with an Anthropic `error` event when it is
-/// malformed or an event exceeds `max_body_bytes`.
+/// classifier leaves out are refused as `unavailable`, and calls whose
+/// `classifier_context` and inputs alone exceed `max_classifier_input_bytes`
+/// as `input_too_long`. A call the classifier judges more than once is flagged
+/// if any verdict flags it. A streaming response ends with an Anthropic
+/// `error` event when it is malformed or an event exceeds `max_body_bytes`.
 ///
-/// The classifier call runs when the response's stop reason arrives, so it
-/// adds its latency before the client sees the end of the turn. It holds a
-/// worker thread while it runs, so the filter requires
-/// `runtime.work_stealing: true`; Praxis AI rejects the configuration at
-/// startup and reload otherwise.
+/// The request is buffered within the top-level
+/// `body_limits.max_request_bytes`; Praxis rejects a larger request with HTTP
+/// 413 rather than forwarding it unreviewed. The classifier call runs when the
+/// response's stop reason arrives, so it adds its latency before the client
+/// sees the end of the turn.
 ///
 /// # YAML
 ///
@@ -121,6 +138,9 @@ enum ResponseMode {
 /// filter: anthropic_classifier_review
 /// cluster: classifier
 /// model: guard-model
+/// system_prompt: |
+///   Judge each tool call against this policy ...
+///   Answer with {"verdicts": [{"tool_use_id": "<id>", "flagged": true or false, "explanation": "<reason>"}]}
 /// ```
 ///
 /// # Full YAML
@@ -130,10 +150,14 @@ enum ResponseMode {
 /// cluster: classifier
 /// path: /v1/chat/completions
 /// model: guard-model
-/// timeout_ms: 15000
+/// system_prompt: |
+///   Judge each tool call against this policy ...
+///   Answer with {"verdicts": [{"tool_use_id": "<id>", "flagged": true or false, "explanation": "<reason>"}]}
+/// timeout_ms: 60000
 /// on_failure: unsupported
 /// max_body_bytes: 16777216
-/// max_classifier_input_bytes: 262144
+/// max_classifier_input_bytes: 1048576
+/// max_classifier_response_bytes: 1048576
 /// ```
 pub struct AnthropicClassifierReviewFilter {
     /// HTTP client for classifier callouts.
@@ -179,11 +203,26 @@ impl AnthropicClassifierReviewFilter {
         })
     }
 
+    /// Take a served review off a request body, returning the body to forward
+    /// and what to review, or `None` when the body does not ask for a review
+    /// this filter serves.
+    fn take_review(&self, bytes: &[u8]) -> Result<Option<ServedRequest>, FilterError> {
+        let Ok(Value::Object(mut object)) = serde_json::from_slice::<Value>(bytes) else {
+            return Ok(None);
+        };
+        let Some(request) = classify::take_review_request(&mut object, self.config.max_classifier_input_bytes) else {
+            return Ok(None);
+        };
+        let rebuilt = serde_json::to_vec(&object)
+            .map_err(|error| FilterError::from(format!("{FILTER_NAME}: request serialization failed: {error}")))?;
+        Ok(Some(ServedRequest {
+            body: rebuilt,
+            review: request,
+        }))
+    }
+
     /// Review `calls` and build the `safeguard_results` value.
-    ///
-    /// `on_response_body` is synchronous, so the callout is driven with
-    /// `block_in_place`, as `ai_guardrails` does for response screening.
-    fn review_blocking(
+    async fn review(
         &self,
         runtime: &SubrequestRuntime,
         request: &ReviewRequest,
@@ -203,24 +242,11 @@ impl AnthropicClassifierReviewFilter {
                 self.config.max_classifier_input_bytes,
             ) {
                 None => Review::InputTooLong,
-                Some(body) => self.run_callout(runtime.clone(), body),
+                Some(body) => self.call_classifier(runtime.clone(), body).await,
             }
         };
         log_review(calls.len(), &review);
         classify::safeguard_results(calls, &review, self.config.on_failure)
-    }
-
-    /// Run the classifier callout on the current worker thread.
-    fn run_callout(&self, runtime: SubrequestRuntime, body: Vec<u8>) -> Review {
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            warn!("classifier review needs a Tokio runtime");
-            return Review::Failed;
-        };
-        if handle.runtime_flavor() != tokio::runtime::RuntimeFlavor::MultiThread {
-            warn!("classifier review needs the multi-thread Tokio runtime");
-            return Review::Failed;
-        }
-        tokio::task::block_in_place(|| handle.block_on(self.call_classifier(runtime, body)))
     }
 
     /// Send one classifier request and parse its verdicts.
@@ -247,69 +273,81 @@ impl AnthropicClassifierReviewFilter {
             self.config.max_classifier_response_bytes,
             self.config.timeout,
         );
-        let outcome = Box::pin(executor.run_classified(&self.outbound, &request, extensions, deadline)).await;
+        let outcome = Box::pin(executor.run_classified_detailed(&self.outbound, &request, extensions, deadline)).await;
         self.interpret(outcome)
     }
 
     /// Map a classifier callout outcome to a review.
-    fn interpret<E>(&self, outcome: Result<CalloutOutcome, E>) -> Review {
+    ///
+    /// A transport failure is checked before the status: Core answers it with
+    /// a gateway response, which an outbound filter could rewrite to 2xx.
+    fn interpret<E>(&self, outcome: Result<ClassifiedCallout, E>) -> Review {
         let cluster = self.cluster.name();
-        match outcome {
-            Ok(CalloutOutcome::Response(CalloutResponse::Buffered(response)))
-                if (200..300).contains(&response.status) =>
-            {
-                classify::parse_verdicts(&response.body).map_or_else(
-                    |reason| {
-                        warn!(cluster, reason, "classifier answer is unusable");
-                        Review::Failed
-                    },
-                    Review::Verdicts,
-                )
-            },
-            Ok(CalloutOutcome::Response(CalloutResponse::Buffered(response))) => {
-                warn!(cluster, status = response.status, "classifier returned non-2xx");
-                Review::Failed
-            },
-            Ok(_) => {
-                warn!(cluster, "classifier response was too large or streamed");
-                Review::Failed
-            },
-            Err(_) => {
-                warn!(cluster, "classifier callout failed");
-                Review::Failed
-            },
+        let Ok(callout) = outcome else {
+            warn!(cluster, failure = "outbound_chain", "classifier callout failed");
+            return Review::Failed;
+        };
+        if let Some(failure) = callout.transport_failure {
+            warn!(
+                cluster,
+                failure = transport_failure_kind(failure),
+                "classifier callout failed"
+            );
+            return Review::Failed;
         }
+        self.interpret_response(callout.outcome)
+    }
+
+    /// Map the classifier's response to a review.
+    fn interpret_response(&self, outcome: CalloutOutcome) -> Review {
+        let cluster = self.cluster.name();
+        let CalloutOutcome::Response(CalloutResponse::Buffered(response)) = outcome else {
+            warn!(
+                cluster,
+                failure = "response_too_large_or_streamed",
+                "classifier callout failed"
+            );
+            return Review::Failed;
+        };
+        if !(200..300).contains(&response.status) {
+            warn!(cluster, status = response.status, "classifier returned non-2xx");
+            return Review::Failed;
+        }
+        classify::parse_verdicts(&response.body).map_or_else(
+            |reason| {
+                warn!(cluster, reason, "classifier answer is unusable");
+                Review::Failed
+            },
+            Review::Verdicts,
+        )
     }
 
     /// Review a buffered JSON message and add `safeguard_results`.
-    fn review_message(&self, runtime: &SubrequestRuntime, request: &ReviewRequest, bytes: &[u8]) -> Option<Bytes> {
-        let message: Value = serde_json::from_slice(bytes).ok()?;
-        if message.get("type").and_then(Value::as_str) != Some("message") {
-            return None;
-        }
-        let results = {
-            let calls = classify::tool_calls_in_message(&message);
-            self.review_blocking(runtime, request, &calls, false)
-        };
-        if message.get(classify::SAFEGUARD_RESULTS).is_none() {
-            return append_safeguard_results(bytes, &results).map(Bytes::from);
-        }
-        // The backend never received the review, so its field is replaced.
-        let mut message = message;
-        message
-            .as_object_mut()?
-            .insert(classify::SAFEGUARD_RESULTS.to_owned(), results);
-        serde_json::to_vec(&message).ok().map(Bytes::from)
+    ///
+    /// Returns `None`, so the caller forwards the body unchanged, when it is
+    /// not a Messages response.
+    async fn review_message(
+        &self,
+        runtime: &SubrequestRuntime,
+        request: &ReviewRequest,
+        bytes: &[u8],
+    ) -> Option<Bytes> {
+        let message = Message::parse(bytes)?;
+        let calls = message.tool_calls()?;
+        let results = self.review(runtime, request, &calls, false).await;
+        message.with_safeguard_results(&results).map(Bytes::from)
     }
 
     /// Handle one chunk of a JSON response that Core buffers.
     ///
     /// A filter that selected `StreamBuffer` (the Chat Completions translator,
     /// for a JSON response) has Core accumulate the body and pass all of it to
-    /// this hook at end of stream; earlier chunks are not forwarded.
-    fn on_core_buffered_chunk(
+    /// this hook at end of stream; earlier chunks are not forwarded. A body
+    /// over `max_body_bytes` is forwarded unchanged, as on the filter's own
+    /// buffered path.
+    async fn on_core_buffered_chunk(
         &self,
-        ctx: &HttpFilterContext<'_>,
+        runtime: &SubrequestRuntime,
         state: &mut ReviewState,
         body: &mut Option<Bytes>,
         end_of_stream: bool,
@@ -317,20 +355,26 @@ impl AnthropicClassifierReviewFilter {
         if !end_of_stream {
             return;
         }
-        let runtime = SubrequestRuntime::from_context(ctx);
-        if let Some(reviewed) = body
-            .as_deref()
-            .and_then(|bytes| self.review_message(&runtime, &state.request, bytes))
-        {
+        state.mode = ResponseMode::Passthrough;
+        let Some(bytes) = body.as_ref() else {
+            return;
+        };
+        if bytes.len() > self.config.max_body_bytes {
+            debug!(
+                limit = self.config.max_body_bytes,
+                "response too large to review; forwarding unchanged"
+            );
+            return;
+        }
+        if let Some(reviewed) = self.review_message(runtime, &state.request, bytes).await {
             *body = Some(reviewed);
         }
-        state.mode = ResponseMode::Passthrough;
     }
 
     /// Handle one chunk of a buffered JSON response.
-    fn on_buffered_chunk(
+    async fn on_buffered_chunk(
         &self,
-        ctx: &HttpFilterContext<'_>,
+        runtime: &SubrequestRuntime,
         state: &mut ReviewState,
         body: &mut Option<Bytes>,
         end_of_stream: bool,
@@ -356,12 +400,37 @@ impl AnthropicClassifierReviewFilter {
             return;
         }
         let buffered = std::mem::take(buffer);
-        let runtime = SubrequestRuntime::from_context(ctx);
+        state.mode = ResponseMode::Passthrough;
         *body = Some(
-            self.review_message(&runtime, &state.request, &buffered)
+            self.review_message(runtime, &state.request, &buffered)
+                .await
                 .unwrap_or_else(|| Bytes::from(buffered)),
         );
-        state.mode = ResponseMode::Passthrough;
+    }
+
+    /// Handle one chunk of a streamed response.
+    async fn on_stream_chunk(
+        &self,
+        runtime: &SubrequestRuntime,
+        state: &mut ReviewState,
+        body: &mut Option<Bytes>,
+        end_of_stream: bool,
+    ) {
+        let ResponseMode::Stream(review) = &mut state.mode else {
+            return;
+        };
+        let chunk = body.take().unwrap_or_default();
+        let pushed = review.push(&chunk, end_of_stream, self.config.max_body_bytes);
+        let mut output = pushed.output;
+        if let Some(pending) = pushed.pending {
+            let input = review.input();
+            let results = self.review(runtime, &state.request, input.calls, input.too_long).await;
+            output.extend_from_slice(&review.finish(pending, results));
+        }
+        *body = Some(Bytes::from(output));
+        if end_of_stream && !review.reviewed() {
+            debug!("stream ended without a stop reason; no safeguard_results attached");
+        }
     }
 }
 
@@ -395,9 +464,9 @@ impl HttpFilter for AnthropicClassifierReviewFilter {
     }
 
     fn request_body_mode(&self) -> BodyMode {
-        BodyMode::StreamBuffer {
-            max_bytes: Some(self.config.max_body_bytes),
-        }
+        // The request inherits the pipeline's `body_limits`; Core rejects a
+        // larger one with 413, so no request is forwarded unreviewed.
+        BodyMode::StreamBuffer { max_bytes: None }
     }
 
     fn response_body_access(&self) -> BodyAccess {
@@ -421,30 +490,29 @@ impl HttpFilter for AnthropicClassifierReviewFilter {
         if !end_of_stream {
             return Ok(FilterAction::Continue);
         }
-        let Some(bytes) = body.as_deref().filter(|bytes| contains_review_marker(bytes)) else {
+        let may_carry_review = safeguards::requested_beta(ctx).is_some();
+        let Some(served) = body
+            .as_deref()
+            .filter(|bytes| may_carry_review || contains_review_marker(bytes))
+            .map(|bytes| self.take_review(bytes))
+            .transpose()?
+            .flatten()
+        else {
             return Ok(FilterAction::Continue);
         };
-        let Ok(Value::Object(mut object)) = serde_json::from_slice::<Value>(bytes) else {
-            return Ok(FilterAction::Continue);
-        };
-        let Some(request) = classify::take_review_request(&mut object) else {
-            return Ok(FilterAction::Continue);
-        };
-        let rebuilt = serde_json::to_vec(&object)
-            .map_err(|error| FilterError::from(format!("{FILTER_NAME}: request serialization failed: {error}")))?;
         debug!(
-            user_segments = request.user_text.len(),
-            has_context = !request.context.is_null(),
+            user_segments = served.review.user_text.len(),
+            has_context = !served.review.context.is_null(),
             "serving server-side classifier review"
         );
-        *body = Some(Bytes::from(rebuilt));
+        *body = Some(Bytes::from(served.body));
         strip_review_beta(ctx);
         // The response must reach this filter unencoded to be reviewed.
         ctx.request_headers_to_set
             .push((ACCEPT_ENCODING, HeaderValue::from_static("identity")));
         ctx.extensions.insert(safeguards::ReviewServed);
         ctx.insert_filter_state(ReviewState {
-            request,
+            request: served.review,
             mode: ResponseMode::Pending,
         });
         Ok(FilterAction::Continue)
@@ -472,7 +540,7 @@ impl HttpFilter for AnthropicClassifierReviewFilter {
         Ok(FilterAction::Continue)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,
@@ -481,26 +549,14 @@ impl HttpFilter for AnthropicClassifierReviewFilter {
         let Some(mut state) = ctx.remove_filter_state::<ReviewState>() else {
             return Ok(FilterAction::Continue);
         };
-        match &mut state.mode {
-            ResponseMode::Stream(review) => {
-                let runtime = SubrequestRuntime::from_context(ctx);
-                let request = &state.request;
-                let chunk = body.take().unwrap_or_default();
-                let output = review.push(
-                    &chunk,
-                    end_of_stream,
-                    self.config.max_body_bytes,
-                    &mut |input: ReviewInput<'_>| self.review_blocking(&runtime, request, input.calls, input.too_long),
-                );
-                *body = Some(Bytes::from(output));
-                if end_of_stream && !review.reviewed() {
-                    debug!("stream ended without a stop reason; no safeguard_results attached");
-                }
-            },
+        let runtime = SubrequestRuntime::from_context(ctx);
+        match &state.mode {
+            ResponseMode::Stream(_) => self.on_stream_chunk(&runtime, &mut state, body, end_of_stream).await,
             ResponseMode::Buffered(_) if matches!(ctx.response_body_mode, BodyMode::StreamBuffer { .. }) => {
-                self.on_core_buffered_chunk(ctx, &mut state, body, end_of_stream);
+                self.on_core_buffered_chunk(&runtime, &mut state, body, end_of_stream)
+                    .await;
             },
-            ResponseMode::Buffered(_) => self.on_buffered_chunk(ctx, &mut state, body, end_of_stream),
+            ResponseMode::Buffered(_) => self.on_buffered_chunk(&runtime, &mut state, body, end_of_stream).await,
             ResponseMode::Pending | ResponseMode::Passthrough => {},
         }
         if !end_of_stream && !matches!(state.mode, ResponseMode::Passthrough) {
@@ -533,27 +589,6 @@ fn response_mode(response: &praxis_filter::Response) -> ResponseMode {
     }
 }
 
-/// Add `"safeguard_results": results` to a JSON object's bytes.
-///
-/// The rest of the body is kept byte for byte, so tool inputs reach the client
-/// as the model generated them, including numbers `serde_json` cannot hold
-/// exactly. Returns `None` when `bytes` does not end with an object.
-fn append_safeguard_results(bytes: &[u8], results: &Value) -> Option<Vec<u8>> {
-    let close = bytes.iter().rposition(|byte| !byte.is_ascii_whitespace())?;
-    let (head, tail) = bytes.split_at(close);
-    if tail.first() != Some(&b'}') {
-        return None;
-    }
-    let mut output = Vec::with_capacity(bytes.len().saturating_add(256));
-    output.extend_from_slice(head);
-    output.extend_from_slice(b",\"");
-    output.extend_from_slice(classify::SAFEGUARD_RESULTS.as_bytes());
-    output.extend_from_slice(b"\":");
-    serde_json::to_writer(&mut output, results).ok()?;
-    output.extend_from_slice(tail);
-    Some(output)
-}
-
 /// Drop `dangerous-tool-use-*` tokens from the caller's `anthropic-beta`
 /// header; the backend no longer receives the review.
 fn strip_review_beta(ctx: &mut HttpFilterContext<'_>) {
@@ -584,11 +619,29 @@ fn strip_review_beta(ctx: &mut HttpFilterContext<'_>) {
 }
 
 /// Whether the body may carry a `dangerous_tool_use` review, checked before
-/// parsing so other requests are not parsed twice. A body that spells the
-/// type with JSON escapes is not served, and the refusals still apply to it.
+/// parsing so other requests are not parsed twice.
+///
+/// Requests with the paired `dangerous-tool-use-*` beta value are parsed
+/// without this check, so a type spelled with JSON escapes is still served.
+/// A body that escapes the type and omits the beta value is not served; the
+/// refusals name it.
 fn contains_review_marker(bytes: &[u8]) -> bool {
     const MARKER: &[u8] = classify::DANGEROUS_TOOL_USE.as_bytes();
     bytes.windows(MARKER.len()).any(|window| window == MARKER)
+}
+
+/// Bounded label for a Core transport failure.
+fn transport_failure_kind(failure: CalloutTransportFailure) -> &'static str {
+    match failure {
+        CalloutTransportFailure::AdmissionTimeout => "admission_timeout",
+        CalloutTransportFailure::CircuitOpen => "circuit_open",
+        CalloutTransportFailure::Connect => "connect",
+        CalloutTransportFailure::Io => "io",
+        CalloutTransportFailure::InvalidRequest => "invalid_request",
+        CalloutTransportFailure::DeadlineExceeded => "timeout",
+        CalloutTransportFailure::ResponseTooLarge { .. } => "response_too_large",
+        _ => "transport",
+    }
 }
 
 /// Log the review outcome as counts only.
