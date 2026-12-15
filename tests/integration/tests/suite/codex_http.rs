@@ -45,8 +45,8 @@ use nix::{
 };
 use praxis_test_utils::{
     CapturedHttpRequest, HttpBackendEvent, HttpServerAction, build_pipeline, example_config_path, free_port, http_send,
-    parse_body, parse_status, patch_yaml, start_proxy, start_scripted_http_backend, start_scripted_http_backend_turns,
-    start_uri_echo_backend,
+    json_post, parse_body, parse_status, patch_yaml, start_proxy, start_scripted_http_backend,
+    start_scripted_http_backend_turns, start_uri_echo_backend,
 };
 #[cfg(feature = "store-sqlite")]
 use praxis_test_utils::{McpMockConfig, McpToolFixture, start_mcp_mock_server_with_config};
@@ -1536,6 +1536,81 @@ async fn translated_chat_sse_reaches_client_before_upstream_finishes() {
         .await
         .expect("client should receive a translated delta before the delayed terminal Chat chunk")
         .expect("client reader task should finish");
+}
+
+/// A terminal Chat usage chunk without `total_tokens` is translated to a
+/// Responses completed event with the overflow-safe sum of its components.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn translated_chat_sse_derives_missing_total_usage() {
+    let first_chunk = serde_json::json!({
+        "id": "chatcmpl-usage",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": "test-model",
+        "choices": [{"index": 0, "delta": {"role": "assistant", "content": "ok"}, "finish_reason": null}]
+    });
+    let usage_chunk = serde_json::json!({
+        "id": "chatcmpl-usage",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": "test-model",
+        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+        "usage": {
+            "prompt_tokens": 10,
+            "completion_tokens": 8,
+            "prompt_tokens_details": {"cached_tokens": 4},
+            "completion_tokens_details": {"reasoning_tokens": 3}
+        }
+    });
+    let mut backend = start_scripted_http_backend_turns(
+        "POST",
+        "/v1/chat/completions",
+        vec![HttpServerAction::StreamSse {
+            events: vec![
+                chat_sse_data(&first_chunk),
+                chat_sse_data(&usage_chunk),
+                "data: [DONE]\n".to_owned(),
+            ],
+            inter_event_delay: Duration::ZERO,
+        }],
+    )
+    .await;
+    let proxy_port = free_port();
+    let yaml = std::fs::read_to_string(example_config_path("openai/responses/codex-http-chat-translation.yaml"))
+        .expect("Codex translated-provider example should exist");
+    let patched = patch_yaml(&yaml, proxy_port, &HashMap::from([("127.0.0.1:3001", backend.port())]));
+    let config = praxis_core::config::Config::from_yaml(&patched).expect("patched config should parse");
+    let proxy = start_proxy(&config);
+
+    let raw = http_send(
+        proxy.addr(),
+        &json_post(
+            "/v1/responses",
+            r#"{"model":"test-model","input":"ping","stream":true}"#,
+        ),
+    );
+    let event = backend
+        .next_event()
+        .await
+        .expect("backend should receive translated request");
+    let HttpBackendEvent::Request(request) = event else {
+        panic!("expected a captured translated request, got {event:?}");
+    };
+    assert_eq!(request.path, "/v1/chat/completions");
+    assert_eq!(parse_status(&raw), 200, "translated SSE should succeed: {raw}");
+    let body = parse_body(&raw);
+    assert!(
+        body.contains("\"total_tokens\":18"),
+        "missing total should be derived: {body}"
+    );
+    assert!(
+        body.contains("\"cached_tokens\":4"),
+        "cache detail should be preserved: {body}"
+    );
+    assert!(
+        body.contains("\"reasoning_tokens\":3"),
+        "reasoning detail should be preserved: {body}"
+    );
 }
 
 /// Prove a bodyless probe survives the translated chain.
