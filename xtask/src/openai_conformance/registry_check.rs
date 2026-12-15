@@ -12,7 +12,9 @@ use std::{collections::BTreeMap, ops::Deref};
 
 use praxis_ai_apis::openai::OpenAiOperationSpec;
 
-use super::{HTTP_METHODS, model::SpecOperation};
+#[cfg(feature = "openai-all")]
+use super::HTTP_METHODS;
+use super::model::SpecOperation;
 
 /// Outcome of comparing one registered operation with the pinned specification.
 pub(super) enum Comparison {
@@ -117,6 +119,7 @@ pub(super) type OperationIds = BTreeMap<(String, String), String>;
 /// Extract `(METHOD, path) -> operationId` from a generated `OpenAPI` document.
 ///
 /// `area` names the family in error messages.
+#[cfg(feature = "openai-all")]
 pub(super) fn parse_operations(area: &str, json: &str) -> Result<OperationIds, String> {
     let document: serde_json::Value =
         serde_json::from_str(json).map_err(|e| format!("generated {area} OpenAPI is not valid JSON: {e}"))?;

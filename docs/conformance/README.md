@@ -424,10 +424,15 @@ or maintaining a handwritten implementation specification.
 ### Files and Vector Stores
 
 These areas also check operation identity three ways, so after step 3 and
-before step 5 run, with `<area>` = `files` or `vector_stores`:
+before step 5 run, for Files:
 
-1. `cargo xtask check-<area>-registry`.
-2. The `conformance_<area>_` tests.
+1. `cargo xtask check-files-registry`.
+2. The `conformance_files_` tests.
+
+For Vector Stores:
+
+1. `cargo xtask check-vector-stores-registry`.
+2. The `conformance_vector_stores_` tests.
 
 Oasdiff drift in the regenerated report must be fixed or carry an
 evidence-backed contract exception. When refreshing the upstream pin, the

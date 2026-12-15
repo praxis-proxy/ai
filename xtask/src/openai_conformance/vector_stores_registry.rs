@@ -22,7 +22,7 @@
 use super::{
     area::{OPENAI_REFERENCE_MANIFEST, OPENAI_REFERENCE_SPEC, VECTOR_STORES_SCOPE},
     model::{OperationScope, SpecOperation},
-    registry_check::{OperationIds, compare_three_way, parse_operations, tally},
+    registry_check::{OperationIds, compare_three_way, tally},
     spec::load_reference_source,
 };
 
@@ -140,7 +140,7 @@ fn generated_operations() -> Result<OperationIds, String> {
     {
         let json = praxis_ai_apis::openai::vector_stores_openapi_json()
             .map_err(|e| format!("failed to generate Vector Stores implementation OpenAPI spec: {e}"))?;
-        parse_operations("Vector Stores", &json)
+        super::registry_check::parse_operations("Vector Stores", &json)
     }
     #[cfg(not(feature = "openai-all"))]
     {

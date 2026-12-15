@@ -326,7 +326,7 @@ const VECTOR_STORES_CONTRACT_EXCEPTIONS: &[ContractException] = &[
         method: Some("POST"),
         path: Some("/vector_stores/{vector_store_id}"),
         detail: "requestBody.content.application/json.schema.properties.expires_after.allOf.deleted",
-        rationale: "the generated document is OpenAPI 3.1, which has no `nullable` keyword, so the nullable policy is `anyOf: [$ref, {type: null}]`; both forms accept the policy or null",
+        rationale: "intentional correction: the pin is already OpenAPI 3.1, where `allOf: [$ref, {nullable: true}]` ignores `nullable` and still requires an object, so null is rejected; the generated `anyOf: [$ref, {type: null}]` accepts null so a client can clear the expiration policy",
         evidence: "docs/conformance/specs/openai-openapi.yaml: UpdateVectorStoreRequest.expires_after is `allOf: [$ref VectorStoreExpirationAfter, {nullable: true}]`",
     },
     ContractException {
@@ -334,7 +334,7 @@ const VECTOR_STORES_CONTRACT_EXCEPTIONS: &[ContractException] = &[
         method: Some("POST"),
         path: Some("/vector_stores/{vector_store_id}"),
         detail: "requestBody.content.application/json.schema.properties.expires_after.anyOf.added",
-        rationale: "the generated document is OpenAPI 3.1, which has no `nullable` keyword, so the nullable policy is `anyOf: [$ref, {type: null}]`; both forms accept the policy or null",
+        rationale: "intentional correction: the pin is already OpenAPI 3.1, where `allOf: [$ref, {nullable: true}]` ignores `nullable` and still requires an object, so null is rejected; the generated `anyOf: [$ref, {type: null}]` accepts null so a client can clear the expiration policy",
         evidence: "docs/conformance/specs/openai-openapi.yaml: UpdateVectorStoreRequest.expires_after is `allOf: [$ref VectorStoreExpirationAfter, {nullable: true}]`",
     },
     ContractException {

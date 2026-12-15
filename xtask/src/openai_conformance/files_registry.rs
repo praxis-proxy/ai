@@ -16,7 +16,7 @@
 
 use super::{
     area::{FILES_SCOPE, OPENAI_REFERENCE_MANIFEST, OPENAI_REFERENCE_SPEC},
-    registry_check::{OperationIds, compare_three_way, parse_operations},
+    registry_check::{OperationIds, compare_three_way},
     spec::load_reference_source,
 };
 
@@ -67,7 +67,7 @@ fn generated_operations() -> Result<OperationIds, String> {
     {
         let json = praxis_ai_apis::openai::files_openapi_json()
             .map_err(|e| format!("failed to generate Files implementation OpenAPI spec: {e}"))?;
-        parse_operations("Files", &json)
+        super::registry_check::parse_operations("Files", &json)
     }
     #[cfg(not(feature = "openai-all"))]
     {

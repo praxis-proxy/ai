@@ -382,7 +382,9 @@ enum OtherTag {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum ChunkingStrategyRequestParam {
     /// The default strategy: 800 tokens per chunk, 400 overlap.
-    Auto,
+    ///
+    /// A struct variant so `deny_unknown_fields` rejects extra keys.
+    Auto {},
     /// Caller-chosen chunk size and overlap.
     Static {
         /// Chunk size and overlap.
@@ -855,24 +857,24 @@ fn expiration_anchor_schema() -> RefOr<Schema> {
 pub(crate) struct CreateVectorStoreRequest {
     /// A list of File IDs that the vector store should use. Useful for tools
     /// like `file_search` that can access files.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_present")]
     #[schema(nullable = false, max_items = 500)]
     file_ids: Option<Vec<String>>,
     /// The name of the vector store.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_present")]
     #[schema(nullable = false)]
     name: Option<String>,
     /// A description for the vector store. Can be used to describe the vector
     /// store's purpose.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_present")]
     #[schema(nullable = false)]
     description: Option<String>,
     // The expiration policy for a vector store.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_present")]
     #[schema(nullable = false)]
     expires_after: Option<VectorStoreExpirationAfter>,
     // The chunking strategy used to chunk the file(s).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_present")]
     #[schema(nullable = false, inline)]
     chunking_strategy: Option<CreateStoreChunkingStrategy>,
     // Metadata attached to the vector store.
@@ -947,20 +949,20 @@ pub(crate) struct VectorStoreSearchRequest {
     #[schema(schema_with = search_query_schema)]
     query: SearchQuery,
     /// Whether to rewrite the natural language query for vector search.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_present")]
     #[schema(nullable = false, default = false)]
     rewrite_query: Option<bool>,
     /// The maximum number of results to return. This number should be between
     /// 1 and 50 inclusive.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_present")]
     #[schema(schema_with = max_num_results_schema)]
     max_num_results: Option<u32>,
     // A filter to apply based on file attributes.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_present")]
     #[schema(nullable = false, inline)]
     filters: Option<Filter>,
     // Ranking options for search.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_present")]
     #[schema(nullable = false, inline)]
     ranking_options: Option<SearchRankingOptions>,
 }
@@ -2101,9 +2103,30 @@ mod tests {
     }
 
     #[test]
+    fn create_and_search_reject_explicit_null_but_allow_omission() {
+        assert!(serde_json::from_value::<CreateVectorStoreRequest>(json!({})).is_ok());
+        for field in ["file_ids", "name", "description", "expires_after", "chunking_strategy"] {
+            assert!(
+                serde_json::from_value::<CreateVectorStoreRequest>(json!({ field: null })).is_err(),
+                "create accepted null {field}"
+            );
+        }
+        assert!(serde_json::from_value::<VectorStoreSearchRequest>(json!({"query": "docs"})).is_ok());
+        for field in ["rewrite_query", "max_num_results", "filters", "ranking_options"] {
+            assert!(
+                serde_json::from_value::<VectorStoreSearchRequest>(json!({"query": "docs", field: null})).is_err(),
+                "search accepted null {field}"
+            );
+        }
+    }
+
+    #[test]
     fn chunking_strategies_deserialize() {
         let auto: ChunkingStrategyRequestParam = serde_json::from_value(json!({"type": "auto"})).unwrap();
-        assert_eq!(auto, ChunkingStrategyRequestParam::Auto);
+        assert_eq!(auto, ChunkingStrategyRequestParam::Auto {});
+        assert!(
+            serde_json::from_value::<ChunkingStrategyRequestParam>(json!({"type": "auto", "bogus": true})).is_err()
+        );
         let fixed: ChunkingStrategyRequestParam = serde_json::from_value(json!({
             "type": "static",
             "static": {"max_chunk_size_tokens": 200, "chunk_overlap_tokens": 50}
