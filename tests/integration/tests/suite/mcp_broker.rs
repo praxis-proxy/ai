@@ -1181,7 +1181,7 @@ fn assert_trace_headers(request: &CapturedRequest, method: &str, client_trace_id
         panic!("{method} must carry one traceparent, got {traceparents:?}");
     };
     let fields = traceparent.split('-').collect::<Vec<_>>();
-    let ["00", trace_id, parent_id, _] = fields.as_slice() else {
+    let ["00", trace_id, parent_id, flags] = fields.as_slice() else {
         panic!("invalid traceparent on {method}: {traceparent}");
     };
     for (id, len) in [(trace_id, 32), (parent_id, 16)] {
@@ -1191,6 +1191,10 @@ fn assert_trace_headers(request: &CapturedRequest, method: &str, client_trace_id
             "invalid traceparent on {method}: {traceparent}"
         );
     }
+    assert!(
+        flags.len() == 2 && flags.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+        "invalid trace flags on {method}: {traceparent}"
+    );
     if let Some(client_trace_id) = client_trace_id {
         assert_eq!(*trace_id, client_trace_id, "{method} must continue the client's trace");
         assert_ne!(*parent_id, CLIENT_PARENT_ID, "{method} must have a new parent ID");
@@ -1360,6 +1364,8 @@ mod stateless_policy {
                 );
                 assert_eq!(record["cluster"], "weather-mcp");
                 assert_eq!(record["upstream"], format!("127.0.0.1:{}", weather.port()));
+                // PPE writes the verified subject after authorization. A denied call's
+                // record can contain the original, client-controlled header value.
                 assert_eq!(record["request_header.x-audit-caller"], "alice");
                 assert_eq!(
                     parse_header(&upstream_headers, "x-audit-caller").as_deref(),
