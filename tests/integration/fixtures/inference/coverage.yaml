@@ -462,6 +462,17 @@ features:
     providers:
       synthetic:
         status: synthetic_only
+  - id: responses.file_search.nullable_filters
+    scopes:
+      - responses_agentic_loop
+      - openai_responses_to_chat_completions
+    status: synthetic_only
+    scenarios:
+      - responses/chat-file-search-null-filters
+    providers:
+      synthetic:
+        status: synthetic_only
+    reason: Replay covers acceptance and public echo of nullable file-search filters. Strict local vector-store fan-out in buffered and streaming Responses loops is covered by tests/integration/sdk/openai/test_openai_responses_vllm.py; independent search callouts are outside the one-exchange replay model.
   - id: responses.agentic.parallel_tool_calls
     scopes:
       - responses_agentic_loop
