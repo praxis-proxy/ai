@@ -537,6 +537,133 @@ async fn count_input_tokens_rejected_on_translated_route() {
 }
 
 #[tokio::test]
+async fn cancel_rejected_on_translated_route() {
+    let filter = ResponsesToChatCompletionsFilter::from_config(&serde_yaml::Value::Null).unwrap();
+    let request = crate::test_utils::make_request(http::Method::POST, "/v1/responses/resp_1/cancel");
+    let mut context = filter_context(&request);
+    // Cancel carries no body (registry `RequestBody::None`); the guard must
+    // still fire when the selected-upstream hook runs with `body = None`.
+    let mut body: Option<Bytes> = None;
+
+    let action = filter
+        .on_selected_upstream_request_body(&mut context, &mut body)
+        .await
+        .unwrap();
+
+    let SelectedUpstreamBodyOutcome::Reject(rejection) = action else {
+        panic!("cancel on a translated route must be rejected");
+    };
+    assert_eq!(rejection.status, 400);
+    let error: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().unwrap()).unwrap();
+    assert_eq!(error["error"]["type"], "invalid_request_error");
+    assert!(
+        error["error"]["message"].as_str().unwrap().contains("cancel"),
+        "error must name the operation"
+    );
+    assert!(
+        context.get_filter_state::<Exchange>().is_none(),
+        "rejected request must not arm response processing"
+    );
+}
+
+#[tokio::test]
+async fn get_response_rejected_on_translated_route() {
+    let filter = ResponsesToChatCompletionsFilter::from_config(&serde_yaml::Value::Null).unwrap();
+    let request = crate::test_utils::make_request(http::Method::GET, "/v1/responses/resp_1");
+    let mut context = filter_context(&request);
+    let mut body: Option<Bytes> = None;
+
+    let action = filter
+        .on_selected_upstream_request_body(&mut context, &mut body)
+        .await
+        .unwrap();
+
+    let SelectedUpstreamBodyOutcome::Reject(rejection) = action else {
+        panic!("get response on a translated route must be rejected");
+    };
+    assert_eq!(rejection.status, 400);
+    let error: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().unwrap()).unwrap();
+    assert_eq!(error["error"]["type"], "invalid_request_error");
+    assert!(
+        error["error"]["message"].as_str().unwrap().contains("get response"),
+        "error must name the operation"
+    );
+}
+
+#[tokio::test]
+async fn delete_response_rejected_on_translated_route() {
+    let filter = ResponsesToChatCompletionsFilter::from_config(&serde_yaml::Value::Null).unwrap();
+    let request = crate::test_utils::make_request(http::Method::DELETE, "/v1/responses/resp_1");
+    let mut context = filter_context(&request);
+    let mut body: Option<Bytes> = None;
+
+    let action = filter
+        .on_selected_upstream_request_body(&mut context, &mut body)
+        .await
+        .unwrap();
+
+    let SelectedUpstreamBodyOutcome::Reject(rejection) = action else {
+        panic!("delete response on a translated route must be rejected");
+    };
+    assert_eq!(rejection.status, 400);
+    let error: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().unwrap()).unwrap();
+    assert_eq!(error["error"]["type"], "invalid_request_error");
+    assert!(
+        error["error"]["message"].as_str().unwrap().contains("delete response"),
+        "error must name the operation"
+    );
+}
+
+#[tokio::test]
+async fn list_input_items_rejected_on_translated_route() {
+    let filter = ResponsesToChatCompletionsFilter::from_config(&serde_yaml::Value::Null).unwrap();
+    let request = crate::test_utils::make_request(http::Method::GET, "/v1/responses/resp_1/input_items");
+    let mut context = filter_context(&request);
+    let mut body: Option<Bytes> = None;
+
+    let action = filter
+        .on_selected_upstream_request_body(&mut context, &mut body)
+        .await
+        .unwrap();
+
+    let SelectedUpstreamBodyOutcome::Reject(rejection) = action else {
+        panic!("list input items on a translated route must be rejected");
+    };
+    assert_eq!(rejection.status, 400);
+    let error: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().unwrap()).unwrap();
+    assert_eq!(error["error"]["type"], "invalid_request_error");
+    assert!(
+        error["error"]["message"].as_str().unwrap().contains("list input items"),
+        "error must name the operation"
+    );
+}
+
+#[tokio::test]
+async fn plain_get_responses_continues_on_translated_route() {
+    let filter = ResponsesToChatCompletionsFilter::from_config(&serde_yaml::Value::Null).unwrap();
+    // `GET /v1/responses` (no id) matches only the WebSocket handshake route,
+    // which the guard deliberately ignores by matching under `Transport::Http`.
+    // It must pass through rather than be rejected as an HTTP operation.
+    let request = crate::test_utils::make_request(http::Method::GET, "/v1/responses");
+    let mut context = filter_context(&request);
+    let mut body: Option<Bytes> = None;
+
+    let action = filter
+        .on_selected_upstream_request_body(&mut context, &mut body)
+        .await
+        .unwrap();
+
+    assert!(
+        matches!(action, SelectedUpstreamBodyOutcome::Continue),
+        "plain GET /v1/responses must pass through the translator unchanged"
+    );
+    assert!(
+        context.get_filter_state::<Exchange>().is_none(),
+        "passthrough request must not arm response processing"
+    );
+}
+
+#[tokio::test]
 async fn chat_completions_traffic_continues_on_translated_route() {
     let filter = ResponsesToChatCompletionsFilter::from_config(&serde_yaml::Value::Null).unwrap();
     let request = crate::test_utils::make_request(http::Method::POST, "/v1/chat/completions");

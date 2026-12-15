@@ -1235,9 +1235,12 @@ fn non_ok_sse_rejection() -> FilterAction {
 ///
 /// Uses the route registry directly so the guard does not depend on
 /// `ai_operation` being in the pipeline. WebSocket upgrades never reach
-/// this point; on shipped translated configs another selected filter
-/// (e.g. `openai_responses_request`) requires body processing, so
-/// core refuses the opaque upgrade before the body phase.
+/// this point on shipped translated configs: those place the translator
+/// inside an `iterative_request_router`, whose `Required` request-body
+/// access makes core refuse the opaque upgrade before the body phase.
+/// The IRR-less fixture configs declare no body-requiring filter, so
+/// there it is the exact-path router (which exposes only
+/// `/v1/chat/completions`) that keeps an upgrade away from the guard.
 fn reject_untranslatable_operation(ctx: &HttpFilterContext<'_>) -> SelectedUpstreamBodyOutcome {
     if let Some(matched) =
         responses_routes::match_route(ctx.request.method.as_str(), ctx.request.uri.path(), Transport::Http)
