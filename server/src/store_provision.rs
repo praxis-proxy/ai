@@ -1330,11 +1330,11 @@ impl StoreProvisionService {
         for (_, (leases, _plans)) in pending {
             release_leases(leases).await;
         }
-        // Reapers subscribe to shutdown directly, but cancel and await them here
-        // too so a stuck sweep cannot outlive the service; each finishes its
-        // current bounded batch before stopping.
-        for (_key, handle) in reapers.drain() {
+        // Signal all reapers first so their in-flight work can finish concurrently.
+        for handle in reapers.values() {
             handle.cancel.cancel();
+        }
+        for (_key, handle) in reapers.drain() {
             let _joined = handle.join.await;
         }
         drop(active_leases);
@@ -1428,11 +1428,12 @@ mod tests {
     use super::*;
 
     fn test_client() -> SubRequestClient {
+        praxis_tls::provider::install();
         SubRequestClient::new(praxis_core::subrequest::SubRequestConnector::new(8, None))
     }
 
     fn store_plans(config: &Config) -> Result<Vec<ListenerStorePlan>, ProvisionError> {
-        super::build_listener_store_plans(config, &test_client())
+        build_listener_store_plans(config, &test_client())
     }
 
     fn build_store_wiring(config: &Config) -> Result<StoreWiring, ProvisionError> {
