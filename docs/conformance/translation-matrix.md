@@ -61,7 +61,7 @@ surface section. These facts change what a cell means in a given deployment.
 | Streaming | `lossy` | `translated` | `translated` | `passthrough` | `translated` |
 | Streaming terminates correctly | [`gap`](#known-gaps) | `translated` | `translated` | `passthrough` | `translated` |
 | Mid-stream upstream failure is surfaced | `translated` | `lossy` | `translated` | `passthrough` | `translated` |
-| Content-filter / safety signal reaches the client | `lossy` | `translated` | `translated` | `lossy` | `translated` |
+| Content-filter / safety signal reaches the client | `lossy` | `translated` | `translated` | [`gap`](#known-gaps) | `translated` |
 | Token usage accounting | `lossy` | `lossy` | `translated` | `passthrough` | `lossy` |
 | Prompt-cache token accounting | `lossy` | `translated` | `translated` | `passthrough` | `translated` |
 | Reasoning / thinking content | `lossy` | `rejected` | `rejected` | `passthrough` | `lossy` |
@@ -105,6 +105,7 @@ defects, not support levels.
 | Responses -> CC | Oversized request body | See the shared oversized-body gap below. | https://github.com/praxis-proxy/praxis/issues/1564 |
 | CC -> Gemini | Structured output / JSON schema | Maps json_schema.schema to responseSchema. Requests with json_schema.strict set to true are rejected with HTTP 400 because the translator cannot preserve strictness. The administrator can opt in with allow_lossy_features: [strict_json_schema]. Malformed strict values are rejected even with the opt-in. The cell is dropped because name and description are silently omitted. Some JSON Schema shapes, such as nullable type unions, are incompatible with Vertex responseSchema. | https://github.com/praxis-proxy/ai/issues/1754 |
 | CC -> Gemini | Oversized request body | See the shared oversized-body gap below. | https://github.com/praxis-proxy/praxis/issues/1564 |
+| CC -> Azure | Content-filter / safety signal reaches the client | By default, Azure's per-choice content_filter_results, content_filter_offsets, content_filter_raw and top-level prompt_filter_results are stripped. A streaming frame carrying only annotations is dropped whole unless it also carries usage or other top-level metadata, in which case it is forwarded with empty choices. With preserve_content_filter_metadata enabled, these fields reach the client unchanged and annotation-only frames are forwarded with an empty delta. | https://github.com/praxis-proxy/ai/issues/385 |
 | CC -> Azure | Oversized request body | See the shared oversized-body gap below. | https://github.com/praxis-proxy/praxis/issues/1564 |
 | CC -> Bedrock | Oversized request body | See the shared oversized-body gap below. | https://github.com/praxis-proxy/praxis/issues/1564 |
 
@@ -237,7 +238,7 @@ defects, not support levels.
 | Streaming | `passthrough` | The request `stream` flag is never read; response mode is chosen from the upstream Content-Type. | `apis/src/azure/to_openai/mod.rs:49-66` |
 | Streaming terminates correctly | `passthrough` |  | `apis/src/azure/to_openai/mod.rs:346-375` |
 | Mid-stream upstream failure is surfaced | `passthrough` |  | `apis/src/azure/to_openai/mod.rs:350-369` |
-| Content-filter / safety signal reaches the client | `lossy` | By default, Azure's per-choice content_filter_results, content_filter_offsets, content_filter_raw and top-level prompt_filter_results are stripped. A streaming frame carrying only annotations is dropped whole unless it also carries usage or other top-level metadata, in which case it is forwarded with empty choices. With preserve_content_filter_metadata enabled, these fields reach the client unchanged and annotation-only frames are forwarded with an empty delta. | `apis/src/azure/to_openai/response.rs:24-27; apis/src/azure/to_openai/response.rs:46-99; apis/src/azure/to_openai/response.rs:146-171; apis/src/azure/to_openai/mod.rs:187-190; apis/src/azure/to_openai/mod.rs:391-422` |
+| Content-filter / safety signal reaches the client | `gap` | By default, Azure's per-choice content_filter_results, content_filter_offsets, content_filter_raw and top-level prompt_filter_results are stripped. A streaming frame carrying only annotations is dropped whole unless it also carries usage or other top-level metadata, in which case it is forwarded with empty choices. With preserve_content_filter_metadata enabled, these fields reach the client unchanged and annotation-only frames are forwarded with an empty delta. | `apis/src/azure/to_openai/response.rs:24-27; apis/src/azure/to_openai/response.rs:46-99; apis/src/azure/to_openai/response.rs:146-171; apis/src/azure/to_openai/mod.rs:187-190; apis/src/azure/to_openai/mod.rs:391-422` |
 | Token usage accounting | `passthrough` |  | `apis/src/azure/to_openai/response.rs:54-59` |
 | Prompt-cache token accounting | `passthrough` |  | `apis/src/azure/to_openai/request.rs:19-26` |
 | Reasoning / thinking content | `passthrough` |  | `apis/src/azure/to_openai/request.rs:19-26` |

@@ -1153,7 +1153,7 @@ mod tests {
     }
 
     #[test]
-    fn preserve_mode_handles_annotation_frame_split_across_chunks() {
+    fn preserve_mode_emits_split_annotation_before_eof() {
         let mut parser = SseFrameParser::new(65_536);
         let mut first = Some(Bytes::from_static(
             b"data: {\"choices\":[{\"index\":0,\"finish_reason\":null,\"content_fil",
@@ -1162,13 +1162,17 @@ mod tests {
         assert_eq!(first.unwrap(), Bytes::new(), "an incomplete frame is held back");
 
         let mut second = Some(Bytes::from_static(b"ter_results\":{}}]}\n\n"));
-        strip_sse_chunk(&mut parser, &mut second, true, true).unwrap();
+        strip_sse_chunk(&mut parser, &mut second, false, true).unwrap();
         let output_bytes = second.unwrap();
         let output = std::str::from_utf8(output_bytes.as_ref()).unwrap();
         let parsed: serde_json::Value =
             serde_json::from_str(output.strip_prefix("data: ").unwrap().trim_end()).unwrap();
         assert_eq!(parsed["choices"][0]["content_filter_results"], serde_json::json!({}));
         assert_eq!(parsed["choices"][0]["delta"], serde_json::json!({}));
+
+        let mut last = Some(Bytes::from_static(b"data: [DONE]\n\n"));
+        strip_sse_chunk(&mut parser, &mut last, true, true).unwrap();
+        assert_eq!(last.unwrap(), Bytes::from_static(b"data: [DONE]\n\n"));
     }
 
     #[tokio::test]
