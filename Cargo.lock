@@ -4038,7 +4038,7 @@ dependencies = [
 [[package]]
 name = "praxis-proxy"
 version = "0.9.0-beta"
-source = "git+https://github.com/praxis-proxy/praxis?branch=main#0fa2a67381d0397332cdbcf071f05398bc140ecb"
+source = "git+https://github.com/leseb/praxis?rev=ee87feeb642ddb2d1ff6ced1febece6114b160a5#ee87feeb642ddb2d1ff6ced1febece6114b160a5"
 dependencies = [
  "cargo_metadata",
  "clap",
@@ -4059,7 +4059,7 @@ dependencies = [
 [[package]]
 name = "praxis-proxy-core"
 version = "0.9.0-beta"
-source = "git+https://github.com/praxis-proxy/praxis?branch=main#0fa2a67381d0397332cdbcf071f05398bc140ecb"
+source = "git+https://github.com/leseb/praxis?rev=ee87feeb642ddb2d1ff6ced1febece6114b160a5#ee87feeb642ddb2d1ff6ced1febece6114b160a5"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4086,7 +4086,7 @@ dependencies = [
 [[package]]
 name = "praxis-proxy-filter"
 version = "0.9.0-beta"
-source = "git+https://github.com/praxis-proxy/praxis?branch=main#0fa2a67381d0397332cdbcf071f05398bc140ecb"
+source = "git+https://github.com/leseb/praxis?rev=ee87feeb642ddb2d1ff6ced1febece6114b160a5#ee87feeb642ddb2d1ff6ced1febece6114b160a5"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -4121,7 +4121,7 @@ dependencies = [
 [[package]]
 name = "praxis-proxy-protocol"
 version = "0.9.0-beta"
-source = "git+https://github.com/praxis-proxy/praxis?branch=main#0fa2a67381d0397332cdbcf071f05398bc140ecb"
+source = "git+https://github.com/leseb/praxis?rev=ee87feeb642ddb2d1ff6ced1febece6114b160a5#ee87feeb642ddb2d1ff6ced1febece6114b160a5"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -4146,13 +4146,14 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "tungstenite",
  "yaml_serde",
 ]
 
 [[package]]
 name = "praxis-proxy-tls"
 version = "0.9.0-beta"
-source = "git+https://github.com/praxis-proxy/praxis?branch=main#0fa2a67381d0397332cdbcf071f05398bc140ecb"
+source = "git+https://github.com/leseb/praxis?rev=ee87feeb642ddb2d1ff6ced1febece6114b160a5#ee87feeb642ddb2d1ff6ced1febece6114b160a5"
 dependencies = [
  "arc-swap",
  "notify",
@@ -4231,6 +4232,7 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "futures",
+ "h2",
  "http",
  "jsonschema",
  "nix 0.32.0",

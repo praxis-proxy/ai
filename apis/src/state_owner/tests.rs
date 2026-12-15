@@ -43,6 +43,24 @@ fn filtered_subrequest_projection_copies_only_normalized_owner() {
     assert_eq!(child.get::<StateOwner>().unwrap().subject(), "alice");
 }
 
+#[tokio::test]
+async fn authenticated_scope_requires_an_in_process_principal_even_with_an_existing_owner() {
+    let yaml = serde_yaml::from_str("mode: authenticated\ntenant_id: team\nissuer: gateway").unwrap();
+    let filter = StateOwnerFilter::from_config(&yaml).unwrap();
+    let request = mapped_request("team", "alice");
+    let mut ctx = make_filter_context(&request);
+    assert!(matches!(
+        filter.on_request(&mut ctx).await.unwrap(),
+        FilterAction::Reject(_)
+    ));
+    ctx.extensions
+        .insert(StateOwner::from_trusted_parts("team", "gateway", "alice").unwrap());
+    assert!(matches!(
+        filter.on_request(&mut ctx).await.unwrap(),
+        FilterAction::Reject(_)
+    ));
+}
+
 fn mapped_filter() -> Box<dyn praxis_filter::HttpFilter> {
     let yaml: serde_yaml::Value = serde_yaml::from_str(
         "mode: trusted_headers

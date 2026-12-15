@@ -32,6 +32,8 @@
 //! assert!(parse_object(br#"{"model":"a","input":{"model":"b"}}"#).is_ok());
 //! ```
 
+#[cfg(feature = "openai-responses-websocket")]
+use std::collections::BTreeMap;
 use std::{borrow::Cow, fmt};
 
 use serde::{
@@ -112,6 +114,49 @@ enum Root {
 
 /// Visitor that builds a top-level object and counts its `model` members.
 struct RootVisitor;
+
+/// Top-level members borrowed verbatim and the duplicate-model check.
+#[cfg(feature = "openai-responses-websocket")]
+pub(crate) struct RawObject<'body> {
+    /// Member values kept as their original JSON text.
+    pub(crate) fields: BTreeMap<String, &'body RawValue>,
+    /// Whether `model` occurs more than once, including escaped keys.
+    pub(crate) duplicate_model: bool,
+}
+
+#[cfg(feature = "openai-responses-websocket")]
+impl<'body> Deserialize<'body> for RawObject<'body> {
+    fn deserialize<D: serde::Deserializer<'body>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_map(RawObjectVisitor)
+    }
+}
+
+/// Collect raw values in the same pass that counts model keys.
+#[cfg(feature = "openai-responses-websocket")]
+struct RawObjectVisitor;
+
+#[cfg(feature = "openai-responses-websocket")]
+impl<'body> Visitor<'body> for RawObjectVisitor {
+    type Value = RawObject<'body>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a JSON object")
+    }
+
+    fn visit_map<Access: MapAccess<'body>>(self, mut map: Access) -> Result<Self::Value, Access::Error> {
+        let mut fields = BTreeMap::new();
+        let mut duplicate_model = false;
+        while let Some((key, value)) = map.next_entry::<String, &RawValue>()? {
+            let is_model = key == MODEL;
+            let replaced = fields.insert(key, value).is_some();
+            duplicate_model |= is_model && replaced;
+        }
+        Ok(RawObject {
+            fields,
+            duplicate_model,
+        })
+    }
+}
 
 impl<'de> Visitor<'de> for RootVisitor {
     type Value = Root;

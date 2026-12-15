@@ -229,6 +229,8 @@ fn build_listener_pipelines(
         let request_body_limit = config.body_limits.max_request_bytes;
         #[cfg(any(feature = "openai-mcp-tools", feature = "anthropic-mcp-connector-filter"))]
         crate::mcp_request_named::validate_request_named_mcp_servers(&entries, &chains, &listener.name)?;
+        #[cfg(feature = "openai-responses-websocket")]
+        validate_responses_websocket_owner(&entries, &chains, &listener.name)?;
         #[cfg(feature = "token-rate-limit-filter")]
         validate_shared_token_quota_pipeline(&entries, &chains, &listener.name)?;
         #[cfg(feature = "llmd-ext-proc")]
@@ -249,6 +251,7 @@ fn build_listener_pipelines(
             &config.insecure_options,
             &config.clusters,
         )?;
+        pipeline.set_upgrade_policy(listener.upgrade_policy.clone());
         configure_pipeline(
             &mut pipeline,
             config,
@@ -271,6 +274,42 @@ fn build_listener_pipelines(
     }
 
     Ok(ListenerPipelines::new(pipelines))
+}
+
+/// Require each managed upgrade and its filtered operations to use one owner namespace.
+#[cfg(feature = "openai-responses-websocket")]
+fn validate_responses_websocket_owner(
+    entries: &[FilterEntry],
+    chains: &HashMap<&str, &[FilterEntry]>,
+    listener_name: &str,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    for entry in entries
+        .iter()
+        .filter(|entry| entry.filter_type == "openai_responses_websocket")
+    {
+        let error = || {
+            format!(
+                "listener '{listener_name}': openai_responses_websocket outbound_chain must begin with \
+                 an unconditional state_owner with mode: authenticated and \
+                 failure_mode: closed"
+            )
+        };
+        let outbound = entry.config.get("outbound_chain").ok_or_else(error)?;
+        let reference: ChainRef = serde_yaml::from_value(outbound.clone())?;
+        let filters = match &reference {
+            ChainRef::Named(name) => chains.get(name.as_str()).copied().ok_or_else(error)?,
+            ChainRef::Inline { filters, .. } => filters.as_slice(),
+        };
+        let owner = filters.first().ok_or_else(error)?;
+        if owner.filter_type != "state_owner"
+            || !owner.conditions.is_empty()
+            || owner.failure_mode != FailureMode::Closed
+            || owner.config.get("mode").and_then(serde_yaml::Value::as_str) != Some("authenticated")
+        {
+            return Err(error().into());
+        }
+    }
+    Ok(())
 }
 
 /// Require Endpoint Picker Protocol `ext_proc` to observe the worker's response.
@@ -1044,6 +1083,33 @@ mod tests {
 
     use super::*;
 
+    #[cfg(feature = "openai-responses-websocket")]
+    #[test]
+    fn managed_responses_requires_authenticated_outbound_owner() -> Result<(), Box<dyn std::error::Error + Send + Sync>>
+    {
+        let ingress: Vec<FilterEntry> =
+            serde_yaml::from_str("- filter: openai_responses_websocket\n  outbound_chain: turns\n")?;
+        let owner = "- filter: state_owner\n  mode: authenticated\n  tenant_id: team-a\n  issuer: gateway\n";
+        let configured: Vec<FilterEntry> = serde_yaml::from_str(owner)?;
+        validate_responses_websocket_owner(&ingress, &HashMap::from([("turns", configured.as_slice())]), "public")?;
+
+        for invalid in [
+            "- filter: request_id\n".to_owned(),
+            owner.replace("authenticated", "single_tenant"),
+            format!("{owner}  conditions: [{{when: {{methods: [GET]}}}}]\n"),
+            format!("{owner}  failure_mode: open\n"),
+        ] {
+            let entries: Vec<FilterEntry> = serde_yaml::from_str(&invalid)?;
+            let result =
+                validate_responses_websocket_owner(&ingress, &HashMap::from([("turns", entries.as_slice())]), "public");
+            assert!(
+                result.is_err_and(|error| error.to_string().contains("mode: authenticated")),
+                "{invalid}"
+            );
+        }
+        Ok(())
+    }
+
     #[cfg(feature = "llmd-ext-proc")]
     #[test]
     fn resolve_pipelines_accepts_endpoint_picker_without_work_stealing() {
@@ -1652,6 +1718,30 @@ filter_chains:
                 .max_retained_bytes(),
             4096,
         );
+    }
+
+    #[cfg(feature = "openai-responses-websocket")]
+    #[test]
+    fn managed_responses_inherits_listener_upgrade_policy() {
+        let mut config = valid_config();
+        config.listeners[0].upgrade_policy = Some(
+            serde_yaml::from_str(
+                "protocols: {websocket: passthrough}\nmanaged_websocket: {operation_timeout_secs: 17}",
+            )
+            .unwrap(),
+        );
+        let pipelines = resolve_pipelines(
+            &config,
+            &FilterRegistry::with_builtins(),
+            &empty_health_registry(),
+            &empty_kv_stores(),
+            &empty_inflight_registry(),
+            &test_client(),
+        )
+        .unwrap();
+        let pipeline = pipelines.get("web").unwrap().load();
+        assert!(pipeline.permits_upgrade("websocket"));
+        assert_eq!(pipeline.managed_websocket_limits().operation_timeout_secs, 17);
     }
 
     #[test]

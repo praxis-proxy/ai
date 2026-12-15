@@ -43,6 +43,7 @@ aws-sigv4-filter = ["dep:aws-credential-types"]
 apis = ["full"]
 # Opt-in OpenAI filter groups; see praxis-ai-apis for what each one contains.
 openai-responses = ["experimental", "praxis-ai-apis/openai-responses"]
+openai-responses-websocket = ["openai-responses", "praxis-ai-apis/openai-responses-websocket"]
 # Experimental ephemeral agent orchestration; separate from Responses support.
 openai-agentic-loop = ["openai-responses", "experimental", "praxis-ai-apis/openai-agentic-loop"]
 openai-file-resolve-filter = ["openai-responses", "praxis-ai-apis/openai-file-resolve-filter"]
@@ -56,7 +57,7 @@ openai-files = ["praxis-ai-apis/openai-files"]
 openai-compact = ["store", "praxis-ai-apis/openai-compact"]
 openai-mcp-tools = ["store", "praxis-ai-apis/openai-mcp-tools"]
 # Every OpenAI group, including experimental capabilities, without a backend.
-openai-all = ["openai-agentic-loop", "openai-file-resolve-filter", "openai-conversations", "openai-files", "openai-compact", "openai-mcp-tools"]
+openai-all = ["openai-responses-websocket", "openai-agentic-loop", "openai-file-resolve-filter", "openai-conversations", "openai-files", "openai-compact", "openai-mcp-tools"]
 # Every non-experimental filter. Experimental OpenAI groups stay opt-in.
 full = ["standard"]
 # Experimental: the generic http_callout filter. Work in progress; the config

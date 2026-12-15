@@ -65,6 +65,8 @@ pub use responses::implementation_openapi_json as responses_openapi_json;
 #[cfg(feature = "bench-responses-state")]
 #[doc(hidden)]
 pub use responses::initialization_benchmark as responses_state_benchmark;
+#[cfg(feature = "openai-responses-websocket")]
+pub use responses::websocket::ResponsesWebSocketFilter;
 #[cfg(feature = "openai-responses")]
 pub use responses::{
     ClientToolCompatFilter, DocExtractFilter, FileSearchDispatchFilter, OpenaiResponsesRequestFilter,

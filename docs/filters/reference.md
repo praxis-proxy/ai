@@ -28,7 +28,8 @@ Parse client request bodies, publish protocol facts, and translate between OpenA
 | [`openai_responses_model_rewrite`](apis/openai_responses_model_rewrite.md) | Rewrites the `model` field in Responses and Chat Completions request bodies. |
 | [`openai_responses_request`](apis/openai_responses_request.md) | Processes a Responses request body once and initializes state. |
 | [`openai_responses_to_chat_completions`](apis/openai_responses_to_chat_completions.md) | Translates canonical Responses create requests for a Chat Completions backend. |
-| [`openai_stream_events`](apis/openai_stream_events.md) | Composes the current IRR execution into one logical Responses stream. |
+| [`openai_responses_websocket`](apis/openai_responses_websocket.md) | Claim authenticated WebSocket upgrades on `/v1/responses` and submit each `response.create` through a configured streaming HTTP filter chain. |
+| [`openai_stream_events`](apis/openai_stream_events.md) | Composes inference events into one logical Responses stream. |
 | [`openai_tool_parse`](apis/openai_tool_parse.md) | Parses tool definitions and `tool_choice` from Responses API request bodies and promotes routing facts to metadata and filter results without mutating the body. |
 
 ## Provider adapters and credentials

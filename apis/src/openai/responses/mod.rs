@@ -76,6 +76,8 @@ pub(crate) mod stream_events;
 pub(crate) mod tool_parse;
 #[cfg(feature = "openai-responses")]
 pub(crate) mod usage;
+#[cfg(feature = "openai-responses-websocket")]
+pub(crate) mod websocket;
 
 #[cfg(feature = "openai-responses")]
 pub use agentic_loop::AgenticBudgetPolicy;
@@ -84,6 +86,23 @@ pub use agentic_loop::AgenticLoopFilter;
 #[cfg(feature = "bench-responses-state")]
 #[doc(hidden)]
 pub use rehydrate_benchmark as initialization_benchmark;
+
+/// Remove metadata invalidated when Responses filters replace the upstream bytes.
+#[cfg(feature = "openai-responses")]
+fn strip_rewritten_representation(headers: &mut http::HeaderMap) {
+    for header in [
+        "content-length",
+        "content-encoding",
+        "content-range",
+        "etag",
+        "content-digest",
+        "content-md5",
+        "digest",
+        "repr-digest",
+    ] {
+        headers.remove(header);
+    }
+}
 
 /// Preflight a budgeted Responses body before the first JSON parser allocates.
 /// The same listener policy applies to every reachable loop instance.

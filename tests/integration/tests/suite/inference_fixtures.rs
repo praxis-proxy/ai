@@ -173,6 +173,9 @@ async fn all_inference_fixtures_replay() {
         let expected = WireFixture::load(&recording.path).unwrap_or_else(|error| {
             panic!("recording for scenario `{scenario_id}` and provider `{provider}` must load: {error}");
         });
+        if scenario_id == "responses/single-pass-streaming" {
+            assert_eq!(scenario.example_config, "openai/responses/single-pass-streaming.yaml");
+        }
         assert_eq!(
             expected.scenario_id, scenario.id,
             "recording scenario identity mismatch for scenario `{scenario_id}` and provider `{provider}`"

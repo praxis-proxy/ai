@@ -247,7 +247,7 @@ test-responses-features:
 			echo "ERROR: $$group enables experimental Responses or agentic code"; exit 1; \
 		fi; \
 	done
-	@for group in full experimental openai-responses openai-agentic-loop; do \
+	@for group in full experimental openai-responses openai-agentic-loop openai-responses-websocket; do \
 		cargo test -p praxis-ai-filters --no-default-features --features full,$$group register::tests || exit 1; \
 	done
 	cargo build -p praxis-ai-proxy --features openai-responses
@@ -258,7 +258,7 @@ test-responses-features:
 		uv run --script tests/integration/sdk/openai/test_cloud_gateway_access.py -k 'responses-to-chat or native-responses'
 
 test-feature-isolation: test-responses-features
-	@for group in openai-responses openai-agentic-loop openai-file-resolve-filter openai-mcp-tools; do \
+	@for group in openai-responses openai-agentic-loop openai-responses-websocket openai-file-resolve-filter openai-mcp-tools; do \
 		echo "check: $$group"; \
 		cargo check -p praxis-ai-proxy --features $$group || exit 1; \
 	done

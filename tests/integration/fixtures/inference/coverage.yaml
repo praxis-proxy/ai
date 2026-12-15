@@ -346,6 +346,15 @@ features:
         status: live_covered
       vllm:
         status: live_covered
+  - id: responses.native.single_pass_streaming
+    scopes:
+      - responses_native_passthrough
+    status: synthetic_only
+    scenarios:
+      - responses/single-pass-streaming
+    providers:
+      synthetic:
+        status: synthetic_only
   - id: responses.native.tool_call
     scopes:
       - responses_native_passthrough

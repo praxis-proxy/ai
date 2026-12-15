@@ -564,10 +564,9 @@ impl HttpFilter for ClientToolCompatFilter {
             return Ok(FilterAction::Continue);
         }
         let streaming = request_is_streaming(ctx);
-        let stream_restoration_armed = ctx
+        let restoration = ctx
             .filter_metadata
-            .get("responses.client_tool_stream_restoration")
-            .is_some();
+            .get(super::stream_events::CLIENT_TOOL_STREAM_RESTORATION_MARKER);
         let Some(state) = ctx.extensions.get_mut::<ResponsesState>() else {
             return Ok(FilterAction::Continue);
         };
@@ -578,8 +577,13 @@ impl HttpFilter for ClientToolCompatFilter {
                 LOWERING_BUDGET_MESSAGE,
             )));
         }
-        if let Err(action) = self.lower_request(state, streaming, stream_restoration_armed) {
+        if let Err(action) = self.lower_request(state, streaming, restoration.is_some()) {
             return Ok(action);
+        }
+        // Only a lowered tool needs a transformed response. Reject before
+        // dispatch so the provider never executes an unusable request.
+        if streaming && state.client_tool_echo.is_some() && restoration == Some("no-transform") {
+            return Ok(reject_protected_stream());
         }
         // The `state` borrow above ends here. Re-read the echo flag before mutating
         // `ctx`: when lowering armed restoration, buffer the response and strip
@@ -3264,6 +3268,15 @@ fn reject_if_restricted_callers(tool: &Value, descriptor: &str) -> Result<(), Fi
         )));
     }
     Ok(())
+}
+
+/// The client prohibited rewriting the stream needed to restore its tools.
+fn reject_protected_stream() -> FilterAction {
+    FilterAction::Reject(responses_error_rejection(
+        400,
+        "invalid_request_error",
+        "Omit no-transform from Cache-Control or use tools that do not require restoration.",
+    ))
 }
 
 /// #1159: streaming client-tool restoration was requested but the

@@ -427,8 +427,9 @@ jobs:
         env:
           PRAXIS_TENANT_TEST_BIN: target/debug/examples/conversations_tenant_proxy
           VLLM_MODEL: ${{ env.INFERENCE_SIM_MODEL }}
+          PRAXIS_TEST_MANAGED_WEBSOCKET: "1"
         run: |
-          uv run --with "openai>=3,<4" tests/integration/sdk/openai/test_openai_conversations.py -s --sdk-version=3.x
+          uv run --with "openai>=3,<4" --with websockets tests/integration/sdk/openai/test_openai_conversations.py -s --sdk-version=3.x
 
       - name: Wait for OGX readiness
         run: |
@@ -3445,10 +3446,11 @@ jobs:
           DATABASE_URL: postgres://praxis:praxis@127.0.0.1:5432/praxis
           VLLM_TEST_BACKEND: live
           VLLM_MODEL: ${{ env.VLLM_GPU_MODEL }}
+          PRAXIS_TEST_MANAGED_WEBSOCKET: "1"
           PRAXIS_QUALIFICATION_RESULTS: ${{ runner.temp }}/qualification-responses-cases.json
         run: |
           set +e
-          uv run --with "openai>=3,<4" tests/integration/sdk/openai/test_openai_responses_vllm.py -s \
+          uv run --with "openai>=3,<4" --with websockets tests/integration/sdk/openai/test_openai_responses_vllm.py -s \
             -p qualification_plugin -k "not live_tavily_web_search_returns_real_sources" \
             --sdk-version=3.x \
             2>&1 | tee "$RUNNER_TEMP/qualification-responses-pytest.log"

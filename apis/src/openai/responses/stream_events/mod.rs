@@ -8,9 +8,7 @@
 //! events to update [`ResponsesState`] in request extensions, and
 //! normalizes successive IRR inference streams into one downstream
 //! Responses lifecycle. A single inference round is just a one-round
-//! logical stream, so the filter always normalizes. It must run inside
-//! an `iterative_request_router` step; running it anywhere else is a
-//! misconfiguration and fails closed at request time.
+//! logical stream. Outside a router step the filter processes one exchange.
 //!
 //! [`SseFrameParser`]: crate::openai::sse::SseFrameParser
 //! [`ResponsesState`]: super::state::ResponsesState
@@ -28,9 +26,10 @@ use std::{
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use http::{HeaderMap, StatusCode, header};
 use praxis_filter::{
     BodyAccess, BodyMode, FilterAction, FilterError, HttpFilter, HttpFilterContext, IterationState,
-    StreamBodySuppressed, StreamTerminationCause, SubRequestResponseMode, parse_filter_config,
+    ResponseTrailersPending, StreamBodySuppressed, StreamTerminationCause, SubRequestResponseMode, parse_filter_config,
 };
 use serde::{Serialize, ser::SerializeMap as _};
 use serde_json::Value;
@@ -51,6 +50,7 @@ use crate::{
             error::{responses_error_rejection, responses_error_sse_payload},
             openai_client_tool_compat::{LossyRestore, restore_snapshot, restore_snapshot_tools},
             state::{ClientToolRestore, EmittedItem, ResponsesState},
+            strip_rewritten_representation,
         },
         sse::{SseFrame, SseFrameParser, SseParseError, SseParserConfig, responses::ResponsesEvent},
     },
@@ -63,6 +63,9 @@ struct DeferredTerminalEvent {
     /// Parsed event payload.
     payload: Value,
 }
+
+/// The body hook finished rewriting a standalone stream with pending trailers.
+struct RewrittenStreamTrailers;
 
 /// An output-item SSE event held behind an earlier still-deferred opening (#1767).
 ///
@@ -177,14 +180,11 @@ pub(super) struct StreamEventsState {
     retained_budget_failed: bool,
 }
 
-/// Composes the current IRR execution into one logical Responses stream.
+/// Composes inference events into one logical Responses stream.
 ///
-/// Must run inside an `iterative_request_router` step. Running it
-/// elsewhere is a misconfiguration and fails closed at request time.
-/// Place it after `load_balancer` so IRR body hooks run with a selected
-/// peer when needed. `timeout_secs` is an absolute deadline from the first
-/// SSE chunk; each chunk recaps that absolute cutoff onto the live body through
-/// [`praxis_filter::HttpFilterContext::cap_stream_deadline`].
+/// Use inside an `iterative_request_router` step for multi-round inference.
+/// Outside a router step the filter automatically normalizes one HTTP exchange.
+/// Single-pass streaming clients must allow identity in `Accept-Encoding`.
 ///
 /// # YAML
 ///
@@ -305,65 +305,48 @@ impl StreamEventsFilter {
         // on_request_body) that this logical SSE owner is present and will drive
         // streaming client-tool restoration, so the compat filter arms lowering
         // instead of failing streaming closed.
-        ctx.record_ai_metadata(CLIENT_TOOL_STREAM_RESTORATION_MARKER, "true");
+        Self::advertise_restoration(ctx);
     }
 
-    /// Apply the guard [`ArmDecision`], returning an early [`FilterAction`] when
-    /// the request must be rejected before any upstream dispatch.
-    ///
-    /// The pure [`arm_decision`] classifies the request; this applies the
-    /// effects that need the context — installing parser state, stripping
-    /// `Accept-Encoding`, or building the fail-closed rejection.
-    fn apply_arm_decision(&self, ctx: &mut HttpFilterContext<'_>, decision: ArmDecision) -> Option<FilterAction> {
-        match decision {
-            ArmDecision::Ignore => None,
-            ArmDecision::RejectOutsideIrr => {
-                // The filter always composes the current IRR execution into one
-                // logical Responses stream, so it must run inside an
-                // `iterative_request_router` step. A missing `IterationState`
-                // means the filter is placed outside IRR — a server
-                // misconfiguration. Fail closed before any upstream dispatch
-                // rather than emit an unnormalized stream that later
-                // loop-terminal errors could not correct.
-                warn!("openai_stream_events is not inside an iterative_request_router step");
-                Some(FilterAction::Reject(responses_error_rejection(
-                    500,
-                    "server_error",
-                    "openai_stream_events must run inside an iterative_request_router step",
-                )))
-            },
-            ArmDecision::Arm => {
-                trace!("arming stream_events for streaming Responses API request");
-                self.arm(ctx);
-                // The SSE frame parser consumes raw bytes, so a compressed
-                // upstream body would be parsed as opaque data — suppressing the
-                // stream and failing an otherwise valid request. Strip
-                // `Accept-Encoding` whenever logical parsing is armed so a
-                // compliant backend returns plaintext SSE.
-                ctx.request_headers_to_remove.push(http::header::ACCEPT_ENCODING);
-                None
-            },
+    /// Tell the lowering filter whether this stream can restore rich tools.
+    fn advertise_restoration(ctx: &mut HttpFilterContext<'_>) {
+        let capability = if standalone(ctx) && has_no_transform(&ctx.request.headers) {
+            "no-transform"
+        } else {
+            "true"
+        };
+        ctx.record_ai_metadata(CLIENT_TOOL_STREAM_RESTORATION_MARKER, capability);
+    }
+
+    /// Prepare a streaming exchange before dispatch.
+    fn arm_stream(&self, ctx: &mut HttpFilterContext<'_>) -> Option<FilterAction> {
+        if standalone(ctx) && refuses_identity_encoding(&ctx.request.headers) {
+            return Some(FilterAction::Reject(responses_error_rejection(
+                406,
+                "invalid_request_error",
+                "Allow identity in Accept-Encoding to stream this Responses request.",
+            )));
         }
+        trace!("arming stream_events for streaming Responses API request");
+        self.arm(ctx);
+        // The SSE frame parser consumes raw bytes, so a compressed
+        // upstream body would be parsed as opaque data — suppressing the
+        // stream and failing an otherwise valid request. Strip
+        // `Accept-Encoding` in the iterative path. For a single
+        // exchange, ask the provider for identity encoding.
+        if standalone(ctx) {
+            ctx.request_headers_to_set
+                .push((header::ACCEPT_ENCODING, http::HeaderValue::from_static("identity")));
+        } else {
+            ctx.request_headers_to_remove.push(header::ACCEPT_ENCODING);
+        }
+        None
     }
 }
 
-/// Outcome of the request-phase IRR-placement guard.
-///
-/// Factored out of [`StreamEventsFilter`]'s `on_request` so the guard's
-/// fail-closed decision table — the invariant that logical composition only
-/// arms inside an `iterative_request_router` step — is exhaustively unit
-/// testable. The runtime signal it depends on, an [`IterationState`] in request
-/// extensions, cannot be constructed outside praxis-filter (its fields are
-/// private), so the end-to-end arming effect is covered by functional
-/// integration tests while this pure decision is covered directly.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ArmDecision {
-    /// Not a streaming Responses create request; leave the stream untouched.
-    Ignore,
-    /// Streaming Responses request placed outside IRR; reject fail-closed.
-    RejectOutsideIrr,
-    /// Streaming Responses request inside IRR; arm logical composition.
-    Arm,
+/// The iterative router publishes its state before the first request phase.
+fn standalone(ctx: &HttpFilterContext<'_>) -> bool {
+    ctx.extensions.get::<IterationState>().is_none()
 }
 
 /// Metadata marker published so `openai_client_tool_compat` (which lowers rich
@@ -371,20 +354,7 @@ enum ArmDecision {
 /// and will restore the lowered calls live in the stream (#1159). Published in
 /// both the request and request-body phases so the compat guard observes it
 /// regardless of which phase the IRR step executor runs first.
-const CLIENT_TOOL_STREAM_RESTORATION_MARKER: &str = "responses.client_tool_stream_restoration";
-
-/// Decide whether to arm logical composition for the current request.
-///
-/// Arms only for a streaming Responses create request, and only inside an IRR
-/// step; the same request outside IRR fails closed rather than emit an
-/// unnormalized stream that later loop-terminal errors could not correct.
-const fn arm_decision(is_streaming_responses: bool, inside_irr: bool) -> ArmDecision {
-    match (is_streaming_responses, inside_irr) {
-        (false, _) => ArmDecision::Ignore,
-        (true, true) => ArmDecision::Arm,
-        (true, false) => ArmDecision::RejectOutsideIrr,
-    }
-}
+pub(super) const CLIENT_TOOL_STREAM_RESTORATION_MARKER: &str = "responses.client_tool_stream_restoration";
 
 /// Classify the current request from context signals, shared by the request
 /// and request-body phases.
@@ -405,7 +375,7 @@ const fn arm_decision(is_streaming_responses: bool, inside_irr: bool) -> ArmDeci
 /// runs `on_request_body` before `on_request`, while a `Stream`-mode step runs
 /// `on_request` first. The streaming client-tool-restoration marker (#1159)
 /// must be published in whichever phase runs first, so both call this.
-fn arm_decision_for(ctx: &HttpFilterContext<'_>) -> ArmDecision {
+fn streaming_create(ctx: &HttpFilterContext<'_>) -> bool {
     let typed_streaming = ctx.subrequest_response_mode() == SubRequestResponseMode::Streaming;
     let responses_state = ctx.extensions.get::<ResponsesState>();
     let has_responses_state = responses_state.is_some();
@@ -419,8 +389,7 @@ fn arm_decision_for(ctx: &HttpFilterContext<'_>) -> ArmDecision {
             || has_responses_state);
     let is_streaming =
         typed_streaming || ctx.filter_metadata.get("openai_responses_request.stream") == Some("true") || body_stream;
-    let inside_irr = ctx.extensions.get::<IterationState>().is_some();
-    arm_decision(is_responses && is_streaming, inside_irr)
+    is_responses && is_streaming
 }
 
 #[async_trait]
@@ -453,8 +422,9 @@ impl HttpFilter for StreamEventsFilter {
     }
 
     async fn on_request(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
-        let decision = arm_decision_for(ctx);
-        if let Some(action) = self.apply_arm_decision(ctx, decision) {
+        if streaming_create(ctx)
+            && let Some(action) = self.arm_stream(ctx)
+        {
             return Ok(action);
         }
 
@@ -480,14 +450,19 @@ impl HttpFilter for StreamEventsFilter {
         // `on_request`, which always runs before the upstream response, so the
         // response-phase restoration path is unaffected. The body is only read,
         // never mutated.
-        if arm_decision_for(ctx) == ArmDecision::Arm {
-            ctx.record_ai_metadata(CLIENT_TOOL_STREAM_RESTORATION_MARKER, "true");
+        if streaming_create(ctx) {
+            Self::advertise_restoration(ctx);
         }
         Ok(FilterAction::Continue)
     }
 
     async fn on_response(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
-        if !Self::is_armed(ctx) {
+        if !Self::is_armed(ctx)
+            || ctx
+                .response_header
+                .as_ref()
+                .is_some_and(|head| head.status.is_informational() && head.status != StatusCode::SWITCHING_PROTOCOLS)
+        {
             return Ok(FilterAction::Continue);
         }
 
@@ -504,15 +479,17 @@ impl HttpFilter for StreamEventsFilter {
             return Ok(FilterAction::Continue);
         }
 
-        // Defense in depth: `on_request` strips `Accept-Encoding`, but a
-        // non-compliant backend may still return an encoded body. The SSE
-        // parser cannot decode it, so decline to parse and let the response
-        // pass through untransformed rather than corrupt an otherwise valid
-        // stream into a spurious error.
-        if response_is_encoded(ctx) {
-            debug!("disarming stream_events: response carries Content-Encoding");
-            ctx.remove_filter_state::<StreamEventsState>();
-            return Ok(FilterAction::Continue);
+        if let Some(action) = unmodifiable_sse_action(ctx) {
+            return Ok(action);
+        }
+        if standalone(ctx)
+            && let Some(response) = ctx.response_header.as_mut()
+        {
+            // Sequence normalization and terminal assembly change the length
+            // on both HTTP/1.1 and HTTP/2.
+            strip_rewritten_representation(&mut response.headers);
+            response.headers.remove(header::TRAILER);
+            ctx.response_headers_modified = true;
         }
 
         Ok(FilterAction::Continue)
@@ -542,10 +519,100 @@ impl HttpFilter for StreamEventsFilter {
             record_idle_transport_timeout(ctx);
             validate_stream_end(ctx);
             finalize_logical_stream(ctx, body);
+            if standalone(ctx) && ctx.extensions.get::<ResponseTrailersPending>().is_some() {
+                ctx.insert_filter_state(RewrittenStreamTrailers);
+            }
         }
 
         Ok(FilterAction::Continue)
     }
+
+    fn response_trailer_access(&self) -> bool {
+        true
+    }
+
+    fn on_response_trailers(
+        &self,
+        ctx: &mut HttpFilterContext<'_>,
+        _trailers: &mut HeaderMap,
+    ) -> Result<Option<Bytes>, FilterError> {
+        // The trailer conversion hook keeps the synthesized EOF bytes and
+        // discards upstream trailers, which may describe the original body.
+        Ok(ctx
+            .remove_filter_state::<RewrittenStreamTrailers>()
+            .map(|_| Bytes::new()))
+    }
+}
+
+/// Disarm parsing for encoded or protected streams before sending response headers.
+fn unmodifiable_sse_action(ctx: &mut HttpFilterContext<'_>) -> Option<FilterAction> {
+    let single_pass = standalone(ctx);
+    let request_protected = single_pass && has_no_transform(&ctx.request.headers);
+    let upstream_protected = single_pass
+        && ctx
+            .response_header
+            .as_ref()
+            .is_some_and(|head| has_no_transform(&head.headers));
+    if !request_protected && !upstream_protected && !response_is_encoded(ctx) {
+        return None;
+    }
+    ctx.remove_filter_state::<StreamEventsState>();
+    // Tool lowering requires restoring the client-facing names and shapes.
+    if single_pass
+        && ctx
+            .extensions
+            .get::<ResponsesState>()
+            .is_some_and(|state| state.client_tool_echo.is_some())
+    {
+        return Some(FilterAction::Reject(responses_error_rejection(
+            502,
+            "server_error",
+            "Ask your administrator to use an unencoded Responses stream that permits tool restoration.",
+        )));
+    }
+    Some(FilterAction::Continue)
+}
+
+/// Identity is allowed unless the client explicitly excludes it or the wildcard.
+fn refuses_identity_encoding(headers: &HeaderMap) -> bool {
+    let mut wildcard_refused = false;
+    for member in headers
+        .get_all(header::ACCEPT_ENCODING)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+    {
+        let (coding, weight) = member.split_once(';').unwrap_or((member, ""));
+        let refused = weight.split_once('=').is_some_and(|(parameter, value)| {
+            parameter.trim().eq_ignore_ascii_case("q") && matches!(value.trim(), "0" | "0." | "0.0" | "0.00" | "0.000")
+        });
+        if coding.trim().eq_ignore_ascii_case("identity") {
+            return refused;
+        }
+        wildcard_refused |= coding.trim() == "*" && refused;
+    }
+    wildcard_refused
+}
+
+/// Detect a cache directive without splitting quoted extension values.
+pub(super) fn has_no_transform(headers: &HeaderMap) -> bool {
+    headers.get_all(header::CACHE_CONTROL).iter().any(|value| {
+        let mut quoted = false;
+        let mut escaped = false;
+        value
+            .as_bytes()
+            .split(|&byte| {
+                if escaped {
+                    escaped = false;
+                } else if quoted && byte == b'\\' {
+                    escaped = true;
+                } else if byte == b'"' {
+                    quoted = !quoted;
+                }
+                byte == b',' && !quoted
+            })
+            .any(|directive| directive.trim_ascii().eq_ignore_ascii_case(b"no-transform"))
+    })
 }
 
 /// Absolute deadline for `timeout_secs` from the first SSE chunk.
@@ -3106,7 +3173,7 @@ fn is_success_sse_response(ctx: &HttpFilterContext<'_>) -> bool {
     }
 
     resp.headers
-        .get(http::header::CONTENT_TYPE)
+        .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .is_some_and(is_event_stream_content_type)
 }
@@ -3120,7 +3187,7 @@ fn is_success_sse_response(ctx: &HttpFilterContext<'_>) -> bool {
 fn response_is_encoded(ctx: &HttpFilterContext<'_>) -> bool {
     ctx.response_header
         .as_ref()
-        .is_some_and(|resp| resp.headers.contains_key(http::header::CONTENT_ENCODING))
+        .is_some_and(|resp| resp.headers.contains_key(header::CONTENT_ENCODING))
 }
 
 #[cfg(test)]

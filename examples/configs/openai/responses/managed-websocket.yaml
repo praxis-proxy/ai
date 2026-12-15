@@ -1,0 +1,99 @@
+# Managed Responses WebSocket over vLLM HTTP/SSE.
+# Build with --features openai-responses-websocket.
+# Connect to ws://127.0.0.1:8080/v1/responses and send:
+#   {"type":"response.create","model":"vllm","input":"Hello","store":false}
+# This loopback example uses synthetic Basic credentials (alice:example-password) and
+# an inference credential. Use your gateway authentication and provider
+# credential source in deployment.
+
+listeners:
+  - name: managed-responses
+    address: "127.0.0.1:8080"
+    upgrade_policy:
+      default: deny
+      protocols:
+        websocket: passthrough
+    filter_chains: [ingress, http-responses]
+
+filter_chains:
+  - name: ingress
+    filters:
+      - filter: basic_auth
+        strip_authorization: true
+        credentials:
+          - username: alice
+            password: example-password
+      - filter: openai_responses_websocket
+        outbound_chain: websocket-responses
+
+  - name: http-responses
+    filters:
+      - filter: ai_operation
+      - filter: openai_responses_request
+        on_invalid: reject
+      - filter: openai_tool_parse
+      - filter: openai_stream_events
+        max_buffer_bytes: 1048576
+        branch_chains:
+          - name: http-inference
+            chains: [vllm-inference]
+      - filter: openai_responses_proxy
+      - filter: token_count
+        provider: openai
+
+  - name: websocket-responses
+    filters:
+      # Core projects the verified upgrade principal into each filtered POST.
+      - filter: state_owner
+        mode: authenticated
+        tenant_id: local-inference
+        issuer: urn:example:responses-gateway
+      - filter: ai_operation
+      - filter: openai_responses_request
+        on_invalid: reject
+      - filter: openai_tool_parse
+      - filter: openai_stream_events
+        max_buffer_bytes: 1048576
+        branch_chains:
+          - name: websocket-inference
+            chains: [vllm-inference]
+      - filter: openai_responses_proxy
+      - filter: token_count
+        provider: openai
+
+  - name: vllm-inference
+    filters:
+      - filter: router
+        conditions:
+          - when:
+              methods: [POST]
+        routes:
+          - path: /v1/responses
+            headers:
+              x-praxis-ai-operation: createResponse
+              x-praxis-ai-model: vllm
+            cluster: vllm
+      - filter: load_balancer
+        conditions:
+          - when:
+              methods: [POST]
+        clusters:
+          - name: vllm
+            read_timeout_ms: 60000
+            http:
+              application_protocol: openai_responses
+              application_provider: vllm
+      - filter: credential_injection
+        clusters:
+          - name: vllm
+            header: Authorization
+            header_prefix: "Bearer "
+            value: synthetic-vllm-key
+
+clusters:
+  - name: vllm
+    endpoints:
+      - "127.0.0.1:3001"
+
+insecure_options:
+  allow_private_endpoints: true # example proxies to a local vLLM backend

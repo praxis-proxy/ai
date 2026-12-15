@@ -7,6 +7,8 @@
 - Add opt-in complexity-to-model policy with revision-qualified margins, permitted
   fallback targets, residency validation and publication-bound routing (#2339).
   Classifier and authoritative publication integration remain separate dependencies.
+- Serve independent Responses turns over managed WebSockets through a filtered
+  streaming HTTP inference chain (#2456).
 
 ### Fixed
 

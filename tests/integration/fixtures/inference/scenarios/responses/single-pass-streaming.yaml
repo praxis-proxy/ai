@@ -1,0 +1,31 @@
+version: 1
+id: responses/single-pass-streaming
+description: Normalize sequence numbers and terminal output from one native HTTP Responses SSE stream.
+protocol: openai_responses
+example_config: openai/responses/single-pass-streaming.yaml
+upstream_authority: 127.0.0.1:3001
+features: [responses.native.single_pass_streaming]
+turns:
+  - name: initial
+    request:
+      method: POST
+      path: /v1/responses
+      headers:
+        content-type: [application/json]
+      body:
+        kind: json
+        value:
+          model: ${MODEL}
+          input: Reply with exactly `STREAM-OK` and nothing else.
+          store: false
+          stream: true
+    expect:
+      client_status: 200
+      client_body_kind: sse
+      upstream_path: /v1/responses
+      upstream_body_kind: json
+      client_sse_events:
+        - response.created
+        - response.output_text.delta
+        - response.completed
+      upstream_sse_events: []

@@ -499,6 +499,11 @@ fn register_openai_responses_filters(registry: &mut FilterRegistry, subrequest_c
         @register registry,
         http "openai_responses_request" => praxis_ai_apis::openai::OpenaiResponsesRequestFilter::from_config
     );
+    #[cfg(feature = "openai-responses-websocket")]
+    praxis_filter::register_filters!(
+        @register registry,
+        http "openai_responses_websocket" => praxis_ai_apis::openai::ResponsesWebSocketFilter::from_config
+    );
     #[cfg(feature = "store")]
     praxis_filter::register_filters!(
         @register registry,
@@ -957,6 +962,10 @@ provider:
     const OPTIONAL_FILTERS: &[(&str, bool)] = &[
         ("aws_sigv4_sign", cfg!(feature = "aws-sigv4-filter")),
         ("openai_responses_request", cfg!(feature = "openai-responses")),
+        (
+            "openai_responses_websocket",
+            cfg!(feature = "openai-responses-websocket"),
+        ),
         ("openai_responses_proxy", cfg!(feature = "openai-responses")),
         ("openai_stream_events", cfg!(feature = "openai-responses")),
         (
@@ -999,6 +1008,10 @@ provider:
         let registry = build_ai_registry();
         for (name, enabled) in [
             ("openai_responses_request", cfg!(feature = "openai-responses")),
+            (
+                "openai_responses_websocket",
+                cfg!(feature = "openai-responses-websocket"),
+            ),
             ("openai_agentic_loop", cfg!(feature = "openai-agentic-loop")),
         ] {
             if enabled {
