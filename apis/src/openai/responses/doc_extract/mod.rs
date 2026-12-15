@@ -423,11 +423,26 @@ fn extract_item_parts(item: &mut serde_json::Value, budget: &mut ExtractionBudge
             continue;
         }
         if let Some(text) = extract_input_file(part, budget)? {
-            *part = serde_json::json!({"type": "input_text", "text": text});
+            replace_with_input_text(part, text);
             count += 1;
         }
     }
     Ok(count)
+}
+
+/// Move the shared cache breakpoint into the extracted text part.
+fn replace_with_input_text(part: &mut serde_json::Value, text: String) {
+    let breakpoint = part
+        .as_object_mut()
+        .and_then(|object| object.remove("prompt_cache_breakpoint"));
+    let mut replacement = serde_json::Map::from_iter([
+        ("type".to_owned(), serde_json::Value::String("input_text".to_owned())),
+        ("text".to_owned(), serde_json::Value::String(text)),
+    ]);
+    if let Some(breakpoint) = breakpoint {
+        replacement.insert("prompt_cache_breakpoint".to_owned(), breakpoint);
+    }
+    *part = serde_json::Value::Object(replacement);
 }
 
 /// Serialize the extracted JSON and replace the buffered request body.
@@ -589,7 +604,7 @@ fn extract_history(
         if let Some(parts) = messages.get_mut(index).and_then(content_parts_mut) {
             for (part_index, text) in replacements {
                 if let Some(part) = parts.get_mut(part_index) {
-                    *part = serde_json::json!({"type": "input_text", "text": text});
+                    replace_with_input_text(part, text);
                 }
             }
         }

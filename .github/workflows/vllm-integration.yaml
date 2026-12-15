@@ -2072,6 +2072,7 @@ jobs:
           PRAXIS_TEST_CODEX_LISTEN_ADDRESS: 10.201.0.1
           PRAXIS_TEST_CODEX_REQUIRE_LIVE: "1"
           PRAXIS_TEST_REQUIRE_EGRESS_ISOLATION: "1"
+          PRAXIS_TEST_CODEX_CANDIDATE: ${{ env.CODEX_CANDIDATE }}
         run: bash .github/scripts/codex_web_search.sh native
 
       - name: Run Codex live web search (translated)
@@ -2086,6 +2087,7 @@ jobs:
           PRAXIS_TEST_CODEX_LISTEN_ADDRESS: 10.201.0.1
           PRAXIS_TEST_CODEX_REQUIRE_LIVE: "1"
           PRAXIS_TEST_REQUIRE_EGRESS_ISOLATION: "1"
+          PRAXIS_TEST_CODEX_CANDIDATE: ${{ env.CODEX_CANDIDATE }}
         run: bash .github/scripts/codex_web_search.sh translated
 
       - name: Run Codex native-Responses compaction acceptance test (once, no retry)
