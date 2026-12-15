@@ -2172,29 +2172,29 @@ async fn request_body_does_not_override_identity_model() {
 // Response Lifecycle
 // -----------------------------------------------------------------------------
 
-#[test]
-fn response_body_is_noop_before_end_of_stream() {
+#[tokio::test]
+async fn response_body_is_noop_before_end_of_stream() {
     let filter = filter_from_yaml("cluster: metering\n");
     let req = make_request(http::Method::POST, "/v1/chat/completions");
     let mut ctx = make_filter_context(&req);
     store_state(&mut ctx, state_for("alice", "gpt-4"));
     let mut body = Some(Bytes::from_static(b"chunk"));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, false).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, false).await.unwrap();
 
     assert!(matches!(action, FilterAction::Continue));
     // State survives so the terminal chunk can still report usage.
     assert!(!ctx.filter_state.is_empty());
 }
 
-#[test]
-fn response_body_without_state_is_noop() {
+#[tokio::test]
+async fn response_body_without_state_is_noop() {
     let filter = filter_from_yaml("cluster: metering\n");
     let req = make_request(http::Method::POST, "/v1/chat/completions");
     let mut ctx = make_filter_context(&req);
     let mut body = None;
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
 
     assert!(matches!(action, FilterAction::Continue));
 }

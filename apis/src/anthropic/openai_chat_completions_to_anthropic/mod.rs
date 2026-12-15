@@ -414,7 +414,7 @@ impl HttpFilter for OpenaiChatCompletionsToAnthropicFilter {
     }
 
     /// Bound and collect response chunks, then convert the complete JSON document at end of stream.
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,

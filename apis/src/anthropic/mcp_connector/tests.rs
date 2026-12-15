@@ -19,7 +19,7 @@ use serde_json::json;
 use super::{config::*, request::*, response::*, *};
 use crate::{
     mcp_core::execute::McpCallOutcome as _,
-    test_utils::{capture_log_output, make_filter_context, make_request, make_response},
+    test_utils::{capture_log_output_async, make_filter_context, make_request, make_response},
 };
 
 // -----------------------------------------------------------------------------
@@ -920,7 +920,7 @@ async fn streaming_connector_resolves_and_delivers_message_start_before_eof() {
     ));
     assert!(
         matches!(
-            filter.on_response_body(&mut ctx, &mut chunk, false).unwrap(),
+            filter.on_response_body(&mut ctx, &mut chunk, false).await.unwrap(),
             FilterAction::Continue
         ),
         "the message start leaves the stream open"
@@ -1021,8 +1021,8 @@ async fn replayed_history_is_converted_without_a_connector() {
     assert!(ctx.extensions.get::<ConnectorState>().is_none());
 }
 
-#[test]
-fn mcp_round_publishes_loop_and_marks_pending() {
+#[tokio::test]
+async fn mcp_round_publishes_loop_and_marks_pending() {
     let filter = filter_for("https://mcp.example.com/mcp", "");
     let request = make_request(http::Method::POST, "/v1/messages");
     let mut response = make_response();
@@ -1034,7 +1034,7 @@ fn mcp_round_publishes_loop_and_marks_pending() {
         "usage": {"input_tokens": 1, "output_tokens": 1}});
     let mut body = Some(Bytes::from(serde_json::to_vec(&round).unwrap()));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
 
     assert!(matches!(action, FilterAction::Continue));
     assert_eq!(
@@ -1049,8 +1049,8 @@ fn mcp_round_publishes_loop_and_marks_pending() {
     ));
 }
 
-#[test]
-fn final_round_returns_mcp_blocks_from_earlier_rounds() {
+#[tokio::test]
+async fn final_round_returns_mcp_blocks_from_earlier_rounds() {
     let filter = filter_for("https://mcp.example.com/mcp", "");
     let request = make_request(http::Method::POST, "/v1/messages");
     let mut response = make_response();
@@ -1071,7 +1071,7 @@ fn final_round_returns_mcp_blocks_from_earlier_rounds() {
         "usage": {"input_tokens": 9, "output_tokens": 4}});
     let mut body = Some(Bytes::from(serde_json::to_vec(&round).unwrap()));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
 
     assert!(matches!(action, FilterAction::Continue));
     let rebuilt: Value = serde_json::from_slice(body.as_ref().unwrap()).unwrap();
@@ -1091,50 +1091,41 @@ fn final_round_returns_mcp_blocks_from_earlier_rounds() {
     );
 }
 
-#[test]
-fn responses_without_connector_state_are_untouched() {
+#[tokio::test]
+async fn responses_without_connector_state_are_untouched() {
     let filter = filter_for("https://mcp.example.com/mcp", "");
     let request = make_request(http::Method::POST, "/v1/messages");
     let mut ctx = make_filter_context(&request);
     let original = Bytes::from_static(br#"{"type":"message","content":[]}"#);
     let mut body = Some(original.clone());
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
 
     assert!(matches!(action, FilterAction::Continue));
     assert_eq!(body, Some(original));
     assert!(!ctx.filter_results.contains_key(FILTER_NAME));
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn authorization_token_never_reaches_logs() {
     let (url, ct) = start_weather_server().await;
     let filter = filter_for(&url, "");
     let request = make_request(http::Method::POST, "/v1/messages");
     let mut body = connector_body(&url, json!({"type": "mcp_toolset", "mcp_server_name": "weather"}));
     body["mcp_servers"][0]["authorization_token"] = json!("SECRET-TOKEN-MARKER");
-    let bytes = Bytes::from(serde_json::to_vec(&body).unwrap());
-
-    let handle = tokio::runtime::Handle::current();
-    let logs = tokio::task::block_in_place(|| {
-        capture_log_output(|| {
-            handle.block_on(async {
-                let mut ctx = make_filter_context(&request);
-                let mut body = Some(bytes);
-                let action = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap();
-                assert!(matches!(action, FilterAction::Continue));
-                let rewritten: Value = serde_json::from_slice(body.as_ref().unwrap()).unwrap();
-                assert!(!rewritten.to_string().contains("SECRET-TOKEN-MARKER"));
-            });
-        })
-    });
+    let mut body = Some(Bytes::from(serde_json::to_vec(&body).unwrap()));
+    let mut ctx = make_filter_context(&request);
+    let (action, logs) = capture_log_output_async(filter.on_request_body(&mut ctx, &mut body, true)).await;
     ct.cancel();
 
+    assert!(matches!(action.unwrap(), FilterAction::Continue));
+    let rewritten: Value = serde_json::from_slice(body.as_ref().unwrap()).unwrap();
+    assert!(!rewritten.to_string().contains("SECRET-TOKEN-MARKER"));
     assert!(!logs.contains("SECRET-TOKEN-MARKER"), "the token leaked into logs");
 }
 
-#[test]
-fn stream_state_is_instance_local_and_released_after_a_terminal_error() {
+#[tokio::test]
+async fn stream_state_is_instance_local_and_released_after_a_terminal_error() {
     let filter = filter_for("https://mcp.example.com/mcp", "");
     let request = make_request(http::Method::POST, "/v1/messages");
     let mut ctx = make_filter_context(&request);
@@ -1146,7 +1137,7 @@ fn stream_state_is_instance_local_and_released_after_a_terminal_error() {
     let mut body = Some(prefix.clone());
     assert!(
         matches!(
-            filter.on_response_body(&mut ctx, &mut body, false).unwrap(),
+            filter.on_response_body(&mut ctx, &mut body, false).await.unwrap(),
             FilterAction::Continue
         ),
         "the owning filter buffers the partial frame"
@@ -1157,7 +1148,7 @@ fn stream_state_is_instance_local_and_released_after_a_terminal_error() {
     body = Some(prefix.clone());
     assert!(
         matches!(
-            filter.on_response_body(&mut ctx, &mut body, false).unwrap(),
+            filter.on_response_body(&mut ctx, &mut body, false).await.unwrap(),
             FilterAction::Continue
         ),
         "the non-owning filter leaves the body alone"
@@ -1167,7 +1158,7 @@ fn stream_state_is_instance_local_and_released_after_a_terminal_error() {
     body = Some(Bytes::from_static(b"sage_start\",\"message\":{\"id\":\"msg_1\"}}\n\n"));
     assert!(
         matches!(
-            filter.on_response_body(&mut ctx, &mut body, false).unwrap(),
+            filter.on_response_body(&mut ctx, &mut body, false).await.unwrap(),
             FilterAction::Continue
         ),
         "the owning filter consumes the rest of the frame"
@@ -1179,12 +1170,12 @@ fn stream_state_is_instance_local_and_released_after_a_terminal_error() {
         "the completed message start reaches the caller"
     );
     body = Some(Bytes::from(vec![b'x'; 129]));
-    assert!(filter.on_response_body(&mut ctx, &mut body, false).is_err());
+    assert!(filter.on_response_body(&mut ctx, &mut body, false).await.is_err());
     // The router cancels the upstream before running the final callback.
     body = None;
     assert!(
         matches!(
-            filter.on_response_body(&mut ctx, &mut body, true).unwrap(),
+            filter.on_response_body(&mut ctx, &mut body, true).await.unwrap(),
             FilterAction::Continue
         ),
         "the completion callback handles the failure"

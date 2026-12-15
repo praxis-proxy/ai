@@ -383,7 +383,7 @@ impl HttpFilter for AnthropicMessagesToChatCompletionsFilter {
         Ok(transform_request_body(body, transformed))
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,
@@ -864,7 +864,7 @@ mod tests {
         let mut body = Some(Bytes::from_static(
             br#"{"error":{"message":"unavailable","type":"server_error"}}"#,
         ));
-        let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+        let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
         let parsed: serde_json::Value = serde_json::from_slice(body.as_deref().unwrap()).unwrap();
 
         assert!(matches!(action, FilterAction::Continue), "filter should continue");
@@ -896,13 +896,13 @@ mod tests {
         let raw = br#"{"error":{"message":"rate limited","type":"rate_limit_error"}}"#;
         let (head, tail) = raw.split_at(20);
         let mut first = Some(Bytes::copy_from_slice(head));
-        drop(filter.on_response_body(&mut ctx, &mut first, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut first, false).await.unwrap());
         assert!(
             first.is_none(),
             "intermediate error chunks are suppressed, not forwarded"
         );
         let mut second = Some(Bytes::copy_from_slice(tail));
-        drop(filter.on_response_body(&mut ctx, &mut second, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut second, false).await.unwrap());
         assert!(
             second.is_none(),
             "intermediate error chunks are suppressed, not forwarded"
@@ -910,7 +910,7 @@ mod tests {
 
         // The terminal chunk flushes exactly one transformed error.
         let mut terminal = Some(Bytes::new());
-        drop(filter.on_response_body(&mut ctx, &mut terminal, true).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut terminal, true).await.unwrap());
         let bytes = terminal.unwrap();
         let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(parsed["type"], "error");
@@ -947,11 +947,11 @@ mod tests {
             let raw = br#"{"error":{"message":"rate limited: retry in 60 seconds","type":"rate_limit_error"}}"#;
             let (head, tail) = raw.split_at(30);
             let mut first = Some(Bytes::copy_from_slice(head));
-            drop(filter.on_response_body(&mut ctx, &mut first, false).unwrap());
+            drop(filter.on_response_body(&mut ctx, &mut first, false).await.unwrap());
             let mut second = Some(Bytes::copy_from_slice(tail));
-            drop(filter.on_response_body(&mut ctx, &mut second, false).unwrap());
+            drop(filter.on_response_body(&mut ctx, &mut second, false).await.unwrap());
             let mut terminal = Some(Bytes::copy_from_slice(raw));
-            drop(filter.on_response_body(&mut ctx, &mut terminal, true).unwrap());
+            drop(filter.on_response_body(&mut ctx, &mut terminal, true).await.unwrap());
 
             let bytes = terminal.unwrap();
             // A clean parse proves the body was not appended twice: a doubled body is
@@ -987,7 +987,7 @@ mod tests {
         let padding = "x".repeat(4096);
         let raw = format!(r#"{{"error":{{"message":"{padding}","type":"rate_limit_error"}}}}"#);
         let mut body = Some(Bytes::from(raw));
-        let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+        let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
 
         let FilterAction::Reject(rejection) = action else {
             panic!("an oversized buffered error must be rejected, not normalized");
@@ -1022,7 +1022,7 @@ mod tests {
 
         // A single oversized chunk arrives before end of stream and is suppressed.
         let mut chunk = Some(Bytes::from("x".repeat(4096)));
-        let action = filter.on_response_body(&mut ctx, &mut chunk, false).unwrap();
+        let action = filter.on_response_body(&mut ctx, &mut chunk, false).await.unwrap();
         assert!(
             matches!(action, FilterAction::Continue),
             "an oversized streaming chunk is suppressed, not rejected into an SSE frame"
@@ -1031,7 +1031,7 @@ mod tests {
 
         // The terminal chunk flushes exactly one valid JSON error, not SSE.
         let mut terminal = Some(Bytes::new());
-        let action = filter.on_response_body(&mut ctx, &mut terminal, true).unwrap();
+        let action = filter.on_response_body(&mut ctx, &mut terminal, true).await.unwrap();
         assert!(matches!(action, FilterAction::Continue), "end of stream continues");
         let bytes = terminal.unwrap();
         // `from_slice` on the whole body proves it is one JSON object, never an SSE
@@ -1699,7 +1699,7 @@ mod tests {
 
         let encoded = Bytes::from_static(b"\x1f\x8bencoded-response");
         let mut body = Some(encoded.clone());
-        let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+        let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
 
         assert!(matches!(action, FilterAction::Continue));
         assert_eq!(body, Some(encoded));
@@ -1731,7 +1731,7 @@ mod tests {
 
         let original = Bytes::from_static(b"upstream plaintext");
         let mut body = Some(original.clone());
-        drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
         assert_eq!(body, Some(original));
     }
 
@@ -1872,7 +1872,7 @@ mod tests {
         ctx.response_header = None;
 
         let mut body = Some(Bytes::from_static(b"not json"));
-        let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+        let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
         let FilterAction::Reject(rejection) = action else {
             panic!("malformed upstream success must reject with an HTTP error");
         };

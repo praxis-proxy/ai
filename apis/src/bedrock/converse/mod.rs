@@ -332,7 +332,7 @@ impl HttpFilter for OpenaiChatCompletionsToBedrockConverseFilter {
         Ok(FilterAction::Continue)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,
@@ -887,8 +887,8 @@ mod tests {
 
     // ── on_response_body — error ──────────────────────────────────────────
 
-    #[test]
-    fn on_response_body_error_normalizes_bedrock_error() {
+    #[tokio::test]
+    async fn on_response_body_error_normalizes_bedrock_error() {
         let filter = make_filter("{}");
         let req = make_request(Method::POST, "/v1/chat/completions");
         let mut ctx = filter_context(&req);
@@ -900,7 +900,7 @@ mod tests {
 
         let bedrock_err = br#"{"message":"Invalid model identifier"}"#;
         let mut body: Option<Bytes> = Some(Bytes::copy_from_slice(bedrock_err));
-        filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+        filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
 
         let result: Value = serde_json::from_slice(&body.unwrap()).unwrap();
         assert_eq!(result["error"]["type"], "invalid_request_error");
@@ -912,8 +912,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn on_response_body_error_waits_for_end_of_stream() {
+    #[tokio::test]
+    async fn on_response_body_error_waits_for_end_of_stream() {
         let filter = make_filter("{}");
         let req = make_request(Method::POST, "/v1/chat/completions");
         let mut ctx = filter_context(&req);
@@ -924,7 +924,7 @@ mod tests {
         );
 
         let mut body: Option<Bytes> = Some(Bytes::from_static(b"partial"));
-        filter.on_response_body(&mut ctx, &mut body, false).unwrap();
+        filter.on_response_body(&mut ctx, &mut body, false).await.unwrap();
 
         // Body must be untouched while waiting for the full buffer.
         assert_eq!(body.as_deref(), Some(b"partial".as_ref()));
@@ -932,8 +932,8 @@ mod tests {
 
     // ── on_response_body — non-streaming success ──────────────────────────
 
-    #[test]
-    fn on_response_body_success_translates_full_response() {
+    #[tokio::test]
+    async fn on_response_body_success_translates_full_response() {
         let filter = make_filter("{}");
         let req = make_request(Method::POST, "/v1/chat/completions");
         let mut ctx = filter_context(&req);
@@ -950,7 +950,7 @@ mod tests {
             "usage": {"inputTokens": 5, "outputTokens": 2, "totalTokens": 7}
         });
         let mut body = Some(Bytes::from(bedrock_resp.to_string()));
-        filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+        filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
 
         let result: Value = serde_json::from_slice(&body.unwrap()).unwrap();
         assert_eq!(result["id"], "chatcmpl-test");
@@ -959,8 +959,8 @@ mod tests {
         assert_eq!(result["choices"][0]["finish_reason"], "stop");
     }
 
-    #[test]
-    fn malformed_success_response_aborts_body_translation() {
+    #[tokio::test]
+    async fn malformed_success_response_aborts_body_translation() {
         let filter = make_filter("{}");
         let req = make_request(Method::POST, "/v1/chat/completions");
         let mut ctx = filter_context(&req);
@@ -974,15 +974,15 @@ mod tests {
         );
 
         let mut body = Some(Bytes::from_static(b"{}"));
-        let error = filter.on_response_body(&mut ctx, &mut body, true).unwrap_err();
+        let error = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap_err();
 
         assert!(error.to_string().contains("response translation failed"));
     }
 
     // ── on_response_body — streaming ──────────────────────────────────────
 
-    #[test]
-    fn on_response_body_stream_emits_sse_events_and_done_sentinel() {
+    #[tokio::test]
+    async fn on_response_body_stream_emits_sse_events_and_done_sentinel() {
         let filter = make_filter("{}");
         let req = make_request(Method::POST, "/v1/chat/completions");
         let mut ctx = filter_context(&req);
@@ -1010,7 +1010,7 @@ mod tests {
         combined.extend_from_slice(&metadata_frame);
 
         let mut body = Some(Bytes::from(combined));
-        filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+        filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
 
         let output = body.unwrap();
         let text = std::str::from_utf8(&output).unwrap();
@@ -1054,7 +1054,7 @@ mod tests {
             br#"{"usage":{"inputTokens":10,"outputTokens":5,"totalTokens":15}}"#,
         ));
         let mut body = Some(Bytes::from(frames));
-        filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+        filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
 
         let text = std::str::from_utf8(body.as_deref().unwrap()).unwrap();
         let chunks: Vec<Value> = text
@@ -1079,8 +1079,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn on_response_body_stream_suppresses_usage_without_opt_in() {
+    #[tokio::test]
+    async fn on_response_body_stream_suppresses_usage_without_opt_in() {
         let filter = make_filter("{}");
         let req = make_request(Method::POST, "/v1/chat/completions");
         let mut ctx = filter_context(&req);
@@ -1094,7 +1094,7 @@ mod tests {
         ));
 
         let mut body = Some(Bytes::from(combined));
-        filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+        filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
 
         let output = body.unwrap();
         let text = std::str::from_utf8(&output).unwrap();
@@ -1102,8 +1102,8 @@ mod tests {
         assert!(text.ends_with("data: [DONE]\n\n"));
     }
 
-    #[test]
-    fn on_response_body_stream_partial_frame_emits_nothing_until_complete() {
+    #[tokio::test]
+    async fn on_response_body_stream_partial_frame_emits_nothing_until_complete() {
         let filter = make_filter("{}");
         let req = make_request(Method::POST, "/v1/chat/completions");
         let mut ctx = filter_context(&req);
@@ -1119,7 +1119,7 @@ mod tests {
 
         // First chunk: partial frame — no SSE output expected.
         let mut body1 = Some(Bytes::copy_from_slice(first_half));
-        filter.on_response_body(&mut ctx, &mut body1, false).unwrap();
+        filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap();
         let out1 = body1.unwrap();
         assert!(out1.is_empty(), "partial frame must produce no SSE output");
 
@@ -1127,15 +1127,15 @@ mod tests {
         let mut final_chunk = second_half.to_vec();
         final_chunk.extend_from_slice(&event_stream_frame("messageStop", br#"{"stopReason":"end_turn"}"#));
         let mut body2 = Some(Bytes::from(final_chunk));
-        filter.on_response_body(&mut ctx, &mut body2, true).unwrap();
+        filter.on_response_body(&mut ctx, &mut body2, true).await.unwrap();
         let out2 = body2.unwrap();
         let text2 = std::str::from_utf8(&out2).unwrap();
         assert!(text2.contains("Hello"), "completed frame must appear in second chunk");
         assert!(text2.ends_with("data: [DONE]\n\n"));
     }
 
-    #[test]
-    fn truncated_stream_emits_error_without_done() {
+    #[tokio::test]
+    async fn truncated_stream_emits_error_without_done() {
         let filter = make_filter("{}");
         let req = make_request(Method::POST, "/v1/chat/completions");
         let mut ctx = filter_context(&req);
@@ -1147,15 +1147,15 @@ mod tests {
 
         let frame = event_stream_frame("messageStart", br#"{"role":"assistant"}"#);
         let mut body = Some(Bytes::copy_from_slice(&frame[..frame.len() / 2]));
-        filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+        filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
 
         let text = std::str::from_utf8(body.as_deref().unwrap()).unwrap();
         assert!(text.contains("incomplete_stream"));
         assert!(!text.contains("[DONE]"));
     }
 
-    #[test]
-    fn corrupt_stream_emits_error_without_done() {
+    #[tokio::test]
+    async fn corrupt_stream_emits_error_without_done() {
         let filter = make_filter("{}");
         let req = make_request(Method::POST, "/v1/chat/completions");
         let mut ctx = filter_context(&req);
@@ -1169,15 +1169,15 @@ mod tests {
         let last = frame.len() - 1;
         frame[last] ^= 0xFF;
         let mut body = Some(Bytes::from(frame));
-        filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+        filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
 
         let text = std::str::from_utf8(body.as_deref().unwrap()).unwrap();
         assert!(text.contains("stream_decode_error"));
         assert!(!text.contains("[DONE]"));
     }
 
-    #[test]
-    fn malformed_stream_event_emits_error_without_done() {
+    #[tokio::test]
+    async fn malformed_stream_event_emits_error_without_done() {
         let filter = make_filter("{}");
         let req = make_request(Method::POST, "/v1/chat/completions");
         let mut ctx = filter_context(&req);
@@ -1188,15 +1188,15 @@ mod tests {
         );
 
         let mut body = Some(Bytes::from(event_stream_frame("messageStop", b"not-json")));
-        filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+        filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
 
         let text = std::str::from_utf8(body.as_deref().unwrap()).unwrap();
         assert!(text.contains("stream_translation_error"));
         assert!(!text.contains("[DONE]"));
     }
 
-    #[test]
-    fn rejected_stream_delta_suppresses_frames_in_later_chunks() {
+    #[tokio::test]
+    async fn rejected_stream_delta_suppresses_frames_in_later_chunks() {
         let filter = make_filter("{}");
         let req = make_request(Method::POST, "/v1/chat/completions");
         let mut ctx = filter_context(&req);
@@ -1212,7 +1212,7 @@ mod tests {
             br#"{"contentBlockIndex":0,"delta":{"citation":{"title":"doc"}}}"#,
         ));
         let mut body = Some(Bytes::from(first));
-        filter.on_response_body(&mut ctx, &mut body, false).unwrap();
+        filter.on_response_body(&mut ctx, &mut body, false).await.unwrap();
         let text = std::str::from_utf8(body.as_deref().unwrap()).unwrap();
         assert!(
             text.contains(r#""role":"assistant""#),
@@ -1229,7 +1229,7 @@ mod tests {
         );
         second.extend(event_stream_frame("messageStop", br#"{"stopReason":"end_turn"}"#));
         let mut body = Some(Bytes::from(second));
-        filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+        filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
         assert_eq!(
             body.as_deref(),
             Some(&b""[..]),
@@ -1237,8 +1237,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn stream_exception_suppresses_later_events_in_same_chunk() {
+    #[tokio::test]
+    async fn stream_exception_suppresses_later_events_in_same_chunk() {
         let filter = make_filter("{}");
         let req = make_request(Method::POST, "/v1/chat/completions");
         let mut ctx = filter_context(&req);
@@ -1257,7 +1257,7 @@ mod tests {
         );
         frames.extend(event_stream_frame("messageStop", br#"{"stopReason":"end_turn"}"#));
         let mut body = Some(Bytes::from(frames));
-        filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+        filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
 
         let text = std::str::from_utf8(body.as_deref().unwrap()).unwrap();
         assert!(
