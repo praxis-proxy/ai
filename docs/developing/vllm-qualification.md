@@ -54,9 +54,9 @@ inferred value.
 Each client lane using baked weights also records the image its own container
 served under `suites.<client>_acceptance.backend`: the tag, local image ID,
 model, revision, base image, and `image_source` (`registry`, `runner` for an
-image an earlier job prepared, or `build`), plus the registry digest when that
-job pulled it. Matching local image IDs show the suite and the clients ran
-against the same image.
+image an earlier job prepared, or `build`). Clients record the registry digest
+after a pull or when reusing an image by verified digest. Matching digests
+identify the same published image across runners.
 
 | Field | Meaning |
 | --- | --- |
