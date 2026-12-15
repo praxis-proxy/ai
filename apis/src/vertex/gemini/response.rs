@@ -312,7 +312,12 @@ pub(crate) fn transform_response(body: &[u8], model: &str) -> Result<Vec<u8>, Tr
 
     let candidates = obj.and_then(|o| o.get("candidates")).and_then(Value::as_array);
 
-    let Some(candidates) = candidates else {
+    // ProtoJSON treats an omitted field and an explicit empty array as the
+    // same absent value, so an empty `candidates` array classifies through
+    // the no-candidates gate like the SSE frame path does. Otherwise the
+    // same blocked prompt would get a 500 envelope when Vertex omits the
+    // field and a 200 with empty `choices` when it sends `[]`.
+    let Some(candidates) = candidates.filter(|candidates| !candidates.is_empty()) else {
         return Err(classify_body_without_candidates(obj));
     };
 
@@ -1889,12 +1894,10 @@ mod tests {
     }
 
     #[test]
-    fn empty_candidates_returns_empty_choices() {
+    fn empty_candidates_is_untranslatable() {
         let body = br#"{"candidates": []}"#;
-        let output = transform_response(body, "gemini-1.5-pro").unwrap();
-        let parsed: Value = serde_json::from_slice(&output).unwrap();
-
-        assert!(parsed["choices"].as_array().unwrap().is_empty());
+        let err = transform_response(body, "gemini-1.5-pro").unwrap_err();
+        assert!(err.to_string().contains("no candidates"));
     }
 
     #[test]
@@ -1956,6 +1959,34 @@ mod tests {
                 assert!(!block.message.is_empty(), "fallback message must not be empty");
             },
             TransformResponseError::Untranslatable(msg) => panic!("expected PromptBlocked, got: {msg}"),
+        }
+    }
+
+    #[test]
+    fn empty_candidates_array_with_prompt_block_is_typed_prompt_block() {
+        // ProtoJSON presence: an explicit empty array is the same absence
+        // as an omitted field, so both representations get the envelope.
+        let body = br#"{"candidates":[],"promptFeedback":{"blockReason":"SAFETY","blockReasonMessage":"prompt violates policy"}}"#;
+        match transform_response(body, "gemini-2.0-flash").unwrap_err() {
+            TransformResponseError::PromptBlocked(block) => {
+                assert_eq!(block.reason, "SAFETY");
+                assert_eq!(block.message, "prompt violates policy");
+            },
+            TransformResponseError::Untranslatable(msg) => panic!("expected PromptBlocked, got: {msg}"),
+        }
+    }
+
+    #[test]
+    fn vertex_error_outranks_prompt_block_with_empty_candidates() {
+        let body =
+            br#"{"candidates":[],"error":{"message":"Quota exceeded"},"promptFeedback":{"blockReason":"SAFETY"}}"#;
+        match transform_response(body, "gemini-2.0-flash").unwrap_err() {
+            TransformResponseError::Untranslatable(msg) => {
+                assert!(msg.contains("Quota exceeded"), "{msg}");
+            },
+            TransformResponseError::PromptBlocked(block) => {
+                panic!("expected Untranslatable, got a prompt block: {}", block.reason)
+            },
         }
     }
 

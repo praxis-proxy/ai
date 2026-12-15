@@ -28,3 +28,26 @@ turns:
       upstream_body_kind: json
       client_sse_events: []
       upstream_sse_events: []
+  # ProtoJSON presence treats an explicit empty candidates array the same as
+  # an omitted field, so this representation must produce the same envelope.
+  - name: finite-prompt-block-empty-candidates
+    request:
+      method: POST
+      path: /v1/chat/completions
+      headers:
+        content-type:
+          - application/json
+      body:
+        kind: json
+        value:
+          model: ${MODEL}
+          messages:
+            - role: user
+              content: Hi
+    expect:
+      client_status: 500
+      client_body_kind: json
+      upstream_path: /v1/projects/my-gcp-project/locations/us-central1/publishers/google/models/synthetic-vertex-model:generateContent
+      upstream_body_kind: json
+      client_sse_events: []
+      upstream_sse_events: []
