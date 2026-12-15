@@ -2521,7 +2521,7 @@ fn full_flow_mcp_broker_forwards_caller_context_to_the_server_only() {
             .any(|request| request.json_rpc_method.as_deref() == Some("tools/list")),
         "the clock server is discovered too"
     );
-    assert_eq!(clock.tool_call_count("get_time"), 0, "the call goes to one server");
+    assert_eq!(clock.method_count("tools/call"), 0, "the call goes to one server");
     requests.extend(clock_requests);
     for request in requests.iter().filter(|request| request.json_rpc_method.is_some()) {
         let method = request.json_rpc_method.as_deref().unwrap_or_default();

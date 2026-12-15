@@ -1086,8 +1086,8 @@ def two_server_stack(request):
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait()
-        if not started or request.session.testsfailed > 0:
-            print(f"\n=== Praxis logs ===\n{log_path.read_text()}", file=sys.stderr)
+                if not started or request.session.testsfailed > 0:
+                    print(f"\n=== Praxis logs ===\n{log_path.read_text()}", file=sys.stderr)
 
 
 class TestAnthropicMcpBrokerTwoServers:

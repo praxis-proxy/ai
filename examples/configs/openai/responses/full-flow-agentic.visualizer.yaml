@@ -2063,7 +2063,7 @@ scen_meta:
     clusters:
     - inference-backend
     services:
-    - MCP server
+    - MCP servers
     - NeMo Guardrails
   S7:
     narr: <b>Web search loop.</b> The model emits web_search_call; openai_web_search_dispatch executes it via Brave using the per-user brave_search slot (fails closed if the slot is missing), inheriting the request's trace identity; ai_guardrails checks the result before model re-entry.
