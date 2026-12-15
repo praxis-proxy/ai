@@ -13413,6 +13413,134 @@ def test_invalid_tool_choice_raises_bad_request(openai_client):
     assert "tool_choice" in str(exc_info.value).lower(), "error must name tool_choice"
 
 
+@pytest.fixture(scope="module")
+def nullable_function_tool_env(tmp_path_factory):
+    """Run the shipped Chat bridge against a controlled strict Chat backend."""
+    class StrictChatHandler(BaseHTTPRequestHandler):
+        recorded: ClassVar[list[tuple[str, dict]]] = []
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            self.recorded.append((self.path, body))
+            function = body["tools"][0]["function"]
+            invalid = any(
+                field in function and function[field] is None
+                for field in ("description", "parameters")
+            )
+            completion = {
+                "id": "chatcmpl-nullable-tools", "object": "chat.completion",
+                "created": 0, "model": "synthetic-chat-model",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "Hello"},
+                             "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            }
+            if invalid:
+                payload = json.dumps({"error": {
+                    "type": "invalid_request_error", "message": "Null Chat function fields",
+                }}).encode()
+                content_type = "application/json"
+            elif body.get("stream"):
+                chunks = [
+                    {**completion, "object": "chat.completion.chunk", "choices": [{
+                        "index": 0, "delta": {"role": "assistant", "content": "Hello"},
+                        "finish_reason": None,
+                    }]},
+                    {**completion, "object": "chat.completion.chunk", "choices": [{
+                        "index": 0, "delta": {}, "finish_reason": "stop",
+                    }]},
+                ]
+                payload = ("".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks)
+                           + "data: [DONE]\n\n").encode()
+                content_type = "text/event-stream"
+            else:
+                payload = json.dumps(completion).encode()
+                content_type = "application/json"
+            self.send_response(400 if invalid else 200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, fmt, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), StrictChatHandler)
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    directory = tmp_path_factory.mktemp("nullable-function-tools")
+    port = _free_port()
+    config = (Path(__file__).resolve().parents[4]
+              / "examples/configs/openai/responses/responses-to-chat-completions.yaml").read_text()
+    config = config.replace("127.0.0.1:8080", f"127.0.0.1:{port}")
+    config = config.replace("127.0.0.1:3001", f"127.0.0.1:{server.server_port}")
+    config = _patch_store_backend(config, str(directory / "responses.db"))
+    config_path = directory / "proxy.yaml"
+    config_path.write_text(config)
+    log_path = str(directory / "proxy.log")
+    with open(log_path, "w") as log:
+        proc = subprocess.Popen([_find_binary(), "-c", str(config_path)], stdout=log, stderr=log)
+        try:
+            _wait_for_proxy(port, proc, log_path)
+            with OpenAI(base_url=f"http://127.0.0.1:{port}/v1", api_key="fixture", max_retries=0) as client:
+                yield client, StrictChatHandler.recorded
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            server.shutdown()
+            worker.join()
+            server.server_close()
+
+
+@qualification_profile("supporting")
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("fields,expected", [
+    ({}, {}),
+    ({"description": None}, {}),
+    ({"parameters": None}, {}),
+    ({"description": None, "parameters": {}}, {"parameters": {}}),
+    ({"description": "Look up a value", "parameters": None}, {"description": "Look up a value"}),
+    ({"description": None, "parameters": None}, {}),
+    ({"description": None, "parameters": None, "strict": None}, {"strict": None}),
+    ({"description": "", "parameters": {}, "strict": False},
+     {"description": "", "parameters": {}, "strict": False}),
+    ({"description": "Look up a value", "parameters": {
+        "type": "object", "properties": {"value": {"type": ["string", "null"], "default": None}},
+    }, "strict": True},
+     {"description": "Look up a value", "parameters": {
+        "type": "object", "properties": {"value": {"type": ["string", "null"], "default": None}},
+    }, "strict": True}),
+])
+def test_function_tool_nullable_fields_sdk(nullable_function_tool_env, fields, expected, stream):
+    """#2482: valid nullable Responses tools reach strict Chat backends in both modes."""
+    client, recorded = nullable_function_tool_env
+    request_start = len(recorded)
+    result = client.responses.create(
+        model="synthetic-chat-model", input="Hello", store=True, stream=stream,
+        tools=[{"type": "function", "name": "lookup", **fields}],
+    )
+    if stream:
+        with result:
+            responses = [event.response for event in result if event.type == "response.completed"]
+        assert len(responses) == 1
+        response = responses[0]
+    else:
+        response = result
+    assert response.status == "completed"
+    assert response.output_text == "Hello"
+    assert len(recorded) == request_start + 1
+    path, forwarded = recorded[request_start]
+    assert path == "/v1/chat/completions"
+    assert forwarded["tools"] == [{"type": "function", "function": {"name": "lookup", **expected}}]
+    persisted = client.responses.retrieve(response.id)
+    assert persisted.model_dump()["tools"] == response.model_dump()["tools"]
+    assert persisted.tools[0].description == fields.get("description")
+    assert persisted.tools[0].parameters == fields.get("parameters")
+
+
 def test_null_tool_choice_succeeds_sdk(chat_streaming_client):
     """Verify null is omitted upstream and normalized to auto for the client."""
     request_start = len(SimulatorBackendHandler.recorded_requests)
