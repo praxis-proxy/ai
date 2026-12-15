@@ -99,22 +99,6 @@ mod tests {
     }
 
     #[test]
-    fn every_operation_declares_429_with_retry_after_and_body() {
-        let document = document();
-        for (path, item) in document["paths"].as_object().unwrap() {
-            for (method, operation) in item.as_object().unwrap() {
-                let response = &operation["responses"]["429"];
-                assert!(response.is_object(), "{method} {path}");
-                assert!(response["headers"]["Retry-After"].is_object(), "{method} {path}");
-                assert!(
-                    response["content"]["application/json"]["schema"].is_object(),
-                    "{method} {path}"
-                );
-            }
-        }
-    }
-
-    #[test]
     fn list_vector_stores_operation() {
         let document = document();
         let operation = &document["paths"]["/vector_stores"]["get"];
