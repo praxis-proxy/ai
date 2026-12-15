@@ -129,8 +129,10 @@ class GpuRunnerSplitTest(unittest.TestCase):
                 self.assertIn("needs.gpu-start-runner.outputs.shared-builds == 'true'", job)
                 self.assertIn("format('{0}/../gpu-acceptance-target', github.workspace)", job)
                 self.assertIn("cache-target: ${{ needs.gpu-start-runner.outputs.shared-builds != 'true' }}", job)
-        self.assertIn("PRAXIS_AI_BIN: ${{ env.CARGO_TARGET_DIR }}/debug/praxis-ai",
-                      job_body("vllm-gpu-claude-acceptance"))
+        claude_build = step_script("vllm-gpu-claude-acceptance", "Build Praxis and acceptance test")
+        self.assertIn('praxis_binary="$CARGO_TARGET_DIR/debug/praxis-ai"', claude_build)
+        self.assertIn('test -x "$praxis_binary"', claude_build)
+        self.assertIn('echo "PRAXIS_AI_BIN=$praxis_binary" >> "$GITHUB_ENV"', claude_build)
 
     def test_responses_runner_only_launches_for_full_qualification(self):
         header = " ".join(job_body("gpu-start-suite-runner").split("    steps:", 1)[0].split())

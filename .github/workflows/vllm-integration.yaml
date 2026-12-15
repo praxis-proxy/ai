@@ -1133,6 +1133,9 @@ jobs:
         run: |
           cargo build -p praxis-ai-proxy --features full,openai-all,store-postgres,anthropic-mcp-connector-filter
           cargo test -p praxis-tests-integration --test suite --no-run
+          praxis_binary="$CARGO_TARGET_DIR/debug/praxis-ai"
+          test -x "$praxis_binary"
+          echo "PRAXIS_AI_BIN=$praxis_binary" >> "$GITHUB_ENV"
 
       - name: Create restricted network namespace
         id: claude_namespace
@@ -1492,8 +1495,6 @@ jobs:
         if: ${{ always() && !cancelled() && !inputs.run_compaction_only && steps.claude_vllm_preflight.outcome == 'success' && steps.anthropic_sdk_uv.outcome == 'success' && steps.claude_test_binary.outcome == 'success' && env.DEGRADE_ONLY != 'true' }}
         timeout-minutes: 15
         env:
-          # Reuse the praxis-ai binary built by "Build Praxis and acceptance test".
-          PRAXIS_AI_BIN: ${{ env.CARGO_TARGET_DIR }}/debug/praxis-ai
           # Reuse the keyed vLLM container already serving native /v1/messages.
           PRAXIS_TEST_VLLM_BASE_URL: http://127.0.0.1:8000
           PRAXIS_TEST_VLLM_MODEL: ${{ env.VLLM_SERVED_MODEL }}
