@@ -302,6 +302,49 @@ fn vertex_gemini_prompt_block_carries_provider_message() {
 }
 
 #[test]
+fn vertex_gemini_prompt_block_with_empty_candidates_array_delivers_envelope() {
+    // ProtoJSON presence: `"candidates": []` is the same absent value as an
+    // omitted field, so the prompt-block classification must run for both
+    // representations and the client must see the same 500 envelope.
+    let blocked = r#"{"candidates":[],"promptFeedback":{"blockReason":"OTHER"}}"#.to_owned();
+    let backend = start_stateful_backend(vec![(200, blocked)]);
+    let proxy_port = free_port();
+    let config = load_example_config(
+        "vertex/chat-completions-to-gemini.yaml",
+        proxy_port,
+        HashMap::from([("127.0.0.1:3000", backend.port())]),
+    );
+    let proxy = start_proxy(&config);
+
+    let raw = http_send(proxy.addr(), &json_post("/v1/chat/completions", CHAT_REQUEST));
+    let body = parse_body(&raw);
+    assert_eq!(
+        parse_status(&raw),
+        500,
+        "empty candidates array must surface as the adapter's 500, got: {body}"
+    );
+    let parsed: serde_json::Value = serde_json::from_str(&body).expect("error body should be valid JSON");
+    let error = parsed
+        .get("error")
+        .and_then(serde_json::Value::as_object)
+        .unwrap_or_else(|| panic!("error envelope expected, got: {body}"));
+    assert_eq!(error.get("type"), Some(&serde_json::json!("server_error")));
+    assert!(
+        error
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|m| m.contains("blockReason: OTHER")),
+        "message must name the provider's block reason, got: {body}"
+    );
+    assert!(
+        parsed.get("detail").is_none(),
+        "RFC 9457 problem details must not be served: {body}"
+    );
+
+    drop(proxy);
+}
+
+#[test]
 fn vertex_gemini_unreachable_backend_keeps_the_openai_error_shape() {
     // `ai_operation` in the example installs the OpenAI formatter, so a
     // proxy-generated failure (nothing listens on the backend port) is
