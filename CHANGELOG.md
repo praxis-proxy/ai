@@ -6,7 +6,10 @@
 
 - Enforce classifier degradation policy with configurable per-failure-reason
   actions, required `score_semantics` and `min_margin` on complexity mappings,
-  and caller-budget-aware classifier timeouts (#2514).
+  and caller-budget-aware classifier timeouts (#2514). **Breaking:** existing
+  `complexity_policy` configurations must provide `classifier.score_semantics`
+  and `min_margin` for every mapping, and migrate to the supported
+  `on_failure` keys.
 - One shared OpenAI error envelope across translators, replacing per-translator
   error formatting (#2429).
 - Stream file downloads from the Files API store instead of buffering the full
@@ -23,6 +26,8 @@
 - Refuse classifier review on non-Anthropic routes to avoid misclassification
   when the request format does not match the classifier's expectations (#2449).
 - Expose NeMo guardrail callout Prometheus metrics (#2378).
+- Derive missing `total_tokens` on translated Responses usage by summing
+  reported prompt and completion counts (#2518).
 
 ## [0.15.1] — 2026-12-14
 
