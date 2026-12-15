@@ -1088,7 +1088,7 @@ mod tests {
         translated(&mut ctx, "gemini-2.0-flash", Some(ResponseTranslation::Success));
 
         let mut body = Some(Bytes::from_static(b"{\"promptFeedback\":{\"blockReason\":\"OTHER\"}}"));
-        let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+        let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
 
         let FilterAction::Reject(rejection) = action else {
             panic!("expected Reject, got: {action:?}");
@@ -1124,7 +1124,7 @@ mod tests {
         let mut body = Some(Bytes::from_static(
             b"{\"promptFeedback\":{\"blockReason\":\"SAFETY\",\"blockReasonMessage\":\"prompt violates policy\"}}",
         ));
-        let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+        let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
 
         let FilterAction::Reject(rejection) = action else {
             panic!("expected Reject, got: {action:?}");
@@ -1164,13 +1164,13 @@ mod tests {
         translated(&mut ctx, "gemini-2.0-flash", Some(ResponseTranslation::Success));
 
         let mut body = Some(Bytes::from(raw));
-        let logs = crate::test_utils::capture_log_output(|| {
-            let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
-            assert!(
-                matches!(action, FilterAction::Reject(_)),
-                "expected Reject, got: {action:?}"
-            );
-        });
+        let (action, logs) =
+            crate::test_utils::capture_log_output_async(filter.on_response_body(&mut ctx, &mut body, true)).await;
+        let action = action.unwrap();
+        assert!(
+            matches!(action, FilterAction::Reject(_)),
+            "expected Reject, got: {action:?}"
+        );
 
         assert!(
             logs.contains("block_reason=\"other\""),
@@ -1202,13 +1202,13 @@ mod tests {
         translated(&mut ctx, "gemini-2.0-flash", Some(ResponseTranslation::Success));
 
         let mut body = Some(Bytes::from(raw));
-        let logs = crate::test_utils::capture_log_output(|| {
-            let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
-            assert!(
-                matches!(action, FilterAction::Reject(_)),
-                "expected Reject, got: {action:?}"
-            );
-        });
+        let (action, logs) =
+            crate::test_utils::capture_log_output_async(filter.on_response_body(&mut ctx, &mut body, true)).await;
+        let action = action.unwrap();
+        assert!(
+            matches!(action, FilterAction::Reject(_)),
+            "expected Reject, got: {action:?}"
+        );
 
         assert!(
             logs.contains("failed to translate Gemini response"),
@@ -1229,7 +1229,7 @@ mod tests {
         translated(&mut ctx, "gemini-2.0-flash", Some(ResponseTranslation::Success));
 
         let mut body = Some(Bytes::from_static(b"not json"));
-        let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+        let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
 
         let FilterAction::Reject(rejection) = action else {
             panic!("expected Reject, got: {action:?}");
