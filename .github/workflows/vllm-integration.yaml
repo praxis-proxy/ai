@@ -1475,8 +1475,8 @@ jobs:
           PYTHONPATH: tests/integration/sdk/openai
           PRAXIS_QUALIFICATION_RESULTS: ${{ runner.temp }}/anthropic-mcp-connector-cases.json
         run: |
-          # The live model is forced to call the one allowlisted tool on a local
-          # MCP servers, so this lane is deterministic and needs no external secret.
+          # Each test forces the live model to call the one allowlisted tool on a
+          # local MCP server, so this lane needs no external secret.
           uv run tests/integration/sdk/anthropic/test_anthropic_mcp_connector_vllm.py -s \
             -p qualification_plugin
 

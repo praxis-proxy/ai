@@ -8890,7 +8890,7 @@ def test_sequential_mcp_tool_results_stay_paired(scripted_mcp_client):
 @qualification_profile("supporting")
 def test_mcp_schema_invalid_arguments_rejected_without_outbound_call(
     scripted_mcp_client, weather_server,
-    ):
+):
     """Schema-invalid MCP arguments are rejected at the gateway (issue #1125).
 
     The backend emits a ``get_weather`` call whose ``city`` argument is a number,
@@ -9417,7 +9417,9 @@ class TestAgenticLoopVLLM:
             "Direct MCP server URLs are disabled by your administrator. "
             "Use an administrator-configured connector_id instead."
         )
-        assert weather_server.calls("initialize") == [], (
+        # An earlier test's session DELETE can still arrive here.
+        received = [r for r in weather_server.requests() if r["http_method"] != "DELETE"]
+        assert received == [], (
             "connector-only rejection must happen before any MCP request"
         )
 
