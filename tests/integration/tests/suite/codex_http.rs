@@ -702,6 +702,7 @@ async fn pinned_codex_completes_developer_mcp_tool_round_trip_over_http() {
         example,
         &options,
         transport,
+        &acceptance_filter_chain(&config),
         &[("developer-configured MCP tool round-trip", "passed")],
     );
 }
@@ -863,6 +864,7 @@ async fn run_codex_web_search(translated: bool) {
             example,
             &options,
             observer.assert_http_only(),
+            &acceptance_filter_chain(&config),
             &[("cited live search source", "unverified")],
         );
         eprintln!(
@@ -893,6 +895,7 @@ async fn run_codex_web_search(translated: bool) {
         example,
         &options,
         observer.assert_http_only(),
+        &acceptance_filter_chain(&config),
         &[("cited live search source", "passed")],
     );
 }
@@ -1107,21 +1110,51 @@ async fn pinned_codex_compaction_crosses_context_window_over_http() {
 const LIVE_VERIFY_INSTRUCTION: &str = "Run exactly `./verify.sh` with default permissions, omit the sandbox_permissions argument, and confirm it exits 0.";
 
 /// Persist only assertions reached by this invocation for the CI qualification artifact.
-fn record_codex_capabilities(example: &str, options: &CodexRunOptions<'_>, transport: &str, outcomes: &[(&str, &str)]) {
+fn record_codex_capabilities(
+    example: &str,
+    options: &CodexRunOptions<'_>,
+    transport: &str,
+    filters: &[String],
+    outcomes: &[(&str, &str)],
+) {
     if let Some(path) = std::env::var_os("PRAXIS_TEST_CODEX_EVIDENCE") {
-        let evidence = serde_json::json!({
-            "example": example,
-            "client_version": CODEX_PINNED_VERSION,
-            "client_model": options.model,
-            "transport": transport,
-            "sandbox": options.sandbox,
-            "web_search": options.web_search,
-            "outcomes": outcomes,
-        });
+        let evidence = capability_evidence(
+            example,
+            options.model,
+            transport,
+            options.sandbox,
+            options.web_search,
+            filters,
+            outcomes,
+        );
         if let Err(error) = std::fs::write(path, evidence.to_string()) {
             eprintln!("Could not write Codex capability evidence: {error}");
         }
     }
+}
+
+/// Build the capability evidence. Separated from I/O so a unit test can pin the
+/// JSON contract the qualification capture and report consume.
+#[expect(clippy::too_many_arguments, reason = "one flat record mirroring the evidence keys")]
+fn capability_evidence(
+    example: &str,
+    client_model: &str,
+    transport: &str,
+    sandbox: &str,
+    web_search: &str,
+    filters: &[String],
+    outcomes: &[(&str, &str)],
+) -> serde_json::Value {
+    serde_json::json!({
+        "example": example,
+        "client_version": CODEX_PINNED_VERSION,
+        "client_model": client_model,
+        "transport": transport,
+        "sandbox": sandbox,
+        "web_search": web_search,
+        "gateway_filters": filters,
+        "outcomes": outcomes,
+    })
 }
 
 /// Drive a pinned-Codex apply_patch task through one live Praxis pipeline.
@@ -1196,7 +1229,13 @@ async fn run_live_codex_apply_patch_workflow(
     );
     observer.assert_apply_patch_output_traversed_praxis();
     workspace.assert_successful_completion();
-    record_codex_capabilities(example, &options, transport, &[("verified file edit", "passed")]);
+    record_codex_capabilities(
+        example,
+        &options,
+        transport,
+        &acceptance_filter_chain(&config),
+        &[("verified file edit", "passed")],
+    );
 }
 
 /// Drive a pinned-Codex coding task whose growing context forces the client's own
@@ -1300,6 +1339,7 @@ async fn run_live_codex_compaction_workflow(
             example,
             &options,
             transport,
+            &acceptance_filter_chain(&config),
             &[
                 ("client compaction observed", "passed"),
                 ("post-compaction task completion", completion),
@@ -1360,6 +1400,84 @@ fn allows_web_search_xfail(model: &str, candidate: bool) -> bool {
 fn print_acceptance_filter_chain(config: &praxis_core::config::Config) {
     let json = serde_json::to_string(&acceptance_filter_chain(config)).expect("filter names must serialize");
     eprintln!("Codex acceptance filter chain: {json}");
+}
+
+/// The capability writer is the contract between this harness and the Python
+/// qualification capture, which is hand-fixtured in the Python tests. Pin the
+/// JSON shape here so the two sides cannot drift without a test failing.
+#[test]
+fn capability_writer_persists_the_evidence_contract() {
+    let filters = vec!["basic_auth".to_owned(), "iterative_request_router".to_owned()];
+    let outcomes = [
+        ("verified file edit", "passed"),
+        ("post-compaction task completion", "unverified"),
+    ];
+
+    let evidence = capability_evidence(
+        "openai/responses/client-tool-compat.yaml",
+        "qwen3-8b",
+        "HTTP/SSE",
+        "danger-full-access",
+        "disabled",
+        &filters,
+        &outcomes,
+    );
+
+    assert_eq!(evidence["example"], "openai/responses/client-tool-compat.yaml");
+    assert_eq!(evidence["client_version"], CODEX_PINNED_VERSION);
+    assert_eq!(evidence["client_model"], "qwen3-8b");
+    assert_eq!(evidence["transport"], "HTTP/SSE");
+    assert_eq!(evidence["sandbox"], "danger-full-access");
+    assert_eq!(evidence["web_search"], "disabled");
+    assert_eq!(
+        evidence["gateway_filters"],
+        serde_json::json!(["basic_auth", "iterative_request_router"])
+    );
+    assert_eq!(
+        evidence["outcomes"],
+        serde_json::json!([
+            ["verified file edit", "passed"],
+            ["post-compaction task completion", "unverified"]
+        ])
+    );
+}
+
+/// Codex must record the same ordered filter names Claude Code records, so the
+/// release report carries provenance for both routes rather than only one.
+#[test]
+fn gateway_filters_list_each_tested_route_in_execution_order() {
+    fn filters(example: &str) -> Vec<String> {
+        let path = example_config_path(example);
+        let yaml = std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("read {path}: {error}"));
+        acceptance_filter_chain(
+            &praxis_core::config::Config::from_yaml(&yaml).unwrap_or_else(|error| panic!("parse {example}: {error}")),
+        )
+    }
+    let native = filters("openai/responses/client-tool-compat.yaml");
+    assert_eq!(
+        native,
+        [
+            "ai_operation",
+            "openai_responses_request",
+            "openai_responses_request",
+            "state_owner",
+            "openai_responses_store",
+            "openai_responses_rehydrate",
+            "iterative_request_router",
+            "openai_stream_events",
+            "openai_agentic_loop",
+            "openai_client_tool_compat",
+            "openai_responses_proxy",
+            "router",
+            "load_balancer",
+        ]
+    );
+    assert!(
+        filters("openai/responses/client-tool-compat-chat-completions.yaml")
+            .iter()
+            .any(|name| name == "openai_responses_to_chat_completions"),
+        "the translated route must record its translation filter"
+    );
 }
 
 /// Keep the live backend credential ephemeral rather than coupled to the example fixture.
