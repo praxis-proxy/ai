@@ -303,7 +303,7 @@
 #       "input": "What is the weather in SF?",
 #       "tools": [{"type": "mcp", "server_label": "weather",
 #                  "connector_id": "trusted-mcp",
-#                  "allowed_tools": ["get_weather"],
+#                  "allowed_tools": ["weather_get_weather"],
 #                  "require_approval": "never"}]
 #     }'
 #
@@ -361,9 +361,11 @@ clusters:
   - name: "chat-completions-backend"
     endpoints:
       - "127.0.0.1:3001"
-  # MCP server behind the broker in openai_mcp_connector's outbound_chain.
-  - name: trusted-mcp
+  # MCP servers behind the broker in openai_mcp_connector's outbound_chain.
+  - name: weather-mcp
     endpoints: ["127.0.0.1:8001"]
+  - name: clock-mcp
+    endpoints: ["127.0.0.1:8002"]
   - name: files-api
     endpoints: ["127.0.0.1:9999"]
     http:
@@ -818,7 +820,7 @@ filter_chains:
                 forward_headers:
                   - x-tenant-id
                   - x-user-id
-                # Clients reference the MCP server with connector_id; client
+                # Clients reference the broker with connector_id; client
                 # server_url tools are rejected. The connector sets the bearer,
                 # the x-mcp-authorized assertion, and forward_headers on every
                 # MCP exchange it sends into outbound_chain, and drops client
@@ -830,8 +832,9 @@ filter_chains:
                 # publishes the JSON-RPC method and tool name for `policy`; a
                 # denied call stops before `mcp-broker`, which answers the
                 # connector's session itself, opens one backend session per
-                # connector session on the `trusted-mcp` cluster, and routes
-                # tools/call there. See mcp-broker-chain.yaml for the chain.
+                # server for each connector session, and routes tools/call to
+                # the server whose `tool_prefix` the tool name carries. See
+                # mcp-broker-chain.yaml for the chain.
                 outbound_chain:
                   name: mcp-gateway
                   filters:
@@ -864,12 +867,19 @@ filter_chains:
                           - x-user-id
                       servers:
                         - name: weather
-                          cluster: trusted-mcp
+                          cluster: weather-mcp
                           path: /mcp
+                          tool_prefix: "weather_"
+                          discover: true
+                        - name: clock
+                          cluster: clock-mcp
+                          path: /mcp
+                          tool_prefix: "clock_"
                           discover: true
                     - filter: load_balancer
                       clusters:
-                        - name: trusted-mcp
+                        - name: weather-mcp
+                        - name: clock-mcp
                 max_calls_per_round: 32
                 max_parallel_calls: 8
                 max_result_bytes: 1048576
