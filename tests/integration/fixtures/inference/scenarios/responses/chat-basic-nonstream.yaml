@@ -12,6 +12,7 @@ features:
   - responses.chat.shared_controls
   - responses.chat.text_format_defaults
   - responses.chat.access_programs
+  - responses.chat.usage.missing_total
 turns:
   - name: initial
     request:
