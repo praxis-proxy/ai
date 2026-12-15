@@ -140,8 +140,10 @@ nightly on `main` started within the preceding 48 hours, if its tested commit
 is the release commit or an ancestor of it. Release publication does not
 start or wait for a new GPU run.
 
-All required GPU acceptance, startup, teardown, and summary jobs must succeed,
-and the downloaded report must be complete and passing. The report is verified
+Nightly and exact-commit evidence both require the Responses suite, all four
+client acceptance jobs, runner startup and teardown, and the report summary
+to succeed in the same attempt. Both runners must pass startup and teardown
+in a split run. The downloaded nightly report must be complete and passing. The report is verified
 against its original run ID, attempt, and tested SHA; an unavailable or
 invalid report does not count as qualification. When the search reuses an
 earlier successful nightly, it also reports every newer eligible failed,

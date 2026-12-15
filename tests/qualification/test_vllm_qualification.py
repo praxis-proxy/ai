@@ -301,7 +301,8 @@ class QualificationTest(unittest.TestCase):
                     "status": "completed", "conclusion": conclusion,
                     "created_at": created, "html_url": f"https://example.test/{identifier}"}
 
-        for scenario in ("passed", "expired", "unrelated", "missing_job", "incomplete", "invalid", "missing_artifact"):
+        for scenario in ("passed", "legacy", "expired", "unrelated", "missing_job",
+                         "missing_acceptance_cleanup", "incomplete", "invalid", "missing_artifact"):
             with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as directory:
                 older = run(17, created="2020-01-01T00:00:00+00:00" if scenario == "expired" else timestamp)
                 newer = run(18, "failure")
@@ -317,9 +318,14 @@ class QualificationTest(unittest.TestCase):
                         return {"workflow_runs": [newer, older]}
                     if "/compare/" in endpoint:
                         return {"status": "diverged" if scenario == "unrelated" else "ahead"}
-                    jobs = [{"name": name, "conclusion": "success"} for name in qualification.GPU_REQUIRED_JOBS]
+                    runner_jobs = (qualification.GPU_SHARED_RUNNER_JOBS if scenario == "legacy"
+                                   else qualification.GPU_SPLIT_RUNNER_JOBS)
+                    jobs = [{"name": name, "conclusion": "success"}
+                            for name in (*qualification.GPU_REQUIRED_JOBS, *runner_jobs)]
                     if scenario == "missing_job":
-                        jobs.pop()
+                        jobs = [job for job in jobs if job["name"] != "pi acceptance on real vLLM (GPU)"]
+                    if scenario == "missing_acceptance_cleanup":
+                        jobs = [job for job in jobs if job["name"] != "Stop ephemeral EC2 GPU acceptance runner"]
                     return {"jobs": jobs, "total_count": len(jobs)}
 
                 def download(argv, **kwargs):
@@ -332,7 +338,7 @@ class QualificationTest(unittest.TestCase):
                      mock.patch.object(qualification.subprocess, "run", side_effect=download):
                     qualification.release_evidence(SimpleNamespace(repo="example/repo", sha="b" * 40, output_dir=directory))
                 selected = json.loads((Path(directory) / "qualification.json").read_text())
-                if scenario == "passed":
+                if scenario in ("passed", "legacy"):
                     self.assertEqual(selected["status"], "passed")
                     self.assertEqual(selected["gateway"]["checkout_sha"], "a" * 40)
                     self.assertEqual(selected["release_context"]["release_sha"], "b" * 40)
@@ -357,6 +363,8 @@ class QualificationTest(unittest.TestCase):
             "other_commit": (run(17, run_sha="c" * 40), report()),
             "unfinished": (run(17, status="in_progress"), report()),
             "verified": (run(17), report()),
+            "failed_client": (run(17), report()),
+            "failed_cleanup": (run(17), report()),
             # An artifact from another run id cannot be attributed to this run.
             "stale_artifact": (run(17), {**report(), "workflow": {"run_id": 99, "attempt": 2}}),
         }
@@ -365,6 +373,15 @@ class QualificationTest(unittest.TestCase):
                 source["gateway"]["checkout_sha"] = sha
 
                 def api(endpoint):
+                    if endpoint.endswith("/attempts/2/jobs?per_page=100"):
+                        failures = {
+                            "failed_client": "Codex acceptance on real vLLM (GPU)",
+                            "failed_cleanup": "Stop ephemeral EC2 GPU Responses suite runner",
+                        }
+                        names = (*qualification.GPU_REQUIRED_JOBS, *qualification.GPU_SPLIT_RUNNER_JOBS)
+                        jobs = [{"name": name, "conclusion": "failure" if failures.get(scenario) == name else "success"}
+                                for name in names]
+                        return {"jobs": jobs, "total_count": len(jobs)}
                     return {"workflow_runs": [selected_run]}
 
                 def download(argv, **kwargs):
@@ -621,9 +638,13 @@ class QualificationTest(unittest.TestCase):
 
     def test_hosted_summary_handles_runner_and_checkout_failures(self):
         missing = qualification.finish("/no/report.json", True, "failure", "skipped", "skipped", "skipped",
-                                       17, 1, "https://example.test/run", "a" * 40)
+                                       17, 1, "https://example.test/run", "a" * 40,
+                                       acceptance_start_result="success")
         self.assertEqual(missing["status"], "incomplete")
         self.assertEqual(missing["phases"]["provisioning"], "failure")
+        self.assertEqual(missing["phases"]["acceptance_provisioning"], "success")
+        self.assertIn("Client acceptance runner provisioning: success.",
+                      qualification.render(missing, detailed=True))
         mismatch = report()
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "raw.json"

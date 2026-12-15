@@ -3432,6 +3432,7 @@ pub(super) struct SpawnedCodex {
 }
 
 /// Start an isolated Codex process with an optional synthetic owner value.
+#[cfg(all(feature = "store-sqlite", unix))]
 pub(super) fn spawn_codex(codex_bin: &OsStr, options: CodexRunOptions<'_>, client_value: Option<&str>) -> SpawnedCodex {
     spawn_codex_with_config(codex_bin, options, client_value, CodexProfile::Acceptance)
 }
