@@ -43,10 +43,10 @@ class CodexGpuScheduleTest(unittest.TestCase):
         self.assertIn("uses: ./.github/workflows/vllm-integration.yaml", candidate)
         self.assertIn("scheduled_codex_candidate: true", candidate)
         start = " ".join(job_body("gpu-start-runner").split())
+        self.assertIn("github.event_name == 'schedule' ||", start)
         self.assertIn(
-            "if: | github.repository_owner == 'praxis-proxy' && "
-            "(github.event_name == 'schedule' ||",
-            start,
+            "github.event_name == 'schedule' && !inputs.scheduled_codex_candidate",
+            " ".join(job_body("gpu-start-suite-runner").split()),
         )
         self.assertIn("inputs.scheduled_codex_candidate && 'g6e.12xlarge'", start)
         for job in ("vllm-responses", "vllm-live-cpu", "vllm-responses-postgres"):
@@ -58,7 +58,7 @@ class CodexGpuScheduleTest(unittest.TestCase):
         self.assertIn("github.event_name == 'schedule'", pins_condition)
         self.assertNotIn("!inputs.scheduled_codex_candidate", pins_condition)
         for job in ("vllm-gpu-claude-acceptance", "vllm-gpu-opencode-acceptance",
-                    "vllm-gpu-pi-acceptance", "vllm-gpu-full-suite"):
+                    "vllm-gpu-pi-acceptance"):
             with self.subTest(job=job):
                 condition = " ".join(job_body(job).split("    steps:", 1)[0].split())
                 self.assertIn("github.event_name == 'schedule' && !inputs.scheduled_codex_candidate", condition)
@@ -93,6 +93,42 @@ class CodexGpuScheduleTest(unittest.TestCase):
         )
 
 
+class GpuRunnerSplitTest(unittest.TestCase):
+    def test_full_suite_and_acceptance_run_independently(self):
+        suite = "vllm-gpu-full-suite"
+        clients = ("vllm-gpu-claude-acceptance", CODEX_JOB,
+                   "vllm-gpu-opencode-acceptance", "vllm-gpu-pi-acceptance")
+        for launch, stop, jobs in (
+            ("gpu-start-suite-runner", "gpu-stop-suite-runner", (suite,)),
+            ("gpu-start-runner", "gpu-stop-runner", clients),
+        ):
+            with self.subTest(launch=launch):
+                start_header = job_body(launch).split("    steps:", 1)[0]
+                self.assertIn("needs: [gpu-validate-dispatch]", start_header)
+                self.assertIn("needs.gpu-validate-dispatch.result == 'success'", start_header)
+                teardown = job_body(stop)
+                self.assertIn("always() &&", teardown)
+                for output in ("label", "ec2-instance-id", "ec2-instance-region"):
+                    self.assertIn(f"needs.{launch}.outputs.{output}", teardown)
+                for name in (suite, *clients):
+                    if name in jobs:
+                        header = job_body(name).split("    steps:", 1)[0]
+                        self.assertIn(f"runs-on: ${{{{ needs.{launch}.outputs.label }}}}", header)
+                        self.assertIn(name, teardown)
+                        if name != suite:
+                            self.assertNotIn(suite, header)
+                    else:
+                        self.assertNotIn(name, teardown)
+
+    def test_responses_runner_only_launches_for_full_qualification(self):
+        header = " ".join(job_body("gpu-start-suite-runner").split("    steps:", 1)[0].split())
+        self.assertIn("github.event_name == 'workflow_dispatch' && inputs.run_live_vllm", header)
+        self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", header)
+        self.assertIn("github.event.pull_request.user.login != 'dependabot[bot]'", header)
+        self.assertNotIn("inputs.run_compaction_only", header)
+        self.assertNotIn("inputs.run_codex_acceptance", header)
+
+
 class CodexGpuDispatchTest(unittest.TestCase):
     def validate(self, **overrides):
         env = {
@@ -111,7 +147,7 @@ class CodexGpuDispatchTest(unittest.TestCase):
             **overrides,
         }
         return subprocess.run(
-            ["bash", "-c", step_script("gpu-start-runner", "Validate Codex dispatch")],
+            ["bash", "-c", step_script("gpu-validate-dispatch", "Validate Codex dispatch")],
             env=env, capture_output=True, text=True, check=False,
         )
 
