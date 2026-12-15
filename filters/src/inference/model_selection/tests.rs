@@ -6,7 +6,44 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
-use crate::test_utils::{make_filter_context, make_request};
+use crate::{
+    inference::{ClassificationCause, ClassificationFailure, EvidenceContract},
+    test_utils::{make_filter_context as bare_filter_context, make_request},
+};
+
+const SEMANTIC_POLICY: &str = "
+semantic_policy:
+  margin:
+    threshold: 0.5
+    score_semantics: raw-logit-v1
+    classifier_revision: classifier-1
+    model_revision: model-1
+    tokenizer_revision: tokenizer-1
+    taxonomy_revision: taxonomy-1
+  not_attempted: abstain
+  fallbacks:
+    unavailable: safe-fallback
+    abstain: safe-fallback
+    invalid_evidence: safe-fallback
+    low_margin: safe-fallback
+";
+
+fn classified() -> ClassificationOutcome {
+    ClassificationOutcome::Classified(
+        ClassifiedEvidence::new(
+            EvidenceContract::new("raw-logit-v1", "classifier-1", "model-1", "tokenizer-1", "taxonomy-1").unwrap(),
+            [("reasoning".into(), 1.0), ("simple".into(), 0.0)],
+        )
+        .unwrap(),
+    )
+}
+
+/// Most legacy model-selection tests exercise the healthy mapping path.
+fn make_filter_context(request: &praxis_filter::Request) -> HttpFilterContext<'_> {
+    let mut ctx = bare_filter_context(request);
+    ctx.extensions.insert(classified());
+    ctx
+}
 
 #[test]
 fn endpoint_guard_is_limited_to_chat_completions() {
@@ -172,6 +209,7 @@ impl SemanticModelSelector for Selector {
         &self,
         _: &mut HttpFilterContext<'_>,
         request: &Map<String, Value>,
+        _: &ClassifiedEvidence,
     ) -> Result<String, Rejection> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         assert!(
@@ -197,7 +235,12 @@ fn selector(model: &'static str, status: Option<u16>) -> Arc<Selector> {
 
 /// Build strict YAML through the public integration constructor.
 fn filter(mode: &str, selector: &Arc<Selector>) -> Box<dyn HttpFilter> {
-    let config = serde_yaml::from_str(mode).unwrap();
+    let yaml = if mode.contains("auto_route") {
+        format!("{mode}\n{SEMANTIC_POLICY}")
+    } else {
+        mode.to_owned()
+    };
+    let config = serde_yaml::from_str(&yaml).unwrap();
     ModelSelectionFilter::from_config_with_selector(&config, Arc::<Selector>::clone(selector)).unwrap()
 }
 
@@ -523,32 +566,145 @@ async fn selected_identity_survives_kserve_translation_despite_client_spoof() {
 }
 
 #[tokio::test]
-async fn missing_selector_returns_503_without_falling_back_to_the_client_model() {
-    let filter = ModelSelectionFilter::from_config(&serde_yaml::from_str("mode: auto_route").unwrap()).unwrap();
-    let req = make_request(http::Method::POST, "/v1/chat/completions");
-    let mut ctx = make_filter_context(&req);
-    let mut body = Some(Bytes::from_static(br#"{"model":"small","messages":[],"stream":true}"#));
-    let original = body.clone();
+async fn auto_route_without_policy_map_fails_pipeline_construction() {
+    let config = serde_yaml::from_str(&format!("mode: auto_route\n{SEMANTIC_POLICY}")).unwrap();
+    assert!(ModelSelectionFilter::from_config(&config).is_err());
+}
+
+struct FallbackSelector {
+    fallback_calls: AtomicUsize,
+    permitted: bool,
+}
+
+#[async_trait]
+impl SemanticModelSelector for FallbackSelector {
+    async fn select_model(
+        &self,
+        _: &mut HttpFilterContext<'_>,
+        _: &Map<String, Value>,
+        _: &ClassifiedEvidence,
+    ) -> Result<String, Rejection> {
+        panic!("degraded evidence reached normal mapping")
+    }
+
+    async fn select_fallback(
+        &self,
+        _: &mut HttpFilterContext<'_>,
+        _: &Map<String, Value>,
+        reference: &str,
+        _: DegradeReason,
+    ) -> Result<Option<String>, Rejection> {
+        assert_eq!(reference, "safe-fallback");
+        self.fallback_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(self.permitted.then(|| "small".to_owned()))
+    }
+}
+
+fn fallback_filter(selector: Arc<FallbackSelector>) -> Box<dyn HttpFilter> {
+    ModelSelectionFilter::from_config_with_selector(
+        &serde_yaml::from_str(&format!("mode: auto_route\n{SEMANTIC_POLICY}")).unwrap(),
+        selector,
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "permitted and denied branches share one complete request assertion"
+)]
+async fn missing_handoff_uses_only_a_permitted_configured_fallback() {
+    for permitted in [true, false] {
+        let selector = Arc::new(FallbackSelector {
+            fallback_calls: AtomicUsize::new(0),
+            permitted,
+        });
+        let filter = fallback_filter(Arc::clone(&selector));
+        let request = make_request(http::Method::POST, "/v1/chat/completions");
+        let mut ctx = bare_filter_context(&request);
+        let mut body = Some(Bytes::from_static(br#"{"model":"client","messages":[],"stream":true}"#));
+        let action = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap();
+        assert_eq!(selector.fallback_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            ctx.filter_metadata.get("model_selection.degrade_reason"),
+            Some("invalid_evidence")
+        );
+        assert_eq!(
+            ctx.filter_metadata.get("model_selection.classifier_cause"),
+            Some("missing")
+        );
+        if permitted {
+            assert!(matches!(action, FilterAction::Continue));
+            assert_eq!(ctx.filter_metadata.get(EFFECTIVE_MODEL), Some("small"));
+            assert_eq!(
+                serde_json::from_slice::<Value>(body.as_deref().unwrap()).unwrap()["model"],
+                "small"
+            );
+        } else {
+            let FilterAction::Reject(rejection) = action else {
+                panic!("denied fallback was accepted")
+            };
+            assert_eq!(rejection.status, 503);
+            let envelope: Value = serde_json::from_slice(rejection.body.as_deref().unwrap()).unwrap();
+            assert_eq!(envelope["error"]["code"], "semantic_invalid_evidence");
+            assert!(ctx.filter_metadata.get(EFFECTIVE_MODEL).is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn overload_never_uses_a_configured_fallback() {
+    let selector = Arc::new(FallbackSelector {
+        fallback_calls: AtomicUsize::new(0),
+        permitted: true,
+    });
+    let filter = fallback_filter(Arc::clone(&selector));
+    let request = make_request(http::Method::POST, "/v1/chat/completions");
+    let mut ctx = bare_filter_context(&request);
+    ctx.extensions
+        .insert(ClassificationOutcome::Failed(ClassificationFailure::Overload(
+            ClassificationCause::Capacity,
+        )));
+    let mut body = Some(Bytes::from_static(br#"{"messages":[]}"#));
     let FilterAction::Reject(rejection) = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap() else {
-        panic!("accepted without selector")
+        panic!("classifier overload was accepted")
     };
     assert_eq!(rejection.status, 503);
-    let envelope: Value = serde_json::from_slice(rejection.body.as_deref().unwrap()).unwrap();
-    assert_eq!(envelope["error"]["code"], "semantic_unavailable");
-    assert!(
-        envelope["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("Ask your administrator to configure automatic model selection.")
+    assert_eq!(selector.fallback_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        ctx.filter_metadata.get("model_selection.degrade_reason"),
+        Some("overload")
     );
-    assert!(
-        rejection
-            .headers
-            .iter()
-            .any(|(name, value)| name == "content-type" && value == "application/json")
+}
+
+#[tokio::test]
+async fn expired_request_budget_blocks_timeout_fallback() {
+    let selector = Arc::new(FallbackSelector {
+        fallback_calls: AtomicUsize::new(0),
+        permitted: true,
+    });
+    let filter = fallback_filter(Arc::clone(&selector));
+    let request = make_request(http::Method::POST, "/v1/chat/completions");
+    let mut ctx = bare_filter_context(&request);
+    ctx.extensions
+        .insert(ClassificationOutcome::Failed(ClassificationFailure::Timeout(
+            ClassificationCause::Deadline,
+        )));
+    ctx.extensions.insert(praxis_core::grpc::GrpcDeadline::new(
+        std::time::Instant::now() - std::time::Duration::from_millis(1),
+        false,
+        false,
+    ));
+    let mut body = Some(Bytes::from_static(br#"{"messages":[]}"#));
+    let FilterAction::Reject(rejection) = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap() else {
+        panic!("expired timeout used fallback")
+    };
+    assert_eq!(rejection.status, 503);
+    assert_eq!(selector.fallback_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        ctx.filter_metadata.get("model_selection.degrade_reason"),
+        Some("timeout")
     );
-    assert_eq!(body, original);
-    assert!(ctx.extra_request_headers.is_empty());
 }
 
 #[tokio::test]
@@ -662,6 +818,7 @@ async fn auto_route_propagates_effective_model_metadata_exhaustion_from_selector
             &self,
             ctx: &mut HttpFilterContext<'_>,
             _: &Map<String, Value>,
+            _: &ClassifiedEvidence,
         ) -> Result<String, Rejection> {
             for index in 0..128 {
                 ctx.filter_metadata
@@ -673,7 +830,7 @@ async fn auto_route_propagates_effective_model_metadata_exhaustion_from_selector
     }
 
     let filter = ModelSelectionFilter::from_config_with_selector(
-        &serde_yaml::from_str("mode: auto_route").unwrap(),
+        &serde_yaml::from_str(&format!("mode: auto_route\n{SEMANTIC_POLICY}")).unwrap(),
         Arc::new(FillingSelector),
     )
     .unwrap();

@@ -16,6 +16,11 @@ use praxis_filter::{
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
+use super::{
+    semantic_classification::{ClassificationOutcome, ClassifiedEvidence},
+    semantic_degradation::{DegradeReason, SemanticDecision, SemanticDegradationPolicy, SemanticPolicyConfig},
+};
+
 /// Metadata containing the effective public model, before backend name translation.
 pub const EFFECTIVE_MODEL: &str = "model_selection.effective_model";
 
@@ -28,7 +33,7 @@ struct ModelRequest {
 }
 
 /// Administrator-selected model intent; never inferred from request contents.
-#[derive(Debug, Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum SelectionMode {
     /// Preserve explicit client intent without invoking semantic selection.
@@ -48,6 +53,8 @@ struct ModelSelectionConfig {
     /// Trusted routing header. Defaults to `X-Gateway-Model-Name`.
     #[serde(default = "default_header")]
     header: String,
+    /// Canonical evidence and degradation policy. Required in auto-route mode.
+    semantic_policy: Option<SemanticPolicyConfig>,
 }
 
 /// Default BBR model stamp shared with the pool router.
@@ -55,28 +62,43 @@ fn default_header() -> String {
     "X-Gateway-Model-Name".to_owned()
 }
 
-/// Integration boundary for semantic classification, policy mapping, and degradation.
+/// Integration boundary for normal and fallback Policy Map resolution.
 ///
-/// Implementations return a published model accepted by the pool router, including
-/// any explicitly configured fallback, or a client-safe rejection from the degrade
-/// policy. They own timeouts/cancellation and must not log request content. The
-/// supplied JSON object has no `model` member, so client intent cannot bias selection.
+/// Implementations map validated evidence or resolve one explicitly configured
+/// fallback reference. Returning `None` from `select_fallback` means that the
+/// Policy Map did not permit that reference. Implementations must not log request
+/// content. The supplied JSON object has no `model` member, so client intent cannot
+/// bias selection.
 /// This auto-route boundary uses `serde_json::Value`: its input must fit that
 /// representation's numeric range. Respect-client does not impose this constraint.
 /// Selection runs during request-body pre-read, before ordinary `on_request`
 /// hooks. Use the context for correlation and identity established before pre-read,
 /// for example during request-head processing. An earlier `basic_auth` filter's
-/// `on_request` identity is not yet available. Implementations may publish
-/// classification/degradation metadata for downstream policy and observability.
+/// `on_request` identity is not yet available. The producer publishes
+/// [`ClassificationOutcome`] in request extensions before this filter runs.
+/// Implementations may publish Policy Map metadata for downstream authorization
+/// and observability.
 /// This filter owns the final body model and routing stamp.
 #[async_trait]
 pub trait SemanticModelSelector: Send + Sync {
-    /// Select the effective public model, or reject before model-aware policy runs.
+    /// Apply normal Policy Map mapping to valid, sufficient-margin evidence.
     async fn select_model(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         request: &Map<String, Value>,
+        evidence: &ClassifiedEvidence,
     ) -> Result<String, Rejection>;
+
+    /// Resolve an explicitly configured fallback through the Policy Map.
+    async fn select_fallback(
+        &self,
+        _ctx: &mut HttpFilterContext<'_>,
+        _request: &Map<String, Value>,
+        _reference: &str,
+        _reason: DegradeReason,
+    ) -> Result<Option<String>, Rejection> {
+        Ok(None)
+    }
 }
 
 /// Enforces client-model intent before model-aware policy and pool routing.
@@ -137,7 +159,8 @@ pub trait SemanticModelSelector: Send + Sync {
 /// The subsequent fail-closed model router owns catalog validation (unknown = 404).
 /// Auto mode allows an omitted model, removes any supplied model from selector
 /// input, and writes its selected model into both body and routing header.
-/// A configured selector is required for auto mode; absence returns 503.
+/// A configured Policy Map selector and `semantic_policy` are required for auto
+/// mode; their absence is a pipeline-build error.
 /// Its typed JSON input requires numbers representable by `serde_json::Value`.
 /// Respect mode borrows the model and leaves unrelated numeric values uninterpreted.
 ///
@@ -155,11 +178,11 @@ pub trait SemanticModelSelector: Send + Sync {
 /// - A valid unknown model reaches the fail-closed router's 404 in respect mode; auto mode ignores the client
 ///   preference and selects independently.
 ///
-/// - A missing selector or invalid selected identity returns 503 before publication or forwarding. Invalid client
-///   identities use the `invalid_model` error code.
+/// - A missing selector or evidence contract is a pipeline-build error. An invalid selected identity returns 503 before
+///   publication or forwarding. Invalid client identities use the `invalid_model` error code.
 ///
-/// - Selector rejections, including overload 429 or unavailable 503, retain their status, body, and headers without
-///   rewriting the request or selecting a pool.
+/// - Classifier overload returns 503 without fallback. Other unusable outcomes use only the configured Policy Map
+///   fallback or an OpenAI-shaped 503, without rewriting the request or selecting a pool.
 ///
 /// Unlike `model_to_header` (permissive field promotion) and `openai_responses_model_rewrite`
 /// (static aliases/defaults), this filter owns the decision to invoke semantic
@@ -175,6 +198,8 @@ pub trait SemanticModelSelector: Send + Sync {
 ///       path: /v1/chat/completions
 /// mode: respect_client # optional; auto_route requires a wired semantic selector
 /// header: X-Gateway-Model-Name # optional; match the downstream model router
+/// # auto_route also requires semantic_policy.margin, not_attempted, and
+/// # optional per-condition fallback references.
 /// ```
 pub struct ModelSelectionFilter {
     /// Immutable administrative policy for this pipeline snapshot.
@@ -183,6 +208,8 @@ pub struct ModelSelectionFilter {
     header: HeaderName,
     /// Shared implementation supplied by the semantic-routing integration.
     selector: Option<Arc<dyn SemanticModelSelector>>,
+    /// Canonical outcome degradation policy, present only in auto-route mode.
+    semantic_policy: Option<SemanticDegradationPolicy>,
 }
 
 impl ModelSelectionFilter {
@@ -216,6 +243,10 @@ impl ModelSelectionFilter {
     }
 
     /// Validate the configuration once, rather than on the request path.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "construction validates header, mode, Policy Map, and evidence contract together"
+    )]
     fn build(
         config: &serde_yaml::Value,
         selector: Option<Arc<dyn SemanticModelSelector>>,
@@ -226,23 +257,71 @@ impl ModelSelectionFilter {
         if header == http::header::CONTENT_ENCODING || praxis_core::reserved_headers::is_reserved(header.as_str()) {
             return Err("model_selection: 'header' cannot be Content-Encoding or a reserved name".into());
         }
+        let semantic_policy = cfg
+            .semantic_policy
+            .map(SemanticDegradationPolicy::new)
+            .transpose()
+            .map_err(FilterError::from)?;
+        match cfg.mode {
+            SelectionMode::RespectClient if semantic_policy.is_some() => {
+                return Err("model_selection: semantic_policy is only valid in auto_route mode".into());
+            },
+            SelectionMode::AutoRoute if selector.is_none() => {
+                return Err("model_selection: auto_route requires a configured semantic Policy Map selector".into());
+            },
+            SelectionMode::AutoRoute if semantic_policy.is_none() => {
+                return Err(
+                    "model_selection: auto_route requires semantic_policy with an explicit evidence contract".into(),
+                );
+            },
+            SelectionMode::RespectClient | SelectionMode::AutoRoute => {},
+        }
         Ok(Box::new(Self {
             mode: cfg.mode,
             header,
             selector,
+            semantic_policy,
         }))
     }
 
-    /// Invoke only the auto-route integration, keeping infrastructure errors private.
+    /// Apply degradation, then invoke only the appropriate Policy Map operation.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "selection keeps outcome ownership, decision, observation, and handoff restoration together"
+    )]
     async fn select(&self, ctx: &mut HttpFilterContext<'_>, request: &Map<String, Value>) -> Result<String, Rejection> {
-        let Some(selector) = &self.selector else {
-            return Err(error(
-                503,
-                "semantic_unavailable",
-                "Automatic model selection is unavailable. Ask your administrator to configure automatic model selection.",
-            ));
+        let (Some(selector), Some(policy)) = (&self.selector, &self.semantic_policy) else {
+            return Err(degradation_error(DegradeReason::Unavailable));
         };
-        let model = selector.select_model(ctx, request).await?;
+        let request_budget_remains = request_budget_remains(ctx);
+        // Move the typed handoff out while the Policy Map receives mutable request
+        // context. Restore it afterward for observation consumers without cloning
+        // the complete ranking.
+        let outcome = ctx.extensions.remove::<ClassificationOutcome>();
+        let decision = policy.decide(outcome.as_ref(), request_budget_remains);
+        let result = match decision {
+            SemanticDecision::Normal(evidence) => selector.select_model(ctx, request, evidence).await,
+            SemanticDecision::Fallback {
+                reference,
+                reason,
+                cause,
+            } => {
+                record_degradation(ctx, reason, cause);
+                match selector.select_fallback(ctx, request, reference, reason).await {
+                    Ok(Some(model)) => Ok(model),
+                    Ok(None) => Err(degradation_error(reason)),
+                    Err(rejection) => Err(rejection),
+                }
+            },
+            SemanticDecision::Reject { reason, cause } => {
+                record_degradation(ctx, reason, cause);
+                Err(degradation_error(reason))
+            },
+        };
+        if let Some(outcome) = outcome {
+            ctx.extensions.insert(outcome);
+        }
+        let model = result?;
         if !valid_model(&model) {
             return Err(error(
                 503,
@@ -470,6 +549,57 @@ fn valid_model(model: &str) -> bool {
         && is_promotable_value(model)
         && model.trim() == model
         && !model.chars().any(char::is_control)
+}
+
+/// Whether any framework-owned caller budget known at this phase remains.
+/// Absence means the caller supplied no finite shared deadline.
+fn request_budget_remains(ctx: &HttpFilterContext<'_>) -> bool {
+    if ctx
+        .extensions
+        .get::<praxis_core::grpc::GrpcDeadline>()
+        .is_some_and(|deadline| deadline.is_expired())
+    {
+        return false;
+    }
+    ctx.extensions
+        .get::<praxis_filter::IterationState>()
+        .is_none_or(|iteration| std::time::Instant::now() < iteration.deadline())
+}
+
+/// Reuse bounded AI metadata until the shared observation owner supplies a
+/// richer emitter. Raw classifier errors and request content never enter it.
+fn record_degradation(ctx: &mut HttpFilterContext<'_>, reason: DegradeReason, cause: Option<&'static str>) {
+    ctx.record_ai_metadata("model_selection.degrade_reason", reason.as_str());
+    if let Some(cause) = cause {
+        ctx.record_ai_metadata("model_selection.classifier_cause", cause);
+    }
+}
+
+/// Client-safe pre-stream rejection selected by the canonical condition.
+fn degradation_error(reason: DegradeReason) -> Rejection {
+    let (code, message) = match reason {
+        DegradeReason::Unavailable => (
+            "semantic_unavailable",
+            "Automatic model selection is unavailable. Ask your administrator to configure a permitted fallback.",
+        ),
+        DegradeReason::Overload => (
+            "semantic_overload",
+            "Automatic model selection is temporarily overloaded. Try again later.",
+        ),
+        DegradeReason::Timeout => (
+            "semantic_timeout",
+            "Automatic model selection did not finish within the request budget.",
+        ),
+        DegradeReason::Abstain | DegradeReason::LowMargin => (
+            "semantic_abstain",
+            "Automatic model selection does not have enough evidence. Ask your administrator to configure a permitted fallback.",
+        ),
+        DegradeReason::InvalidEvidence => (
+            "semantic_invalid_evidence",
+            "Automatic model selection evidence is unusable. Ask your administrator to repair the classifier integration or configure a permitted fallback.",
+        ),
+    };
+    error(503, code, message)
 }
 
 /// Client-safe pre-stream OpenAI error envelope; never includes request content.

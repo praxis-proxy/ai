@@ -54,8 +54,9 @@ pub use gcp::GcpAdcFilter;
 pub use guardrails::AiGuardrailsFilter;
 pub use identity_guard::IdentityHeaderGuardFilter;
 pub use inference::{
-    LlmisvcModelProviderResolverFilter, ModelSelectionFilter, ModelToHeaderFilter, ModelToProviderFilter,
-    SemanticModelSelector,
+    ClassificationCause, ClassificationFailure, ClassificationOutcome, ClassifiedEvidence, DegradeReason,
+    EvidenceContract, EvidenceDefect, LlmisvcModelProviderResolverFilter, ModelSelectionFilter, ModelToHeaderFilter,
+    ModelToProviderFilter, NotAttemptedReason, RankedSignal, SemanticModelSelector,
 };
 pub use inflight::InFlightRegistry;
 #[cfg(feature = "inflight-tracker-filter")]

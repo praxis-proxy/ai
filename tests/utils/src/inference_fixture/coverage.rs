@@ -2236,7 +2236,7 @@ mod tests {
                     "Replay covers the private Chat tool shape. You.com optional result fields are covered by tests/integration/sdk/test_you_web_search.py through buffered and streaming OpenAI and Anthropic proxy loops; independent search callouts are outside the one-exchange replay model.",
                 ),
                 "model_selection.respect_client" => Some(
-                    "This replay covers stock respect-client behavior. Controlled HTTP tests verify respect-client forwarding of unrepresentable numeric extensions and auto-route token preservation with an injected selector; parsed JSON fixture comparisons cannot establish these properties.",
+                    "This replay covers stock respect-client behavior. Controlled HTTP tests verify auto-route token preservation and canonical degradation through typed producer and Policy Map doubles. Real producer-adapter, cancellation, and reservation evidence remains blocked on production integrations; parsed JSON fixture comparisons cannot establish those properties.",
                 ),
                 "responses.native.request" => Some(
                     "Native request ordering also has controlled local Files API and SDK evidence; independent file callouts are outside the one-exchange replay model.",

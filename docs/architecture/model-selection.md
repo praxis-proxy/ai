@@ -19,9 +19,9 @@ body-skipping branch subchains.
   trusted identity for routing, and never invoke semantic selection. Preserve
   body bytes. A difficult prompt does not override `model: small`.
 - `auto_route`: allow an omitted model, disregard supplied model preferences,
-  invoke the platform selector, and write its chosen public model into the body
-  and routing header. The selector can return an explicitly configured fallback
-  or reject according to the degradation policy.
+  consume the producer's canonical classification outcome, and write the Policy
+  Map's chosen public model into the body and routing header. Degraded outcomes
+  use only an explicitly configured, Policy Map-permitted fallback.
 
 See the [filter reference](../filters/routing/model_selection.md) for fields
 and the [runnable example](../../examples/configs/model-selection.yaml).
@@ -73,12 +73,13 @@ reporting remain selection responsibilities.
 
 ```mermaid
 flowchart TD
-    A[JSON inference request] --> B[model_selection]
+    A[JSON inference request] --> P[semantic classifier producer]
+    P -->|typed canonical outcome| B[model_selection]
     B --> C{Admin mode}
     C -->|respect_client| D[Explicit client model; zero selector calls]
-    C -->|auto_route| E[classify request]
-    E --> F[classification to published model]
-    E -->|no classification| G[explicit fallback or rejection]
+    C -->|auto_route| E[validate evidence contract and margin]
+    E --> F[normal Policy Map mapping]
+    E -->|degraded| G[configured Policy Map fallback or rejection]
     F --> H[effective body model and trusted stamp]
     G -->|fallback| H
     G -->|reject| X[Return error before model quota]
@@ -192,35 +193,66 @@ follow selection while preserving the public routing identity.
 
 ## Semantic integration boundary
 
-The host's filter factory supplies a shared async `SemanticModelSelector`
-through `ModelSelectionFilter::from_config_with_selector`. It receives a parsed
-JSON object **without top-level model** and request context for
-correlation/trusted identity and publication of classification/degradation
-metadata. Selection runs during body pre-read, before ordinary `on_request`
-hooks, so an earlier `basic_auth` filter has not published its identity yet.
-Only identity established before pre-read, such as request-head processing,
-is available to the selector; deployments must establish any identity it needs
-at that earlier stage. It must not recover a model preference from the original request or
-client headers. It returns a published model or client-safe `Rejection`
-carrying the degrade policy's status, body, and headers. It owns transport
-deadlines, cancellation, confidence rules, mappings, entitlement/residency, and
-fallbacks.
+The producer publishes one `ClassificationOutcome` in `ctx.extensions` before
+`model_selection` runs. The contract distinguishes validated `Classified`
+evidence, `Abstained`, `NotAttempted`, unavailable/overload/timeout failures,
+and invalid evidence. Producer adapters normalize their own transport or
+executor errors. Degradation never imports or matches those producer types.
 
-This filter supplies no classifier client, scoring model, taxonomy,
-label-to-pool map, or EPP plugin. Stock registration has no selector:
-auto-route returns an OpenAI-shaped 503, never the client model or an implicit
-largest/default model. The classifier/policy integration must wire its
-implementation into production registration. HTTP tests wire a deterministic
-selector to verify the handoff and real proxy routing; they do not prove live
-classifier interoperability. The degradation matrix is passed through, not
-reimplemented.
+`ClassifiedEvidence::new` owns structural validation. It rejects empty or
+single-entry rankings, duplicate or invalid labels, non-finite scores or
+margins, and rankings that are not already in descending producer order. It
+does not sort, normalize, or invent scores. `semantic_policy.margin` binds `T`
+to exact score semantics and classifier, model, tokenizer, and taxonomy
+revisions. `model_selection` owns the strict `top - second < T` check. Equality
+is therefore not low margin; this describes the implemented predicate and is
+not an accepted decision about a particular classifier threshold.
 
-The selector integration has one final stamp writer: policy supplies its mapped
+The host factory supplies `SemanticModelSelector` through
+`ModelSelectionFilter::from_config_with_selector`. That integration is the
+Policy Map boundary: valid sufficient-margin evidence uses normal mapping, and
+degradation can resolve only the configured fallback reference. A denied or
+unknown reference returns no fallback. Authorization, quota, guardrails,
+routing, and metering remain later normal pipeline stages.
+
+Selection runs during body pre-read, before ordinary `on_request` hooks. Only
+identity established before pre-read is available to the Policy Map. It must
+not recover a preference from the original client model or routing headers.
+The parsed JSON object supplied to mapping has no top-level `model`.
+
+This filter supplies no classifier producer, transport, scoring model, Policy
+Map implementation, or EPP plugin. Stock registration has no Policy Map, so an
+`auto_route` pipeline fails construction instead of treating build failure as
+runtime unavailability. Integration tests use a typed producer double and a
+deterministic Policy Map to verify the gateway decision, final stamp, and
+distinguishable backend dispatch. They do not prove producer adapter,
+cancellation, capacity-release, or live classifier interoperability.
+
+The Policy Map integration has one final stamp writer: policy supplies its mapped
 public model to this filter rather than separately stamping the header. Confirm
 that boundary with policy and pipeline owners before wiring production; do not
 install two competing writers. The epic's live auto-route acceptance test
-remains dependent on that wiring and the real classifier, mapping, and
-degradation implementations.
+remains dependent on production producer and Policy Map wiring.
+
+`semantic_policy.fallbacks` contains Policy Map references, not model names.
+`unavailable` also applies to timeout while the shared request budget remains;
+an expired budget rejects. `abstain`, `invalid_evidence`, and `low_margin` are
+independent explicit references. Overload always returns 503 and never falls
+back. `not_attempted` must explicitly map unsupported/over-limit input to
+`abstain` or `invalid_evidence`. Missing handoff evidence follows
+`invalid_evidence`. No fallback field means reject.
+
+Fallback and rejection publish bounded `model_selection.degrade_reason`
+metadata: `unavailable`, `overload`, `timeout`, `abstain`, `low_margin`, or
+`invalid_evidence`. `model_selection.classifier_cause` retains only the bounded
+canonical cause. Raw errors and request content are not published. This reuses
+the existing best-effort AI metadata facility pending the shared observation
+integration.
+
+The policy creates no timeout or retry. It checks an existing gRPC or iterative
+router deadline when present. Caller cancellation drops the pending filter
+future and cannot enter fallback; producer queue and in-flight capacity release
+remain producer/runtime responsibilities.
 
 ## Validation and failures
 
@@ -265,9 +297,8 @@ unchanged.
 
 ## Integration follow-up
 
-The modes, validation rules, per-Gateway scope, and initial endpoint coverage
-above describe the implemented filter. Production selector registration,
-classifier transport, label-to-pool mapping, degradation policy, and session
-affinity remain separate integration work. Coordinate final stamp ownership
-with the policy/pipeline owners and effective-model display with the UI owners
-before wiring those consumers.
+The modes, canonical contract, degradation decisions, per-Gateway scope, and
+initial endpoint coverage above are implemented. Production producer adapter,
+Policy Map registration, shared degradation telemetry, cancellation/capacity
+verification, and session affinity remain integration work. Coordinate
+effective-model display with the UI owners before wiring those consumers.

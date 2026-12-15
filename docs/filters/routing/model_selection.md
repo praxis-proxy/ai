@@ -11,7 +11,7 @@ Use on an incoming JSON inference chain, before API validation requiring a model
 
 Bypassed requests retain client-supplied routing-header values, including `X-Gateway-Model-Name` with the default configuration. On bypassed requests, either remove or overwrite the configured header in a separate step, or ensure the router's routes do not match it; otherwise clients can choose routes by supplying the header. Model-keyed quota has the same trust boundary: with `header: X-Model` and `key: model`, bypassed requests can choose and rotate their quota bucket. Scope the limiter to requests processed by selection using the same filter-level `conditions`. Requests outside those conditions consume no quota from that limiter. If bypassed operations still need quota, use a separate limiter for them, or keep the shared limiter and remove or overwrite the model header before the limiter runs. Per-rule `match:` supports header values, not method/path conditions. Excluding a header from routing alone does not protect quota identity.
 
-Respect mode preserves body bytes. The subsequent fail-closed model router owns catalog validation (unknown = 404). Auto mode allows an omitted model, removes any supplied model from selector input, and writes its selected model into both body and routing header. A configured selector is required for auto mode; absence returns 503. Its typed JSON input requires numbers representable by `serde_json::Value`. Respect mode borrows the model and leaves unrelated numeric values uninterpreted.
+Respect mode preserves body bytes. The subsequent fail-closed model router owns catalog validation (unknown = 404). Auto mode allows an omitted model, removes any supplied model from selector input, and writes its selected model into both body and routing header. A configured Policy Map selector and `semantic_policy` are required for auto mode; their absence is a pipeline-build error. Its typed JSON input requires numbers representable by `serde_json::Value`. Respect mode borrows the model and leaves unrelated numeric values uninterpreted.
 
 Model identities must be strings of 1-256 ASCII bytes without control characters or surrounding whitespace. ASCII is required by downstream trusted-header readers. The validation contract is:
 
@@ -23,9 +23,9 @@ Model identities must be strings of 1-256 ASCII bytes without control characters
 
 - A valid unknown model reaches the fail-closed router's 404 in respect mode; auto mode ignores the client preference and selects independently.
 
-- A missing selector or invalid selected identity returns 503 before publication or forwarding. Invalid client identities use the `invalid_model` error code.
+- A missing selector or evidence contract is a pipeline-build error. An invalid selected identity returns 503 before publication or forwarding. Invalid client identities use the `invalid_model` error code.
 
-- Selector rejections, including overload 429 or unavailable 503, retain their status, body, and headers without rewriting the request or selecting a pool.
+- Classifier overload returns 503 without fallback. Other unusable outcomes use only the configured Policy Map fallback or an OpenAI-shaped 503, without rewriting the request or selecting a pool.
 
 Unlike `model_to_header` (permissive field promotion) and `openai_responses_model_rewrite` (static aliases/defaults), this filter owns the decision to invoke semantic selection. Do not run another writer of the same routing header after it.
 
@@ -35,6 +35,20 @@ Unlike `model_to_header` (permissive field promotion) and `openai_responses_mode
 |-------|------|---------|-------------|
 | `mode` | `respect_client` \| `auto_route` | no | `respect_client` (default) or `auto_route`. Set on the inference filter chain. |
 | `header` | string | no | Trusted routing header. Defaults to `X-Gateway-Model-Name`. |
+| `semantic_policy` | object | no | Canonical evidence and degradation policy. Required in auto-route mode. |
+| `semantic_policy.margin` | object | yes | Threshold and exact evidence compatibility contract. |
+| `semantic_policy.margin.threshold` | number | yes | Strict low-margin threshold: `top - second < threshold`. |
+| `semantic_policy.margin.score_semantics` | string | yes | Documented raw-score semantics; scores are not probabilities. |
+| `semantic_policy.margin.classifier_revision` | string | yes | Classifier implementation/configuration revision accepted by policy. |
+| `semantic_policy.margin.model_revision` | string | yes | Classifier model revision accepted by policy. |
+| `semantic_policy.margin.tokenizer_revision` | string | yes | Tokenizer revision accepted by policy. |
+| `semantic_policy.margin.taxonomy_revision` | string | yes | Taxonomy revision accepted by policy. |
+| `semantic_policy.not_attempted` | `abstain` \| `invalid_evidence` | yes | Treat unsupported/over-limit input as abstention or invalid evidence. |
+| `semantic_policy.fallbacks` | object | no | Optional condition-specific Policy Map references. Absence rejects. |
+| `semantic_policy.fallbacks.unavailable` | string | no | Policy Map reference used for unavailable and live-budget timeout outcomes. |
+| `semantic_policy.fallbacks.abstain` | string | no | Policy Map reference used for abstention. |
+| `semantic_policy.fallbacks.invalid_evidence` | string | no | Policy Map reference used for invalid or missing evidence. |
+| `semantic_policy.fallbacks.low_margin` | string | no | Policy Map reference used for valid but low-margin evidence. |
 
 ## Example
 
@@ -46,4 +60,6 @@ conditions:
       path: /v1/chat/completions
 mode: respect_client # optional; auto_route requires a wired semantic selector
 header: X-Gateway-Model-Name # optional; match the downstream model router
+# auto_route also requires semantic_policy.margin, not_attempted, and
+# optional per-condition fallback references.
 ```
