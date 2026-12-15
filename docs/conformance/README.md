@@ -150,8 +150,9 @@ generated operation identity three ways and runs in `make lint`.
   `last_error`, `metadata`, `next_page`) are always emitted. Pin quirks such
   as list responses without `type: object` and unmapped discriminators are
   reproduced verbatim.
-- **Error responses.** Each operation declares its pinned statuses: `429` has
-  no content, and only `listVectorStores` declares `503`.
+- **Error responses.** Each operation declares its pinned statuses with the
+  shared `ErrorResponse` envelope. `409` and `429` also declare the optional
+  integer `Retry-After` header, and only `listVectorStores` declares `503`.
 - **Authentication.** Deployment-owned, as for Files. The scope uses
   `without_inherited_security()`.
 

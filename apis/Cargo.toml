@@ -51,6 +51,7 @@ openai-conversations = ["store", "dep:jsonschema", "dep:utoipa"]
 openai-files = ["store", "experimental", "dep:utoipa"]
 # Streaming S3 byte storage for Files with OpenSSL signing and caller-supplied
 # HTTP transport.
+openai-files-s3 = ["openai-files", "dep:object_store", "object_store/aws-base"]
 # Vector Stores API contract: wire DTOs, generated OpenAPI and conformance checks.
 openai-vector-stores = ["experimental", "dep:utoipa"]
 openai-files-s3 = [
