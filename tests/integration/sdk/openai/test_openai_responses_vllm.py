@@ -12068,7 +12068,7 @@ def file_search_filters_env(tmp_path, request, stream, native_call):
                         "has_more": False, "next_page": None,
                     }
             else:
-                assert self.path == "/v1/responses"
+                assert self.path == "/v1/responses", "model requests must use the Responses endpoint"
                 model_requests.append(body)
                 round_number = len(model_requests)
                 item = {
@@ -12194,8 +12194,8 @@ def test_file_search_nullable_filters(file_search_filters_env, filter_fields, st
         completed = [event.response for event in events if event.type == "response.completed"]
         assert len(completed) == 1, "all inference rounds must share one terminal event"
         response = completed[0]
-    assert response.status == "completed"
-    assert response.output_text == "Done"
+    assert response.status == "completed", "the model must complete after consuming the search results"
+    assert response.output_text == "Done", "the final response must contain the continuation model's answer"
     assert len(model_requests) == 2, "the model must receive the search results"
     assert len(searches) == 2, "each configured vector store must be searched once"
     expected = {"query": "rain", "rewrite_query": False}
@@ -12203,8 +12203,12 @@ def test_file_search_nullable_filters(file_search_filters_env, filter_fields, st
         expected["filters"] = filter_fields["filters"]
     assert sorted(search["path"] for search in searches) == [
         "/v1/vector_stores/vs_a/search", "/v1/vector_stores/vs_b/search",
-    ]
-    assert all(search["body"] == expected for search in searches)
+    ], "fan-out must target each declared vector store's search endpoint once"
+    for search in searches:
+        assert search["body"] == expected, (
+            f"{search['path']}: each search must preserve the query and rewrite policy; "
+            "null or omitted filters must be absent, and structured filters must remain unchanged"
+        )
 
 
 @pytest.fixture(scope="session")
