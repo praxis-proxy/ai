@@ -1187,9 +1187,14 @@ impl StoreProvisionService {
             .filter(|&(key, handle)| desired.get(key).is_none_or(|wanted| !handle.job.same_as(wanted)))
             .map(|(key, _handle)| key.clone())
             .collect();
+        // Signal every outgoing reaper first so their in-flight work can finish concurrently.
+        for key in &stale {
+            if let Some(handle) = reapers.get(key) {
+                handle.cancel.cancel();
+            }
+        }
         for key in stale {
             if let Some(handle) = reapers.remove(&key) {
-                handle.cancel.cancel();
                 let _joined = handle.join.await;
             }
         }
@@ -1295,10 +1300,7 @@ impl StoreProvisionService {
                             let result = if let Some((new_leases, new_plans)) = pending.remove(&generation) {
                                 let old_leases = std::mem::replace(&mut active_leases, new_leases);
                                 active_plans = new_plans;
-                                // The handoff cancels and awaits each stale reaper inline (finishing
-                                // its current bounded batch), so this commit can block the command
-                                // loop up to DB_WAIT_BOUND (30s) per stale reaper before the swap
-                                // completes. Acceptable: it runs only on a policy/backend change.
+                                // Wait for outgoing reapers to finish their in-flight work before acknowledging the commit.
                                 Box::pin(self.reconcile_reapers(&mut reapers, &active_plans, &shutdown)).await;
                                 tokio::spawn(release_after_drain(old_pipelines, old_leases));
                                 let _sent = self.readiness.send(StoreReadiness::Ready);
