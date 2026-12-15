@@ -779,6 +779,7 @@ fn endpoint_picker_request_body_response_allows_unrelated_edits() {
 fn error_logging_filter() -> ExtProcFilter {
     ExtProcFilter {
         defer_request_processing: false,
+        required_pool: None,
         endpoint: Endpoint::from_static("http://127.0.0.1:50051"),
         lazy_channel: std::sync::OnceLock::new(),
         message_timeout: Duration::from_millis(DEFAULT_MESSAGE_TIMEOUT_MS),

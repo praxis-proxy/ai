@@ -3,7 +3,8 @@
 
 //! HTTP/gRPC coverage for model admission, guardrails, routing and EPP.
 
-use praxis_test_utils::start_mock_endpoint_picker_processor;
+use praxis_test_utils::{parse_header, start_mock_endpoint_picker_processor};
+use serde_json::{Value, json};
 
 use super::*;
 
@@ -14,8 +15,8 @@ fn semantic_pipeline_authorizes_selected_model_before_pool_specific_epp() {
     let reasoning = start_mock_endpoint_picker_processor(&format!("127.0.0.1:{}", fixture.reasoning.port()));
     let rails = StatefulCapturingBackend::new(vec![
         (200, r#"{"status":"modified","content":"masked"}"#.into()),
-        (200, r#"{"status":"passed","content":"private-marker-513"}"#.into()),
-        (200, r#"{"status":"blocked","content":"private-marker-513"}"#.into()),
+        (200, r#"{"status":"passed","content":"reasoning question"}"#.into()),
+        (200, r#"{"status":"blocked","content":"blocked question"}"#.into()),
     ])
     .start_with_shutdown();
     let mut yaml = serde_yaml::to_value(fixture.config(true)).unwrap();
@@ -30,10 +31,262 @@ fn semantic_pipeline_authorizes_selected_model_before_pool_specific_epp() {
         .unwrap();
     filters.insert(route, serde_yaml::from_str(&format!("filter: ai_guardrails\ndefer_request_processing: true\nprovider:\n  type: nemo\n  endpoint: http://127.0.0.1:{}/v1/checks", rails.port())).unwrap());
     filters.insert(0, serde_yaml::from_str("filter: ai_operation").unwrap());
-    // The published model selects a pool first. Each EPP is administratively bound
-    // to that pool; untrusted request stamps were replaced by model_selection.
-    filters.pop(); // EPP + endpoint_selector replace ordinary load balancing here.
-    for (model, port) in [("small-model", small.port()), ("reasoning-model", reasoning.port())] {
+    install_pickers(
+        filters,
+        &[
+            ("small-model", "small", small.port()),
+            ("reasoning-model", "reasoning", reasoning.port()),
+        ],
+    );
+    let config = praxis_core::config::Config::from_yaml(&serde_yaml::to_string(&yaml).unwrap()).unwrap();
+    let proxy = start_pipeline(&config);
+
+    let denied = http_send(proxy.addr(), &post("REASONING", "X-Test-Deny: reasoning-model\r\n"));
+    assert_eq!(parse_status(&denied), 403, "{denied}");
+    assert_eq!(small.stream_count(), 0, "denied request reached the small picker");
+    assert_eq!(
+        reasoning.stream_count(),
+        0,
+        "denied request reached the reasoning picker"
+    );
+    assert!(rails.requests().is_empty(), "denied requests must not call guardrails");
+    fixture.assert_no_requests();
+
+    let send_message = |label, content: &str| {
+        let body = json!({"model": "client-choice", "messages": [{"role": "user", "content": content}]});
+        http_send(proxy.addr(), &post_body(label, "", &body.to_string()))
+    };
+    for (label, pool, content) in [
+        ("SIMPLE", "pool-a", "private question"),
+        ("REASONING", "pool-b", "reasoning question"),
+    ] {
+        let response = send_message(label, content);
+        assert_eq!(
+            parse_status(&response),
+            200,
+            "{response}; guardrails={}, small EPP={} {:?}, reasoning EPP={} {:?}",
+            rails.requests().len(),
+            small.stream_count(),
+            small.protocol_error(),
+            reasoning.stream_count(),
+            reasoning.protocol_error()
+        );
+        assert_eq!(parse_body(&response), pool, "{label} request reached the wrong worker");
+    }
+    let blocked = send_message("REASONING", "blocked question");
+    assert_eq!(parse_status(&blocked), 403, "{blocked}");
+    assert_eq!(
+        small.stream_count(),
+        1,
+        "only the allowed SIMPLE request should reach the small picker"
+    );
+    assert_eq!(
+        reasoning.stream_count(),
+        1,
+        "only the allowed REASONING request should reach the reasoning picker"
+    );
+    assert_eq!(
+        small.served_endpoint(),
+        Some(format!("127.0.0.1:{}", fixture.small.port())),
+        "small picker should select the small worker"
+    );
+    assert_eq!(
+        reasoning.served_endpoint(),
+        Some(format!("127.0.0.1:{}", fixture.reasoning.port())),
+        "reasoning picker should select the reasoning worker"
+    );
+    assert_eq!(small.protocol_error(), None, "small picker protocol error");
+    assert_eq!(reasoning.protocol_error(), None, "reasoning picker protocol error");
+    assert_screened_messages(&rails, &["private question", "reasoning question", "blocked question"]);
+    for (epp, worker, model, content) in [
+        (&small, &fixture.small, "small-model", "masked"),
+        (&reasoning, &fixture.reasoning, "reasoning-model", "reasoning question"),
+    ] {
+        let requests = worker.requests();
+        assert_eq!(requests.len(), 1, "blocked requests must not dispatch");
+        let bodies = epp.request_bodies();
+        assert_eq!(bodies.len(), 1, "{model} picker should receive one admitted body");
+        let epp_body: Value = serde_json::from_slice(&bodies[0]).unwrap();
+        let worker_body: Value = serde_json::from_str(&requests[0].body).unwrap();
+        assert_eq!(
+            epp_body, worker_body,
+            "EPP and worker must receive the same screened request"
+        );
+        assert_eq!(worker_body["model"], model, "worker should receive its selected model");
+        assert_eq!(
+            worker_body["messages"][0]["content"], content,
+            "{model} worker should receive screened content"
+        );
+    }
+    assert!(
+        fixture.remote.requests().is_empty(),
+        "no request should reach the remote worker"
+    );
+}
+
+#[test]
+fn semantic_pipeline_rejects_missing_or_wrong_pool_before_opening_epp_stream() {
+    let fixture = Fixture::new();
+    let picker = start_mock_endpoint_picker_processor(&format!("127.0.0.1:{}", fixture.small.port()));
+    for (skip_router, required_pool) in [(true, "small"), (false, "reasoning")] {
+        let mut yaml = serde_yaml::to_value(fixture.config(true)).unwrap();
+        yaml["runtime"]["work_stealing"] = true.into();
+        if skip_router {
+            configured_filter(&mut yaml, "intelligent_route")["conditions"] =
+                serde_yaml::from_str("[{when: {headers: {x-test-route: enabled}}}]").unwrap();
+        }
+        let filters = yaml["filter_chains"][0]["filters"].as_sequence_mut().unwrap();
+        install_pickers(filters, &[("small-model", required_pool, picker.port())]);
+        let config = praxis_core::config::Config::from_yaml(&serde_yaml::to_string(&yaml).unwrap()).unwrap();
+        let proxy = start_pipeline(&config);
+        let response = http_send(proxy.addr(), &post("SIMPLE", ""));
+        assert_eq!(parse_status(&response), 502, "{response}");
+        assert_eq!(
+            picker.stream_count(),
+            0,
+            "unexpected picker stream for skip_router={skip_router}, required_pool={required_pool}"
+        );
+        fixture.assert_no_requests();
+    }
+}
+
+#[test]
+fn semantic_pipeline_skipped_picker_stops_before_fallback_balancing() {
+    let fixture = Fixture::new();
+    let picker = start_mock_endpoint_picker_processor(&format!("127.0.0.1:{}", fixture.small.port()));
+    let mut yaml = serde_yaml::to_value(fixture.config(true)).unwrap();
+    yaml["runtime"]["work_stealing"] = true.into();
+    let filters = yaml["filter_chains"][0]["filters"].as_sequence_mut().unwrap();
+    let balancer = filters.pop().unwrap();
+    assert_eq!(
+        balancer["filter"], "load_balancer",
+        "fixture must end with fallback balancing"
+    );
+    install_pickers(filters, &[("small-model", "small", picker.port())]);
+    filters.push(balancer);
+    let config = praxis_core::config::Config::from_yaml(&serde_yaml::to_string(&yaml).unwrap()).unwrap();
+    let proxy = start_pipeline(&config);
+    let response = http_send(proxy.addr(), &post("REASONING", ""));
+    assert_eq!(parse_status(&response), 500, "{response}");
+    assert_eq!(
+        picker.stream_count(),
+        0,
+        "reasoning request should skip the small picker"
+    );
+    fixture.assert_no_requests();
+}
+
+#[test]
+fn semantic_pipeline_core_policy_authorizes_the_selected_public_model() {
+    let fixture = Fixture::new();
+    let policy = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(
+        policy.path(),
+        r#"
+routes:
+  - llm: small-model
+    authorization:
+      pre_invocation:
+        - "llm.input.max_tokens > 4096: deny"
+  - llm: reasoning-model
+    authorization:
+      pre_invocation:
+        - "deny('restricted model', 'restricted_model')"
+"#,
+    )
+    .unwrap();
+    let rails = StatefulCapturingBackend::new(vec![(200, r#"{"status":"passed","content":"message"}"#.into())])
+        .start_with_shutdown();
+    let picker = start_mock_endpoint_picker_processor(&format!("127.0.0.1:{}", fixture.small.port()));
+    let mut yaml = serde_yaml::to_value(fixture.config(true)).unwrap();
+    yaml["runtime"]["work_stealing"] = true.into();
+    yaml["insecure_options"]["allow_private_upstreams"] = true.into();
+    let filters = yaml["filter_chains"][0]["filters"].as_sequence_mut().unwrap();
+    let auth = filters
+        .iter()
+        .position(|entry| entry["filter"] == "authorization_witness")
+        .unwrap();
+    filters[auth] = serde_yaml::from_str("filter: policy\nbody_access: read_only").unwrap();
+    filters[auth]["config_path"] = policy.path().to_str().unwrap().into();
+    filters.insert(auth + 1, serde_yaml::from_str(&format!("filter: ai_guardrails\ndefer_request_processing: true\nprovider: {{type: nemo, endpoint: 'http://127.0.0.1:{}/v1/checks'}}", rails.port())).unwrap());
+    filters.insert(0, serde_yaml::from_str("filter: ai_operation").unwrap());
+    install_pickers(filters, &[("small-model", "small", picker.port())]);
+    let config = praxis_core::config::Config::from_yaml(&serde_yaml::to_string(&yaml).unwrap()).unwrap();
+    // Rebuilding the same listener against an HTTP-only policy must fail
+    // before activation, even though the filter order itself is identical.
+    let l7_policy = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(
+        l7_policy.path(),
+        "global:\n  authorization:\n    pre_invocation: [\"require(authenticated)\"]\n",
+    )
+    .unwrap();
+    let mut streaming = yaml.clone();
+    configured_filter(&mut streaming, "policy")["config_path"] = l7_policy.path().to_str().unwrap().into();
+    let streaming = praxis_core::config::Config::from_yaml(&serde_yaml::to_string(&streaming).unwrap()).unwrap();
+    let error = validate_pipeline(&streaming, &registry()).expect_err("HTTP policy can authorize on the first chunk");
+    assert!(error.to_string().contains("buffered read-only Core policy"), "{error}");
+    let proxy = start_pipeline(&config);
+    let body = r#"{"model":"small-model","messages":[{"role":"user","content":"message"}]}"#;
+    let denied = http_send(proxy.addr(), &post_body("REASONING", "", body));
+    assert_eq!(parse_status(&denied), 403, "{denied}");
+    assert!(denied.contains("restricted_model"), "{denied}");
+    assert!(rails.requests().is_empty(), "Core denial should precede screening");
+    assert_eq!(
+        picker.stream_count(),
+        0,
+        "Core denial should precede endpoint selection"
+    );
+    fixture.assert_no_requests();
+    let allowed = http_send(proxy.addr(), &post_body("SIMPLE", "", body));
+    assert_eq!(parse_status(&allowed), 200, "{allowed}");
+    assert_screened_messages(&rails, &["message"]);
+    let expected: Value = serde_json::from_str(body).unwrap();
+    assert_eq!(
+        picker.stream_count(),
+        1,
+        "allowed SIMPLE request should open one small picker stream"
+    );
+    let bodies = picker.request_bodies();
+    assert_eq!(bodies.len(), 1, "small picker should receive one request body");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bodies[0]).unwrap(),
+        expected,
+        "small picker received the wrong body"
+    );
+    let requests = fixture.small.requests();
+    assert_eq!(
+        requests.len(),
+        1,
+        "allowed SIMPLE request should reach the small worker once"
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&requests[0].body).unwrap(),
+        expected,
+        "small worker received the wrong body"
+    );
+}
+
+fn assert_screened_messages(rails: &StatefulCapturingGuard, expected: &[&str]) {
+    let checks = rails.requests();
+    assert_eq!(
+        checks.len(),
+        expected.len(),
+        "NeMo should screen each admitted request once"
+    );
+    for (check, content) in checks.iter().zip(expected) {
+        let payload: Value = serde_json::from_str(&check.body).expect("NeMo request JSON");
+        assert_eq!(
+            payload["messages"],
+            json!([{"role": "user", "content": content}]),
+            "unexpected NeMo input for {content:?}"
+        );
+    }
+}
+
+/// Replace ordinary balancing with deferred pickers and a required endpoint selector.
+fn install_pickers(filters: &mut Vec<serde_yaml::Value>, pickers: &[(&str, &str, u16)]) {
+    filters.retain(|entry| entry["filter"] != "load_balancer");
+    for (model, pool, port) in pickers {
         filters.push(
             serde_yaml::from_str(&format!(
                 r#"
@@ -45,6 +298,8 @@ conditions:
 target: http://127.0.0.1:{port}
 defer_request_processing: true
 endpoint_picker_protocol: true
+required_pool: {pool}
+status_on_error: 502
 processing_mode:
   request_body_mode: full_duplex_streamed
   response_header_mode: send
@@ -55,63 +310,6 @@ processing_mode:
         );
     }
     filters.push(serde_yaml::from_str("filter: endpoint_selector\nsource_header: x-gateway-destination-endpoint\nrequired: true\nstrip_header: true").unwrap());
-    let config = praxis_core::config::Config::from_yaml(&serde_yaml::to_string(&yaml).unwrap()).unwrap();
-    let proxy = start_pipeline(&config);
-
-    let denied = http_send(proxy.addr(), &post("REASONING", "X-Test-Deny: yes\r\n"));
-    assert_eq!(parse_status(&denied), 403, "{denied}");
-    assert_eq!(small.stream_count(), 0);
-    assert_eq!(reasoning.stream_count(), 0);
-    assert!(rails.requests().is_empty(), "denied requests must not call guardrails");
-    fixture.assert_no_requests();
-
-    for (label, pool) in [("SIMPLE", "pool-a"), ("REASONING", "pool-b")] {
-        let response = http_send(proxy.addr(), &post(label, ""));
-        assert_eq!(
-            parse_status(&response),
-            200,
-            "{response}; guardrails={}, small EPP={} {:?}, reasoning EPP={} {:?}",
-            rails.requests().len(),
-            small.stream_count(),
-            small.protocol_error(),
-            reasoning.stream_count(),
-            reasoning.protocol_error()
-        );
-        assert_eq!(parse_body(&response), pool);
-    }
-    let blocked = http_send(proxy.addr(), &post("REASONING", ""));
-    assert_eq!(parse_status(&blocked), 403, "{blocked}");
-    assert_eq!(small.stream_count(), 1);
-    assert_eq!(reasoning.stream_count(), 1);
-    assert_eq!(
-        small.served_endpoint(),
-        Some(format!("127.0.0.1:{}", fixture.small.port()))
-    );
-    assert_eq!(
-        reasoning.served_endpoint(),
-        Some(format!("127.0.0.1:{}", fixture.reasoning.port()))
-    );
-    assert_eq!(small.protocol_error(), None);
-    assert_eq!(reasoning.protocol_error(), None);
-    assert_eq!(rails.requests().len(), 3);
-    for (epp, worker, model, content) in [
-        (&small, &fixture.small, "small-model", "masked"),
-        (&reasoning, &fixture.reasoning, "reasoning-model", "private-marker-513"),
-    ] {
-        let requests = worker.requests();
-        assert_eq!(requests.len(), 1, "blocked requests must not dispatch");
-        let bodies = epp.request_bodies();
-        assert_eq!(bodies.len(), 1);
-        let epp_body: serde_json::Value = serde_json::from_slice(&bodies[0]).unwrap();
-        let worker_body: serde_json::Value = serde_json::from_str(&requests[0].body).unwrap();
-        assert_eq!(
-            epp_body, worker_body,
-            "EPP and worker must receive the same screened request"
-        );
-        assert_eq!(worker_body["model"], model);
-        assert_eq!(worker_body["messages"][0]["content"], content);
-    }
-    assert!(fixture.remote.requests().is_empty());
 }
 
 #[cfg(feature = "token-rate-limit-filter")]
@@ -129,6 +327,7 @@ fn semantic_pipeline_quota_uses_selected_model_instead_of_spoofed_client_identit
         serde_yaml::from_str(
             r#"
 filter: token_rate_limit
+conditions: [{when: {methods: [POST], path: /v1/chat/completions}}]
 backend: {kind: memory}
 key: {header: x-gateway-model-name}
 rules:
@@ -143,10 +342,19 @@ rules:
     );
     let config = praxis_core::config::Config::from_yaml(&serde_yaml::to_string(&yaml).unwrap()).unwrap();
     let proxy = start_pipeline(&config);
+    let noncanonical = post("REASONING", "").replacen("POST ", "post ", 1);
+    let rejected = http_send(proxy.addr(), &noncanonical);
+    // RFC 9110 §9.1 makes methods case-sensitive; §15.5.6 requires Allow on 405.
+    assert_eq!(parse_status(&rejected), 405, "{rejected}");
+    assert_eq!(
+        parse_header(&rejected, "allow").as_deref(),
+        Some("POST"),
+        "lowercase post must advertise POST: {rejected}"
+    );
     // Denial occurs before reservation. Both admitted requests have identical
     // client model/header values but consume separate selected-model budgets.
     for (label, extra, expected) in [
-        ("REASONING", "X-Test-Deny: yes\r\n", 403),
+        ("REASONING", "X-Test-Deny: reasoning-model\r\n", 403),
         ("REASONING", "", 200),
         ("REASONING", "", 429),
         ("SIMPLE", "", 200),
@@ -154,22 +362,40 @@ rules:
         let response = http_send(proxy.addr(), &post(label, extra));
         assert_eq!(parse_status(&response), expected, "{label} {extra}: {response}");
     }
-    assert_eq!(fixture.small.requests().len(), 1);
-    assert_eq!(fixture.reasoning.requests().len(), 1);
-    assert!(fixture.remote.requests().is_empty());
+    assert_eq!(
+        fixture.small.requests().len(),
+        1,
+        "small worker should receive its admitted request"
+    );
+    assert_eq!(
+        fixture.reasoning.requests().len(),
+        1,
+        "reasoning worker should receive only its admitted request"
+    );
+    assert!(
+        fixture.remote.requests().is_empty(),
+        "quota cases should never dispatch to the remote worker"
+    );
 }
 
 fn start_pipeline(config: &praxis_core::config::Config) -> praxis_test_utils::ProxyGuard {
     let registry = registry();
+    validate_pipeline(config, &registry).expect("the production resolver must accept the composed pipeline");
+    start_proxy_with_registry(config, &registry)
+}
+
+fn validate_pipeline(
+    config: &praxis_core::config::Config,
+    registry: &praxis_filter::FilterRegistry,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let client = praxis_ai::create_subrequest_client(config);
     praxis_ai::resolve_pipelines(
         config,
-        &registry,
+        registry,
         &Arc::new(HashMap::new()),
         &praxis_core::kv::KvStoreRegistry::new(),
         &praxis_ai::InFlightRegistry::new(),
         &client,
     )
-    .expect("the production resolver must accept the composed pipeline");
-    start_proxy_with_registry(config, &registry)
+    .map(|_| ())
 }

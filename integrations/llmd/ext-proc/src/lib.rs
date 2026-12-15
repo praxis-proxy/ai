@@ -220,6 +220,10 @@ struct ExtProcConfig {
     #[serde(default)]
     endpoint_picker_protocol: bool,
 
+    /// Require this exact routed cluster before opening a deferred EPP exchange.
+    #[serde(default)]
+    required_pool: Option<String>,
+
     /// When `true`, the content-length header is preserved after
     /// external processing body mutation. Only relevant for body
     /// send modes that enable mutation.
@@ -519,6 +523,13 @@ fn validate_config(cfg: &ExtProcConfig) -> Result<(), FilterError> {
 
 /// Validate the deferred request-processing prerequisites.
 fn validate_deferred_request_processing(cfg: &ExtProcConfig) -> Result<(), FilterError> {
+    if cfg
+        .required_pool
+        .as_ref()
+        .is_some_and(|pool| pool.trim().is_empty() || !cfg.defer_request_processing || !cfg.endpoint_picker_protocol)
+    {
+        return Err("ext_proc: required_pool must be nonempty and requires deferred EPP processing".into());
+    }
     if cfg.defer_request_processing && !cfg.processing_mode.request_body_mode.is_full_duplex() {
         return Err("ext_proc: defer_request_processing requires request_body_mode: full_duplex_streamed".into());
     }
@@ -699,6 +710,9 @@ pub struct ExtProcFilter {
     /// Run the full-duplex request exchange at the filter's normal request hook.
     defer_request_processing: bool,
 
+    /// This processor's configured pool, compared with Core's selected cluster.
+    required_pool: Option<String>,
+
     /// Parsed gRPC endpoint for deferred channel construction.
     ///
     /// The channel is created lazily via [`channel`] on the first
@@ -786,6 +800,7 @@ impl ExtProcFilter {
 
         Ok(Box::new(Self {
             defer_request_processing: cfg.defer_request_processing,
+            required_pool: cfg.required_pool,
             deferred_close_timeout: Duration::from_millis(cfg.deferred_close_timeout_ms),
             endpoint_picker_protocol: cfg.endpoint_picker_protocol,
             endpoint,
@@ -923,6 +938,13 @@ impl ExtProcFilter {
     /// Send the already buffered request in policy order. Use Core's completed
     /// body so the processor sees any upstream body edits made before this hook.
     async fn process_deferred_request(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+        if self
+            .required_pool
+            .as_deref()
+            .is_some_and(|pool| ctx.cluster.as_deref() != Some(pool))
+        {
+            return Err("ext_proc: the required EPP pool was not selected".into());
+        }
         if ctx
             .get_filter_state::<ExtProcState>()
             .is_some_and(|state| state.request_phase_complete)

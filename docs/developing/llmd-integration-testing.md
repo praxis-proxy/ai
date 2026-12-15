@@ -41,7 +41,10 @@ Set `defer_request_processing: true` on the `ext_proc` filter when EPP
 needs headers or request data produced by gateway policies. The option
 requires `processing_mode.request_body_mode: full_duplex_streamed`.
 Place `model_to_header`, authorization, quota, guardrails, and header
-policies before `ext_proc`. Place `endpoint_selector` after it.
+policies before `ext_proc`. Place `endpoint_selector` after it. If the pipeline
+includes `model_selection`, configure each deferred EPP's `required_pool` to
+match its routed cluster. The picker checks Core's route result before opening
+the gRPC stream. Standalone EPP configurations can omit this field.
 The [llm-d routing example](../../examples/configs/llmd-ext-proc-routing.yaml)
 strips client-supplied base-model, objective, and model-rewrite headers.
 Configure a trusted request-header policy after that cleanup to supply the

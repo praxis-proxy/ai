@@ -26,13 +26,23 @@ identity, that identity must exist before pre-read. Ordinary request hooks run
 after pre-read and cannot provide it.
 
 `model_selection` is the single writer of `X-Gateway-Model-Name` and replaces
-client copies of the header. Authorization and model quota run on the committed
-stamp in the request phase. Scope consumers to the same inference operation or
-reject bypassed requests before they can use a client-supplied stamp. Use fixed
-reservations with `token_rate_limit` to keep quota out of pre-read. The built-in
-`key: model` reads `X-Model`. When keeping the default stamp, configure an
-explicit header key instead. An allowed fallback follows the same admission
-path as an ordinary selection.
+client copies of the header. For Core policy, place a read-only policy with an
+LLM route after selection and before other body writers. Core evaluates that
+route on the public body model at end-of-stream. A streaming HTTP policy can
+finish authorization on the first chunk, before selection commits.
+Request-hook authorization and quota see the committed header.
+
+Give each model-aware quota filter (or its enclosing chain) an exact
+`when: {methods: [POST], path: /v1/chat/completions}` condition. Model
+selection must cover that operation and fail closed. Use fixed reservations
+for every rule when the key, rule match or filter condition reads the stamp.
+A single body-based rule moves the whole limiter into pre-read. This requirement applies in both routing modes, including
+respect-client pipelines without guardrails or EPP. Independent limiters, such
+as a global limiter scoped to embeddings, can still estimate from the body.
+Every model key dimension must read the configured stamp, including dimensions
+in composite keys. The
+unqualified `model` dimension reads `X-Model`. An allowed fallback follows
+the same admission path as an ordinary selection.
 
 Request guardrails screen the inference payload after admission. Use the
 [deferred guardrail example](../../examples/configs/model-selection-guardrails.yaml)
@@ -41,13 +51,20 @@ buffer visible to deferred EPP and is committed before forwarding. Keep
 screened content intact in later hooks. Backend model-name translation may
 change the provider-facing model name while keeping the authorized public
 identity. A denial halts processing before the next stage.
+An `iterative_request_router` can dispatch inference inside its request hook,
+so place model-aware admission and request guardrails before it.
 
 Use the existing router and EPP lifecycle. For a fixed deployment where each
 public model resolves to exactly one pool, gate each deferred EPP on that
-model's trusted stamp after routing. For deployments where a model can resolve
+model's trusted stamp after routing. Set `required_pool` on each picker to
+the name of its pool. The picker compares it with Core's selected cluster and
+rejects before opening a gRPC stream if a conditional router was skipped or
+routing selected a different pool. For deployments where a model can resolve
 to multiple pools, bind EPP from the resolved pool in the serving integration.
-A model header alone cannot distinguish those pools. Require an EPP destination
-in `endpoint_selector` and retain worker response reporting to EPP.
+After all pickers, use an unconditional `endpoint_selector` with
+`required: true` and `source_header: x-gateway-destination-endpoint`.
+If no picker matches, the selector rejects the request before fallback balancing.
+Keep this sequence on the main chain and retain worker response reporting.
 
 For example, with auto-routing enabled, a request for `small` may be classified
 as reasoning and mapped to `reasoning`. Authorize and charge quota to
@@ -59,7 +76,7 @@ classifier call.
 ## Verification
 
 The local HTTP/gRPC tests use controlled classifier evidence and an authorization
-witness, the actual complexity policy, guardrails and quota filters, and
+witness, a Core LLM policy, the complexity policy, guardrails, quota, and
 distinct EPP/worker test servers. For deployment acceptance, capture the
 classifier, selection, admission, guardrail, route and EPP spans under the same
 request trace and check the chosen worker against the authorized model. Check

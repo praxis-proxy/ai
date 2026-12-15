@@ -251,6 +251,7 @@ fn build_listener_pipelines(
             &config.insecure_options,
             &config.clusters,
         )?;
+        semantic::validate_policy_phase(&pipeline, &listener.name)?;
         configure_pipeline(
             &mut pipeline,
             config,
