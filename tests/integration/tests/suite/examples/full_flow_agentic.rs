@@ -7,10 +7,11 @@ use std::{collections::HashMap, time::Duration};
 
 use futures::{SinkExt as _, StreamExt as _};
 use praxis_test_utils::{
-    Backend, CapturedWsMessage, McpMockConfig, McpToolFixture, StatefulCapturingBackend, TempSqlite, WsBackendEvent,
-    WsServerAction, example_config_path, free_port, http_send, json_post as raw_json_post, parse_body, parse_header,
-    parse_status, resolve_example_config_paths, start_backend_with_shutdown, start_echo_backend,
-    start_mcp_mock_server_with_config, start_proxy, start_scripted_websocket_backend, start_stateful_backend,
+    Backend, CapturedWsMessage, McpMockConfig, McpMockServerGuard, McpToolFixture, StatefulCapturingBackend,
+    TempSqlite, WsBackendEvent, WsServerAction, example_config_path, free_port, http_send, json_post as raw_json_post,
+    parse_body, parse_header, parse_status, resolve_example_config_paths, start_backend_with_shutdown,
+    start_echo_backend, start_mcp_mock_server_with_config, start_proxy, start_scripted_websocket_backend,
+    start_stateful_backend,
 };
 use serde_json::{Value, json};
 use tokio_tungstenite::{
@@ -2444,10 +2445,10 @@ fn full_flow_agentic_establishes_scoped_callout_credentials_before_irr() {
     assert_eq!(mcp_dispatch["require_connector"].as_bool(), Some(true));
 }
 
-/// Through the broker, the MCP server receives the caller's bearer, the
+/// Through the broker, each MCP server receives the caller's bearer, the
 /// trusted assertion exactly once, and the projected tenant and subject on
-/// every exchange it sees; spoofed copies from the client never arrive, and
-/// the inference backend receives no MCP credential.
+/// every exchange it sees, and only the named tool's server gets the call; spoofed copies from the client never arrive,
+/// and the inference backend receives no MCP credential.
 #[test]
 fn full_flow_mcp_broker_forwards_caller_context_to_the_server_only() {
     let model = StatefulCapturingBackend::new(vec![(200, mcp_function_call_round()), (200, mcp_final_round())])
@@ -2457,6 +2458,7 @@ fn full_flow_mcp_broker_forwards_caller_context_to_the_server_only() {
         tools: vec![McpToolFixture::new("get_weather")],
         ..McpMockConfig::default()
     });
+    let clock = start_clock_mcp_server();
     let nemo = start_backend_with_shutdown(r#"{"status":"passed","content":"safe"}"#);
     let proxy_port = free_port();
     let db = TempSqlite::new("full_flow_mcp_broker_context");
@@ -2466,6 +2468,7 @@ fn full_flow_mcp_broker_forwards_caller_context_to_the_server_only() {
         &HashMap::from([
             ("127.0.0.1:3001", model.port()),
             ("127.0.0.1:8001", mcp.port()),
+            ("127.0.0.1:8002", clock.port()),
             ("127.0.0.1:3003", nemo.port()),
         ]),
     );
@@ -2480,7 +2483,7 @@ fn full_flow_mcp_broker_forwards_caller_context_to_the_server_only() {
             "type": "mcp",
             "server_label": "weather",
             "connector_id": "trusted-mcp",
-            "allowed_tools": ["get_weather"],
+            "allowed_tools": ["weather_get_weather"],
             "require_approval": "never",
             "headers": {
                 "x-mcp-authorized": SPOOFED,
@@ -2502,15 +2505,24 @@ fn full_flow_mcp_broker_forwards_caller_context_to_the_server_only() {
         "the server result reaches the response: {raw}"
     );
 
-    let requests = mcp.received_requests();
+    let mut requests = mcp.received_requests();
     for method in ["initialize", "tools/list", "tools/call"] {
         assert!(
             requests
                 .iter()
                 .any(|request| request.json_rpc_method.as_deref() == Some(method)),
-            "the MCP server should receive {method}"
+            "the weather server should receive {method}"
         );
     }
+    let clock_requests = clock.received_requests();
+    assert!(
+        clock_requests
+            .iter()
+            .any(|request| request.json_rpc_method.as_deref() == Some("tools/list")),
+        "the clock server is discovered too"
+    );
+    assert_eq!(clock.tool_call_count("get_time"), 0, "the call goes to one server");
+    requests.extend(clock_requests);
     for request in requests.iter().filter(|request| request.json_rpc_method.is_some()) {
         let method = request.json_rpc_method.as_deref().unwrap_or_default();
         for (name, expected) in [
@@ -2561,20 +2573,20 @@ fn full_flow_mcp_broker_forwards_caller_context_to_the_server_only() {
 }
 
 /// The shipped policy (`openai/responses/full-flow-agentic.ppe.yaml`) denies
-/// `delete_forecast`, a tool the broker discovers; the call fails before it
+/// `weather_delete_forecast`, a tool the broker discovers; the call fails before it
 /// reaches the MCP server.
 #[test]
 fn full_flow_mcp_policy_denies_broker_tool() {
     let policy = std::fs::read_to_string(example_config_path("openai/responses/full-flow-agentic.ppe.yaml"))
         .expect("policy document should exist");
     assert!(
-        policy.contains("tool: delete_forecast"),
-        "the test relies on the policy naming delete_forecast"
+        policy.contains("tool: weather_delete_forecast"),
+        "the test relies on the policy naming weather_delete_forecast"
     );
     let model = StatefulCapturingBackend::new(vec![
         (
             200,
-            mcp_function_call_round().replace("weather__get_weather", "weather__delete_forecast"),
+            mcp_function_call_round().replace("weather__weather_get_weather", "weather__weather_delete_forecast"),
         ),
         (200, mcp_final_round()),
     ])
@@ -2587,6 +2599,7 @@ fn full_flow_mcp_policy_denies_broker_tool() {
         ],
         ..McpMockConfig::default()
     });
+    let clock = start_clock_mcp_server();
     let nemo = start_backend_with_shutdown(r#"{"status":"passed","content":"safe"}"#);
     let db = TempSqlite::new("full_flow_mcp_policy_deny");
     let config = load_full_flow_config_with_db(
@@ -2595,6 +2608,7 @@ fn full_flow_mcp_policy_denies_broker_tool() {
         &HashMap::from([
             ("127.0.0.1:3001", model.port()),
             ("127.0.0.1:8001", mcp.port()),
+            ("127.0.0.1:8002", clock.port()),
             ("127.0.0.1:3003", nemo.port()),
         ]),
     );
@@ -2787,7 +2801,16 @@ fn full_flow_agentic_connection_nominated_header_not_forwarded() {
     );
 }
 
-/// A model round calling the broker's `get_weather` through the `weather` tool.
+/// The second MCP server behind the broker.
+fn start_clock_mcp_server() -> McpMockServerGuard {
+    start_mcp_mock_server_with_config(McpMockConfig {
+        enforce_sessions: true,
+        tools: vec![McpToolFixture::new("get_time")],
+        ..McpMockConfig::default()
+    })
+}
+
+/// A model round calling the broker's `weather_get_weather` through the `weather` tool.
 fn mcp_function_call_round() -> String {
     json!({
         "id": "resp_mcp_call",
@@ -2799,7 +2822,7 @@ fn mcp_function_call_round() -> String {
             "type": "function_call",
             "id": "fc_mcp_call",
             "call_id": "call_mcp_weather",
-            "name": "weather__get_weather",
+            "name": "weather__weather_get_weather",
             "arguments": r#"{"location":"SF"}"#,
             "status": "completed"
         }]

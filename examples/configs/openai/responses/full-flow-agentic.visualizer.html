@@ -656,7 +656,7 @@
           <g class="flt" data-fid="openai_mcp_connector">
             <rect x="704" y="166" width="252" height="44" rx="8" fill="#101820" stroke="#f4713b"/>
             <text x="720" y="185" class="s-mono" fill="#e2edf3" font-size="12">openai_mcp_connector</text>
-            <text x="720" y="201" class="s-mono" fill="#6d8492" font-size="9.5">8001 · mcp_gateway cred + assertion · ≤8∥</text>
+            <text x="720" y="201" class="s-mono" fill="#6d8492" font-size="9.5">8001, 8002 · mcp_gateway cred + assertion · ≤8∥</text>
           </g>
           <line x1="636" y1="254" x2="702" y2="254" stroke="#f4713b" stroke-width="1.2" marker-end="url(#mk-disp)"/>
           <g class="flt" data-fid="openai_file_search_dispatch">
@@ -2546,10 +2546,10 @@ const PIPELINE = {
               "filter": "policy (full-flow-agentic.ppe.yaml)"
             },
             {
-              "filter": "mcp (mcp-broker; server weather -\u003e cluster trusted-mcp, discover; backend_sessions.forward_headers [authorization, x-mcp-authorized, x-tenant-id, x-user-id])"
+              "filter": "mcp (mcp-broker; server weather (weather_) -\u003e cluster weather-mcp, server clock (clock_) -\u003e cluster clock-mcp, both discover; backend_sessions.forward_headers [authorization, x-mcp-authorized, x-tenant-id, x-user-id])"
             },
             {
-              "filter": "load_balancer (trusted-mcp)"
+              "filter": "load_balancer (weather-mcp, clock-mcp)"
             }
           ]
         },
@@ -4327,19 +4327,28 @@ const PIPELINE = {
       "note": "native Chat Completions passthrough; the request is already Chat-shaped so it is dispatched raw with no Responses translation"
     },
     {
-      "name": "trusted-mcp",
+      "name": "weather-mcp",
       "endpoints": [
         "127.0.0.1:8001"
       ],
       "definedIn": "top-level clusters + openai_mcp_connector outbound_chain load_balancer",
-      "routedBy": "the mcp broker in openai_mcp_connector's outbound_chain selects it for server weather",
+      "routedBy": "the mcp broker in openai_mcp_connector's outbound_chain selects it for tools prefixed weather_",
+      "note": "MCP server behind the broker; never reached by inference traffic"
+    },
+    {
+      "name": "clock-mcp",
+      "endpoints": [
+        "127.0.0.1:8002"
+      ],
+      "definedIn": "top-level clusters + openai_mcp_connector outbound_chain load_balancer",
+      "routedBy": "the mcp broker in openai_mcp_connector's outbound_chain selects it for tools prefixed clock_",
       "note": "MCP server behind the broker; never reached by inference traffic"
     }
   ],
   "externalServices": [
     {
-      "name": "MCP server",
-      "endpoint": "http://127.0.0.1:8001/mcp",
+      "name": "MCP servers",
+      "endpoint": "http://127.0.0.1:8001/mcp (weather), http://127.0.0.1:8002/mcp (clock)",
       "connectorId": "trusted-mcp",
       "usedBy": [
         "mcp broker in openai_mcp_connector's outbound_chain (backend initialize, tools/list discovery, tools/call)"
@@ -4453,7 +4462,7 @@ const SCEN_META = {
     ]
   },
   "S6": {
-    "narr": "\u003cb\u003eMCP loop.\u003c/b\u003e openai_mcp_connector lists tools from connector trusted-mcp through the mcp broker in its outbound_chain, which discovers them from the server; the model emits an MCP call; policy admits it and the broker routes it to cluster trusted-mcp (127.0.0.1:8001). The connector forwards the mcp_gateway credential plus the opaque authorization assertion, and each hop gets a fresh trace span. ai_guardrails checks the result before model re-entry.",
+    "narr": "\u003cb\u003eMCP loop.\u003c/b\u003e openai_mcp_connector lists tools from connector trusted-mcp through the mcp broker in its outbound_chain, which discovers them from the weather and clock servers and prefixes their names; the model emits an MCP call; policy admits it and the broker routes it to cluster weather-mcp (127.0.0.1:8001). The connector forwards the mcp_gateway credential plus the opaque authorization assertion, and each hop gets a fresh trace span. ai_guardrails checks the result before model re-entry.",
     "clusters": [
       "inference-backend"
     ],
@@ -4664,14 +4673,14 @@ const WIRE = {
       "x-user-mcp-key: mcp-user-secret-7f3a2c",
       "x-mcp-authorized: mcpa_eyJ0ZW5hbnQiOiJhY21lIiwic3ViIjoidXNlcl80MiJ9.opaque-short-lived-assertion"
     ],
-    "reqBody": "{\n  \"model\": \"gpt-4.1\",\n  \"input\": \"What is the weather in SF?\",\n  \"tools\": [\n    {\n      \"type\": \"mcp\",\n      \"server_label\": \"weather\",\n      \"connector_id\": \"trusted-mcp\",\n      \"allowed_tools\": [\n        \"get_weather\"\n      ],\n      \"require_approval\": \"never\"\n    }\n  ]\n}",
+    "reqBody": "{\n  \"model\": \"gpt-4.1\",\n  \"input\": \"What is the weather in SF?\",\n  \"tools\": [\n    {\n      \"type\": \"mcp\",\n      \"server_label\": \"weather\",\n      \"connector_id\": \"trusted-mcp\",\n      \"allowed_tools\": [\n        \"weather_get_weather\"\n      ],\n      \"require_approval\": \"never\"\n    }\n  ]\n}",
     "resStatus": "200 OK",
     "resKind": "json",
     "resHeaders": [
       "Content-Type: application/json"
     ],
-    "resBody": "{\n  \"id\": \"resp_2\",\n  \"object\": \"response\",\n  \"status\": \"completed\",\n  \"model\": \"gpt-4.1\",\n  \"output\": [\n    {\n      \"id\": \"mcpl_9f2c1a7b3d4e5f60\",\n      \"type\": \"mcp_list_tools\",\n      \"server_label\": \"weather\",\n      \"tools\": [\n        {\n          \"name\": \"get_weather\",\n          \"description\": \"Get the weather for a location\",\n          \"input_schema\": {\n            \"type\": \"object\",\n            \"properties\": {\n              \"location\": {\n                \"type\": \"string\"\n              }\n            },\n            \"required\": [\n              \"location\"\n            ],\n            \"additionalProperties\": false\n          }\n        }\n      ]\n    },\n    {\n      \"type\": \"function_call\",\n      \"id\": \"fc_1\",\n      \"call_id\": \"call_abc\",\n      \"name\": \"weather__get_weather\",\n      \"arguments\": \"{\\\"location\\\":\\\"SF\\\"}\",\n      \"status\": \"completed\"\n    },\n    {\n      \"type\": \"mcp_call\",\n      \"id\": \"call_abc\",\n      \"approval_request_id\": null,\n      \"server_label\": \"weather\",\n      \"name\": \"get_weather\",\n      \"arguments\": \"{\\\"location\\\":\\\"SF\\\"}\",\n      \"output\": \"mock result for get_weather\"\n    },\n    {\n      \"type\": \"message\",\n      \"id\": \"msg_2\",\n      \"role\": \"assistant\",\n      \"status\": \"completed\",\n      \"content\": [\n        {\n          \"type\": \"output_text\",\n          \"text\": \"The weather in SF is 72F and sunny.\"\n        }\n      ]\n    }\n  ],\n  \"usage\": {\n    \"input_tokens\": 30,\n    \"output_tokens\": 11,\n    \"total_tokens\": 41\n  }\n}",
-    "notes": "Distinctive shape: a two-phase agentic loop composed into one buffered Responses object. openai_mcp_connector first resolves connector_id 'trusted-mcp' to the broker path /mcp; the mcp broker in its outbound_chain answers the connector's tools/list from the server's own listing, and seeds one mcp_list_tools item (server_label is the client label 'weather', not the connector id; tools carry input_schema not inputSchema). The model then emits a function_call (name prefixed 'weather__get_weather'); openai_mcp_connector executes it against the same connector and appends the mcp_call record (name is the bare 'get_weather', server_label 'weather', id = the call_id, approval_request_id null since require_approval:never, output = the tool result). openai_agentic_loop signals loop, a second inference round returns the assistant message, then done. The mcp_gateway credential (x-user-mcp-key) and authorization assertion (x-mcp-authorized) are forwarded ONLY to the configured connector_id target, never to an arbitrary client server_url; the buffered terminal keeps the last round's backend response id (resp_2) and sums usage across both rounds (30/11/41).",
+    "resBody": "{\n  \"id\": \"resp_2\",\n  \"object\": \"response\",\n  \"status\": \"completed\",\n  \"model\": \"gpt-4.1\",\n  \"output\": [\n    {\n      \"id\": \"mcpl_9f2c1a7b3d4e5f60\",\n      \"type\": \"mcp_list_tools\",\n      \"server_label\": \"weather\",\n      \"tools\": [\n        {\n          \"name\": \"weather_get_weather\",\n          \"description\": \"Get the weather for a location\",\n          \"input_schema\": {\n            \"type\": \"object\",\n            \"properties\": {\n              \"location\": {\n                \"type\": \"string\"\n              }\n            },\n            \"required\": [\n              \"location\"\n            ],\n            \"additionalProperties\": false\n          }\n        }\n      ]\n    },\n    {\n      \"type\": \"function_call\",\n      \"id\": \"fc_1\",\n      \"call_id\": \"call_abc\",\n      \"name\": \"weather__weather_get_weather\",\n      \"arguments\": \"{\\\"location\\\":\\\"SF\\\"}\",\n      \"status\": \"completed\"\n    },\n    {\n      \"type\": \"mcp_call\",\n      \"id\": \"call_abc\",\n      \"approval_request_id\": null,\n      \"server_label\": \"weather\",\n      \"name\": \"weather_get_weather\",\n      \"arguments\": \"{\\\"location\\\":\\\"SF\\\"}\",\n      \"output\": \"mock result for get_weather\"\n    },\n    {\n      \"type\": \"message\",\n      \"id\": \"msg_2\",\n      \"role\": \"assistant\",\n      \"status\": \"completed\",\n      \"content\": [\n        {\n          \"type\": \"output_text\",\n          \"text\": \"The weather in SF is 72F and sunny.\"\n        }\n      ]\n    }\n  ],\n  \"usage\": {\n    \"input_tokens\": 30,\n    \"output_tokens\": 11,\n    \"total_tokens\": 41\n  }\n}",
+    "notes": "Distinctive shape: a two-phase agentic loop composed into one buffered Responses object. openai_mcp_connector first resolves connector_id 'trusted-mcp' to the broker path /mcp; the mcp broker in its outbound_chain answers the connector's tools/list from both servers' own listings, and seeds one mcp_list_tools item (server_label is the client label 'weather', not the connector id; tools carry input_schema not inputSchema). The model then emits a function_call (name prefixed 'weather__weather_get_weather'); openai_mcp_connector executes it against the same connector and appends the mcp_call record (name is the broker tool name 'weather_get_weather', server_label 'weather', id = the call_id, approval_request_id null since require_approval:never, output = the tool result). openai_agentic_loop signals loop, a second inference round returns the assistant message, then done. The mcp_gateway credential (x-user-mcp-key) and authorization assertion (x-mcp-authorized) are forwarded ONLY to the configured connector_id target, never to an arbitrary client server_url; the buffered terminal keeps the last round's backend response id (resp_2) and sums usage across both rounds (30/11/41).",
     "provenance": [
       "examples/configs/openai/responses/full-flow-agentic.yaml:88-93",
       "examples/configs/openai/responses/full-flow-agentic.yaml:414-425",
