@@ -1278,6 +1278,7 @@ mod tests {
                 vec!["openai_responses_to_chat_completions"],
                 vec!["openai_responses_to_chat_completions"],
                 vec!["openai_responses_to_chat_completions"],
+                vec!["openai_responses_to_chat_completions"],
                 vec!["responses_agentic_loop"],
                 vec!["responses_agentic_loop"],
                 vec!["responses_agentic_loop"],
@@ -1356,6 +1357,7 @@ mod tests {
                 vec!["openai_chat_completions_to_anthropic_messages"],
                 vec!["messages_to_chat_completions"],
                 vec!["openai_responses_to_chat_completions"],
+                vec!["responses_native_passthrough"],
             ]
         );
         assert_eq!(
@@ -1416,29 +1418,31 @@ mod tests {
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
-                CoverageStatus::LiveCovered,
-                CoverageStatus::LiveCovered,
-                CoverageStatus::SyntheticOnly,
-                CoverageStatus::SyntheticOnly,
-                CoverageStatus::SyntheticOnly,
-                CoverageStatus::SyntheticOnly,
-                CoverageStatus::SyntheticOnly,
-                CoverageStatus::SyntheticOnly,
-                CoverageStatus::SyntheticOnly,
-                CoverageStatus::SyntheticOnly,
-                CoverageStatus::SyntheticOnly,
-                CoverageStatus::SyntheticOnly,
-                CoverageStatus::SyntheticOnly,
-                CoverageStatus::SyntheticOnly,
-                CoverageStatus::SyntheticOnly,
-                CoverageStatus::SyntheticOnly,
-                CoverageStatus::SyntheticOnly,
-                CoverageStatus::SyntheticOnly,
-                CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::LiveCovered,
+                CoverageStatus::LiveCovered,
+                CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::LiveCovered,
+                CoverageStatus::SyntheticOnly,
+                CoverageStatus::LiveCovered,
+                CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
@@ -1490,9 +1494,9 @@ mod tests {
                 CoverageStatus::SyntheticOnly,
             ]
         );
-        assert_eq!(report.features_total, 123, "manifest feature inventory count");
-        assert_eq!(report.scenarios_total, 93, "manifest scenario inventory count");
-        assert_eq!(report.recordings_total, 98, "manifest recording inventory count");
+        assert_eq!(report.features_total, 125, "manifest feature inventory count");
+        assert_eq!(report.scenarios_total, 94, "manifest scenario inventory count");
+        assert_eq!(report.recordings_total, 99, "manifest recording inventory count");
         assert_eq!(
             scenarios.keys().collect::<Vec<_>>(),
             vec![
@@ -1581,6 +1585,7 @@ mod tests {
                 "responses/native-continuation-stream",
                 "responses/native-tool-call",
                 "responses/object-document-input",
+                "responses/resolved-function-file-input",
                 "responses/responses-to-chat-completions-reasoning-agentic",
                 "routing/respect-client",
                 "vertex/anthropic-wire-translation",
@@ -1591,7 +1596,7 @@ mod tests {
                 "vertex/thought-usage",
             ]
         );
-        assert_eq!(manifest.features.len(), 123, "manifest must declare every feature");
+        assert_eq!(manifest.features.len(), 125, "manifest must declare every feature");
         assert_eq!(manifest.version, 1);
         assert_eq!(
             manifest
@@ -1791,6 +1796,13 @@ mod tests {
                 ),
                 (
                     &"responses.chat.response.text".to_owned(),
+                    &vec![
+                        "responses/chat-basic-nonstream".to_owned(),
+                        "responses/chat-basic-stream".to_owned(),
+                    ]
+                ),
+                (
+                    &"responses.chat.usage.missing_total".to_owned(),
                     &vec![
                         "responses/chat-basic-nonstream".to_owned(),
                         "responses/chat-basic-stream".to_owned(),
@@ -2143,6 +2155,10 @@ mod tests {
                         "responses/chat-web-search-interrupted-stream".to_owned()
                     ]
                 ),
+                (
+                    &"responses.request.resolved_function_file_input".to_owned(),
+                    &vec!["responses/resolved-function-file-input".to_owned()]
+                ),
             ]
         );
         // Every feature is synthetic-only unless it is listed here by id, so
@@ -2250,7 +2266,7 @@ mod tests {
                     "Replay covers the private Chat tool shape. You.com optional result fields are covered by tests/integration/sdk/test_you_web_search.py through buffered and streaming OpenAI and Anthropic proxy loops; independent search callouts are outside the one-exchange replay model.",
                 ),
                 "model_selection.respect_client" => Some(
-                    "This replay covers stock respect-client behavior. Controlled HTTP tests verify respect-client forwarding of unrepresentable numeric extensions and auto-route token preservation with an injected selector; parsed JSON fixture comparisons cannot establish these properties.",
+                    "This replay covers stock respect-client behavior. Controlled HTTP tests exercise the complexity policy, distinct pool receipts and actual fixed token reservations with synthetic classifier outcomes. Production classifier and cancellation coverage are pending.",
                 ),
                 "responses.native.request" => Some(
                     "Native request ordering also has controlled local Files API and SDK evidence; independent file callouts are outside the one-exchange replay model.",
@@ -2260,6 +2276,9 @@ mod tests {
                 ),
                 "messages.mcp.streaming_model_tool_round" => Some(
                     "Wire replay covers the resolved model tool and its streamed arguments. The connector example reuses both sides of the fixture with a local MCP server to verify dispatch, result blocks, and continuation.",
+                ),
+                "responses.request.resolved_function_file_input" => Some(
+                    "Replay covers extraction after file resolution. Metadata filename fallback is covered by tests/integration/tests/suite/examples/openai_doc_extract.rs and tests/integration/sdk/openai/test_openai_responses_vllm.py with local Files API servers; independent file callouts are outside the one-exchange replay model.",
                 ),
                 _ => None,
             };
@@ -2588,6 +2607,7 @@ mod tests {
                 "responses.chat.shared_controls",
                 "responses.chat.text_format_defaults",
                 "responses.chat.access_programs",
+                "responses.chat.usage.missing_total",
             ]
         );
         assert_eq!(responses_chat.turns.len(), 2);
@@ -2811,7 +2831,11 @@ mod tests {
         assert_eq!(responses_chat_stream.upstream_authority, "127.0.0.1:3001");
         assert_eq!(
             responses_chat_stream.features,
-            ["responses.chat.request", "responses.chat.response.text"]
+            [
+                "responses.chat.request",
+                "responses.chat.response.text",
+                "responses.chat.usage.missing_total",
+            ]
         );
         assert_eq!(responses_chat_stream.turns.len(), 1);
         let turn = &responses_chat_stream.turns[0];

@@ -810,7 +810,7 @@ async fn on_response_body_dispatches_openai_responses_extraction() {
         br#"{"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hello"}]}]}"#,
     ));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, praxis_filter::FilterAction::Continue),
         "OpenAI Responses response extraction should continue after a passed NeMo verdict"
@@ -864,7 +864,7 @@ async fn on_response_body_screens_every_openai_responses_output_message() {
         br#"{"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"safe"}]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"harmful"}]}]}"#,
     ));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, praxis_filter::FilterAction::Continue),
         "a blocked response is replaced after every Responses output message is screened"
@@ -921,7 +921,7 @@ async fn on_response_body_dispatches_anthropic_extraction() {
         br#"{"role":"assistant","content":[{"type":"text","text":"hello"}]}"#,
     ));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, praxis_filter::FilterAction::Continue),
         "Anthropic Messages response extraction should continue after a passed NeMo verdict"
@@ -1177,7 +1177,7 @@ async fn on_request_body_blocks_at_each_message_position() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 #[expect(
     clippy::too_many_lines,
     reason = "integration setup covers concurrent response-output fan-out"
@@ -1199,14 +1199,14 @@ async fn on_response_body_checks_multiple_choices_concurrently() {
 
     let endpoint = format!("{}/v1/checks", mock_server.uri());
     let filter = nemo_filter_response(&endpoint);
-    let evaluation = tokio::task::spawn_blocking(move || {
+    let evaluation = tokio::spawn(async move {
         let req = crate::test_utils::make_request(http::Method::POST, "/v1/chat");
         let mut ctx = guardrails_context(&req);
         ctx.response_body_mode = praxis_filter::BodyMode::StreamBuffer { max_bytes: None };
         let mut body = Some(chat_completion_response_with_choices(&[
             "one", "two", "three", "four", "five", "six",
         ]));
-        let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+        let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
         matches!(action, praxis_filter::FilterAction::Continue)
     });
 
@@ -1292,7 +1292,7 @@ async fn on_response_body_maps_isolated_redactions_to_original_choices() {
         "second secret",
     ]));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, praxis_filter::FilterAction::Continue),
         "sanitized response should continue"
@@ -1745,7 +1745,7 @@ async fn native_response_redaction_clears_sensitive_metadata() {
         let mut ctx = operation_context(&req, protocol, operation);
         buffer_response(&mut ctx);
         let mut body = Some(bytes::Bytes::copy_from_slice(original));
-        assert!(matches!(filter.on_response_body(&mut ctx, &mut body, true).unwrap(), praxis_filter::FilterAction::Continue), "a safe native response rewrite must continue");
+        assert!(matches!(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap(), praxis_filter::FilterAction::Continue), "a safe native response rewrite must continue");
         let bytes = body.unwrap();
         let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(json.pointer(path).and_then(serde_json::Value::as_str), Some("masked"), "the response text must be masked");
@@ -1775,7 +1775,7 @@ async fn responses_redaction_rejects_a_secondary_text_field() {
     let mut body = Some(bytes::Bytes::from_static(br#"{"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"secret","refusal":"secret"}]}]}"#));
     assert!(
         matches!(
-            filter.on_response_body(&mut ctx, &mut body, true).unwrap(),
+            filter.on_response_body(&mut ctx, &mut body, true).await.unwrap(),
             praxis_filter::FilterAction::Continue
         ),
         "unsafe output should be replaced by an error"
@@ -1812,7 +1812,7 @@ async fn native_responses_redaction_keeps_original_output_indices_when_checks_fi
     let mut body = Some(bytes::Bytes::from_static(br#"{"output":[{"type":"reasoning","summary":[{"type":"summary_text","text":"step"}]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"first secret"}]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"second secret"}]}]}"#));
     assert!(
         matches!(
-            filter.on_response_body(&mut ctx, &mut body, true).unwrap(),
+            filter.on_response_body(&mut ctx, &mut body, true).await.unwrap(),
             praxis_filter::FilterAction::Continue
         ),
         "both safe response rewrites must continue"
@@ -1871,7 +1871,7 @@ async fn native_structured_output_redaction_fails_closed() {
     ));
     assert!(
         matches!(
-            filter.on_response_body(&mut ctx, &mut body, true).unwrap(),
+            filter.on_response_body(&mut ctx, &mut body, true).await.unwrap(),
             praxis_filter::FilterAction::Continue
         ),
         "the unsafe structured response must be replaced by an error"
@@ -1949,7 +1949,7 @@ async fn structured_responses_refusal_redaction_remains_supported() {
     ));
     assert!(
         matches!(
-            filter.on_response_body(&mut ctx, &mut body, true).unwrap(),
+            filter.on_response_body(&mut ctx, &mut body, true).await.unwrap(),
             praxis_filter::FilterAction::Continue
         ),
         "a structured Responses refusal may be rewritten"
@@ -2013,7 +2013,7 @@ async fn assert_reasoning_response_rejected_before_nemo(original: &'static [u8],
     let mut ctx = operation_context(&req, "openai_responses", "createResponse");
     buffer_response(&mut ctx);
     let mut body = Some(bytes::Bytes::from_static(original));
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, praxis_filter::FilterAction::Continue),
         "unsupported reasoning must replace the body"
@@ -2046,7 +2046,7 @@ async fn reasoning_blocks_count_toward_the_limit_before_any_callout() {
     ));
     assert!(
         matches!(
-            filter.on_response_body(&mut ctx, &mut body, true).unwrap(),
+            filter.on_response_body(&mut ctx, &mut body, true).await.unwrap(),
             praxis_filter::FilterAction::Continue
         ),
         "the client should receive the replacement error body"
@@ -2573,28 +2573,28 @@ fn response_body_access_read_write_when_phase_enabled() {
 // on_response_body: skip conditions
 // =============================================================================
 
-#[test]
-fn on_response_body_not_end_of_stream_continues() {
+#[tokio::test]
+async fn on_response_body_not_end_of_stream_continues() {
     let filter = nemo_filter_response("http://nemo:8000/v1/checks");
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/chat");
     let mut ctx = guardrails_context(&req);
     let mut body = Some(chat_completion_response("hello"));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, false).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, false).await.unwrap();
     assert!(
         matches!(action, praxis_filter::FilterAction::Continue),
         "chunks before end_of_stream should pass through without evaluation"
     );
 }
 
-#[test]
-fn on_response_body_phase_disabled_skips_evaluation() {
+#[tokio::test]
+async fn on_response_body_phase_disabled_skips_evaluation() {
     let filter = nemo_filter("http://nemo:8000/v1/checks");
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/chat");
     let mut ctx = guardrails_context(&req);
     let mut body = Some(chat_completion_response("hello"));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, praxis_filter::FilterAction::Continue),
         "phase.response=false should skip evaluation"
@@ -2605,28 +2605,28 @@ fn on_response_body_phase_disabled_skips_evaluation() {
     );
 }
 
-#[test]
-fn on_response_body_none_continues() {
+#[tokio::test]
+async fn on_response_body_none_continues() {
     let filter = nemo_filter_response("http://nemo:8000/v1/checks");
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/chat");
     let mut ctx = guardrails_context(&req);
     let mut body = None;
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, praxis_filter::FilterAction::Continue),
         "a missing body should pass through without evaluation"
     );
 }
 
-#[test]
-fn on_response_body_empty_continues() {
+#[tokio::test]
+async fn on_response_body_empty_continues() {
     let filter = nemo_filter_response("http://nemo:8000/v1/checks");
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/chat");
     let mut ctx = guardrails_context(&req);
     let mut body = Some(bytes::Bytes::new());
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, praxis_filter::FilterAction::Continue),
         "an empty body should pass through without evaluation"
@@ -2773,7 +2773,7 @@ async fn forwarded_response<'a>(
 
     buffer_response(ctx);
     let mut body = Some(bytes::Bytes::from_static(original));
-    let action = filter.on_response_body(ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, praxis_filter::FilterAction::Continue));
     body.expect("body is forwarded")
 }
@@ -2844,7 +2844,7 @@ async fn on_response_body_stream_mode_skips_evaluation() {
     // Default mode is Stream - evaluation should be skipped even with valid body
     let mut body = Some(chat_completion_response("hello"));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, praxis_filter::FilterAction::Continue));
     assert!(
         !ctx.filter_results.contains_key("ai_guardrails"),
@@ -2866,7 +2866,7 @@ async fn on_response_body_invalid_json_replaces_body() {
         b"this is not valid json but long enough for the error replacement to fit properly here",
     ));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, praxis_filter::FilterAction::Continue));
     assert_error_body_json(&body.unwrap(), "evaluation_failed");
 }
@@ -2879,7 +2879,7 @@ async fn on_response_body_missing_choices_replaces_body() {
     ctx.response_body_mode = praxis_filter::BodyMode::StreamBuffer { max_bytes: None };
     let mut body = Some(bytes::Bytes::from_static(br#"{"id":"test"}"#));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, praxis_filter::FilterAction::Continue));
     assert_error_body_json(&body.unwrap(), "evaluation_failed");
 }
@@ -2892,7 +2892,7 @@ async fn on_response_body_empty_choices_replaces_body() {
     ctx.response_body_mode = praxis_filter::BodyMode::StreamBuffer { max_bytes: None };
     let mut body = Some(bytes::Bytes::from_static(br#"{"choices":[]}"#));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, praxis_filter::FilterAction::Continue));
     assert_error_body_json(&body.unwrap(), "evaluation_failed");
 }
@@ -2913,7 +2913,7 @@ async fn on_response_body_mixed_choices_replaces_body() {
         .unwrap(),
     ));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, praxis_filter::FilterAction::Continue));
     assert_error_body_json(&body.unwrap(), "evaluation_failed");
 }
@@ -2942,7 +2942,7 @@ async fn on_response_body_unknown_status_fails_closed() {
     ctx.response_body_mode = praxis_filter::BodyMode::StreamBuffer { max_bytes: None };
     let mut body = Some(chat_completion_response("hello"));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, praxis_filter::FilterAction::Continue));
     assert_error_body_json(&body.unwrap(), "evaluation_failed");
 }
@@ -2966,7 +2966,7 @@ async fn on_response_body_passes_through() {
     ctx.response_body_mode = praxis_filter::BodyMode::StreamBuffer { max_bytes: None };
     let mut body = Some(chat_completion_response("hello world"));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, praxis_filter::FilterAction::Continue),
         "passed verdict should continue"
@@ -2998,7 +2998,7 @@ async fn on_response_body_blocked_replaces_body() {
     buffer_response(&mut ctx);
     let mut body = Some(chat_completion_response("something toxic"));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, praxis_filter::FilterAction::Continue));
     let replaced = body.expect("body should be replaced, not cleared");
     assert_natural_json(&replaced);
@@ -3026,7 +3026,7 @@ async fn on_response_body_modified_rewrites_assistant_content() {
     buffer_response(&mut ctx);
     let mut body = Some(chat_completion_response("My SSN is 123-45-6789"));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, praxis_filter::FilterAction::Continue));
     let replaced = body.expect("body should be rewritten, not cleared");
     assert_redacted_assistant_content(&ctx, &replaced, "My SSN is [REDACTED]");
@@ -3051,20 +3051,12 @@ fn response_redact_filter() -> AiGuardrailsFilter {
 }
 
 /// Run response redaction and return the forwarded body at its natural size.
-///
-/// Async so callers can await it on a multi-thread runtime. `on_response_body`
-/// uses `block_in_place`, which requires that runtime even though this helper
-/// itself does not await.
-#[expect(
-    clippy::unused_async,
-    reason = "callers await this on a multi-thread runtime so on_response_body can block_in_place"
-)]
 async fn rewritten_response(filter: &AiGuardrailsFilter, original: bytes::Bytes) -> bytes::Bytes {
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/chat");
     let mut ctx = guardrails_context(&req);
     buffer_response(&mut ctx);
     let mut body = Some(original);
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, praxis_filter::FilterAction::Continue),
         "response redaction should continue"
@@ -3369,7 +3361,7 @@ async fn on_response_body_growth_is_forwarded() {
     let original_len = original.len();
     let mut body = Some(original);
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, praxis_filter::FilterAction::Continue),
         "an unbounded rewrite should continue"
@@ -3398,7 +3390,7 @@ async fn on_response_body_block_is_not_padded() {
     let original_len = original.len();
     let mut body = Some(original);
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, praxis_filter::FilterAction::Continue));
     let replaced = body.expect("blocked body");
     assert!(
@@ -3420,7 +3412,7 @@ async fn on_response_body_redaction_failure_is_not_padded() {
     let original_len = original.len();
     let mut body = Some(original);
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, praxis_filter::FilterAction::Continue));
     let replaced = body.expect("fail-closed body");
     assert_ne!(
@@ -3480,8 +3472,10 @@ async fn expect_output_checks(
 
 /// Capture the response hook's tracing events on the calling thread.
 /// Events emitted by other threads are outside this capture.
-fn capture_log_output(run: impl FnOnce()) -> String {
+async fn capture_log_output(run: impl Future<Output = ()>) -> String {
     use std::sync::{Arc, Mutex};
+
+    use tracing::instrument::WithSubscriber as _;
 
     struct LogBuffer(Arc<Mutex<Vec<u8>>>);
 
@@ -3501,7 +3495,7 @@ fn capture_log_output(run: impl FnOnce()) -> String {
         .with_ansi(false)
         .with_writer(move || LogBuffer(Arc::clone(&writer)))
         .finish();
-    tracing::subscriber::with_default(subscriber, run);
+    run.with_subscriber(subscriber).await;
     String::from_utf8(Arc::into_inner(bytes).unwrap().into_inner().unwrap()).unwrap()
 }
 
@@ -3524,13 +3518,14 @@ async fn screen_opaque_reasoning_answer(
     let mut ctx = operation_context(&req, protocol, operation);
     buffer_response(&mut ctx);
     let mut body = Some(bytes::Bytes::from_static(response));
-    let logs = capture_log_output(|| {
-        let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let logs = capture_log_output(async {
+        let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
         assert!(
             matches!(action, praxis_filter::FilterAction::Continue),
             "screening must return the replacement response body"
         );
-    });
+    })
+    .await;
     let body = body.unwrap();
     assert_safe_diagnostics(&body, &logs, expected_log);
     assert_nemo_messages(&server, serde_json::json!([{"role":"assistant","content":"answer"}])).await;
@@ -3626,7 +3621,7 @@ async fn reasoning_timeout_rejects_a_response_even_when_the_answer_was_masked() 
     let mut body = Some(bytes::Bytes::from_static(br#"{"role":"assistant","content":[{"type":"thinking","thinking":"thinking","signature":"s"},{"type":"text","text":"answer"}]}"#));
     assert!(
         matches!(
-            filter.on_response_body(&mut ctx, &mut body, true).unwrap(),
+            filter.on_response_body(&mut ctx, &mut body, true).await.unwrap(),
             praxis_filter::FilterAction::Continue
         ),
         "the client should receive a complete replacement error"
@@ -3656,7 +3651,7 @@ async fn reasoning_and_answer_at_the_check_limit_are_all_screened() {
     buffer_response(&mut ctx);
     assert!(
         matches!(
-            filter.on_response_body(&mut ctx, &mut body, true).unwrap(),
+            filter.on_response_body(&mut ctx, &mut body, true).await.unwrap(),
             praxis_filter::FilterAction::Continue
         ),
         "exactly 32 readable targets should be allowed"

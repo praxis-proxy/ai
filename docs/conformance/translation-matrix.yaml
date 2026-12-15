@@ -57,7 +57,7 @@ preconditions:
       when a matching filter installed a formatter. Otherwise that path emits
       RFC 9457 application/problem+json. Explicit filter and body-limit
       rejections carry their own bodies and bypass this formatting path.
-    evidence: praxis-proxy-protocol-0.8.0/src/http/pingora/handler/fail_to_proxy.rs:299-340
+    evidence: praxis-proxy-protocol-0.9.0-beta/src/http/pingora/handler/fail_to_proxy.rs:299-340
     detail:
       - "Installers: ai_operation (apis/src/operation_classifier/mod.rs:235-248, picks the
          OpenAI or Anthropic formatter from the matched protocol),
@@ -191,9 +191,15 @@ native_surfaces:
     note: >-
       A head-based registry declares 8 operations: create-message is
       inspected, count_tokens and the 6 batch operations pass through with
-      their bodies untouched. The protocol filter only injects
-      anthropic-version and preserves anthropic-beta. No conformance gate.
-    evidence: apis/src/anthropic/protocol/mod.rs:76-113; apis/src/anthropic/routes.rs:195-260; apis/src/anthropic/messages_request/mod.rs:216-239
+      their bodies untouched. The protocol filter injects anthropic-version,
+      preserves anthropic-beta, and, for a cluster that explicitly declares
+      an application_provider other than anthropic, rejects 400 the MCP
+      connector and Claude Code's server-side classifier review (safeguards or
+      a dangerous-tool-use-* beta value); the safeguards field is detected only
+      through the fact anthropic_messages_request publishes earlier in the
+      chain, so without that filter only the beta value is refused. An
+      untagged cluster forwards both. No conformance gate.
+    evidence: apis/src/anthropic/protocol/mod.rs:141-207; apis/src/anthropic/safeguards.rs:76-84; apis/src/anthropic/routes.rs:195-260; apis/src/anthropic/messages_request/mod.rs:193-219
 
 conformance_claim_caveat: >-
   The report's "15/15, 100%" counts non-beta Conversations and Responses
@@ -220,7 +226,11 @@ surfaces:
       top_logprobs, audio, modalities, functions, function_call,
       web_search_options, moderation) and three Anthropic-only fields
       (thinking, context_management, cache_control) unless
-      allow_lossy_features opts them in. Any other unrecognized top-level
+      allow_lossy_features opts them in. Claude Code's server-side
+      classifier review (a safeguards field or a dangerous-tool-use-*
+      anthropic-beta value) is rejected 400 with a message naming both and a
+      capability_rejected token, because no Chat backend returns
+      safeguard_results. Any other unrecognized top-level
       field is forwarded verbatim to the Chat backend
       (forward_unmapped_fields); a translated key wins over a forwarded one.
     cells:
@@ -407,7 +417,7 @@ surfaces:
         status: dropped
         note: See the shared oversized-body gap below.
         blocker: https://github.com/praxis-proxy/praxis/issues/1564
-        evidence: praxis-proxy-protocol-0.8.0/src/http/body_limit.rs:28-49; praxis-proxy-protocol-0.8.0/src/http/pingora/handler/request_body_filter.rs:169-213
+        evidence: praxis-proxy-protocol-0.9.0-beta/src/http/body_limit.rs:28-49; praxis-proxy-protocol-0.9.0-beta/src/http/pingora/handler/request_body_filter.rs:169-213
 
   # -------------------------------------------------------------------------
   - id: responses-to-chat-completions
@@ -564,7 +574,7 @@ surfaces:
         status: dropped
         note: See the shared oversized-body gap below.
         blocker: https://github.com/praxis-proxy/praxis/issues/1564
-        evidence: praxis-proxy-protocol-0.8.0/src/http/body_limit.rs:28-49; praxis-proxy-protocol-0.8.0/src/http/pingora/handler/request_body_filter.rs:169-213
+        evidence: praxis-proxy-protocol-0.9.0-beta/src/http/body_limit.rs:28-49; praxis-proxy-protocol-0.9.0-beta/src/http/pingora/handler/request_body_filter.rs:169-213
 
   # -------------------------------------------------------------------------
   - id: chat-completions-to-vertexai-gemini
@@ -714,14 +724,18 @@ surfaces:
       error-envelope:
         status: translated-lossy
         note: >-
-          OpenAI-shaped with param:null. Differs from the Bedrock filter's
-          envelope — see the cross-surface gap below.
-        evidence: apis/src/vertex/wire.rs:151-164
+          Rebuilt through the shared OpenAI error envelope: param is present
+          and null, type and code come from the shared HTTP-status table, and
+          the upstream message is preserved verbatim for JSON bodies;
+          absent, unparseable, or empty messages get the status-derived
+          fallback. Upstream provider codes and other error fields are
+          discarded.
+        evidence: apis/src/vertex/wire.rs:79-89; apis/src/openai/error_envelope.rs:31-83
       oversized-body:
         status: dropped
         note: See the shared oversized-body gap below.
         blocker: https://github.com/praxis-proxy/praxis/issues/1564
-        evidence: praxis-proxy-protocol-0.8.0/src/http/body_limit.rs:28-49; praxis-proxy-protocol-0.8.0/src/http/pingora/handler/request_body_filter.rs:169-213
+        evidence: praxis-proxy-protocol-0.9.0-beta/src/http/body_limit.rs:28-49; praxis-proxy-protocol-0.9.0-beta/src/http/pingora/handler/request_body_filter.rs:169-213
 
   # -------------------------------------------------------------------------
   - id: chat-completions-to-azureai
@@ -781,13 +795,19 @@ surfaces:
       unsupported-operations: {status: n-a}
       error-envelope:
         status: translated-lossy
-        note: error.type is filled from the HTTP status; Azure's innererror is stripped.
-        evidence: apis/src/azure/wire.rs:20-58
+        note: >-
+          Unconditionally rebuilt through the shared OpenAI error envelope:
+          Azure-native codes and innererror disappear by construction and the
+          upstream message is preserved verbatim for JSON bodies; non-JSON
+          or empty bodies get the status-derived fallback. Stale
+          content-type and content-encoding labels are replaced so the
+          plain-JSON rebuild decodes correctly.
+        evidence: apis/src/azure/wire.rs:21-34; apis/src/azure/to_openai/mod.rs:297-305; apis/src/openai/error_envelope.rs:31-83
       oversized-body:
         status: dropped
         note: See the shared oversized-body gap below.
         blocker: https://github.com/praxis-proxy/praxis/issues/1564
-        evidence: praxis-proxy-protocol-0.8.0/src/http/body_limit.rs:28-49; praxis-proxy-protocol-0.8.0/src/http/pingora/handler/request_body_filter.rs:169-213
+        evidence: praxis-proxy-protocol-0.9.0-beta/src/http/body_limit.rs:28-49; praxis-proxy-protocol-0.9.0-beta/src/http/pingora/handler/request_body_filter.rs:169-213
 
   # -------------------------------------------------------------------------
   - id: chat-completions-to-bedrock-converse
@@ -939,15 +959,20 @@ surfaces:
       error-envelope:
         status: translated-lossy
         note: >-
-          OpenAI-shaped but omits `param` and uses code "invalid_request".
-          Differs from the Vertex filter's envelope — see the cross-surface gap
-          below.
-        evidence: apis/src/bedrock/wire.rs:61-72; apis/src/bedrock/wire.rs:113-126
+          Rebuilt through the one shared OpenAI error envelope with param
+          present and null (issue #1752); the finite and 400 rejection paths
+          use the shared status table, and the SSE error and exception frames
+          carry their own codes inside the same member set. Streaming
+          exception frames approximate every upstream exception type as
+          server_error (a streaming throttlingException becomes server_error
+          while a finite 429 becomes rate_limit_error), which is why the
+          cell is lossy.
+        evidence: apis/src/bedrock/wire.rs:60-73; apis/src/bedrock/converse/mod.rs:523-540; apis/src/bedrock/converse/response.rs:648-677; apis/src/openai/error_envelope.rs:31-83
       oversized-body:
         status: dropped
         note: See the shared oversized-body gap below.
         blocker: https://github.com/praxis-proxy/praxis/issues/1564
-        evidence: praxis-proxy-protocol-0.8.0/src/http/body_limit.rs:28-49; praxis-proxy-protocol-0.8.0/src/http/pingora/handler/request_body_filter.rs:169-213
+        evidence: praxis-proxy-protocol-0.9.0-beta/src/http/body_limit.rs:28-49; praxis-proxy-protocol-0.9.0-beta/src/http/pingora/handler/request_body_filter.rs:169-213
 
 # ---------------------------------------------------------------------------
 # Defects that span surfaces. Rendered once, above the per-surface tables, so
@@ -974,15 +999,6 @@ cross_surface_gaps:
       limits, including pre-reads before request filters install a formatter.
       The body is no longer empty, but it still does not match the client dialect.
     blocker: https://github.com/praxis-proxy/praxis/issues/1564
-
-  - id: divergent-error-envelopes
-    affects: [chat-completions-to-vertexai-gemini, chat-completions-to-bedrock-converse, chat-completions-to-azureai]
-    summary: >-
-      Three filters emit three different OpenAI-shaped envelopes — Vertex
-      includes param:null, Bedrock omits param and uses code "invalid_request",
-      Azure rewrites whatever Azure returned. One client error handler cannot
-      cover all three.
-    blocker: https://github.com/praxis-proxy/ai/issues/2056
 
   - id: inverted-token-budget-precedence
     affects: [chat-completions-to-vertexai-gemini, chat-completions-to-bedrock-converse]
