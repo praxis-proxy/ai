@@ -19,19 +19,20 @@
 pub(crate) mod error;
 pub(crate) mod url;
 
-use std::{
-    net::SocketAddr,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::time::Duration;
+#[cfg(feature = "openai-file-resolve-filter")]
+use std::{sync::Arc, time::Instant};
 
 use bytes::Bytes;
 use http::HeaderMap;
-use praxis_core::connectivity::{UrlResolutionPolicy, prepare_url_target_with_policy};
+use praxis_core::connectivity::UrlResolutionPolicy;
+#[cfg(feature = "openai-file-resolve-filter")]
 use praxis_filter::{
-    CalloutOutcome, CalloutResponse, FilterPipeline, FilteredSubrequestExecutor, RequestExtensions, StagedUpstream,
-    StagedUpstreamFallback, SubrequestRuntime,
+    CalloutOutcome, CalloutResponse, ClusterRef, DeferredCredential, FilterPipeline, FilteredSubrequestExecutor,
+    PendingCredentials, RequestExtensions, StagedCluster, SubrequestRuntime,
 };
+#[cfg(feature = "openai-file-resolve-filter")]
+use secrecy::ExposeSecret as _;
 
 #[cfg(feature = "openai-responses")]
 pub(crate) use self::url::validate_forward_headers;
@@ -39,8 +40,9 @@ pub(crate) use self::{
     error::ApiClientError,
     url::{resource_url, validate_base_url},
 };
+#[cfg(feature = "openai-file-resolve-filter")]
+use crate::callout_identity::CalloutIdentity;
 use crate::{
-    callout_identity::CalloutIdentity,
     callout_target::AddressPolicy,
     http_hop::{connection_nominates_header, is_hop_by_hop},
     subrequest::{self, SubRequest, SubRequestClient, SubRequestError, SubResponse},
@@ -49,15 +51,25 @@ use crate::{
 /// Sub-request nesting depth for Files API callouts. These callouts run
 /// from the top-level request pipeline, never from within another
 /// sub-request, so they start a fresh depth count.
+#[cfg(feature = "openai-file-resolve-filter")]
 const OUTBOUND_CALLOUT_DEPTH: u8 = 0;
+
+/// A direct API URL or the origin-form prefix for a cluster callout.
+pub(crate) enum ApiBase {
+    /// Direct transport and its address policy.
+    Url(String, AddressPolicy),
+    /// Path prepended to requests sent through the bound cluster.
+    #[cfg(feature = "openai-file-resolve-filter")]
+    ClusterPath(String),
+}
 
 /// Configuration for constructing an [`ApiClient`].
 ///
 /// Assembled programmatically by each consuming filter from its
 /// own validated YAML config — no shared YAML schema.
 pub(crate) struct ApiClientConfig {
-    /// Base URL of the API endpoint (trailing slash stripped).
-    pub api_base_url: String,
+    /// URL for a direct target or path prefix for a cluster target.
+    pub api_base: ApiBase,
     /// Sub-request client for bounded execution.
     pub client: SubRequestClient,
     /// Per-request timeout.
@@ -66,8 +78,6 @@ pub(crate) struct ApiClientConfig {
     pub max_response_bytes: usize,
     /// Header names to forward from the original request.
     pub forward_header_names: Vec<http::HeaderName>,
-    /// Connect-time policy for the configured API target.
-    pub address_policy: AddressPolicy,
 }
 
 /// Shared HTTP client for OpenAI-compatible API callouts.
@@ -78,10 +88,10 @@ pub(crate) struct ApiClientConfig {
 ///
 /// [`SubRequestClient`]: praxis_core::subrequest::SubRequestClient
 pub(crate) struct ApiClient {
-    /// Base URL of the API endpoint (trailing slash stripped).
-    api_base_url: String,
-    /// Normalized origin to which forwarded credentials are bound.
-    target_origin: Option<String>,
+    /// URL for a direct target or path prefix for a cluster target.
+    api_base: String,
+    /// Normalized origin and policy for direct URL callouts.
+    direct_target: Option<(String, AddressPolicy)>,
     /// Sub-request client for bounded execution.
     client: SubRequestClient,
     /// Per-request timeout.
@@ -91,8 +101,6 @@ pub(crate) struct ApiClient {
     /// Header names to forward from the original downstream
     /// request.
     forward_header_names: Vec<http::HeaderName>,
-    /// Connect-time policy for the configured API target.
-    address_policy: AddressPolicy,
 }
 
 /// Map a [`SubRequestError`] to an [`ApiClientError`].
@@ -111,35 +119,41 @@ fn should_copy_forward_header(name: &http::HeaderName, request_headers: &HeaderM
 impl ApiClient {
     /// Build a new client from validated configuration.
     ///
-    /// The base URL should already be validated with
-    /// [`validate_base_url`].
+    /// Validate a URL base with [`validate_base_url`] before construction.
+    /// For Files API cluster callouts, validate the origin-form path prefix
+    /// with `validate_files_api_path` while binding the cluster.
     pub(crate) fn new(config: ApiClientConfig) -> Self {
         let ApiClientConfig {
-            api_base_url,
+            api_base,
             client,
             timeout,
             max_response_bytes,
             forward_header_names,
-            address_policy,
         } = config;
 
-        let target_origin = ::url::Url::parse(&api_base_url)
-            .ok()
-            .map(|url| url.origin().ascii_serialization());
+        let (api_base, direct_target) = match api_base {
+            ApiBase::Url(url, policy) => {
+                let origin = ::url::Url::parse(&url)
+                    .ok()
+                    .map(|url| (url.origin().ascii_serialization(), policy));
+                (url, origin)
+            },
+            #[cfg(feature = "openai-file-resolve-filter")]
+            ApiBase::ClusterPath(path) => (path, None),
+        };
         Self {
-            api_base_url: api_base_url.trim_end_matches('/').to_owned(),
-            target_origin,
+            api_base: api_base.trim_end_matches('/').to_owned(),
+            direct_target,
             client,
             timeout,
             max_response_bytes,
             forward_header_names,
-            address_policy,
         }
     }
 
-    /// Return the validated base URL.
-    pub(crate) fn api_base_url(&self) -> &str {
-        &self.api_base_url
+    /// Return the base with trailing slashes removed.
+    pub(crate) fn api_base(&self) -> &str {
+        &self.api_base
     }
 
     /// Return the configured maximum response size.
@@ -152,7 +166,7 @@ impl ApiClient {
         self.timeout
     }
 
-    /// Build a resource URL from the configured base, a path
+    /// Build a resource URL or path from the configured base, a path
     /// prefix, a resource ID, and an optional suffix.
     ///
     /// See [`resource_url`] for encoding and validation behavior.
@@ -162,7 +176,7 @@ impl ApiClient {
         resource_id: &str,
         suffix: Option<&str>,
     ) -> Result<String, ApiClientError> {
-        resource_url(&self.api_base_url, path_prefix, resource_id, suffix)
+        resource_url(&self.api_base, path_prefix, resource_id, suffix)
     }
 
     /// Shared sub-request client used for callouts.
@@ -267,13 +281,20 @@ impl ApiClient {
         body: Bytes,
         max_response_bytes: usize,
     ) -> Result<SubResponse, ApiClientError> {
+        let Some((origin, address_policy)) = &self.direct_target else {
+            return Err(ApiClientError::Transport {
+                source: SubRequestError::InvalidRequest(
+                    "cluster-path clients require a bound Files API callout".to_owned(),
+                ),
+            });
+        };
         let candidate_origin = ::url::Url::parse(url)
             .map_err(|_error| ApiClientError::Transport {
                 source: SubRequestError::InvalidRequest("malformed callout URL".to_owned()),
             })?
             .origin()
             .ascii_serialization();
-        if Some(candidate_origin) != self.target_origin {
+        if *origin != candidate_origin {
             return Err(ApiClientError::Transport {
                 source: SubRequestError::InvalidRequest(
                     "callout URL changed the configured credential origin".to_owned(),
@@ -294,7 +315,7 @@ impl ApiClient {
             .execute_url(
                 url,
                 request,
-                subrequest::address_policy_hook(self.address_policy),
+                subrequest::address_policy_hook(*address_policy),
                 UrlResolutionPolicy::OperatorCached,
                 self.timeout,
                 max_response_bytes,
@@ -306,216 +327,101 @@ impl ApiClient {
         Ok(response)
     }
 
-    /// Build an [`OutboundExecution`] that routes callouts through
-    /// `pipeline` using this client's shared sub-request transport,
-    /// per-request timeout, and the originating downstream attributes.
-    pub(crate) fn outbound_execution(
-        &self,
-        pipeline: Arc<FilterPipeline>,
-        runtime: SubrequestRuntime,
-    ) -> OutboundExecution {
-        OutboundExecution {
-            pipeline,
-            client: self.client.clone(),
-            step_timeout: self.timeout,
-            runtime,
-            callout_identity: None,
-            credential_authority: None,
-        }
-    }
-
-    /// Send a GET request through the bound outbound filter chain and
-    /// return a bounded, header-sanitized HTTP response.
-    ///
-    /// Unlike [`get`](Self::get), the request traverses the
-    /// [`FilteredSubrequestExecutor`], so the outbound chain observes and
-    /// can mutate the callout before it is dialed. SSRF protection for the
-    /// configured target derives from the bound pipeline's
-    /// `allow_private_upstreams`, enforced both when the target is pinned
-    /// (`prepare_url_target`) and at connect time (`build_peer`).
+    /// Send a bounded GET to the pinned cluster through the outbound chain.
+    #[cfg(feature = "openai-file-resolve-filter")]
+    #[expect(clippy::large_stack_frames, reason = "executor future is boxed at the call boundary")]
     pub(crate) async fn get_via_chain(
         &self,
-        url: &str,
+        path: &str,
         request_headers: &HeaderMap,
         max_response_bytes: usize,
         outbound: &OutboundExecution,
     ) -> Result<SubResponse, ApiClientError> {
-        let headers = self.build_header_map(request_headers);
-        // Box the transport future so it is heap-allocated rather than inlined
-        // into this future and every ancestor resolve future (large_futures).
-        Box::pin(self.execute_via_chain(
-            url,
-            http::Method::GET,
-            headers,
-            Bytes::new(),
-            max_response_bytes,
-            outbound,
-        ))
-        .await
-    }
-
-    /// Pin the target, stage it, and run the request through the bound
-    /// outbound chain, returning the buffered response.
-    #[expect(
-        clippy::too_many_arguments,
-        clippy::too_many_lines,
-        clippy::large_stack_frames,
-        reason = "callout assembly holds the staged target, sub-request, and extensions; transport futures are already boxed"
-    )]
-    async fn execute_via_chain(
-        &self,
-        url: &str,
-        method: http::Method,
-        headers: HeaderMap,
-        body: Bytes,
-        max_response_bytes: usize,
-        outbound: &OutboundExecution,
-    ) -> Result<SubResponse, ApiClientError> {
-        let parsed = ::url::Url::parse(url).map_err(|_error| ApiClientError::Transport {
-            source: SubRequestError::InvalidRequest("malformed callout URL".to_owned()),
-        })?;
-        if Some(parsed.origin().ascii_serialization()) != self.target_origin {
-            return Err(ApiClientError::Transport {
-                source: SubRequestError::InvalidRequest(
-                    "callout URL changed the configured credential origin".to_owned(),
-                ),
-            });
-        }
-
-        // One clock bounds both target preparation and the sub-request. A
-        // configured Files API callout staged inside an IRR cannot receive a
-        // fresh timeout beyond the router's remaining absolute deadline.
         let started = Instant::now();
-        let deadline = outbound.callout_identity.as_ref().map_or_else(
-            || started.checked_add(self.timeout).unwrap_or(started),
-            |identity| identity.deadline(started, self.timeout),
-        );
+        let deadline = outbound.identity.deadline(started, self.timeout);
         let step_timeout = deadline.saturating_duration_since(started);
-
-        // Pin the resolved target before dialing: the validation hook runs
-        // once on the complete address set, rejecting private or reserved
-        // addresses unless the bound pipeline opted into private upstreams. The
-        // credential-origin guard above proves `url` matches the operator-
-        // configured target origin, so it resolves through the shared DNS cache.
-        let address_policy = AddressPolicy::from_allow_private(outbound.pipeline.allow_private_upstreams());
-        let target = Box::pin(prepare_url_target_with_policy(
-            url,
-            deadline,
-            |addresses: &[SocketAddr]| {
-                if addresses.iter().any(|addr| address_policy.blocks(&addr.ip())) {
-                    return Err::<(), Box<dyn std::error::Error + Send + Sync>>(
-                        "callout target resolves to an address blocked by outbound policy".into(),
-                    );
-                }
-                Ok(())
-            },
-            UrlResolutionPolicy::OperatorCached,
-        ))
-        .await
-        .map_err(|error| ApiClientError::Transport {
-            source: SubRequestError::Connect(error.to_string()),
+        let uri = path.parse::<http::Uri>().map_err(|_error| ApiClientError::Transport {
+            source: SubRequestError::InvalidRequest("malformed Files API path".to_owned()),
         })?;
-
-        let staged_upstream =
-            StagedUpstream::from_prepared_target(&target).map_err(|error| ApiClientError::Transport {
-                source: SubRequestError::Connect(error.to_string()),
-            })?;
-        let staged_fallback = StagedUpstreamFallback::from_prepared_target(&target);
-
-        // The executor sets Host from the staged authority and forwards the
-        // request URI verbatim, so send an origin-form path+query target.
-        let origin_form = match parsed.query() {
-            Some(query) => format!("{}?{query}", parsed.path()),
-            None => parsed.path().to_owned(),
-        };
-        let uri = origin_form
-            .parse::<http::Uri>()
-            .map_err(|_error| ApiClientError::Transport {
-                source: SubRequestError::InvalidRequest("malformed callout URL path".to_owned()),
-            })?;
-
         let request = SubRequest {
-            method,
+            method: http::Method::GET,
             uri,
-            headers,
-            body,
+            headers: self.build_header_map(request_headers),
+            body: Bytes::new(),
         };
-        let mut extensions = RequestExtensions::default();
-        extensions.insert(staged_upstream);
-        extensions.insert(staged_fallback);
-        if let Some(identity) = outbound.callout_identity.as_ref() {
-            let authority = outbound
-                .credential_authority
-                .as_deref()
-                .ok_or_else(|| ApiClientError::Transport {
-                    source: SubRequestError::InvalidRequest("missing configured credential authority".to_owned()),
-                })?;
-            identity
-                .stage_header_credential_into(&mut extensions, authority, http::header::AUTHORIZATION)
-                .map_err(|_error| ApiClientError::Transport {
-                    source: SubRequestError::InvalidRequest("Files API credential staging failed".to_owned()),
-                })?;
-        }
-
         let executor = FilteredSubrequestExecutor::for_callout(
-            outbound.client.clone(),
+            self.client.clone(),
             outbound.runtime.clone(),
             OUTBOUND_CALLOUT_DEPTH,
             max_response_bytes,
-            outbound.step_timeout.min(step_timeout),
+            step_timeout,
         );
 
-        let mut response = match Box::pin(executor.run_classified(&outbound.pipeline, &request, extensions, deadline))
+        let outcome = Box::pin(executor.run_classified(&outbound.pipeline, &request, outbound.extensions()?, deadline))
             .await
             .map_err(|error| ApiClientError::Transport {
                 source: SubRequestError::Io(error.to_string()),
-            })? {
-            CalloutOutcome::Response(CalloutResponse::Buffered(response)) => response,
-            CalloutOutcome::Response(CalloutResponse::Streaming { .. }) => {
-                return Err(ApiClientError::Transport {
-                    source: SubRequestError::InvalidRequest(
-                        "outbound chain returned a streaming response for a buffered file callout".to_owned(),
-                    ),
-                });
-            },
-            CalloutOutcome::ResponseTooLarge { limit, .. } => {
-                return Err(ApiClientError::ResponseTooLarge { limit });
-            },
-            _ => {
-                return Err(ApiClientError::Transport {
-                    source: SubRequestError::Io("outbound chain returned an unsupported classified outcome".to_owned()),
-                });
-            },
-        };
-        sanitize_response_headers(&mut response.headers);
-        Ok(response)
+            })?;
+        buffered_file_response(outcome)
     }
 }
 
-/// Prebuilt context for routing configured API callouts through a bound
-/// outbound filter chain via the [`FilteredSubrequestExecutor`].
+/// Files API callout scope shared by metadata and content requests.
+#[cfg(feature = "openai-file-resolve-filter")]
 pub(crate) struct OutboundExecution {
-    /// Bound outbound filter pipeline applied to each callout.
-    pipeline: Arc<FilterPipeline>,
-    /// Shared sub-request transport client.
-    client: SubRequestClient,
-    /// Per-sub-request step timeout.
-    step_timeout: Duration,
-    /// Downstream attributes forwarded into each sub-request.
-    runtime: SubrequestRuntime,
-    /// Trusted caller context projected into each child callout.
-    callout_identity: Option<CalloutIdentity>,
-    /// Exact authority for an optional caller-scoped Authorization credential.
-    credential_authority: Option<String>,
+    /// Filters to run around the transport exchange.
+    pub(crate) pipeline: Arc<FilterPipeline>,
+    /// Configured destination shared by both Files API operations.
+    pub(crate) cluster: ClusterRef,
+    /// Downstream transport attributes inherited by the callout.
+    pub(crate) runtime: SubrequestRuntime,
+    /// Trusted caller attribution, credential, and enclosing deadline.
+    pub(crate) identity: CalloutIdentity,
 }
 
+#[cfg(feature = "openai-file-resolve-filter")]
 impl OutboundExecution {
-    /// Attach the trusted caller context used by configured Files API callouts.
-    pub(crate) fn with_callout_identity(mut self, identity: CalloutIdentity, credential_authority: String) -> Self {
-        self.callout_identity = Some(identity);
-        self.credential_authority = Some(credential_authority);
-        self
+    /// Stage the destination and project caller context into a fresh exchange.
+    fn extensions(&self) -> Result<RequestExtensions, ApiClientError> {
+        let mut extensions = RequestExtensions::default();
+        extensions.insert(StagedCluster::new(&self.cluster));
+        self.identity.project_context_into(&mut extensions);
+        if let Some(secret) = self.identity.user_credential() {
+            let credential =
+                DeferredCredential::for_cluster(&self.cluster, http::header::AUTHORIZATION, secret.expose_secret())
+                    .map_err(|_error| ApiClientError::Transport {
+                        source: SubRequestError::InvalidRequest("Files API credential staging failed".to_owned()),
+                    })?;
+            let mut pending = PendingCredentials::new();
+            pending.push(credential);
+            extensions.insert(pending);
+        }
+
+        Ok(extensions)
     }
+}
+
+/// Map the classified response without losing the executor's body limit.
+#[cfg(feature = "openai-file-resolve-filter")]
+fn buffered_file_response(outcome: CalloutOutcome) -> Result<SubResponse, ApiClientError> {
+    let mut response = match outcome {
+        CalloutOutcome::Response(CalloutResponse::Buffered(response)) => response,
+        CalloutOutcome::Response(CalloutResponse::Streaming { .. }) => {
+            return Err(ApiClientError::Transport {
+                source: SubRequestError::InvalidRequest(
+                    "outbound chain returned a streaming response for a buffered file callout".to_owned(),
+                ),
+            });
+        },
+        CalloutOutcome::ResponseTooLarge { limit, .. } => return Err(ApiClientError::ResponseTooLarge { limit }),
+        _ => {
+            return Err(ApiClientError::Transport {
+                source: SubRequestError::Io("outbound chain returned an unsupported classified outcome".to_owned()),
+            });
+        },
+    };
+    sanitize_response_headers(&mut response.headers);
+    Ok(response)
 }
 
 /// Retain the safe response metadata required by callout consumers.
@@ -544,16 +450,15 @@ fn sanitize_response_headers(headers: &mut HeaderMap) {
     clippy::panic,
     reason = "tests"
 )]
-mod tests {
+pub(crate) mod tests {
     use std::{
         io::{Read as _, Write as _},
         net::{SocketAddr, TcpListener, TcpStream},
         thread::JoinHandle,
     };
 
-    use http::HeaderValue;
-
     use super::*;
+    #[cfg(feature = "openai-file-resolve-filter")]
     use crate::{
         callout_identity::stage_callout_identity,
         test_utils::{make_filter_context, make_request},
@@ -610,36 +515,58 @@ mod tests {
 
     fn test_client(base_url: &str) -> ApiClient {
         ApiClient::new(ApiClientConfig {
-            api_base_url: base_url.to_owned(),
+            api_base: ApiBase::Url(base_url.to_owned(), AddressPolicy::AllowPrivate),
             client: subrequest::isolated_client(4),
             timeout: Duration::from_millis(1_000),
             max_response_bytes: 1_048_576,
             forward_header_names: Vec::new(),
-            address_policy: AddressPolicy::AllowPrivate,
         })
     }
 
-    fn private_outbound(client: &ApiClient) -> OutboundExecution {
-        let registry = praxis_filter::FilterRegistry::with_builtins();
-        let mut entries = [];
-        let mut pipeline = FilterPipeline::build(&mut entries, &registry).unwrap();
-        pipeline.set_allow_private_upstreams(true);
-        client.outbound_execution(
-            Arc::new(pipeline),
-            SubrequestRuntime::new(None, false, None, Instant::now()),
+    #[cfg(feature = "openai-file-resolve-filter")]
+    pub(crate) fn private_outbound(address: SocketAddr, identity: CalloutIdentity) -> OutboundExecution {
+        let mut registry = praxis_filter::FilterRegistry::with_builtins();
+        let target = Arc::new(std::sync::Mutex::new(None));
+        let capture = Arc::clone(&target);
+        let cluster: praxis_core::config::Cluster =
+            serde_yaml::from_str(&format!("name: files-api\nendpoints: ['{address}']")).unwrap();
+        registry
+            .register_chain_binding(
+                "capture_cluster",
+                Arc::new(move |_, binding| {
+                    *capture.lock().unwrap() = Some(binding.cluster("files-api")?);
+                    praxis_filter::builtins::TraceContextFilter::from_config(&serde_yaml::Value::Null)
+                }),
+            )
+            .unwrap();
+        let mut entries = serde_yaml::from_str::<Vec<_>>("- filter: capture_cluster").unwrap();
+        FilterPipeline::build_with_chains(
+            &mut entries,
+            &registry,
+            &std::collections::HashMap::new(),
+            &praxis_core::config::InsecureOptions::default(),
+            &[cluster],
         )
+        .unwrap();
+        let cluster = target.lock().unwrap().take().unwrap();
+        OutboundExecution {
+            pipeline: Arc::new(FilterPipeline::build(&mut [], &registry).unwrap()),
+            cluster,
+            runtime: SubrequestRuntime::new(None, false, None, Instant::now()),
+            identity,
+        }
     }
 
     #[test]
     fn new_strips_trailing_slash() {
         let client = test_client("http://ogx:8321/");
-        assert_eq!(client.api_base_url(), "http://ogx:8321");
+        assert_eq!(client.api_base(), "http://ogx:8321");
     }
 
     #[test]
     fn forward_headers_copies_configured_headers() {
         let client = ApiClient::new(ApiClientConfig {
-            api_base_url: "http://ogx:8321".to_owned(),
+            api_base: ApiBase::Url("http://ogx:8321".to_owned(), AddressPolicy::AllowPrivate),
             client: subrequest::isolated_client(4),
             timeout: Duration::from_millis(1_000),
             max_response_bytes: 1_048_576,
@@ -647,7 +574,6 @@ mod tests {
                 http::header::AUTHORIZATION,
                 http::HeaderName::from_static("x-tenant-id"),
             ],
-            address_policy: AddressPolicy::AllowPrivate,
         });
 
         let mut request_headers = HeaderMap::new();
@@ -673,7 +599,7 @@ mod tests {
     #[test]
     fn forward_headers_skips_connection_nominated_fields() {
         let client = ApiClient::new(ApiClientConfig {
-            api_base_url: "http://ogx:8321".to_owned(),
+            api_base: ApiBase::Url("http://ogx:8321".to_owned(), AddressPolicy::AllowPrivate),
             client: subrequest::isolated_client(4),
             timeout: Duration::from_millis(1_000),
             max_response_bytes: 1_048_576,
@@ -681,7 +607,6 @@ mod tests {
                 http::HeaderName::from_static("x-smuggle"),
                 http::HeaderName::from_static("x-tenant-id"),
             ],
-            address_policy: AddressPolicy::AllowPrivate,
         });
 
         let mut request_headers = HeaderMap::new();
@@ -858,20 +783,16 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "openai-file-resolve-filter")]
     #[tokio::test]
     async fn outbound_chain_preserves_response_too_large_classification() {
         let (listener, address) = bind_test_server();
         let request = capture_request(listener, "0123456789abcdef");
         let client = test_client(&format!("http://{address}"));
-        let outbound = private_outbound(&client);
+        let outbound = private_outbound(address, CalloutIdentity::for_test(None, None));
 
         let err = client
-            .get_via_chain(
-                &format!("http://{address}/v1/files/test/content"),
-                &HeaderMap::new(),
-                8,
-                &outbound,
-            )
+            .get_via_chain("/v1/files/test/content", &HeaderMap::new(), 8, &outbound)
             .await
             .expect_err("the classified executor must surface an oversized response");
         let _request = request.join().unwrap();
@@ -882,51 +803,18 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn outbound_chain_rejects_metadata_with_private_upstreams_enabled() {
-        let client = test_client("http://169.254.169.254");
-        let outbound = private_outbound(&client);
-
-        let error = client
-            .get_via_chain(
-                "http://169.254.169.254/latest/meta-data/",
-                &HeaderMap::new(),
-                1024,
-                &outbound,
-            )
-            .await
-            .expect_err("metadata must be rejected before dialing");
-
-        assert!(
-            matches!(
-                error,
-                ApiClientError::Transport {
-                    source: SubRequestError::Connect(_),
-                }
-            ),
-            "metadata rejection should surface as a connect-policy error"
-        );
-    }
-
+    #[cfg(feature = "openai-file-resolve-filter")]
     #[tokio::test]
     async fn outbound_file_call_is_capped_by_parent_deadline() {
         let (listener, address) = bind_test_server();
         slow_body_server(listener);
         let client = test_client(&format!("http://{address}"));
         let parent_deadline = Instant::now() + Duration::from_millis(50);
-        let outbound = private_outbound(&client).with_callout_identity(
-            CalloutIdentity::for_test_with_deadline(parent_deadline),
-            address.to_string(),
-        );
+        let outbound = private_outbound(address, CalloutIdentity::for_test_with_deadline(parent_deadline));
         let started = Instant::now();
 
         let response = client
-            .get_via_chain(
-                &format!("http://{address}/v1/files/slow/content"),
-                &HeaderMap::new(),
-                1024,
-                &outbound,
-            )
+            .get_via_chain("/v1/files/slow/content", &HeaderMap::new(), 1024, &outbound)
             .await
             .expect("the executor represents its local timeout as a buffered response");
 
@@ -940,6 +828,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "openai-file-resolve-filter")]
     #[tokio::test]
     #[expect(
         clippy::too_many_lines,
@@ -954,10 +843,10 @@ mod tests {
         let mut parent_request = make_request(http::Method::POST, "/v1/responses");
         parent_request
             .headers
-            .insert("x-request-id", HeaderValue::from_static("request-parent"));
+            .insert("x-request-id", http::HeaderValue::from_static("request-parent"));
         parent_request.headers.insert(
             "traceparent",
-            HeaderValue::from_static("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"),
+            http::HeaderValue::from_static("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"),
         );
         let mut parent_context = make_filter_context(&parent_request);
         let trace_filter = praxis_filter::builtins::TraceContextFilter::from_config(
@@ -970,23 +859,23 @@ mod tests {
             .expect("trace context established");
 
         let first_client = test_client(&format!("http://{first_address}"));
-        let first_outbound = private_outbound(&first_client).with_callout_identity(
+        let first_outbound = private_outbound(
+            first_address,
             stage_callout_identity(&parent_context, None).expect("first identity"),
-            first_address.to_string(),
         );
         let second_client = test_client(&format!("http://{second_address}"));
-        let second_outbound = private_outbound(&second_client).with_callout_identity(
+        let second_outbound = private_outbound(
+            second_address,
             stage_callout_identity(&parent_context, None).expect("second identity"),
-            second_address.to_string(),
         );
 
-        let first_url = format!("http://{first_address}/v1/files/first/content");
-        let second_url = format!("http://{second_address}/v1/files/second/content");
+        let first_url = "/v1/files/first/content";
+        let second_url = "/v1/files/second/content";
         let first_headers = HeaderMap::new();
         let second_headers = HeaderMap::new();
         let (first_result, second_result) = tokio::join!(
-            first_client.get_via_chain(&first_url, &first_headers, 1024, &first_outbound,),
-            second_client.get_via_chain(&second_url, &second_headers, 1024, &second_outbound,),
+            first_client.get_via_chain(first_url, &first_headers, 1024, &first_outbound,),
+            second_client.get_via_chain(second_url, &second_headers, 1024, &second_outbound,),
         );
         first_result.expect("first file callout");
         second_result.expect("second file callout");
@@ -1009,6 +898,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "openai-file-resolve-filter")]
     fn captured_header<'a>(request: &'a str, name: &str) -> Option<&'a str> {
         request.lines().find_map(|line| {
             let (candidate, value) = line.split_once(':')?;
@@ -1016,6 +906,7 @@ mod tests {
         })
     }
 
+    #[cfg(feature = "openai-file-resolve-filter")]
     fn traceparent_ids(traceparent: &str) -> (&str, &str) {
         let mut fields = traceparent.split('-');
         assert_eq!(fields.next(), Some("00"), "expected W3C version 00");
@@ -1128,12 +1019,11 @@ mod tests {
         let captured = capture_request(listener, r#"{"ok":true}"#);
 
         let client = ApiClient::new(ApiClientConfig {
-            api_base_url: format!("http://{address}"),
+            api_base: ApiBase::Url(format!("http://{address}"), AddressPolicy::AllowPrivate),
             client: subrequest::isolated_client(4),
             timeout: Duration::from_millis(1_000),
             max_response_bytes: 1_048_576,
             forward_header_names: vec![http::header::CONTENT_TYPE],
-            address_policy: AddressPolicy::AllowPrivate,
         });
 
         let mut headers = HeaderMap::new();
@@ -1383,12 +1273,11 @@ mod tests {
         slow_body_server(listener);
 
         let client = ApiClient::new(ApiClientConfig {
-            api_base_url: format!("http://{addr}"),
+            api_base: ApiBase::Url(format!("http://{addr}"), AddressPolicy::AllowPrivate),
             client: subrequest::isolated_client(4),
             timeout: Duration::from_millis(50),
             max_response_bytes: 1_048_576,
             forward_header_names: Vec::new(),
-            address_policy: AddressPolicy::AllowPrivate,
         });
 
         let err = client

@@ -10,6 +10,9 @@
 
 ### Fixed
 
+- Use resolved file metadata when an OpenAI Responses function-result filename
+  is null, so text files are extracted just as when the filename is omitted.
+  Preserve prompt-cache breakpoints when extracted files become text (#2167).
 - Preserve explicit prompt-cache breakpoints on function-result text when
   translating OpenAI Responses requests to Chat Completions, without redundant
   copies of large tool-result payloads (#2180).

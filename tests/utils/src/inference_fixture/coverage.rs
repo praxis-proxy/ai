@@ -1357,6 +1357,7 @@ mod tests {
                 vec!["openai_chat_completions_to_anthropic_messages"],
                 vec!["messages_to_chat_completions"],
                 vec!["openai_responses_to_chat_completions"],
+                vec!["responses_native_passthrough"],
             ]
         );
         assert_eq!(
@@ -1490,11 +1491,12 @@ mod tests {
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
             ]
         );
-        assert_eq!(report.features_total, 124, "manifest feature inventory count");
-        assert_eq!(report.scenarios_total, 93, "manifest scenario inventory count");
-        assert_eq!(report.recordings_total, 98, "manifest recording inventory count");
+        assert_eq!(report.features_total, 125, "manifest feature inventory count");
+        assert_eq!(report.scenarios_total, 94, "manifest scenario inventory count");
+        assert_eq!(report.recordings_total, 99, "manifest recording inventory count");
         assert_eq!(
             scenarios.keys().collect::<Vec<_>>(),
             vec![
@@ -1583,6 +1585,7 @@ mod tests {
                 "responses/native-continuation-stream",
                 "responses/native-tool-call",
                 "responses/object-document-input",
+                "responses/resolved-function-file-input",
                 "responses/responses-to-chat-completions-reasoning-agentic",
                 "routing/respect-client",
                 "vertex/anthropic-wire-translation",
@@ -1593,7 +1596,7 @@ mod tests {
                 "vertex/thought-usage",
             ]
         );
-        assert_eq!(manifest.features.len(), 124, "manifest must declare every feature");
+        assert_eq!(manifest.features.len(), 125, "manifest must declare every feature");
         assert_eq!(manifest.version, 1);
         assert_eq!(
             manifest
@@ -2152,6 +2155,10 @@ mod tests {
                         "responses/chat-web-search-interrupted-stream".to_owned()
                     ]
                 ),
+                (
+                    &"responses.request.resolved_function_file_input".to_owned(),
+                    &vec!["responses/resolved-function-file-input".to_owned()]
+                ),
             ]
         );
         // Every feature is synthetic-only unless it is listed here by id, so
@@ -2269,6 +2276,9 @@ mod tests {
                 ),
                 "messages.mcp.streaming_model_tool_round" => Some(
                     "Wire replay covers the resolved model tool and its streamed arguments. The connector example reuses both sides of the fixture with a local MCP server to verify dispatch, result blocks, and continuation.",
+                ),
+                "responses.request.resolved_function_file_input" => Some(
+                    "Replay covers extraction after file resolution. Metadata filename fallback is covered by tests/integration/tests/suite/examples/openai_doc_extract.rs and tests/integration/sdk/openai/test_openai_responses_vllm.py with local Files API servers; independent file callouts are outside the one-exchange replay model.",
                 ),
                 _ => None,
             };

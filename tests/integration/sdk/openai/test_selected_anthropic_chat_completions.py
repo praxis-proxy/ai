@@ -598,7 +598,9 @@ def test_provider_error_preserves_status(client: OpenAI, status: int) -> None:
         client.chat.completions.create(model=MODEL, messages=[{"role": "user", "content": "hi"}], max_tokens=16)
     assert caught.value.status_code == status, "provider HTTP status must survive translation"
     body = caught.value.response.json()
-    assert body["error"]["code"] == status, "OpenAI error code must retain provider status"
+    assert body["error"]["code"] == ("rate_limit_exceeded" if status == 429 else "internal_error"), \
+        "OpenAI error code must be the shared table's string code"
+    assert body["error"]["param"] is None, "the shared envelope carries a null param"
     assert body["error"]["type"] == ("rate_limit_error" if status == 429 else "server_error"), "OpenAI error type must match provider status"
 
 
@@ -640,7 +642,8 @@ def test_sampling_rejection_comes_from_upstream(client: OpenAI, api_version, str
         )
     assert exc.value.status_code == 400
     assert exc.value.response.json()["error"] == {
-        "code": 400, "type": "invalid_request_error", "message": "fixture backend rejected sampling",
+        "code": "invalid_request", "type": "invalid_request_error",
+        "message": "fixture backend rejected sampling", "param": None,
     }
     assert len(STATE.requests) == 1, "sampling must reach the backend before rejection"
     _, headers, body = STATE.requests[0]
