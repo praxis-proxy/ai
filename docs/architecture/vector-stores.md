@@ -1,0 +1,404 @@
+# OpenAI Vector Stores service design
+
+This proposal covers the twelve store, search, and attached-file operations. One
+`VectorStoreService` serves the HTTP handlers. A SQL catalog owns membership, job claims,
+and publication. An ingestion worker writes parsed text and indexed chunks under one
+generation. The catalog makes both available in a single commit. File batch endpoints
+are outside this design. [API reference](https://developers.openai.com/api/reference/resources/vector_stores/index.md) · [Route registry](../../apis/src/openai/vector_stores/routes/mod.rs#L118)
+
+## Handler-facing types
+
+The sketches use Rust-like pseudocode. I/O methods are async and shared traits are
+`Send + Sync`. `Stream<T, E>` means an owned, backpressured `BoxStream<'static, Result<T, E>>`.
+Timestamps are Unix seconds. Every service call takes a trusted `&StateOwner`. The
+catalog scopes access by tenant and records the creating owner for audit. Files already
+exposes its public IDs as strings. [Files types](../../apis/src/openai/files/model.rs#L11) · [Tenant scoping](../../store/src/files/catalog.rs#L15)
+
+```text
+opaque VectorStoreId
+type FileId = String
+struct AttachmentKey { store_id: VectorStoreId, file_id: FileId }
+
+type Metadata = Map<String, String>
+type Attributes = Map<String, AttributeValue>
+enum AttributeValue { Text(String), Number(JsonNumber), Boolean(bool) }
+enum Change<T> { Unchanged, Clear, Set(T) }
+
+struct ExpirationPolicy { days: IntegerIn<1, 365> }
+struct ChunkSizes { max_tokens: IntegerIn<100, 4096>, overlap_tokens: UInt }
+enum RequestedChunking { Auto, Static(ChunkSizes) }
+enum ReportedChunking { Static(ChunkSizes), Other }
+
+struct CreateStore {
+    name: Option<String>
+    description: Option<String>
+    metadata: Option<Metadata>
+    expiration: Option<ExpirationPolicy>
+    file_ids: List<FileId>
+    chunking: RequestedChunking
+}
+struct UpdateStore {
+    name: Change<String>
+    metadata: Change<Metadata>
+    expiration: Change<ExpirationPolicy>
+}
+struct AttachFile {
+    file_id: FileId
+    attributes: Option<Attributes>
+    chunking: RequestedChunking
+}
+
+enum StoreStatus { InProgress, Completed, Expired }
+enum FileStatus { InProgress, Completed, Failed, Cancelled }
+struct FileCounts { in_progress: UInt, completed: UInt, failed: UInt, cancelled: UInt, total: UInt }
+
+struct StoreInfo {
+    id: VectorStoreId
+    name: String
+    description: Option<String>
+    metadata: Option<Metadata>
+    expiration: Option<ExpirationPolicy>
+    created_at: Timestamp
+    last_active_at: Option<Timestamp>
+    expires_at: Option<Timestamp>
+    status: StoreStatus
+    file_counts: FileCounts
+    usage_bytes: UInt64
+}
+enum AttachmentState {
+    InProgress
+    Completed { usage_bytes: UInt64 }
+    Failed { last_error: IngestionFailure }
+    Cancelled
+}
+struct AttachmentInfo {
+    key: AttachmentKey
+    created_at: Timestamp
+    attributes: Option<Attributes>
+    chunking: Option<ReportedChunking>
+    state: AttachmentState
+}
+
+struct ListOptions<Id> {
+    before: Option<Id>
+    after: Option<Id>
+    order: Ascending | Descending
+    limit: IntegerIn<1, 100>
+}
+struct ListFiles { page: ListOptions<FileId>, status: Option<FileStatus> }
+struct ListPage<T> { items: List<T>, has_more: Bool }
+```
+
+| Field | Request and response mapping |
+| --- | --- |
+| Store name and description | An omitted create name and a cleared update name resolve to `""` under this proposal. Every store response has a string name and `object: "vector_store"`. Preserve a supplied description and emit it when present, as the reference examples do. Create accepts description. Update accepts name, metadata, and expiration. [Create store](https://developers.openai.com/api/reference/resources/vector_stores/methods/create.md) · [Modify store](https://developers.openai.com/api/reference/resources/vector_stores/methods/update.md) |
+| Metadata and attributes | Validate up to 16 keys, 64 characters per key, and 512 characters per string value. Metadata values are strings. Attributes also accept JSON numbers and booleans. On store update, omission preserves a field and explicit `null` clears it. On attachment update, the decoder requires the `attributes` key. `{}` is invalid, `{"attributes":null}` clears the map, and an object replaces the entire map, including an empty object. Replacement is the proposed local policy. [Update file attributes](https://developers.openai.com/api/reference/resources/vector_stores/subresources/files/methods/update.md) |
+| Expiration | Decode and emit `expires_after` as `{anchor: "last_active_at", days}`. Omit an absent policy from the store response. Emit `metadata` and `last_active_at` even when null. |
+| Chunking | Default to `Auto`. Its current effective `max_chunk_size_tokens` and `chunk_overlap_tokens` are 800 and 400. For explicit static chunking require both sizes and enforce `overlap_tokens <= floor(max_tokens / 2)`. On store creation the strategy applies only to initial files. Each new attachment reports its resolved static sizes. The read model also represents an omitted strategy or the legacy `{"type":"other"}`. |
+| Attachment state | Emit `id = key.file_id`, `vector_store_id = key.store_id`, and `object = "vector_store.file"`. Every state emits `status`, `usage_bytes`, and `last_error`. Completed reports published usage. The other states report zero. Failed supplies its error. The other states emit `last_error: null`. |
+| Lists | Default to 20 items in descending order. Resolve cursors within the tenant and, for files, the requested store. Map the file-list query parameter `filter` to `ListFiles.status`. Order by `(created_at, id)`. A `before` request returns the adjacent preceding page in the requested order. Emit `object: "list"`, `data`, and `has_more`. Derive `first_id` and `last_id` from the items, using empty strings for an empty page as Files does. [File list contract](https://developers.openai.com/api/reference/resources/vector_stores/subresources/files/methods/list.md) · [Files list mapping](../../apis/src/openai/files/contracts.rs#L375) |
+
+## Service and response pages
+
+```text
+type ServiceResult<T> = Result<T, ServiceError>
+struct TextPart { text: String }
+struct ContentPage { parts: Stream<TextPart, ServiceError> }
+struct SearchPage { queries_used: NonEmptyList<String>, matches: List<SearchMatch> }
+
+trait VectorStoreService {
+    create(owner: &StateOwner, request: CreateStore) -> ServiceResult<StoreInfo>
+    get(owner: &StateOwner, id: &VectorStoreId) -> ServiceResult<StoreInfo>
+    list(owner: &StateOwner, options: ListOptions<VectorStoreId>) -> ServiceResult<ListPage<StoreInfo>>
+    update(owner: &StateOwner, id: &VectorStoreId, changes: UpdateStore) -> ServiceResult<StoreInfo>
+    delete(owner: &StateOwner, id: &VectorStoreId) -> ServiceResult<()>
+
+    attach(owner: &StateOwner, store: &VectorStoreId, request: AttachFile) -> ServiceResult<AttachmentInfo>
+    get_file(owner: &StateOwner, key: &AttachmentKey) -> ServiceResult<AttachmentInfo>
+    list_files(owner: &StateOwner, store: &VectorStoreId, options: ListFiles) -> ServiceResult<ListPage<AttachmentInfo>>
+    replace_attributes(owner: &StateOwner, key: &AttachmentKey, value: Option<Attributes>) -> ServiceResult<AttachmentInfo>
+    detach(owner: &StateOwner, key: &AttachmentKey) -> ServiceResult<()>
+    content(owner: &StateOwner, key: &AttachmentKey) -> ServiceResult<ContentPage>
+
+    search(owner: &StateOwner, store: &VectorStoreId, request: SearchRequest) -> ServiceResult<SearchPage>
+}
+```
+
+Delete and detach return after the catalog commits the visibility change. The handler
+uses the path ID and emits `deleted: true` with `vector_store.deleted` or
+`vector_store.file.deleted`. Detaching preserves the source file and its other memberships.
+[Deletion schemas](../conformance/specs/openai-openapi.yaml#L51254) · [Detach file](https://developers.openai.com/api/reference/resources/vector_stores/subresources/files/methods/delete.md)
+
+Content and search each produce one JSON page. Both endpoints expose page fields and
+neither declares a continuation input. Content streams all ordered parts into the JSON
+`data` array. Search returns up to the requested number of matches. The handler writes
+the following envelopes, including an empty `data` array when appropriate.
+[Parsed content](https://developers.openai.com/api/reference/resources/vector_stores/subresources/files/methods/content.md) · [Search](https://developers.openai.com/api/reference/resources/vector_stores/methods/search.md)
+
+```text
+ContentPage -> { object: "vector_store.file_content.page",
+                 data: [{ type: "text", text }, ...], has_more: false, next_page: null }
+SearchPage  -> { object: "vector_store.search_results.page", search_query: queries_used,
+                 data: [{ file_id, filename, attributes, score, content: [{ type: "text", text }, ...] }, ...],
+                 has_more: false, next_page: null }
+```
+
+## SQL catalog and visibility
+
+The `store` crate owns the catalog trait, its records, and shared value types. The SQL
+implementation lives in `store-backends`. The API crate owns the service requests,
+responses, and HTTP mapping. In the signatures below, `owner` means `&StateOwner`,
+`store` means a store ID, and `key` means an attachment key. Catalog records carry the
+fields needed to construct `StoreInfo` and `AttachmentInfo`. `SearchFileInfo` is the
+catalog's projection of a visible search hit. The mapper converts records to service
+types, just as Files does. [Files mapping](../../apis/src/openai/files/mapping.rs#L4)
+
+```text
+opaque GenerationKey        // tenant, store, attachment instance, unique attempt
+opaque LeaseToken
+opaque SearchScope          // shared by the catalog and its compatible index backend
+
+struct EmbeddingProfile { id: ProfileId, model: ModelId, dimensions: UInt, tokenizer: TokenizerId }
+struct NewAttachment { file_id: FileId, attributes: Option<Attributes>, chunking: ChunkSizes }
+struct IngestionInput { owner: StateOwner, key: AttachmentKey, chunking: ChunkSizes, profile: EmbeddingProfile }
+struct IngestionClaim { generation: GenerationKey, lease: LeaseToken, input: IngestionInput }
+struct CleanupClaim { generation: GenerationKey, lease: LeaseToken }
+enum IngestionOutcome { Publish { usage_bytes: UInt64 }, RetryAfter(Duration), Fail(IngestionFailure) }
+struct PreparedSearch { scope: SearchScope, profile: EmbeddingProfile }
+enum OnRevisionChange { Retry, ReturnCurrentlyEligible }
+
+trait VectorStoreCatalog {
+    create_with_files(owner, store, settings: NewStoreSettings, profile: EmbeddingProfile,
+                      files: List<NewAttachment>) -> CatalogResult<StoreRecord>
+    get_store(owner, store) -> CatalogResult<StoreRecord>
+    list_stores(owner, query: StoreListQuery) -> CatalogResult<RecordPage<StoreRecord>>
+    update_store(owner, store, changes: StoreChanges) -> CatalogResult<StoreRecord>
+    hide_store(owner, store) -> CatalogResult<()>
+
+    attach_pending(owner, store, file: NewAttachment) -> CatalogResult<AttachmentRecord>
+    get_attachment(owner, key) -> CatalogResult<AttachmentRecord>
+    list_attachments(owner, store, query: AttachmentListQuery) -> CatalogResult<RecordPage<AttachmentRecord>>
+    replace_attributes(owner, key, value: Option<Attributes>) -> CatalogResult<AttachmentRecord>
+    hide_attachment(owner, key) -> CatalogResult<()>
+
+    claim_ingestion(lease_for: Duration) -> CatalogResult<Option<IngestionClaim>>
+    renew_ingestion(claim: &IngestionClaim, lease_for: Duration) -> CatalogResult<()>
+    finish_ingestion(claim: &IngestionClaim, outcome: IngestionOutcome) -> CatalogResult<()>
+    published_content(owner, key) -> CatalogResult<GenerationKey>
+
+    prepare_search(owner, store, filter: Option<&AttributeFilter>) -> CatalogResult<PreparedSearch>
+    finish_search(owner, scope: &SearchScope, hits: Set<GenerationKey>, on_change: OnRevisionChange)
+        -> CatalogResult<Map<GenerationKey, SearchFileInfo>>
+
+    expire_due_stores(limit: UInt) -> CatalogResult<UInt>
+    claim_cleanup(lease_for: Duration) -> CatalogResult<Option<CleanupClaim>>
+    finish_cleanup(claim: &CleanupClaim) -> CatalogResult<()>
+}
+```
+
+**Admission.** Create accepts up to 500 initial file IDs. Create and attach share one
+admission operation. In one SQL transaction it verifies the source rows are ready and
+visible to the tenant, enforces store capacity, and inserts each membership with a
+pending job. Create also inserts the store in that transaction. A rejected initial
+file rolls back the whole create. There is one live membership per `(tenant, store, file)`.
+Each admission stores the effective chunk sizes and the store's embedding profile so a
+worker retry uses the same inputs. [Create request](../conformance/specs/openai-openapi.yaml#L50776) · [Files visibility](../../store/src/files/catalog.rs#L93)
+
+**Deletion and expiry.** With a shared SQL backend, the Files deletion transition
+invalidates every membership for that source and retires its generations in the same
+transaction. The same rule applies when Files marks an expired source for deletion.
+Admission, publication, and reads use the Files ready/unexpired predicate, including
+the interval before its sweeper runs. Detach affects one membership. Deleting a store
+hides the store and all its memberships. Expiring a store keeps an observable
+`expired` store, removes its memberships, and retires their generations. The catalog
+checks the store deadline on the request path, before looking up an attachment on
+expiry-sensitive operations. [Delete source file](https://developers.openai.com/api/reference/resources/files/methods/delete.md) · [Files deletion transition](../../store/src/files/catalog.rs#L113) · [Expiration policies](https://developers.openai.com/api/docs/guides/retrieval#expiration-policies)
+
+**Activity and aggregates.** The proposed activity policy uses creation time until the
+first successful search, then uses the last successful search, including a search with
+zero matches. `last_active_at` starts null. The catalog clock supplies both timestamps and
+computes the deadline. Counts describe visible attachments in each state. Their sum is
+`total`. Store usage is the sum of their published bytes. A live store with pending files is `in_progress`.
+An empty store or one whose files have all reached terminal states is `completed`.
+Failed files remain visible in `file_counts.failed`. These rules define the local
+aggregation and activity behavior.
+
+## Ingestion and content
+
+```text
+struct Chunk { ordinal: UInt, text: String }
+struct EmbeddedChunk { chunk: Chunk, vector: EmbeddingVector }
+enum ProcessedPart { ParsedText { ordinal: UInt, part: TextPart }, EmbeddedChunks(List<EmbeddedChunk>) }
+
+trait FileProcessor {
+    process(input: &IngestionInput) -> ProcessingResult<Stream<ProcessedPart, ProcessingError>>
+}
+struct DefaultFileProcessor { files: Shared<FileService>, parser: Shared<FileParser>, embedder: Shared<Embedder> }
+trait FileParser { parse(source: FileDownload) -> ParseResult<Stream<TextPart, ParseError>> }
+object Chunker {
+    new(sizes: ChunkSizes, tokenizer: TokenizerId) -> Chunker
+    push(text: &str) -> ChunkResult<List<Chunk>>
+    finish() -> ChunkResult<List<Chunk>>
+}
+trait Embedder {
+    embed(profile: &EmbeddingProfile, texts: &[&str]) -> EmbeddingResult<List<EmbeddingVector>>
+}
+trait ParsedContentStore {
+    put_part(generation: &GenerationKey, ordinal: UInt, part: TextPart) -> ContentResult<()>
+    seal(generation: &GenerationKey) -> ContentResult<()>
+    open(generation: &GenerationKey) -> ContentResult<Stream<TextPart, ContentError>>
+    discard(generation: &GenerationKey) -> ContentResult<()>
+}
+trait VectorIndex {
+    put_chunks(generation: &GenerationKey, chunks: List<EmbeddedChunk>) -> IndexResult<()>
+    seal(generation: &GenerationKey) -> IndexResult<IndexedUsage>
+    nearest(scope: &SearchScope, query: &EmbeddingVector, limit: UInt) -> IndexResult<List<Candidate>>
+    discard(generation: &GenerationKey) -> IndexResult<()>
+}
+struct IndexedUsage { bytes: UInt64 }
+```
+
+1. **Claim and process.** The catalog durably reserves a fresh generation and lease.
+   Reclaiming an expired lease retires its generation in the same transaction. The worker
+   renews while processing. Renewal and the first application of any outcome require
+   the current, unexpired lease. The processor opens `FileService::content` under the claim's
+   owner, parses incrementally, chunks across part boundaries, and embeds bounded batches.
+   Validate one finite vector of the configured dimensions per input, in input order.
+   Check source size against the documented 512 MB limit and count the file's tokens once,
+   before chunk overlap, against the 5,000,000-token limit. [Retrieval limits](https://developers.openai.com/api/docs/guides/retrieval#limits)
+2. **Seal both outputs.** The worker sends each `ParsedText` to `put_part` and each
+   `EmbeddedChunks` batch to `put_chunks` under the claim's generation. It seals both
+   after the processor has flushed the chunker and the stream ends successfully. A
+   repeated write at the same ordinal must match its original payload. Sealed data is
+   immutable. A successful content seal guarantees a durable read of the parser's parts
+   in order, with each part appearing once even when indexed chunks overlap. A successful
+   index seal guarantees durable chunks that are queryable when the catalog publishes
+   the generation. It returns usage for indexed chunk text and embeddings. Repeating a
+   seal returns the same result. [Vector store storage](https://developers.openai.com/api/docs/guides/retrieval#pricing)
+3. **Publish once.** After both seals succeed, `finish_ingestion(Publish)` checks the
+   current lease, live attachment instance, visible source, and store deadline. One
+   transaction records the outcome, publishes the generation, updates counts and usage,
+   and advances the search revision. An exact replay of an accepted outcome returns
+   success, even after the lease was released. A conflicting replay preserves the
+   recorded outcome. If the commit reply is lost, retry the same claim and outcome. A
+   stale claim with no accepted outcome returns `LeaseLost`.
+   This also fences an old worker after a detach and reattach of the same file.
+   [Files completion precedent](../../store/src/files/catalog.rs#L65)
+4. **Retire and clean up.** Retry retires the attempt and schedules a new claim. Terminal
+   failure stores `last_error` and retires the attempt. Cleanup acts only on catalog-issued
+   claims for retired generations. It discards both outputs before acknowledging the
+   claim. Each backend fences future writes and seals for a discarded generation, even
+   if discard arrived before its first write. Repeated discards are idempotent.
+   `finish_cleanup` verifies the cleanup lease token. If a cleaner stops halfway through,
+   its successor can repeat both discards and acknowledge the claim.
+   An ambiguous publication response alone never authorizes cleanup.
+
+For `content`, the service resolves the published generation and opens its ordered
+reader before returning `ContentPage`. An open reader may finish after a concurrent
+detach. If cleanup wins before open, resolve visibility again. Surface the current
+missing, expired, or unready result, or open the replacement generation. Missing
+material for a still-published generation is a backend error. Once the handler has
+sent the HTTP headers, a late read failure terminates the body. The existing default
+`FileService::content` is tracked in #501 and is a dependency for a live ingestion
+test. [Files content trait](../../apis/src/openai/files/service.rs#L199) · [Default implementation](../../apis/src/openai/files/service/default.rs#L129)
+
+## Search
+
+```text
+enum AttributeFilter {
+    Compare { key: String, op: Eq | Ne | Gt | Gte | Lt | Lte, value: AttributeValue }
+    Membership { key: String, op: In | Nin, values: List<String | JsonNumber> }
+    And(List<AttributeFilter>)
+    Or(List<AttributeFilter>)
+}
+type Score = FiniteNumberInRange<0, 1>
+enum Ranker { None, Auto, Default2024_11_15 }
+struct SearchRequest {
+    queries: NonEmptyList<String>
+    filter: Option<AttributeFilter>
+    rewrite_query: Bool
+    ranker: Ranker
+    score_threshold: Score
+    max_results: IntegerIn<1, 50>
+}
+struct Candidate { generation: GenerationKey, chunk: Chunk, score: Score }
+struct SearchFileInfo { file_id: FileId, filename: String, attributes: Option<Attributes> }
+struct SearchMatch { file: SearchFileInfo, score: Score, content: List<TextPart> }
+trait SearchPolicy {
+    rewrite(queries: &NonEmptyList<String>) -> SearchPolicyResult<NonEmptyList<String>>
+    rerank(queries: &NonEmptyList<String>, ranker: Ranker, candidates: List<Candidate>)
+        -> SearchPolicyResult<List<Candidate>>
+}
+```
+
+Decode the wire `query` as one string or an array of strings and normalize it to
+`queries`. This proposal treats an empty array as invalid search input. Decode `filters`
+into the recursive filter and `max_num_results` into `max_results`. Defaults are 10 results,
+`rewrite_query: false`, `ranking_options.ranker: "auto"`, and `ranking_options.score_threshold: 0`.
+Map the three ranker literals `none`, `auto`, and
+`default-2024-11-15` explicitly. Both rewriting and reranking execute when selected.
+A backend that rejects a documented option provides partial search compatibility.
+[Search contract](https://developers.openai.com/api/reference/resources/vector_stores/methods/search.md)
+
+1. `prepare_search` returns the store's profile and an opaque scope bound to the
+   tenant, store, filter, and revision. The catalog and index agree on how to execute
+   that scope. For example, a SQL-backed index can join chunks to live, published
+   attachments and apply the attribute predicate before taking its nearest candidates.
+   The service never needs a set containing every eligible generation.
+2. Optionally rewrite the queries, embed them with the store's profile, and retrieve
+   candidates for each within a bounded candidate budget that can exceed the final
+   result limit. Merge duplicates by `(generation, chunk.ordinal)`, retaining
+   the best score. `none` skips reranking. Apply the threshold to final scores and
+   order results by descending score with a stable tie-breaker. Populate `search_query`
+   with the queries actually used. [Query rewriting and filters](https://developers.openai.com/api/docs/guides/retrieval#query-rewriting)
+3. `finish_search` checks the store deadline and current eligibility of the bounded
+   hit set and returns current filenames and attributes. Changes to membership,
+   publication, or filterable attributes advance the revision. Updating activity does
+   not advance it. On the first revision change, retry once with a fresh scope. If it
+   changes again, `ReturnCurrentlyEligible` returns only hits still published and
+   matching the filter. A busy store can therefore return fewer hits. Apply the final
+   result limit to surviving matches. Record activity only in the successful finish
+   transaction. An attribute replacement takes effect without re-embedding a file.
+
+## Errors
+
+```text
+enum ServiceError {
+    InvalidField { field: FieldPath, problem: ValidationProblem }
+    UnsupportedOption { field: FieldPath }
+    StoreNotFound
+    AttachmentNotFound
+    SourceFileNotFound { field: FieldPath }
+    InvalidCursor { side: Before | After }
+    StoreExpired
+    ContentNotReady { status: FileStatus }
+    LimitExceeded { resource: LimitKind }
+    Conflict { retry_after: Option<PositiveSeconds> }
+    Unavailable
+    Backend { operation: Operation, cause: DependencyError }
+}
+enum CatalogError {
+    StoreMissing, AttachmentMissing, SourceMissing(FileId), InvalidCursor(Before | After)
+    StoreExpired, ContentNotReady(FileStatus), LimitExceeded(LimitKind)
+    Conflict { retry_after: Option<PositiveSeconds> }
+    SearchRevisionChanged, LeaseLost, Backend(DependencyError)
+}
+enum ProcessingError {
+    SourceRead(FileServiceError), UnsupportedFormat, InvalidDocument, ProcessingLimitExceeded
+    Parser(ParseError), Chunking(ChunkError), Embedding(EmbeddingError)
+}
+enum IngestionFailureCode { UnsupportedFile, InvalidFile, ServerError }
+struct IngestionFailure { code: IngestionFailureCode, message: SafeClientMessage }
+```
+
+The handler uses the OpenAI error envelope. It puts the wire field path in `error.param`
+for validation and unsupported options, for example `file_ids[3]` or `ranking_options.ranker`.
+Backend failures use a controlled client message. The persisted attachment `last_error`
+has its own code and message. [Files error rendering](../../apis/src/openai/files/handlers.rs#L84)
+
+| Outcome | Public behavior |
+| --- | --- |
+| Missing store, attachment, or source | Missing and inaccessible resources have the same outcome per operation. A missing initial source on create returns 404. For attach, map an invalid source to 400 on `file_id` and a missing store to 404. A missing store or attachment on content returns 404. [Create-store errors](../conformance/specs/openai-openapi.yaml#L26598) · [Attach errors](../conformance/specs/openai-openapi.yaml#L27614) |
+| Invalid request or expired store | Return 400 for invalid fields and attach capacity limits. The proposed cursor policy returns 400 naming `before` or `after`. Content returns 400 for an expired store or an unready attachment. Search returns 400 for an expired store. A store metadata read can return the `expired` resource. [Content errors](../conformance/specs/openai-openapi.yaml#L28017) · [Search errors](../conformance/specs/openai-openapi.yaml#L28083) |
+| Access, rate, conflict, or availability | The authorization layer owns the store-update 403. The rate limiter owns 429 and its computed retry delay. For operations with a documented 409, propagate `Retry-After` in positive seconds when a migration supplies a delay. A temporarily unavailable store list returns 503. Backend causes stay internal. [Update authorization](../conformance/specs/openai-openapi.yaml#L26772) · [Conflict header](../conformance/specs/openai-openapi.yaml#L27627) · [Rate-limit response](../conformance/specs/openai-openapi.yaml#L124652) |
+| Worker failure | An unsupported format maps to `unsupported_file`. Malformed content or a document exceeding the processing limit maps to `invalid_file`. Retry transient parser, embedding, content-store, or index failures within the job budget. An exhausted dependency failure maps to `server_error`. Persist only controlled messages. Lease loss ends that worker attempt. [File failure codes](../conformance/specs/openai-openapi.yaml#L81653) |
