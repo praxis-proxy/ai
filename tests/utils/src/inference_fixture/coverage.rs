@@ -1279,6 +1279,7 @@ mod tests {
                 vec!["openai_responses_to_chat_completions"],
                 vec!["openai_responses_to_chat_completions"],
                 vec!["openai_responses_to_chat_completions"],
+                vec!["openai_responses_to_chat_completions"],
                 vec!["responses_agentic_loop", "openai_responses_to_chat_completions"],
                 vec!["responses_agentic_loop"],
                 vec!["responses_agentic_loop"],
@@ -1557,6 +1558,7 @@ mod tests {
                 "responses/chat-malformed-compaction",
                 "responses/chat-multi-choice-nonstream",
                 "responses/chat-null-tool-choice",
+                "responses/chat-nullable-function-tools",
                 "responses/chat-orphan-tool-output",
                 "responses/chat-reasoning-disabled",
                 "responses/chat-reasoning-nonstream",
@@ -1794,6 +1796,10 @@ mod tests {
                         "responses/chat-basic-nonstream".to_owned(),
                         "responses/chat-basic-stream".to_owned(),
                     ]
+                ),
+                (
+                    &"responses.chat.tools.nullable_fields".to_owned(),
+                    &vec!["responses/chat-nullable-function-tools".to_owned()]
                 ),
                 (
                     &"responses.chat.shared_controls".to_owned(),
