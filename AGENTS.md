@@ -223,6 +223,12 @@ integration tests exercised through the Anthropic client where possible, in
 `tests/integration/sdk/anthropic/` (e.g.
 `tests/integration/sdk/anthropic/test_anthropic_error_formatter.py`).
 
+When a change affects behavior, configuration, CLI flags, or filter
+contracts, update the documentation that describes the affected surface
+in the same PR. Check example configs in `examples/configs/`, generated
+filter docs, architecture docs in `docs/`, and the CLAUDE.md conventions
+themselves. Do not leave documentation that contradicts the new behavior.
+
 ## Inference Fixture Maintenance
 
 When an inference transformation behavior changes, update its tests and

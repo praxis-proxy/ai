@@ -207,16 +207,22 @@ fn register_gcp_filters(registry: &mut FilterRegistry, subrequest_client: Option
     }
 }
 
+/// Register the callout factory with access to the configured clusters and chains.
+#[cfg(feature = "http-callout-filter")]
+#[expect(clippy::panic, reason = "duplicate filter registration is a fatal configuration bug")]
+fn register_http_callout(registry: &mut FilterRegistry) {
+    registry
+        .register_chain_binding("http_callout", std::sync::Arc::new(HttpCalloutFilter::from_config))
+        .unwrap_or_else(|_| panic!("duplicate filter name: 'http_callout'"));
+}
+
 /// Register general-purpose AI filters.
 fn register_general_ai_filters(registry: &mut FilterRegistry) {
     register_state_owner(registry);
     register_project_state_owner_headers(registry);
     register_callout_credentials(registry);
     #[cfg(feature = "http-callout-filter")]
-    praxis_filter::register_filters!(
-        @register registry,
-        http "http_callout" => HttpCalloutFilter::from_config
-    );
+    register_http_callout(registry);
     praxis_filter::register_filters!(
         @register registry,
         http "identity_header_guard" => IdentityHeaderGuardFilter::from_config
@@ -634,14 +640,9 @@ fn register_file_resolve(registry: &mut FilterRegistry, subrequest_client: Optio
     registry
         .register_chain_binding(
             "openai_file_resolve",
-            std::sync::Arc::new(move |config, ctx| {
-                let chain_ref = praxis_ai_apis::openai::FileResolveFilter::outbound_chain_ref(config)?;
-                let outbound = std::sync::Arc::new(ctx.bind_chain(&chain_ref)?);
-                let client = match &shared {
-                    Some(client) => client.clone(),
-                    None => crate::isolated_subrequest_client(4),
-                };
-                praxis_ai_apis::openai::FileResolveFilter::from_config_with_outbound(config, &client, outbound)
+            std::sync::Arc::new(move |config, binding| {
+                let client = shared.clone().unwrap_or_else(|| crate::isolated_subrequest_client(4));
+                praxis_ai_apis::openai::FileResolveFilter::from_config_with_binding(config, binding, &client)
             }),
         )
         .unwrap_or_else(|_| panic!("duplicate filter name: 'openai_file_resolve'"));
@@ -1091,13 +1092,43 @@ outbound_chain:
         let mut entries = vec![file_resolve_entry(
             "\
 filter: openai_file_resolve
-files_api_url: http://files-api:8321
+cluster: files-api
 allow_pre_security_callout: true
 ",
         )];
         let chains = HashMap::new();
-        FilterPipeline::build_with_chains(&mut entries, &registry, &chains, &InsecureOptions::default(), &[])
-            .expect("an omitted outbound_chain must default to an empty inline chain and bind");
+        let cluster = serde_yaml::from_str("name: files-api\nendpoints: [files-api:8321]").unwrap();
+        FilterPipeline::build_with_chains(
+            &mut entries,
+            &registry,
+            &chains,
+            &InsecureOptions::default(),
+            &[cluster],
+        )
+        .expect("an omitted outbound_chain must default to an empty inline chain and bind");
+    }
+
+    #[cfg(feature = "openai-file-resolve-filter")]
+    #[test]
+    fn file_resolve_rejects_an_undeclared_cluster() {
+        let registry = build_ai_registry();
+        let mut entries = [file_resolve_entry(
+            "filter: openai_file_resolve\ncluster: files-api\nallow_pre_security_callout: true",
+        )];
+        let error = FilterPipeline::build_with_chains(
+            &mut entries,
+            &registry,
+            &HashMap::new(),
+            &InsecureOptions::default(),
+            &[],
+        )
+        .err()
+        .expect("undeclared cluster must fail to bind")
+        .to_string();
+        assert!(
+            error.contains("openai_file_resolve") && error.contains("files-api"),
+            "{error}"
+        );
     }
 
     /// A provided `outbound_chain` referencing an unknown filter type cannot be
@@ -1110,7 +1141,7 @@ allow_pre_security_callout: true
         let mut entries = vec![file_resolve_entry(
             "\
 filter: openai_file_resolve
-files_api_url: http://files-api:8321
+cluster: files-api
 allow_pre_security_callout: true
 outbound_chain:
   name: broken-outbound
@@ -1119,8 +1150,14 @@ outbound_chain:
 ",
         )];
         let chains = HashMap::new();
-        let result =
-            FilterPipeline::build_with_chains(&mut entries, &registry, &chains, &InsecureOptions::default(), &[]);
+        let cluster = serde_yaml::from_str("name: files-api\nendpoints: [files-api:8321]").unwrap();
+        let result = FilterPipeline::build_with_chains(
+            &mut entries,
+            &registry,
+            &chains,
+            &InsecureOptions::default(),
+            &[cluster],
+        );
         assert!(
             result.is_err(),
             "an outbound chain referencing an unknown filter must fail the pipeline build"

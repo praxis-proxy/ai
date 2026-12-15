@@ -46,7 +46,11 @@ Expect Chat Completions JSON mapped from Converse. With `"stream":true` and
 `curl -N`, the adapter decodes AWS EventStream frames into Chat SSE ending in
 `[DONE]`. Reasoning text arrives in the vLLM `reasoning` field on messages and
 deltas. Reasoning limits and the cache-accounting and history gaps are listed
-in the [matrix](../../conformance/translation-matrix.md). The translator has no
+in the [matrix](../../conformance/translation-matrix.md); the matrix's
+multi-turn row also explains that per-message metadata (`messages[].name`,
+`refusal`, `annotations`, `audio`, and the deprecated `function_call`) is
+rejected with 400 unless `allow_lossy_features: [message_metadata]` discards
+it on the translator. The translator has no
 generated reference page yet because of a
 [documentation tooling gap](../../developing/documentation-audit.md#remaining-gaps-and-separate-blockers);
 the filter itself exists.

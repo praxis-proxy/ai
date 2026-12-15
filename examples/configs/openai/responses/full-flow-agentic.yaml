@@ -364,6 +364,10 @@ clusters:
   # MCP server behind the broker in openai_mcp_connector's outbound_chain.
   - name: trusted-mcp
     endpoints: ["127.0.0.1:8001"]
+  - name: files-api
+    endpoints: ["127.0.0.1:9999"]
+    http:
+      application_provider: direct
 
 filter_chains:
   - name: ingress-and-binding
@@ -599,8 +603,6 @@ filter_chains:
                       - name: "files-api"
                         http:
                           application_provider: direct
-                        endpoints:
-                          - "127.0.0.1:9999"
                       - name: "responses-websocket-backend"
                         http:
                           application_provider: direct
@@ -664,18 +666,13 @@ filter_chains:
       - filter: openai_responses_rehydrate
 
       - filter: openai_file_resolve
-        files_api_url: "http://127.0.0.1:9999"
+        cluster: files-api
         # Require the caller-scoped OGX credential captured above. It is
         # injected only on configured file_id callouts; file_url downloads
         # remain on the separate credential-free resolver.
         user_credential: ogx_files
         allow_pre_security_callout: true
-        # file_id callouts run through this outbound filter chain via the
-        # filtered subrequest executor, which enforces destination authority,
-        # DNS/SSRF (from the pipeline's allow_private_upstreams), TLS/SNI, and
-        # Host centrally — this holds even with an empty or omitted chain. The
-        # chain only re-projects the trusted tenant/subject identity from the
-        # StateOwner extension; client file_url downloads never traverse it.
+        # Project the trusted caller identity onto Files API requests.
         outbound_chain:
           name: files-api-outbound
           filters:
@@ -1052,7 +1049,5 @@ filter_chains:
 
 insecure_options:
   allow_private_endpoints: true # example proxies to local backends
-  # Central SSRF control: permits resolved callout addresses (vector_store_url,
-  # file_id Files API) to be private/loopback at connect time (needed for
-  # local/private vector stores and Files API backends).
+  # The vector-store URL callout uses a private backend.
   allow_private_upstreams: true
