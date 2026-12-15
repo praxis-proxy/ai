@@ -72,8 +72,10 @@ impl ResponseTranslation {
 /// response fields (`prompt_filter_results`, `content_filter_results`,
 /// `content_filter_offsets`), drops Azure async-filter annotation SSE
 /// chunks with no Chat payload or metadata, keeps usage and metadata in
-/// chunks with empty choices, and normalizes error
-/// responses where Azure omits the `type` field.
+/// chunks with empty choices, and rebuilds error responses under the
+/// shared OpenAI error envelope, replacing stale `content-type` and
+/// `content-encoding` labels so clients decode the rebuilt plain-JSON
+/// body.
 ///
 /// # YAML
 ///
@@ -175,7 +177,7 @@ impl HttpFilter for ChatCompletionsToAzureaiChatCompletionsFilter {
         let translation = ResponseTranslation::for_response(ctx, self.config.max_body_bytes);
 
         if matches!(translation, ResponseTranslation::Error(_)) {
-            normalize_event_stream_error_content_type(ctx);
+            normalize_error_content_headers(ctx);
         }
         if !matches!(translation, ResponseTranslation::Sse(_)) {
             ctx.set_response_body_mode(BodyMode::StreamBuffer {
@@ -271,36 +273,52 @@ fn remove_stale_content_length(ctx: &mut HttpFilterContext<'_>) {
     }
 }
 
-/// Correct an erroneous event-stream content type before error body normalization.
-fn normalize_event_stream_error_content_type(ctx: &mut HttpFilterContext<'_>) {
+/// Correct the response content headers before the error body is rebuilt.
+///
+/// The rebuilt envelope is plain JSON regardless of what Azure sent, so any
+/// non-JSON content type — Azure's erroneous `text/event-stream` or an
+/// HTML error page — is replaced with `application/json`, and a stale
+/// `Content-Encoding` (for example a gzipped gateway 502) is removed so
+/// clients decode the rebuilt envelope instead of a compressed body.
+fn normalize_error_content_headers(ctx: &mut HttpFilterContext<'_>) {
     if let Some(response) = &mut ctx.response_header {
-        let is_event_stream = response
+        let stale_encoding = response.headers.remove(http::header::CONTENT_ENCODING).is_some();
+        let is_json = response
             .headers
             .get(http::header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
-            .is_some_and(crate::is_event_stream_content_type);
-        if is_event_stream {
+            .is_some_and(|value| {
+                value
+                    .split(';')
+                    .next()
+                    .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"))
+            });
+        if !is_json {
             response.headers.insert(
                 http::header::CONTENT_TYPE,
                 http::HeaderValue::from_static("application/json"),
             );
+        }
+        if stale_encoding || !is_json {
             ctx.response_headers_modified = true;
         }
     }
 }
 
-/// Normalize an Azure error response body (fill `type: null`, strip `innererror`).
+/// Rebuild an Azure error response body under the shared OpenAI envelope.
+///
+/// Always replaces the body: Azure-native codes, `innererror`, and any
+/// missing members are normalized away by construction. Empty bodies keep
+/// their status-derived fallback inside the rebuilt envelope.
 fn transform_error_body(status: http::StatusCode, body: &mut Option<Bytes>) {
-    if let Some(bytes) = body.as_ref().filter(|b| !b.is_empty())
-        && let Some(normalized) = wire::normalize_error_response(bytes, status)
-    {
-        debug!(
-            original_len = bytes.len(),
-            normalized_len = normalized.len(),
-            "normalized Azure error response type field"
-        );
-        *body = Some(Bytes::from(normalized));
-    }
+    let bytes = body.as_deref().unwrap_or(&[]);
+    let normalized = wire::normalize_error_response(bytes, status);
+    debug!(
+        original_len = bytes.len(),
+        normalized_len = normalized.len(),
+        "rebuilt Azure error response under the shared OpenAI envelope"
+    );
+    *body = Some(Bytes::from(normalized));
 }
 
 /// Strip Azure content-filter fields from a buffered JSON response body.
@@ -663,6 +681,59 @@ mod tests {
             ResponseTranslation::for_response(&ctx, 64),
             ResponseTranslation::Error(StatusCode::BAD_REQUEST)
         ));
+    }
+
+    async fn run_error_response_headers(
+        content_type: Option<&'static str>,
+        content_encoding: Option<&'static str>,
+    ) -> (http::HeaderMap, bool) {
+        let yaml: serde_yaml::Value = serde_yaml::from_str("{}").unwrap();
+        let filter = ChatCompletionsToAzureaiChatCompletionsFilter::from_config(&yaml).unwrap();
+        let request = make_request(Method::POST, "/chat/completions");
+        let mut ctx = make_filter_context(&request);
+        ctx.current_filter_id = Some(0);
+        let mut response = make_response();
+        response.status = StatusCode::BAD_GATEWAY;
+        if let Some(media) = content_type {
+            response
+                .headers
+                .insert(http::header::CONTENT_TYPE, http::HeaderValue::from_static(media));
+        }
+        if let Some(encoding) = content_encoding {
+            response
+                .headers
+                .insert(http::header::CONTENT_ENCODING, http::HeaderValue::from_static(encoding));
+        }
+        ctx.response_header = Some(&mut response);
+        drop(filter.on_response(&mut ctx).await.unwrap());
+        let headers = ctx.response_header.as_ref().unwrap().headers.clone();
+        (headers, ctx.response_headers_modified)
+    }
+
+    #[tokio::test]
+    async fn on_response_error_replaces_content_type_and_removes_content_encoding() {
+        let (headers, modified) = run_error_response_headers(Some("text/html"), Some("gzip")).await;
+        assert_eq!(
+            headers.get(http::header::CONTENT_TYPE).unwrap(),
+            "application/json",
+            "an HTML error page must be relabeled application/json"
+        );
+        assert!(
+            !headers.contains_key(http::header::CONTENT_ENCODING),
+            "a stale gzip label must not survive the plain-JSON rebuild"
+        );
+        assert!(modified);
+    }
+
+    #[tokio::test]
+    async fn on_response_error_keeps_json_content_type_and_removes_content_encoding() {
+        let (headers, modified) = run_error_response_headers(Some("application/json"), Some("gzip")).await;
+        assert_eq!(headers.get(http::header::CONTENT_TYPE).unwrap(), "application/json");
+        assert!(
+            !headers.contains_key(http::header::CONTENT_ENCODING),
+            "a stale gzip label must not survive the plain-JSON rebuild"
+        );
+        assert!(modified);
     }
 
     #[tokio::test]
@@ -1039,10 +1110,16 @@ mod tests {
         drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
 
         let parsed: serde_json::Value = serde_json::from_slice(body.as_deref().unwrap()).unwrap();
+        let members = parsed["error"].as_object().unwrap();
+        let mut keys: Vec<_> = members.keys().collect();
+        keys.sort();
+        assert_eq!(keys, ["code", "message", "param", "type"]);
+        assert!(parsed["error"]["param"].is_null());
         assert_eq!(
             parsed["error"]["type"], "invalid_request_error",
             "the 404 seen with the headers types the error body"
         );
+        assert_eq!(parsed["error"]["code"], "model_not_found");
     }
 
     #[tokio::test]
@@ -1061,7 +1138,34 @@ mod tests {
 
         assert!(matches!(action, FilterAction::Continue));
         let parsed: serde_json::Value = serde_json::from_slice(body.unwrap().as_ref()).unwrap();
+        let members = parsed["error"].as_object().unwrap();
+        let mut keys: Vec<_> = members.keys().collect();
+        keys.sort();
+        assert_eq!(keys, ["code", "message", "param", "type"]);
+        assert!(parsed["error"]["param"].is_null());
         assert_eq!(parsed["error"]["type"], "invalid_request_error");
         assert_eq!(parsed["error"]["message"], "deployment not found");
+        assert_eq!(parsed["error"]["code"], "model_not_found");
+    }
+
+    #[tokio::test]
+    async fn on_response_body_rebuilds_unparseable_error_body() {
+        let yaml: serde_yaml::Value = serde_yaml::from_str("{}").unwrap();
+        let filter = ChatCompletionsToAzureaiChatCompletionsFilter::from_config(&yaml).unwrap();
+        let request = make_request(Method::POST, "/chat/completions");
+        let mut ctx = make_filter_context(&request);
+        ctx.current_filter_id = Some(0);
+        ctx.insert_filter_state(ResponseTranslation::Error(StatusCode::BAD_REQUEST));
+
+        let mut body = Some(Bytes::from_static(b"<html>bad request</html>"));
+
+        let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+
+        assert!(matches!(action, FilterAction::Continue));
+        let parsed: serde_json::Value = serde_json::from_slice(body.unwrap().as_ref()).unwrap();
+        assert_eq!(parsed["error"]["message"], "Azure returned HTTP 400 Bad Request");
+        assert_eq!(parsed["error"]["type"], "invalid_request_error");
+        assert_eq!(parsed["error"]["code"], "invalid_request");
+        assert!(parsed["error"]["param"].is_null());
     }
 }

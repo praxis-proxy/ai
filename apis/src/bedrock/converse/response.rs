@@ -670,6 +670,7 @@ fn translate_exception_event(
         "error": {
             "message": error_message,
             "type":    "server_error",
+            "param":   null,
             "code":    exception_type
         }
     });
