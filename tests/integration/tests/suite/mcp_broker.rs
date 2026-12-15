@@ -8,8 +8,8 @@ use std::collections::HashMap;
 use praxis_core::config::Config;
 use praxis_test_utils::{
     CapturedRequest, StatefulCapturingGuard, free_port, http_get, http_send, load_example_config, parse_body,
-    parse_header_all, parse_status, start_backend_with_shutdown, start_body_aware_backend, start_echo_backend,
-    start_header_echo_backend, start_proxy, start_uri_echo_backend, wait_for_http,
+    parse_status, start_backend_with_shutdown, start_body_aware_backend, start_echo_backend, start_header_echo_backend,
+    start_proxy, start_uri_echo_backend, wait_for_http,
 };
 
 // -----------------------------------------------------------------------------
@@ -1175,8 +1175,7 @@ fn mcp_stateless_trace_headers_reach_failed_discovery() {
 fn assert_trace_headers(request: &CapturedRequest, method: &str, client_trace_id: Option<&str>) {
     let body: serde_json::Value = serde_json::from_str(&request.body).unwrap();
     assert_eq!(body["method"], method, "unexpected upstream request: {body}");
-    let raw_headers = format!("{}\r\n\r\n", request.headers);
-    let traceparents = parse_header_all(&raw_headers, "traceparent");
+    let traceparents: Vec<_> = captured_header_values(&request.headers, "traceparent").collect();
     let [traceparent] = traceparents.as_slice() else {
         panic!("{method} must carry one traceparent, got {traceparents:?}");
     };
@@ -1199,11 +1198,18 @@ fn assert_trace_headers(request: &CapturedRequest, method: &str, client_trace_id
         assert_eq!(*trace_id, client_trace_id, "{method} must continue the client's trace");
         assert_ne!(*parent_id, CLIENT_PARENT_ID, "{method} must have a new parent ID");
     }
-    let request_ids = parse_header_all(&raw_headers, "x-request-id");
+    let request_ids: Vec<_> = captured_header_values(&request.headers, "x-request-id").collect();
     assert!(
         matches!(request_ids.as_slice(), [id] if !id.is_empty()),
         "{method} must carry one request ID"
     );
+}
+
+fn captured_header_values<'a>(headers: &'a str, name: &str) -> impl Iterator<Item = &'a str> {
+    headers.lines().filter_map(move |line| {
+        let (key, value) = line.split_once(':')?;
+        key.trim().eq_ignore_ascii_case(name).then(|| value.trim())
+    })
 }
 
 fn traced_stateless_broker_config(backend_port: u16) -> Config {
@@ -1262,8 +1268,8 @@ mod stateless_policy {
     use serde_json::{Value, json};
 
     use super::{
-        Config, free_port, http_send, parse_body, parse_status, start_proxy, stateless_post_with_headers,
-        stateless_rpc_body,
+        Config, captured_header_values, free_port, http_send, parse_body, parse_status, start_proxy,
+        stateless_post_with_headers, stateless_rpc_body,
     };
 
     /// Prefix of the two local fixture credentials.
@@ -1357,9 +1363,9 @@ mod stateless_policy {
             if caller == Some("alice") {
                 let result: Value = serde_json::from_str(&parse_body(&response)).unwrap();
                 assert_eq!(result["result"]["content"][0]["text"], "get_weather");
-                let upstream_headers = format!("{}\r\n\r\n", requests[0].headers);
+                let upstream_headers = &requests[0].headers;
                 assert_eq!(
-                    parse_header(&upstream_headers, "x-request-id").as_deref(),
+                    captured_header_values(upstream_headers, "x-request-id").next(),
                     Some(request_id)
                 );
                 assert_eq!(record["cluster"], "weather-mcp");
@@ -1368,7 +1374,7 @@ mod stateless_policy {
                 // record can contain the original, client-controlled header value.
                 assert_eq!(record["request_header.x-audit-caller"], "alice");
                 assert_eq!(
-                    parse_header(&upstream_headers, "x-audit-caller").as_deref(),
+                    captured_header_values(upstream_headers, "x-audit-caller").next(),
                     Some("alice")
                 );
             } else {
