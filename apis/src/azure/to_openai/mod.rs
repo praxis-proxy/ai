@@ -190,7 +190,7 @@ impl HttpFilter for ChatCompletionsToAzureaiChatCompletionsFilter {
         Ok(FilterAction::Continue)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,
@@ -757,7 +757,7 @@ mod tests {
         });
         let mut body = Some(Bytes::from(azure_response.to_string()));
 
-        let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+        let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
 
         assert!(matches!(action, FilterAction::Continue));
         let parsed: serde_json::Value = serde_json::from_slice(body.unwrap().as_ref()).unwrap();
@@ -950,8 +950,8 @@ mod tests {
         assert!(output.contains("\"content\":\"B\""));
     }
 
-    #[test]
-    fn strip_sse_chunk_buffers_partial_line() {
+    #[tokio::test]
+    async fn strip_sse_chunk_buffers_partial_line() {
         let yaml: serde_yaml::Value = serde_yaml::from_str("{}").unwrap();
         let filter = ChatCompletionsToAzureaiChatCompletionsFilter::from_config(&yaml).unwrap();
         let request = make_request(Method::POST, "/chat/completions");
@@ -961,7 +961,7 @@ mod tests {
 
         let chunk1 = b"data: {\"choices\":[{\"delta\":{\"con";
         let mut body1 = Some(Bytes::from(chunk1.to_vec()));
-        drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
 
         assert!(
             ctx.get_filter_state::<ResponseTranslation>().is_some(),
@@ -974,7 +974,7 @@ mod tests {
 
         let chunk2 = b"tent\":\"Hi\"},\"content_filter_results\":{}}]}\n\n";
         let mut body2 = Some(Bytes::from(chunk2.to_vec()));
-        drop(filter.on_response_body(&mut ctx, &mut body2, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body2, false).await.unwrap());
 
         let bytes2 = body2.unwrap();
         let output = std::str::from_utf8(bytes2.as_ref()).unwrap();
@@ -982,8 +982,8 @@ mod tests {
         assert!(output.contains("\"content\":\"Hi\""));
     }
 
-    #[test]
-    fn strip_sse_chunk_returns_error_on_parse_error() {
+    #[tokio::test]
+    async fn strip_sse_chunk_returns_error_on_parse_error() {
         let yaml: serde_yaml::Value = serde_yaml::from_str("{}").unwrap();
         let filter = ChatCompletionsToAzureaiChatCompletionsFilter::from_config(&yaml).unwrap();
         let request = make_request(Method::POST, "/chat/completions");
@@ -995,7 +995,7 @@ mod tests {
         let chunk = b"data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"content_filter_results\":{\"hate\":{\"filtered\":false}}}]}\n\n";
         let mut body = Some(Bytes::from(chunk.to_vec()));
 
-        let err = filter.on_response_body(&mut ctx, &mut body, false).unwrap_err();
+        let err = filter.on_response_body(&mut ctx, &mut body, false).await.unwrap_err();
         assert!(
             err.to_string().contains("SSE parse error"),
             "parse error should be returned as FilterError, got: {err}"
@@ -1107,7 +1107,7 @@ mod tests {
 
         let azure_error = br#"{"error":{"message":"deployment not found","type":null,"code":"DeploymentNotFound"}}"#;
         let mut body = Some(Bytes::from_static(azure_error));
-        drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
         let parsed: serde_json::Value = serde_json::from_slice(body.as_deref().unwrap()).unwrap();
         let members = parsed["error"].as_object().unwrap();
@@ -1134,7 +1134,7 @@ mod tests {
         let azure_error = br#"{"error":{"message":"deployment not found","type":null,"code":"DeploymentNotFound"}}"#;
         let mut body = Some(Bytes::from(azure_error.to_vec()));
 
-        let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+        let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
 
         assert!(matches!(action, FilterAction::Continue));
         let parsed: serde_json::Value = serde_json::from_slice(body.unwrap().as_ref()).unwrap();
@@ -1159,7 +1159,7 @@ mod tests {
 
         let mut body = Some(Bytes::from_static(b"<html>bad request</html>"));
 
-        let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+        let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
 
         assert!(matches!(action, FilterAction::Continue));
         let parsed: serde_json::Value = serde_json::from_slice(body.unwrap().as_ref()).unwrap();

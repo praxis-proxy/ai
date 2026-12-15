@@ -21,13 +21,10 @@
 //!   early.
 //!
 //! - **`on_response_body`**: at the terminal chunk for streams or at end-of-stream for buffered responses, extracts the
-//!   record from the response JSON or accumulated streaming [`ResponsesState`] and persists it synchronously via
-//!   [`block_in_place`] before returning to Pingora. This guarantees the record is durable before the client observes
-//!   the completed response, preventing races with subsequent operations like `DELETE /v1/responses/{id}`.
-//!   Non-persistable exchanges release chunks immediately via [`FilterAction::Release`] to avoid holding pass-through
-//!   traffic in the `StreamBuffer`.
-//!
-//! [`block_in_place`]: tokio::task::block_in_place
+//!   record from the response JSON or accumulated streaming [`ResponsesState`]. It awaits persistence before releasing
+//!   the completed response so a subsequent `DELETE /v1/responses/{id}` cannot race the upsert. Non-persistable
+//!   exchanges release chunks immediately via [`FilterAction::Release`] to avoid holding pass-through traffic in the
+//!   `StreamBuffer`.
 //!
 //! The repeated `should_skip_persist()` calls at each phase are
 //! intentional. Each phase learns something new (request metadata,
@@ -291,23 +288,12 @@ impl ResponseStoreFilter {
     }
 
     /// Persist a streaming response from accumulated `ResponsesState`.
-    fn persist_from_streaming_state(ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
-        if should_skip_persist(ctx) {
-            return Ok(FilterAction::Continue);
-        }
-
+    async fn persist_from_streaming_state(ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
         if stream_has_errors(ctx) {
             trace!("skipping streaming persistence: stream had errors or was incomplete");
             return Ok(FilterAction::Continue);
         }
 
-        if !store_available(ctx) {
-            trace!("skipping streaming persistence: store unavailable");
-            return Ok(FilterAction::Continue);
-        }
-
-        // Capture the proxy-issued pending approvals before taking the context.
-        let pending_approvals = pending_approvals_from_ctx(ctx);
         let persist = match take_persist_context(ctx) {
             Ok(parts) => parts,
             Err(action) => return Ok(action),
@@ -319,37 +305,30 @@ impl ResponseStoreFilter {
             return Ok(FilterAction::Continue);
         };
 
-        persist_response_blocking(&persist.store, &record, &pending_approvals)?;
+        persist_response(&persist.store, &record, pending_approvals_from_ctx(ctx)).await?;
         // Flush the replay event log only after the record is durable, so the
         // parent-exists gate is satisfied, and before releasing the terminal
         // frame, so a client never observes completion for a response whose
         // replay log did not persist.
-        flush_event_log_blocking(
+        flush_event_log(
             &persist.store,
             &record,
             persist.captured_events,
             persist.events_over_budget,
-        )?;
+        )
+        .await?;
         Ok(FilterAction::Continue)
     }
 
     /// Persist a non-streaming response from the buffered body bytes.
-    fn persist_from_buffered_body(
+    async fn persist_from_buffered_body(
         ctx: &mut HttpFilterContext<'_>,
         body: &Option<Bytes>,
     ) -> Result<FilterAction, FilterError> {
-        if should_skip_persist(ctx) {
-            return Ok(FilterAction::Continue);
-        }
         let Some(bytes) = body.as_ref().filter(|b| !b.is_empty()) else {
             return Ok(FilterAction::Continue);
         };
-        if !store_available(ctx) {
-            return Ok(FilterAction::Continue);
-        }
 
-        // Capture the proxy-issued pending approvals before taking the context.
-        let pending_approvals = pending_approvals_from_ctx(ctx);
         // A non-streaming response captures no SSE events, so the event log is
         // always empty here; only the buffered record is persisted.
         let PersistContext {
@@ -366,7 +345,7 @@ impl ResponseStoreFilter {
             return Ok(FilterAction::Continue);
         };
 
-        persist_response_blocking(&store, &record, &pending_approvals)?;
+        persist_response(&store, &record, pending_approvals_from_ctx(ctx)).await?;
         Ok(FilterAction::Continue)
     }
 
@@ -1234,14 +1213,7 @@ fn response_is_persistable(ctx: &mut HttpFilterContext<'_>) -> bool {
     true
 }
 
-/// Persist a response record synchronously via [`block_in_place`].
-///
-/// Uses the current Tokio runtime handle to drive the async
-/// `persist` call without yielding back to Pingora's
-/// synchronous `response_body_filter`. This guarantees the record
-/// is durable before the response reaches the client, preventing
-/// races where a subsequent `DELETE /v1/responses/{id}` arrives
-/// before the upsert completes.
+/// Persist the response before the hook releases the completed body.
 ///
 /// Any server-owned pending approval requests the proxy emitted on this turn are
 /// recorded in the **same transaction** as the response, so a follow-up
@@ -1252,9 +1224,7 @@ fn response_is_persistable(ctx: &mut HttpFilterContext<'_>) -> bool {
 /// pending approval. `persist_response_with_pending_approvals` is insert-if-absent
 /// for the approvals, so re-persisting the same response never resets an
 /// already-consumed approval.
-///
-/// [`block_in_place`]: tokio::task::block_in_place
-fn persist_response_blocking(
+async fn persist_response(
     store: &OwnerScopedResponseStore,
     record: &ResponseRecord,
     pending_approvals: &[PendingApprovalRecord],
@@ -1266,27 +1236,22 @@ fn persist_response_blocking(
         "persisting response"
     );
 
-    let handle = tokio::runtime::Handle::current();
-    tokio::task::block_in_place(|| {
-        handle.block_on(async {
-            store
-                .persist_response_with_pending_approvals(record, pending_approvals)
-                .await
-        })
-    })
-    .map_err(|e| -> FilterError { Box::new(e) })
+    store
+        .persist_response_with_pending_approvals(record, pending_approvals)
+        .await
+        .map_err(|e| -> FilterError { Box::new(e) })
 }
 
-/// Flush the captured replay event log synchronously, right after the response
-/// record is durable and before the terminal frame is released.
+/// Flush the captured replay log after the response record is durable
+/// and before releasing the terminal frame.
 ///
-/// Mirrors [`persist_response_blocking`]'s durability guarantee (#937): an
+/// Mirrors [`persist_response`]'s durability guarantee (#937): an
 /// append failure propagates so the client never observes a terminal frame for a
 /// response whose replay log did not persist. When capture went over budget or
 /// the decoder was poisoned, the partial log is dropped entirely — the response
 /// stays retrievable as JSON but is not replayable, which the terminal-event
 /// gate on the GET replay path enforces.
-fn flush_event_log_blocking(
+async fn flush_event_log(
     store: &OwnerScopedResponseStore,
     record: &ResponseRecord,
     events: Vec<CapturedEvent>,
@@ -1320,8 +1285,9 @@ fn flush_event_log_blocking(
         .collect();
 
     debug!(id = %record.id, events = records.len(), "persisting replay event log");
-    let handle = tokio::runtime::Handle::current();
-    tokio::task::block_in_place(|| handle.block_on(async { store.append_events(&record.id, &records).await }))
+    store
+        .append_events(&record.id, &records)
+        .await
         .map_err(|e| -> FilterError { Box::new(e) })
 }
 
@@ -1334,15 +1300,11 @@ fn is_terminal_event_type(event_type: &str) -> bool {
     )
 }
 
-/// Snapshot the proxy-issued pending approvals from request-scoped state.
-///
-/// Cloned because the record is written on the blocking store hook after `ctx`
-/// is re-borrowed to build the response record; the buffer is small (one entry
-/// per approval the proxy issued this turn).
-fn pending_approvals_from_ctx(ctx: &HttpFilterContext<'_>) -> Vec<PendingApprovalRecord> {
+/// Borrow the approvals after building the record so persistence needs no copy.
+fn pending_approvals_from_ctx<'a>(ctx: &'a HttpFilterContext<'_>) -> &'a [PendingApprovalRecord] {
     ctx.extensions
         .get::<ResponsesState>()
-        .map(|state| state.pending_approvals.clone())
+        .map(|state| state.pending_approvals.as_slice())
         .unwrap_or_default()
 }
 
@@ -1499,7 +1461,7 @@ impl HttpFilter for ResponseStoreFilter {
         Ok(FilterAction::Continue)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,
@@ -1518,20 +1480,19 @@ impl HttpFilter for ResponseStoreFilter {
             if !end_of_stream {
                 // Deferred and locally encoded terminals can both reach this
                 // pre-IRR filter before EOS. Once either marker is set,
-                // `response_object` is canonical: persist synchronously BEFORE
-                // releasing the chunk.
+                // `response_object` is canonical. Await persistence before releasing the chunk.
                 if streaming_terminal_emitted(ctx)
                     && ctx.extensions.get::<StreamingResponsePersistenceAttempted>().is_none()
                 {
                     // `persist_from_streaming_state` returns `Continue` once the
                     // record is durable (or persistence is legitimately skipped,
-                    // e.g. no store configured); we still release the frame
+                    // e.g. an incomplete stream). We still release the frame
                     // ourselves in that case. Anything else is a fail-closed
                     // decision — a `Reject` when the immutable owner/request
                     // state is missing (#1197), or an `Err` on a persistence
                     // failure — and must be propagated so the client never
                     // observes `response.completed` for an unpersisted record.
-                    match Self::persist_from_streaming_state(ctx)? {
+                    match Self::persist_from_streaming_state(ctx).await? {
                         FilterAction::Continue => {},
                         action => return Ok(action),
                     }
@@ -1545,14 +1506,14 @@ impl HttpFilter for ResponseStoreFilter {
             if ctx.extensions.get::<StreamingResponsePersistenceAttempted>().is_some() {
                 return Ok(FilterAction::Continue);
             }
-            return Self::persist_from_streaming_state(ctx);
+            return Self::persist_from_streaming_state(ctx).await;
         }
 
         if !end_of_stream {
             return Ok(FilterAction::Continue);
         }
 
-        Self::persist_from_buffered_body(ctx, body)
+        Self::persist_from_buffered_body(ctx, body).await
     }
 }
 

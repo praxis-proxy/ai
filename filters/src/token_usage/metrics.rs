@@ -274,7 +274,7 @@ impl HttpFilter for TokenUsageMetricsFilter {
         Ok(FilterAction::Continue)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         _body: &mut Option<Bytes>,
@@ -352,7 +352,7 @@ mod tests {
     use praxis_filter::{FilterAction, HttpFilter as _};
 
     use super::*;
-    use crate::test_utils::{make_filter_context, make_request};
+    use crate::test_utils::{make_filter_context, make_request, record_response_metrics};
 
     const BASE_CONFIG: &str = "allowed_tenants: [alice, bob]\nallowed_models: [gpt-4o, claude-sonnet-4]\n";
 
@@ -384,18 +384,11 @@ mod tests {
         metrics_util::debugging::DebugValue,
     )>;
 
-    fn emit(filter: &TokenUsageMetricsFilter, ctx: &mut HttpFilterContext<'_>) -> Snapshot {
-        let recorder = metrics_util::debugging::DebuggingRecorder::new();
-        let snapshotter = recorder.snapshotter();
-        metrics::with_local_recorder(&recorder, || {
-            let mut body = None;
-            drop(
-                filter
-                    .on_response_body(ctx, &mut body, true)
-                    .expect("response hook should succeed"),
-            );
-        });
-        snapshotter.snapshot().into_vec()
+    async fn emit(filter: &TokenUsageMetricsFilter, ctx: &mut HttpFilterContext<'_>) -> Snapshot {
+        record_response_metrics(filter, ctx, None, true)
+            .await
+            .snapshot()
+            .into_vec()
     }
 
     fn value(snapshot: &Snapshot, tenant: &str, model: &str, kind: &str) -> Option<u64> {
@@ -472,7 +465,7 @@ mod tests {
         request(&filter, &mut ctx).await;
         ctx.record_ai_metadata(META_METERING_MODEL, "gpt-4o");
         set_counts(&mut ctx, 10, 20, 30);
-        let snapshot = emit(&filter, &mut ctx);
+        let snapshot = emit(&filter, &mut ctx).await;
         assert_eq!(value(&snapshot, "alice", "gpt-4o", "input"), Some(10));
         assert_eq!(value(&snapshot, "alice", "gpt-4o", "output"), Some(20));
         assert_eq!(value(&snapshot, "alice", "gpt-4o", "total"), Some(30));
@@ -509,7 +502,7 @@ mod tests {
             request(&filter, &mut ctx).await;
             set_counts(&mut ctx, 1, 2, 3);
             assert_eq!(resolve_model(&ctx), Some(selected));
-            let snapshot = emit(&filter, &mut ctx);
+            let snapshot = emit(&filter, &mut ctx).await;
             assert_eq!(value(&snapshot, "alice", expected, "total"), Some(3));
             assert_eq!(value(&snapshot, "alice", "gpt-4o", "total"), None);
             assert_eq!(value(&snapshot, "alice", "unknown", "total"), None);
@@ -525,7 +518,7 @@ mod tests {
         ctx.record_ai_metadata("openai_chat_completions_request.model", "novel-model");
         request(&filter, &mut ctx).await;
         set_counts(&mut ctx, 1, 2, 3);
-        let snapshot = emit(&filter, &mut ctx);
+        let snapshot = emit(&filter, &mut ctx).await;
         assert_eq!(value(&snapshot, "other", "other", "total"), Some(3));
         assert_eq!(value(&snapshot, "carol", "novel-model", "total"), None);
     }
@@ -541,7 +534,7 @@ mod tests {
         request(&filter, &mut ctx).await;
         set_counts(&mut ctx, 1, 2, 3);
         assert!(
-            emit(&filter, &mut ctx).is_empty(),
+            emit(&filter, &mut ctx).await.is_empty(),
             "unverified identity must not emit metrics"
         );
         assert!(
@@ -566,7 +559,7 @@ mod tests {
                 ctx.record_ai_metadata(META_TOKEN_STATUS, TOKEN_STATUS_OVERFLOW);
             }
             assert!(
-                emit(&filter, &mut ctx).is_empty(),
+                emit(&filter, &mut ctx).await.is_empty(),
                 "{mode} request must not emit metrics"
             );
         }
@@ -580,16 +573,8 @@ mod tests {
         ctx.record_ai_metadata(DEFAULT_TENANT_METADATA_KEY, "alice");
         request(&filter, &mut ctx).await;
         set_counts(&mut ctx, 10, 20, 30);
-        let recorder = metrics_util::debugging::DebuggingRecorder::new();
-        let snapshotter = recorder.snapshotter();
-        metrics::with_local_recorder(&recorder, || {
-            let mut body = Some(Bytes::from_static(b"chunk"));
-            drop(
-                filter
-                    .on_response_body(&mut ctx, &mut body, false)
-                    .expect("response hook should succeed"),
-            );
-        });
+        let body = Some(Bytes::from_static(b"chunk"));
+        let snapshotter = record_response_metrics(&filter, &mut ctx, body, false).await;
         assert!(
             snapshotter.snapshot().into_vec().is_empty(),
             "must wait for end of stream"

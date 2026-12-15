@@ -458,7 +458,7 @@ impl HttpFilter for OpenaiChatCompletionsToAnthropicStreamFilter {
         clippy::too_many_lines,
         reason = "This callback bounds and transforms each SSE body chunk in place"
     )]
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,

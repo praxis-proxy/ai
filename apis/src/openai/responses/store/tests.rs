@@ -496,7 +496,7 @@ async fn conformance_responses_on_request_body_does_not_arm_persistence_when_sto
         ));
         let raw = Bytes::from(serde_json::to_vec(&response).unwrap());
         let mut body = Some(raw.clone());
-        drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
         assert_eq!(body.as_ref(), Some(&raw));
         assert!(
             store
@@ -674,15 +674,15 @@ async fn on_response_continues_for_event_stream_200() {
 // on_response_body
 // -----------------------------------------------------------------------------
 
-#[test]
-fn on_response_body_releases_skipped_non_end_of_stream() {
+#[tokio::test]
+async fn on_response_body_releases_skipped_non_end_of_stream() {
     let filter = make_filter();
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut ctx = crate::test_utils::make_owned_filter_context(&req);
     ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
     let mut body = Some(Bytes::from_static(b"partial"));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, false).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, false).await.unwrap();
     assert!(
         matches!(action, FilterAction::Release),
         "should release non-persisted non-end-of-stream chunks"
@@ -705,7 +705,7 @@ async fn on_response_body_skips_streaming_persist_on_parse_error() {
     });
 
     let mut body: Option<Bytes> = None;
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "should skip persistence when stream had parse errors"
@@ -724,7 +724,7 @@ async fn on_response_body_skips_streaming_persist_on_incomplete_stream() {
     ctx.record_ai_metadata("responses.stream_incomplete", "true");
 
     let mut body: Option<Bytes> = None;
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "should skip persistence when stream was incomplete"
@@ -741,14 +741,14 @@ async fn on_response_body_skips_streaming_persist_when_no_state() {
     run_request_phase(&filter, &mut ctx).await;
 
     let mut body: Option<Bytes> = None;
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "should skip persistence when ResponsesState is absent"
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 #[expect(clippy::print_stdout, reason = "sentinel output for xtask conformance verification")]
 async fn conformance_responses_on_response_body_persists_streaming_response_at_eos() {
     let filter = make_filter();
@@ -775,7 +775,7 @@ async fn conformance_responses_on_response_body_persists_streaming_response_at_e
     });
 
     let mut body: Option<Bytes> = None;
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "should continue after persisting streaming response"
@@ -832,7 +832,7 @@ async fn on_response_body_releases_when_skip_persist_is_true() {
     ctx.record_ai_metadata("responses.skip_persist", "true");
     let mut body = Some(Bytes::from_static(b"{}"));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Release),
         "should release when skip_persist is true"
@@ -854,7 +854,7 @@ async fn on_response_body_releases_streaming_request_before_eos() {
     );
 
     let mut body = Some(Bytes::from_static(b"event: response.output_text.delta\n\n"));
-    let action = filter.on_response_body(&mut ctx, &mut body, false).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, false).await.unwrap();
     assert!(
         matches!(action, FilterAction::Release),
         "streaming response chunks should release before EOS"
@@ -1225,7 +1225,7 @@ async fn streaming_terminal_frame_persists_before_eos_release() {
     let mut terminal = Some(Bytes::from_static(
         b"event: response.completed\ndata: {\"type\":\"response.completed\"}\n\n",
     ));
-    let action = filter.on_response_body(&mut ctx, &mut terminal, false).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut terminal, false).await.unwrap();
     assert!(
         matches!(action, FilterAction::Release),
         "the terminal frame chunk is still released, only after persistence"
@@ -1246,7 +1246,7 @@ async fn streaming_terminal_frame_persists_before_eos_release() {
 
     // The subsequent empty end-of-stream callback must not persist again.
     let mut eos_body: Option<Bytes> = None;
-    let eos_action = filter.on_response_body(&mut ctx, &mut eos_body, true).unwrap();
+    let eos_action = filter.on_response_body(&mut ctx, &mut eos_body, true).await.unwrap();
     assert!(
         matches!(eos_action, FilterAction::Continue),
         "end-of-stream after a persisted terminal frame should continue"
@@ -1271,7 +1271,7 @@ async fn streaming_local_terminal_persists_before_release_and_only_once() {
         .local_stream_terminal_emitted = true;
 
     let mut terminal = Some(Bytes::from_static(b"event: response.completed\n\n"));
-    let action = filter.on_response_body(&mut ctx, &mut terminal, false).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut terminal, false).await.unwrap();
     assert!(matches!(action, FilterAction::Release));
     assert_eq!(
         store.upsert_count(),
@@ -1280,7 +1280,7 @@ async fn streaming_local_terminal_persists_before_release_and_only_once() {
     );
 
     let mut eos_body = None;
-    drop(filter.on_response_body(&mut ctx, &mut eos_body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut eos_body, true).await.unwrap());
     assert_eq!(
         store.upsert_count(),
         1,
@@ -1301,7 +1301,7 @@ async fn streaming_local_terminal_at_eos_still_persists() {
         .local_stream_terminal_emitted = true;
 
     let mut terminal = Some(Bytes::from_static(b"event: response.completed\n\n"));
-    drop(filter.on_response_body(&mut ctx, &mut terminal, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut terminal, true).await.unwrap());
     assert_eq!(store.upsert_count(), 1, "an EOS terminal must still be durable");
 }
 
@@ -1317,10 +1317,10 @@ async fn streaming_error_at_eos_does_not_persist_completed_upstream_snapshot() {
     // its deferred response.completed with a client-visible SSE error. The
     // inner step's error metadata does not reach this outer filter.
     let mut error = Some(Bytes::from_static(b"event: error\ndata: {\"type\":\"error\"}\n\n"));
-    let action = filter.on_response_body(&mut ctx, &mut error, false).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut error, false).await.unwrap();
     assert!(matches!(action, FilterAction::Release));
     let mut eos_body = None;
-    drop(filter.on_response_body(&mut ctx, &mut eos_body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut eos_body, true).await.unwrap());
     assert_eq!(store.upsert_count(), 0);
 }
 
@@ -1341,17 +1341,17 @@ async fn streaming_error_after_replay_decoder_overflow_does_not_persist() {
     );
     let mut body = Some(Bytes::from(created));
     assert!(matches!(
-        filter.on_response_body(&mut ctx, &mut body, false).unwrap(),
+        filter.on_response_body(&mut ctx, &mut body, false).await.unwrap(),
         FilterAction::Release
     ));
     for part in [b"event: er".as_slice(), b"ror\ndata: {\"type\":\"error\"}\n\n"] {
         let mut body = Some(Bytes::copy_from_slice(part));
         assert!(matches!(
-            filter.on_response_body(&mut ctx, &mut body, false).unwrap(),
+            filter.on_response_body(&mut ctx, &mut body, false).await.unwrap(),
             FilterAction::Release
         ));
     }
-    drop(filter.on_response_body(&mut ctx, &mut None, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut None, true).await.unwrap());
     assert_eq!(
         store.upsert_count(),
         0,
@@ -1371,7 +1371,7 @@ async fn streaming_terminal_frame_persist_failure_fails_closed() {
     let mut terminal = Some(Bytes::from_static(
         b"event: response.completed\ndata: {\"type\":\"response.completed\"}\n\n",
     ));
-    let result = filter.on_response_body(&mut ctx, &mut terminal, false);
+    let result = filter.on_response_body(&mut ctx, &mut terminal, false).await;
     assert!(
         result.is_err(),
         "a persistence failure on the terminal frame must fail closed so the client never observes response.completed"
@@ -1392,11 +1392,11 @@ async fn streaming_terminal_fail_open_error_is_not_retried_at_eos() {
     let mut ctx = armed_streaming_ctx(&filter, &req, store_dyn, "resp_410_open", true).await;
 
     let mut terminal = Some(Bytes::from_static(b"event: response.completed\n\n"));
-    assert!(filter.on_response_body(&mut ctx, &mut terminal, false).is_err());
+    assert!(filter.on_response_body(&mut ctx, &mut terminal, false).await.is_err());
     // A failure_mode: open pipeline suppresses the error above and delivers
     // the chunk. EOS must not retry state already consumed by that write.
     let mut eos_body = None;
-    let eos_action = filter.on_response_body(&mut ctx, &mut eos_body, true).unwrap();
+    let eos_action = filter.on_response_body(&mut ctx, &mut eos_body, true).await.unwrap();
     assert!(matches!(eos_action, FilterAction::Continue));
     assert_eq!(store.upsert_count(), 1);
 }
@@ -1434,7 +1434,7 @@ async fn streaming_terminal_frame_propagates_persist_rejection() {
     let mut terminal = Some(Bytes::from_static(
         b"event: response.completed\ndata: {\"type\":\"response.completed\"}\n\n",
     ));
-    let rejection = expect_reject(filter.on_response_body(&mut ctx, &mut terminal, false).unwrap());
+    let rejection = expect_reject(filter.on_response_body(&mut ctx, &mut terminal, false).await.unwrap());
     assert_eq!(
         rejection.status, 500,
         "a fail-closed persist rejection must propagate, not release response.completed"
@@ -1459,7 +1459,7 @@ async fn streaming_without_terminal_signal_persists_only_at_eos() {
     let mut ctx = armed_streaming_ctx(&filter, &req, store_dyn, "resp_937_fallback", false).await;
 
     let mut chunk = Some(Bytes::from_static(b"event: response.output_text.delta\n\n"));
-    let action = filter.on_response_body(&mut ctx, &mut chunk, false).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut chunk, false).await.unwrap();
     assert!(
         matches!(action, FilterAction::Release),
         "content chunks without a terminal signal release without persisting"
@@ -1471,7 +1471,7 @@ async fn streaming_without_terminal_signal_persists_only_at_eos() {
     );
 
     let mut eos_body: Option<Bytes> = None;
-    let eos_action = filter.on_response_body(&mut ctx, &mut eos_body, true).unwrap();
+    let eos_action = filter.on_response_body(&mut ctx, &mut eos_body, true).await.unwrap();
     assert!(
         matches!(eos_action, FilterAction::Continue),
         "end-of-stream should persist from accumulated state and continue"
@@ -1509,7 +1509,7 @@ async fn streaming_events_persist_at_terminal_seam() {
     // The deferred terminal frame arrives with the captured events; the seam
     // persists the record and then flushes the whole log before release.
     let mut chunk = Some(Bytes::from_static(SEAM_EVENTS_CHUNK));
-    let action = filter.on_response_body(&mut ctx, &mut chunk, false).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut chunk, false).await.unwrap();
     assert!(
         matches!(action, FilterAction::Release),
         "the terminal chunk is released after the record and log persist"
@@ -1551,7 +1551,7 @@ async fn streaming_event_flush_failure_fails_closed() {
     let mut ctx = armed_streaming_ctx(&filter, &req, store_dyn, "resp_seam_fail", true).await;
 
     let mut chunk = Some(Bytes::from_static(SEAM_EVENTS_CHUNK));
-    let result = filter.on_response_body(&mut ctx, &mut chunk, false);
+    let result = filter.on_response_body(&mut ctx, &mut chunk, false).await;
     assert!(
         result.is_err(),
         "a replay-log append failure must fail closed so the client never observes response.completed"
@@ -1575,7 +1575,7 @@ async fn streaming_events_over_budget_are_not_persisted() {
     let mut ctx = armed_streaming_ctx(&filter, &req, store_dyn, "resp_seam_budget", true).await;
 
     let mut chunk = Some(Bytes::from_static(SEAM_EVENTS_CHUNK));
-    let action = filter.on_response_body(&mut ctx, &mut chunk, false).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut chunk, false).await.unwrap();
     assert!(
         matches!(action, FilterAction::Release),
         "an over-budget capture never withholds the client bytes"
@@ -1613,7 +1613,7 @@ async fn streaming_single_event_over_line_default_is_captured() {
         "event: response.completed\ndata: {{\"type\":\"response.completed\",\"sequence_number\":0,\"pad\":\"{pad}\"}}\n\n"
     );
     let mut chunk = Some(Bytes::from(big_event));
-    let action = filter.on_response_body(&mut ctx, &mut chunk, false).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut chunk, false).await.unwrap();
     assert!(
         matches!(action, FilterAction::Release),
         "a within-budget large event is captured and released at the terminal seam"
@@ -1673,7 +1673,7 @@ async fn streaming_event_within_budget_but_over_raw_framing_is_captured() {
 
     let event = format!("event: {event_type}\ndata: {data}\n\n");
     let mut chunk = Some(Bytes::from(event));
-    let action = filter.on_response_body(&mut ctx, &mut chunk, false).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut chunk, false).await.unwrap();
     assert!(
         matches!(action, FilterAction::Release),
         "a within-budget event is captured and released at the terminal seam"
@@ -1708,7 +1708,7 @@ async fn on_response_body_buffers_persistable_non_end_of_stream() {
     run_request_phase(&filter, &mut ctx).await;
 
     let mut body = Some(Bytes::from_static(b"{\"id\":\"resp_partial\""));
-    let action = filter.on_response_body(&mut ctx, &mut body, false).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, false).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "persistable response should remain buffered before EOS"
@@ -1724,7 +1724,7 @@ async fn on_response_body_skips_when_body_is_none() {
     run_request_phase(&filter, &mut ctx).await;
     let mut body: Option<Bytes> = None;
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "should skip when body is None"
@@ -1748,7 +1748,7 @@ async fn on_response_body_continues_when_terminal_body_is_none() {
     drop(filter.on_response(&mut ctx).await.unwrap());
 
     let mut body: Option<Bytes> = None;
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "should skip terminal response with no body"
@@ -1764,7 +1764,7 @@ async fn on_response_body_skips_when_body_is_empty() {
     run_request_phase(&filter, &mut ctx).await;
     let mut body = Some(Bytes::new());
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "should skip when body is empty"
@@ -1780,7 +1780,7 @@ async fn on_response_body_skips_when_body_is_invalid_json() {
     run_request_phase(&filter, &mut ctx).await;
     let mut body = Some(Bytes::from_static(b"not json {{{"));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "should skip when body is invalid JSON"
@@ -1797,7 +1797,7 @@ async fn on_response_body_skips_when_id_field_missing() {
     let body_json = json!({"created_at": 1000, "model": "gpt-4.1"});
     let mut body = Some(Bytes::from(serde_json::to_vec(&body_json).unwrap()));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "should skip when id field is missing"
@@ -1814,7 +1814,7 @@ async fn on_response_body_skips_when_created_at_field_missing() {
     let body_json = json!({"id": "resp_test", "model": "gpt-4.1"});
     let mut body = Some(Bytes::from(serde_json::to_vec(&body_json).unwrap()));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "should skip when created_at field is missing"
@@ -1831,7 +1831,7 @@ async fn on_response_body_skips_when_model_field_missing() {
     let body_json = json!({"id": "resp_test", "created_at": 1000});
     let mut body = Some(Bytes::from(serde_json::to_vec(&body_json).unwrap()));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "should skip when model field is missing"
@@ -1856,7 +1856,7 @@ async fn on_response_body_persists_decimal_created_at() {
     });
     let mut body = Some(Bytes::from(serde_json::to_vec(&body_json).unwrap()));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "decimal created_at must continue after persist"
@@ -1875,7 +1875,7 @@ async fn on_response_body_persists_decimal_created_at() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 #[expect(clippy::print_stdout, reason = "sentinel output for xtask conformance verification")]
 async fn conformance_responses_on_response_body_persists_valid_response() {
     let filter = make_filter();
@@ -1897,7 +1897,7 @@ async fn conformance_responses_on_response_body_persists_valid_response() {
     });
     let mut body = Some(Bytes::from(serde_json::to_vec(&body_json).unwrap()));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "should continue after spawning persist task"
@@ -1957,7 +1957,7 @@ async fn on_response_body_persists_string_input_as_message_item() {
     });
     let mut body = Some(Bytes::from(serde_json::to_vec(&body_json).unwrap()));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "should continue after spawning persist task"
@@ -2015,7 +2015,10 @@ async fn on_response_body_uses_request_input_when_response_omits_input() {
     let mut response_body = Some(Bytes::from(serde_json::to_vec(&response_json).unwrap()));
 
     ctx.current_filter_id = Some(7);
-    let response_action = filter.on_response_body(&mut ctx, &mut response_body, true).unwrap();
+    let response_action = filter
+        .on_response_body(&mut ctx, &mut response_body, true)
+        .await
+        .unwrap();
     assert!(
         matches!(response_action, FilterAction::Continue),
         "response body phase should persist and continue"
@@ -2082,7 +2085,10 @@ async fn on_request_body_captures_input_from_state_without_reparsing_body() {
     let mut response_body = Some(Bytes::from(serde_json::to_vec(&response_json).unwrap()));
     ctx.current_filter_id = Some(7);
     assert!(matches!(
-        filter.on_response_body(&mut ctx, &mut response_body, true).unwrap(),
+        filter
+            .on_response_body(&mut ctx, &mut response_body, true)
+            .await
+            .unwrap(),
         FilterAction::Continue
     ));
 
@@ -2192,6 +2198,7 @@ async fn conformance_responses_pipeline_persists_after_format_request_body_class
     let mut response_body = Some(Bytes::from(serde_json::to_vec(&response_json).unwrap()));
     let response_body_action = pipeline
         .execute_http_response_body(&mut ctx, &mut response_body, true)
+        .await
         .unwrap();
     assert!(
         matches!(response_body_action, FilterAction::Continue),
@@ -2306,6 +2313,7 @@ async fn pipeline_persists_chunked_response_with_unarmed_conversations_filter() 
     let mut first_body = Some(full_body.slice(..split_at));
     let first_action = pipeline
         .execute_http_response_body(&mut ctx, &mut first_body, false)
+        .await
         .unwrap();
 
     // `StreamBuffer` releases the first chunk unchanged when a filter returns
@@ -2322,6 +2330,7 @@ async fn pipeline_persists_chunked_response_with_unarmed_conversations_filter() 
     assert!(matches!(
         pipeline
             .execute_http_response_body(&mut ctx, &mut second_body, true)
+            .await
             .unwrap(),
         FilterAction::Continue
     ));
@@ -2425,6 +2434,7 @@ async fn pipeline_persists_streaming_response_from_accumulated_state() {
     let mut chunk = Some(Bytes::from_static(b"event: response.output_text.delta\ndata: {}\n\n"));
     let chunk_action = pipeline
         .execute_http_response_body(&mut ctx, &mut chunk, false)
+        .await
         .unwrap();
     assert!(
         matches!(chunk_action, FilterAction::Release),
@@ -2447,6 +2457,7 @@ async fn pipeline_persists_streaming_response_from_accumulated_state() {
     let mut eos_body: Option<Bytes> = None;
     let eos_action = pipeline
         .execute_http_response_body(&mut ctx, &mut eos_body, true)
+        .await
         .unwrap();
     assert!(
         matches!(eos_action, FilterAction::Continue),
@@ -2669,6 +2680,7 @@ async fn pipeline_persists_rehydrated_messages_when_response_omits_input() {
     let mut response_body = Some(Bytes::from(serde_json::to_vec(&response_json).unwrap()));
     let response_body_action = pipeline
         .execute_http_response_body(&mut ctx, &mut response_body, true)
+        .await
         .unwrap();
     assert!(
         matches!(response_body_action, FilterAction::Continue),
@@ -2820,6 +2832,7 @@ async fn pipeline_persists_fallback_mcp_metadata_for_future_rehydrate() {
     let mut response_body = Some(Bytes::from(serde_json::to_vec(&response_json).unwrap()));
     let response_body_action = pipeline
         .execute_http_response_body(&mut ctx, &mut response_body, true)
+        .await
         .unwrap();
     assert!(
         matches!(response_body_action, FilterAction::Continue),
@@ -6604,7 +6617,7 @@ async fn on_response_body_persists_response_with_null_output() {
         "output": null
     });
     let mut body = Some(Bytes::from(serde_json::to_vec(&body_json).unwrap()));
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
 
     let record = store
@@ -6636,7 +6649,7 @@ async fn on_response_body_persists_response_with_no_output_field() {
         "input": [{"role": "user", "content": "Hello"}]
     });
     let mut body = Some(Bytes::from(serde_json::to_vec(&body_json).unwrap()));
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
 
     let record = store
@@ -6669,7 +6682,7 @@ async fn on_response_body_persists_response_with_non_array_output() {
         "output": {"type": "message", "content": "Hi"}
     });
     let mut body = Some(Bytes::from(serde_json::to_vec(&body_json).unwrap()));
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
 
     let record = store
@@ -6705,7 +6718,7 @@ async fn on_response_body_persists_response_with_object_input() {
         "output": [{"type": "message", "content": "Result"}]
     });
     let mut body = Some(Bytes::from(serde_json::to_vec(&body_json).unwrap()));
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
 
     let record = store
@@ -6741,7 +6754,7 @@ async fn on_response_body_persists_response_with_null_input() {
         "output": [{"type": "message", "content": "Result"}]
     });
     let mut body = Some(Bytes::from(serde_json::to_vec(&body_json).unwrap()));
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
 
     let record = store
@@ -6773,7 +6786,7 @@ async fn on_response_body_persists_response_with_no_input_field() {
         "output": [{"type": "message", "content": "Result"}]
     });
     let mut body = Some(Bytes::from(serde_json::to_vec(&body_json).unwrap()));
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
 
     let record = store
@@ -6811,7 +6824,7 @@ async fn on_response_body_persists_uses_trusted_owner_context() {
         "output": []
     });
     let mut body = Some(Bytes::from(serde_json::to_vec(&body_json).unwrap()));
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
 
     let record = store
@@ -8050,7 +8063,7 @@ async fn persist_buffered_body_with_forged_citations(state: Option<ResponsesStat
         STORED_CITATION_FILES_KEY: {"file-forged": "forged.txt"}
     });
     let mut body = Some(Bytes::from(serde_json::to_vec(&upstream).unwrap()));
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "buffered persist should continue"
