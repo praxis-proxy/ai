@@ -465,11 +465,9 @@ fn validate_and_deduplicate_refs(
 
 /// Reject files filters that share one catalog but sweep differently.
 ///
-/// Only `sweep_interval` and `sweep_batch_size` must agree. They change timing
-/// and never which rows are purged, so this is about predictable
-/// configuration, not safety. `abandon_after` follows each filter's upload
-/// timeouts and takes the largest value in [`DesiredReaper::merge`]. The check
-/// runs on the bindings, which are not collapsed with the refs.
+/// `sweep_interval` and `sweep_batch_size` must agree for predictable timing.
+/// The abandonment cutoff is shared by all files reapers. This check runs on
+/// all bindings, including those whose refs were deduplicated.
 #[cfg(feature = "openai-files")]
 fn validate_file_cleanup_conflicts(
     plans: &[ListenerStorePlan],
@@ -1111,7 +1109,7 @@ impl StoreProvisionService {
     /// than the second being silently dropped.
     ///
     /// A store with no registered backend in this generation is skipped.
-    /// Bindings that share a key combine in [`DesiredReaper::merge`]. Conflicting
+    /// The first binding for a key supplies the job. Conflicting
     /// TTL policies and differing sweep keys are rejected earlier by
     /// [`validate_reaper_policy_conflicts`] and [`validate_file_cleanup_conflicts`].
     fn desired_reapers(&self, plans: &[ListenerStorePlan]) -> HashMap<ReaperKey, DesiredReaper> {
@@ -1140,14 +1138,9 @@ impl StoreProvisionService {
                         continue;
                     },
                 };
-                // Accepted narrow edge: two backends that share the same tables but
-                // differ only in pool/compression have distinct effective keys, so
-                // each gets its own reaper sweeping those tables — harmless
-                // (idempotent, bounded) and a bizarre config.
-                desired
-                    .entry(key)
-                    .and_modify(|existing| existing.merge(&wanted))
-                    .or_insert(wanted);
+                // Distinct pools may sweep the same files table. Cleanup claims
+                // coordinate the work and all files reapers use one abandonment cutoff.
+                desired.entry(key).or_insert(wanted);
             }
         }
         desired
@@ -5186,11 +5179,10 @@ filter_chains:
             }
         }
 
-        fn policy(sweep_interval_ms: u64, abandon_after_secs: u64) -> FileCleanupPolicy {
+        fn policy(sweep_interval_ms: u64) -> FileCleanupPolicy {
             FileCleanupPolicy {
                 sweep_interval: Duration::from_millis(sweep_interval_ms),
                 batch_size: NonZeroU32::MIN,
-                abandon_after: Duration::from_secs(abandon_after_secs),
                 lease: Duration::from_mins(5),
                 store_delete_timeout: Duration::from_secs(30),
             }
@@ -5501,7 +5493,7 @@ filter_chains:
                 catalogs: Arc::default(),
             };
             let factories = HashMap::from([(factory.backend_id(), &factory as &dyn StoreBackendFactory)]);
-            let plans = [files_plan("a", policy(20, 300)), files_plan("b", policy(30, 300))];
+            let plans = [files_plan("a", policy(20)), files_plan("b", policy(30))];
             let message = validate_file_cleanup_conflicts(&plans, &factories)
                 .expect_err("different sweep settings on one catalog")
                 .to_string();
@@ -5511,18 +5503,8 @@ filter_chains:
         }
 
         #[test]
-        fn differing_abandon_after_is_allowed_on_one_catalog() {
-            let factory = RecordingCatalogFactory {
-                catalogs: Arc::default(),
-            };
-            let factories = HashMap::from([(factory.backend_id(), &factory as &dyn StoreBackendFactory)]);
-            let plans = [files_plan("a", policy(20, 300)), files_plan("b", policy(20, 1800))];
-            validate_file_cleanup_conflicts(&plans, &factories).expect("only upload timeouts differ");
-        }
-
-        #[test]
         fn within_listener_check_ignores_file_cleanup_specs() {
-            let declaration = |abandon_after_secs| {
+            let declaration = |sweep_interval_ms| {
                 (
                     StoreRef {
                         name: Arc::from(FILE_CATALOG_NAME),
@@ -5530,31 +5512,13 @@ filter_chains:
                         config: json!({}),
                     },
                     Some(ReaperDeclaration::FileCleanup {
-                        policy: policy(20, abandon_after_secs),
+                        policy: policy(sweep_interval_ms),
                         filter_config: serde_yaml::Value::Null,
                     }),
                 )
             };
-            validate_within_listener_declarations("web", &[declaration(300), declaration(1800)])
-                .expect("abandon_after may differ between filters of one catalog");
-        }
-
-        #[test]
-        fn merging_file_cleanups_takes_the_largest_abandon_after() {
-            let desired = |abandon_after_secs, tag: &str| {
-                let catalog: Arc<dyn praxis_ai_store::FileCatalog> = Arc::new(StubCatalog::sweeping());
-                DesiredReaper::FileCleanup {
-                    policy: policy(20, abandon_after_secs),
-                    catalog,
-                    store: tagged_store(tag, &Arc::default()),
-                }
-            };
-            let mut merged = desired(300, "first");
-            merged.merge(&desired(1800, "second"));
-            let DesiredReaper::FileCleanup { policy: merged, .. } = merged else {
-                unreachable!("merged a files cleanup");
-            };
-            assert_eq!(merged.abandon_after, Duration::from_secs(1800));
+            validate_within_listener_declarations("web", &[declaration(20), declaration(30)])
+                .expect("sweep interval conflicts are checked by validate_file_cleanup_conflicts");
         }
 
         #[test]

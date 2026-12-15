@@ -50,6 +50,7 @@ pub(crate) struct FilesConfig {
 
     /// Time allowed for one upload, from quota reservation through catalog
     /// completion (humantime, for example `15m`). Defaults to 5 minutes.
+    /// Together with `reconciliation_timeout`, it must be at most 60 minutes.
     #[serde(default = "default_upload_timeout", with = "humantime_serde")]
     pub upload_timeout: Duration,
 
@@ -669,26 +670,31 @@ mod tests {
     }
 
     #[test]
-    fn cleanup_policy_defaults_and_derives_abandon_after() {
+    fn cleanup_policy_defaults() {
         let policy = cleanup_policy_from_files(&yaml(&minimal())).expect("policy");
         assert_eq!(policy.sweep_interval, Duration::from_mins(1));
         assert_eq!(policy.batch_size.get(), 100);
-        // 5m upload + 10s reconciliation + 15m margin.
-        assert_eq!(policy.abandon_after, Duration::from_secs(5 * 60 + 10 + 15 * 60));
         assert_eq!(policy.lease, CLEANUP_LEASE);
         assert_eq!(policy.store_delete_timeout, STORE_DELETE_TIMEOUT);
     }
 
     #[test]
     fn cleanup_policy_follows_configured_keys() {
-        let text = format!(
-            "{}upload_timeout: 20m\nsweep_interval: 5s\nsweep_batch_size: 7\n",
-            minimal()
-        );
+        let text = format!("{}sweep_interval: 5s\nsweep_batch_size: 7\n", minimal());
         let policy = cleanup_policy_from_files(&yaml(&text)).expect("policy");
         assert_eq!(policy.sweep_interval, Duration::from_secs(5));
         assert_eq!(policy.batch_size.get(), 7);
-        assert_eq!(policy.abandon_after, Duration::from_secs(35 * 60 + 10));
+    }
+
+    #[test]
+    fn cleanup_policy_accepts_upload_limits_up_to_sixty_minutes() {
+        let at_limit = format!("{}upload_timeout: 59m\nreconciliation_timeout: 1m\n", minimal());
+        let policy = cleanup_policy_from_files(&yaml(&at_limit)).expect("60 minutes is allowed");
+        assert_eq!(policy, cleanup_policy_from_files(&yaml(&minimal())).expect("defaults"));
+
+        let over_limit = format!("{}upload_timeout: 60m\n", minimal());
+        let error = cleanup_policy_from_files(&yaml(&over_limit)).expect_err("default reconciliation exceeds the cap");
+        assert!(error.to_string().contains("must be at most 60 minutes"), "{error}");
     }
 
     #[test]

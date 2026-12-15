@@ -125,29 +125,6 @@ impl DesiredReaper {
             Self::FileCleanup { .. } => ReaperKind::FileCleanup,
         }
     }
-
-    /// Fold another binding of the same [`ReaperKey`] into this one.
-    ///
-    /// TTL keeps the first value: conflicting policies were rejected when the
-    /// plans were validated. Files keeps the first binding's store and takes the
-    /// largest `abandon_after`: it follows each filter's upload timeouts and only
-    /// delays failing a dead upload, so the longest one is the safe choice. The
-    /// sweep keys were validated to agree.
-    pub(crate) fn merge(&mut self, other: &Self) {
-        match (self, other) {
-            #[cfg(feature = "openai-files")]
-            (
-                Self::FileCleanup { policy, .. },
-                Self::FileCleanup {
-                    policy: other_policy, ..
-                },
-            ) => {
-                policy.abandon_after = policy.abandon_after.max(other_policy.abandon_after);
-            },
-            // TTL: first wins. Kinds never mix: they are part of the key.
-            _ => {},
-        }
-    }
 }
 
 impl ReaperJob {

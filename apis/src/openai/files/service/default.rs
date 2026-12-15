@@ -5,10 +5,7 @@
 
 mod upload;
 
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use praxis_ai_store::{FileCatalog, StateOwner};
@@ -23,8 +20,8 @@ pub enum FileServiceConfigError {
     /// The main upload deadline must allow time for the upload to run.
     #[error("upload_timeout must be greater than zero")]
     ZeroUploadTimeout,
-    /// The combined timeouts cannot form a monotonic clock deadline.
-    #[error("upload_timeout plus reconciliation_timeout exceeds the supported deadline range")]
+    /// The combined timeouts exceed 60 minutes.
+    #[error("upload_timeout plus reconciliation_timeout must be at most 60 minutes")]
     UploadDeadlineOutOfRange,
 }
 
@@ -43,6 +40,9 @@ pub struct FileServiceLimits {
 }
 
 impl FileServiceLimits {
+    /// Upper bound on the combined upload and reconciliation time across all Files services.
+    pub(crate) const MAX_UPLOAD_DURATION: Duration = Duration::from_mins(60);
+
     /// Maximum active upload duration, including reconciliation.
     pub const fn max_upload_duration(&self) -> Duration {
         self.max_upload_duration
@@ -60,7 +60,7 @@ impl FileServiceLimits {
     /// # Errors
     ///
     /// Returns [`FileServiceConfigError`] if `upload_timeout` is zero or the
-    /// combined timeouts cannot be added to the current monotonic clock reading.
+    /// combined timeouts exceed 60 minutes.
     pub fn new(
         upload_timeout: Duration,
         reconciliation_timeout: Duration,
@@ -71,7 +71,7 @@ impl FileServiceLimits {
         }
         let max_upload_duration = upload_timeout
             .checked_add(reconciliation_timeout)
-            .filter(|&duration| Instant::now().checked_add(duration).is_some())
+            .filter(|&duration| duration <= Self::MAX_UPLOAD_DURATION)
             .ok_or(FileServiceConfigError::UploadDeadlineOutOfRange)?;
         Ok(Self {
             upload_timeout,
@@ -101,7 +101,7 @@ impl DefaultFileService {
     /// Maximum active upload duration, including reconciliation.
     /// The reaper's abandonment threshold must exceed this by a safety margin.
     pub const fn max_upload_duration(&self) -> Duration {
-        self.limits.max_upload_duration
+        self.limits.max_upload_duration()
     }
 }
 
