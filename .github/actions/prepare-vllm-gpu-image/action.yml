@@ -34,6 +34,10 @@ inputs:
     description: Optional token for gated models, used only when the image must be built.
     required: false
     default: ""
+  published-digest:
+    description: Prevalidated registry digest required for full GPU qualification.
+    required: false
+    default: ""
   record:
     description: >-
       Optional path to write a JSON record of the image this job will serve
@@ -97,6 +101,7 @@ runs:
         revision: ${{ steps.spec.outputs.revision }}
         runtime: ${{ inputs.runtime }}
         reuse-local: "true"
+        published-digest: ${{ inputs.published-digest }}
         registry-username: ${{ inputs.registry-username }}
         registry-token: ${{ inputs.registry-token }}
         containerfile: ${{ inputs.containerfile }}

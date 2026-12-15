@@ -7,7 +7,8 @@ description: >-
   a stale tag would otherwise qualify a backend the commit under test never
   described. Anything else (no published tag, a registry that cannot be reached,
   differing provenance) reports `build-required=true` and leaves no image behind,
-  so the caller falls back to build-vllm-gpu. Either way the tag is local afterwards,
+  so the caller falls back to build-vllm-gpu. A supplied published digest makes
+  registry and provenance failures fatal. The tag is local after success,
   so start-vllm should always be passed `pull: "false"`. With `reuse-local`, an
   image already on the runner whose labels match is kept without a pull, so a
   later job on the same instance reuses what an earlier job pulled or built.
@@ -42,6 +43,12 @@ inputs:
       instance.
     required: false
     default: "false"
+  published-digest:
+    description: >-
+      Prevalidated Linux amd64 manifest digest. When set, pull or reuse that
+      exact image and fail if it is unavailable or has mismatched provenance.
+    required: false
+    default: ""
   containerfile:
     description: >-
       Containerfile whose sha256 is compared against the image's
@@ -76,11 +83,21 @@ runs:
         GHCR_USERNAME: ${{ inputs.registry-username }}
         GHCR_TOKEN: ${{ inputs.registry-token }}
         REUSE_LOCAL: ${{ inputs.reuse-local }}
+        PUBLISHED_DIGEST: ${{ inputs.published-digest }}
         CONTAINERFILE: ${{ inputs.containerfile }}
       run: |
         set -euo pipefail
 
         CONTAINERFILE="${CONTAINERFILE:-vllm/Containerfile}"
+        PUBLISHED_DIGEST="${PUBLISHED_DIGEST:-}"
+        image_to_pull="$IMAGE"
+        if [ -n "$PUBLISHED_DIGEST" ]; then
+          if ! [[ "$PUBLISHED_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+            echo "::error::Invalid prevalidated GPU image digest" >&2
+            exit 1
+          fi
+          image_to_pull="${IMAGE%:*}@$PUBLISHED_DIGEST"
+        fi
         expected_containerfile="$(sha256sum "$CONTAINERFILE" | awk '{print $1}')"
 
         # podman prints "<no value>" for a label docker reports as empty; treat
@@ -113,6 +130,10 @@ runs:
         }
 
         reject() {
+          if [ -n "$PUBLISHED_DIGEST" ]; then
+            echo "::error::Cannot use $image_to_pull: $1" >&2
+            exit 1
+          fi
           echo "::notice::Building $IMAGE from source: $1"
           # Drop the tag so the stale pull cannot shadow the local build.
           "$CONTAINER_RUNTIME" rmi -f "$IMAGE" > /dev/null 2>&1 || true
@@ -126,7 +147,21 @@ runs:
         # image. Keep it instead of pulling: after a local build the registry
         # holds a stale tag whose pull would replace the good image and force a
         # second build.
-        if [ "$REUSE_LOCAL" = "true" ] && \
+        if [ -n "$PUBLISHED_DIGEST" ] && [ "$REUSE_LOCAL" = "true" ] &&
+           "$CONTAINER_RUNTIME" image inspect "$image_to_pull" >/dev/null 2>&1; then
+          "$CONTAINER_RUNTIME" tag "$image_to_pull" "$IMAGE"
+          reason="$(mismatch local)"
+          if [ -n "$reason" ]; then
+            reject "$reason"
+          fi
+          echo "Reusing $image_to_pull already on this runner"
+          echo "build-required=false" >> "$GITHUB_OUTPUT"
+          echo "digest=$PUBLISHED_DIGEST" >> "$GITHUB_OUTPUT"
+          echo "source=runner" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+
+        if [ -z "$PUBLISHED_DIGEST" ] && [ "$REUSE_LOCAL" = "true" ] && \
            "$CONTAINER_RUNTIME" image inspect "$IMAGE" > /dev/null 2>&1 && \
            [ -z "$(mismatch local)" ]; then
           echo "Reusing $IMAGE already on this runner"
@@ -149,8 +184,12 @@ runs:
           fi
         fi
 
-        if ! "$CONTAINER_RUNTIME" pull "$IMAGE"; then
+        if ! "$CONTAINER_RUNTIME" pull "$image_to_pull"; then
           reject "no published image could be pulled"
+        fi
+
+        if [ -n "$PUBLISHED_DIGEST" ]; then
+          "$CONTAINER_RUNTIME" tag "$image_to_pull" "$IMAGE"
         fi
 
         reason="$(mismatch published)"
@@ -158,8 +197,11 @@ runs:
           reject "$reason"
         fi
 
-        digest="$("$CONTAINER_RUNTIME" image inspect "$IMAGE" \
-          --format '{{if .RepoDigests}}{{index .RepoDigests 0}}{{end}}' 2>/dev/null || true)"
+        digest="$PUBLISHED_DIGEST"
+        if [ -z "$digest" ]; then
+          digest="$("$CONTAINER_RUNTIME" image inspect "$IMAGE" \
+            --format '{{if .RepoDigests}}{{index .RepoDigests 0}}{{end}}' 2>/dev/null || true)"
+        fi
         echo "Reusing published $IMAGE (${digest:-digest unavailable})"
         echo "build-required=false" >> "$GITHUB_OUTPUT"
         echo "digest=$digest" >> "$GITHUB_OUTPUT"

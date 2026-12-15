@@ -36,7 +36,7 @@ def save():
 if args[:2] == ["image", "inspect"]:
     save()
     local = state["local"]
-    if local is None:
+    if local is None or ("@" in args[2] and args[2] != state.get("local_reference")):
         sys.exit(1)
     fmt = next((a.split("=", 1)[1] for a in args if a.startswith("--format=")), None)
     if fmt is None and "--format" in args:
@@ -54,8 +54,14 @@ if args[0] == "login":
     sys.exit(0 if state["login_ok"] else 1)
 if args[0] == "pull":
     state["local"] = state["registry"]
+    state["local_reference"] = args[1]
     save()
     sys.exit(0 if state["registry"] is not None else 1)
+if args[0] == "tag":
+    save()
+    assert args[1] == state["local_reference"]
+    assert args[2] == os.environ["IMAGE"]
+    sys.exit(0)
 if args[0] == "rmi":
     state["local"] = None
     save()
@@ -89,26 +95,47 @@ def labels(**overrides):
 
 
 class ResolveVllmGpuImageTest(unittest.TestCase):
-    def resolve(self, local, registry, reuse_local, *, runtime_name="docker", auth=False, login_ok=True):
+    def resolve(self, local, registry, reuse_local, *, runtime_name="docker", auth=False, login_ok=True,
+                digest="", local_reference=None, succeeds=True):
         with tempfile.TemporaryDirectory() as directory:
             directory = Path(directory)
             runtime = directory / runtime_name
             runtime.write_text(FAKE_RUNTIME, encoding="utf-8")
             runtime.chmod(0o755)
             state = directory / "state.json"
-            state.write_text(json.dumps({"local": local, "registry": registry, "calls": [], "login_ok": login_ok}))
+            state.write_text(json.dumps({"local": local, "registry": registry, "calls": [], "login_ok": login_ok,
+                                         "local_reference": local_reference}))
             output = directory / "output"
             output.touch()
             env = dict(os.environ, IMAGE=IMAGE, EXPECTED_MODEL=MODEL, EXPECTED_REVISION="",
                        GHCR_USERNAME="tester" if auth else "", GHCR_TOKEN="test-token" if auth else "",
-                       CONTAINER_RUNTIME=str(runtime), REUSE_LOCAL=reuse_local,
+                       CONTAINER_RUNTIME=str(runtime), REUSE_LOCAL=reuse_local, PUBLISHED_DIGEST=digest,
                        GITHUB_OUTPUT=str(output), FAKE_RUNTIME_STATE=str(state),
                        PATH=f"{Path(sys.executable).parent}{os.pathsep}{os.environ['PATH']}")
-            subprocess.run(["bash", "-c", action_script()], cwd=ROOT, env=env, check=True,
-                           capture_output=True, text=True)
+            result = subprocess.run(["bash", "-c", action_script()], cwd=ROOT, env=env,
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode == 0, succeeds, result.stderr + result.stdout)
             outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
             final = json.loads(state.read_text())
         return outputs, final
+
+    def test_pins_registry_pull_and_reuses_only_that_digest(self):
+        digest = "sha256:" + "d" * 64
+        reference = IMAGE.rsplit(":", 1)[0] + "@" + digest
+        outputs, state = self.resolve(labels(), labels(), "true", digest=digest)
+        self.assertEqual(outputs, {"build-required": "false", "digest": digest, "source": "registry"})
+        self.assertEqual(state["local_reference"], reference)
+        outputs, state = self.resolve(labels(), None, "true", digest=digest, local_reference=reference)
+        self.assertEqual(outputs, {"build-required": "false", "digest": digest, "source": "runner"})
+        self.assertNotIn("pull", state["calls"])
+
+    def test_pinned_pull_or_provenance_failure_cannot_request_a_build(self):
+        for registry in (None, labels(**{"praxis.vllm.inference-revision": "other"})):
+            with self.subTest(registry=registry):
+                outputs, state = self.resolve(None, registry, "true", digest="sha256:" + "d" * 64,
+                                              succeeds=False)
+                self.assertEqual(outputs, {})
+                self.assertIn("pull", state["calls"])
 
     def test_reuses_a_matching_image_an_earlier_job_prepared(self):
         # An earlier job built the image here; the registry still holds a stale

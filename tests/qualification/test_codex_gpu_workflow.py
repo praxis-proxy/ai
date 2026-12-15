@@ -46,7 +46,7 @@ class CodexGpuScheduleTest(unittest.TestCase):
         self.assertIn("github.event_name == 'schedule' ||", start)
         self.assertIn(
             "github.event_name == 'schedule' && !inputs.scheduled_codex_candidate",
-            " ".join(job_body("gpu-start-suite-runner").split()),
+            " ".join(job_body("gpu-published-image").split()),
         )
         self.assertIn("inputs.scheduled_codex_candidate && 'g6e.12xlarge'", start)
         for job in ("vllm-responses", "vllm-live-cpu", "vllm-responses-postgres"):
@@ -106,8 +106,10 @@ class GpuRunnerSplitTest(unittest.TestCase):
         ):
             with self.subTest(launch=launch):
                 start_header = job_body(launch).split("    steps:", 1)[0]
-                self.assertIn("needs: [gpu-validate-dispatch]", start_header)
-                self.assertIn("needs.gpu-validate-dispatch.result == 'success'", start_header)
+                self.assertIn("gpu-published-image", start_header)
+                self.assertIn("needs.gpu-published-image.result == 'success'", start_header)
+                self.assertIn("needs.gpu-published-image.outputs.digest != ''", start_header)
+                self.assertIn("image-digest: ${{ needs.gpu-published-image.outputs.digest }}", start_header)
                 teardown = job_body(stop)
                 self.assertIn("always() &&", teardown)
                 for output in ("label", "ec2-instance-id", "ec2-instance-region"):
@@ -116,6 +118,8 @@ class GpuRunnerSplitTest(unittest.TestCase):
                     if name in jobs:
                         header = job_body(name).split("    steps:", 1)[0]
                         self.assertIn(f"runs-on: ${{{{ needs.{launch}.outputs.label }}}}", header)
+                        self.assertIn(f"published-digest: ${{{{ needs.{launch}.outputs.image-digest }}}}",
+                                      job_body(name))
                         self.assertIn(name, teardown)
                         if name != suite:
                             self.assertNotIn(suite, header)
@@ -135,7 +139,11 @@ class GpuRunnerSplitTest(unittest.TestCase):
         self.assertIn('echo "PRAXIS_AI_BIN=$praxis_binary" >> "$GITHUB_ENV"', claude_build)
 
     def test_responses_runner_only_launches_for_full_qualification(self):
-        header = " ".join(job_body("gpu-start-suite-runner").split("    steps:", 1)[0].split())
+        header = " ".join(job_body("gpu-published-image").split("    steps:", 1)[0].split())
+        self.assertIn("needs.gpu-validate-dispatch.result == 'success'", header)
+        acceptance = " ".join(job_body("gpu-start-runner").split("    steps:", 1)[0].split())
+        self.assertIn("needs.gpu-published-image.result == 'skipped'", acceptance)
+        self.assertIn("inputs.scheduled_codex_candidate || (github.event_name == 'workflow_dispatch' && !inputs.run_live_vllm)", acceptance)
         self.assertIn("github.event_name == 'workflow_dispatch' && inputs.run_live_vllm", header)
         self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", header)
         self.assertIn("github.event.pull_request.user.login != 'dependabot[bot]'", header)
