@@ -2,7 +2,7 @@
 #
 # Map trusted complexity evidence to a residency-permitted published model.
 # The included overlay is a controlled publication fixture, not a MaaS catalog.
-# Without the #2338 evidence producer this example fails closed with 503.
+# Without the embedded classifier from #2405 this example fails closed with 503.
 #
 # Usage:
 #   cargo run -p praxis-ai-proxy --features complexity-policy -- -c examples/configs/complexity-policy.yaml
@@ -30,7 +30,7 @@ filter_chains:
           - unless:
               path: /v1/chat/completions
         status: 404
-      # Install the qualified #2338 classifier BEFORE this filter in auto mode.
+      # Install the qualified embedded classifier BEFORE this filter in auto mode.
       # Its body hook publishes ComplexityEvidence into request extensions.
       - filter: model_selection
         conditions:

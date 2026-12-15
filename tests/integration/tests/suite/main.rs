@@ -41,6 +41,8 @@ mod a2a;
 mod agentic_mocks;
 mod anthropic_messages;
 mod body_contracts;
+#[cfg(feature = "complexity-policy")]
+mod classifier_conformance;
 mod claude_code;
 mod claude_code_vllm;
 #[cfg(all(feature = "openai-agentic-loop", feature = "store-sqlite", unix))]

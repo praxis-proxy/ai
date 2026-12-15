@@ -3,6 +3,8 @@
 
 //! Request-local handoff from classification to policy; never populated from headers.
 
+use std::time::Instant;
+
 use serde::Deserialize;
 
 /// Complexity taxonomy understood by the policy configuration.
@@ -68,25 +70,115 @@ pub struct RankedComplexity {
     pub score: f32,
 }
 
+/// Structurally validated evidence. The policy separately checks revision compatibility.
+#[derive(Clone, Debug)]
+pub struct RankedEvidence {
+    /// Provenance of the original scores.
+    pub(super) revision: ClassifierRevision,
+    /// Complete received order, preserved for downstream consumers.
+    ranked: Box<[RankedComplexity]>,
+    /// Top validated taxonomy label.
+    pub(super) top: Complexity,
+    /// Raw top-minus-second difference, widened before subtraction.
+    pub(super) margin: f64,
+}
+
+impl RankedEvidence {
+    /// Validate the producer's ranking once, retaining its original order and scores.
+    ///
+    /// # Errors
+    /// Rejects a missing runner-up, non-finite score, unknown or duplicate label,
+    /// or ascending/out-of-bounds ranking. The embedded producer publishes the returned defect.
+    pub fn new(revision: ClassifierRevision, ranked: Box<[RankedComplexity]>) -> Result<Self, EvidenceDefect> {
+        let [top, second, ..] = ranked.as_ref() else {
+            return Err(if ranked.is_empty() {
+                EvidenceDefect::MalformedRanking
+            } else {
+                EvidenceDefect::MissingRunnerUp
+            });
+        };
+        if ranked.len() > 4 {
+            return Err(EvidenceDefect::MalformedRanking);
+        }
+        for (index, entry) in ranked.iter().enumerate() {
+            if !entry.score.is_finite()
+                || Complexity::parse(&entry.label).is_none()
+                || ranked
+                    .iter()
+                    .take(index)
+                    .any(|prior| prior.label == entry.label || prior.score < entry.score)
+            {
+                return Err(EvidenceDefect::MalformedRanking);
+            }
+        }
+        let label = Complexity::parse(&top.label).ok_or(EvidenceDefect::MalformedRanking)?;
+        let margin = f64::from(top.score) - f64::from(second.score);
+        Ok(Self {
+            revision,
+            ranked,
+            top: label,
+            margin,
+        })
+    }
+
+    /// Validated raw ranking in producer order.
+    #[must_use]
+    pub fn ranked(&self) -> &[RankedComplexity] {
+        &self.ranked
+    }
+}
+
+/// Bounded evidence defect reported by the embedded producer or ranking validator.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EvidenceDefect {
+    /// The embedded producer could not validate its result.
+    InvalidResult,
+    /// The ranking violated the complexity taxonomy, count, order or score contract.
+    MalformedRanking,
+    /// Only one score was available.
+    MissingRunnerUp,
+    /// Evidence came from an incompatible classifier or score contract.
+    IncompatibleRevision,
+}
+
+impl EvidenceDefect {
+    /// Stable evidence defect for observation.
+    pub(super) const fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidResult => "invalid_result",
+            Self::MalformedRanking => "malformed_ranking",
+            Self::MissingRunnerUp => "missing_runner_up",
+            Self::IncompatibleRevision => "incompatible_revision",
+        }
+    }
+}
+
+/// The caller budget already resolved by the embedded producer or request runtime.
+///
+/// Publish it in request extensions before selection. A missing budget is
+/// unknown. The classifier's own cutoff is not the caller's deadline.
+#[derive(Clone, Copy, Debug)]
+pub enum ClassificationRequestBudget {
+    /// The existing absolute deadline for the caller's request.
+    Deadline(Instant),
+    /// The request runtime determined that the caller has no finite deadline.
+    Unbounded,
+}
+
 /// Transport-neutral request handoff for the complexity policy.
 ///
-/// The classifier adapter inserts this into `ctx.extensions` only for the
+/// The embedded producer inserts this into `ctx.extensions` only for the
 /// current request. It must qualify supported input/completeness and validate
 /// correlation before publishing. Cancellation ends the request without an
-/// outcome. The adapter maps its own failures into the categories below.
+/// outcome. The producer maps runtime failures into the categories below.
 #[derive(Clone, Debug)]
 #[expect(
     clippy::large_enum_variant,
     reason = "request extensions already box the outcome; avoid another allocation for the normal ranking"
 )]
 pub enum ComplexityEvidence {
-    /// Received ranking for the pinned classifier tuple.
-    Ranked {
-        /// Provenance of these scores.
-        revision: ClassifierRevision,
-        /// Received order; policy never sorts or chooses a lower-ranked label.
-        ranked: Box<[RankedComplexity]>,
-    },
+    /// Ranked result validated by the producer boundary.
+    Classified(RankedEvidence),
     /// The classifier ran but did not produce usable evidence.
     Abstained,
     /// The request was unsupported or exceeded a documented input limit.
@@ -98,8 +190,8 @@ pub enum ComplexityEvidence {
         /// Diagnostic detail, independent of the fallback decision.
         cause: ClassificationCause,
     },
-    /// The adapter detected malformed, incompatible, or uncorrelated evidence.
-    InvalidEvidence,
+    /// The embedded producer detected malformed, incompatible, or uncorrelated evidence.
+    InvalidEvidence(EvidenceDefect),
 }
 
 /// Canonical runtime failure categories.
@@ -107,7 +199,7 @@ pub enum ComplexityEvidence {
 pub enum ClassificationFailure {
     /// The classifier could not run.
     Unavailable,
-    /// The classifier or its outbound path could not admit the work.
+    /// The embedded executor could not admit the work.
     Overload,
     /// Classification did not complete within its allowed time.
     Timeout,
@@ -118,18 +210,10 @@ pub enum ClassificationFailure {
 pub enum ClassificationCause {
     /// A local classifier runtime failed.
     Runtime,
-    /// Establishing the connection failed.
-    Connect,
-    /// I/O failed after connection setup.
-    Io,
-    /// An open circuit prevented the call.
-    CircuitOpen,
     /// Local admission could not accept work.
     LocalAdmission,
     /// A local classification deadline elapsed.
     LocalDeadline,
-    /// A remote classifier reported a failure.
-    Remote,
 }
 
 impl ClassificationCause {
@@ -137,17 +221,13 @@ impl ClassificationCause {
     pub(super) const fn as_str(self) -> &'static str {
         match self {
             Self::Runtime => "runtime",
-            Self::Connect => "connect",
-            Self::Io => "io",
-            Self::CircuitOpen => "circuit_open",
             Self::LocalAdmission => "local_admission",
             Self::LocalDeadline => "local_deadline",
-            Self::Remote => "remote",
         }
     }
 }
 
-/// Why an adapter skipped classification.
+/// Why the embedded producer skipped classification.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NotAttemptedReason {
     /// The request shape was unsupported.
@@ -170,7 +250,7 @@ impl NotAttemptedReason {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
 #[serde(rename_all = "snake_case")]
 pub enum DegradeReason {
-    /// Runtime or transport unavailable.
+    /// The embedded classifier runtime is unavailable.
     Unavailable,
     /// Classification capacity exhausted.
     Overload,
@@ -187,7 +267,7 @@ pub enum DegradeReason {
 }
 
 impl DegradeReason {
-    /// Stable observation value; never includes remote error messages.
+    /// Stable observation value; never includes classifier error details.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {

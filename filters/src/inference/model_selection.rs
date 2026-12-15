@@ -63,9 +63,10 @@ fn default_header() -> String {
 ///
 /// Implementations return a published model accepted by the pool router, including
 /// any explicitly configured fallback, or a client-safe rejection from the degrade
-/// policy. Classifier transport owns timeouts/cancellation; an evidence-consuming
-/// selector owns policy and degradation and must not log request content. The
-/// supplied JSON object has no `model` member, so client intent cannot bias selection.
+/// policy. The embedded classifier runtime and request lifecycle own timeouts
+/// and cancellation. The selector owns policy and degradation and must not log
+/// request content. The supplied JSON object has no `model` member, so client
+/// intent cannot bias selection.
 /// This auto-route boundary uses `serde_json::Value`: its input must fit that
 /// representation's numeric range. Respect-client does not impose this constraint.
 /// Selection runs during request-body pre-read, before ordinary `on_request`
@@ -222,8 +223,8 @@ impl ModelSelectionFilter {
     /// Build with the semantic-routing implementation; respect mode never calls it.
     ///
     /// The semantic-routing registration factory can capture this shared selector.
-    /// This entry point supplies no classifier transport and cannot be combined
-    /// with a configured complexity policy.
+    /// This entry point supplies no embedded classifier producer and cannot be
+    /// combined with a configured complexity policy.
     ///
     /// # Errors
     /// Returns an error for unknown fields/modes or an unsafe promotion header.
@@ -461,18 +462,6 @@ impl HttpFilter for ModelSelectionFilter {
 /// Endpoint guard for direct use outside a conditioned pipeline.
 fn is_chat_completion(request: &praxis_filter::Request) -> bool {
     request.method == http::Method::POST && request.uri.path() == "/v1/chat/completions"
-}
-
-/// Consult any caller deadline already installed by the framework in pre-read.
-#[cfg(feature = "complexity-policy")]
-pub(super) fn request_budget_remains(ctx: &HttpFilterContext<'_>) -> bool {
-    ctx.extensions
-        .get::<praxis_core::grpc::GrpcDeadline>()
-        .is_none_or(|deadline| !deadline.is_expired())
-        && ctx
-            .extensions
-            .get::<praxis_filter::IterationState>()
-            .is_none_or(|iteration| std::time::Instant::now() < iteration.deadline())
 }
 
 /// Validate JSON syntax and borrow only the model; unrelated values are backend-owned.

@@ -10,6 +10,8 @@
     reason = "test assertions and controlled fixtures"
 )]
 
+use std::time::Duration;
+
 use bytes::Bytes;
 use http::Method;
 use praxis_filter::{FilterAction, SelectedUpstreamBodyOutcome};
@@ -57,7 +59,7 @@ fn complexity_policy_metrics_and_logs_have_bounded_labels_and_no_prompt() {
     let (_file, config) = fixture();
     let mut policy = policy(&config);
     policy.config.on_failure.insert(
-        DegradeReason::InvalidEvidence,
+        FailurePolicyReason::InvalidEvidence,
         FailureAction::Fallback {
             model: "small-model".into(),
         },
@@ -89,7 +91,7 @@ fn complexity_policy_metrics_and_logs_have_bounded_labels_and_no_prompt() {
         key.key().labels().map(|label| (label.key(), label.value())).collect();
     for (key, value) in [
         ("chosen_model", "small-model"),
-        ("complexity_label", "unknown"),
+        ("complexity_label", "none"),
         ("policy_revision", "example-policy-1"),
         ("outcome", "degraded"),
         ("degrade_reason", "invalid_evidence"),
@@ -128,16 +130,17 @@ fn policy(config: &serde_yaml::Value) -> ComplexityPolicy {
 }
 
 fn evidence(policy: &ComplexityPolicy, labels: &[(&str, f32)]) -> ComplexityEvidence {
-    ComplexityEvidence::Ranked {
-        revision: policy.config.classifier.clone(),
-        ranked: labels
+    RankedEvidence::new(
+        policy.config.classifier.clone(),
+        labels
             .iter()
             .map(|(label, score)| RankedComplexity {
                 label: (*label).into(),
                 score: *score,
             })
             .collect(),
-    }
+    )
+    .map_or_else(ComplexityEvidence::InvalidEvidence, ComplexityEvidence::Classified)
 }
 
 #[test]
@@ -172,7 +175,7 @@ fn complexity_policy_mapping_margin_and_unmapped_are_deterministic() {
 }
 
 #[test]
-fn complexity_policy_rejects_bad_rankings_and_unqualified_scores() {
+fn complexity_policy_rejects_bad_rankings() {
     let (_file, config) = fixture();
     let policy = policy(&config);
     for labels in [
@@ -181,21 +184,39 @@ fn complexity_policy_rejects_bad_rankings_and_unqualified_scores() {
         vec![("SIMPLE", f32::INFINITY), ("REASONING", 0.1)],
         vec![("SIMPLE", 0.1), ("REASONING", 0.9)],
         vec![("SIMPLE", 0.9), ("SIMPLE", 0.1)],
+        vec![("SIMPLE", 0.9), ("UNKNOWN", 0.1)],
+        vec![
+            ("SIMPLE", 4.0),
+            ("MEDIUM", 3.0),
+            ("COMPLEX", 2.0),
+            ("REASONING", 1.0),
+            ("SIMPLE", 0.0),
+        ],
     ] {
-        assert_eq!(
-            policy.evaluate(Some(&evidence(&policy, &labels))),
-            Err(DegradeReason::InvalidEvidence)
-        );
+        assert!(matches!(
+            evidence(&policy, &labels),
+            ComplexityEvidence::InvalidEvidence(EvidenceDefect::MalformedRanking)
+        ));
     }
+    assert!(matches!(
+        evidence(&policy, &[("SIMPLE", 0.9)]),
+        ComplexityEvidence::InvalidEvidence(EvidenceDefect::MissingRunnerUp)
+    ));
+}
+
+#[test]
+fn complexity_policy_rejects_unqualified_score_revisions() {
+    let (_file, config) = fixture();
+    let policy = policy(&config);
     let mut changed = evidence(&policy, &[("SIMPLE", 0.9), ("COMPLEX", 0.1)]);
-    if let ComplexityEvidence::Ranked { revision, .. } = &mut changed {
-        revision.tokenizer_revision = "new".into();
+    if let ComplexityEvidence::Classified(classified) = &mut changed {
+        classified.revision.tokenizer_revision = "new".into();
     }
     assert_eq!(policy.evaluate(Some(&changed)), Err(DegradeReason::InvalidEvidence));
     assert_eq!(policy.evaluate(None), Err(DegradeReason::InvalidEvidence));
-    if let ComplexityEvidence::Ranked { revision, .. } = &mut changed {
-        revision.tokenizer_revision = policy.config.classifier.tokenizer_revision.clone();
-        revision.score_semantics = "unqualified-score-kind".into();
+    if let ComplexityEvidence::Classified(classified) = &mut changed {
+        classified.revision.tokenizer_revision = policy.config.classifier.tokenizer_revision.clone();
+        classified.revision.score_semantics = "unqualified-score-kind".into();
     }
     assert_eq!(policy.evaluate(Some(&changed)), Err(DegradeReason::InvalidEvidence));
 }
@@ -293,7 +314,7 @@ async fn complexity_policy_selection_is_request_local_and_observable() {
 #[tokio::test]
 #[expect(
     clippy::too_many_lines,
-    reason = "verify canonical failure and preserved cause across the local and remote cases"
+    reason = "verify every embedded classifier failure and its bounded cause"
 )]
 async fn complexity_policy_preserves_distinct_failures_and_explicit_fallback() {
     let (_file, config) = fixture();
@@ -305,23 +326,13 @@ async fn complexity_policy_preserves_distinct_failures_and_explicit_fallback() {
             DegradeReason::Timeout,
         ),
         (
-            ClassificationFailure::Timeout,
-            ClassificationCause::Remote,
-            DegradeReason::Timeout,
-        ),
-        (
             ClassificationFailure::Overload,
             ClassificationCause::LocalAdmission,
             DegradeReason::Overload,
         ),
         (
-            ClassificationFailure::Overload,
-            ClassificationCause::Remote,
-            DegradeReason::Overload,
-        ),
-        (
             ClassificationFailure::Unavailable,
-            ClassificationCause::Connect,
+            ClassificationCause::Runtime,
             DegradeReason::Unavailable,
         ),
     ] {
@@ -347,6 +358,38 @@ async fn complexity_policy_preserves_distinct_failures_and_explicit_fallback() {
     assert!(policy.degrade(DegradeReason::InvalidEvidence, true).is_err());
 }
 
+#[test]
+fn complexity_policy_observes_caller_expiry_alongside_classifier_timeout() {
+    let (_file, config) = fixture();
+    let policy = policy(&config);
+    let request = make_request(Method::POST, "/v1/chat/completions");
+    let now = Instant::now();
+    for (deadline, expired) in [(now, true), (now + Duration::from_secs(60), false)] {
+        let mut ctx = make_filter_context(&request);
+        ctx.extensions.insert(ClassificationRequestBudget::Deadline(deadline));
+        ctx.extensions.insert(ComplexityEvidence::Failed {
+            failure: ClassificationFailure::Timeout,
+            cause: ClassificationCause::LocalDeadline,
+        });
+
+        let output = capture_log_output(|| {
+            let rejection = futures::executor::block_on(policy.select_model(&mut ctx, &Map::new())).unwrap_err();
+            assert_eq!(rejection.status, 503);
+        });
+        let metadata = &ctx.filter_metadata;
+        assert_eq!(metadata.get("complexity_policy.degrade_reason"), Some("timeout"));
+        assert_eq!(
+            metadata.get("complexity_policy.classifier_cause"),
+            Some("local_deadline")
+        );
+        let observed_expiry = metadata.get("complexity_policy.caller_deadline_expired");
+        assert_eq!(observed_expiry, expired.then_some("true"));
+        assert!(output.contains("classifier_cause=\"local_deadline\""), "{output}");
+        let expected = format!("caller_deadline_expired={expired}");
+        assert!(output.contains(&expected), "{output}");
+    }
+}
+
 #[tokio::test]
 #[expect(
     clippy::too_many_lines,
@@ -357,7 +400,7 @@ async fn complexity_policy_requires_verified_pool_route_before_forwarding() {
     let policy = policy(&config);
     let filter = ModelSelectionFilter::from_config(&config).unwrap();
     let mut request = make_request(Method::POST, "/v1/chat/completions");
-    // Real adapters materialize the pre-read stamp before the request phase.
+    // Selection integration materializes the pre-read stamp before the request phase.
     request
         .headers
         .insert("x-gateway-model-name", "small-model".parse().unwrap());
@@ -426,7 +469,7 @@ fn complexity_policy_targets_reuse_the_merged_model_identity_contract() {
         policy.config.mappings.remove(&Complexity::Simple);
         policy.config.on_failure.clear();
         policy.config.on_failure.insert(
-            DegradeReason::LowMargin,
+            FailurePolicyReason::LowMargin,
             FailureAction::Fallback { model: model.into() },
         );
         let error = policy.config.validate(&catalog).unwrap_err();
@@ -500,7 +543,7 @@ fn complexity_policy_evaluation_benchmark() {
         &[("REASONING", 1.0), ("COMPLEX", 0.6), ("MEDIUM", 0.3), ("SIMPLE", 0.1)],
     );
     let iterations = 1_000_000_u32;
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     for _ in 0..iterations {
         assert!(
             std::hint::black_box(&policy)
@@ -594,15 +637,24 @@ fn complexity_policy_reject_status_is_validated_during_deserialization() {
 }
 
 #[test]
-fn complexity_policy_cannot_override_the_overload_status_or_configure_a_separate_timeout() {
+fn complexity_policy_enforces_failure_statuses_and_timeout_configuration() {
     let (_file, config) = fixture();
-    for (reason, action) in [
-        ("overload", "{action: reject, status: 429}"),
-        ("timeout", "{action: fallback, model: small-model}"),
+    for (reason, action, accepted) in [
+        ("overload", "{action: reject, status: 429}", false),
+        ("abstain", "{action: reject, status: 429}", false),
+        ("low_margin", "{action: reject, status: 429}", false),
+        ("timeout", "{action: fallback, model: small-model}", false),
+        ("abstain", "{action: reject, status: 503}", true),
+        ("low_margin", "{action: reject, status: 503}", true),
+        ("unavailable", "{action: reject, status: 429}", true),
     ] {
         let mut changed = config.clone();
         changed["complexity_policy"]["on_failure"][reason] = serde_yaml::from_str(action).unwrap();
-        assert!(ModelSelectionFilter::from_config(&changed).is_err());
+        assert_eq!(
+            ModelSelectionFilter::from_config(&changed).is_ok(),
+            accepted,
+            "{reason}: {action}"
+        );
     }
 }
 

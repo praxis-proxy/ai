@@ -203,7 +203,7 @@ is available to the selector; deployments must establish any identity it needs
 at that earlier stage. It must not recover a model preference from the original request or
 client headers. It returns a published model or client-safe `Rejection`
 carrying the failure status, body, and headers. Producer deadlines and
-cancellation belong to the classifier adapter and runtime.
+cancellation belong to the embedded classifier producer and request runtime.
 
 Use the experimental [complexity policy](complexity-policy.md) for automatic
 mapping and classifier degradation over typed evidence and the published
@@ -258,6 +258,6 @@ unchanged.
 
 ## Integration follow-up
 
-Production classifier transport and session affinity remain integration work.
+Production embedded classifier integration and session affinity remain integration work.
 Coordinate effective-model display with the UI owners when wiring its
 consumers.

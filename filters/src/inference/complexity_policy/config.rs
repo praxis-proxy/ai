@@ -12,7 +12,7 @@ use praxis_ai_apis::promotion::is_promotable_value;
 use praxis_filter::FilterError;
 use serde::Deserialize;
 
-use super::{ClassifierRevision, Complexity, DegradeReason};
+use super::{ClassifierRevision, Complexity};
 use crate::routing::{
     descriptor::CapabilityKind,
     overlay::{ExpectedOverlayScope, RouteSnapshot},
@@ -36,11 +36,29 @@ pub(crate) struct ComplexityPolicyConfig {
     /// A subset is allowed; an unmapped top label follows `on_failure` rather than a lower-ranked mapping.
     pub mappings: BTreeMap<Complexity, Mapping>,
     /// Explicit degradation decisions. Missing entries reject with 503.
-    /// Each reason maps to `{action: fallback, model: ...}` or `{action: reject, status: ...}`.
+    /// Each key maps to `{action: fallback, model: ...}` or `{action: reject, status: ...}`.
     /// Overload must reject with 503. Timeout shares the unavailable policy while the caller has budget.
     /// All fallback models use the same publication and residency checks.
     #[serde(default)]
-    pub on_failure: BTreeMap<DegradeReason, FailureAction>,
+    pub on_failure: BTreeMap<FailurePolicyReason, FailureAction>,
+}
+
+/// Configurable failure-table keys. Timeouts reuse `unavailable` while budget remains.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum FailurePolicyReason {
+    /// The embedded classifier runtime is unavailable.
+    Unavailable,
+    /// The embedded executor could not admit the work.
+    Overload,
+    /// The classifier declined to classify or intentionally skipped the request.
+    Abstain,
+    /// Evidence is missing, malformed, incompatible, or otherwise unusable.
+    InvalidEvidence,
+    /// A known top label has no configured mapping.
+    UnmappedLabel,
+    /// The top-two score margin is below the configured threshold.
+    LowMargin,
 }
 
 /// A model reference and its required raw-score margin.
@@ -54,7 +72,7 @@ pub(crate) struct Mapping {
     pub min_margin: f32,
 }
 
-/// The small policy-map/degradation handoff; transport and failure-policy integration remain separate.
+/// Policy-map and degradation config, separate from classifier execution.
 #[derive(Debug, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum FailureAction {
@@ -65,7 +83,7 @@ pub(crate) enum FailureAction {
     },
     /// OpenAI-shaped failure before any inference forwarding.
     Reject {
-        /// Only 429 and 503 are supported by this degradation boundary.
+        /// Use 503 for `overload`, `abstain` and `low_margin` rejections. Other rejection entries accept 429 or 503.
         status: RejectionStatus,
     },
 }
@@ -121,22 +139,19 @@ impl ComplexityPolicyConfig {
     /// Validate the allowed action and any publication reference for one reason.
     fn validate_failure(
         &self,
-        reason: DegradeReason,
+        reason: FailurePolicyReason,
         action: &FailureAction,
         catalog: &RouteSnapshot,
     ) -> Result<(), FilterError> {
-        if reason == DegradeReason::Timeout {
-            return Err("complexity_policy: configure timeout handling under unavailable".into());
-        }
         match action {
-            FailureAction::Fallback { .. } if reason == DegradeReason::Overload => {
+            FailureAction::Fallback { .. } if reason == FailurePolicyReason::Overload => {
                 Err("complexity_policy: overload must reject with 503".into())
             },
             FailureAction::Reject {
                 status: RejectionStatus::TooManyRequests,
             } if matches!(
                 reason,
-                DegradeReason::Overload | DegradeReason::Abstain | DegradeReason::LowMargin
+                FailurePolicyReason::Overload | FailurePolicyReason::Abstain | FailurePolicyReason::LowMargin
             ) =>
             {
                 Err("complexity_policy: overload, abstain and low_margin rejection status must be 503".into())

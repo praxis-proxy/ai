@@ -47,9 +47,9 @@ Unlike `model_to_header` (permissive field promotion) and `openai_responses_mode
 | `complexity_policy.mappings` | object<`SIMPLE` \| `MEDIUM` \| `COMPLEX` \| `REASONING`, Mapping> | yes | Top-label to public-model mapping; supported keys are SIMPLE, MEDIUM, COMPLEX and REASONING. A subset is allowed; an unmapped top label follows `on_failure` rather than a lower-ranked mapping. |
 | `complexity_policy.mappings.model` | string | yes | Published public identity; never a URL, endpoint, or invented cluster. |
 | `complexity_policy.mappings.min_margin` | number | yes | Minimum top-minus-second score for the pinned classifier tuple. A margin equal to this threshold passes. There is no default. |
-| `complexity_policy.on_failure` | object<`unavailable` \| `overload` \| `timeout` \| `abstain` \| `invalid_evidence` \| `unmapped_label` \| `low_margin`, `fallback` \| `reject`> | no | Explicit degradation decisions. Missing entries reject with 503. Each reason maps to `{action: fallback, model: ...}` or `{action: reject, status: ...}`. Overload must reject with 503. Timeout shares the unavailable policy while the caller has budget. All fallback models use the same publication and residency checks. |
+| `complexity_policy.on_failure` | object<`unavailable` \| `overload` \| `abstain` \| `invalid_evidence` \| `unmapped_label` \| `low_margin`, `fallback` \| `reject`> | no | Explicit degradation decisions. Missing entries reject with 503. Each key maps to `{action: fallback, model: ...}` or `{action: reject, status: ...}`. Overload must reject with 503. Timeout shares the unavailable policy while the caller has budget. All fallback models use the same publication and residency checks. |
 | `complexity_policy.on_failure.model` | string | one of | Published fallback model. |
-| `complexity_policy.on_failure.status` | integer | one of | Only 429 and 503 are supported by this degradation boundary. |
+| `complexity_policy.on_failure.status` | integer | one of | Use 503 for `overload`, `abstain` and `low_margin` rejections. Other rejection entries accept 429 or 503. |
 | `mode` | `respect_client` \| `auto_route` | no | `respect_client` (default) or `auto_route`. Set on the inference filter chain. |
 | `header` | string | no | Trusted routing header. Defaults to `X-Gateway-Model-Name`. |
 
