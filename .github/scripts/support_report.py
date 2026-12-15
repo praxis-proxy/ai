@@ -719,22 +719,26 @@ def scenario_columns(item, harness):
         )
     return item.scenarios
 
+# Labels match the Codex CLI rows in docs/conformance/coding-harness-compatibility.md.
 CODEX = Harness(
     "Codex CLI capabilities", "codex_acceptance", ("Native Responses", "Responses → Chat Completions"),
     (
-        Capability("Apply a file patch", "verified file edit", ("codex_native", "codex_translated"),
+        Capability("Apply a patch, send the tool result and run a shell verifier", "verified file edit",
+                   ("codex_native", "codex_translated"),
                    "Codex applies the patch, returns tool output through Praxis, and writes the exact expected file."),
-        Capability("Cite a live web search", "cited live search source", ("codex_native_search", "codex_translated_search"),
+        Capability("Hosted web search from Codex", "cited live search source",
+                   ("codex_native_search", "codex_translated_search"),
                    "Codex completes a turn citing an exact source URL from a successful Tavily search through Praxis."),
-        Capability("Compact a session", "client compaction observed", ("codex_compaction", None),
+        Capability("Trigger client self-compaction", "client compaction observed", ("codex_compaction", None),
                    "Codex sends a summarization request and resumes with compacted history."),
-        Capability("Finish a task after compaction", "post-compaction task completion", ("codex_compaction", None),
+        Capability("Finish and verify the task after compaction", "post-compaction task completion",
+                   ("codex_compaction", None),
                    "Codex finishes the task and verifies the resulting file."),
     ),
     ("client_version", "client_model", "served_model", "checkpoint", "transport", "sandbox", "web_search", "example"),
-    (),
+    ("gateway_filters",),
     "Codex {client_version}, {client_model} → {served_model} ({checkpoint}), "
-    "{transport}, sandbox `{sandbox}`, web search {web_search}, example `{example}`",
+    "{transport}, sandbox `{sandbox}`, web search {web_search}, example `{example}`, filters {filters}",
 )
 
 # Labels match the Claude Code rows in docs/conformance/coding-harness-compatibility.md.

@@ -59,15 +59,15 @@ and read **Codex CLI capabilities** in its attached `support-report.md`.
 
 | Capability | Native Responses | Responses → Chat Completions | What the test verifies |
 | --- | --- | --- | --- |
-| Apply a file patch | Release report | Release report | Codex applies the patch, returns tool output through Praxis, and writes the exact expected file. |
-| Cite a live web search | Release report | Release report | Codex completes a turn citing an exact source URL from a successful Tavily search through Praxis. |
-| Compact a session | Release report | Outside test scope | Codex sends a summarization request and resumes with compacted history. |
-| Finish a task after compaction | Release report | Outside test scope | Codex finishes the task and verifies the resulting file. |
+| Apply a patch, send the tool result and run a shell verifier | Release report | Release report | Codex applies the patch, returns tool output through Praxis, and writes the exact expected file. |
+| Hosted web search from Codex | Release report | Release report | Codex completes a turn citing an exact source URL from a successful Tavily search through Praxis. |
+| Trigger client self-compaction | Release report | Outside test scope | Codex sends a summarization request and resumes with compacted history. |
+| Finish and verify the task after compaction | Release report | Outside test scope | Codex finishes the task and verifies the resulting file. |
 
 All scenarios use HTTP/SSE. Edit and compaction disable web search and use full-access sandbox mode. The dedicated search cases enable live web search in read-only mode. The release report gives the outcome for the model tested on that release.
 The matching `support-report.json` records each case's configuration (model
-names, vLLM image, parsers, example configuration) under
-`live_validation.suites.codex_acceptance.cases[].capabilities`, and its live
+names, vLLM image, parsers, example configuration, ordered gateway filter names)
+under `live_validation.suites.codex_acceptance.cases[].capabilities`, and its live
 validation section names the tested commit. The
 [GPU scenario guide](../developing/gpu-nightly-suite.md) describes the test setup.
 

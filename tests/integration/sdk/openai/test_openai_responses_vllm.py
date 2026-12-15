@@ -1165,6 +1165,7 @@ class ChatCaptureHandler(BaseHTTPRequestHandler):
     # When set, replaces the default single-choice array of the finite
     # (non-streaming) response so a test can script alternative shapes.
     finite_choices: ClassVar[list[dict] | None] = None
+    finite_usage: ClassVar[dict | None] = None
 
     def do_POST(self):
         length = int(self.headers.get("Content-Length", 0))
@@ -1211,7 +1212,9 @@ class ChatCaptureHandler(BaseHTTPRequestHandler):
                 "created": int(time.time()),
                 "model": VLLM_MODEL,
                 "choices": choices,
-                "usage": {
+                "usage": type(self).finite_usage
+                if type(self).finite_usage is not None
+                else {
                     "prompt_tokens": 12,
                     "completion_tokens": 1,
                     "total_tokens": 13,
@@ -2559,6 +2562,7 @@ def _reasoning_capture_session(
     ChatCaptureHandler.captured_bodies = []
     ChatCaptureHandler.stream_deltas = [{"reasoning": "I picked "}, {"reasoning_content": "42."}]
     ChatCaptureHandler.finite_choices = None
+    ChatCaptureHandler.finite_usage = None
     ChatCaptureHandler.raw_stream = None
     captured = ChatCaptureHandler.captured_bodies
     backend_port = _free_port()
@@ -6423,6 +6427,32 @@ class TestResponsesToChatCompletionsVLLM:
     # When it is added, its target must be this Responses-to-Chat-Completions
     # pipeline, not native Responses passthrough, so it measures the contract
     # owned by the translation filter.
+
+    def test_openai_sdk_derives_missing_total_and_preserves_usage_details(
+        self, reasoning_capture_client
+    ):
+        """The SDK sees a derived total and unchanged usage breakdowns."""
+        ChatCaptureHandler.finite_usage = {
+            "prompt_tokens": 10,
+            "completion_tokens": 8,
+            "prompt_tokens_details": {"cached_tokens": 4},
+            "completion_tokens_details": {"reasoning_tokens": 3},
+        }
+        client, _ = reasoning_capture_client
+
+        response = client.responses.create(
+            model=CHAT_TRANSLATION_MODEL,
+            input="hello",
+            store=False,
+        )
+
+        assert response.status == "completed"
+        assert response.usage is not None
+        assert response.usage.input_tokens == 10
+        assert response.usage.output_tokens == 8
+        assert response.usage.total_tokens == 18
+        assert response.usage.input_tokens_details.cached_tokens == 4
+        assert response.usage.output_tokens_details.reasoning_tokens == 3
 
     @pytest.mark.parametrize(
         "selection",
