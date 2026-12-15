@@ -7,7 +7,7 @@ Transforms requests targeting Azure OpenAI deployments into standard Chat Comple
 
 ## Configuration Notes
 
-Azure OpenAI accepts Chat Completions bodies as-is; this filter handles the `api-version` query parameter and normalizes error responses where Azure omits the `type` field.
+The filter sets the Azure `api-version` query parameter and rebuilds upstream errors using the shared OpenAI error envelope. It corrects content headers so clients can decode the JSON error body.
 
 By default it strips Azure content-filter metadata from responses: `prompt_filter_results`, and per-choice `content_filter_results`, `content_filter_offsets`, and `content_filter_raw`. It drops Azure async-filter annotation SSE chunks with no Chat payload or metadata, and keeps usage and metadata from annotation chunks in chunks with empty choices.
 
