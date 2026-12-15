@@ -222,10 +222,12 @@ def chat(
 
 class Cluster:
     def __init__(self, kubeconfig):
+        self.kubeconfig = Path(kubeconfig)
+        self._diagnostics_attempted = False
         self.kube = (
             "kubectl",
             "--kubeconfig",
-            str(kubeconfig),
+            str(self.kubeconfig),
             "--namespace",
             "default",
             "--request-timeout=10s",
@@ -354,6 +356,20 @@ class Cluster:
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait()
+
+    @contextlib.contextmanager
+    def collect_diagnostics_on_failure(self):
+        try:
+            yield
+        except BaseException:
+            if not self._diagnostics_attempted and self.kubeconfig.exists():
+                # The first failure ends the suite. Nested guards share one dump.
+                self._diagnostics_attempted = True
+                try:
+                    self.diagnostics()
+                except Exception as error:
+                    print(f"Diagnostics failed: {error}", flush=True)
+            raise
 
     def diagnostics(self):
         # The dedicated cluster contains only synthetic requests.
@@ -503,7 +519,10 @@ def check_empty_pool(cluster, port):
         )
         return False
 
-    with restore_after(cluster.scale, "worker", 2):
+    with (
+        restore_after(cluster.scale, "worker", 2),
+        cluster.collect_diagnostics_on_failure(),
+    ):
         cluster.scale("worker", 0)
         wait_for(
             "Kubernetes and EPP to report an empty pool", probe_until_empty, timeout=90
@@ -522,7 +541,10 @@ def check_picker_outage(cluster, port):
     pods = cluster.ready_pods("worker")
     require(len(pods) == 2, "both workers must be ready before the picker outage")
     ingress_before = {pod: cluster.worker_requests(pod) for pod in pods}
-    with restore_after(cluster.scale, "picker", 1):
+    with (
+        restore_after(cluster.scale, "picker", 1),
+        cluster.collect_diagnostics_on_failure(),
+    ):
         cluster.scale("picker", 0)
         wait_for(
             "picker pods to terminate",
@@ -588,7 +610,10 @@ def queue_configuration(baseline, *, full):
 def check_queue(cluster, port, baseline, *, full):
     case = "queue full" if full else "queue expiry"
     reason = "rejected-saturated" if full else "rejected-ttl-expired"
-    with restore_after(configure_picker, cluster, baseline):
+    with (
+        restore_after(configure_picker, cluster, baseline),
+        cluster.collect_diagnostics_on_failure(),
+    ):
         configure_picker(cluster, queue_configuration(baseline, full=full))
         pods = cluster.ready_pods("worker")
         before = worker_counters(cluster, pods)
@@ -755,38 +780,33 @@ def main():
         cluster = Cluster(kubeconfig)
         # Delete even a partially created cluster. The name and kubeconfig
         # belong to this invocation.
-        with restore_after(delete_cluster, cluster_name, kubeconfig):
-            try:
-                run(
-                    "kind",
-                    "create",
-                    "cluster",
-                    "--name",
-                    cluster_name,
-                    "--kubeconfig",
-                    str(kubeconfig),
-                    "--image",
-                    KIND_NODE_IMAGE,
-                    "--wait",
-                    "120s",
-                    timeout=420,
-                )
-                load_podman_image(cluster_name, image, Path(directory))
-                picker = deploy(cluster, image)
-                with cluster.gateway_port() as port:
-                    checked_pick(cluster, port, "healthy pick", "Say yes.")
-                    check_affinity(cluster, port)
-                    check_empty_pool(cluster, port)
-                    check_picker_outage(cluster, port)
-                    check_queue(cluster, port, picker, full=True)
-                    check_queue(cluster, port, picker, full=False)
-            except BaseException:
-                if kubeconfig.exists():
-                    try:
-                        cluster.diagnostics()
-                    except Exception as error:
-                        print(f"Diagnostics failed: {error}", flush=True)
-                raise
+        with (
+            restore_after(delete_cluster, cluster_name, kubeconfig),
+            cluster.collect_diagnostics_on_failure(),
+        ):
+            run(
+                "kind",
+                "create",
+                "cluster",
+                "--name",
+                cluster_name,
+                "--kubeconfig",
+                str(kubeconfig),
+                "--image",
+                KIND_NODE_IMAGE,
+                "--wait",
+                "120s",
+                timeout=420,
+            )
+            load_podman_image(cluster_name, image, Path(directory))
+            picker = deploy(cluster, image)
+            with cluster.gateway_port() as port:
+                checked_pick(cluster, port, "healthy pick", "Say yes.")
+                check_affinity(cluster, port)
+                check_empty_pool(cluster, port)
+                check_picker_outage(cluster, port)
+                check_queue(cluster, port, picker, full=True)
+                check_queue(cluster, port, picker, full=False)
     print(
         f"PASS: all six real-EPP cases in {time.monotonic() - started:.1f}s", flush=True
     )
