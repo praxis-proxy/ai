@@ -524,6 +524,11 @@ class QualificationTest(unittest.TestCase):
             "backend_error_client": "supporting",
             "ttft_proxy": "supporting",
             "native_guardrails_client": "supporting",
+            # #2423 and #2467 added stub-backend fixtures without profile
+            # registration; their cases showed up unclassified and downgraded
+            # the nightly qualification from passed to incomplete.
+            "cache_breakpoint_capture_client": "supporting",
+            "interrupted_web_search_client": "supporting",
         }
         for fixture, expected in profiles.items():
             with self.subTest(fixture=fixture):

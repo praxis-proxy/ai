@@ -3323,7 +3323,7 @@ impl HttpFilter for TokenRateLimitFilter {
             .await)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         _body: &mut Option<Bytes>,
@@ -3606,7 +3606,7 @@ mod backend_injection_tests {
         );
 
         let mut body = None;
-        drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
         #[cfg(feature = "opentelemetry")]
         assert!(

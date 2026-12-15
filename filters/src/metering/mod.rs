@@ -831,7 +831,7 @@ impl HttpFilter for ExternalMeteringFilter {
         BodyMode::Stream
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         _body: &mut Option<Bytes>,

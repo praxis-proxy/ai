@@ -1740,18 +1740,18 @@ async fn json_response_split_across_chunks_defers_capture_until_eos() {
     let (chunk1, chunk2) = json.split_at(40);
 
     let mut body1 = Some(Bytes::from(chunk1.to_owned()));
-    drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
     assert!(
         store.get_by_task_id("task-split").is_none(),
         "incomplete JSON should not capture"
     );
 
     let mut body2 = Some(Bytes::from(chunk2.to_owned()));
-    drop(filter.on_response_body(&mut ctx, &mut body2, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body2, false).await.unwrap());
     assert_tentative_pending(store, &ctx, "task-split");
 
     let mut eos = None;
-    drop(filter.on_response_body(&mut ctx, &mut eos, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut eos, true).await.unwrap());
     assert_eq!(
         store.get_by_task_id("task-split").as_deref(),
         Some("agent-a"),
@@ -1771,14 +1771,14 @@ async fn complete_json_prefix_then_garbage_does_not_capture_route() {
     let json =
         r#"{"jsonrpc":"2.0","id":1,"result":{"task":{"id":"task-poison","status":{"state":"TASK_STATE_WORKING"}}}}"#;
     let mut body1 = Some(Bytes::from(json));
-    drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
     assert!(
         store.get_by_task_id("task-poison").is_none(),
         "fnd_sig-feat-custom-ai-agentic-class_e1322f3e62: route must not be committed before EOS"
     );
 
     let mut body2 = Some(Bytes::from_static(b"garbage!"));
-    drop(filter.on_response_body(&mut ctx, &mut body2, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body2, true).await.unwrap());
     assert!(
         store.get_by_task_id("task-poison").is_none(),
         "trailing garbage must prevent the route from being committed"
@@ -1797,10 +1797,10 @@ async fn tentative_survives_whitespace_chunk_before_eos() {
     let json =
         r#"{"jsonrpc":"2.0","id":1,"result":{"task":{"id":"task-ws-wait","status":{"state":"TASK_STATE_WORKING"}}}}"#;
     let mut body1 = Some(Bytes::from(json));
-    drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
 
     let mut ws = Some(Bytes::from_static(b"  \n"));
-    drop(filter.on_response_body(&mut ctx, &mut ws, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut ws, false).await.unwrap());
     assert!(
         store.get_by_task_id("task-ws-wait").is_none(),
         "route must not be committed while EOS has not arrived"
@@ -1812,7 +1812,7 @@ async fn tentative_survives_whitespace_chunk_before_eos() {
     );
 
     let mut eos = None;
-    drop(filter.on_response_body(&mut ctx, &mut eos, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut eos, true).await.unwrap());
     assert_eq!(
         store.get_by_task_id("task-ws-wait").as_deref(),
         Some("agent-a"),
@@ -1831,10 +1831,10 @@ async fn complete_json_followed_by_whitespace_at_eos_captures_route() {
 
     let json = r#"{"jsonrpc":"2.0","id":1,"result":{"task":{"id":"task-ws","status":{"state":"TASK_STATE_WORKING"}}}}"#;
     let mut body1 = Some(Bytes::from(json));
-    drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
 
     let mut eos = Some(Bytes::from_static(b"   \n"));
-    drop(filter.on_response_body(&mut ctx, &mut eos, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut eos, true).await.unwrap());
     assert_eq!(
         store.get_by_task_id("task-ws").as_deref(),
         Some("agent-a"),
@@ -1862,10 +1862,10 @@ async fn multibyte_char_split_across_chunks_still_captures_route() {
     let split = json_bytes.iter().position(|&b| b == 0xA9).expect("should contain 0xA9");
 
     let mut body1 = Some(Bytes::from(json_bytes[..split].to_vec()));
-    drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
 
     let mut body2 = Some(Bytes::from(json_bytes[split..].to_vec()));
-    drop(filter.on_response_body(&mut ctx, &mut body2, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body2, true).await.unwrap());
 
     assert_eq!(
         store.get_by_task_id("task-mb").as_deref(),
@@ -1890,7 +1890,7 @@ async fn oversized_response_passes_through_without_route_capture() {
         "x".repeat(64)
     );
     let mut body = Some(Bytes::from(large_json));
-    drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
     assert!(
         store.get_by_task_id("task-big").is_none(),
@@ -1909,7 +1909,7 @@ async fn invalid_json_response_body_does_not_error() {
     seed_response_capture(&mut ctx);
 
     let mut body = Some(Bytes::from("not valid json at all"));
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
 
     assert!(matches!(action, FilterAction::Continue), "should continue");
     assert_eq!(
@@ -2018,7 +2018,7 @@ async fn many_single_byte_chunks_capture_route_at_eos() {
 
     for &byte in json.as_bytes() {
         let mut body = Some(Bytes::from(vec![byte]));
-        drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
     }
 
     assert!(
@@ -2027,7 +2027,7 @@ async fn many_single_byte_chunks_capture_route_at_eos() {
     );
 
     let mut eos = None;
-    drop(filter.on_response_body(&mut ctx, &mut eos, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut eos, true).await.unwrap());
 
     assert_eq!(
         store.get_by_task_id("task-many-chunks").as_deref(),
@@ -2052,14 +2052,14 @@ async fn balanced_but_invalid_json_abandons_capture_immediately() {
     // capture must abandon immediately rather than holding the growing
     // buffer for a doomed final parse at end_of_stream.
     let mut first = Some(Bytes::from_static(br#"{"a":1,}"#));
-    drop(filter.on_response_body(&mut ctx, &mut first, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut first, false).await.unwrap());
 
     assert_capture_cleared(&ctx);
 
     // Capture is fully disabled now, not merely gated: further chunks
     // (even ones that would otherwise look like valid JSON) are ignored.
     let mut more = Some(Bytes::from_static(br#"{"jsonrpc":"2.0","id":1,"result":{}}"#));
-    let action = filter.on_response_body(&mut ctx, &mut more, false).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut more, false).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
     assert_capture_cleared(&ctx);
 }
@@ -2078,12 +2078,12 @@ async fn mismatched_bracket_types_abandon_capture_immediately() {
     // chunk up to max_response_body_bytes only to hit the same dead end at
     // end_of_stream.
     let mut first = Some(Bytes::from_static(b"{]"));
-    drop(filter.on_response_body(&mut ctx, &mut first, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut first, false).await.unwrap());
 
     assert_capture_cleared(&ctx);
 
     let mut more = Some(Bytes::from_static(b"more-bytes-that-must-be-ignored"));
-    let action = filter.on_response_body(&mut ctx, &mut more, false).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut more, false).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
     assert_capture_cleared(&ctx);
 }
@@ -2391,7 +2391,7 @@ async fn non_streaming_task_response_stores_task_and_context_routes() {
 
     let json = r#"{"jsonrpc":"2.0","id":1,"result":{"task":{"id":"task-ctx-1","contextId":"ctx-resp-1","status":{"state":"TASK_STATE_WORKING"}}}}"#;
     let mut body = Some(Bytes::from(json));
-    drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
     assert_eq!(
         store.get_by_task_id("task-ctx-1").as_deref(),
@@ -2418,7 +2418,7 @@ async fn terminal_task_zero_ttl_removes_task_but_keeps_context_route() {
 
     let json = r#"{"jsonrpc":"2.0","id":1,"result":{"task":{"id":"task-term","contextId":"ctx-term","status":{"state":"TASK_STATE_COMPLETED"}}}}"#;
     let mut body = Some(Bytes::from(json));
-    drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
     assert!(
         store.get_by_task_id("task-term").is_none(),
@@ -2445,7 +2445,7 @@ async fn completed_task_context_uses_normal_ttl() {
 
     let json = r#"{"jsonrpc":"2.0","id":1,"result":{"task":{"id":"task-norml-ctx","contextId":"ctx-norml","status":{"state":"TASK_STATE_COMPLETED"}}}}"#;
     let mut body = Some(Bytes::from(json));
-    drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
     // Wait long enough for terminal TTL (1s) to expire.
     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
@@ -2475,21 +2475,21 @@ async fn split_json_response_with_context_stores_context_route() {
     let (chunk1, chunk2) = json.split_at(50);
 
     let mut body1 = Some(Bytes::from(chunk1.to_owned()));
-    drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
     assert!(
         store.get_by_context_id("ctx-split").is_none(),
         "incomplete JSON should not capture"
     );
 
     let mut body2 = Some(Bytes::from(chunk2.to_owned()));
-    drop(filter.on_response_body(&mut ctx, &mut body2, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body2, false).await.unwrap());
     assert!(
         store.get_by_context_id("ctx-split").is_none(),
         "context route must not be committed before EOS is confirmed"
     );
 
     let mut eos = None;
-    drop(filter.on_response_body(&mut ctx, &mut eos, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut eos, true).await.unwrap());
     assert_eq!(
         store.get_by_context_id("ctx-split").as_deref(),
         Some("agent-a"),
@@ -2513,7 +2513,7 @@ async fn oversized_response_does_not_store_context_route() {
         "x".repeat(64)
     );
     let mut body = Some(Bytes::from(large_json));
-    drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
     assert!(
         store.get_by_context_id("ctx-big").is_none(),
@@ -2531,7 +2531,7 @@ async fn invalid_json_response_does_not_store_context_route() {
     seed_response_capture(&mut ctx);
 
     let mut body = Some(Bytes::from("not valid json"));
-    drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
     assert!(
         store.get_by_context_id("anything").is_none(),
@@ -2551,7 +2551,7 @@ async fn sse_task_event_with_context_stores_context_route() {
     let sse_data =
         b"data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"task\":{\"id\":\"task-sse-ctx\",\"contextId\":\"ctx-sse-1\",\"status\":{\"state\":\"TASK_STATE_WORKING\"}}}}\n\n";
     let mut body = Some(Bytes::from(sse_data.to_vec()));
-    drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
 
     assert_eq!(
         store.get_by_task_id("task-sse-ctx").as_deref(),
@@ -2724,7 +2724,7 @@ async fn sse_streaming_capture_single_frame() {
 
     let sse_data = b"data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"task\":{\"id\":\"task-sse-1\",\"status\":{\"state\":\"TASK_STATE_WORKING\"}}}}\n\n";
     let mut body = Some(Bytes::from(sse_data.to_vec()));
-    drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
 
     assert_eq!(
         store.get_by_task_id("task-sse-1").as_deref(),
@@ -2746,14 +2746,14 @@ async fn sse_streaming_capture_split_across_chunks() {
     let (chunk1, chunk2) = full.split_at(30);
 
     let mut body1 = Some(Bytes::from(chunk1.to_vec()));
-    drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
     assert!(
         store.get_by_task_id("task-split").is_none(),
         "incomplete SSE should not capture"
     );
 
     let mut body2 = Some(Bytes::from(chunk2.to_vec()));
-    drop(filter.on_response_body(&mut ctx, &mut body2, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body2, false).await.unwrap());
     assert_eq!(
         store.get_by_task_id("task-split").as_deref(),
         Some("agent-a"),
@@ -2772,12 +2772,12 @@ async fn sse_streaming_capture_line_split_across_chunks() {
 
     // Split in the middle of "data:" field name
     let mut body1 = Some(Bytes::from("da"));
-    drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
 
     let mut body2 = Some(Bytes::from(
         "ta: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"task\":{\"id\":\"task-line-split\",\"status\":{\"state\":\"TASK_STATE_WORKING\"}}}}\n\n",
     ));
-    drop(filter.on_response_body(&mut ctx, &mut body2, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body2, false).await.unwrap());
 
     assert_eq!(
         store.get_by_task_id("task-line-split").as_deref(),
@@ -2800,7 +2800,7 @@ async fn sse_streaming_capture_multiline_data() {
                      data: \"result\":{\"task\":{\"id\":\"task-multi\",\n\
                      data: \"status\":{\"state\":\"TASK_STATE_WORKING\"}}}}\n\n";
     let mut body = Some(Bytes::from(sse_data.to_vec()));
-    drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
 
     assert_eq!(
         store.get_by_task_id("task-multi").as_deref(),
@@ -2820,7 +2820,7 @@ async fn sse_streaming_capture_crlf_line_endings() {
 
     let sse_data = b"data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"task\":{\"id\":\"task-crlf\",\"status\":{\"state\":\"TASK_STATE_WORKING\"}}}}\r\n\r\n";
     let mut body = Some(Bytes::from(sse_data.to_vec()));
-    drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
 
     assert_eq!(
         store.get_by_task_id("task-crlf").as_deref(),
@@ -2840,7 +2840,7 @@ async fn sse_streaming_capture_ignores_comments_and_unknown_fields() {
 
     let sse_data = b": this is a comment\nevent: task_update\nid: 42\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"task\":{\"id\":\"task-ignore\",\"status\":{\"state\":\"TASK_STATE_WORKING\"}}}}\nretry: 5000\n\n";
     let mut body = Some(Bytes::from(sse_data.to_vec()));
-    drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
 
     assert_eq!(
         store.get_by_task_id("task-ignore").as_deref(),
@@ -2860,7 +2860,7 @@ async fn sse_streaming_capture_invalid_json_does_not_fail() {
 
     let sse_data = b"data: not valid json at all\n\n";
     let mut body = Some(Bytes::from(sse_data.to_vec()));
-    let action = filter.on_response_body(&mut ctx, &mut body, false).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, false).await.unwrap();
 
     assert!(matches!(action, FilterAction::Continue), "invalid JSON should not fail");
     assert!(
@@ -2887,7 +2887,7 @@ async fn sse_streaming_capture_oversized_scratch_drops_event_and_continues() {
 
     let sse_data = b"data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"task\":{\"id\":\"task-big\",\"status\":{\"state\":\"TASK_STATE_WORKING\"}}}}\n\n";
     let mut body = Some(Bytes::from(sse_data.to_vec()));
-    drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
 
     assert!(
         store.get_by_task_id("task-big").is_none(),
@@ -2914,7 +2914,7 @@ async fn sse_streaming_capture_terminal_state_uses_terminal_ttl() {
 
     let working = b"data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"task\":{\"id\":\"task-term\",\"status\":{\"state\":\"TASK_STATE_WORKING\"}}}}\n\n";
     let mut body = Some(Bytes::from(working.to_vec()));
-    drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
     assert!(
         store.get_by_task_id("task-term").is_some(),
         "working task should be stored"
@@ -2923,7 +2923,7 @@ async fn sse_streaming_capture_terminal_state_uses_terminal_ttl() {
     // Then see a terminal state (terminal_ttl_seconds=0 means remove immediately)
     let completed = b"data: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"task\":{\"id\":\"task-term\",\"status\":{\"state\":\"TASK_STATE_COMPLETED\"}}}}\n\n";
     let mut body = Some(Bytes::from(completed.to_vec()));
-    drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
     assert!(
         store.get_by_task_id("task-term").is_none(),
         "terminal task with ttl=0 should be removed"
@@ -2939,7 +2939,7 @@ async fn sse_streaming_capture_clears_on_eos() {
     seed_sse_capture(&mut ctx);
 
     let mut body: Option<Bytes> = None;
-    drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
     assert_capture_cleared(&ctx);
 }
@@ -2955,7 +2955,7 @@ async fn sse_streaming_capture_flushes_pending_event_at_eos_without_trailing_bla
 
     let sse_data = b"data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"task\":{\"id\":\"task-no-trail\",\"contextId\":\"ctx-no-trail\",\"status\":{\"state\":\"TASK_STATE_WORKING\"}}}}\n";
     let mut body = Some(Bytes::from(sse_data.to_vec()));
-    drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
 
     assert!(
         store.get_by_task_id("task-no-trail").is_none(),
@@ -2963,7 +2963,7 @@ async fn sse_streaming_capture_flushes_pending_event_at_eos_without_trailing_bla
     );
 
     let mut eos_body: Option<Bytes> = None;
-    drop(filter.on_response_body(&mut ctx, &mut eos_body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut eos_body, true).await.unwrap());
 
     assert_eq!(
         store.get_by_task_id("task-no-trail").as_deref(),
@@ -3107,7 +3107,7 @@ async fn sse_streaming_bytes_pass_through_unchanged() {
 
     let original = b"data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"task\":{\"id\":\"task-pass\",\"status\":{\"state\":\"TASK_STATE_WORKING\"}}}}\n\n";
     let mut body = Some(Bytes::from(original.to_vec()));
-    drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
 
     assert_eq!(
         body.as_deref(),
@@ -3155,7 +3155,7 @@ async fn sse_streaming_capture_direct_result_shape() {
     let sse_data =
         b"data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"id\":\"task-direct\",\"status\":{\"state\":\"TASK_STATE_WORKING\"}}}\n\n";
     let mut body = Some(Bytes::from(sse_data.to_vec()));
-    drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
 
     assert_eq!(
         store.get_by_task_id("task-direct").as_deref(),
@@ -3180,7 +3180,7 @@ async fn sse_streaming_capture_status_update_event() {
     let sse_data =
         b"data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"statusUpdate\":{\"taskId\":\"task-su\",\"status\":{\"state\":\"TASK_STATE_WORKING\"}}}}\n\n";
     let mut body = Some(Bytes::from(sse_data.to_vec()));
-    drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
 
     assert_eq!(
         store.get_by_task_id("task-su").as_deref(),
@@ -3204,7 +3204,7 @@ async fn sse_streaming_capture_terminal_status_update() {
     let working =
         b"data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"task\":{\"id\":\"task-su-term\",\"status\":{\"state\":\"TASK_STATE_WORKING\"}}}}\n\n";
     let mut body = Some(Bytes::from(working.to_vec()));
-    drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
     assert!(
         store.get_by_task_id("task-su-term").is_some(),
         "working task should be stored"
@@ -3214,7 +3214,7 @@ async fn sse_streaming_capture_terminal_status_update() {
     let completed =
         b"data: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"statusUpdate\":{\"taskId\":\"task-su-term\",\"status\":{\"state\":\"TASK_STATE_COMPLETED\"}}}}\n\n";
     let mut body = Some(Bytes::from(completed.to_vec()));
-    drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
     assert!(
         store.get_by_task_id("task-su-term").is_none(),
         "terminal statusUpdate with ttl=0 should remove the route"
@@ -3233,7 +3233,7 @@ async fn sse_streaming_capture_artifact_update_event() {
     let sse_data =
         b"data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"artifactUpdate\":{\"taskId\":\"task-au\",\"contextId\":\"ctx-1\",\"artifact\":{\"artifactId\":\"a1\",\"parts\":[{\"text\":\"chunk\"}]}}}}\n\n";
     let mut body = Some(Bytes::from(sse_data.to_vec()));
-    drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
 
     assert_eq!(
         store.get_by_task_id("task-au").as_deref(),
@@ -3268,7 +3268,7 @@ async fn valid_task_before_and_after_oversized_sse_frame_are_both_stored() {
     );
     let sse_data = sse.as_bytes();
     let mut body = Some(Bytes::from(sse_data.to_vec()));
-    drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
 
     assert_eq!(
         store.get_by_task_id("task-pre-overflow").as_deref(),
@@ -3334,7 +3334,7 @@ async fn subscribe_to_task_sse_status_update_stores_route() {
     let sse_data =
         b"data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"statusUpdate\":{\"taskId\":\"task-sub-1\",\"status\":{\"state\":\"TASK_STATE_WORKING\"}}}}\n\n";
     let mut body = Some(Bytes::from(sse_data.to_vec()));
-    drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
 
     assert_eq!(
         store.get_by_task_id("task-sub-1").as_deref(),

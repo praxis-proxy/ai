@@ -379,8 +379,9 @@
             "kind": "json",
             "value": {
               "error": {
-                "code": 429,
+                "code": "rate_limit_exceeded",
                 "message": "synthetic rate limit",
+                "param": null,
                 "type": "rate_limit_error"
               }
             }
