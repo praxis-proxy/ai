@@ -17,6 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use futures::future::join_all;
 use praxis_ai_store::{CatalogError, CleanupClaim, FileCatalog};
 use praxis_filter::{FilterError, parse_filter_config};
 use tokio_util::sync::CancellationToken;
@@ -34,6 +35,9 @@ pub(crate) const CLEANUP_LEASE: Duration = Duration::from_mins(5);
 /// Bound on one byte-store deletion.
 pub(crate) const STORE_DELETE_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Maximum number of deletions one reaper can run at once.
+const MAX_CONCURRENT_DELETES: u32 = 4;
+
 /// Extra time beyond the longest upload any listener or replica can accept.
 const ABANDON_MARGIN: Duration = Duration::from_mins(30);
 
@@ -45,7 +49,7 @@ const ABANDON_AFTER: Duration = FileServiceLimits::MAX_UPLOAD_DURATION.saturatin
 pub struct FileCleanupPolicy {
     /// Time between passes.
     pub sweep_interval: Duration,
-    /// Rows handled by one catalog call.
+    /// Upper bound on rows handled by one catalog call.
     pub batch_size: NonZeroU32,
     /// Claim lease. It is also the retry delay after a failed byte deletion.
     /// A pass stops handing out deletes half a lease after the claim.
@@ -109,10 +113,10 @@ pub struct CleanupStats {
 
 /// Run one cleanup pass.
 ///
-/// A catalog error or timeout ends the pass, and the next tick retries.
-/// Cancellation is checked between batches and between claims. A byte-store
-/// failure leaves its row for the lease to retry. If a whole batch fails, the
-/// pass ends after it and the next tick retries.
+/// A catalog error, timeout, or cancellation stops new batches. Deletes in
+/// progress finish with their catalog completions. A byte-store failure leaves
+/// its row for the lease to retry. If a whole batch fails, the pass ends after
+/// it and the next tick retries.
 pub async fn run_cleanup_pass(
     catalog: &dyn FileCatalog,
     store: &dyn FileStore,
@@ -180,7 +184,7 @@ async fn purge(
     cancel: &CancellationToken,
     stats: &mut CleanupStats,
 ) -> bool {
-    let batch = policy.batch_size.get();
+    let batch = policy.batch_size.get().min(MAX_CONCURRENT_DELETES);
     while !cancel.is_cancelled() {
         let Some(claims) = catalog_call("claim", catalog.claim_cleanup(policy.lease, batch)).await else {
             return false;
@@ -193,13 +197,21 @@ async fn purge(
         let deadline = Instant::now().checked_add(policy.lease / 2);
         let failures_before = stats.store_failures;
         let successes_before = stats.purged + stats.skipped;
-        for claim in &claims {
-            if cancel.is_cancelled() || deadline.is_some_and(|d| Instant::now() >= d) {
-                break;
+        let deletes = claims
+            .iter()
+            .map(|claim| purge_one(catalog, store, policy, claim, cancel, deadline));
+        let mut catalog_failed = false;
+        for outcome in join_all(deletes).await {
+            match outcome {
+                PurgeOutcome::NotStarted => {},
+                PurgeOutcome::Purged => stats.purged += 1,
+                PurgeOutcome::Skipped => stats.skipped += 1,
+                PurgeOutcome::StoreFailed => stats.store_failures += 1,
+                PurgeOutcome::CatalogFailed => catalog_failed = true,
             }
-            if !purge_one(catalog, store, policy, claim, stats).await {
-                return false;
-            }
+        }
+        if catalog_failed {
+            return false;
         }
         // A skipped claim counts as a success: the store worked. Failed rows
         // return when their lease expires, so claiming again during an outage
@@ -212,41 +224,45 @@ async fn purge(
     true
 }
 
-/// Delete one claim's bytes, then release its row.
-///
-/// The return value says whether the pass may continue, not whether this claim
-/// was purged:
-///
-/// - `true`: continue. This covers a purge, a skipped claim, and a failed or timed-out byte deletion. After a deletion
-///   failure the row is neither completed nor released; its lease is the retry delay, and one bad object must not block
-///   the rest of the batch.
-/// - `false`: the catalog failed in `complete_cleanup`, so the pass ends and the next tick retries.
+/// Outcome of processing one claim in a batch.
+enum PurgeOutcome {
+    NotStarted,
+    Purged,
+    Skipped,
+    StoreFailed,
+    CatalogFailed,
+}
+
+/// Start a deletion if the sweep is still active, then release the row on
+/// success. An unstarted or failed deletion keeps the claim until its lease
+/// expires.
 async fn purge_one(
     catalog: &dyn FileCatalog,
     store: &dyn FileStore,
     policy: &FileCleanupPolicy,
     claim: &CleanupClaim,
-    stats: &mut CleanupStats,
-) -> bool {
+    cancel: &CancellationToken,
+    deadline: Option<Instant>,
+) -> PurgeOutcome {
+    if cancel.is_cancelled() || deadline.is_some_and(|d| Instant::now() >= d) {
+        return PurgeOutcome::NotStarted;
+    }
     match tokio::time::timeout(policy.store_delete_timeout, store.delete(&claim.storage_key)).await {
         Ok(Ok(())) => {},
         Ok(Err(e)) => {
-            stats.store_failures += 1;
             warn!(file_id = %claim.id, error = store_error_variant(&e), "file byte deletion failed; will retry");
-            return true;
+            return PurgeOutcome::StoreFailed;
         },
         Err(_elapsed) => {
-            stats.store_failures += 1;
             warn!(file_id = %claim.id, error = "timeout", "file byte deletion failed; will retry");
-            return true;
+            return PurgeOutcome::StoreFailed;
         },
     }
     match catalog_call("complete", catalog.complete_cleanup(claim)).await {
-        Some(true) => stats.purged += 1,
-        Some(false) => stats.skipped += 1,
-        None => return false,
+        Some(true) => PurgeOutcome::Purged,
+        Some(false) => PurgeOutcome::Skipped,
+        None => PurgeOutcome::CatalogFailed,
     }
-    true
 }
 
 /// Run one catalog call under [`CATALOG_WAIT_BOUND`]. A failure is logged and
@@ -320,6 +336,7 @@ mod tests {
     use praxis_ai_store::{FileCatalog as _, FileCompletion, NewFile, SslMode, StateOwner};
     use praxis_ai_store_backends::{PgTlsConfig, PostgresFileCatalog};
     use sqlx::{AssertSqlSafe, PgPool};
+    use tokio::sync::Semaphore;
     use tokio_util::sync::CancellationToken;
 
     use super::{CleanupStats, FileCleanupPolicy, run_cleanup_pass};
@@ -327,6 +344,12 @@ mod tests {
 
     /// Per-tenant quota, far above anything the tests store.
     const LIMIT: u64 = 1_000_000;
+
+    /// Lets a test observe when deletes start and control when they finish.
+    struct DeleteGate {
+        started: Semaphore,
+        finish: Semaphore,
+    }
 
     /// Byte store that records successful deletions and can fail or cancel.
     #[derive(Default)]
@@ -337,6 +360,8 @@ mod tests {
         failures: AtomicU32,
         /// Token cancelled on the first deletion, to stop a pass midway.
         cancel_on_delete: Option<CancellationToken>,
+        /// Gate for holding deletes in flight.
+        delete_gate: Option<DeleteGate>,
     }
 
     impl FakeStore {
@@ -362,6 +387,10 @@ mod tests {
         async fn delete(&self, key: &str) -> Result<(), FileStoreError> {
             if let Some(cancel) = &self.cancel_on_delete {
                 cancel.cancel();
+            }
+            if let Some(gate) = &self.delete_gate {
+                gate.started.add_permits(1);
+                gate.finish.acquire().await.unwrap().forget();
             }
             if self
                 .failures
@@ -636,6 +665,44 @@ mod tests {
         deleted.dedup();
         assert_eq!(deleted.len() as u64, FILES, "every object is deleted once");
         assert_eq!((f.rows().await, f.usage().await), (0, 0));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+    async fn claims_only_one_batch_of_concurrent_deletes_at_a_time() {
+        let f = Fixture::new().await;
+        for i in 0..10 {
+            f.deleted(&format!("f{i}"), 10).await;
+        }
+        let store = FakeStore {
+            delete_gate: Some(DeleteGate {
+                started: Semaphore::new(0),
+                finish: Semaphore::new(0),
+            }),
+            ..FakeStore::default()
+        };
+        let gate = store.delete_gate.as_ref().unwrap();
+        let cancel = CancellationToken::new();
+        let policy = policy(100);
+        let due_rows = "SELECT COUNT(*) FROM {f} WHERE lease_until <= extract(epoch FROM now())::bigint";
+        let (stats, ()) = tokio::time::timeout(Duration::from_secs(15), async {
+            tokio::join!(run_cleanup_pass(f.catalog.as_ref(), &store, &policy, &cancel), async {
+                gate.started.acquire_many(4).await.unwrap().forget();
+                assert_eq!(f.scalar(due_rows).await, 6, "only four rows were claimed");
+                gate.finish.add_permits(4);
+
+                gate.started.acquire_many(4).await.unwrap().forget();
+                assert_eq!(f.scalar(due_rows).await, 2, "the next four rows were claimed");
+                cancel.cancel();
+                gate.finish.add_permits(4);
+            })
+        })
+        .await
+        .expect("both batches should start four concurrent deletes");
+
+        assert_eq!(stats.purged, 8, "all in-flight deletes finish on cancellation");
+        assert_eq!((f.rows().await, f.usage().await), (2, 20));
+        assert_eq!(f.scalar(due_rows).await, 2, "the remaining rows are still available");
     }
 
     #[tokio::test]

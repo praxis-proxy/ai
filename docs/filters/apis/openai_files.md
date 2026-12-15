@@ -54,7 +54,7 @@ Unknown fields are rejected so a misspelled setting fails at pipeline constructi
 | `upload_timeout` | Duration | no | Time allowed for one upload, from quota reservation through catalog completion (humantime, for example `15m`). Defaults to 5 minutes. Together with `reconciliation_timeout`, it must be at most 60 minutes. |
 | `reconciliation_timeout` | Duration | no | Extra time to recover a timed-out catalog completion or to clean up a failed upload; `0s` leaves cleanup to the reaper. Defaults to 10 seconds. |
 | `sweep_interval` | Duration | no | Time between cleanup passes (humantime). Defaults to 1 minute. |
-| `sweep_batch_size` | NonZeroU32 | no | Rows handled by one catalog call of the cleanup pass. Defaults to 100. |
+| `sweep_batch_size` | NonZeroU32 | no | Batch size limit for file cleanup. Defaults to 100. |
 
 ## Example
 
