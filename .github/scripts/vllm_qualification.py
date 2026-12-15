@@ -728,6 +728,17 @@ GPU_SPLIT_RUNNER_JOBS = (
 )
 
 
+def required_gpu_jobs_passed(repo, run):
+    jobs = gh_json(f"repos/{repo}/actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs?per_page=100")
+    if (not isinstance(jobs, dict) or not isinstance(jobs.get("jobs"), list)
+            or jobs.get("total_count") != len(jobs["jobs"])):
+        return None
+    outcomes = {job["name"]: job.get("conclusion") for job in jobs["jobs"]}
+    runner_jobs = (GPU_SPLIT_RUNNER_JOBS if any(name in outcomes for name in GPU_SPLIT_RUNNER_JOBS)
+                   else GPU_SHARED_RUNNER_JOBS)
+    return all(outcomes.get(name) == "success" for name in (*GPU_REQUIRED_JOBS, *runner_jobs))
+
+
 def release_evidence(args):
     # Keep the original tested SHA throughout the report. Ancestor evidence
     # describes a previous nightly, never an exact-release qualification.
@@ -764,15 +775,12 @@ def release_evidence(args):
             if run["status"] != "completed" or run.get("conclusion") != "success":
                 newer.append(observation)
                 continue
-            jobs = gh_json(f"repos/{args.repo}/actions/runs/{run['id']}/jobs?per_page=100&filter=latest")
-            if not isinstance(jobs, dict) or jobs.get("total_count", 0) > 100:
+            jobs_passed = required_gpu_jobs_passed(args.repo, run)
+            if jobs_passed is None:
                 report = unavailable(args.sha, "nightly jobs lookup failed or incomplete")
                 stop = True
                 break
-            outcomes = {job["name"]: job.get("conclusion") for job in jobs.get("jobs", [])}
-            runner_jobs = (GPU_SPLIT_RUNNER_JOBS if any(name in outcomes for name in GPU_SPLIT_RUNNER_JOBS)
-                           else GPU_SHARED_RUNNER_JOBS)
-            if any(outcomes.get(name) != "success" for name in (*GPU_REQUIRED_JOBS, *runner_jobs)):
+            if not jobs_passed:
                 observation["reason"] = "required GPU jobs did not all succeed"
                 newer.append(observation)
                 continue
@@ -834,6 +842,8 @@ def exact_evidence(args):
          if run.get("head_sha") == args.sha and run.get("status") == "completed"),
         key=lambda run: run["created_at"], reverse=True)
     for run in candidates:
+        if not required_gpu_jobs_passed(args.repo, run):
+            continue
         download_dir = destination / "download" / str(run["id"])
         try:
             downloaded = subprocess.run(

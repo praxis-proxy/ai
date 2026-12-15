@@ -122,6 +122,16 @@ class GpuRunnerSplitTest(unittest.TestCase):
                     else:
                         self.assertNotIn(name, teardown)
 
+    def test_client_builds_survive_checkout_between_full_suite_jobs(self):
+        for client in ("claude", "codex", "opencode", "pi"):
+            with self.subTest(client=client):
+                job = job_body(f"vllm-gpu-{client}-acceptance")
+                self.assertIn("needs.gpu-start-runner.outputs.shared-builds == 'true'", job)
+                self.assertIn("format('{0}/../gpu-acceptance-target', github.workspace)", job)
+                self.assertIn("cache-target: ${{ needs.gpu-start-runner.outputs.shared-builds != 'true' }}", job)
+        self.assertIn("PRAXIS_AI_BIN: ${{ env.CARGO_TARGET_DIR }}/debug/praxis-ai",
+                      job_body("vllm-gpu-claude-acceptance"))
+
     def test_responses_runner_only_launches_for_full_qualification(self):
         header = " ".join(job_body("gpu-start-suite-runner").split("    steps:", 1)[0].split())
         self.assertIn("github.event_name == 'workflow_dispatch' && inputs.run_live_vllm", header)

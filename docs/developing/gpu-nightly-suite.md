@@ -353,7 +353,9 @@ The Responses suite and the first client job on the acceptance runner each
 resolve the image independently. Both use the checkpoint revision in
 `vllm/images.json`. If the published tag does not match the checkout, both
 runners can build locally. The remaining client jobs run sequentially and
-reuse the image prepared on their runner. Only image builds receive the
+reuse the image prepared on their runner. They also reuse Cargo build output
+from outside the checkout, keeping separate fingerprints for each suite’s
+feature set. Only image builds receive the
 Hugging Face token. The exception is a
 [Codex candidate dispatch](#qualifying-a-codex-candidate-checkpoint): its
 serving container gets the token and downloads the checkpoint.

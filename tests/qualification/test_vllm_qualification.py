@@ -363,6 +363,8 @@ class QualificationTest(unittest.TestCase):
             "other_commit": (run(17, run_sha="c" * 40), report()),
             "unfinished": (run(17, status="in_progress"), report()),
             "verified": (run(17), report()),
+            "failed_client": (run(17), report()),
+            "failed_cleanup": (run(17), report()),
             # An artifact from another run id cannot be attributed to this run.
             "stale_artifact": (run(17), {**report(), "workflow": {"run_id": 99, "attempt": 2}}),
         }
@@ -371,6 +373,15 @@ class QualificationTest(unittest.TestCase):
                 source["gateway"]["checkout_sha"] = sha
 
                 def api(endpoint):
+                    if endpoint.endswith("/attempts/2/jobs?per_page=100"):
+                        failures = {
+                            "failed_client": "Codex acceptance on real vLLM (GPU)",
+                            "failed_cleanup": "Stop ephemeral EC2 GPU Responses suite runner",
+                        }
+                        names = (*qualification.GPU_REQUIRED_JOBS, *qualification.GPU_SPLIT_RUNNER_JOBS)
+                        jobs = [{"name": name, "conclusion": "failure" if failures.get(scenario) == name else "success"}
+                                for name in names]
+                        return {"jobs": jobs, "total_count": len(jobs)}
                     return {"workflow_runs": [selected_run]}
 
                 def download(argv, **kwargs):
