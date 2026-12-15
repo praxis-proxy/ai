@@ -1220,7 +1220,7 @@ fn is_network_value_key(key: &str) -> bool {
     ];
     if key.eq_ignore_ascii_case("file_url") {
         // `file_url` is an existing resolve/passthrough enum, while compound
-        // names such as `files_api_url` are actual outbound destinations.
+        // names such as `future_callback_url` are treated as network destinations.
         return false;
     }
     NAMES.into_iter().any(|name| {
@@ -3491,16 +3491,17 @@ mod tests {
     }
 
     #[test]
-    fn replay_config_rejects_nonloopback_files_api_url() {
-        let source = replay_config_source("openai/responses/responses-proxy.yaml").replace(
-            "        name: inference\n",
-            "        name: inference\n        files_api_url: \"https://example.test/v1/files\"\n",
-        );
+    fn replay_config_requires_the_files_api_cluster_to_be_replay_owned() {
+        let mut source = replay_config_source("openai/responses/responses-proxy.yaml");
+        source.push_str("\nclusters:\n  - name: files-api\n    endpoints: ['127.0.0.1:9999']\n");
+        let owned = source.replace("127.0.0.1:9999", "127.0.0.1:3001");
+        build_replay_config(&owned, 19_001, "127.0.0.1:3001", 19_002)
+            .expect("the Files API cluster may use the replay-owned backend");
 
         let error = build_replay_config(&source, 19_001, "127.0.0.1:3001", 19_002)
-            .expect_err("the Files API URL must be loopback");
+            .expect_err("the Files API cluster must use the replay-owned backend");
 
-        assert_eq!(error.to_string(), "scenario outbound URL is not loopback");
+        assert_eq!(error.to_string(), "scenario outbound target is not replay-owned");
     }
 
     #[test]

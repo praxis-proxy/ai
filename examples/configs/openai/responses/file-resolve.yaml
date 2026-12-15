@@ -36,6 +36,10 @@ listeners:
     address: "127.0.0.1:8080"
     filter_chains: [file-resolve-pipeline]
 
+clusters:
+  - name: files-api
+    endpoints: ["127.0.0.1:9999"]
+
 filter_chains:
   - name: file-resolve-pipeline
     filters:
@@ -49,15 +53,8 @@ filter_chains:
           model: x-praxis-ai-model
 
       - filter: openai_file_resolve
-        files_api_url: "http://127.0.0.1:9999"
+        cluster: files-api
         allow_pre_security_callout: true
-        # file_id metadata and content callouts run through this
-        # outbound filter chain via the filtered subrequest executor,
-        # so its filters observe and can mutate each callout before it
-        # is dialed. SSRF protection for files_api_url derives from the
-        # pipeline's allow_private_upstreams, enforced when the callout
-        # target is pinned and again at connect time. Client-controlled
-        # file_url downloads never traverse this chain.
         outbound_chain:
           name: files-api-outbound
           filters:
@@ -87,8 +84,6 @@ filter_chains:
       - filter: load_balancer
         clusters:
           - name: "files-api"
-            endpoints:
-              - "127.0.0.1:9999"
           - name: "inference-backend"
             endpoints:
               - "127.0.0.1:3001"
@@ -98,4 +93,3 @@ filter_chains:
 
 insecure_options:
   allow_private_endpoints: true # example proxies to local backends
-  allow_private_upstreams: true # file_id callouts reach the loopback Files API
