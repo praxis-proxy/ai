@@ -164,6 +164,9 @@ fn resolve_listener_pipeline(
         .map(|(name, filters)| (name.as_str(), filters.as_slice()))
         .collect();
 
+    #[cfg(feature = "complexity-policy")]
+    praxis_ai::validate_complexity_policy_pipeline(&entries, &chains, &listener.name)
+        .unwrap_or_else(|error| panic!("invalid complexity policy pipeline: {error}"));
     let mut pipeline = FilterPipeline::build_with_chains(
         &mut entries,
         registry,
@@ -724,7 +727,9 @@ impl ReloadableProxyGuard {
         std::fs::write(&self.config_path, yaml.as_ref()).expect("failed to write config file");
     }
 
-    /// Rewrite config and wait for the debounce window.
+    /// Rewrite config and allow a fixed settling interval for the watcher.
+    /// This does not acknowledge a generation swap; callers must wait for their
+    /// expected observable behavior when reload completion matters.
     pub fn reload(&self, yaml: &str) {
         self.write_config(yaml);
         std::thread::sleep(RELOAD_SETTLE);
@@ -732,15 +737,15 @@ impl ReloadableProxyGuard {
 }
 
 /// Time to wait after writing a config file for the watcher
-/// to debounce (500ms) and apply the reload.
+/// to debounce (500ms) and start applying the reload; not a completion signal.
 const RELOAD_SETTLE: Duration = Duration::from_millis(1500);
 
 /// Start a proxy with hot reload enabled by writing config
 /// to a temp file and passing the path to the server.
 ///
 /// Returns a guard with the listen address and config path.
-/// Use [`ReloadableProxyGuard::reload`] to mutate the config
-/// and wait for the change to take effect.
+/// Use [`ReloadableProxyGuard::write_config`] to mutate the config, then wait
+/// for the expected observable behavior. `reload` only adds a fixed settling delay.
 ///
 /// # Panics
 ///

@@ -524,3 +524,39 @@ async fn ordinary_tools_are_not_the_connector() {
         "a client-side tool named like an MCP tool (Claude Code) is an ordinary tool"
     );
 }
+
+// -----------------------------------------------------------------------------
+// Server-Side Classifier Review
+// -----------------------------------------------------------------------------
+
+/// Run a body that extends [`anthropic_body`] with `extra` and return whether
+/// the typed state records a classifier review request.
+async fn safeguard_review_published(extra: serde_json::Value) -> bool {
+    let filter = default_filter();
+    let request = create_request();
+    let mut body = anthropic_body();
+    for (key, value) in extra.as_object().unwrap() {
+        body[key] = value.clone();
+    }
+    let body = serde_json::to_vec(&body).unwrap();
+    let (action, ctx) = run_with(filter.as_ref(), &request, Some(&body)).await;
+    assert!(
+        matches!(action, FilterAction::Release),
+        "detection must not change the action"
+    );
+    ctx.extensions
+        .get::<AnthropicMessagesState>()
+        .unwrap()
+        .requests_safeguard_review
+}
+
+#[tokio::test]
+async fn records_safeguards_in_state_that_reaches_iterative_steps() {
+    assert!(safeguard_review_published(json!({"safeguards": {}})).await);
+    assert!(
+        safeguard_review_published(json!({"safeguards": "malformed"})).await,
+        "any non-null value signals intent"
+    );
+    assert!(!safeguard_review_published(json!({"safeguards": null})).await);
+    assert!(!safeguard_review_published(json!({})).await);
+}

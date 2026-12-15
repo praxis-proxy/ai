@@ -14,15 +14,8 @@ use std::{
 };
 
 use async_trait::async_trait;
-use bytes::Bytes;
-use praxis_ai_filters::{
-    ClassificationCause, ClassificationFailure, ClassificationOutcome, ClassifiedEvidence, DegradeReason,
-    EvidenceContract, EvidenceDefect, ModelSelectionFilter, NotAttemptedReason, SemanticModelSelector,
-};
-use praxis_filter::{
-    BodyAccess, BodyMode, BodyRequirement, FilterAction, FilterError, FilterFactory, HttpFilter, HttpFilterContext,
-    Rejection,
-};
+use praxis_ai_filters::{ModelSelectionFilter, SemanticModelSelector};
+use praxis_filter::{FilterFactory, HttpFilterContext, Rejection};
 use praxis_test_utils::{
     StatefulCapturingBackend, StatefulCapturingGuard, free_port, http_send, parse_body, parse_header, parse_status,
     start_proxy_with_registry,
@@ -44,38 +37,6 @@ const AUTO_BODY_FIELDS: &str = r#"
 "stream": false
 "#;
 
-const AUTO_MODE: &str = r#"mode: auto_route
-    semantic_policy:
-      margin:
-        threshold: 0.5
-        score_semantics: raw-logit-v1
-        classifier_revision: classifier-1
-        model_revision: model-1
-        tokenizer_revision: tokenizer-1
-        taxonomy_revision: taxonomy-1
-      not_attempted: abstain
-      fallbacks:
-        unavailable: safe-fallback
-        abstain: safe-fallback
-        invalid_evidence: safe-fallback
-        low_margin: safe-fallback"#;
-
-const SEMANTIC_POLICY_VALUE: &str = r#"
-margin:
-  threshold: 0.5
-  score_semantics: raw-logit-v1
-  classifier_revision: classifier-1
-  model_revision: model-1
-  tokenizer_revision: tokenizer-1
-  taxonomy_revision: taxonomy-1
-not_attempted: abstain
-fallbacks:
-  unavailable: safe-fallback
-  abstain: safe-fallback
-  invalid_evidence: safe-fallback
-  low_margin: safe-fallback
-"#;
-
 /// Counts calls to the synthetic policy mapping; no model classification is simulated.
 struct Selector(Arc<AtomicUsize>);
 
@@ -85,7 +46,6 @@ impl SemanticModelSelector for Selector {
         &self,
         ctx: &mut HttpFilterContext<'_>,
         request: &Map<String, Value>,
-        _: &ClassifiedEvidence,
     ) -> Result<String, Rejection> {
         assert!(
             !request.contains_key("model"),
@@ -103,55 +63,6 @@ impl SemanticModelSelector for Selector {
         );
         self.0.fetch_add(1, Ordering::SeqCst);
         Ok("reasoning-large".into())
-    }
-
-    async fn select_fallback(
-        &self,
-        _: &mut HttpFilterContext<'_>,
-        _: &Map<String, Value>,
-        reference: &str,
-        _: DegradeReason,
-    ) -> Result<Option<String>, Rejection> {
-        Ok((reference == "safe-fallback").then(|| "small".to_owned()))
-    }
-}
-
-/// Producer double for the typed handoff; this is not classifier interoperability evidence.
-struct OutcomeFilter(ClassificationOutcome);
-
-#[async_trait]
-impl HttpFilter for OutcomeFilter {
-    fn name(&self) -> &'static str {
-        "test_semantic_outcome"
-    }
-
-    async fn on_request(&self, _: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
-        Ok(FilterAction::Continue)
-    }
-
-    async fn on_request_body(
-        &self,
-        ctx: &mut HttpFilterContext<'_>,
-        _: &mut Option<Bytes>,
-        end_of_stream: bool,
-    ) -> Result<FilterAction, FilterError> {
-        if end_of_stream && ctx.request.method == http::Method::POST && ctx.request.uri.path() == "/v1/chat/completions"
-        {
-            ctx.extensions.insert(self.0.clone());
-        }
-        Ok(FilterAction::Continue)
-    }
-
-    fn request_body_access(&self) -> BodyAccess {
-        BodyAccess::ReadOnly(BodyRequirement::Required)
-    }
-
-    fn request_body_mode(&self) -> BodyMode {
-        BodyMode::StreamBuffer { max_bytes: None }
-    }
-
-    fn needs_request_context(&self) -> bool {
-        true
     }
 }
 
@@ -175,21 +86,15 @@ fn model_selection_respect_routes_explicit_small_and_rejects_unknown() {
 pub(crate) fn model_selection_auto_routes_missing_and_explicit_model_in_same_conversation() {
     let backends = Backends::new();
     let yaml = serde_yaml::to_string(&backends.config()).unwrap();
-    let configured = yaml.replace("mode: respect_client", AUTO_MODE).replace(
-        "- filter: model_selection",
-        "- filter: test_semantic_outcome\n  - filter: wired_model_selection",
-    );
-    let config =
-        praxis_core::config::Config::from_yaml(&configured).unwrap_or_else(|error| panic!("{error}\n{configured}"));
+    let config = praxis_core::config::Config::from_yaml(
+        &yaml
+            .replace("respect_client", "auto_route")
+            .replace("filter: model_selection", "filter: wired_model_selection"),
+    )
+    .unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
     let selector: Arc<dyn SemanticModelSelector> = Arc::new(Selector(calls.clone()));
     let mut registry = praxis_ai_filters::build_ai_registry();
-    registry
-        .register(
-            "test_semantic_outcome",
-            FilterFactory::Http(Arc::new(|_| Ok(Box::new(OutcomeFilter(healthy_outcome()))))),
-        )
-        .unwrap();
     registry
         .register(
             "wired_model_selection",
@@ -237,96 +142,28 @@ pub(crate) fn model_selection_auto_routes_missing_and_explicit_model_in_same_con
 }
 
 #[test]
-fn model_selection_auto_without_policy_map_fails_pipeline_construction() {
-    let mut config: serde_yaml::Value = serde_yaml::from_str("mode: auto_route").unwrap();
-    config["semantic_policy"] = serde_yaml::from_str(SEMANTIC_POLICY_VALUE).unwrap();
-    assert!(ModelSelectionFilter::from_config(&config).is_err());
-}
-
-#[test]
-fn model_selection_degradation_fallback_and_rejection_reach_only_permitted_targets() {
-    let cases = [
-        (
-            ClassificationOutcome::Failed(ClassificationFailure::Unavailable(ClassificationCause::Runtime)),
-            Some("unavailable"),
-        ),
-        (
-            ClassificationOutcome::Failed(ClassificationFailure::Overload(ClassificationCause::Capacity)),
-            None,
-        ),
-        (
-            ClassificationOutcome::Failed(ClassificationFailure::Timeout(ClassificationCause::Deadline)),
-            Some("timeout"),
-        ),
-        (ClassificationOutcome::Abstained, Some("abstain")),
-        (
-            ClassificationOutcome::NotAttempted(NotAttemptedReason::UnsupportedInput),
-            Some("not_attempted"),
-        ),
-        (
-            ClassificationOutcome::InvalidEvidence(EvidenceDefect::Malformed),
-            Some("invalid_evidence"),
-        ),
-        (low_margin_outcome(), Some("low_margin")),
-    ];
-    for (outcome, fallback_case) in cases {
-        let backends = Backends::new();
-        let mut yaml = serde_yaml::to_value(backends.config()).unwrap();
-        configure_mode(&mut yaml, "auto_route");
-        let filters = yaml["filter_chains"][0]["filters"].as_sequence_mut().unwrap();
-        let selection = filters
-            .iter()
-            .position(|entry| entry["filter"].as_str() == Some("wired_model_selection"))
-            .unwrap();
-        filters.insert(
-            selection,
-            serde_yaml::from_str("filter: test_semantic_outcome").unwrap(),
-        );
-        let config = praxis_core::config::Config::from_yaml(&serde_yaml::to_string(&yaml).unwrap()).unwrap();
-        let registry = selection_registry_with_outcome(outcome);
-        let proxy = start_proxy_with_registry(&config, &registry);
-        let raw = http_send(
-            proxy.addr(),
-            &post(r#"{"model":"reasoning-large","messages":[],"stream":true}"#),
-        );
-        if fallback_case.is_some() {
-            assert_eq!(parse_status(&raw), 200, "{fallback_case:?}: {raw}");
-            assert_eq!(backends.small.requests().len(), 1, "{fallback_case:?}");
-        } else {
-            assert_eq!(parse_status(&raw), 503, "overload: {raw}");
-            let envelope: Value = serde_json::from_str(&parse_body(&raw)).unwrap();
-            assert_eq!(envelope["error"]["code"], "semantic_overload");
-            assert!(backends.small.requests().is_empty());
-        }
-        assert!(backends.large.requests().is_empty(), "{fallback_case:?}");
-    }
-}
-
-#[test]
-fn model_selection_unavailable_without_fallback_dispatches_nothing() {
+fn model_selection_auto_without_selector_returns_503_and_never_reaches_a_pool() {
     let backends = Backends::new();
-    let mut yaml = serde_yaml::to_value(backends.config()).unwrap();
-    configure_mode(&mut yaml, "auto_route");
-    let selection = configured_filter(&mut yaml, "wired_model_selection");
-    selection["semantic_policy"]["fallbacks"] = serde_yaml::from_str("{}").unwrap();
-    let filters = yaml["filter_chains"][0]["filters"].as_sequence_mut().unwrap();
-    let selection = filters
-        .iter()
-        .position(|entry| entry["filter"].as_str() == Some("wired_model_selection"))
-        .unwrap();
-    filters.insert(
-        selection,
-        serde_yaml::from_str("filter: test_semantic_outcome").unwrap(),
-    );
-    let config = praxis_core::config::Config::from_yaml(&serde_yaml::to_string(&yaml).unwrap()).unwrap();
-    let registry = selection_registry_with_outcome(ClassificationOutcome::Failed(ClassificationFailure::Unavailable(
-        ClassificationCause::Connection,
-    )));
-    let proxy = start_proxy_with_registry(&config, &registry);
-    let raw = http_send(proxy.addr(), &post(r#"{"messages":[]}"#));
-    assert_eq!(parse_status(&raw), 503, "{raw}");
-    let envelope: Value = serde_json::from_str(&parse_body(&raw)).unwrap();
-    assert_eq!(envelope["error"]["code"], "semantic_unavailable");
+    let config = praxis_core::config::Config::from_yaml(
+        &serde_yaml::to_string(&backends.config())
+            .unwrap()
+            .replace("respect_client", "auto_route"),
+    )
+    .unwrap();
+    let proxy = praxis_test_utils::start_proxy(&config);
+    for body in [r#"{"messages":[],"stream":true}"#, r#"{"model":"small","messages":[]}"#] {
+        let raw = http_send(proxy.addr(), &post(body));
+        assert_eq!(parse_status(&raw), 503, "{raw}");
+        let envelope: Value = serde_json::from_str(&parse_body(&raw)).unwrap();
+        assert_eq!(envelope["error"]["code"], "semantic_unavailable");
+        assert!(
+            envelope["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("Ask your administrator to configure automatic model selection."),
+            "{raw}"
+        );
+    }
     assert!(backends.small.requests().is_empty());
     assert!(backends.large.requests().is_empty());
 }
@@ -354,11 +191,13 @@ fn model_selection_invalid_or_missing_body_fails_before_pool_forwarding() {
 fn model_selection_invalid_identities_fail_before_selection_and_pool_forwarding() {
     for mode in ["respect_client", "auto_route"] {
         let backends = Backends::new();
-        let mut yaml = serde_yaml::to_value(backends.config()).unwrap();
-        configure_mode(&mut yaml, mode);
-        let config = praxis_core::config::Config::from_yaml(&serde_yaml::to_string(&yaml).unwrap()).unwrap();
-        let registry = selection_registry();
-        let proxy = start_proxy_with_registry(&config, &registry);
+        let config = praxis_core::config::Config::from_yaml(
+            &serde_yaml::to_string(&backends.config())
+                .unwrap()
+                .replace("respect_client", mode),
+        )
+        .unwrap();
+        let proxy = praxis_test_utils::start_proxy(&config);
         for model in [
             " small",
             "small ",
@@ -388,10 +227,9 @@ fn model_selection_example_rejects_non_post_chat_requests_before_pool_forwarding
     for mode in ["respect_client", "auto_route"] {
         let backends = Backends::new();
         let mut yaml = serde_yaml::to_value(backends.config()).unwrap();
-        configure_mode(&mut yaml, mode);
+        configured_filter(&mut yaml, "model_selection")["mode"] = mode.into();
         let config = praxis_core::config::Config::from_yaml(&serde_yaml::to_string(&yaml).unwrap()).unwrap();
-        let registry = selection_registry();
-        let proxy = start_proxy_with_registry(&config, &registry);
+        let proxy = praxis_test_utils::start_proxy(&config);
         for method in ["GET", "HEAD", "PUT", "PATCH", "DELETE", "OPTIONS"] {
             for path in ["/v1/chat/completions", "/v1/chat/completions?stream=true"] {
                 for hints in [
@@ -425,7 +263,7 @@ fn model_selection_non_inference_requests_reach_their_routes_in_both_modes() {
     for mode in ["respect_client", "auto_route"] {
         let backends = Backends::new();
         let mut yaml = serde_yaml::to_value(backends.config()).unwrap();
-        configure_mode(&mut yaml, mode);
+        configured_filter(&mut yaml, "model_selection")["mode"] = mode.into();
         let routes = configured_filter(&mut yaml, "router")["routes"]
             .as_sequence_mut()
             .unwrap();
@@ -433,8 +271,7 @@ fn model_selection_non_inference_requests_reach_their_routes_in_both_modes() {
             routes.push(serde_yaml::to_value(serde_json::json!({"path_prefix":path,"cluster":"small"})).unwrap());
         }
         let config = praxis_core::config::Config::from_yaml(&serde_yaml::to_string(&yaml).unwrap()).unwrap();
-        let registry = selection_registry();
-        let proxy = start_proxy_with_registry(&config, &registry);
+        let proxy = praxis_test_utils::start_proxy(&config);
         for path in ["/health", "/v1/models"] {
             let request = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
             let raw = http_send(proxy.addr(), &request);
@@ -490,61 +327,6 @@ fn configured_filter<'a>(yaml: &'a mut serde_yaml::Value, name: &str) -> &'a mut
         .iter_mut()
         .find(|entry| entry["filter"].as_str() == Some(name))
         .unwrap()
-}
-
-pub(super) fn configure_mode(yaml: &mut serde_yaml::Value, mode: &str) {
-    let filter = configured_filter(yaml, "model_selection");
-    filter["mode"] = mode.into();
-    if mode == "auto_route" {
-        filter["filter"] = "wired_model_selection".into();
-        filter["semantic_policy"] = serde_yaml::from_str(SEMANTIC_POLICY_VALUE).unwrap();
-    }
-}
-
-pub(super) fn selection_registry() -> praxis_filter::FilterRegistry {
-    selection_registry_inner(None)
-}
-
-fn selection_registry_with_outcome(outcome: ClassificationOutcome) -> praxis_filter::FilterRegistry {
-    selection_registry_inner(Some(outcome))
-}
-
-fn selection_registry_inner(outcome: Option<ClassificationOutcome>) -> praxis_filter::FilterRegistry {
-    let selector: Arc<dyn SemanticModelSelector> = Arc::new(Selector(Arc::new(AtomicUsize::new(0))));
-    let mut registry = praxis_ai_filters::build_ai_registry();
-    registry
-        .register(
-            "wired_model_selection",
-            FilterFactory::Http(Arc::new(move |config| {
-                ModelSelectionFilter::from_config_with_selector(config, selector.clone())
-            })),
-        )
-        .unwrap();
-    if let Some(outcome) = outcome {
-        registry
-            .register(
-                "test_semantic_outcome",
-                FilterFactory::Http(Arc::new(move |_| Ok(Box::new(OutcomeFilter(outcome.clone()))))),
-            )
-            .unwrap();
-    }
-    registry
-}
-
-fn evidence_with_margin(margin: f64) -> ClassifiedEvidence {
-    ClassifiedEvidence::new(
-        EvidenceContract::new("raw-logit-v1", "classifier-1", "model-1", "tokenizer-1", "taxonomy-1").unwrap(),
-        [("reasoning".into(), 1.0), ("simple".into(), 1.0 - margin)],
-    )
-    .unwrap()
-}
-
-fn healthy_outcome() -> ClassificationOutcome {
-    ClassificationOutcome::Classified(evidence_with_margin(1.0))
-}
-
-fn low_margin_outcome() -> ClassificationOutcome {
-    ClassificationOutcome::Classified(evidence_with_margin(0.25))
 }
 
 /// The actual example, with real listeners and two distinguishable capturing pools.

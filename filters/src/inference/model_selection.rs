@@ -16,11 +16,6 @@ use praxis_filter::{
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use super::{
-    semantic_classification::{ClassificationOutcome, ClassifiedEvidence},
-    semantic_degradation::{DegradeReason, SemanticDecision, SemanticDegradationPolicy, SemanticPolicyConfig},
-};
-
 /// Metadata containing the effective public model, before backend name translation.
 pub const EFFECTIVE_MODEL: &str = "model_selection.effective_model";
 
@@ -33,7 +28,7 @@ struct ModelRequest {
 }
 
 /// Administrator-selected model intent; never inferred from request contents.
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum SelectionMode {
     /// Preserve explicit client intent without invoking semantic selection.
@@ -47,14 +42,16 @@ enum SelectionMode {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ModelSelectionConfig {
+    /// Complexity-only mapping over typed classifier evidence and the published routing overlay.
+    /// Requires the experimental complexity-policy feature and `auto_route` mode.
+    #[cfg(feature = "complexity-policy")]
+    complexity_policy: Option<super::complexity_policy::ComplexityPolicyConfig>,
     /// `respect_client` (default) or `auto_route`. Set on the inference filter chain.
     #[serde(default)]
     mode: SelectionMode,
     /// Trusted routing header. Defaults to `X-Gateway-Model-Name`.
     #[serde(default = "default_header")]
     header: String,
-    /// Canonical evidence and degradation policy. Required in auto-route mode.
-    semantic_policy: Option<SemanticPolicyConfig>,
 }
 
 /// Default BBR model stamp shared with the pool router.
@@ -62,43 +59,29 @@ fn default_header() -> String {
     "X-Gateway-Model-Name".to_owned()
 }
 
-/// Integration boundary for normal and fallback Policy Map resolution.
+/// Integration boundary for semantic classification, policy mapping, and degradation.
 ///
-/// Implementations map validated evidence or resolve one explicitly configured
-/// fallback reference. Returning `None` from `select_fallback` means that the
-/// Policy Map did not permit that reference. Implementations must not log request
-/// content. The supplied JSON object has no `model` member, so client intent cannot
-/// bias selection.
+/// Implementations return a published model accepted by the pool router, including
+/// any explicitly configured fallback, or a client-safe rejection from the degrade
+/// policy. Classifier transport owns timeouts/cancellation; an evidence-consuming
+/// selector owns policy and degradation and must not log request content. The
+/// supplied JSON object has no `model` member, so client intent cannot bias selection.
 /// This auto-route boundary uses `serde_json::Value`: its input must fit that
 /// representation's numeric range. Respect-client does not impose this constraint.
 /// Selection runs during request-body pre-read, before ordinary `on_request`
 /// hooks. Use the context for correlation and identity established before pre-read,
 /// for example during request-head processing. An earlier `basic_auth` filter's
-/// `on_request` identity is not yet available. The producer publishes
-/// [`ClassificationOutcome`] in request extensions before this filter runs.
-/// Implementations may publish Policy Map metadata for downstream authorization
-/// and observability.
+/// `on_request` identity is not yet available. Implementations may publish
+/// classification/degradation metadata for downstream policy and observability.
 /// This filter owns the final body model and routing stamp.
 #[async_trait]
 pub trait SemanticModelSelector: Send + Sync {
-    /// Apply normal Policy Map mapping to valid, sufficient-margin evidence.
+    /// Select the effective public model, or reject before model-aware policy runs.
     async fn select_model(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         request: &Map<String, Value>,
-        evidence: &ClassifiedEvidence,
     ) -> Result<String, Rejection>;
-
-    /// Resolve an explicitly configured fallback through the Policy Map.
-    async fn select_fallback(
-        &self,
-        _ctx: &mut HttpFilterContext<'_>,
-        _request: &Map<String, Value>,
-        _reference: &str,
-        _reason: DegradeReason,
-    ) -> Result<Option<String>, Rejection> {
-        Ok(None)
-    }
 }
 
 /// Enforces client-model intent before model-aware policy and pool routing.
@@ -159,10 +142,19 @@ pub trait SemanticModelSelector: Send + Sync {
 /// The subsequent fail-closed model router owns catalog validation (unknown = 404).
 /// Auto mode allows an omitted model, removes any supplied model from selector
 /// input, and writes its selected model into both body and routing header.
-/// A configured Policy Map selector and `semantic_policy` are required for auto
-/// mode; their absence is a pipeline-build error.
+/// A configured selector is required for auto mode; absence returns 503.
 /// Its typed JSON input requires numbers representable by `serde_json::Value`.
 /// Respect mode borrows the model and leaves unrelated numeric values uninterpreted.
+/// The experimental `complexity-policy` feature can supply that selector through
+/// `complexity_policy` configuration. It consumes typed classifier evidence,
+/// requires publication-bound `intelligent_route`, and inherits the configured
+/// request and buffer ceilings for its selected-upstream route check.
+/// The AI listener builder rejects branches before this filter, mutable request
+/// conditions on it (only method/path predicates are supported), and nested or
+/// repeated complexity selectors. This keeps final verification reachable after
+/// pre-read selection. Custom pipeline builders must call
+/// `praxis_ai::validate_complexity_policy_pipeline` before building the pipeline.
+/// See the complexity-policy example and architecture guide.
 ///
 /// Model identities must be strings of 1-256 ASCII bytes without control characters
 /// or surrounding whitespace. ASCII is required by downstream trusted-header readers.
@@ -178,11 +170,11 @@ pub trait SemanticModelSelector: Send + Sync {
 /// - A valid unknown model reaches the fail-closed router's 404 in respect mode; auto mode ignores the client
 ///   preference and selects independently.
 ///
-/// - A missing selector or evidence contract is a pipeline-build error. An invalid selected identity returns 503 before
-///   publication or forwarding. Invalid client identities use the `invalid_model` error code.
+/// - A missing selector or invalid selected identity returns 503 before publication or forwarding. Invalid client
+///   identities use the `invalid_model` error code.
 ///
-/// - Classifier overload returns 503 without fallback. Other unusable outcomes use only the configured Policy Map
-///   fallback or an OpenAI-shaped 503, without rewriting the request or selecting a pool.
+/// - Selector rejections retain their status, body, and headers without rewriting the request or selecting a pool. The
+///   configured complexity policy rejects classifier overload with 503.
 ///
 /// Unlike `model_to_header` (permissive field promotion) and `openai_responses_model_rewrite`
 /// (static aliases/defaults), this filter owns the decision to invoke semantic
@@ -198,22 +190,21 @@ pub trait SemanticModelSelector: Send + Sync {
 ///       path: /v1/chat/completions
 /// mode: respect_client # optional; auto_route requires a wired semantic selector
 /// header: X-Gateway-Model-Name # optional; match the downstream model router
-/// # auto_route also requires semantic_policy.margin, not_attempted, and
-/// # optional per-condition fallback references.
 /// ```
 pub struct ModelSelectionFilter {
+    /// Require the publication-bound pool router before inference forwarding.
+    #[cfg(feature = "complexity-policy")]
+    verify_policy_route: bool,
     /// Immutable administrative policy for this pipeline snapshot.
     mode: SelectionMode,
     /// Single owned routing identity carrier.
     header: HeaderName,
     /// Shared implementation supplied by the semantic-routing integration.
     selector: Option<Arc<dyn SemanticModelSelector>>,
-    /// Canonical outcome degradation policy, present only in auto-route mode.
-    semantic_policy: Option<SemanticDegradationPolicy>,
 }
 
 impl ModelSelectionFilter {
-    /// Build from YAML without a semantic selector (respect mode works standalone).
+    /// Build from YAML, including an opted-in complexity policy if configured.
     ///
     /// # Errors
     /// Returns an error for unknown fields/modes or an unsafe promotion header.
@@ -231,7 +222,8 @@ impl ModelSelectionFilter {
     /// Build with the semantic-routing implementation; respect mode never calls it.
     ///
     /// The semantic-routing registration factory can capture this shared selector.
-    /// This filter supplies neither classifier transport nor a label-to-model map.
+    /// This entry point supplies no classifier transport and cannot be combined
+    /// with a configured complexity policy.
     ///
     /// # Errors
     /// Returns an error for unknown fields/modes or an unsafe promotion header.
@@ -243,85 +235,47 @@ impl ModelSelectionFilter {
     }
 
     /// Validate the configuration once, rather than on the request path.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "construction validates header, mode, Policy Map, and evidence contract together"
-    )]
     fn build(
         config: &serde_yaml::Value,
         selector: Option<Arc<dyn SemanticModelSelector>>,
     ) -> Result<Box<dyn HttpFilter>, FilterError> {
         let cfg: ModelSelectionConfig = parse_filter_config("model_selection", config)?;
+        #[cfg(feature = "complexity-policy")]
+        let verify_policy_route = cfg.complexity_policy.is_some();
         let header =
             praxis_ai_apis::promotion::parse_dedicated_promotion_header("model_selection", "header", &cfg.header, &[])?;
         if header == http::header::CONTENT_ENCODING || praxis_core::reserved_headers::is_reserved(header.as_str()) {
             return Err("model_selection: 'header' cannot be Content-Encoding or a reserved name".into());
         }
-        let semantic_policy = cfg
-            .semantic_policy
-            .map(SemanticDegradationPolicy::new)
-            .transpose()
-            .map_err(FilterError::from)?;
-        match cfg.mode {
-            SelectionMode::RespectClient if semantic_policy.is_some() => {
-                return Err("model_selection: semantic_policy is only valid in auto_route mode".into());
+        #[cfg(feature = "complexity-policy")]
+        let selector = match cfg.complexity_policy {
+            Some(policy) => {
+                if cfg.mode != SelectionMode::AutoRoute || selector.is_some() {
+                    return Err("model_selection: complexity_policy requires auto_route and cannot replace an injected selector".into());
+                }
+                Some(super::complexity_policy::ComplexityPolicy::build(policy)?)
             },
-            SelectionMode::AutoRoute if selector.is_none() => {
-                return Err("model_selection: auto_route requires a configured semantic Policy Map selector".into());
-            },
-            SelectionMode::AutoRoute if semantic_policy.is_none() => {
-                return Err(
-                    "model_selection: auto_route requires semantic_policy with an explicit evidence contract".into(),
-                );
-            },
-            SelectionMode::RespectClient | SelectionMode::AutoRoute => {},
-        }
+            None => selector,
+        };
         Ok(Box::new(Self {
+            #[cfg(feature = "complexity-policy")]
+            verify_policy_route,
             mode: cfg.mode,
             header,
             selector,
-            semantic_policy,
         }))
     }
 
-    /// Apply degradation, then invoke only the appropriate Policy Map operation.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "selection keeps outcome ownership, decision, observation, and handoff restoration together"
-    )]
+    /// Invoke only the auto-route integration, keeping infrastructure errors private.
     async fn select(&self, ctx: &mut HttpFilterContext<'_>, request: &Map<String, Value>) -> Result<String, Rejection> {
-        let (Some(selector), Some(policy)) = (&self.selector, &self.semantic_policy) else {
-            return Err(degradation_error(DegradeReason::Unavailable));
+        let Some(selector) = &self.selector else {
+            return Err(error(
+                503,
+                "semantic_unavailable",
+                "Automatic model selection is unavailable. Ask your administrator to configure automatic model selection.",
+            ));
         };
-        let request_budget_remains = request_budget_remains(ctx);
-        // Move the typed handoff out while the Policy Map receives mutable request
-        // context. Restore it afterward for observation consumers without cloning
-        // the complete ranking.
-        let outcome = ctx.extensions.remove::<ClassificationOutcome>();
-        let decision = policy.decide(outcome.as_ref(), request_budget_remains);
-        let result = match decision {
-            SemanticDecision::Normal(evidence) => selector.select_model(ctx, request, evidence).await,
-            SemanticDecision::Fallback {
-                reference,
-                reason,
-                cause,
-            } => {
-                record_degradation(ctx, reason, cause);
-                match selector.select_fallback(ctx, request, reference, reason).await {
-                    Ok(Some(model)) => Ok(model),
-                    Ok(None) => Err(degradation_error(reason)),
-                    Err(rejection) => Err(rejection),
-                }
-            },
-            SemanticDecision::Reject { reason, cause } => {
-                record_degradation(ctx, reason, cause);
-                Err(degradation_error(reason))
-            },
-        };
-        if let Some(outcome) = outcome {
-            ctx.extensions.insert(outcome);
-        }
-        let model = result?;
+        let model = selector.select_model(ctx, request).await?;
         if !valid_model(&model) {
             return Err(error(
                 503,
@@ -392,6 +346,42 @@ impl ModelSelectionFilter {
 
 #[async_trait]
 impl HttpFilter for ModelSelectionFilter {
+    #[cfg(feature = "complexity-policy")]
+    fn selected_upstream_request_body_access(&self) -> BodyAccess {
+        if self.verify_policy_route {
+            BodyAccess::ReadOnly(BodyRequirement::Required)
+        } else {
+            BodyAccess::None
+        }
+    }
+
+    #[cfg(feature = "complexity-policy")]
+    async fn on_selected_upstream_request_body(
+        &self,
+        ctx: &mut HttpFilterContext<'_>,
+        _: &mut Option<Bytes>,
+    ) -> Result<praxis_filter::SelectedUpstreamBodyOutcome, FilterError> {
+        use praxis_filter::SelectedUpstreamBodyOutcome;
+
+        use super::complexity_policy::PolicyRouteBinding;
+        if !self.verify_policy_route || !is_chat_completion(ctx.request) {
+            return Ok(SelectedUpstreamBodyOutcome::Continue);
+        }
+        let validated = ctx.extensions.get::<PolicyRouteBinding>().is_some_and(|binding| {
+            binding.routed_cluster.is_some()
+                && binding.routed_cluster == ctx.cluster
+                && super::complexity_policy::identity_matches(ctx, &self.header, &binding.model)
+        });
+        if validated {
+            return Ok(SelectedUpstreamBodyOutcome::Continue);
+        }
+        Ok(SelectedUpstreamBodyOutcome::Reject(error(
+            503,
+            "policy_route_unverified",
+            "Model routing is unavailable. Ask your administrator to route the selected public model through the matching model router and preserve its model identity and destination.",
+        )))
+    }
+
     fn name(&self) -> &'static str {
         "model_selection"
     }
@@ -421,6 +411,15 @@ impl HttpFilter for ModelSelectionFilter {
     }
 
     fn request_body_mode(&self) -> BodyMode {
+        // Core requires an explicit cap for selected-upstream participation.
+        // Do not introduce a policy-specific ceiling; Core clamps this finite
+        // sentinel to the listener request and buffering limits.
+        #[cfg(feature = "complexity-policy")]
+        if self.verify_policy_route {
+            return BodyMode::StreamBuffer {
+                max_bytes: Some(usize::MAX),
+            };
+        }
         BodyMode::StreamBuffer { max_bytes: None }
     }
 
@@ -462,6 +461,18 @@ impl HttpFilter for ModelSelectionFilter {
 /// Endpoint guard for direct use outside a conditioned pipeline.
 fn is_chat_completion(request: &praxis_filter::Request) -> bool {
     request.method == http::Method::POST && request.uri.path() == "/v1/chat/completions"
+}
+
+/// Consult any caller deadline already installed by the framework in pre-read.
+#[cfg(feature = "complexity-policy")]
+pub(super) fn request_budget_remains(ctx: &HttpFilterContext<'_>) -> bool {
+    ctx.extensions
+        .get::<praxis_core::grpc::GrpcDeadline>()
+        .is_none_or(|deadline| !deadline.is_expired())
+        && ctx
+            .extensions
+            .get::<praxis_filter::IterationState>()
+            .is_none_or(|iteration| std::time::Instant::now() < iteration.deadline())
 }
 
 /// Validate JSON syntax and borrow only the model; unrelated values are backend-owned.
@@ -543,7 +554,7 @@ fn replace_model(body: &mut Option<Bytes>, model: &str, object_is_empty: bool) -
 }
 
 /// Keep published identities readable by Core's ASCII trusted-header consumers.
-fn valid_model(model: &str) -> bool {
+pub(super) fn valid_model(model: &str) -> bool {
     !model.is_empty()
         && model.is_ascii()
         && is_promotable_value(model)
@@ -551,59 +562,8 @@ fn valid_model(model: &str) -> bool {
         && !model.chars().any(char::is_control)
 }
 
-/// Whether any framework-owned caller budget known at this phase remains.
-/// Absence means the caller supplied no finite shared deadline.
-fn request_budget_remains(ctx: &HttpFilterContext<'_>) -> bool {
-    if ctx
-        .extensions
-        .get::<praxis_core::grpc::GrpcDeadline>()
-        .is_some_and(|deadline| deadline.is_expired())
-    {
-        return false;
-    }
-    ctx.extensions
-        .get::<praxis_filter::IterationState>()
-        .is_none_or(|iteration| std::time::Instant::now() < iteration.deadline())
-}
-
-/// Reuse bounded AI metadata until the shared observation owner supplies a
-/// richer emitter. Raw classifier errors and request content never enter it.
-fn record_degradation(ctx: &mut HttpFilterContext<'_>, reason: DegradeReason, cause: Option<&'static str>) {
-    ctx.record_ai_metadata("model_selection.degrade_reason", reason.as_str());
-    if let Some(cause) = cause {
-        ctx.record_ai_metadata("model_selection.classifier_cause", cause);
-    }
-}
-
-/// Client-safe pre-stream rejection selected by the canonical condition.
-fn degradation_error(reason: DegradeReason) -> Rejection {
-    let (code, message) = match reason {
-        DegradeReason::Unavailable => (
-            "semantic_unavailable",
-            "Automatic model selection is unavailable. Ask your administrator to configure a permitted fallback.",
-        ),
-        DegradeReason::Overload => (
-            "semantic_overload",
-            "Automatic model selection is temporarily overloaded. Try again later.",
-        ),
-        DegradeReason::Timeout => (
-            "semantic_timeout",
-            "Automatic model selection did not finish within the request budget.",
-        ),
-        DegradeReason::Abstain | DegradeReason::LowMargin => (
-            "semantic_abstain",
-            "Automatic model selection does not have enough evidence. Ask your administrator to configure a permitted fallback.",
-        ),
-        DegradeReason::InvalidEvidence => (
-            "semantic_invalid_evidence",
-            "Automatic model selection evidence is unusable. Ask your administrator to repair the classifier integration or configure a permitted fallback.",
-        ),
-    };
-    error(503, code, message)
-}
-
 /// Client-safe pre-stream OpenAI error envelope; never includes request content.
-fn error(status: u16, code: &str, message: &str) -> Rejection {
+pub(super) fn error(status: u16, code: &str, message: &str) -> Rejection {
     let error_type = if status == 400 {
         "invalid_request_error"
     } else {

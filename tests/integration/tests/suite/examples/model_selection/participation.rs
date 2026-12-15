@@ -57,7 +57,7 @@ fn split_upload(mode: &str, method: &str, path: &str) -> Result<(), Box<dyn std:
         let _sent = complete_tx.send(result);
     });
     let endpoint = format!("127.0.0.1:{}", backend.port());
-    let base = praxis_core::config::Config::from_yaml(&format!(
+    let config = praxis_core::config::Config::from_yaml(&format!(
         r#"
 listeners:
   - name: test
@@ -84,11 +84,7 @@ insecure_options:
   allow_private_endpoints: true
 "#
     ))?;
-    let mut yaml = serde_yaml::to_value(base)?;
-    super::configure_mode(&mut yaml, mode);
-    let config = praxis_core::config::Config::from_yaml(&serde_yaml::to_string(&yaml)?)?;
-    let registry = super::selection_registry();
-    let proxy = praxis_test_utils::start_proxy_with_registry(&config, &registry);
+    let proxy = praxis_test_utils::start_proxy(&config);
     let mut client = TcpStream::connect(proxy.addr())?;
     client.set_read_timeout(Some(Duration::from_secs(5)))?;
     write!(

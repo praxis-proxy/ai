@@ -55,7 +55,7 @@ fn load_compact_config(yaml: &str, db_url: &str, proxy_port: u16, backend_port: 
     load_compact_config_with_files(yaml, db_url, proxy_port, backend_port, None)
 }
 
-/// Load the compact example, optionally pointing `files_api_url` at a stub.
+/// Load the compact example, optionally pointing the Files API cluster at a stub.
 fn load_compact_config_with_files(
     yaml: &str,
     db_url: &str,
