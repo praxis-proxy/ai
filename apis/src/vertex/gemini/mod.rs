@@ -1183,6 +1183,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn vertex_error_frame_never_reaches_logs() {
+        // A 200 body carrying a Vertex error envelope classifies as an
+        // untranslatable frame — including through the explicit empty
+        // `candidates` array — and the provider's message (response-sized,
+        // echoing user input) must stay out of the translation-failure log.
+        let marker = "PRAXIS-VERTEX-ERROR-MARKER-2185";
+        let raw = serde_json::json!({
+            "candidates": [],
+            "error": {"code": 429, "message": format!("Quota exceeded {marker}"), "status": "RESOURCE_EXHAUSTED"}
+        })
+        .to_string();
+
+        let yaml: serde_yaml::Value = serde_yaml::from_str("project: p").unwrap();
+        let filter = OpenaiChatCompletionsToVertexaiGeminiFilter::from_config(&yaml).unwrap();
+        let req = make_request(Method::POST, "/v1/chat/completions");
+        let mut ctx = filter_context(&req);
+        translated(&mut ctx, "gemini-2.0-flash", Some(ResponseTranslation::Success));
+
+        let mut body = Some(Bytes::from(raw));
+        let logs = crate::test_utils::capture_log_output(|| {
+            let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+            assert!(
+                matches!(action, FilterAction::Reject(_)),
+                "expected Reject, got: {action:?}"
+            );
+        });
+
+        assert!(
+            logs.contains("failed to translate Gemini response"),
+            "the failure must be logged: {logs}"
+        );
+        assert!(
+            !logs.contains(marker),
+            "provider error message text must not reach logs: {logs}"
+        );
+    }
+
+    #[tokio::test]
     async fn untranslatable_body_rejection_installs_error_boundary_formatter() {
         let yaml: serde_yaml::Value = serde_yaml::from_str("project: p").unwrap();
         let filter = OpenaiChatCompletionsToVertexaiGeminiFilter::from_config(&yaml).unwrap();
