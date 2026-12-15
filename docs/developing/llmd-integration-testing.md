@@ -115,6 +115,51 @@ The six environment tests:
 | `simulator_metrics_endpoint_reachable` | Simulator `/metrics` returns 200 with content |
 | `simulator_processor_failure_returns_status_on_error` | Unreachable processor returns 503, no bypass |
 
+## Running the real EPP suite
+
+The [Real EPP integration workflow] runs all six cases on pull requests
+that change the llm-d ext_proc crate, the model-to-header filter, the routing
+example, the gateway server or build inputs, the real-EPP tests, or the
+workflow itself.
+Use **Run workflow** in GitHub Actions to run it manually, or run it locally.
+
+```console
+make test-environment-real-epp
+```
+
+Requires Linux amd64 with AVX2, Podman, kubectl, curl 7.84 or later, and
+Python 3.10 or later. Use [kind v0.33.0] to match CI. Network access is
+required for the build dependencies, CRDs, images and model.
+Use a host with at least 4 CPUs. The two workers together request 2.5 CPUs
+and 10 GiB of memory. Allow additional memory for Kubernetes, the gateway
+and EPP. The suite builds the Praxis AI image with `llmd-ext-proc`.
+
+The runner creates and deletes a disposable kind cluster with its own
+kubeconfig and a digest-pinned Kubernetes v1.37.0 node image. It uses
+llm-d-router EPP v1.1.0 and two vLLM CPU v0.34.0 workers
+serving Qwen3-0.6B in BF16. The workers use the [image and Triton setting from
+the live CPU workflow], with 256 MiB of KV cache per worker and deterministic
+generation. The [workload manifest] pins both images by digest and the model
+by revision. Startup output records the actual pod image IDs.
+
+All chat requests use the same Praxis route, configured with
+`status_on_error: 503` and `status_on_required_failure: 503` from the routing
+example. The suite checks real worker selection and prefix-cache reuse on
+both workers. During scale-down, a stale pick may produce a bounded 502.
+Once Kubernetes and EPP both see an empty pool, the suite requires EPP's
+503 with the no-endpoints reason. It checks worker ingress during an EPP
+outage and for both EPP queue rejections, then verifies routing after each
+restore. It allows up to 15 seconds for failure responses and up to 120
+seconds for generation on CPU.
+Rollouts have separate deadlines and report their elapsed time. Failures
+print pod state, image IDs, restart details, events and a bounded tail of
+current and previous container logs before cleanup.
+
+[workload manifest]: ../../tests/environment/real_epp/workloads.yaml
+[kind v0.33.0]: https://github.com/kubernetes-sigs/kind/releases/tag/v0.33.0
+[image and Triton setting from the live CPU workflow]: ../../.github/workflows/vllm-integration.yaml
+[Real EPP integration workflow]: ../../.github/workflows/real-epp.yaml
+
 ## Dependency and build notes
 
 The AI workspace tracks Praxis core `main` (pinned in `Cargo.lock`), which
