@@ -220,6 +220,28 @@ pub(crate) struct PromptBlock {
     pub(crate) message: String,
 }
 
+/// A borrowed view of a provider prompt block.
+///
+/// Inspectors that only classify or format discard the fields, so they read
+/// the view without copying provider-controlled, response-sized strings;
+/// the finite converter takes ownership only when it builds its owned error.
+struct PromptBlockView<'a> {
+    /// The provider's `blockReason`.
+    reason: &'a str,
+
+    /// The provider's `blockReasonMessage`, or a generic fallback.
+    message: &'a str,
+}
+
+impl From<PromptBlockView<'_>> for PromptBlock {
+    fn from(view: PromptBlockView<'_>) -> Self {
+        Self {
+            reason: view.reason.to_owned(),
+            message: view.message.to_owned(),
+        }
+    }
+}
+
 impl PromptBlock {
     /// Bounded classification of `blockReason` for structured logs.
     ///
@@ -252,19 +274,16 @@ fn classify_block_reason(reason: &str) -> &'static str {
 }
 
 /// Detect a `promptFeedback` prompt block, the only documented body that
-/// carries a `blockReason` and no candidates.
-fn prompt_block(obj: Option<&Map<String, Value>>) -> Option<PromptBlock> {
+/// carries a `blockReason` and no candidates. Returns a borrowed view: the
+/// caller decides whether to classify in place or take ownership.
+fn prompt_block<'a>(obj: Option<&'a Map<String, Value>>) -> Option<PromptBlockView<'a>> {
     let feedback = obj?.get("promptFeedback")?;
     let reason = feedback.get("blockReason").and_then(Value::as_str)?;
     let message = feedback
         .get("blockReasonMessage")
         .and_then(Value::as_str)
-        .unwrap_or("prompt blocked by content filter")
-        .to_owned();
-    Some(PromptBlock {
-        reason: reason.to_owned(),
-        message,
-    })
+        .unwrap_or("prompt blocked by content filter");
+    Some(PromptBlockView { reason, message })
 }
 
 /// A Vertex error envelope's message, when the body carries one.
@@ -282,12 +301,15 @@ fn vertex_error_message(obj: Option<&Map<String, Value>>) -> Option<&str> {
 /// Precedence mirrors the SSE frame gate ([`reject_upstream_error_frame`]): a
 /// Vertex error envelope outranks a prompt block when both are present.
 fn classify_body_without_candidates(obj: Option<&Map<String, Value>>) -> TransformResponseError {
-    if let Some(message) = vertex_error_message(obj) {
-        return TransformResponseError::Untranslatable(format!("Vertex error in response frame: {message}"));
+    if vertex_error_message(obj).is_some() {
+        // The provider's message is response-sized and can echo user input,
+        // and this classification is logged verbatim downstream of
+        // `transform_response`, so carry bounded metadata only.
+        return TransformResponseError::Untranslatable("Vertex error in response frame".to_owned());
     }
     prompt_block(obj).map_or_else(
         || TransformResponseError::Untranslatable("Vertex response contained no candidates".to_owned()),
-        TransformResponseError::PromptBlocked,
+        |block| TransformResponseError::PromptBlocked(PromptBlock::from(block)),
     )
 }
 
@@ -1982,7 +2004,7 @@ mod tests {
             br#"{"candidates":[],"error":{"message":"Quota exceeded"},"promptFeedback":{"blockReason":"SAFETY"}}"#;
         match transform_response(body, "gemini-2.0-flash").unwrap_err() {
             TransformResponseError::Untranslatable(msg) => {
-                assert!(msg.contains("Quota exceeded"), "{msg}");
+                assert!(msg.contains("Vertex error in response frame"), "{msg}");
             },
             TransformResponseError::PromptBlocked(block) => {
                 panic!("expected Untranslatable, got a prompt block: {}", block.reason)
@@ -1996,7 +2018,7 @@ mod tests {
         let body = br#"{"error":{"message":"Quota exceeded"},"promptFeedback":{"blockReason":"SAFETY"}}"#;
         match transform_response(body, "gemini-2.0-flash").unwrap_err() {
             TransformResponseError::Untranslatable(msg) => {
-                assert!(msg.contains("Quota exceeded"), "{msg}");
+                assert!(msg.contains("Vertex error in response frame"), "{msg}");
             },
             TransformResponseError::PromptBlocked(block) => {
                 panic!("expected Untranslatable, got a prompt block: {}", block.reason)
@@ -2008,7 +2030,7 @@ mod tests {
     fn vertex_error_in_200_returns_error() {
         let body = br#"{"error":{"code":429,"message":"Quota exceeded","status":"RESOURCE_EXHAUSTED"}}"#;
         let err = transform_response(body, "gemini-2.0-flash").unwrap_err();
-        assert!(err.to_string().contains("Quota exceeded"), "{err}");
+        assert!(err.to_string().contains("Vertex error in response frame"), "{err}");
     }
 
     // -------------------------------------------------------------------------

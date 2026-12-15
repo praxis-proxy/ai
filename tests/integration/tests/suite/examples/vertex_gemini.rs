@@ -296,8 +296,10 @@ fn vertex_gemini_prompt_block_delivers_openai_envelope() {
     // Vertex reports a blocked prompt as a finite HTTP 200 whose only content
     // is promptFeedback with a blockReason. The adapter rejects it with its
     // OpenAI envelope; the proxy's error boundary must deliver that envelope —
-    // not RFC 9457 problem details — and healthy exchanges must work before
-    // and after, proving no per-exchange state leaks past the rejection.
+    // not RFC 9457 §3 problem details (§1 permits API-specific formats, and
+    // this adapter's contract is the OpenAI error envelope) — and healthy
+    // exchanges must work before and after, proving no per-exchange state
+    // leaks past the rejection.
     let blocked = r#"{"promptFeedback":{"blockReason":"OTHER"}}"#.to_owned();
     let backend = start_stateful_backend(vec![
         (200, HEALTHY_BODY.to_owned()),
@@ -344,7 +346,7 @@ fn vertex_gemini_prompt_block_delivers_openai_envelope() {
     );
     assert!(
         parsed.get("detail").is_none(),
-        "RFC 9457 problem details must not be served: {body}"
+        "RFC 9457 §3 problem details must not be served instead of the OpenAI envelope: {body}"
     );
 
     let raw = http_send(proxy.addr(), &json_post("/v1/chat/completions", CHAT_REQUEST));
@@ -423,7 +425,7 @@ fn vertex_gemini_prompt_block_with_empty_candidates_array_delivers_envelope() {
     );
     assert!(
         parsed.get("detail").is_none(),
-        "RFC 9457 problem details must not be served: {body}"
+        "RFC 9457 §3 problem details must not be served instead of the OpenAI envelope: {body}"
     );
 
     drop(proxy);
