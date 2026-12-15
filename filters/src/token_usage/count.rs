@@ -117,15 +117,12 @@ enum ProviderKind {
     BedrockInvokeModel,
     /// Azure OpenAI, which uses the OpenAI response schema.
     Azure,
-    /// Select the parser per request from the endpoint path.
+    /// Select the parser per request from the `AiOperationMatch` published
+    /// by the `ai_operation` classifier earlier in the chain.
     ///
-    /// Routes that mix API dialects on one base URL (an Anthropic-dialect
-    /// route that also serves OpenAI Responses calls, for example) cannot
-    /// meter every dialect with a statically configured provider: usage
-    /// lives at different JSON paths per dialect, and the other dialects'
-    /// responses — streaming ones especially — silently meter as zero.
-    /// `auto` picks the parser for each request from the endpoint the
-    /// request targets instead.
+    /// Requires `ai_operation` in the same filter chain; the server rejects
+    /// the configuration at startup without it. Only classified inference
+    /// operations are metered; unclassified routes are skipped.
     Auto,
 }
 

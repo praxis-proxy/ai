@@ -56,12 +56,10 @@
 # other response-phase filters in the same pipeline.
 #
 # Supported provider values:
-#   openai | anthropic | google | bedrock | bedrock_invoke_model | azure | auto
+#   openai | anthropic | google | bedrock | bedrock_invoke_model | azure
 #
-# "auto" selects the parser per request from the endpoint path, for
-# routes that serve several API dialects behind one base URL. Paths
-# with no usage format (health checks, /v1/models, count_tokens) are
-# skipped and remain unmetered.
+# "auto" is also supported but requires an ai_operation filter earlier
+# in the same chain. See examples/configs/token-counting-auto.yaml.
 
 # The health and metrics endpoints (/healthy, /ready, /metrics) bind here;
 # scrape the praxis_ai_* token metrics (labeled by model and cluster) from
