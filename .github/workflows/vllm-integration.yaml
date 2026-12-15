@@ -281,6 +281,7 @@ jobs:
             'apis/src/service/' \
             'server/' \
             'tests/integration/sdk/openai/' \
+            'tests/integration/sdk/mcp_sdk_*.py' \
             'tests/utils/Cargo.toml' \
             'tests/utils/examples/conversations_tenant_proxy.rs' \
             'tests/utils/examples/files_download_proxy.rs' \
@@ -1018,6 +1019,7 @@ jobs:
             tests/integration/sdk/anthropic/test_anthropic_messages_vllm.py
             tests/integration/sdk/anthropic/test_anthropic_web_search_vllm.py
             tests/integration/sdk/anthropic/test_anthropic_mcp_connector_vllm.py
+            tests/integration/sdk/mcp_sdk_server.py
 
       - name: Verify pins are resolvable
         run: |
@@ -1471,8 +1473,8 @@ jobs:
           PYTHONPATH: tests/integration/sdk/openai
           PRAXIS_QUALIFICATION_RESULTS: ${{ runner.temp }}/anthropic-mcp-connector-cases.json
         run: |
-          # The live model is forced to call the one allowlisted tool on a local
-          # MCP stub, so this lane is deterministic and needs no external secret.
+          # Each test forces the live model to call the one allowlisted tool on a
+          # local MCP server, so this lane needs no external secret.
           uv run tests/integration/sdk/anthropic/test_anthropic_mcp_connector_vllm.py -s \
             -p qualification_plugin
 
