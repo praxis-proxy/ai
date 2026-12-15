@@ -367,10 +367,9 @@ The qualification report records which image each lane served; see
 - `gpu-start-runner` / `gpu-stop-runner`: manage the client acceptance runner.
 - `gpu-start-suite-runner` / `gpu-stop-suite-runner`: manage the Responses
   suite runner.
-- `vllm-gpu-full-suite`: resolves the model-baked image (pulling the published
-  build, or building from source when it does not match the checkout) and runs
-  the complete live Responses SDK suite (SDK 2.x + 3.x) plus the OpenAI Agents
-  SDK loop against real Qwen3-8B with a PostgreSQL store.
+- `vllm-gpu-full-suite`: pulls the digest verified by `gpu-published-image` and
+  runs the live Responses SDK suite (SDK 2.x and 3.x) and the OpenAI Agents SDK
+  loop with Qwen3-8B and PostgreSQL.
 - `vllm-gpu-claude-acceptance`: pinned Claude Code over native and translated
   Anthropic paths (acceptEdits + auto mode), including the #1418 planning-turn
   regression guard, in a locked-down network namespace. It also runs the

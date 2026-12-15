@@ -77,7 +77,9 @@ outputs:
     description: Default vLLM reasoning parser.
     value: ${{ steps.spec.outputs.reasoning-parser }}
   digest:
-    description: Registry digest when this step pulled the image, otherwise empty.
+    description: >-
+      Registry digest when pulling an image or reusing one by verified digest.
+      Empty for a local build or reuse without a known registry digest.
     value: ${{ steps.resolve.outputs.digest }}
   source:
     description: '"registry", "runner" (prepared by an earlier job on this runner), or "build".'
@@ -106,10 +108,8 @@ runs:
         registry-token: ${{ inputs.registry-token }}
         containerfile: ${{ inputs.containerfile }}
 
-    # Only reached when neither the runner nor GHCR holds an image matching this
-    # checkout: the vllm-full-suite label on a PR that edits the Containerfile,
-    # or a publish that has not landed yet. Building here keeps such a run
-    # validated against the image the checkout describes.
+    # Without a supplied digest, build locally when neither the runner nor
+    # GHCR has an image matching the checkout.
     - name: Build image
       if: steps.resolve.outputs.build-required == 'true'
       uses: ./.github/actions/build-vllm-gpu

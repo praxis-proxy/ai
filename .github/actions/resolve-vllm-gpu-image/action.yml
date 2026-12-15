@@ -61,8 +61,8 @@ outputs:
     value: ${{ steps.resolve.outputs.build-required }}
   digest:
     description: >-
-      Registry digest of the image this step pulled; empty when building or
-      when reusing a runner-local image, whose origin this step cannot tell.
+      Registry digest when pulling an image or reusing one by verified digest.
+      Empty for a local build or reuse without a known registry digest.
     value: ${{ steps.resolve.outputs.digest }}
   source:
     description: >-

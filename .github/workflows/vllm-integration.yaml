@@ -2272,13 +2272,6 @@ jobs:
           "${CONTAINER_RUNTIME:-docker}" rm -f praxis-postgres || true
 
   # ----------------------------------------------------------------------------
-  # Build the model-baked image from this checkout and run the complete live
-  # Responses suite against it on a real GPU. Runs nightly, on a
-  # `run_live_vllm` dispatch, and on a vllm-full-suite PR label. An ephemeral
-  # EC2 GPU runner is provisioned for the run and torn down afterwards.
-  # ----------------------------------------------------------------------------
-
-  # ----------------------------------------------------------------------------
   # Pinned OpenCode drives Chat Completions to real vLLM
   #
   # The third documented coding client, and the only one on the OpenAI Chat
