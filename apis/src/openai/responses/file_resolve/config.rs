@@ -9,7 +9,6 @@ use serde::Deserialize;
 
 use super::resolve_url::NormalizedOrigin;
 use crate::{
-    callout_identity::credential_authority,
     callout_policy::OnMissing,
     json_body::MAX_JSON_BODY_BYTES,
     openai::{api_client, responses::body_limits::validate_size_limit},
@@ -48,29 +47,10 @@ pub(crate) struct FileResolveConfig {
     /// Outbound filter chain applied to configured Files API
     /// (`file_id`) metadata and content requests.
     ///
-    /// The chain runs through the `FilteredSubrequestExecutor`, so its
-    /// filters observe and can mutate the outbound callout before it is
-    /// dialed. SSRF protection for `files_api_url` derives from the
-    /// pipeline's `allow_private_upstreams`, enforced both when the
-    /// callout target is pinned and at connect time. Cloud metadata,
-    /// unspecified, and multicast addresses remain blocked.
-    ///
-    /// Client-controlled `file_url` downloads never traverse this
-    /// chain; they stay on the credential-free hardened resolver.
-    ///
-    /// Optional. Configured `file_id` callouts always run through the
-    /// bound outbound pipeline; this chain only adds filters along the
-    /// way. When omitted it defaults to an empty inline chain (pure
-    /// passthrough) via `default_outbound_chain`, so registration never
-    /// fails for a missing chain — matching `openai_file_search_dispatch`.
-    /// Provide it only to attach cross-cutting concerns such as
-    /// credential injection, tracing, or request tagging.
-    ///
-    /// May be defined inline (`name` + `filters`) or reference a
-    /// top-level named chain; a named reference resolves because this
-    /// filter runs at the top pipeline level, not nested inside an
-    /// `iterative_request_router` step. Registration still fails the
-    /// build when a provided chain cannot be bound.
+    /// The chain may add headers or apply policies. The Files API cluster
+    /// stays pinned, and its transport settings govern the callout.
+    /// Client-controlled `file_url` downloads never traverse this chain.
+    /// Omit the field for an empty chain, or supply an inline or named chain.
     #[serde(default = "default_outbound_chain")]
     pub outbound_chain: ChainRef,
 
@@ -84,10 +64,13 @@ pub(crate) struct FileResolveConfig {
     #[serde(default)]
     pub allow_pre_security_callout: bool,
 
-    /// Base URL of the Files API endpoint.
-    ///
-    /// Example: `http://files-api:8321`
-    pub files_api_url: String,
+    /// Name of the Files API cluster declared in top-level `clusters:`.
+    pub cluster: String,
+
+    /// Base path prepended to `/v1/files/...` (default `/`).
+    /// Must start with a single `/` and contain no dot segments, query or fragment.
+    #[serde(default = "default_files_api_path")]
+    pub path: String,
 
     /// Optional callout-credential slot. When configured, Files API `file_id`
     /// requests use that caller-scoped value as their `Authorization` header.
@@ -188,27 +171,27 @@ fn default_timeout_ms() -> u64 {
     DEFAULT_TIMEOUT_MS
 }
 
+/// Use the root when the operator omits a Files API path prefix.
+fn default_files_api_path() -> String {
+    "/".to_owned()
+}
+
+/// Report the cluster replacement when an operator supplies the removed URL.
+pub(super) fn reject_removed_fields(config: &serde_yaml::Value) -> Result<(), FilterError> {
+    if config.get("files_api_url").is_some() {
+        return Err("openai_file_resolve: files_api_url was removed; configure a top-level cluster and reference it with cluster".into());
+    }
+    Ok(())
+}
+
 /// Validate the parsed configuration.
 pub(crate) fn validate_config(mut cfg: FileResolveConfig) -> Result<FileResolveConfig, FilterError> {
-    if cfg.files_api_url.is_empty() {
-        return Err("openai_file_resolve: 'files_api_url' must not be empty".into());
+    if cfg.cluster.trim().is_empty() {
+        return Err("openai_file_resolve: cluster must not be empty".into());
     }
-
-    if cfg.files_api_url.ends_with('/') {
-        return Err("openai_file_resolve: 'files_api_url' must not end with '/'".into());
-    }
-
-    // Structural checks (scheme, credentials, query, fragment) still apply.
-    // Private-IP rejection for the configured Files API now derives from the
-    // outbound pipeline's `allow_private_upstreams`, enforced when the callout
-    // target is pinned (`prepare_url_target`) and at connect time
-    // (`build_peer`), so the config-time private-IP gate is disabled here.
-    api_client::validate_base_url("openai_file_resolve", &cfg.files_api_url, true)?;
+    validate_files_api_path(&cfg.path, &cfg.cluster)?;
     if cfg.user_credential.as_ref().is_some_and(String::is_empty) {
         return Err("openai_file_resolve: user_credential must not be empty".into());
-    }
-    if cfg.user_credential.is_some() {
-        credential_authority("openai_file_resolve", &cfg.files_api_url)?;
     }
     api_client::validate_forward_headers("openai_file_resolve", &mut cfg.forward_headers)?;
     if cfg.user_credential.is_some()
@@ -227,6 +210,25 @@ pub(crate) fn validate_config(mut cfg: FileResolveConfig) -> Result<FileResolveC
     validate_file_url_config(&cfg)?;
 
     Ok(cfg)
+}
+
+/// Validate an origin-form prefix that will remain stable under path normalization.
+fn validate_files_api_path(path: &str, cluster: &str) -> Result<(), FilterError> {
+    if !path.starts_with('/')
+        || path.contains(['?', '#'])
+        || path.starts_with("//")
+        || path.split('/').any(|segment| {
+            let decoded = percent_encoding::percent_decode_str(segment);
+            decoded.clone().eq(b".".iter().copied()) || decoded.eq(b"..".iter().copied())
+        })
+        || path.parse::<http::uri::PathAndQuery>().is_err()
+    {
+        return Err(format!(
+            "openai_file_resolve: cluster '{cluster}': path must start with a single / and contain no dot segments, query or fragment"
+        )
+        .into());
+    }
+    Ok(())
 }
 
 /// Require explicit acknowledgement of the pre-read security boundary.
@@ -316,10 +318,10 @@ fn validate_file_url_config(cfg: &FileResolveConfig) -> Result<(), FilterError> 
 mod tests {
     use super::*;
 
-    const MINIMAL_YAML: &str = r#"
-files_api_url: "http://files-api:8321"
+    const MINIMAL_YAML: &str = "
+cluster: files-api
 allow_pre_security_callout: true
-"#;
+";
 
     #[test]
     fn config_defaults_omitted_outbound_chain_to_empty_inline() {
@@ -338,10 +340,8 @@ allow_pre_security_callout: true
     fn minimal_config_parses() {
         let cfg: FileResolveConfig = serde_yaml::from_str(MINIMAL_YAML).unwrap();
         let validated = validate_config(cfg).unwrap();
-        assert_eq!(
-            validated.files_api_url, "http://files-api:8321",
-            "files_api_url should match"
-        );
+        assert_eq!(validated.cluster, "files-api", "cluster should match");
+        assert_eq!(validated.path, "/");
         assert_eq!(
             validated.max_rewritten_body_bytes, MAX_JSON_BODY_BYTES,
             "max_rewritten_body_bytes should default to 64 MiB"
@@ -372,8 +372,8 @@ allow_pre_security_callout: true
 
     #[test]
     fn full_config_parses() {
-        let yaml = r#"
-files_api_url: "http://files:9090"
+        let yaml = "
+cluster: files-api
 allow_pre_security_callout: true
 forward_headers:
   - authorization
@@ -383,13 +383,10 @@ max_resolved_bytes: 524288
 max_file_references: 16
 on_missing: reject
 timeout_ms: 10000
-"#;
+";
         let cfg: FileResolveConfig = serde_yaml::from_str(yaml).unwrap();
         let validated = validate_config(cfg).unwrap();
-        assert_eq!(
-            validated.files_api_url, "http://files:9090",
-            "files_api_url should match"
-        );
+        assert_eq!(validated.cluster, "files-api", "cluster should match");
         assert_eq!(
             validated.forward_headers,
             vec!["authorization", "x-custom-tenant"],
@@ -407,32 +404,24 @@ timeout_ms: 10000
 
     #[test]
     fn deny_unknown_fields_rejects_typo() {
-        let yaml = r#"files_api_url: "http://files-api:8321"
-on_mising: reject"#;
+        let yaml = "cluster: files-api
+on_mising: reject";
         let result: Result<FileResolveConfig, _> = serde_yaml::from_str(yaml);
         assert!(result.is_err(), "typo in config field should be rejected");
     }
 
     #[test]
-    fn empty_files_api_url_rejected() {
-        let yaml = "files_api_url: ''";
+    fn empty_files_api_cluster_rejected() {
+        let yaml = "cluster: ''";
         let cfg: FileResolveConfig = serde_yaml::from_str(yaml).unwrap();
         let result = validate_config(cfg);
-        assert!(result.is_err(), "empty files_api_url should be rejected");
-    }
-
-    #[test]
-    fn trailing_slash_files_api_url_rejected() {
-        let yaml = r#"files_api_url: "http://files-api:8321/""#;
-        let cfg: FileResolveConfig = serde_yaml::from_str(yaml).unwrap();
-        let result = validate_config(cfg);
-        assert!(result.is_err(), "trailing slash should be rejected");
+        assert!(result.is_err(), "empty cluster should be rejected");
     }
 
     #[test]
     fn zero_max_rewritten_body_bytes_rejected() {
-        let yaml = r#"files_api_url: "http://files-api:8321"
-max_rewritten_body_bytes: 0"#;
+        let yaml = "cluster: files-api
+max_rewritten_body_bytes: 0";
         let cfg: FileResolveConfig = serde_yaml::from_str(yaml).unwrap();
         let result = validate_config(cfg);
         assert!(result.is_err(), "zero max_rewritten_body_bytes should be rejected");
@@ -440,8 +429,8 @@ max_rewritten_body_bytes: 0"#;
 
     #[test]
     fn zero_max_resolved_bytes_rejected() {
-        let yaml = r#"files_api_url: "http://files-api:8321"
-max_resolved_bytes: 0"#;
+        let yaml = "cluster: files-api
+max_resolved_bytes: 0";
         let cfg: FileResolveConfig = serde_yaml::from_str(yaml).unwrap();
         let result = validate_config(cfg);
         assert!(result.is_err(), "zero max_resolved_bytes should be rejected");
@@ -449,8 +438,8 @@ max_resolved_bytes: 0"#;
 
     #[test]
     fn legacy_max_body_bytes_rejected_as_unknown_field() {
-        let yaml = r#"files_api_url: "http://files-api:8321"
-max_body_bytes: 1024"#;
+        let yaml = "cluster: files-api
+max_body_bytes: 1024";
         let result: Result<FileResolveConfig, _> = serde_yaml::from_str(yaml);
         assert!(
             result.is_err(),
@@ -460,8 +449,8 @@ max_body_bytes: 1024"#;
 
     #[test]
     fn zero_timeout_rejected() {
-        let yaml = r#"files_api_url: "http://files-api:8321"
-timeout_ms: 0"#;
+        let yaml = "cluster: files-api
+timeout_ms: 0";
         let cfg: FileResolveConfig = serde_yaml::from_str(yaml).unwrap();
         let result = validate_config(cfg);
         assert!(result.is_err(), "zero timeout should be rejected");
@@ -469,8 +458,8 @@ timeout_ms: 0"#;
 
     #[test]
     fn zero_max_file_references_rejected() {
-        let yaml = r#"files_api_url: "http://files-api:8321"
-max_file_references: 0"#;
+        let yaml = "cluster: files-api
+max_file_references: 0";
         let cfg: FileResolveConfig = serde_yaml::from_str(yaml).unwrap();
 
         assert!(
@@ -481,8 +470,8 @@ max_file_references: 0"#;
 
     #[test]
     fn max_file_references_above_ceiling_rejected() {
-        let yaml = r#"files_api_url: "http://files-api:8321"
-max_file_references: 129"#;
+        let yaml = "cluster: files-api
+max_file_references: 129";
         let cfg: FileResolveConfig = serde_yaml::from_str(yaml).unwrap();
 
         assert!(
@@ -493,8 +482,8 @@ max_file_references: 129"#;
 
     #[test]
     fn timeout_above_ceiling_rejected() {
-        let yaml = r#"files_api_url: "http://files-api:8321"
-timeout_ms: 300001"#;
+        let yaml = "cluster: files-api
+timeout_ms: 300001";
         let cfg: FileResolveConfig = serde_yaml::from_str(yaml).unwrap();
         let result = validate_config(cfg);
         assert!(result.is_err(), "timeout above ceiling should be rejected");
@@ -505,7 +494,8 @@ timeout_ms: 300001"#;
         let cfg = FileResolveConfig {
             outbound_chain: default_outbound_chain(),
             allow_pre_security_callout: true,
-            files_api_url: "http://files-api:8321".to_owned(),
+            cluster: "files-api".to_owned(),
+            path: "/".to_owned(),
             user_credential: None,
             forward_headers: Vec::new(),
             max_rewritten_body_bytes: MAX_JSON_BODY_BYTES,
@@ -520,22 +510,20 @@ timeout_ms: 300001"#;
     }
 
     #[test]
-    fn user_credential_requires_nonempty_slot_and_valid_exact_authority() {
-        let cfg: FileResolveConfig = serde_yaml::from_str(
-            "files_api_url: https://ogx.example:8443\nallow_pre_security_callout: true\nuser_credential: ogx_files\n",
-        )
-        .unwrap();
+    fn user_credential_requires_nonempty_slot_and_exclusive_authorization() {
+        let cfg: FileResolveConfig =
+            serde_yaml::from_str("cluster: files-api\nallow_pre_security_callout: true\nuser_credential: ogx_files\n")
+                .unwrap();
         let validated = validate_config(cfg).unwrap();
         assert_eq!(validated.user_credential.as_deref(), Some("ogx_files"));
 
-        let empty: FileResolveConfig = serde_yaml::from_str(
-            "files_api_url: https://ogx.example\nallow_pre_security_callout: true\nuser_credential: ''\n",
-        )
-        .unwrap();
+        let empty: FileResolveConfig =
+            serde_yaml::from_str("cluster: files-api\nallow_pre_security_callout: true\nuser_credential: ''\n")
+                .unwrap();
         assert!(validate_config(empty).is_err());
 
         let ambient_authorization: FileResolveConfig = serde_yaml::from_str(
-            "files_api_url: https://ogx.example\nallow_pre_security_callout: true\nuser_credential: ogx_files\nforward_headers: [authorization]\n",
+            "cluster: files-api\nallow_pre_security_callout: true\nuser_credential: ogx_files\nforward_headers: [authorization]\n",
         )
         .unwrap();
         assert!(validate_config(ambient_authorization).is_err());
@@ -543,13 +531,13 @@ timeout_ms: 300001"#;
 
     #[test]
     fn forward_headers_are_normalized() {
-        let yaml = r#"
-files_api_url: "http://files-api:8321"
+        let yaml = "
+cluster: files-api
 allow_pre_security_callout: true
 forward_headers:
   - Authorization
   - X-Tenant-ID
-"#;
+";
         let cfg: FileResolveConfig = serde_yaml::from_str(yaml).unwrap();
         let validated = validate_config(cfg).unwrap();
 
@@ -563,7 +551,7 @@ forward_headers:
     #[test]
     fn invalid_forward_header_rejected() {
         let yaml = r#"
-files_api_url: "http://files-api:8321"
+cluster: files-api
 forward_headers: ["bad header"]
 "#;
         let cfg: FileResolveConfig = serde_yaml::from_str(yaml).unwrap();
@@ -583,7 +571,7 @@ forward_headers: ["bad header"]
             "proxy-authorization",
             "x-praxis-route",
         ] {
-            let yaml = format!("files_api_url: \"http://files-api:8321\"\nforward_headers: [\"{name}\"]");
+            let yaml = format!("cluster: files-api\nforward_headers: [\"{name}\"]");
             let cfg: FileResolveConfig = serde_yaml::from_str(&yaml).unwrap();
 
             assert!(
@@ -596,7 +584,7 @@ forward_headers: ["bad header"]
     #[test]
     fn duplicate_forward_headers_rejected_case_insensitively() {
         let yaml = r#"
-files_api_url: "http://files-api:8321"
+cluster: files-api
 forward_headers: ["Authorization", "authorization"]
 "#;
         let cfg: FileResolveConfig = serde_yaml::from_str(yaml).unwrap();
@@ -609,83 +597,14 @@ forward_headers: ["Authorization", "authorization"]
 
     #[test]
     fn pre_security_callout_requires_explicit_opt_in() {
-        let yaml = r#"
-files_api_url: "http://files-api:8321"
-"#;
+        let yaml = "
+cluster: files-api
+";
         let cfg: FileResolveConfig = serde_yaml::from_str(yaml).unwrap();
 
         assert!(
             validate_config(cfg).is_err(),
             "pre-security external callouts should be disabled by default"
-        );
-    }
-
-    // Config-time validation keeps only structural checks (scheme,
-    // credentials, query, fragment). Private-IP rejection for the
-    // configured Files API now lives on the outbound pipeline's
-    // `allow_private_upstreams`, enforced when the callout target is
-    // pinned (`prepare_url_target`) and at connect time (`build_peer`),
-    // so a loopback `files_api_url` passes config validation.
-
-    #[test]
-    fn loopback_files_api_url_passes_config_validation() {
-        let yaml = r#"files_api_url: "http://127.0.0.1:8321"
-allow_pre_security_callout: true"#;
-        let cfg: FileResolveConfig = serde_yaml::from_str(yaml).unwrap();
-        assert!(
-            validate_config(cfg).is_ok(),
-            "loopback files_api_url is accepted at config time; SSRF is enforced by the outbound pipeline"
-        );
-    }
-
-    #[test]
-    fn public_files_api_url_passes_config_validation() {
-        let yaml = r#"files_api_url: "http://8.8.8.8:8321"
-allow_pre_security_callout: true"#;
-        let cfg: FileResolveConfig = serde_yaml::from_str(yaml).unwrap();
-        assert!(validate_config(cfg).is_ok(), "public IPv4 should be allowed");
-    }
-
-    #[test]
-    fn ssrf_rejects_non_http_scheme() {
-        let yaml = r#"files_api_url: "ftp://files-api:8321""#;
-        let cfg: FileResolveConfig = serde_yaml::from_str(yaml).unwrap();
-        assert!(validate_config(cfg).is_err(), "non-http scheme should be rejected");
-    }
-
-    #[test]
-    fn files_api_url_rejects_embedded_credentials() {
-        let yaml = r#"
-files_api_url: "http://user:password@files-api:8321"
-"#;
-        let cfg: FileResolveConfig = serde_yaml::from_str(yaml).unwrap();
-        assert!(
-            validate_config(cfg).is_err(),
-            "embedded URL credentials should be rejected"
-        );
-    }
-
-    #[test]
-    fn files_api_url_rejects_query_string() {
-        let yaml = r#"
-files_api_url: "http://files-api:8321/base?tenant=abc"
-"#;
-        let cfg: FileResolveConfig = serde_yaml::from_str(yaml).unwrap();
-        assert!(
-            validate_config(cfg).is_err(),
-            "query strings would make appended Files API paths ambiguous"
-        );
-    }
-
-    #[test]
-    fn files_api_url_rejects_fragment() {
-        let yaml = r#"
-files_api_url: "http://files-api:8321/base#v2"
-"#;
-        let cfg: FileResolveConfig = serde_yaml::from_str(yaml).unwrap();
-        assert!(
-            validate_config(cfg).is_err(),
-            "fragments would hide appended Files API paths from the HTTP request"
         );
     }
 
@@ -697,11 +616,11 @@ files_api_url: "http://files-api:8321/base#v2"
 
     #[test]
     fn file_url_passthrough_accepted() {
-        let yaml = r#"
-files_api_url: "http://ogx:8321"
+        let yaml = "
+cluster: files-api
 allow_pre_security_callout: true
 file_url: passthrough
-"#;
+";
         let cfg: FileResolveConfig = serde_yaml::from_str(yaml).unwrap();
         let validated = validate_config(cfg).unwrap();
         assert_eq!(validated.file_url, FileUrlMode::Passthrough);
@@ -710,7 +629,7 @@ file_url: passthrough
     #[test]
     fn allowed_origins_with_passthrough_rejected() {
         let yaml = r#"
-files_api_url: "http://ogx:8321"
+cluster: files-api
 allow_pre_security_callout: true
 file_url: passthrough
 allowed_file_url_origins:
@@ -726,7 +645,7 @@ allowed_file_url_origins:
     #[test]
     fn valid_allowed_origins_accepted() {
         let yaml = r#"
-files_api_url: "http://ogx:8321"
+cluster: files-api
 allow_pre_security_callout: true
 file_url: resolve
 allowed_file_url_origins:
@@ -740,7 +659,7 @@ allowed_file_url_origins:
     #[test]
     fn duplicate_origins_rejected() {
         let yaml = r#"
-files_api_url: "http://ogx:8321"
+cluster: files-api
 allow_pre_security_callout: true
 allowed_file_url_origins:
   - "https://files.example.com"
@@ -753,7 +672,7 @@ allowed_file_url_origins:
     #[test]
     fn origin_with_path_rejected() {
         let yaml = r#"
-files_api_url: "http://ogx:8321"
+cluster: files-api
 allow_pre_security_callout: true
 allowed_file_url_origins:
   - "https://files.example.com/api"
@@ -765,7 +684,7 @@ allowed_file_url_origins:
     #[test]
     fn origin_cloud_metadata_rejected() {
         let yaml = r#"
-files_api_url: "http://ogx:8321"
+cluster: files-api
 allow_pre_security_callout: true
 allowed_file_url_origins:
   - "http://169.254.169.254"

@@ -422,32 +422,6 @@ impl OpenaiConversationsFilter {
             ))),
         }
     }
-
-    /// Persist conversation items synchronously using `block_in_place`.
-    ///
-    /// The store is resolved for the captured append owner, so the handle is
-    /// bound to the same owner the exchange authenticated as.
-    fn append_items_blocking(
-        owner: &StateOwner,
-        conversation_id: &str,
-        ctx: &HttpFilterContext<'_>,
-        items: Vec<Value>,
-        max_append_charge_bytes: Option<usize>,
-    ) -> Result<(), FilterError> {
-        let store = resolve_store(ctx, owner)
-            .ok_or_else(|| FilterError::from("openai_conversations: store unavailable for append-back"))?;
-
-        let handle = tokio::runtime::Handle::current();
-        tokio::task::block_in_place(|| {
-            handle.block_on(persist_items(
-                &store,
-                conversation_id,
-                ctx,
-                items,
-                max_append_charge_bytes,
-            ))
-        })
-    }
 }
 
 // -----------------------------------------------------------------------------
@@ -633,7 +607,7 @@ impl HttpFilter for OpenaiConversationsFilter {
         clippy::too_many_lines,
         reason = "terminal eligibility, bounded append, and failure handling share one callback"
     )]
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,
@@ -702,9 +676,7 @@ impl HttpFilter for OpenaiConversationsFilter {
         if let Some(state) = ctx.get_filter_state_mut::<ConversationResponseState>() {
             state.append_attempted = true;
         }
-        if let Err(error) =
-            Self::append_items_blocking(&items.owner, &conv_id, ctx, items.all_items, max_append_charge_bytes)
-        {
+        if let Err(error) = persist_items(&items.owner, &conv_id, ctx, items.all_items, max_append_charge_bytes).await {
             warn!(error = %error, conversation_id = %conv_id, "conversation append-back failed");
             if error
                 .downcast_ref::<StoreError>()
@@ -1025,12 +997,14 @@ fn merge_input_output_items(ctx: &HttpFilterContext<'_>, bytes: &[u8]) -> Result
 /// Records are built with the handle's bound owner, so the owner-scoped write
 /// path accepts them; a record under any other owner would be rejected.
 async fn persist_items(
-    store: &OwnerScopedResponseStore,
+    owner: &StateOwner,
     conversation_id: &str,
     ctx: &HttpFilterContext<'_>,
     items: Vec<Value>,
     max_append_charge_bytes: Option<usize>,
 ) -> Result<(), FilterError> {
+    let store = resolve_store(ctx, owner)
+        .ok_or_else(|| FilterError::from("openai_conversations: store unavailable for append-back"))?;
     let created_at = handlers::current_timestamp(ctx);
 
     let records = build_item_records(store.owner(), conversation_id, created_at, 0, items, || {

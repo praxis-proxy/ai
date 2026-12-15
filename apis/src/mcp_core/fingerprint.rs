@@ -13,7 +13,10 @@ use std::{borrow::Cow, collections::HashSet};
 
 use secrecy::{ExposeSecret as _, SecretString};
 
-use crate::{StateOwner, hash::Sha256};
+use crate::{
+    StateOwner,
+    hash::{Sha256, hex_digest},
+};
 
 /// Private tool-map field binding approvals to ambient connector identity.
 const FORWARDED_HEADERS_FINGERPRINT: &str = "_praxis_forwarded_headers_fingerprint";
@@ -181,17 +184,6 @@ fn forwarded_header_fingerprint(configured_names: &[http::HeaderName], headers: 
         }
     }
     hex_digest(hasher.finish())
-}
-
-/// Encode a SHA-256 digest as lowercase hexadecimal.
-fn hex_digest(digest: impl AsRef<[u8]>) -> String {
-    let digest = digest.as_ref();
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        hex.push(char::from_digit(u32::from(*byte >> 4), 16).unwrap_or('0'));
-        hex.push(char::from_digit(u32::from(*byte & 0x0F), 16).unwrap_or('0'));
-    }
-    hex
 }
 
 /// Length-framed update so adjacent fields cannot be confused by content that

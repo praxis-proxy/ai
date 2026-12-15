@@ -1953,7 +1953,7 @@ const PIPELINE = {
       "order": 17,
       "phase": "request-phase pre-security callout; fires only when file_id refs present; gated unless bound_upstream.application_provider=openai",
       "config": {
-        "files_api_url": "http://127.0.0.1:9999",
+        "cluster": "files-api",
         "user_credential": "ogx_files",
         "allow_pre_security_callout": true,
         "outbound_chain": "files-api-outbound (project_state_owner_headers x-tenant-id/x-user-id)",
@@ -3540,56 +3540,146 @@ const PIPELINE = {
                       {
                         "name": "prompts-api",
                         "http": {
-                          "application_provider": "direct"
+                          "authority": null,
+                          "application_protocol": null,
+                          "application_provider": "direct",
+                          "version": "h1",
+                          "base_path": null
                         },
+                        "connection_timeout_ms": null,
                         "endpoints": [
                           "127.0.0.1:9998"
-                        ]
+                        ],
+                        "health_check": null,
+                        "idle_timeout_ms": null,
+                        "load_balancer_strategy": "round_robin",
+                        "max_connections": null,
+                        "read_timeout_ms": null,
+                        "tls": null,
+                        "total_connection_timeout_ms": null,
+                        "trusted_private_endpoints": [],
+                        "write_timeout_ms": null,
+                        "retry_policy": null
                       },
                       {
                         "name": "embeddings-api",
                         "http": {
-                          "application_provider": "direct"
+                          "authority": null,
+                          "application_protocol": null,
+                          "application_provider": "direct",
+                          "version": "h1",
+                          "base_path": null
                         },
+                        "connection_timeout_ms": null,
                         "endpoints": [
                           "127.0.0.1:9997"
-                        ]
+                        ],
+                        "health_check": null,
+                        "idle_timeout_ms": null,
+                        "load_balancer_strategy": "round_robin",
+                        "max_connections": null,
+                        "read_timeout_ms": null,
+                        "tls": null,
+                        "total_connection_timeout_ms": null,
+                        "trusted_private_endpoints": [],
+                        "write_timeout_ms": null,
+                        "retry_policy": null
                       },
                       {
                         "name": "files-api",
                         "http": {
-                          "application_provider": "direct"
+                          "authority": null,
+                          "application_protocol": null,
+                          "application_provider": "direct",
+                          "version": "h1",
+                          "base_path": null
                         },
+                        "connection_timeout_ms": null,
                         "endpoints": [
                           "127.0.0.1:9999"
-                        ]
+                        ],
+                        "health_check": null,
+                        "idle_timeout_ms": null,
+                        "load_balancer_strategy": "round_robin",
+                        "max_connections": null,
+                        "read_timeout_ms": null,
+                        "tls": null,
+                        "total_connection_timeout_ms": null,
+                        "trusted_private_endpoints": [],
+                        "write_timeout_ms": null,
+                        "retry_policy": null
                       },
                       {
                         "name": "responses-websocket-backend",
                         "http": {
-                          "application_provider": "direct"
+                          "authority": null,
+                          "application_protocol": null,
+                          "application_provider": "direct",
+                          "version": "h1",
+                          "base_path": null
                         },
+                        "connection_timeout_ms": null,
                         "endpoints": [
                           "127.0.0.1:3001"
-                        ]
+                        ],
+                        "health_check": null,
+                        "idle_timeout_ms": null,
+                        "load_balancer_strategy": "round_robin",
+                        "max_connections": null,
+                        "read_timeout_ms": null,
+                        "tls": null,
+                        "total_connection_timeout_ms": null,
+                        "trusted_private_endpoints": [],
+                        "write_timeout_ms": null,
+                        "retry_policy": null
                       },
                       {
                         "name": "vector-stores-backend",
                         "http": {
-                          "application_provider": "direct"
+                          "authority": null,
+                          "application_protocol": null,
+                          "application_provider": "direct",
+                          "version": "h1",
+                          "base_path": null
                         },
+                        "connection_timeout_ms": null,
                         "endpoints": [
                           "127.0.0.1:3002"
-                        ]
+                        ],
+                        "health_check": null,
+                        "idle_timeout_ms": null,
+                        "load_balancer_strategy": "round_robin",
+                        "max_connections": null,
+                        "read_timeout_ms": null,
+                        "tls": null,
+                        "total_connection_timeout_ms": null,
+                        "trusted_private_endpoints": [],
+                        "write_timeout_ms": null,
+                        "retry_policy": null
                       },
                       {
                         "name": "chat-ingress-backend",
                         "http": {
-                          "application_provider": "direct"
+                          "authority": null,
+                          "application_protocol": null,
+                          "application_provider": "direct",
+                          "version": "h1",
+                          "base_path": null
                         },
+                        "connection_timeout_ms": null,
                         "endpoints": [
                           "127.0.0.1:3001"
-                        ]
+                        ],
+                        "health_check": null,
+                        "idle_timeout_ms": null,
+                        "load_balancer_strategy": "round_robin",
+                        "max_connections": null,
+                        "read_timeout_ms": null,
+                        "tls": null,
+                        "total_connection_timeout_ms": null,
+                        "trusted_private_endpoints": [],
+                        "write_timeout_ms": null,
+                        "retry_policy": null
                       }
                     ],
                     "cluster_source": "bound_upstream"
@@ -4208,7 +4298,7 @@ const PIPELINE = {
       "endpoints": [
         "127.0.0.1:9999"
       ],
-      "definedIn": "direct-services-dispatch load_balancer",
+      "definedIn": "top-level clusters",
       "routedBy": "router path_prefix /v1/files (application_provider direct)"
     },
     {
@@ -4260,7 +4350,7 @@ const PIPELINE = {
       "name": "Files API",
       "endpoint": "http://127.0.0.1:9999",
       "usedBy": [
-        "openai_file_resolve callout (files_api_url)",
+        "openai_file_resolve callout (cluster)",
         "files-api cluster (/v1/files direct-services branch)"
       ],
       "credential": "user_credential ogx_files (per-user slot from x-user-ogx-key) injected on file_id callouts; file_url downloads use the separate credential-free resolver"

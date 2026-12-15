@@ -1,0 +1,19 @@
+# OpenAI Files Download Fixture
+#
+# Streams a seeded binary file through the Files filter with a trusted owner assertion.
+#
+# The test proxy supplies `file-download` for tenant `sdk-tenant`.
+# Run `cargo run -p praxis-test-utils --example files_download_proxy --features openai-files`.
+
+listeners:
+  - name: files-gateway
+    address: "127.0.0.1:8080"
+    filter_chains: [files]
+
+filter_chains:
+  - name: files
+    filters:
+      - filter: state_owner
+        mode: trusted_owner
+        header: x-authenticated-state-owner
+      - filter: openai_files
