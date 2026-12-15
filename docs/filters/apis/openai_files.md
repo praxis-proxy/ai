@@ -9,11 +9,17 @@ Handles the local Files metadata and deletion endpoints.
 
 `GET /v1/files`, `GET /v1/files/{file_id}` and `DELETE /v1/files/{file_id}` are answered from the owner-scoped file catalog and never reach upstream. Every other request, including the not yet implemented upload and content operations, continues down the pipeline.
 
-A delete hides the file at once and marks it for physical deletion. The background cleanup that removes the bytes is not implemented yet. Only the delete that hides the file succeeds.
+A delete hides the file at once and marks it for physical deletion. The proxy server runs a background cleanup for every configured catalog; the filter itself never deletes bytes. Each pass purges expired, deleted and failed files from the byte store and releases their quota. Every reaper treats an upload still pending after 90 minutes as abandoned. This gives uploads up to 60 minutes for upload and reconciliation, plus a 30-minute margin. A deleted file's quota stays held until its purge, so lower `sweep_interval` to release it sooner. Every replica sweeps; the catalog keeps them from purging a file twice.
 
 The three local operations require a trusted owner: place `state_owner` earlier in the chain. Such a request without one is rejected with 401. Missing, expired, pending, failed, deleted and other tenants' files all return the same 404, for retrieve and delete alike. Query errors return 400 and catalog failures a generic 500; catalog error text never reaches the client or the logs.
 
 Not yet available: the filter is not registered, so the pipeline rejects it until the S3 transport works and registration lands (#504).
+
+Praxis identifies each file store by its bucket and normalized prefix, `s3:{bucket}/{prefix}`. The catalog records this identity on first use and rejects a different bucket or prefix for the same `files_table`.
+
+Use a distinct bucket and prefix combination for each independent S3 store. All cluster endpoints serving a catalog must reach the same backing store, including after a reload. The catalog binding check allows cluster changes with a matching bucket and prefix. If the new cluster reaches a different store, cleanup can release quota while the original object remains.
+
+Use an unversioned bucket with a lifecycle rule that aborts incomplete multipart uploads.
 
 Unknown fields are rejected so a misspelled setting fails at pipeline construction.
 
@@ -45,8 +51,10 @@ Unknown fields are rejected so a misspelled setting fails at pipeline constructi
 | `store.s3.credentials.secret_access_key` | CredentialSource | yes | Secret access key. |
 | `store.s3.credentials.session_token` | CredentialSource | no | Optional session token for temporary credentials. |
 | `max_file_bytes` | integer | no | Maximum size of one file in bytes. Defaults to 512 MiB. |
-| `upload_timeout` | Duration | no | Time allowed for one upload, from quota reservation through catalog completion (humantime, for example `15m`). Defaults to 5 minutes. |
+| `upload_timeout` | Duration | no | Time allowed for one upload, from quota reservation through catalog completion (humantime, for example `15m`). Defaults to 5 minutes. Together with `reconciliation_timeout`, it must be at most 60 minutes. |
 | `reconciliation_timeout` | Duration | no | Extra time to recover a timed-out catalog completion or to clean up a failed upload; `0s` leaves cleanup to the reaper. Defaults to 10 seconds. |
+| `sweep_interval` | Duration | no | Time between cleanup passes (humantime). Defaults to 1 minute. |
+| `sweep_batch_size` | NonZeroU32 | no | Batch size limit for file cleanup. Defaults to 100. |
 
 ## Example
 

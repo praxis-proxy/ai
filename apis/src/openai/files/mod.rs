@@ -11,6 +11,10 @@
 //! #504.
 
 #[cfg(feature = "openai-files")]
+mod build;
+#[cfg(feature = "openai-files")]
+mod cleanup;
+#[cfg(feature = "openai-files")]
 mod config;
 
 /// Registry name the file catalog is provisioned under.
@@ -34,6 +38,10 @@ mod service;
 #[cfg(feature = "openai-files")]
 mod store;
 
+#[cfg(feature = "openai-files")]
+pub use build::build_cleanup_store;
+#[cfg(feature = "openai-files")]
+pub use cleanup::{CleanupStats, FileCleanupPolicy, cleanup_policy_from_files, run_cleanup_pass};
 #[cfg(feature = "openai-files")]
 pub use config::{FILES_FILTER_NAME, catalog_backend_id, store_ref_config};
 #[cfg(feature = "openai-files")]
