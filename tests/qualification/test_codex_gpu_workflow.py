@@ -96,6 +96,8 @@ class CodexGpuScheduleTest(unittest.TestCase):
 class GpuRunnerSplitTest(unittest.TestCase):
     def test_full_suite_and_acceptance_run_independently(self):
         suite = "vllm-gpu-full-suite"
+        self.assertIn("!cancelled() && needs.gpu-start-suite-runner.result == 'success'",
+                      job_body(suite).split("    steps:", 1)[0])
         clients = ("vllm-gpu-claude-acceptance", CODEX_JOB,
                    "vllm-gpu-opencode-acceptance", "vllm-gpu-pi-acceptance")
         for launch, stop, jobs in (

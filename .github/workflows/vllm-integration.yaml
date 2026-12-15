@@ -3284,6 +3284,8 @@ jobs:
   vllm-gpu-full-suite:
     name: Run complete live vLLM Responses suite (GPU)
     needs: [gpu-start-suite-runner]
+    # The launch job can succeed after manual-only validation was skipped.
+    if: ${{ !cancelled() && needs.gpu-start-suite-runner.result == 'success' }}
     runs-on: ${{ needs.gpu-start-suite-runner.outputs.label }}
     timeout-minutes: 90
     permissions:
