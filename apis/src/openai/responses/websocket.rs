@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use http::{HeaderMap, HeaderValue, Method, Uri, header};
 use praxis_ai_store::validate_component;
 use praxis_filter::{
-    CalloutOutcome, CalloutResponse, FilterAction, FilterError, HttpFilter, HttpFilterContext,
+    CalloutOutcome, CalloutResponse, EmptyFilterConfig, FilterAction, FilterError, HttpFilter, HttpFilterContext,
     OutboundHttpRequirements, Rejection, StreamingResponseBody, SubRequest,
     managed_websocket::{
         ManagedWebSocketApplication, ManagedWebSocketContext, ManagedWebSocketDecision, ManagedWebSocketIo,
@@ -36,38 +36,12 @@ const MAX_MESSAGE_BYTES: usize = 1 << 20;
 /// Bound the filtered callout output independently of the single-event ceiling.
 const MAX_RESPONSE_BYTES: usize = 32 << 20;
 
-/// Managed Responses endpoint settings.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Config {
-    /// Tenant assigned to callers authenticated by this listener.
-    tenant_id: String,
-    /// Stable identifier for the listener's authentication domain.
-    issuer: String,
-    /// Maximum lifetime of an upgraded session.
-    #[serde(default = "default_session_timeout_secs")]
-    session_timeout_secs: u64,
-    /// Maximum lifetime of one turn, including delivery to the client.
-    #[serde(default = "default_turn_timeout_secs")]
-    turn_timeout_secs: u64,
-}
-
-/// Default and maximum session lifetime in seconds.
-const fn default_session_timeout_secs() -> u64 {
-    3600
-}
-
-/// Default and maximum turn lifetime in seconds.
-const fn default_turn_timeout_secs() -> u64 {
-    300
-}
-
 /// Claim authenticated WebSocket upgrades on `/v1/responses` and submit
 /// each `response.create` through a configured streaming HTTP filter chain.
 ///
 /// Install this filter at the listener's top level after authentication.
 /// The outbound chain begins with `state_owner` in `authenticated` mode
-/// using the same tenant and issuer, then applies the HTTP Responses filters
+/// to establish the tenant and issuer, then applies the HTTP Responses filters
 /// and any per-operation authorization before selecting an inference cluster.
 /// The filter reserves GET on this path for SDK clients and rejects requests
 /// carrying `Origin`. Use a listener without this filter for transparent
@@ -83,38 +57,19 @@ const fn default_turn_timeout_secs() -> u64 {
 ///
 /// ```yaml
 /// filter: openai_responses_websocket
-/// tenant_id: team-a
-/// issuer: urn:example:gateway
 /// outbound_chain: responses-inference
-/// session_timeout_secs: 3600
-/// turn_timeout_secs: 300
 /// ```
-pub struct ResponsesWebSocketFilter {
-    /// Deadlines given to each accepted application.
-    limits: SessionLimits,
-}
+pub struct ResponsesWebSocketFilter;
 
 impl ResponsesWebSocketFilter {
     /// Build a managed Responses endpoint.
     ///
     /// # Errors
     ///
-    /// Returns an error if the identity namespace or a timeout is invalid.
+    /// Returns an error if the configuration contains an unsupported field.
     pub fn from_config(value: &serde_yaml::Value) -> Result<Box<dyn HttpFilter>, FilterError> {
-        let config: Config = parse_filter_config("openai_responses_websocket", value)?;
-        if !(1..=default_session_timeout_secs()).contains(&config.session_timeout_secs)
-            || !(1..=default_turn_timeout_secs()).contains(&config.turn_timeout_secs)
-        {
-            return Err("openai_responses_websocket: session timeout must be 1–3600s and turn timeout 1–300s".into());
-        }
-        validate_component("tenant", &config.tenant_id)?;
-        validate_component("issuer", &config.issuer)?;
-        Ok(Box::new(Self {
-            limits: SessionLimits {
-                session: Duration::from_secs(config.session_timeout_secs),
-                turn: Duration::from_secs(config.turn_timeout_secs),
-            },
-        }))
+        let _: EmptyFilterConfig = parse_filter_config("openai_responses_websocket", value)?;
+        Ok(Box::new(Self))
     }
 }
 
@@ -170,27 +125,21 @@ impl HttpFilter for ResponsesWebSocketFilter {
         if context.target().query().is_some() {
             return ManagedWebSocketDecision::Reject(Rejection::status(400));
         }
-        ManagedWebSocketDecision::Claim(Box::new(self.limits))
+        ManagedWebSocketDecision::Claim(Box::new(ResponsesSession))
     }
 }
 
-#[derive(Clone, Copy)]
-/// Bounds shared by turns on one admitted socket.
-struct SessionLimits {
-    /// Absolute session lifetime.
-    session: Duration,
-    /// End-to-end timeout per HTTP exchange.
-    turn: Duration,
-}
+/// Serializes independent operations on one authenticated socket.
+struct ResponsesSession;
 
 #[async_trait]
-impl ManagedWebSocketApplication for SessionLimits {
+impl ManagedWebSocketApplication for ResponsesSession {
     async fn run(
         self: Box<Self>,
         context: ManagedWebSocketContext,
         io: &mut dyn ManagedWebSocketIo,
     ) -> Result<(), FilterError> {
-        let expires = Instant::now() + self.session;
+        let expires = context.session_deadline();
         loop {
             let message = tokio::select! {
                 biased;
@@ -199,7 +148,7 @@ impl ManagedWebSocketApplication for SessionLimits {
                 message = io.receive() => message?,
             };
             let Some(message) = message else { return Ok(()) };
-            let deadline = expires.min(Instant::now() + self.turn);
+            let deadline = context.operation_deadline();
             let result = match create_request(message) {
                 Ok(request) => Box::pin(run_turn(&context, io, request, deadline)).await,
                 Err(error) => Err(error),

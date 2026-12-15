@@ -24,8 +24,6 @@ filter_chains:
           - username: alice
             password: example-password
       - filter: openai_responses_websocket
-        tenant_id: local-inference
-        issuer: urn:example:responses-gateway
         outbound_chain: websocket-responses
 
   - name: http-responses
@@ -35,7 +33,6 @@ filter_chains:
         on_invalid: reject
       - filter: openai_tool_parse
       - filter: openai_stream_events
-        single_pass: true
         max_buffer_bytes: 1048576
         branch_chains:
           - name: http-inference
@@ -52,12 +49,10 @@ filter_chains:
         tenant_id: local-inference
         issuer: urn:example:responses-gateway
       - filter: ai_operation
-        buffered_http_callout: true
       - filter: openai_responses_request
         on_invalid: reject
       - filter: openai_tool_parse
       - filter: openai_stream_events
-        single_pass: true
         max_buffer_bytes: 1048576
         branch_chains:
           - name: websocket-inference
@@ -75,6 +70,7 @@ filter_chains:
         routes:
           - path: /v1/responses
             headers:
+              x-praxis-ai-operation: createResponse
               x-praxis-ai-model: vllm
             cluster: vllm
       - filter: load_balancer

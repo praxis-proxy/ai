@@ -13,7 +13,6 @@ filter_chains:
       - filter: openai_responses_request
         on_invalid: reject
       - filter: openai_stream_events
-        single_pass: true
       - filter: openai_responses_proxy
       - filter: router
         routes:

@@ -9,8 +9,6 @@ Classifies supported AI operations from the request head.
 
 Native Gemini requests retain their fallback route when they carry `x-goog-api-key`, `Authorization` with `x-goog-user-project` or `x-goog-api-client`, or a `key`, `access_token`, or `oauth_token` query parameter. For other requests to `GET /v1/models` and `GET /v1/models/{model_id}`, `anthropic-version` selects `anthropic_models`. Without that header the filter selects `openai_models`. This uses the client request independently of the upstream provider. The filter leaves version validation, model responses, and pagination to the selected handler.
 
-In a buffered outbound HTTP chain, set `buffered_http_callout: true` and put this filter before the body consumers. The callout executor has no request-head hook, so this mode publishes from pre-read using only the request head. Keep this option off on listener pipelines so bodyless requests and request-head policy see the classification.
-
 ## Configuration
 
 | Field | Type | Required | Description |
@@ -18,4 +16,3 @@ In a buffered outbound HTTP chain, set `buffered_http_callout: true` and put thi
 | `headers` | object | no | Header names for the classified operation. |
 | `headers.application_protocol` | string | no | Header name for the application protocol. `null` disables the header. |
 | `headers.operation` | string | no | Header name for the operation ID. `null` disables the header. |
-| `buffered_http_callout` | bool | no | Use the buffered HTTP callout phase to publish the operation before routing. Such chains have no standalone request-head phase. |

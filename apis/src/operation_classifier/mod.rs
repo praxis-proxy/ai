@@ -6,7 +6,7 @@
 //! The filter identifies an operation from the HTTP method, normalized path,
 //! and protocol headers alone. The request body is never read, buffered, or
 //! modified, so the result is available before any body-handling decision is
-//! made on listener pipelines.
+//! made.
 //!
 //! Classification runs once from the request-head phase, the lifecycle point
 //! core runs before any downstream filter's buffered body pre-read and before
@@ -53,10 +53,8 @@ mod models;
 mod tests;
 
 use async_trait::async_trait;
-use bytes::Bytes;
 use praxis_filter::{
-    BodyAccess, BodyMode, BodyRequirement, ErrorResponseFormatterHandle, FilterAction, FilterError, HttpFilter,
-    HttpFilterContext, parse_filter_config,
+    ErrorResponseFormatterHandle, FilterAction, FilterError, HttpFilter, HttpFilterContext, parse_filter_config,
 };
 use tracing::debug;
 
@@ -87,12 +85,6 @@ const FILTER_NAME: &str = "ai_operation";
 /// filter selects `openai_models`. This uses the client request independently
 /// of the upstream provider. The filter leaves version validation, model
 /// responses, and pagination to the selected handler.
-///
-/// In a buffered outbound HTTP chain, set `buffered_http_callout: true` and
-/// put this filter before the body consumers. The callout executor has no
-/// request-head hook, so this mode publishes from pre-read using only the
-/// request head. Keep this option off on listener pipelines so bodyless
-/// requests and request-head policy see the classification.
 pub struct AiOperationFilter {
     /// Validated configuration.
     config: ValidatedConfig,
@@ -229,39 +221,11 @@ impl HttpFilter for AiOperationFilter {
         Ok(FilterAction::Continue)
     }
 
-    /// Use the request-head phase on listener pipelines.
+    /// Opt into the request-head phase: classification needs only the request
+    /// head, and publishing there keeps the match visible to a downstream body
+    /// pre-read without enrolling this filter in the body phase.
     fn runs_request_head(&self) -> bool {
-        !self.config.buffered_http_callout
-    }
-
-    fn request_body_access(&self) -> BodyAccess {
-        if self.config.buffered_http_callout {
-            BodyAccess::ReadOnly(BodyRequirement::Optional)
-        } else {
-            BodyAccess::None
-        }
-    }
-
-    fn request_body_mode(&self) -> BodyMode {
-        if self.config.buffered_http_callout {
-            // The callout already owns a complete request body. Select the
-            // ordering that publishes its operation before request routing.
-            BodyMode::StreamBuffer {
-                max_bytes: Some(crate::json_body::MAX_JSON_BODY_BYTES),
-            }
-        } else {
-            BodyMode::Stream
-        }
-    }
-
-    async fn on_request_body(
-        &self,
-        ctx: &mut HttpFilterContext<'_>,
-        _body: &mut Option<Bytes>,
-        _end_of_stream: bool,
-    ) -> Result<FilterAction, FilterError> {
-        self.classify_and_publish(ctx)?;
-        Ok(FilterAction::BodyDone)
+        true
     }
 }
 

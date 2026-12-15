@@ -18,8 +18,8 @@ use praxis_filter::{FilterAction, HttpFilter, SubRequestResponseMode};
 use serde_json::json;
 
 use super::{
-    ArmDecision, CompletionState, StreamEventsFilter, StreamEventsState, accumulate_response_object, arm_decision,
-    canonicalize_logical_response, encode_local_completion, encode_local_error,
+    CompletionState, StreamEventsFilter, StreamEventsState, accumulate_response_object, canonicalize_logical_response,
+    encode_local_completion, encode_local_error,
 };
 use crate::{
     RecordAiMetadata as _,
@@ -555,34 +555,9 @@ fn make_filter_from(yaml: &str) -> StreamEventsFilter {
     StreamEventsFilter::build(&yaml).unwrap()
 }
 
-/// Build a context and arm the filter as the IRR runner plus `on_request`
-/// would inside a step.
-///
-/// `on_request` fails closed unless an `IterationState` is present, and unit
-/// tests cannot construct one (its fields are private to praxis-filter). So
-/// tests arm directly through `arm`, which mirrors what `on_request` does once
-/// the IRR-placement guard has admitted the request. The guard's decision table
-/// (arm inside IRR, reject outside, ignore otherwise) is unit tested directly
-/// through `arm_decision`; the end-to-end arming effect with a real IRR-inserted
-/// `IterationState` is covered by the functional integration tests.
+/// Prepare an active stream for response-phase tests.
 fn make_armed_context() -> (StreamEventsFilter, praxis_filter::HttpFilterContext<'static>) {
     make_armed_context_with_filter(make_filter())
-}
-
-#[test]
-fn arm_decision_arms_streaming_responses_inside_irr() {
-    assert_eq!(arm_decision(true, true), ArmDecision::Arm);
-}
-
-#[test]
-fn arm_decision_rejects_streaming_responses_outside_irr() {
-    assert_eq!(arm_decision(true, false), ArmDecision::RejectOutsideIrr);
-}
-
-#[test]
-fn arm_decision_ignores_non_streaming_or_non_responses_requests() {
-    assert_eq!(arm_decision(false, true), ArmDecision::Ignore);
-    assert_eq!(arm_decision(false, false), ArmDecision::Ignore);
 }
 
 #[test]
@@ -1150,10 +1125,7 @@ fn accumulation_budget_fields_accepted() {
 }
 
 #[tokio::test]
-async fn on_request_rejects_streaming_responses_outside_irr() {
-    // Without an `IterationState` in extensions the filter is placed outside an
-    // `iterative_request_router` step. It cannot compose a logical stream there,
-    // so it must fail closed rather than arm.
+async fn on_request_arms_streaming_outside_irr() {
     let filter = make_filter();
     let req = make_request(http::Method::POST, "/v1/responses");
     let mut ctx = make_filter_context(Box::leak(Box::new(req)));
@@ -1163,20 +1135,12 @@ async fn on_request_rejects_streaming_responses_outside_irr() {
 
     let action = filter.on_request(&mut ctx).await.unwrap();
 
-    assert!(
-        matches!(&action, FilterAction::Reject(rejection) if rejection.status == 500),
-        "out-of-IRR placement must fail closed with a 500"
-    );
-    assert!(
-        ctx.get_filter_state::<StreamEventsState>().is_none(),
-        "a rejected request must not arm the SSE parser"
-    );
+    assert!(matches!(action, FilterAction::Continue));
+    assert!(ctx.get_filter_state::<StreamEventsState>().is_some());
 }
 
 #[tokio::test]
-async fn on_request_rejects_typed_streaming_outside_irr() {
-    // The typed terminal-streaming selection path must also fail closed when the
-    // filter is not inside an `iterative_request_router` step.
+async fn on_request_arms_typed_streaming_outside_irr() {
     let filter = make_filter();
     let req = make_request(http::Method::POST, "/v1/responses");
     let mut ctx = make_filter_context(Box::leak(Box::new(req)));
@@ -1185,14 +1149,8 @@ async fn on_request_rejects_typed_streaming_outside_irr() {
 
     let action = filter.on_request(&mut ctx).await.unwrap();
 
-    assert!(
-        matches!(&action, FilterAction::Reject(rejection) if rejection.status == 500),
-        "out-of-IRR typed streaming must fail closed with a 500"
-    );
-    assert!(
-        ctx.get_filter_state::<StreamEventsState>().is_none(),
-        "a rejected typed-streaming request must not arm the SSE parser"
-    );
+    assert!(matches!(action, FilterAction::Continue));
+    assert!(ctx.get_filter_state::<StreamEventsState>().is_some());
 }
 
 #[test]
@@ -5712,7 +5670,7 @@ async fn single_pass_rejects_sse_that_cannot_restore_client_tools() {
         (http::header::CACHE_CONTROL, "private, no-transform"),
         (http::header::CONTENT_ENCODING, "gzip"),
     ] {
-        let (filter, mut ctx) = make_armed_context_with_filter(make_filter_from("single_pass: true"));
+        let (filter, mut ctx) = make_armed_context_with_filter(make_filter());
         ctx.extensions.insert(ResponsesState {
             client_tool_echo: Some(ClientToolEcho {
                 tools: vec![json!({"type":"custom", "name":"edit"})],
@@ -5893,7 +5851,7 @@ async fn apply_arm_does_not_cap_timeout_before_first_chunk() {
         connection: Arc::new(ConnectionOptions::default()),
     });
 
-    filter.apply_arm_decision(&mut ctx, ArmDecision::Arm);
+    filter.arm_stream(&mut ctx);
 
     assert!(
         ctx.upstream.as_ref().and_then(|u| u.connection.read_timeout).is_none(),
@@ -5910,7 +5868,7 @@ async fn apply_arm_does_not_cap_before_load_balancing() {
     ctx.current_filter_id = Some(0);
     ctx.upstream = None;
 
-    filter.apply_arm_decision(&mut ctx, ArmDecision::Arm);
+    filter.arm_stream(&mut ctx);
 
     assert!(
         StreamEventsFilter::is_armed(&ctx),
@@ -5944,7 +5902,7 @@ async fn apply_arm_keeps_a_tighter_cluster_read_timeout() {
         }),
     });
 
-    filter.apply_arm_decision(&mut ctx, ArmDecision::Arm);
+    filter.arm_stream(&mut ctx);
 
     assert_eq!(
         ctx.upstream.as_ref().and_then(|u| u.connection.read_timeout),
@@ -6077,7 +6035,7 @@ async fn stream_deadline_recaps_live_body_on_irr_body_context() {
         }),
     });
 
-    filter.apply_arm_decision(&mut ctx, ArmDecision::Arm);
+    filter.arm_stream(&mut ctx);
 
     // IRR reconstructs response-body contexts with upstream: None.
     ctx.upstream = None;
@@ -6234,7 +6192,6 @@ fn responses_event(event_type: &str, mut payload: serde_json::Value) -> crate::o
 impl StreamEventsFilter {
     fn test_filter() -> Self {
         Self {
-            single_pass: false,
             parser_config: crate::openai::sse::SseParserConfig {
                 max_buffer_bytes: 10_485_760,
                 max_events: 100_000,

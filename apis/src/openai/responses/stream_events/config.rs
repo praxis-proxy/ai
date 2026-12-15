@@ -17,11 +17,6 @@ use crate::{json_body::MAX_JSON_BODY_BYTES, openai::sse::SseParserConfig};
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct StreamEventsConfig {
-    /// Compose one inference stream outside an iterative request router.
-    /// Enable for a single-pass pipeline, including managed WebSocket callouts.
-    #[serde(default)]
-    pub single_pass: bool,
-
     /// Maximum bytes buffered for incomplete SSE lines/data across
     /// chunk boundaries. Default: 10 MiB.
     #[serde(default)]

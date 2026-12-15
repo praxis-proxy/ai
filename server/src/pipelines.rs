@@ -251,6 +251,7 @@ fn build_listener_pipelines(
             &config.insecure_options,
             &config.clusters,
         )?;
+        pipeline.set_upgrade_policy(listener.upgrade_policy.clone());
         configure_pipeline(
             &mut pipeline,
             config,
@@ -289,8 +290,8 @@ fn validate_responses_websocket_owner(
         let error = || {
             format!(
                 "listener '{listener_name}': openai_responses_websocket outbound_chain must begin with \
-                 an unconditional state_owner with mode: authenticated, failure_mode: closed, \
-                 and the same tenant_id and issuer"
+                 an unconditional state_owner with mode: authenticated and \
+                 failure_mode: closed"
             )
         };
         let outbound = entry.config.get("outbound_chain").ok_or_else(error)?;
@@ -304,8 +305,6 @@ fn validate_responses_websocket_owner(
             || !owner.conditions.is_empty()
             || owner.failure_mode != FailureMode::Closed
             || owner.config.get("mode").and_then(serde_yaml::Value::as_str) != Some("authenticated")
-            || owner.config.get("tenant_id") != entry.config.get("tenant_id")
-            || owner.config.get("issuer") != entry.config.get("issuer")
         {
             return Err(error().into());
         }
@@ -1086,18 +1085,17 @@ mod tests {
 
     #[cfg(feature = "openai-responses-websocket")]
     #[test]
-    fn managed_responses_requires_matching_outbound_owner() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let ingress: Vec<FilterEntry> = serde_yaml::from_str(
-            "- filter: openai_responses_websocket\n  tenant_id: team-a\n  issuer: gateway\n  outbound_chain: turns\n",
-        )?;
+    fn managed_responses_requires_authenticated_outbound_owner() -> Result<(), Box<dyn std::error::Error + Send + Sync>>
+    {
+        let ingress: Vec<FilterEntry> =
+            serde_yaml::from_str("- filter: openai_responses_websocket\n  outbound_chain: turns\n")?;
         let owner = "- filter: state_owner\n  mode: authenticated\n  tenant_id: team-a\n  issuer: gateway\n";
         let configured: Vec<FilterEntry> = serde_yaml::from_str(owner)?;
         validate_responses_websocket_owner(&ingress, &HashMap::from([("turns", configured.as_slice())]), "public")?;
 
         for invalid in [
             "- filter: request_id\n".to_owned(),
-            owner.replace("team-a", "team-b"),
-            owner.replace("gateway", "another-domain"),
+            owner.replace("authenticated", "single_tenant"),
             format!("{owner}  conditions: [{{when: {{methods: [GET]}}}}]\n"),
             format!("{owner}  failure_mode: open\n"),
         ] {
@@ -1105,7 +1103,7 @@ mod tests {
             let result =
                 validate_responses_websocket_owner(&ingress, &HashMap::from([("turns", entries.as_slice())]), "public");
             assert!(
-                result.is_err_and(|error| error.to_string().contains("same tenant_id and issuer")),
+                result.is_err_and(|error| error.to_string().contains("mode: authenticated")),
                 "{invalid}"
             );
         }
@@ -1720,6 +1718,30 @@ filter_chains:
                 .max_retained_bytes(),
             4096,
         );
+    }
+
+    #[cfg(feature = "openai-responses-websocket")]
+    #[test]
+    fn managed_responses_inherits_listener_upgrade_policy() {
+        let mut config = valid_config();
+        config.listeners[0].upgrade_policy = Some(
+            serde_yaml::from_str(
+                "protocols: {websocket: passthrough}\nmanaged_websocket: {operation_timeout_secs: 17}",
+            )
+            .unwrap(),
+        );
+        let pipelines = resolve_pipelines(
+            &config,
+            &FilterRegistry::with_builtins(),
+            &empty_health_registry(),
+            &empty_kv_stores(),
+            &empty_inflight_registry(),
+            &test_client(),
+        )
+        .unwrap();
+        let pipeline = pipelines.get("web").unwrap().load();
+        assert!(pipeline.permits_upgrade("websocket"));
+        assert_eq!(pipeline.managed_websocket_limits().operation_timeout_secs, 17);
     }
 
     #[test]

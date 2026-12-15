@@ -175,6 +175,7 @@ fn resolve_listener_pipeline(
         &config.clusters,
     )
     .unwrap();
+    pipeline.set_upgrade_policy(listener.upgrade_policy.clone());
     #[cfg(feature = "openai-responses")]
     let request_body_limit = praxis_ai::agentic_request_body_cap(config.body_limits.max_request_bytes, budget_policy);
     #[cfg(not(feature = "openai-responses"))]

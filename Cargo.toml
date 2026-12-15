@@ -124,11 +124,11 @@ zstd = "0.14.0"
 # Policy Engine) and the pure-Rust cryptography its plugins carry; praxis-ai
 # forwards that engine through its own `policy-engine` feature instead, on by
 # default and off in the FIPS build (see FIPS_FEATURES in the Makefile).
-praxis-core = { git = "https://github.com/praxis-proxy/praxis", branch = "main", package = "praxis-proxy-core" }
-praxis-filter = { git = "https://github.com/praxis-proxy/praxis", branch = "main", package = "praxis-proxy-filter", default-features = false, features = ["basic-auth-filter"] }
-praxis-protocol = { git = "https://github.com/praxis-proxy/praxis", branch = "main", package = "praxis-proxy-protocol" }
-praxis-tls = { git = "https://github.com/praxis-proxy/praxis", branch = "main", package = "praxis-proxy-tls" }
-praxis = { git = "https://github.com/praxis-proxy/praxis", branch = "main", package = "praxis-proxy", default-features = false, features = ["config-reload", "admin-api", "pingora"] }
+praxis-core = { git = "https://github.com/leseb/praxis", rev = "ee87feeb642ddb2d1ff6ced1febece6114b160a5", package = "praxis-proxy-core" }
+praxis-filter = { git = "https://github.com/leseb/praxis", rev = "ee87feeb642ddb2d1ff6ced1febece6114b160a5", package = "praxis-proxy-filter", default-features = false, features = ["basic-auth-filter"] }
+praxis-protocol = { git = "https://github.com/leseb/praxis", rev = "ee87feeb642ddb2d1ff6ced1febece6114b160a5", package = "praxis-proxy-protocol" }
+praxis-tls = { git = "https://github.com/leseb/praxis", rev = "ee87feeb642ddb2d1ff6ced1febece6114b160a5", package = "praxis-proxy-tls" }
+praxis = { git = "https://github.com/leseb/praxis", rev = "ee87feeb642ddb2d1ff6ced1febece6114b160a5", package = "praxis-proxy", default-features = false, features = ["config-reload", "admin-api", "pingora"] }
 ppe = { version = "0.8.0", package = "praxis-policy" }
 praxis-test-utils = { path = "tests/utils", default-features = false }
 

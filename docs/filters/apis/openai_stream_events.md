@@ -7,7 +7,7 @@ Composes inference events into one logical Responses stream.
 
 ## Configuration Notes
 
-Use inside an `iterative_request_router` step for multi-round inference. Set `single_pass: true` to use the same event serializer and terminal accumulation in a single HTTP exchange without a router loop. Single-pass streaming clients must allow identity in `Accept-Encoding`.
+Use inside an `iterative_request_router` step for multi-round inference. Outside a router step the filter automatically normalizes one HTTP exchange. Single-pass streaming clients must allow identity in `Accept-Encoding`.
 
 All fields are optional; omitted values fall back to [`SseParserConfig`] defaults.
 
@@ -15,7 +15,6 @@ All fields are optional; omitted values fall back to [`SseParserConfig`] default
 
 | Field | Type | Required | Description |
 |-------|------|---------|-------------|
-| `single_pass` | bool | no | Compose one inference stream outside an iterative request router. Enable for a single-pass pipeline, including managed WebSocket callouts. |
 | `max_buffer_bytes` | integer | no | Maximum bytes buffered for incomplete SSE lines/data across chunk boundaries. Default: 10 MiB. |
 | `max_events` | integer | no | Maximum number of SSE events before the parser errors. Default: 100,000. |
 | `timeout_secs` | integer | no | Stream timeout measured from the first SSE chunk. Filtered callouts enforce the cutoff during upstream reads. A proxied HTTP listener checks it when body callbacks run. Set the cluster's `read_timeout_ms` to bound stalls on a listener and waits for the first chunk in both paths. Default: 300 (5 minutes). |
@@ -28,7 +27,6 @@ All fields are optional; omitted values fall back to [`SseParserConfig`] default
 ```yaml
 filter: openai_stream_events
 # All fields optional:
-# single_pass: false
 # max_buffer_bytes: 10485760
 # max_events: 100000
 # timeout_secs: 300

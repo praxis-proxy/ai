@@ -233,14 +233,17 @@ to serve independent `response.create` turns at `GET /v1/responses` over an
 authenticated WebSocket. The same listener accepts HTTP `POST /v1/responses`.
 Use an ordinary passthrough listener to forward the upgrade to a WebSocket backend.
 
-Core pins the filter generation and verified principal at upgrade. Configure
-the same tenant and issuer in the claimant and the outbound `state_owner`
-filter to scope each HTTP operation to that principal. The outbound chain
-applies operation policy, selects the inference cluster, and injects its
-credentials. Place any policies that must evaluate each turn in this chain.
-Core callouts skip request-head hooks. The example uses `ai_operation` in
-buffered callout mode so it publishes the Responses operation before body
-filters and request-phase routing.
+Core pins the filter generation and verified principal at upgrade. Begin
+the outbound chain with an unconditional, fail-closed `state_owner` in
+`authenticated` mode. Configure the tenant and issuer there. Each operation
+combines that namespace with the session's verified subject. Put
+`ai_operation` before consumers of the classification. Core runs request-head
+hooks before buffered body processing. The outbound chain applies per-turn
+policy, selects the inference cluster, and injects its credentials.
+
+Set session and operation time limits under the listener's
+`upgrade_policy.managed_websocket`. The operation budget covers dispatch,
+streaming and delivery and ends at session expiry at the latest.
 
 The loopback example uses Basic authentication in the request phase, after
 the bounded HTTP POST body pre-read. Core's policy filter runs earlier and
@@ -278,10 +281,8 @@ If inference times out between writes, the adapter allows up to one second
 within the session lifetime to send a `response_timeout` error. A timed-out
 socket write closes the session because delivery is uncertain.
 
-Peer disconnect and the application timeout cancel the active streaming body
-in the session future. Core drops that future on shutdown or a transport
-cutoff. Core needs to await the notified application on those paths to join
-upstream disposal before releasing the session.
+Peer disconnect, expiry and shutdown notify the application to cancel the
+active streaming body. Core bounds the wait for cleanup to five seconds.
 
 ## Related
 

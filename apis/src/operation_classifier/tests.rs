@@ -1072,30 +1072,6 @@ async fn one_head_pass_publishes_one_routing_header_pair() {
 }
 
 #[tokio::test]
-async fn buffered_http_callout_classifies_before_the_body_consumers() {
-    let filter = filter("buffered_http_callout: true");
-    let request = req("POST", "/v1/responses");
-    let mut ctx = make_filter_context(&request);
-    let mut body = Some(bytes::Bytes::from_static(b"body is irrelevant to classification"));
-    assert!(!filter.runs_request_head());
-    assert!(matches!(
-        filter.request_body_mode(),
-        BodyMode::StreamBuffer { max_bytes: Some(_) }
-    ));
-    assert!(matches!(
-        filter.on_request_body(&mut ctx, &mut body, true).await.unwrap(),
-        FilterAction::BodyDone
-    ));
-    let matched = ctx.extensions.get::<AiOperationMatch>().unwrap();
-    assert_eq!(matched.application_protocol.as_str(), "openai_responses");
-    assert_eq!(matched.operation_id, "createResponse");
-    assert_eq!(
-        body.as_deref(),
-        Some(b"body is irrelevant to classification".as_slice())
-    );
-}
-
-#[tokio::test]
 async fn an_anthropic_match_sets_the_configured_routing_headers() {
     let filter = filter(
         "headers:\n  application_protocol: x-praxis-ai-application-protocol\n  operation: x-praxis-ai-operation\n",

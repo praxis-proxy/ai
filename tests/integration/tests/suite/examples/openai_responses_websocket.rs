@@ -34,9 +34,12 @@ struct TestGateway {
 impl TestGateway {
     async fn start(extra_config: &str) -> Self {
         Self::with_config(|yaml| {
+            if extra_config.is_empty() {
+                return yaml;
+            }
             yaml.replace(
-                "        outbound_chain: websocket-responses",
-                &format!("{extra_config}        outbound_chain: websocket-responses"),
+                "    upgrade_policy:\n",
+                &format!("    upgrade_policy:\n      managed_websocket:\n{extra_config}"),
             )
         })
         .await
@@ -646,7 +649,7 @@ async fn managed_websocket_cancels_backend_on_disconnect() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn managed_websocket_reports_turn_timeout_after_cancelling_inference() {
-    let gateway = TestGateway::start("        turn_timeout_secs: 2\n").await;
+    let gateway = TestGateway::start("        operation_timeout_secs: 2\n").await;
     let mut ws = websocket(gateway.proxy.addr(), Some(ALICE), false).await.unwrap();
     create(&mut ws, "vllm", false).await;
     let (mut inference, _) = backend_request(&gateway.backend).await;
