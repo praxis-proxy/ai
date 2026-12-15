@@ -63,7 +63,7 @@ pub(crate) struct FilesConfig {
     #[serde(default = "default_sweep_interval", with = "humantime_serde")]
     pub sweep_interval: Duration,
 
-    /// Rows handled by one catalog call of the cleanup pass. Defaults to 100.
+    /// Batch size limit for file cleanup. Defaults to 100.
     #[serde(default = "default_sweep_batch_size")]
     pub sweep_batch_size: NonZeroU32,
 }
