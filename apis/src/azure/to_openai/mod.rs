@@ -1160,7 +1160,7 @@ mod tests {
 
         let original = azure_success_body();
         let mut body = Some(original.clone());
-        let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+        let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
         assert!(matches!(action, FilterAction::Continue));
         assert_eq!(body, Some(original), "Azure metadata must reach the client unchanged");
     }
@@ -1180,7 +1180,7 @@ mod tests {
         let mut body = Some(Bytes::from_static(
             br#"{"error":{"message":"missing","type":null,"code":"DeploymentNotFound"}}"#,
         ));
-        let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+        let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
         assert!(matches!(action, FilterAction::Continue));
 
         let parsed: serde_json::Value = serde_json::from_slice(body.unwrap().as_ref()).unwrap();
