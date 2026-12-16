@@ -12916,6 +12916,10 @@ def chat_logprob_bytes_client(tmp_path, request, null_target):
     alternative_bytes = (
         None if null_target in {"alternative", "both"} else list(b"Hello")
     )
+    if null_target == "main_noninteger":
+        token_bytes = [72, "invalid"]
+    if null_target == "alternative_noninteger":
+        alternative_bytes = [72, 1.5]
     record = {
         "token": "Hello", "logprob": -0.1, "bytes": token_bytes,
         "top_logprobs": [
@@ -13017,7 +13021,9 @@ def chat_logprob_bytes_client(tmp_path, request, null_target):
                 print(log_path.read_text(), file=sys.stderr)
 
 
-@pytest.mark.parametrize("null_target", [None, "main", "alternative", "both"])
+@pytest.mark.parametrize(
+    "null_target", [None, "main", "alternative", "both", "main_noninteger", "alternative_noninteger"]
+)
 @pytest.mark.parametrize("stream", [False, True])
 def test_chat_logprob_bytes_contract(chat_logprob_bytes_client, null_target, stream):
     """Legal nullable Chat bytes must never become invalid Responses logprobs."""

@@ -1045,6 +1045,8 @@ fn unrepresentable_logprob_bytes_fail_before_the_offending_delta() -> Result<(),
         (Value::Null, json!([72, 105])),
         (json!([72, 105]), Value::Null),
         (Value::Null, Value::Null),
+        (json!([72, "x"]), json!([72, 105])),
+        (json!([72, 105]), json!([72, 1.5])),
     ] {
         let bad = json!({"id": "c1", "object": "chat.completion.chunk", "model": "gpt-4.1-mini",
             "choices": [{"index": 0, "delta": {"content": "private-token-marker"},

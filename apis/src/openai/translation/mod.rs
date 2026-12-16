@@ -1806,6 +1806,11 @@ mod tests {
             ("both", Value::Null, Value::Null),
             ("non-array main token", json!(false), json!([72, 105])),
             ("non-array alternative", json!([72, 105]), json!("Hi")),
+            ("string main byte", json!([72, "x"]), json!([72, 105])),
+            ("fractional main byte", json!([72, 1.5]), json!([72, 105])),
+            ("boolean main byte", json!([true]), json!([72, 105])),
+            ("string alternative byte", json!([72, 105]), json!([72, "x"])),
+            ("fractional alternative byte", json!([72, 105]), json!([72, 1.5])),
         ] {
             let response = json!({
                 "id": "chatcmpl-bytes", "model": "m", "choices": [{

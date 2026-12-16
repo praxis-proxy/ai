@@ -2079,7 +2079,6 @@ pub(crate) fn chat_logprobs_content(logprobs: Option<&Value>) -> &[Value] {
 }
 
 /// Reject token byte representations that Responses cannot carry faithfully.
-/// Both APIs share the integer element contract; only Chat permits null.
 pub(crate) fn validate_logprob_bytes(logprobs: &[Value]) -> Result<(), TranslationError> {
     for logprob in logprobs {
         let alternatives = logprob
@@ -2087,7 +2086,11 @@ pub(crate) fn validate_logprob_bytes(logprobs: &[Value]) -> Result<(), Translati
             .and_then(Value::as_array)
             .map_or(&[][..], Vec::as_slice);
         for token in std::iter::once(logprob).chain(alternatives) {
-            if !token.get("bytes").is_some_and(Value::is_array) {
+            if !token
+                .get("bytes")
+                .and_then(Value::as_array)
+                .is_some_and(|bytes| bytes.iter().all(|byte| byte.is_i64() || byte.is_u64()))
+            {
                 return Err(TranslationError::UnsupportedLogprobBytes);
             }
         }
