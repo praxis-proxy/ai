@@ -30,6 +30,7 @@ pub use ext_proc_mock::{
     start_mock_endpoint_picker_processor_replying_after_response_eos,
     start_mock_endpoint_picker_processor_rewriting_request_destination,
     start_mock_endpoint_picker_processor_with_metadata, start_mock_routing_processor,
+    start_mock_routing_processor_with_overwrite_reply_header,
 };
 pub use http_client::{
     HttpReadOutcome, basic_auth_header, http_get, http_get_retry, http_get_v6, http_post, http_post_retry, http_send,

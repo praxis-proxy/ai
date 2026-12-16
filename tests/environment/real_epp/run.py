@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Praxis Contributors
 
-"""Exercise Praxis's llm-d routing against a real picker and two vLLM pods."""
+"""Exercise Praxis's llm-d routing against real EPP worker topologies."""
 
 import concurrent.futures
 import contextlib
@@ -242,9 +242,12 @@ class Cluster:
         return self.get("pods", "-l", f"app={app}", deadline=deadline)["items"]
 
     def ready_pods(self, app, *, deadline=None):
+        return self.ready_pods_matching(f"app={app}", deadline=deadline)
+
+    def ready_pods_matching(self, selector, *, deadline=None):
         return [
             pod["metadata"]["name"]
-            for pod in self.pods(app, deadline=deadline)
+            for pod in self.get("pods", "-l", selector, deadline=deadline)["items"]
             if "deletionTimestamp" not in pod["metadata"]
             and any(
                 c["type"] == "Ready" and c["status"] == "True"
@@ -276,6 +279,12 @@ class Cluster:
             "data": {key: value},
         }
         run(*self.kube, "apply", "-f", "-", input_text=json.dumps(data))
+
+    def apply_file(self, path):
+        run(*self.kube, "apply", "-f", "-", input_text=Path(path).read_text())
+
+    def delete(self, resource):
+        run(*self.kube, "delete", resource)
 
     def metrics(self, pod, port, *, deadline=None):
         path = f"/api/v1/namespaces/default/pods/{pod}:{port}/proxy/metrics"
@@ -315,8 +324,18 @@ class Cluster:
             ),
         )
 
+    def wait_for_pd_workers(self, count):
+        selector = "llm-d.ai/pd-contract=true"
+        wait_for(
+            f"EPP to see {count} ready P/D workers",
+            lambda deadline: (
+                len(self.ready_pods_matching(selector, deadline=deadline)) == count
+                and self.picker_observes(READY, count, deadline=deadline)
+            ),
+        )
+
     @contextlib.contextmanager
-    def gateway_port(self):
+    def port_forward(self, resource, remote_port):
         # kubectl writes a line for every connection throughout the suite.
         with tempfile.TemporaryFile() as log:
             process = subprocess.Popen(
@@ -324,8 +343,8 @@ class Cluster:
                     *self.kube[:-1],
                     "port-forward",
                     "--address=127.0.0.1",
-                    "deployment/praxis",
-                    ":8080",
+                    resource,
+                    f":{remote_port}",
                 ),
                 stdout=log,
                 stderr=subprocess.STDOUT,
@@ -343,10 +362,10 @@ class Cluster:
 
             try:
                 try:
-                    port = wait_for("Praxis port-forward", find_port, timeout=30)
+                    port = wait_for(f"{resource} port-forward", find_port, timeout=30)
                 except RuntimeError as error:
                     raise RuntimeError(
-                        f"Praxis port-forward failed: {output.decode(errors='replace')}"
+                        f"{resource} port-forward failed: {output.decode(errors='replace')}"
                     ) from error
                 yield port
             finally:
@@ -356,6 +375,11 @@ class Cluster:
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait()
+
+    @contextlib.contextmanager
+    def gateway_port(self):
+        with self.port_forward("deployment/praxis", 8080) as port:
+            yield port
 
     @contextlib.contextmanager
     def collect_diagnostics_on_failure(self):
@@ -567,7 +591,7 @@ def check_picker_outage(cluster, port):
     checked_pick(cluster, port, "picker recovery", "Say yes.")
 
 
-def configure_picker(cluster, configuration):
+def configure_picker(cluster, configuration, *, pd_workers=False):
     old_pods = {pod["metadata"]["uid"] for pod in cluster.pods("picker")}
     cluster.config_map("picker-config", "picker.yaml", configuration)
     run(*cluster.kube, "rollout", "restart", "deployment/picker")
@@ -583,7 +607,10 @@ def configure_picker(cluster, configuration):
             )
         ),
     )
-    cluster.wait_for_workers(2)
+    if pd_workers:
+        cluster.wait_for_pd_workers(2)
+    else:
+        cluster.wait_for_workers(2)
 
 
 def queue_configuration(baseline, *, full):
@@ -705,6 +732,136 @@ def check_queue(cluster, port, baseline, *, full):
     checked_pick(cluster, port, f"{case} recovery", "Say yes.")
 
 
+def completion(port, case, prompt, *, headers=()):
+    request_id = str(uuid.uuid4())
+    body = {
+        "model": "test-model",
+        "prompt": prompt,
+        "max_tokens": 1,
+        "temperature": 0,
+    }
+    arguments = [
+        "curl",
+        "--disable",
+        "--silent",
+        "--show-error",
+        "--noproxy",
+        "127.0.0.1",
+        "--max-time",
+        str(FAILURE_TIMEOUT),
+        "--header",
+        "Content-Type: application/json",
+        "--header",
+        f"X-Request-ID: {request_id}",
+    ]
+    for name, value in headers:
+        arguments.extend(("--header", f"{name}: {value}"))
+    arguments.extend(
+        (
+            "--data-binary",
+            "@-",
+            "--write-out",
+            "\n%{http_code}",
+            f"http://127.0.0.1:{port}/v1/completions",
+        )
+    )
+    output = run(*arguments, capture=True, input_text=json.dumps(body))
+    payload, code = output.rsplit("\n", 1)
+    status = int(code)
+    print(f"{case} {request_id}: HTTP {status}", flush=True)
+    return status, payload
+
+
+def pd_prefiller(case, status, payload):
+    require(status == 200, f"{case}: expected HTTP 200, got {status}: {payload}")
+    try:
+        body = json.loads(payload)
+    except ValueError as error:
+        raise RuntimeError(f"{case}: expected JSON, got {payload!r}") from error
+    require(
+        body.get("path") == "prefill-decode",
+        f"{case}: expected P/D response, got {body}",
+    )
+    prefiller = body.get("prefiller")
+    require(
+        isinstance(prefiller, str) and not prefiller.startswith("192.0.2."),
+        f"{case}: EPP did not replace the client Prefill target: {body}",
+    )
+    return prefiller
+
+
+def check_pd_contract(cluster):
+    # Run after the CPU-vLLM cases: this reuses their Kind cluster, Praxis image,
+    # EPP deployment, CRDs, diagnostics, and port-forward machinery. The P/D
+    # topology has lightweight workers because CPU Kind cannot prove NIXL.
+    cluster.scale("worker", 0)
+    wait_for(
+        "CPU vLLM workers to terminate",
+        lambda deadline: not cluster.pods("worker", deadline=deadline),
+        timeout=90,
+    )
+    # Recreate the identically named pool before restarting the picker, so it
+    # discovers the P/D topology through the same InferencePool contract.
+    cluster.delete("inferencepool/model")
+    cluster.apply_file(FIXTURE / "pd_pool.yaml")
+    cluster.apply_file(FIXTURE / "pd_workers.yaml")
+    cluster.rollout("pd-prefill")
+    cluster.rollout("pd-decode")
+    configure_picker(cluster, (FIXTURE / "pd_picker.yaml").read_text(), pd_workers=True)
+
+    with cluster.gateway_port() as port:
+        normal = pd_prefiller(
+            "P/D route",
+            *completion(
+                port,
+                "P/D route",
+                "A prompt with enough tokens to select the prefill worker.",
+            ),
+        )
+        spoofed = pd_prefiller(
+            "P/D client spoof",
+            *completion(
+                port,
+                "P/D client spoof",
+                "A prompt with enough tokens to select the prefill worker.",
+                headers=(("x-llm-d-prefiller-host-port", "192.0.2.1:9999"),),
+            ),
+        )
+    require(
+        spoofed == normal,
+        f"P/D client spoof: EPP selected a different Prefill target: {normal} != {spoofed}",
+    )
+
+    with cluster.port_forward("deployment/pd-decode", 8000) as port:
+        status, payload = completion(
+            port,
+            "P/D direct Decode spoof",
+            "This request bypasses EPP and must be rejected.",
+            headers=(("x-llm-d-prefiller-host-port", "192.0.2.1:9999"),),
+        )
+    require(
+        status == 403,
+        f"P/D direct Decode spoof: expected HTTP 403, got {status}: {payload}",
+    )
+
+    prefill_log = run(*cluster.kube, "logs", "deployment/pd-prefill", capture=True)
+    decode_log = run(*cluster.kube, "logs", "deployment/pd-decode", capture=True)
+    require(
+        prefill_log.count("prefill request received") >= 2,
+        "P/D: Prefill did not receive both gateway requests",
+    )
+    require("path=prefill-decode" in decode_log, "P/D: Decode did not call Prefill")
+    require(
+        "SSRF protection: prefill target not in allowlist" in decode_log,
+        "P/D: Decode did not reject the direct spoofed Prefill target",
+    )
+    print(
+        "P/D contract: EPP selected P/D, Praxis preserved EPP Prefill, "
+        "Decode called Prefill, and direct spoofing was rejected.",
+        flush=True,
+    )
+
+
 def deploy(cluster, image):
     run(
         *cluster.kube,
@@ -807,8 +964,10 @@ def main():
                 check_picker_outage(cluster, port)
                 check_queue(cluster, port, picker, full=True)
                 check_queue(cluster, port, picker, full=False)
+            check_pd_contract(cluster)
     print(
-        f"PASS: all six real-EPP cases in {time.monotonic() - started:.1f}s", flush=True
+        f"PASS: all seven real-EPP cases in {time.monotonic() - started:.1f}s",
+        flush=True,
     )
 
 
