@@ -60,6 +60,25 @@ async fn deferred_request_screening_waits_for_admission_and_updates_epp_body() {
         screened.get("model").and_then(serde_json::Value::as_str),
         Some("reasoning")
     );
+    let outcome = filter
+        .on_selected_upstream_request_body(&mut ctx, &mut body)
+        .await
+        .unwrap();
+    assert!(matches!(outcome, praxis_filter::SelectedUpstreamBodyOutcome::Continue));
+    assert_eq!(
+        body, ctx.buffered_request_body,
+        "dispatch from the original pre-read handle must commit the redaction"
+    );
+
+    // Start a fresh screening pass: the selected hook consumes its per-request state.
+    ctx.buffered_request_body = Some(original.clone());
+    assert!(
+        matches!(
+            filter.on_request(&mut ctx).await.unwrap(),
+            praxis_filter::FilterAction::Continue
+        ),
+        "screening must complete before the selected hook"
+    );
     // A bound writer starts from the screened body and publishes its
     // translation as the canonical input to the selected-upstream phase.
     let mut translated = screened;
@@ -74,7 +93,24 @@ async fn deferred_request_screening_waits_for_admission_and_updates_epp_body() {
     assert!(matches!(outcome, praxis_filter::SelectedUpstreamBodyOutcome::Continue));
     assert_eq!(
         body, ctx.buffered_request_body,
-        "dispatch must use the same screened payload"
+        "dispatch must preserve the translated, screened payload"
+    );
+
+    ctx.buffered_request_body = Some(original);
+    assert!(
+        matches!(
+            filter.on_request(&mut ctx).await.unwrap(),
+            praxis_filter::FilterAction::Continue
+        ),
+        "screening must complete before the selected hook"
+    );
+    let mut unrelated = Some(bytes::Bytes::from_static(br#"{"model":"other"}"#));
+    assert!(
+        matches!(
+            filter.on_selected_upstream_request_body(&mut ctx, &mut unrelated).await.unwrap(),
+            praxis_filter::SelectedUpstreamBodyOutcome::Reject(rejection) if rejection.status == 503
+        ),
+        "dispatch must reject a working copy that cannot be traced back to screening"
     );
 }
 

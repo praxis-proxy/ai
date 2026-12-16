@@ -44,6 +44,16 @@ in composite keys. The
 unqualified `model` dimension reads `X-Model`. An allowed fallback follows
 the same admission path as an ordinary selection.
 
+Quota admission reserves tokens before screening. If NeMo blocks the request,
+the fixed reservation stays charged even though the worker received no request.
+Reservation accounting is tracked in [#2351](https://github.com/praxis-proxy/ai/issues/2351).
+
+The validator recognizes a Core `policy` covering chat after selection and a
+`token_rate_limit` that reads the selected model as admission. For custom admission,
+such as an `http_callout` that authorizes the stamped header, place it after
+selection and explicitly defer request guardrails until after that callout.
+Place selected-upstream body writers after deferred guardrails.
+
 Listeners without model-aware admission can retain pre-read guardrails, including combined request and response screening.
 On listeners with model-aware admission, request guardrails screen the inference payload after admission. Use the
 [deferred guardrail example](../../examples/configs/model-selection-guardrails.yaml)
@@ -78,9 +88,12 @@ classifier call.
 
 The local HTTP/gRPC tests use controlled classifier evidence and an authorization
 witness, a Core LLM policy, the complexity policy, guardrails, quota, and
-distinct EPP/worker test servers. For deployment acceptance, capture Core hook spans for the
-classifier, selection, admission, guardrails, router and EPP under the same
-request trace and check the chosen worker against the authorized model. Check
+distinct EPP/worker test servers. For deployment acceptance, enable DEBUG for
+Core's filter hooks (`praxis_filter::pipeline::http_utils=debug`) in the tracing
+filter and export a sampled request. The default INFO level omits these spans.
+Use `filter.name` and `filter.phase` to identify classification, selection,
+admission, screening, routing and EPP within that trace. Check the chosen
+worker against the authorized model. Check
 the disabled path has no classifier calls. The real classifier handoff and
 Authorino policy still need joined verification with #2338 and the serving
 integration.

@@ -115,7 +115,7 @@ method/path predicates, nested/repeated policy selectors, fail-open selectors an
 iterative request routers. Branches after selection retain the mandatory final
 check. This is a deliberately restricted preview contract, not a general control-flow
 analyzer. Custom pipeline builders must call
-`praxis_ai::build_model_selection_pipeline` over the expanded listener entries
+`praxis_ai::build_listener_pipeline` over the expanded listener entries
 and chains to construct the validated pipeline. The same validation runs on reload;
 an invalid candidate retains the previous valid pipeline. This semantic path
 currently requires intelligent_route; other integrations need the same binding contract.

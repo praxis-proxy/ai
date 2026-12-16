@@ -31,7 +31,7 @@ mod semantic;
 ///
 /// # Errors
 /// Returns a configuration error for invalid filter configuration or ordering.
-pub fn build_model_selection_pipeline(
+pub fn build_listener_pipeline(
     entries: &mut [FilterEntry],
     registry: &FilterRegistry,
     chains: &HashMap<&str, &[FilterEntry]>,
@@ -41,9 +41,12 @@ pub fn build_model_selection_pipeline(
     #[cfg(feature = "complexity-policy")]
     validate_complexity_policy_pipeline(entries, chains, listener)?;
     semantic::validate(entries, chains, listener)?;
-    let pipeline =
-        FilterPipeline::build_with_chains(entries, registry, chains, &config.insecure_options, &config.clusters)?;
+    let build = |entries: &mut [FilterEntry]| {
+        FilterPipeline::build_with_chains(entries, registry, chains, &config.insecure_options, &config.clusters)
+    };
+    let pipeline = build(entries)?;
     semantic::validate_policy_phase(&pipeline, listener)?;
+    semantic::validate_guardrail_writers(entries, &pipeline, listener, build)?;
     Ok(pipeline)
 }
 
@@ -261,7 +264,7 @@ fn build_listener_pipelines(
             &config.clusters,
             &listener.name,
         )?;
-        let mut pipeline = build_model_selection_pipeline(&mut entries, &registry, &chains, config, &listener.name)?;
+        let mut pipeline = build_listener_pipeline(&mut entries, &registry, &chains, config, &listener.name)?;
         configure_pipeline(
             &mut pipeline,
             config,
@@ -1047,6 +1050,43 @@ mod tests {
     use praxis_filter::FilterRegistry;
 
     use super::*;
+
+    #[cfg(feature = "llmd-ext-proc")]
+    #[test]
+    fn deferred_guardrails_must_precede_selected_body_writers() {
+        let config = Config::from_yaml(
+            "
+listeners: [{name: inference, address: '127.0.0.1:8080', filter_chains: [main]}]
+filter_chains:
+  - name: main
+    filters:
+      - filter: ext_proc
+        target: http://127.0.0.1:50051
+        defer_request_processing: true
+        processing_mode: {request_body_mode: full_duplex_streamed}
+      - filter: ai_guardrails
+        defer_request_processing: true
+        provider: {type: nemo, endpoint: 'http://127.0.0.1:3001/v1/checks'}
+",
+        )
+        .unwrap();
+        let registry = crate::build_full_registry(&test_client());
+        let mut entries = config.filter_chains[0].filters.clone();
+        let build = |entries: &mut [FilterEntry]| {
+            build_listener_pipeline(entries, &registry, &HashMap::new(), &config, "inference")
+        };
+        let error = build(&mut entries.clone())
+            .err()
+            .expect("writer before deferred screening must fail at startup");
+        assert!(
+            error
+                .to_string()
+                .contains("selected-upstream body writer 'ext_proc' must follow deferred ai_guardrails"),
+            "{error}"
+        );
+        entries.reverse();
+        build(&mut entries).expect("a selected-upstream writer may translate the screened body after the guardrail");
+    }
 
     #[cfg(feature = "llmd-ext-proc")]
     #[test]

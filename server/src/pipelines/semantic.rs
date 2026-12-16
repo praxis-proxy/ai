@@ -12,6 +12,37 @@ use super::{config_bool, config_str, is_picker};
 /// The operation for which model selection commits a public identity.
 const CHAT_PATH: &str = "/v1/chat/completions";
 
+/// Reject writers that could alter the dispatch copy before the screened body is committed.
+pub(super) fn validate_guardrail_writers(
+    entries: &[FilterEntry],
+    pipeline: &praxis_filter::FilterPipeline,
+    listener: &str,
+    build: impl Fn(&mut [FilterEntry]) -> Result<praxis_filter::FilterPipeline, praxis_filter::FilterError>,
+) -> Result<(), praxis_filter::FilterError> {
+    let Some(guard) = entries
+        .iter()
+        .rposition(|entry| entry.filter_type == "ai_guardrails" && config_bool(entry, "defer_request_processing"))
+    else {
+        return Ok(());
+    };
+    // Core exposes per-filter hook participation and pipeline-wide writability.
+    // Probe only earlier participants; read-only route verifiers remain compatible.
+    for (entry, filter) in entries.iter().zip(pipeline.introspection()).take(guard) {
+        if filter.phases.contains(&"selected_upstream_request_body")
+            && build(&mut [entry.clone()])?
+                .body_capabilities()
+                .any_selected_upstream_request_body_writer
+        {
+            return Err(format!(
+                "listener '{listener}': selected-upstream body writer '{}' must follow deferred ai_guardrails",
+                entry.filter_type
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
 /// A streaming Core HTTP policy may complete admission on the first chunk.
 /// Inspect the loaded instance so a policy reload cannot invalidate the check.
 pub(super) fn validate_policy_phase(

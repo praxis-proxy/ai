@@ -155,7 +155,7 @@ pub trait SemanticModelSelector: Send + Sync {
 /// conditions on it (only method/path predicates are supported), and nested or
 /// repeated complexity selectors. This keeps final verification reachable after
 /// pre-read selection. Custom pipeline builders must call
-/// `praxis_ai::build_model_selection_pipeline` when building the pipeline.
+/// `praxis_ai::build_listener_pipeline` when building the pipeline.
 /// See the complexity-policy example and architecture guide.
 ///
 /// Model identities must be strings of 1-256 ASCII bytes without control characters

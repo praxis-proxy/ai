@@ -165,7 +165,7 @@ fn resolve_listener_pipeline(
         .collect();
 
     let mut pipeline =
-        praxis_ai::build_model_selection_pipeline(&mut entries, registry, &chains, config, &listener.name)
+        praxis_ai::build_listener_pipeline(&mut entries, registry, &chains, config, &listener.name)
             .unwrap_or_else(|error| panic!("invalid listener pipeline: {error}"));
     #[cfg(feature = "openai-responses")]
     let request_body_limit = praxis_ai::agentic_request_body_cap(config.body_limits.max_request_bytes, budget_policy);
