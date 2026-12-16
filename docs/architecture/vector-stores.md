@@ -1,10 +1,15 @@
 # OpenAI Vector Stores service design
 
 This proposal covers the twelve store, search, and attached-file operations. One
-`VectorStoreService` serves the HTTP handlers. A SQL catalog owns membership, job claims,
-and publication. An ingestion worker writes parsed text and indexed chunks under one
-generation. The catalog makes both available in a single commit. File batch endpoints
-are outside this design. [API reference](https://developers.openai.com/api/reference/resources/vector_stores/index.md) · [Route registry](../../apis/src/openai/vector_stores/routes/mod.rs#L118)
+`VectorStoreService` serves the HTTP handlers and delegates search to a `Searcher`.
+A SQL catalog owns membership, job claims, and publication. `IngestionWorker`
+writes parsed text and indexed chunks under one generation. The catalog makes
+both available in a single commit. File batch endpoints are outside this design.
+[API reference](https://developers.openai.com/api/reference/resources/vector_stores/index.md) · [Route registry](../../apis/src/openai/vector_stores/routes/mod.rs#L118)
+
+See the [endpoint flows](vector-store-endpoint-flows.md) for requests, responses,
+and catalog changes, and the [component interfaces](vector-store-interfaces.md)
+for the service and its workers.
 
 ## Handler-facing types
 
@@ -225,15 +230,22 @@ aggregation and activity behavior.
 
 ## Ingestion and content
 
+`IngestionWorker` shares `FileService`, `FileParser`, and `Embedder` across jobs.
+It creates one `Chunker` per claim so chunks can span text part boundaries.
+The protocol below shows a deployment that stores parsed content.
+
 ```text
 struct Chunk { ordinal: UInt, text: String }
 struct EmbeddedChunk { chunk: Chunk, vector: EmbeddingVector }
-enum ProcessedPart { ParsedText { ordinal: UInt, part: TextPart }, EmbeddedChunks(List<EmbeddedChunk>) }
 
-trait FileProcessor {
-    process(input: &IngestionInput) -> ProcessingResult<Stream<ProcessedPart, ProcessingError>>
+struct IngestionWorker {
+    catalog: Shared<VectorStoreCatalog>
+    files: Shared<FileService>
+    parser: Shared<FileParser>
+    embedder: Shared<Embedder>
+    content: Shared<ParsedContentStore>
+    index: Shared<VectorIndex>
 }
-struct DefaultFileProcessor { files: Shared<FileService>, parser: Shared<FileParser>, embedder: Shared<Embedder> }
 trait FileParser { parse(source: FileDownload) -> ParseResult<Stream<TextPart, ParseError>> }
 object Chunker {
     new(sizes: ChunkSizes, tokenizer: TokenizerId) -> Chunker
@@ -258,24 +270,33 @@ trait VectorIndex {
 struct IndexedUsage { bytes: UInt64 }
 ```
 
-1. **Claim and process.** The catalog durably reserves a fresh generation and lease.
+1. **Claim a generation.** The catalog durably reserves a fresh generation and lease.
    Reclaiming an expired lease retires its generation in the same transaction. The worker
-   renews while processing. Renewal and the first application of any outcome require
-   the current, unexpired lease. The processor opens `FileService::content` under the claim's
-   owner, parses incrementally, chunks across part boundaries, and embeds bounded batches.
-   Validate one finite vector of the configured dimensions per input, in input order.
-   Check source size against the documented 512 MB limit and count the file's tokens once,
-   before chunk overlap, against the 5,000,000-token limit. [Retrieval limits](https://developers.openai.com/api/docs/guides/retrieval#limits)
-2. **Seal both outputs.** The worker sends each `ParsedText` to `put_part` and each
-   `EmbeddedChunks` batch to `put_chunks` under the claim's generation. It seals both
-   after the processor has flushed the chunker and the stream ends successfully. A
-   repeated write at the same ordinal must match its original payload. Sealed data is
-   immutable. A successful content seal guarantees a durable read of the parser's parts
+   renews the lease throughout ingestion. Renewal and the first application of any
+   outcome require the current, unexpired lease.
+2. **Stream the file.** The worker calls `FileService::content` with the claim's owner
+   and file ID, checks the 512 MB source limit, and passes the download to
+   `FileParser::parse`. It calls `Chunker::new` with the claim's chunk sizes and
+   profile tokenizer. For each `TextPart`, the worker feeds its text to `push` and
+   writes the part to `ParsedContentStore::put_part` with the generation and part
+   ordinal. The worker counts each source token once, before chunk overlap, against
+   the 5,000,000-token limit.
+   [Retrieval limits](https://developers.openai.com/api/docs/guides/retrieval#limits)
+3. **Embed and index as chunks arrive.** As `push` returns chunks, the worker sends
+   bounded batches of their text to `Embedder::embed` with the claim's profile. It checks for
+   one finite vector of the configured dimensions per input, pairs vectors with
+   chunks in input order, and calls `VectorIndex::put_chunks` under the same generation.
+   When the parser stream ends successfully, the worker calls `Chunker::finish` and
+   handles any remaining chunks the same way.
+4. **Seal both outputs.** The worker seals the parsed content and index only after
+   all writes succeed, including the final batch. A repeated write at the same
+   ordinal must match its original payload. Sealed data is immutable. A successful
+   content seal guarantees a durable read of the parser's parts
    in order, with each part appearing once even when indexed chunks overlap. A successful
    index seal guarantees durable chunks that are queryable when the catalog publishes
    the generation. It returns usage for indexed chunk text and embeddings. Repeating a
    seal returns the same result. [Vector store storage](https://developers.openai.com/api/docs/guides/retrieval#pricing)
-3. **Publish once.** After both seals succeed, `finish_ingestion(Publish)` checks the
+5. **Publish once.** After both seals succeed, `finish_ingestion(Publish)` checks the
    current lease, live attachment instance, visible source, and store deadline. One
    transaction records the outcome, publishes the generation, updates counts and usage,
    and advances the search revision. An exact replay of an accepted outcome returns
@@ -284,7 +305,7 @@ struct IndexedUsage { bytes: UInt64 }
    stale claim with no accepted outcome returns `LeaseLost`.
    This also fences an old worker after a detach and reattach of the same file.
    [Files completion precedent](../../store/src/files/catalog.rs#L65)
-4. **Retire and clean up.** Retry retires the attempt and schedules a new claim. Terminal
+6. **Retire and clean up.** Retry retires the attempt and schedules a new claim. Terminal
    failure stores `last_error` and retires the attempt. Cleanup acts only on catalog-issued
    claims for retired generations. It discards both outputs before acknowledging the
    claim. Each backend fences future writes and seals for a discarded generation, even
@@ -303,6 +324,12 @@ sent the HTTP headers, a late read failure terminates the body. The existing def
 test. [Files content trait](../../apis/src/openai/files/service.rs#L199) · [Default implementation](../../apis/src/openai/files/service/default.rs#L129)
 
 ## Search
+
+`VectorStoreService::search` passes the trusted owner, store ID, and normalized
+request to `Searcher::search` and returns its `SearchPage`. The default implementation,
+[`DefaultSearcher`](vector-store-interfaces.md#defaultsearcher), coordinates the
+catalog, embedder, and vector index. Deployments can configure query rewriting and
+reranking independently.
 
 ```text
 enum AttributeFilter {
@@ -324,10 +351,23 @@ struct SearchRequest {
 struct Candidate { generation: GenerationKey, chunk: Chunk, score: Score }
 struct SearchFileInfo { file_id: FileId, filename: String, attributes: Option<Attributes> }
 struct SearchMatch { file: SearchFileInfo, score: Score, content: List<TextPart> }
-trait SearchPolicy {
-    rewrite(queries: &NonEmptyList<String>) -> SearchPolicyResult<NonEmptyList<String>>
+
+trait Searcher {
+    search(owner: &StateOwner, store: &VectorStoreId, request: SearchRequest) -> ServiceResult<SearchPage>
+}
+struct DefaultSearcher {
+    catalog: Shared<VectorStoreCatalog>
+    rewriter: Option<Shared<Rewriter>>
+    embedder: Shared<Embedder>
+    index: Shared<VectorIndex>
+    reranker: Option<Shared<Reranker>>
+}
+trait Rewriter {
+    rewrite(queries: &NonEmptyList<String>) -> RewriteResult<NonEmptyList<String>>
+}
+trait Reranker {
     rerank(queries: &NonEmptyList<String>, ranker: Ranker, candidates: List<Candidate>)
-        -> SearchPolicyResult<List<Candidate>>
+        -> RerankResult<List<Candidate>>
 }
 ```
 
@@ -335,30 +375,46 @@ Decode the wire `query` as one string or an array of strings and normalize it to
 `queries`. This proposal treats an empty array as invalid search input. Decode `filters`
 into the recursive filter and `max_num_results` into `max_results`. Defaults are 10 results,
 `rewrite_query: false`, `ranking_options.ranker: "auto"`, and `ranking_options.score_threshold: 0`.
-Map the three ranker literals `none`, `auto`, and
-`default-2024-11-15` explicitly. Both rewriting and reranking execute when selected.
-A backend that rejects a documented option provides partial search compatibility.
 [Search contract](https://developers.openai.com/api/reference/resources/vector_stores/methods/search.md)
 
-1. `prepare_search` returns the store's profile and an opaque scope bound to the
-   tenant, store, filter, and revision. The catalog and index agree on how to execute
-   that scope. For example, a SQL-backed index can join chunks to live, published
-   attachments and apply the attribute predicate before taking its nearest candidates.
-   The service never needs a set containing every eligible generation.
-2. Optionally rewrite the queries, embed them with the store's profile, and retrieve
-   candidates for each within a bounded candidate budget that can exceed the final
-   result limit. Merge duplicates by `(generation, chunk.ordinal)`, retaining
-   the best score. `none` skips reranking. Apply the threshold to final scores and
-   order results by descending score with a stable tie-breaker. Populate `search_query`
-   with the queries actually used. [Query rewriting and filters](https://developers.openai.com/api/docs/guides/retrieval#query-rewriting)
-3. `finish_search` checks the store deadline and current eligibility of the bounded
-   hit set and returns current filenames and attributes. Changes to membership,
-   publication, or filterable attributes advance the revision. Updating activity does
-   not advance it. On the first revision change, retry once with a fresh scope. If it
-   changes again, `ReturnCurrentlyEligible` returns only hits still published and
-   matching the filter. A busy store can therefore return fewer hits. Apply the final
-   result limit to surviving matches. Record activity only in the successful finish
+| Request option | `DefaultSearcher` behavior |
+| --- | --- |
+| `rewrite_query: false` | Use the original queries. |
+| `rewrite_query: true` | Call `Rewriter`. If none is configured, return `UnsupportedOption` on `rewrite_query`. |
+| `ranker: "none"` | Keep the index scores. |
+| `ranker: "auto"` | Use the configured `Reranker` if available. Otherwise keep the index scores. |
+| `ranker: "default-2024-11-15"` | Call `Reranker` with the named ranker. If unavailable, return `UnsupportedOption` on `ranking_options.ranker`. |
+
+A deployment that rejects a documented option provides partial search compatibility.
+
+1. **Prepare the search.** `DefaultSearcher` calls `VectorStoreCatalog::prepare_search`
+   with the owner, store ID, and filter. The catalog returns the store's embedding
+   profile and an opaque scope bound to the tenant, store, filter, and revision.
+   The catalog and index agree on how to execute that scope. For example, a SQL-backed
+   index can join chunks to live, published attachments and apply the attribute filter
+   before selecting the nearest candidates. The searcher never needs a set containing
+   every eligible generation.
+2. **Retrieve candidates.** If `rewrite_query` is true, use `Rewriter::rewrite` to
+   produce `queries_used`. Otherwise use the original queries. Call `Embedder::embed`
+   with the store's profile and those queries, then `VectorIndex::nearest` for each
+   vector in the prepared scope. The bounded candidate budget can exceed the final
+   result limit. [Query rewriting and filters](https://developers.openai.com/api/docs/guides/retrieval#query-rewriting)
+3. **Rank candidates.** Merge duplicates by `(generation, chunk.ordinal)`, retaining
+   the best score. When reranking is enabled, pass `queries_used`, the selected ranker,
+   and the merged candidates to `Reranker::rerank`. Apply the threshold to final
+   scores and order by descending score with a stable tie-breaker.
+4. **Finalize the search.** `DefaultSearcher` passes the scope and bounded set of
+   hit generations to `VectorStoreCatalog::finish_search`. The catalog checks the
+   store deadline and returns current filenames and attributes for eligible hits.
+   Changes to membership, publication, or filterable attributes advance the revision.
+   Updating activity does not advance it. On the first revision change, `DefaultSearcher`
+   retries once with a fresh scope. If the revision changes again, `ReturnCurrentlyEligible`
+   returns only hits still published and matching the filter. A busy store can therefore
+   return fewer hits. The catalog records activity only in the successful finish
    transaction. An attribute replacement takes effect without re-embedding a file.
+5. **Build the page.** `DefaultSearcher` joins the surviving candidates to current
+   file metadata, applies `max_results`, and returns the matches and `queries_used`
+   in `SearchPage`. The handler maps `queries_used` to `search_query`.
 
 ## Errors
 
@@ -382,10 +438,6 @@ enum CatalogError {
     StoreExpired, ContentNotReady(FileStatus), LimitExceeded(LimitKind)
     Conflict { retry_after: Option<PositiveSeconds> }
     SearchRevisionChanged, LeaseLost, Backend(DependencyError)
-}
-enum ProcessingError {
-    SourceRead(FileServiceError), UnsupportedFormat, InvalidDocument, ProcessingLimitExceeded
-    Parser(ParseError), Chunking(ChunkError), Embedding(EmbeddingError)
 }
 enum IngestionFailureCode { UnsupportedFile, InvalidFile, ServerError }
 struct IngestionFailure { code: IngestionFailureCode, message: SafeClientMessage }
