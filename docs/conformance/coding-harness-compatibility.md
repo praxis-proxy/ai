@@ -42,8 +42,13 @@ Can a developer edit a file through Praxis on a self-hosted model? The November 
 | Complete the task after compaction | Not validated | Not validated | The Qwen3-8B scenario permits skipping the post-compaction file verification. |
 | Resolve built-in WebSearch and deliver a usable final answer | Not validated | Supported with limitations | The managed Tavily scenario checks any observed exchange and tool suppression. Qwen3-8B can omit the call or finish without a usable answer. |
 | Enforce a total-token limit | Not validated | Not validated | Requires a Claude session whose input plus output usage triggers the configured limit. |
-| Authenticate with bearer and x-api-key credentials | Not validated | Not validated | Requires successful Claude requests under each credential form independently. |
-| Handle provider beta headers | Not validated | Not validated | Requires capturing the CLI's anthropic-beta header and the selected provider's response. |
+| Start with the default tools and MCP configuration, then edit | Not validated | Not validated | The GPU scenarios pass `--tools` and `--strict-mcp-config`. The shipped-defaults test's first request matches the pinned inventory, and its edit completes on both routes. |
+| Load a deferred tool through ToolSearch | Not validated | Not validated | In the shipped-defaults test, native forwards the `tool_reference` result unchanged. On Chat, the CLI stops using tool search after the first response and declares every deferred tool in full, so the call still completes. |
+| Authenticate with an API key (`x-api-key`) | Supported | Supported | Every GPU scenario sends `ANTHROPIC_API_KEY` with the gateway's Basic credential in `ANTHROPIC_CUSTOM_HEADERS`. Praxis strips both and injects the backend token. |
+| Authenticate with a bearer token (`ANTHROPIC_AUTH_TOKEN`) | Not supported | Not supported | The CLI's `Authorization: Bearer` replaces the Basic gateway credential, so `basic_auth` returns 401 before the backend. By default the CLI retries ten times before failing. |
+| Handle provider beta headers | Not validated | Not validated | The CLI sends the eight `anthropic-beta` values in the pin manifest. In the shipped-defaults test both routes forward them unchanged; Chat removes only `anthropic-version`. vLLM's response to them is unrecorded. |
+
+**Shipped-defaults test.** The fixture-pinned Claude Code 2.1.337, distinct from the 2.1.278 GPU run card above, runs without `--tools`, `--strict-mcp-config` or `--mcp-config` through both examples against a scripted backend. The `test-integration` job runs [`claude_code_defaults.rs`](../../tests/integration/tests/suite/claude_code_defaults.rs) on every change. It qualifies the client and gateway contract, not a model.
 
 ## Faults, accounting and deployment
 
@@ -84,11 +89,12 @@ These outcomes are **Not validated** for either client, except where the Codex t
 
 ## Read the evidence for your build
 
-The [upstream run][run] publishes qualification.json. Inspect the individual cases under suites.codex_acceptance and suites.claude_acceptance. Case capabilities and provenance identify the executable version, model, parsers, image and gateway filters for each Codex and Claude Code scenario. Runs that predate Claude Code case capabilities record step outcomes only; use the [manifest at the tested commit][claude-pin] for those. For a Praxis release, use its attached support-report.md and support-report.json and check the live-validation commit. The [qualification guide](../developing/vllm-qualification.md) explains ancestor evidence; the [GPU inventory](../developing/gpu-nightly-suite.md) covers OpenCode, pi and SDK lanes.
+The [upstream run][run] publishes qualification.json. Inspect the individual cases under suites.codex_acceptance and suites.claude_acceptance. Case capabilities and provenance identify the executable version, model, parsers, image and gateway filters for each Codex and Claude Code scenario. Runs that predate case capabilities, or that recorded a harness case without its ordered gateway filter list, cannot show a verified row; use the [Codex][codex-pin] and [Claude Code][claude-pin] pins at the tested commit for those. For a Praxis release, use its attached support-report.md and support-report.json and check the live-validation commit. The [qualification guide](../developing/vllm-qualification.md) explains ancestor evidence; the [GPU inventory](../developing/gpu-nightly-suite.md) covers OpenCode, pi and SDK lanes.
 
 [run]: https://github.com/praxis-proxy/ai/actions/runs/45546536176
 [build]: https://github.com/praxis-proxy/ai/tree/55e32bae0ed0f6e4b7e1a8cf38a8ad033be9ac19
 [claude-pin]: https://github.com/praxis-proxy/ai/blob/55e32bae0ed0f6e4b7e1a8cf38a8ad033be9ac19/tests/integration/fixtures/claude-code-cli/pin.toml
+[codex-pin]: https://github.com/praxis-proxy/ai/blob/55e32bae0ed0f6e4b7e1a8cf38a8ad033be9ac19/tests/integration/fixtures/codex-cli/pin.toml
 [codex-native]: https://github.com/praxis-proxy/ai/blob/55e32bae0ed0f6e4b7e1a8cf38a8ad033be9ac19/examples/configs/openai/responses/client-tool-compat.yaml
 [codex-native-current]: https://github.com/praxis-proxy/ai/blob/main/examples/configs/openai/responses/client-tool-compat.yaml
 [codex-chat]: https://github.com/praxis-proxy/ai/blob/55e32bae0ed0f6e4b7e1a8cf38a8ad033be9ac19/examples/configs/openai/responses/client-tool-compat-chat-completions.yaml

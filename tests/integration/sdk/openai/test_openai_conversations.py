@@ -544,9 +544,12 @@ def _chunked_response_store_filters(db_path: str, port: int) -> tuple[dict, dict
     return conversations, response_store
 
 
-def _write_chunked_response_config(port: int, backend_port: int, db_path: str) -> str:
+def _write_chunked_response_config(
+    port: int, backend_port: int, db_path: str, *, work_stealing: bool = True
+) -> str:
     conversations_filter, response_store_filter = _chunked_response_store_filters(db_path, port)
     config = {
+        "runtime": {"work_stealing": work_stealing},
         "listeners": [
             {
                 "name": "responses-test",
@@ -1192,7 +1195,7 @@ def decimal_created_at_store(request):
 
 
 @pytest.fixture
-def chunked_response_store():
+def chunked_response_store(request):
     """Start a composed response-store/Conversations proxy and chunked backend."""
     backend = http.server.ThreadingHTTPServer(
         ("127.0.0.1", 0), _ChunkedResponsesBackend
@@ -1205,7 +1208,8 @@ def chunked_response_store():
         proxy_port, readiness_port = reserved_ports.ports
         db_path = os.path.join(db_dir, "responses.db")
         config_path = _write_chunked_response_config(
-            proxy_port, backend.server_port, db_path
+            proxy_port, backend.server_port, db_path,
+            work_stealing=getattr(request, "param", True),
         )
         binary = _find_binary()
         reserved_ports.release()
@@ -1537,9 +1541,11 @@ class TestOpenAIConversations:
                 proc.kill()
                 proc.wait()
 
+    @pytest.mark.parametrize("chunked_response_store", [True, False], indirect=True)
     def test_chunked_response_is_retrievable_with_composed_filters(
         self, chunked_response_client
     ):
+        """The response hook must finish the write on either runtime before returning."""
         response = chunked_response_client.responses.create(
             model="gpt-4.1",
             input="Hello",
@@ -1549,6 +1555,7 @@ class TestOpenAIConversations:
         retrieved = chunked_response_client.responses.retrieve(response.id)
         assert retrieved.id == response.id
         assert retrieved.status == "completed"
+        assert retrieved.output_text == "chunked"
 
     def test_decimal_created_at_persists_and_retrieves_through_sdk(
         self, decimal_created_at_store

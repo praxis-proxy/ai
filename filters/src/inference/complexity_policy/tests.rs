@@ -10,6 +10,8 @@
     reason = "test assertions and controlled fixtures"
 )]
 
+use std::time::Duration;
+
 use bytes::Bytes;
 use http::Method;
 use praxis_filter::{FilterAction, SelectedUpstreamBodyOutcome};
@@ -40,8 +42,11 @@ fn capture_log_output(run: impl FnOnce()) -> String {
             event.record(&mut Fields(&mut self.0.lock().unwrap()));
         }
     }
+    // Keep callsite interest local even when another test registers a dispatcher.
+    let interest_guard = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     let output = Arc::new(std::sync::Mutex::new(String::new()));
     tracing::subscriber::with_default(tracing_subscriber::registry().with(Capture(Arc::clone(&output))), run);
+    drop(interest_guard);
     std::mem::take(&mut *output.lock().unwrap())
 }
 
@@ -54,12 +59,12 @@ fn complexity_policy_metrics_and_logs_have_bounded_labels_and_no_prompt() {
     let (_file, config) = fixture();
     let mut policy = policy(&config);
     policy.config.on_failure.insert(
-        DegradeReason::UnknownLabel,
+        FailurePolicyReason::InvalidEvidence,
         FailureAction::Fallback {
             model: "small-model".into(),
         },
     );
-    let evidence = evidence(&policy, &[("private-unknown-label", 0.9)]);
+    let evidence = evidence(&policy, &[("private-unknown-label", 0.9), ("SIMPLE", 0.1)]);
     let request = make_request(Method::POST, "/v1/chat/completions");
     let mut ctx = make_filter_context(&request);
     ctx.extensions.insert(evidence);
@@ -86,10 +91,10 @@ fn complexity_policy_metrics_and_logs_have_bounded_labels_and_no_prompt() {
         key.key().labels().map(|label| (label.key(), label.value())).collect();
     for (key, value) in [
         ("chosen_model", "small-model"),
-        ("complexity_label", "unknown"),
+        ("complexity_label", "none"),
         ("policy_revision", "example-policy-1"),
         ("outcome", "degraded"),
-        ("degrade_reason", "unknown_label"),
+        ("degrade_reason", "invalid_evidence"),
     ] {
         assert_eq!(labels.get(key), Some(&value));
         assert!(output.contains(&format!("{key}=\"{value}\"")), "{output}");
@@ -125,16 +130,17 @@ fn policy(config: &serde_yaml::Value) -> ComplexityPolicy {
 }
 
 fn evidence(policy: &ComplexityPolicy, labels: &[(&str, f32)]) -> ComplexityEvidence {
-    ComplexityEvidence::Ranked {
-        revision: policy.config.classifier.clone(),
-        ranked: labels
+    RankedEvidence::new(
+        policy.config.classifier.clone(),
+        labels
             .iter()
             .map(|(label, score)| RankedComplexity {
                 label: (*label).into(),
                 score: *score,
             })
             .collect(),
-    }
+    )
+    .map_or_else(ComplexityEvidence::InvalidEvidence, ComplexityEvidence::Classified)
 }
 
 #[test]
@@ -142,7 +148,10 @@ fn complexity_policy_mapping_margin_and_unmapped_are_deterministic() {
     let (_file, config) = fixture();
     let policy = policy(&config);
     for (labels, expected) in [
-        (vec![("SIMPLE", 0.8)], Ok(("small-model", Complexity::Simple))),
+        (
+            vec![("SIMPLE", 0.8), ("REASONING", 0.5)],
+            Ok(("small-model", Complexity::Simple)),
+        ),
         (
             vec![("REASONING", 0.75), ("SIMPLE", 0.5)],
             Ok(("reasoning-model", Complexity::Reasoning)),
@@ -151,15 +160,14 @@ fn complexity_policy_mapping_margin_and_unmapped_are_deterministic() {
             vec![("REASONING", 0.74), ("SIMPLE", 0.5)],
             Err(DegradeReason::LowMargin),
         ),
-        (vec![("REASONING", 0.9)], Err(DegradeReason::MissingMargin)),
+        (vec![("REASONING", 0.9)], Err(DegradeReason::InvalidEvidence)),
         (
             vec![("MEDIUM", 0.9), ("SIMPLE", 0.1)],
             Err(DegradeReason::UnmappedLabel),
         ),
-        (vec![("COMPLEX", 0.9)], Err(DegradeReason::UnmappedLabel)),
         (
             vec![("NEW_LABEL", 0.9), ("SIMPLE", 0.1)],
-            Err(DegradeReason::UnknownLabel),
+            Err(DegradeReason::InvalidEvidence),
         ),
     ] {
         assert_eq!(policy.evaluate(Some(&evidence(&policy, &labels))), expected);
@@ -167,31 +175,50 @@ fn complexity_policy_mapping_margin_and_unmapped_are_deterministic() {
 }
 
 #[test]
-fn complexity_policy_rejects_bad_rankings_and_unqualified_scores() {
+fn complexity_policy_rejects_bad_rankings() {
     let (_file, config) = fixture();
     let policy = policy(&config);
     for labels in [
         vec![],
-        vec![("SIMPLE", f32::NAN)],
-        vec![("SIMPLE", f32::INFINITY)],
+        vec![("SIMPLE", f32::NAN), ("REASONING", 0.1)],
+        vec![("SIMPLE", f32::INFINITY), ("REASONING", 0.1)],
         vec![("SIMPLE", 0.1), ("REASONING", 0.9)],
         vec![("SIMPLE", 0.9), ("SIMPLE", 0.1)],
+        vec![("SIMPLE", 0.9), ("UNKNOWN", 0.1)],
+        vec![
+            ("SIMPLE", 4.0),
+            ("MEDIUM", 3.0),
+            ("COMPLEX", 2.0),
+            ("REASONING", 1.0),
+            ("SIMPLE", 0.0),
+        ],
     ] {
-        assert_eq!(
-            policy.evaluate(Some(&evidence(&policy, &labels))),
-            Err(DegradeReason::InvalidEvidence)
-        );
+        assert!(matches!(
+            evidence(&policy, &labels),
+            ComplexityEvidence::InvalidEvidence(EvidenceDefect::MalformedRanking)
+        ));
     }
-    let mut changed = evidence(&policy, &[("SIMPLE", 0.9)]);
-    if let ComplexityEvidence::Ranked { revision, .. } = &mut changed {
-        revision.tokenizer_revision = "new".into();
+    assert!(matches!(
+        evidence(&policy, &[("SIMPLE", 0.9)]),
+        ComplexityEvidence::InvalidEvidence(EvidenceDefect::MissingRunnerUp)
+    ));
+}
+
+#[test]
+fn complexity_policy_rejects_unqualified_score_revisions() {
+    let (_file, config) = fixture();
+    let policy = policy(&config);
+    let mut changed = evidence(&policy, &[("SIMPLE", 0.9), ("COMPLEX", 0.1)]);
+    if let ComplexityEvidence::Classified(classified) = &mut changed {
+        classified.revision.tokenizer_revision = "new".into();
     }
-    assert_eq!(policy.evaluate(Some(&changed)), Err(DegradeReason::RevisionMismatch));
-    assert_eq!(policy.evaluate(None), Err(DegradeReason::MissingEvidence));
-    assert_eq!(
-        policy.evaluate(Some(&ComplexityEvidence::Unavailable(DegradeReason::RemoteDeadline))),
-        Err(DegradeReason::RemoteDeadline)
-    );
+    assert_eq!(policy.evaluate(Some(&changed)), Err(DegradeReason::InvalidEvidence));
+    assert_eq!(policy.evaluate(None), Err(DegradeReason::InvalidEvidence));
+    if let ComplexityEvidence::Classified(classified) = &mut changed {
+        classified.revision.tokenizer_revision = policy.config.classifier.tokenizer_revision.clone();
+        classified.revision.score_semantics = "unqualified-score-kind".into();
+    }
+    assert_eq!(policy.evaluate(Some(&changed)), Err(DegradeReason::InvalidEvidence));
 }
 
 #[test]
@@ -214,10 +241,10 @@ fn complexity_policy_config_rejects_unpublished_forbidden_and_optional_maps() {
     changed["mode"] = "respect_client".into();
     assert!(ModelSelectionFilter::from_config(&changed).is_err());
     let mut changed = config.clone();
-    changed["complexity_policy"]["on_failure"]["remote_overload"] =
+    changed["complexity_policy"]["on_failure"]["overload"] =
         serde_yaml::from_str("{action: fallback, model: small-model}").unwrap();
     assert!(ModelSelectionFilter::from_config(&changed).is_err());
-    for value in ["-.inf", ".nan", "-0.1"] {
+    for value in ["null", "-.inf", ".nan", "-0.1"] {
         let mut changed = config.clone();
         changed["complexity_policy"]["mappings"]["REASONING"]["min_margin"] = serde_yaml::from_str(value).unwrap();
         assert!(ModelSelectionFilter::from_config(&changed).is_err());
@@ -285,30 +312,82 @@ async fn complexity_policy_selection_is_request_local_and_observable() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verify every embedded classifier failure and its bounded cause"
+)]
 async fn complexity_policy_preserves_distinct_failures_and_explicit_fallback() {
     let (_file, config) = fixture();
     let policy = policy(&config);
-    for reason in [
-        DegradeReason::LocalDeadline,
-        DegradeReason::RemoteDeadline,
-        DegradeReason::LocalOverload,
-        DegradeReason::RemoteOverload,
-        DegradeReason::Abstained,
-        DegradeReason::TransportUnavailable,
+    for (failure, cause, reason) in [
+        (
+            ClassificationFailure::Timeout,
+            ClassificationCause::LocalDeadline,
+            DegradeReason::Timeout,
+        ),
+        (
+            ClassificationFailure::Overload,
+            ClassificationCause::LocalAdmission,
+            DegradeReason::Overload,
+        ),
+        (
+            ClassificationFailure::Unavailable,
+            ClassificationCause::Runtime,
+            DegradeReason::Unavailable,
+        ),
     ] {
         let request = make_request(Method::POST, "/v1/chat/completions");
         let mut ctx = make_filter_context(&request);
-        ctx.extensions.insert(ComplexityEvidence::Unavailable(reason));
+        ctx.extensions.insert(ComplexityEvidence::Failed { failure, cause });
         let rejection = policy.select_model(&mut ctx, &Map::new()).await.unwrap_err();
-        assert_eq!(rejection.status, if reason.is_overload() { 429 } else { 503 });
+        assert_eq!(rejection.status, 503);
         assert_eq!(
             ctx.filter_metadata.get("complexity_policy.degrade_reason").unwrap(),
             reason.as_str()
         );
+        assert_eq!(
+            ctx.filter_metadata.get("complexity_policy.classifier_cause"),
+            Some(cause.as_str())
+        );
         assert!(ctx.extensions.get::<PolicyRouteBinding>().is_none());
     }
-    assert_eq!(policy.degrade(DegradeReason::UnmappedLabel).unwrap(), "small-model");
-    assert!(policy.degrade(DegradeReason::UnknownLabel).is_err());
+    assert_eq!(
+        policy.degrade(DegradeReason::UnmappedLabel, true).unwrap(),
+        "small-model"
+    );
+    assert!(policy.degrade(DegradeReason::InvalidEvidence, true).is_err());
+}
+
+#[test]
+fn complexity_policy_observes_caller_expiry_alongside_classifier_timeout() {
+    let (_file, config) = fixture();
+    let policy = policy(&config);
+    let request = make_request(Method::POST, "/v1/chat/completions");
+    let now = Instant::now();
+    for (deadline, expired) in [(now, true), (now + Duration::from_secs(60), false)] {
+        let mut ctx = make_filter_context(&request);
+        ctx.extensions.insert(ClassificationRequestBudget::Deadline(deadline));
+        ctx.extensions.insert(ComplexityEvidence::Failed {
+            failure: ClassificationFailure::Timeout,
+            cause: ClassificationCause::LocalDeadline,
+        });
+
+        let output = capture_log_output(|| {
+            let rejection = futures::executor::block_on(policy.select_model(&mut ctx, &Map::new())).unwrap_err();
+            assert_eq!(rejection.status, 503);
+        });
+        let metadata = &ctx.filter_metadata;
+        assert_eq!(metadata.get("complexity_policy.degrade_reason"), Some("timeout"));
+        assert_eq!(
+            metadata.get("complexity_policy.classifier_cause"),
+            Some("local_deadline")
+        );
+        let observed_expiry = metadata.get("complexity_policy.caller_deadline_expired");
+        assert_eq!(observed_expiry, expired.then_some("true"));
+        assert!(output.contains("classifier_cause=\"local_deadline\""), "{output}");
+        let expected = format!("caller_deadline_expired={expired}");
+        assert!(output.contains(&expected), "{output}");
+    }
 }
 
 #[tokio::test]
@@ -321,12 +400,13 @@ async fn complexity_policy_requires_verified_pool_route_before_forwarding() {
     let policy = policy(&config);
     let filter = ModelSelectionFilter::from_config(&config).unwrap();
     let mut request = make_request(Method::POST, "/v1/chat/completions");
-    // Real adapters materialize the pre-read stamp before the request phase.
+    // Selection integration materializes the pre-read stamp before the request phase.
     request
         .headers
         .insert("x-gateway-model-name", "small-model".parse().unwrap());
     let mut ctx = make_filter_context(&request);
-    ctx.extensions.insert(evidence(&policy, &[("SIMPLE", 0.9)]));
+    ctx.extensions
+        .insert(evidence(&policy, &[("SIMPLE", 0.9), ("COMPLEX", 0.1)]));
     let mut body = Some(Bytes::from_static(b"{\"model\":\"spoof\",\"messages\":[]}"));
     assert!(matches!(
         filter.on_request_body(&mut ctx, &mut body, true).await.unwrap(),
@@ -389,7 +469,7 @@ fn complexity_policy_targets_reuse_the_merged_model_identity_contract() {
         policy.config.mappings.remove(&Complexity::Simple);
         policy.config.on_failure.clear();
         policy.config.on_failure.insert(
-            DegradeReason::LowMargin,
+            FailurePolicyReason::LowMargin,
             FailureAction::Fallback { model: model.into() },
         );
         let error = policy.config.validate(&catalog).unwrap_err();
@@ -412,7 +492,7 @@ fn complexity_policy_accepts_raw_scores_and_rejects_unknown_runners_up() {
         );
     }
     let unknown = evidence(&policy, &[("REASONING", 0.9), ("private-new-label", 0.1)]);
-    assert_eq!(policy.evaluate(Some(&unknown)), Err(DegradeReason::UnknownLabel));
+    assert_eq!(policy.evaluate(Some(&unknown)), Err(DegradeReason::InvalidEvidence));
     let tied = evidence(&policy, &[("REASONING", 1.0), ("SIMPLE", 1.0)]);
     assert_eq!(policy.evaluate(Some(&tied)), Err(DegradeReason::LowMargin));
 }
@@ -426,11 +506,11 @@ fn complexity_policy_maps_all_four_labels_when_explicitly_configured() {
             label,
             config::Mapping {
                 model: "small-model".into(),
-                min_margin: None,
+                min_margin: 0.0,
             },
         );
         assert_eq!(
-            policy.evaluate(Some(&evidence(&policy, &[(label.as_str(), 1.0)]))),
+            policy.evaluate(Some(&evidence(&policy, &[(label.as_str(), 1.0), ("SIMPLE", 0.0)]))),
             Ok(("small-model", label))
         );
     }
@@ -463,7 +543,7 @@ fn complexity_policy_evaluation_benchmark() {
         &[("REASONING", 1.0), ("COMPLEX", 0.6), ("MEDIUM", 0.3), ("SIMPLE", 0.1)],
     );
     let iterations = 1_000_000_u32;
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     for _ in 0..iterations {
         assert!(
             std::hint::black_box(&policy)
@@ -508,22 +588,14 @@ fn complexity_policy_rejects_control_characters_in_promoted_identities() {
         changed["complexity_policy"]["revision"] = revision.into();
         assert!(ModelSelectionFilter::from_config(&changed).is_ok());
     }
-    for revision in [
-        "a\tb",
-        "a\nb",
-        "a\0b",
-        "a\u{7f}b",
-        "a\u{85}b",
-        "",
-        "  ",
-        &"r".repeat(257),
-    ] {
+    for revision in ["a\tb", "a\nb", "a\0b", "a\u{7f}b", "a\u{85}b", "  ", &"r".repeat(257)] {
         let mut changed = config.clone();
         changed["complexity_policy"]["revision"] = revision.into();
         assert!(ModelSelectionFilter::from_config(&changed).is_err(), "{revision:?}");
     }
     for field in [
         "classifier_id",
+        "score_semantics",
         "model_revision",
         "tokenizer_revision",
         "taxonomy_revision",
@@ -541,20 +613,10 @@ fn complexity_policy_zero_margin_still_requires_two_scores() {
     let top_only = evidence(&policy, &[("REASONING", 0.75)]);
     let tied = evidence(&policy, &[("REASONING", 0.75), ("SIMPLE", 0.75)]);
     let mapping = policy.config.mappings.get_mut(&Complexity::Reasoning).unwrap();
-    mapping.min_margin = Some(0.0);
-    assert_eq!(policy.evaluate(Some(&top_only)), Err(DegradeReason::MissingMargin));
+    mapping.min_margin = 0.0;
+    assert_eq!(policy.evaluate(Some(&top_only)), Err(DegradeReason::InvalidEvidence));
     assert_eq!(
         policy.evaluate(Some(&tied)),
-        Ok(("reasoning-model", Complexity::Reasoning))
-    );
-    policy
-        .config
-        .mappings
-        .get_mut(&Complexity::Reasoning)
-        .unwrap()
-        .min_margin = None;
-    assert_eq!(
-        policy.evaluate(Some(&top_only)),
         Ok(("reasoning-model", Complexity::Reasoning))
     );
 }
@@ -574,13 +636,36 @@ fn complexity_policy_reject_status_is_validated_during_deserialization() {
     }
 }
 
+#[test]
+fn complexity_policy_enforces_failure_statuses_and_timeout_configuration() {
+    let (_file, config) = fixture();
+    for (reason, action, accepted) in [
+        ("overload", "{action: reject, status: 429}", false),
+        ("abstain", "{action: reject, status: 429}", false),
+        ("low_margin", "{action: reject, status: 429}", false),
+        ("timeout", "{action: fallback, model: small-model}", false),
+        ("abstain", "{action: reject, status: 503}", true),
+        ("low_margin", "{action: reject, status: 503}", true),
+        ("unavailable", "{action: reject, status: 429}", true),
+    ] {
+        let mut changed = config.clone();
+        changed["complexity_policy"]["on_failure"][reason] = serde_yaml::from_str(action).unwrap();
+        assert_eq!(
+            ModelSelectionFilter::from_config(&changed).is_ok(),
+            accepted,
+            "{reason}: {action}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn complexity_policy_duplicate_selection_has_actionable_error() {
     let (_file, config) = fixture();
     let policy = policy(&config);
     let request = make_request(Method::POST, "/v1/chat/completions");
     let mut ctx = make_filter_context(&request);
-    ctx.extensions.insert(evidence(&policy, &[("SIMPLE", 0.9)]));
+    ctx.extensions
+        .insert(evidence(&policy, &[("SIMPLE", 0.9), ("COMPLEX", 0.1)]));
     assert_eq!(policy.select_model(&mut ctx, &Map::new()).await.unwrap(), "small-model");
     let rejection = policy.select_model(&mut ctx, &Map::new()).await.unwrap_err();
     assert_eq!(rejection.status, 503);

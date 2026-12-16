@@ -3912,7 +3912,7 @@ async fn streaming_terminal_appends_once_without_buffering_sse() {
     assert!(matches!(ctx.response_body_mode, BodyMode::Stream));
 
     let mut terminal = Some(Bytes::from_static(b"event: response.completed\ndata: {}\n\n"));
-    let action = filter.on_response_body(&mut ctx, &mut terminal, false).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut terminal, false).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
     assert_eq!(
         terminal.as_deref(),
@@ -3920,7 +3920,7 @@ async fn streaming_terminal_appends_once_without_buffering_sse() {
     );
 
     let mut eos: Option<Bytes> = None;
-    let action = filter.on_response_body(&mut ctx, &mut eos, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut eos, true).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
 
     let list_req = make_request(Method::GET, &format!("/v1/conversations/{conv_id}/items?order=asc"));
@@ -3937,7 +3937,7 @@ async fn streaming_terminal_appends_once_without_buffering_sse() {
     assert_eq!(items[1]["content"][0]["text"], "streamed answer");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn local_stream_completion_appends_before_eos() {
     let (filter, store) = harness();
     let conv_id = create_test_conversation(filter.as_ref(), &store, serde_json::json!({})).await;
@@ -3965,7 +3965,7 @@ async fn local_stream_completion_appends_before_eos() {
     drop(filter.on_response(&mut ctx).await.unwrap());
 
     let mut delta = Some(Bytes::from_static(b"event: response.output_text.delta\ndata: {}\n\n"));
-    drop(filter.on_response_body(&mut ctx, &mut delta, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut delta, false).await.unwrap());
     let list_req = make_request(Method::GET, &format!("/v1/conversations/{conv_id}/items?order=asc"));
     let mut list_ctx = conv_ctx(&store, &list_req);
     let action = filter.on_request(&mut list_ctx).await.unwrap();
@@ -3975,10 +3975,10 @@ async fn local_stream_completion_appends_before_eos() {
     assert!(rejection_body(&rejection)["data"].as_array().unwrap().is_empty());
 
     let mut terminal = Some(Bytes::from_static(b"event: response.completed\ndata: {}\n\n"));
-    drop(filter.on_response_body(&mut ctx, &mut terminal, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut terminal, false).await.unwrap());
 
     let mut eos: Option<Bytes> = None;
-    drop(filter.on_response_body(&mut ctx, &mut eos, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut eos, true).await.unwrap());
 
     let mut list_ctx = conv_ctx(&store, &list_req);
     let action = filter.on_request(&mut list_ctx).await.unwrap();
@@ -4018,9 +4018,9 @@ async fn stream_without_completed_terminal_does_not_append_conversation_items() 
         drop(filter.on_response(&mut ctx).await.unwrap());
         let mut body =
             (status == "incomplete").then(|| Bytes::from_static(b"event: response.incomplete\ndata: {}\n\n"));
-        drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
         let mut eos: Option<Bytes> = None;
-        drop(filter.on_response_body(&mut ctx, &mut eos, true).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut eos, true).await.unwrap());
 
         let list_req = make_request(Method::GET, &format!("/v1/conversations/{conv_id}/items?order=asc"));
         let mut list_ctx = conv_ctx(&store, &list_req);
@@ -4134,7 +4134,7 @@ async fn on_response_body_continues_when_not_armed() {
     drop(filter.on_response(&mut ctx).await.unwrap());
 
     let mut body = Some(Bytes::from_static(b"{}"));
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
 }
 
@@ -4154,7 +4154,7 @@ async fn on_response_body_continues_when_not_end_of_stream() {
     drop(filter.on_response(&mut ctx).await.unwrap());
 
     let mut body = Some(Bytes::from_static(b"partial"));
-    let action = filter.on_response_body(&mut ctx, &mut body, false).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, false).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
 }
 
@@ -4178,7 +4178,7 @@ async fn on_response_body_skips_non_completed_status() {
         "output": [{"type": "message", "role": "assistant", "content": "oops"}]
     });
     let mut body = Some(Bytes::from(serde_json::to_vec(&response_json).unwrap()));
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
 }
 
@@ -4203,7 +4203,7 @@ async fn on_response_body_surfaces_invalid_json() {
     // conversation history (#950), so it propagates like any other append-back
     // failure and the pipeline's failure mode decides what the client sees.
     let mut body = Some(Bytes::from_static(b"{not-json"));
-    let result = filter.on_response_body(&mut ctx, &mut body, true);
+    let result = filter.on_response_body(&mut ctx, &mut body, true).await;
 
     assert!(
         result.is_err(),
@@ -4252,6 +4252,7 @@ async fn on_response_body_skips_nothing_to_persist_without_resolving_store() {
         let mut body = Some(Bytes::from(serde_json::to_vec(&response_json).unwrap()));
         let action = filter
             .on_response_body(&mut ctx, &mut body, true)
+            .await
             .unwrap_or_else(|e| panic!("{label} must not reach the append path: {e}"));
         assert!(matches!(action, FilterAction::Continue), "{label} should continue");
     }
@@ -4280,7 +4281,7 @@ async fn budgeted_append_rejects_before_item_copy_when_headroom_is_exhausted() {
     let response_bytes =
         br#"{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"hello"}]}]}"#;
     let mut body = Some(Bytes::from_static(response_bytes));
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, FilterAction::Reject(rejection) if rejection.status == 413));
     assert_eq!(
         body.as_deref(),
@@ -4311,7 +4312,7 @@ async fn budgeted_incomplete_response_skips_append_reservation() {
     drop(filter.on_response(&mut ctx).await.unwrap());
 
     let mut body = Some(Bytes::from_static(br#"{"status":"incomplete","output":[]}"#));
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "incomplete response needs no append"
@@ -4348,7 +4349,7 @@ async fn on_response_body_skips_empty_items() {
         "output": []
     });
     let mut body = Some(Bytes::from(serde_json::to_vec(&response_json).unwrap()));
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
 }
 
@@ -4368,7 +4369,7 @@ async fn on_response_body_skips_empty_body() {
     drop(filter.on_response(&mut ctx).await.unwrap());
 
     let mut body: Option<Bytes> = None;
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
 }
 
@@ -4409,7 +4410,7 @@ async fn on_response_body_appends_completed_response() {
         "output": [{"type": "message", "role": "assistant", "content": "hi from model"}]
     });
     let mut body = Some(Bytes::from(serde_json::to_vec(&response_json).unwrap()));
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
     assert!(
         ctx.extensions
@@ -4476,7 +4477,7 @@ async fn append_back_cannot_write_another_owners_conversation() {
         br#"{"status":"completed","output":[{"type":"message","role":"assistant","content":"not yours"}]}"#,
     ));
 
-    let result = filter.on_response_body(&mut ctx, &mut body, true);
+    let result = filter.on_response_body(&mut ctx, &mut body, true).await;
     assert!(result.is_err(), "foreign append-back must fail closed");
 
     let req = make_request(
@@ -4530,7 +4531,7 @@ async fn on_response_body_surfaces_item_insert_failure() {
         "output": [{"type": "message", "role": "assistant", "content": "hi from model"}]
     });
     let mut body = Some(Bytes::from(serde_json::to_vec(&response_json).unwrap()));
-    let result = filter.on_response_body(&mut ctx, &mut body, true);
+    let result = filter.on_response_body(&mut ctx, &mut body, true).await;
 
     assert!(
         result.is_err(),
@@ -4566,13 +4567,13 @@ async fn streaming_terminal_propagates_append_failure_before_release() {
 
     let mut terminal = Some(Bytes::from_static(b"event: response.completed\ndata: {}\n\n"));
     assert!(
-        filter.on_response_body(&mut ctx, &mut terminal, false).is_err(),
+        filter.on_response_body(&mut ctx, &mut terminal, false).await.is_err(),
         "a failed item transaction must withhold the completed stream frame"
     );
     let mut eos: Option<Bytes> = None;
     assert!(
         matches!(
-            filter.on_response_body(&mut ctx, &mut eos, true),
+            filter.on_response_body(&mut ctx, &mut eos, true).await,
             Ok(FilterAction::Continue)
         ),
         "a failure-mode-open terminal must not retry an ambiguous item commit at EOS"
@@ -4612,7 +4613,7 @@ async fn on_response_body_surfaces_transaction_failure() {
         "output": [{"type": "message", "role": "assistant", "content": "hi from model"}]
     });
     let mut body = Some(Bytes::from(serde_json::to_vec(&response_json).unwrap()));
-    let result = filter.on_response_body(&mut ctx, &mut body, true);
+    let result = filter.on_response_body(&mut ctx, &mut body, true).await;
     assert!(result.is_err(), "transactional item/cache failure must propagate");
 }
 

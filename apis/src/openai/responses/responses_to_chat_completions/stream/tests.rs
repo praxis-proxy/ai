@@ -187,6 +187,83 @@ fn text_path_emits_canonical_sequence() {
 }
 
 #[test]
+fn streaming_translation_follows_six_case_usage_contract() {
+    let cases = [
+        ("absent usage", None, 0, 0, 0),
+        ("input only", Some(json!({"prompt_tokens": 10})), 10, 0, 10),
+        ("output only", Some(json!({"completion_tokens": 8})), 0, 8, 8),
+        (
+            "components without total",
+            Some(json!({"prompt_tokens": 10, "completion_tokens": 8})),
+            10,
+            8,
+            18,
+        ),
+        (
+            "explicit conflicting total",
+            Some(json!({"prompt_tokens": 10, "completion_tokens": 8, "total_tokens": 99})),
+            10,
+            8,
+            99,
+        ),
+        (
+            "cache and reasoning breakdowns",
+            Some(json!({
+                "prompt_tokens": 100,
+                "completion_tokens": 20,
+                "prompt_tokens_details": {"cached_tokens": 70, "cache_write_tokens": 10},
+                "completion_tokens_details": {"reasoning_tokens": 6}
+            })),
+            100,
+            20,
+            120,
+        ),
+    ];
+
+    for (label, usage, input, output, total) in cases {
+        let content_chunk = json!({
+            "id": "chatcmpl_usage_matrix",
+            "object": "chat.completion.chunk",
+            "model": "gpt-4.1-mini",
+            "choices": [{"index": 0, "delta": {"content": "ok"}}]
+        })
+        .to_string();
+        let finish_chunk = json!({
+            "id": "chatcmpl_usage_matrix",
+            "object": "chat.completion.chunk",
+            "model": "gpt-4.1-mini",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]
+        })
+        .to_string();
+        let usage_chunk = usage.map(|usage| {
+            json!({
+                "id": "chatcmpl_usage_matrix",
+                "object": "chat.completion.chunk",
+                "model": "gpt-4.1-mini",
+                "choices": [],
+                "usage": usage
+            })
+            .to_string()
+        });
+        let mut chunks = vec![content_chunk.as_str(), finish_chunk.as_str()];
+        if let Some(usage_chunk) = usage_chunk.as_deref() {
+            chunks.push(usage_chunk);
+        }
+
+        let events = run_stream(&chunks, wide_limits());
+        let resource = &events.last().expect("stream should emit a terminal event").1["response"];
+        assert_eq!(resource["usage"]["input_tokens"], input, "{label}");
+        assert_eq!(resource["usage"]["output_tokens"], output, "{label}");
+        assert_eq!(resource["usage"]["total_tokens"], total, "{label}");
+        if label == "cache and reasoning breakdowns" {
+            assert_eq!(resource["usage"]["input_tokens_details"]["cached_tokens"], 70);
+            assert_eq!(resource["usage"]["input_tokens_details"]["cache_write_tokens"], 10);
+            assert_eq!(resource["usage"]["output_tokens_details"]["reasoning_tokens"], 6);
+        }
+    }
+}
+
+#[test]
 fn streaming_translation_handles_nonzero_zero_and_absent_cache_write_counts() {
     // 1. Nonzero cache_write_tokens
     let events_nonzero = run_stream(

@@ -575,7 +575,7 @@ impl HttpFilter for AiGuardrailsFilter {
         clippy::too_many_lines,
         reason = "keeps response evaluation and fail-closed mapping together"
     )]
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,
@@ -604,32 +604,27 @@ impl HttpFilter for AiGuardrailsFilter {
             return Ok(FilterAction::Continue);
         }
 
-        let evaluation = ctx
-            .extensions
-            .get::<AiOperationMatch>()
-            .copied()
-            .ok_or_else(|| -> FilterError {
-                "ai_guardrails: response extraction requires an ai_operation match".into()
-            })
-            .and_then(|operation| {
-                extract_with_locations(operation, GuardrailMessageDirection::Response, bytes)
-                    .map_err(|error| -> FilterError { format!("ai_guardrails: {error}").into() })
-            })
-            .and_then(|(messages, locations)| {
-                let handle = tokio::runtime::Handle::current();
-                let runtime = self.callout_runtime(ctx);
-                // `on_response_body` is sync (Pingora constraint); use `block_in_place`
-                // to bridge into async. See #51 for the plan to make this truly async.
-                tokio::task::block_in_place(|| {
-                    handle.block_on(self.evaluate(
-                        messages,
-                        GuardPhase::Response,
-                        &runtime,
-                        (!supports_chat_redaction(ctx)).then_some(&locations),
-                    ))
-                })
-                .map(|result| (result, locations))
-            });
+        let evaluation = async {
+            let operation = ctx
+                .extensions
+                .get::<AiOperationMatch>()
+                .copied()
+                .ok_or_else(|| -> FilterError {
+                    "ai_guardrails: response extraction requires an ai_operation match".into()
+                })?;
+            let (messages, locations) = extract_with_locations(operation, GuardrailMessageDirection::Response, bytes)
+                .map_err(|error| -> FilterError { format!("ai_guardrails: {error}").into() })?;
+            let runtime = self.callout_runtime(ctx);
+            self.evaluate(
+                messages,
+                GuardPhase::Response,
+                &runtime,
+                (!supports_chat_redaction(ctx)).then_some(&locations),
+            )
+            .await
+            .map(|result| (result, locations))
+        }
+        .await;
 
         match evaluation {
             Ok((result, locations)) => record_verdict(ctx, body, result, GuardPhase::Response, &locations),

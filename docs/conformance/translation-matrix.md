@@ -37,7 +37,7 @@ surface section. These facts change what a cell means in a given deployment.
 - **clean-rejection-is-opt-in** — Errors handled by fail_to_proxy's formatter are provider-shaped only when a matching filter installed a formatter. Otherwise that path emits RFC 9457 application/problem+json. Explicit filter and body-limit rejections carry their own bodies and bypass this formatting path.
   - Installers: ai_operation (apis/src/operation_classifier/mod.rs:235-248, picks the OpenAI or Anthropic formatter from the matched protocol), openai_responses_request (apis/src/openai/responses/request/mod.rs:575 via apis/src/openai/responses/mod.rs:452-460), anthropic_messages_request (apis/src/anthropic/messages_request/mod.rs:275-279).
   - Example configurations do not necessarily install one of these formatters; inspect the selected pipeline before assuming provider-shaped errors.
-  - Evidence: `praxis-proxy-protocol-0.8.0/src/http/pingora/handler/fail_to_proxy.rs:299-340`
+  - Evidence: `praxis-proxy-protocol-0.9.0-beta/src/http/pingora/handler/fail_to_proxy.rs:299-340`
 - **on-invalid-defaults-to-continue** — With on_invalid set to continue, unclassifiable bodies are forwarded. Body classification alone does not install the OpenAI formatter for unknown, invalid, or non-JSON formats. A formatter installed by route classification or an earlier filter is retained. Continue is the default; inspect the selected configuration for overrides.
   - Evidence: `apis/src/openai/responses/config.rs:119-120; apis/src/openai/responses/request/mod.rs:591-610; apis/src/openai/responses/mod.rs:442-463`
 - **no-deny-unknown-fields-on-the-wire** — No request body is deserialized into a typed struct on any surface. Unknown fields are governed only by hand-written allowlists, where those exist. Absence of an allowlist means silent acceptance.
@@ -87,9 +87,6 @@ defects, not support levels.
 - **oversized-body-generic-413** — A core body-limit rejection returns HTTP 413 with Content-Type application/json and the generic body {"error":"request body too large"}. It bypasses the installed provider formatter, so the error member is a string rather than an OpenAI or Anthropic error object. This applies to declared-length admission, the global ceiling, SizeLimit and StreamBuffer limits, including pre-reads before request filters install a formatter. The body is no longer empty, but it still does not match the client dialect.
   - Affects: anthropic-messages-to-chat-completions, responses-to-chat-completions, chat-completions-to-vertexai-gemini, chat-completions-to-azureai, chat-completions-to-bedrock-converse
   - Blocker: https://github.com/praxis-proxy/praxis/issues/1564
-- **divergent-error-envelopes** — Three filters emit three different OpenAI-shaped envelopes — Vertex includes param:null, Bedrock omits param and uses code "invalid_request", Azure rewrites whatever Azure returned. One client error handler cannot cover all three.
-  - Affects: chat-completions-to-vertexai-gemini, chat-completions-to-bedrock-converse, chat-completions-to-azureai
-  - Blocker: https://github.com/praxis-proxy/ai/issues/2056
 - **inverted-token-budget-precedence** — When both max_tokens and max_completion_tokens are present, Vertex prefers max_completion_tokens and Bedrock prefers max_tokens. The same client request gets a different token budget depending on the backend. Vertex documents and tests its own precedence; nothing explains why the two differ.
   - Affects: chat-completions-to-vertexai-gemini, chat-completions-to-bedrock-converse
   - Blocker: https://github.com/praxis-proxy/ai/issues/2057
@@ -143,7 +140,7 @@ defects, not support levels.
 | Server-side state continuation | `n/a` |  |  |
 | Unsupported operations on a supported path | `n/a` |  |  |
 | Error envelope matches the client dialect | `lossy` | Upstream errors carrying Anthropic vocabulary are preserved; a foreign error.type is replaced by the HTTP-status mapping and only `message` survives. OpenAI error.code and error.param are not read. | `apis/src/anthropic/messages_to_chat_completions/response.rs:22-31; apis/src/anthropic/messages_to_chat_completions/response.rs:131-154; apis/src/anthropic/wire.rs:58-86` |
-| Oversized request body | `gap` | See the shared oversized-body gap below. | `praxis-proxy-protocol-0.8.0/src/http/body_limit.rs:28-49; praxis-proxy-protocol-0.8.0/src/http/pingora/handler/request_body_filter.rs:169-213` |
+| Oversized request body | `gap` | See the shared oversized-body gap below. | `praxis-proxy-protocol-0.9.0-beta/src/http/body_limit.rs:28-49; praxis-proxy-protocol-0.9.0-beta/src/http/pingora/handler/request_body_filter.rs:169-213` |
 
 ### OpenAI Responses to OpenAI Chat Completions
 
@@ -178,7 +175,7 @@ defects, not support levels.
 | Server-side state continuation | `gap` | previous_response_id and conversation rehydrate correctly, but on continuation any stored output item that is not message, function_call, function_call_output, custom_tool_call, custom_tool_call_output, reasoning, compaction or item_reference (including supported legacy normalization) is skipped with no error — the model silently loses hosted-tool history. Separately, an unknown previous_response_id returns 400 where OpenAI returns 404. | `apis/src/openai/responses/rehydrate/mod.rs:1415-1433; apis/src/openai/responses/mod.rs:738-770; apis/src/openai/responses/rehydrate/mod.rs:1498-1501` |
 | Unsupported operations on a supported path | `rejected` | The translator rejects any Responses HTTP operation other than createResponse that reaches its body hook, returning a 400 with an OpenAI-shaped error naming the operation. The guard fires after upstream routing, so earlier filters may serve an operation before the translator sees it (openai_responses_store answers get/delete/input_items locally on translated routes that include it). WebSocket upgrades do not reach the translator; shipped translated configs place it inside an iterative_request_router, whose Required request-body access makes core refuse the opaque upgrade with a generic 403 before the body phase. The IRR-less fixture configs declare no body-requiring filter, so there the exact-path router (exposing only /v1/chat/completions) keeps an upgrade away from the guard. The route registry is matched directly, so the guard does not depend on ai_operation. | `apis/src/openai/responses/responses_to_chat_completions/mod.rs:916-919; apis/src/openai/responses/responses_to_chat_completions/mod.rs:1237-1262` |
 | Error envelope matches the client dialect | `lossy` | `type` and `code` are always set to the same string, where OpenAI usually leaves code null or distinct. Provider param, type and extra fields are discarded on upstream errors. | `apis/src/openai/responses/error.rs:20-37; apis/src/openai/responses/responses_to_chat_completions/error.rs:42-79` |
-| Oversized request body | `gap` | See the shared oversized-body gap below. | `praxis-proxy-protocol-0.8.0/src/http/body_limit.rs:28-49; praxis-proxy-protocol-0.8.0/src/http/pingora/handler/request_body_filter.rs:169-213` |
+| Oversized request body | `gap` | See the shared oversized-body gap below. | `praxis-proxy-protocol-0.9.0-beta/src/http/body_limit.rs:28-49; praxis-proxy-protocol-0.9.0-beta/src/http/pingora/handler/request_body_filter.rs:169-213` |
 
 ### OpenAI Chat Completions to Vertex AI Gemini
 
@@ -212,8 +209,8 @@ defects, not support levels.
 | Logprobs | `translated` |  | `apis/src/vertex/gemini/response.rs:549-584` |
 | Server-side state continuation | `n/a` |  |  |
 | Unsupported operations on a supported path | `n/a` |  |  |
-| Error envelope matches the client dialect | `lossy` | OpenAI-shaped with param:null. Differs from the Bedrock filter's envelope — see the cross-surface gap below. | `apis/src/vertex/wire.rs:151-164` |
-| Oversized request body | `gap` | See the shared oversized-body gap below. | `praxis-proxy-protocol-0.8.0/src/http/body_limit.rs:28-49; praxis-proxy-protocol-0.8.0/src/http/pingora/handler/request_body_filter.rs:169-213` |
+| Error envelope matches the client dialect | `lossy` | Rebuilt through the shared OpenAI error envelope: param is present and null, type and code come from the shared HTTP-status table, and the upstream message is preserved verbatim for JSON bodies; absent, unparseable, or empty messages get the status-derived fallback. Upstream provider codes and other error fields are discarded. | `apis/src/vertex/wire.rs:79-89; apis/src/openai/error_envelope.rs:31-83` |
+| Oversized request body | `gap` | See the shared oversized-body gap below. | `praxis-proxy-protocol-0.9.0-beta/src/http/body_limit.rs:28-49; praxis-proxy-protocol-0.9.0-beta/src/http/pingora/handler/request_body_filter.rs:169-213` |
 
 ### OpenAI Chat Completions to Azure AI Chat Completions
 
@@ -247,8 +244,8 @@ defects, not support levels.
 | Logprobs | `passthrough` |  | `apis/src/azure/to_openai/request.rs:19-26` |
 | Server-side state continuation | `n/a` |  |  |
 | Unsupported operations on a supported path | `n/a` |  |  |
-| Error envelope matches the client dialect | `lossy` | error.type is filled from the HTTP status; Azure's innererror is stripped. | `apis/src/azure/wire.rs:20-58` |
-| Oversized request body | `gap` | See the shared oversized-body gap below. | `praxis-proxy-protocol-0.8.0/src/http/body_limit.rs:28-49; praxis-proxy-protocol-0.8.0/src/http/pingora/handler/request_body_filter.rs:169-213` |
+| Error envelope matches the client dialect | `lossy` | Unconditionally rebuilt through the shared OpenAI error envelope: Azure-native codes and innererror disappear by construction and the upstream message is preserved verbatim for JSON bodies; non-JSON or empty bodies get the status-derived fallback. Stale content-type and content-encoding labels are replaced so the plain-JSON rebuild decodes correctly. | `apis/src/azure/wire.rs:21-34; apis/src/azure/to_openai/mod.rs:297-305; apis/src/openai/error_envelope.rs:31-83` |
+| Oversized request body | `gap` | See the shared oversized-body gap below. | `praxis-proxy-protocol-0.9.0-beta/src/http/body_limit.rs:28-49; praxis-proxy-protocol-0.9.0-beta/src/http/pingora/handler/request_body_filter.rs:169-213` |
 
 ### OpenAI Chat Completions to AWS Bedrock Converse
 
@@ -283,8 +280,8 @@ defects, not support levels.
 | Logprobs | `rejected` |  | `apis/src/bedrock/converse/request.rs:234` |
 | Server-side state continuation | `n/a` |  |  |
 | Unsupported operations on a supported path | `n/a` |  |  |
-| Error envelope matches the client dialect | `lossy` | OpenAI-shaped but omits `param` and uses code "invalid_request". Differs from the Vertex filter's envelope — see the cross-surface gap below. | `apis/src/bedrock/wire.rs:61-72; apis/src/bedrock/wire.rs:113-126` |
-| Oversized request body | `gap` | See the shared oversized-body gap below. | `praxis-proxy-protocol-0.8.0/src/http/body_limit.rs:28-49; praxis-proxy-protocol-0.8.0/src/http/pingora/handler/request_body_filter.rs:169-213` |
+| Error envelope matches the client dialect | `lossy` | Rebuilt through the one shared OpenAI error envelope with param present and null (issue #1752); the finite and 400 rejection paths use the shared status table, and the SSE error and exception frames carry their own codes inside the same member set. Streaming exception frames approximate every upstream exception type as server_error (a streaming throttlingException becomes server_error while a finite 429 becomes rate_limit_error), which is why the cell is lossy. | `apis/src/bedrock/wire.rs:60-73; apis/src/bedrock/converse/mod.rs:523-540; apis/src/bedrock/converse/response.rs:648-677; apis/src/openai/error_envelope.rs:31-83` |
+| Oversized request body | `gap` | See the shared oversized-body gap below. | `praxis-proxy-protocol-0.9.0-beta/src/http/body_limit.rs:28-49; praxis-proxy-protocol-0.9.0-beta/src/http/pingora/handler/request_body_filter.rs:169-213` |
 
 ## Native surfaces
 

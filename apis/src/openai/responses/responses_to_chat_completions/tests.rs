@@ -147,8 +147,8 @@ async fn budgeted_chat_request_overflow_rejects_before_dispatch() {
     assert!(context.get_filter_state::<Exchange>().is_none());
 }
 
-#[test]
-fn budgeted_chat_response_overflow_rejects_before_json_parse() {
+#[tokio::test]
+async fn budgeted_chat_response_overflow_rejects_before_json_parse() {
     let filter = ResponsesToChatCompletionsFilter::from_config(&serde_yaml::Value::Null).unwrap();
     let request = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut context = filter_context(&request);
@@ -159,7 +159,7 @@ fn budgeted_chat_response_overflow_rejects_before_json_parse() {
     context.extensions.insert(state);
     let mut body = Some(Bytes::from(vec![b'x'; 5_000]));
 
-    let action = filter.on_response_body(&mut context, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut context, &mut body, true).await.unwrap();
 
     let FilterAction::Reject(rejection) = action else {
         panic!("response must reject before parsing a body that exceeds its budget");
@@ -176,8 +176,8 @@ fn budgeted_chat_response_overflow_rejects_before_json_parse() {
     assert_eq!(context.filter_metadata.get("responses.skip_persist"), Some("true"));
 }
 
-#[test]
-fn budgeted_finite_echo_reservation_counts_moved_out_input() {
+#[tokio::test]
+async fn budgeted_finite_echo_reservation_counts_moved_out_input() {
     // #1618 moved `input` out of `request_body`; the finite echo reservation must
     // still count it, or a large input echo slips through unreserved. A tiny-param
     // request with a large input and headroom that fits the params echo but not the
@@ -205,7 +205,7 @@ fn budgeted_finite_echo_reservation_counts_moved_out_input() {
         br#"{"id":"c","object":"chat.completion","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#,
     ));
 
-    let action = filter.on_response_body(&mut context, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut context, &mut body, true).await.unwrap();
 
     let FilterAction::Reject(rejection) = action else {
         panic!("the finite echo reservation must count the moved-out input and reject");
@@ -254,25 +254,35 @@ async fn budgeted_chat_stream_rejects_partial_frame_before_retaining_it() {
         }
         let mut first_byte = Some(Bytes::from_static(b":"));
         assert!(matches!(
-            filter.on_response_body(&mut context, &mut first_byte, false).unwrap(),
+            filter
+                .on_response_body(&mut context, &mut first_byte, false)
+                .await
+                .unwrap(),
             FilterAction::Continue
         ));
         let mut first_comment_end = Some(Bytes::from_static(b" ping\n\n"));
         assert!(matches!(
             filter
                 .on_response_body(&mut context, &mut first_comment_end, false)
+                .await
                 .unwrap(),
             FilterAction::Continue
         ));
         let frame = b"data: {\"id\":\"chatcmpl_budget\",\"object\":\"chat.completion.chunk\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"}}]}";
         let mut split_line = Some(Bytes::copy_from_slice(frame));
         assert!(matches!(
-            filter.on_response_body(&mut context, &mut split_line, false).unwrap(),
+            filter
+                .on_response_body(&mut context, &mut split_line, false)
+                .await
+                .unwrap(),
             FilterAction::Continue
         ));
         let mut frame_end = Some(Bytes::from_static(b"\n\n"));
         assert!(matches!(
-            filter.on_response_body(&mut context, &mut frame_end, false).unwrap(),
+            filter
+                .on_response_body(&mut context, &mut frame_end, false)
+                .await
+                .unwrap(),
             FilterAction::Continue
         ));
         // Comments produce no semantic output. Their transient framing charge
@@ -280,13 +290,16 @@ async fn budgeted_chat_stream_rejects_partial_frame_before_retaining_it() {
         for _ in 0..200 {
             let mut keepalive = Some(Bytes::from_static(b": ping\n\n"));
             assert!(matches!(
-                filter.on_response_body(&mut context, &mut keepalive, false).unwrap(),
+                filter
+                    .on_response_body(&mut context, &mut keepalive, false)
+                    .await
+                    .unwrap(),
                 FilterAction::Continue
             ));
         }
         let mut body = Some(Bytes::from(vec![b'x'; 256 * 1024]));
 
-        let action = filter.on_response_body(&mut context, &mut body, false).unwrap();
+        let action = filter.on_response_body(&mut context, &mut body, false).await.unwrap();
 
         assert!(body.is_none(), "the provider frame must not reach the client");
         assert!(matches!(action, FilterAction::Continue));
@@ -305,7 +318,7 @@ async fn budgeted_chat_stream_rejects_partial_frame_before_retaining_it() {
         );
         let mut later = Some(Bytes::from_static(b"data: [DONE]\n\n"));
         assert!(matches!(
-            filter.on_response_body(&mut context, &mut later, true).unwrap(),
+            filter.on_response_body(&mut context, &mut later, true).await.unwrap(),
             FilterAction::Continue
         ));
         assert!(later.is_none(), "the failed stream must suppress later callbacks");
@@ -348,12 +361,18 @@ async fn budgeted_chat_stream_closes_after_many_small_deltas() {
     // should not reserve 32 times that empty capacity again.
     let mut comment = Some(Bytes::from(format!(":{}\n\n", "x".repeat(12_000))));
     assert!(matches!(
-        filter.on_response_body(&mut context, &mut comment, false).unwrap(),
+        filter
+            .on_response_body(&mut context, &mut comment, false)
+            .await
+            .unwrap(),
         FilterAction::Continue
     ));
     let mut keepalive = Some(Bytes::from_static(b": ping\n\n"));
     assert!(matches!(
-        filter.on_response_body(&mut context, &mut keepalive, false).unwrap(),
+        filter
+            .on_response_body(&mut context, &mut keepalive, false)
+            .await
+            .unwrap(),
         FilterAction::Continue
     ));
     assert_eq!(context.filter_metadata.get("responses.stream_error_code"), None);
@@ -365,7 +384,7 @@ async fn budgeted_chat_stream_closes_after_many_small_deltas() {
     for _ in 0..100 {
         let mut body = Some(Bytes::copy_from_slice(frame.as_bytes()));
         assert!(matches!(
-            filter.on_response_body(&mut context, &mut body, false).unwrap(),
+            filter.on_response_body(&mut context, &mut body, false).await.unwrap(),
             FilterAction::Continue
         ));
         assert_ne!(context.filter_metadata.get("responses.skip_persist"), Some("true"));
@@ -374,12 +393,12 @@ async fn budgeted_chat_stream_closes_after_many_small_deltas() {
         b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
     ));
     assert!(matches!(
-        filter.on_response_body(&mut context, &mut finish, false).unwrap(),
+        filter.on_response_body(&mut context, &mut finish, false).await.unwrap(),
         FilterAction::Continue
     ));
     let mut done = Some(Bytes::from_static(b"data: [DONE]\n\n"));
     assert!(matches!(
-        filter.on_response_body(&mut context, &mut done, false).unwrap(),
+        filter.on_response_body(&mut context, &mut done, false).await.unwrap(),
         FilterAction::Continue
     ));
     let translated = String::from_utf8(done.unwrap().to_vec()).unwrap();
@@ -2256,7 +2275,10 @@ async fn non_streaming_chat_response_becomes_response_resource() {
         br#"{"id":"chatcmpl_1","object":"chat.completion","model":"gpt-4.1-mini","choices":[{"index":0,"message":{"role":"assistant","content":"Hello"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}"#,
     ));
 
-    let body_action = filter.on_response_body(&mut context, &mut response_body, true).unwrap();
+    let body_action = filter
+        .on_response_body(&mut context, &mut response_body, true)
+        .await
+        .unwrap();
 
     assert!(
         matches!(body_action, FilterAction::Continue),
@@ -2326,7 +2348,10 @@ async fn non_streaming_response_echoes_array_input_moved_out_of_request_body() {
         br#"{"id":"chatcmpl_1","object":"chat.completion","model":"gpt-4.1-mini","choices":[{"index":0,"message":{"role":"assistant","content":"4"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":1,"total_tokens":4}}"#,
     ));
 
-    let body_action = filter.on_response_body(&mut context, &mut response_body, true).unwrap();
+    let body_action = filter
+        .on_response_body(&mut context, &mut response_body, true)
+        .await
+        .unwrap();
 
     assert!(matches!(body_action, FilterAction::Continue));
     let translated: serde_json::Value = serde_json::from_slice(response_body.as_deref().unwrap()).unwrap();
@@ -2376,7 +2401,10 @@ async fn chat_file_search_function_call_becomes_responses_function_call() {
         br#"{"id":"chatcmpl_search","object":"chat.completion","model":"chat-only-model","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_search","type":"function","function":{"name":"file_search","arguments":"{\"query\":\"Q4 revenue\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":12,"completion_tokens":5,"total_tokens":17}}"#,
     ));
 
-    let body_action = filter.on_response_body(&mut context, &mut response_body, true).unwrap();
+    let body_action = filter
+        .on_response_body(&mut context, &mut response_body, true)
+        .await
+        .unwrap();
 
     assert!(matches!(body_action, FilterAction::Continue));
     let translated: serde_json::Value = serde_json::from_slice(response_body.as_deref().unwrap()).unwrap();
@@ -2445,7 +2473,10 @@ async fn buffered_file_search_echo_uses_hosted_tools_after_backend_lowering() {
         br#"{"id":"chatcmpl_search","object":"chat.completion","model":"chat-only-model","choices":[{"index":0,"message":{"role":"assistant","content":"Revenue was strong."},"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":5,"total_tokens":17}}"#,
     ));
 
-    let body_action = filter.on_response_body(&mut context, &mut response_body, true).unwrap();
+    let body_action = filter
+        .on_response_body(&mut context, &mut response_body, true)
+        .await
+        .unwrap();
 
     assert!(matches!(body_action, FilterAction::Continue));
     let translated: serde_json::Value = serde_json::from_slice(response_body.as_deref().unwrap()).unwrap();
@@ -2494,7 +2525,10 @@ async fn malformed_success_aborts_after_headers_are_sent() {
     context.response_header = None;
     let mut body = Some(Bytes::from_static(b"not-json"));
 
-    let error = filter.on_response_body(&mut context, &mut body, true).unwrap_err();
+    let error = filter
+        .on_response_body(&mut context, &mut body, true)
+        .await
+        .unwrap_err();
 
     assert!(
         error.to_string().contains("invalid Chat Completions response"),
@@ -2533,7 +2567,10 @@ async fn malformed_success_shape_aborts_after_headers_are_sent() {
     let original = Bytes::from_static(b"{}");
     let mut body = Some(original.clone());
 
-    let error = filter.on_response_body(&mut context, &mut body, true).unwrap_err();
+    let error = filter
+        .on_response_body(&mut context, &mut body, true)
+        .await
+        .unwrap_err();
 
     assert!(error.to_string().contains("choices must be an array"));
     assert_eq!(body.as_deref(), Some(original.as_ref()));
@@ -2573,7 +2610,10 @@ async fn multiple_choice_success_aborts_after_headers_are_sent() {
     );
     let mut body = Some(original.clone());
 
-    let error = filter.on_response_body(&mut context, &mut body, true).unwrap_err();
+    let error = filter
+        .on_response_body(&mut context, &mut body, true)
+        .await
+        .unwrap_err();
 
     assert!(
         error.to_string().contains("choices must contain exactly one choice"),
@@ -2630,7 +2670,7 @@ async fn finite_provider_error_uses_captured_status_without_mutable_headers() {
         br#"{"error":{"code":"rate_limit_exceeded","message":"slow down"}}"#,
     ));
 
-    let action = filter.on_response_body(&mut context, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut context, &mut body, true).await.unwrap();
 
     assert!(
         matches!(action, FilterAction::Continue),
@@ -2666,7 +2706,7 @@ async fn finite_provider_error_without_a_code_takes_it_from_the_captured_status(
     context.response_header = None;
     let mut body = Some(Bytes::from_static(br#"{"error":{"message":"slow down"}}"#));
 
-    let action = filter.on_response_body(&mut context, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut context, &mut body, true).await.unwrap();
 
     assert!(matches!(action, FilterAction::Continue));
     let parsed: serde_json::Value = serde_json::from_slice(body.as_deref().unwrap()).unwrap();
@@ -2708,7 +2748,7 @@ async fn expanded_provider_error_falls_back_within_configured_limit() {
     );
     let mut body = Some(Bytes::from(provider_body));
 
-    let action = filter.on_response_body(&mut context, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut context, &mut body, true).await.unwrap();
 
     assert!(
         matches!(action, FilterAction::Continue),
@@ -2761,7 +2801,10 @@ async fn oversized_translated_success_aborts_after_headers_are_sent() {
     });
     let mut body = Some(Bytes::from(serde_json::to_vec(&provider_body).unwrap()));
 
-    let error = filter.on_response_body(&mut context, &mut body, true).unwrap_err();
+    let error = filter
+        .on_response_body(&mut context, &mut body, true)
+        .await
+        .unwrap_err();
 
     assert!(
         error.to_string().contains("translated response exceeds maximum size"),
@@ -2838,7 +2881,10 @@ async fn successful_sse_chunks_translate_to_responses_events() {
     let mut emitted = Vec::new();
     for (chunk, end_of_stream) in chunks {
         let mut body = Some(Bytes::copy_from_slice(chunk));
-        let action = filter.on_response_body(&mut context, &mut body, end_of_stream).unwrap();
+        let action = filter
+            .on_response_body(&mut context, &mut body, end_of_stream)
+            .await
+            .unwrap();
         assert!(
             matches!(action, FilterAction::Continue),
             "each translated stream chunk should continue"
@@ -3104,7 +3150,10 @@ async fn vllm_reasoning_content_is_extracted_end_to_end() {
         br#"{"id":"chatcmpl_1","object":"chat.completion","model":"deepseek-r1","choices":[{"index":0,"message":{"role":"assistant","content":"The answer is 4.","reasoning":"2 plus 2 is 4.","reasoning_content":null},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":8,"total_tokens":18,"completion_tokens_details":{"reasoning_tokens":5}}}"#,
     ));
 
-    let body_action = filter.on_response_body(&mut context, &mut response_body, true).unwrap();
+    let body_action = filter
+        .on_response_body(&mut context, &mut response_body, true)
+        .await
+        .unwrap();
 
     assert!(matches!(body_action, FilterAction::Continue));
     let translated: serde_json::Value = serde_json::from_slice(response_body.as_deref().unwrap()).unwrap();
@@ -3152,7 +3201,10 @@ async fn default_dialect_leaves_reasoning_content_unextracted() {
         br#"{"id":"chatcmpl_1","object":"chat.completion","model":"deepseek-r1","choices":[{"index":0,"message":{"role":"assistant","content":"answer","reasoning_content":"hidden"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#,
     ));
 
-    let body_action = filter.on_response_body(&mut context, &mut response_body, true).unwrap();
+    let body_action = filter
+        .on_response_body(&mut context, &mut response_body, true)
+        .await
+        .unwrap();
 
     assert!(matches!(body_action, FilterAction::Continue));
     let translated: serde_json::Value = serde_json::from_slice(response_body.as_deref().unwrap()).unwrap();

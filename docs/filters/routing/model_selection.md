@@ -25,7 +25,7 @@ Model identities must be strings of 1-256 ASCII bytes without control characters
 
 - A missing selector or invalid selected identity returns 503 before publication or forwarding. Invalid client identities use the `invalid_model` error code.
 
-- Selector rejections, including overload 429 or unavailable 503, retain their status, body, and headers without rewriting the request or selecting a pool.
+- Selector rejections retain their status, body, and headers without rewriting the request or selecting a pool. The configured complexity policy rejects classifier overload with 503.
 
 Unlike `model_to_header` (permissive field promotion) and `openai_responses_model_rewrite` (static aliases/defaults), this filter owns the decision to invoke semantic selection. Do not run another writer of the same routing header after it.
 
@@ -43,12 +43,13 @@ Unlike `model_to_header` (permissive field promotion) and `openai_responses_mode
 | `complexity_policy.classifier.model_revision` | string | yes | Model artifact revision. |
 | `complexity_policy.classifier.tokenizer_revision` | string | yes | Tokenizer revision. |
 | `complexity_policy.classifier.taxonomy_revision` | string | yes | Label taxonomy revision. |
+| `complexity_policy.classifier.score_semantics` | string | yes | Name of the documented raw-score semantics used to qualify the margin. |
 | `complexity_policy.mappings` | object<`SIMPLE` \| `MEDIUM` \| `COMPLEX` \| `REASONING`, Mapping> | yes | Top-label to public-model mapping; supported keys are SIMPLE, MEDIUM, COMPLEX and REASONING. A subset is allowed; an unmapped top label follows `on_failure` rather than a lower-ranked mapping. |
 | `complexity_policy.mappings.model` | string | yes | Published public identity; never a URL, endpoint, or invented cluster. |
-| `complexity_policy.mappings.min_margin` | number | no | Minimum top-minus-second score for the pinned classifier tuple. Any configured value, including zero, requires two scores; omit for top-1 evidence. |
-| `complexity_policy.on_failure` | object<`missing_evidence` \| `abstained` \| `unsupported_input` \| `local_overload` \| `remote_overload` \| `local_deadline` \| `remote_deadline` \| `transport_unavailable` \| `application_unavailable` \| `classifier_rejected` \| `invalid_evidence` \| `revision_mismatch` \| `unknown_label` \| `unmapped_label` \| `missing_margin` \| `low_margin`, `fallback` \| `reject`> | no | Explicit degradation decisions. Missing entries reject with 503 (overload: 429). Each reason maps to `{action: fallback, model: ...}` or `{action: reject, status: ...}`. Local/remote overload must reject; all fallback models use the same publication/residency checks. |
+| `complexity_policy.mappings.min_margin` | number | yes | Minimum top-minus-second score for the pinned classifier tuple. A margin equal to this threshold passes. There is no default. |
+| `complexity_policy.on_failure` | object<`unavailable` \| `overload` \| `abstain` \| `invalid_evidence` \| `unmapped_label` \| `low_margin`, `fallback` \| `reject`> | no | Explicit degradation decisions. Missing entries reject with 503. Each key maps to `{action: fallback, model: ...}` or `{action: reject, status: ...}`. Overload must reject with 503. Timeout shares the unavailable policy while the caller has budget. All fallback models use the same publication and residency checks. |
 | `complexity_policy.on_failure.model` | string | one of | Published fallback model. |
-| `complexity_policy.on_failure.status` | integer | one of | Only 429 and 503 are supported by this degradation boundary. |
+| `complexity_policy.on_failure.status` | integer | one of | Use 503 for `overload`, `abstain` and `low_margin` rejections. Other rejection entries accept 429 or 503. |
 | `mode` | `respect_client` \| `auto_route` | no | `respect_client` (default) or `auto_route`. Set on the inference filter chain. |
 | `header` | string | no | Trusted routing header. Defaults to `X-Gateway-Model-Name`. |
 

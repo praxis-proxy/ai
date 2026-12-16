@@ -9,6 +9,7 @@ use praxis_ai_apis::{RecordAiMetadata as _, promotion::MAX_PROMOTED_VALUE_LEN};
 use praxis_filter::{HttpFilter as _, Response};
 
 use super::*;
+use crate::test_utils::record_response_metrics;
 
 // -----------------------------------------------------------------------------
 // on_response: Activation
@@ -117,7 +118,8 @@ async fn first_non_empty_chunk_records_and_deactivates() {
 
     assert!(ctx.filter_metadata.contains_key(META_ACTIVE));
 
-    let snapshotter = record_body_with_metrics(&filter, &mut ctx, b"data: {}\n\n");
+    let snapshotter =
+        record_response_metrics(&filter, &mut ctx, Some(Bytes::from_static(b"data: {}\n\n")), false).await;
 
     assert!(
         !ctx.filter_metadata.contains_key(META_ACTIVE),
@@ -143,7 +145,8 @@ async fn first_non_empty_chunk_records_with_model_label() {
     drop(filter.on_response(&mut ctx).await.unwrap());
     ctx.response_header = None;
 
-    let snapshotter = record_body_with_metrics(&filter, &mut ctx, b"data: {}\n\n");
+    let snapshotter =
+        record_response_metrics(&filter, &mut ctx, Some(Bytes::from_static(b"data: {}\n\n")), false).await;
 
     let (model, _) = assert_single_ttft_histogram(&snapshotter);
     assert_eq!(model, "gpt-4o", "model label should match metadata");
@@ -161,12 +164,12 @@ async fn second_chunk_is_noop() {
     ctx.response_header = None;
 
     let mut body1 = Some(Bytes::from_static(b"data: first\n\n"));
-    drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
 
     assert!(!ctx.filter_metadata.contains_key(META_ACTIVE));
 
     let mut body2 = Some(Bytes::from_static(b"data: second\n\n"));
-    drop(filter.on_response_body(&mut ctx, &mut body2, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body2, false).await.unwrap());
 }
 
 #[tokio::test]
@@ -181,21 +184,21 @@ async fn empty_body_is_skipped() {
     ctx.response_header = None;
 
     let mut body_none: Option<Bytes> = None;
-    drop(filter.on_response_body(&mut ctx, &mut body_none, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body_none, false).await.unwrap());
     assert!(
         ctx.filter_metadata.contains_key(META_ACTIVE),
         "None body should not trigger recording"
     );
 
     let mut body_empty = Some(Bytes::new());
-    drop(filter.on_response_body(&mut ctx, &mut body_empty, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body_empty, false).await.unwrap());
     assert!(
         ctx.filter_metadata.contains_key(META_ACTIVE),
         "empty Bytes should not trigger recording"
     );
 
     let mut body_data = Some(Bytes::from_static(b"data: hello\n\n"));
-    drop(filter.on_response_body(&mut ctx, &mut body_data, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body_data, false).await.unwrap());
     assert!(
         !ctx.filter_metadata.contains_key(META_ACTIVE),
         "non-empty body should trigger recording"
@@ -209,7 +212,7 @@ async fn body_without_on_response_is_noop() {
     let mut ctx = crate::test_utils::make_filter_context(&req);
 
     let mut body = Some(Bytes::from_static(b"data: {}\n\n"));
-    drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
 
     assert!(
         !ctx.filter_metadata.contains_key(META_ACTIVE),
@@ -379,20 +382,6 @@ fn make_response_with_status_and_content_type(status: http::StatusCode, ct: &str
     };
     resp.headers.insert("content-type", HeaderValue::from_str(ct).unwrap());
     resp
-}
-
-fn record_body_with_metrics(
-    filter: &TimeToFirstTokenFilter,
-    ctx: &mut HttpFilterContext<'_>,
-    chunk: &'static [u8],
-) -> metrics_util::debugging::Snapshotter {
-    let recorder = metrics_util::debugging::DebuggingRecorder::new();
-    let snapshotter = recorder.snapshotter();
-    metrics::with_local_recorder(&recorder, || {
-        let mut body = Some(Bytes::from(chunk));
-        drop(filter.on_response_body(ctx, &mut body, false).unwrap());
-    });
-    snapshotter
 }
 
 fn assert_single_ttft_histogram(snapshotter: &metrics_util::debugging::Snapshotter) -> (String, Vec<f64>) {
