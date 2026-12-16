@@ -2676,6 +2676,44 @@ def reasoning_capture_client(tmp_path_factory, request):
 
 
 @pytest.fixture()
+def translation_only_capture_client(tmp_path_factory, request):
+    """Translation-only proxy (responses-to-chat-completions.yaml) with a
+    capturing mock Chat backend.
+
+    This pipeline has no openai_responses_compact and does not store-serve the
+    resource endpoints, so unsupported Responses operations reach the
+    translator's guard and are rejected there rather than answered earlier.
+    """
+    yield from _reasoning_capture_session(tmp_path_factory, request, translation_only=True)
+
+
+def test_compact_rejected_through_translation_route(translation_only_capture_client):
+    """A compact call on a Chat-translation route is rejected by the translator
+    with a 400 naming the operation, and never reaches the Chat backend."""
+    client, forwarded = translation_only_capture_client
+    with pytest.raises(BadRequestError) as exc_info:
+        client.responses.compact(model=CHAT_TRANSLATION_MODEL, input="Summarize our chat.")
+    error = exc_info.value
+    assert error.status_code == 400
+    assert error.type == "invalid_request_error"
+    assert "compact" in str(error), f"error must name the operation: {error}"
+    assert forwarded == [], "compact must not reach the Chat backend"
+
+
+def test_input_tokens_rejected_through_translation_route(translation_only_capture_client):
+    """A count-input-tokens call on a Chat-translation route is rejected by the
+    translator with a 400 naming the operation, and never reaches the backend."""
+    client, forwarded = translation_only_capture_client
+    with pytest.raises(BadRequestError) as exc_info:
+        client.responses.input_tokens.count(model=CHAT_TRANSLATION_MODEL, input="Hello")
+    error = exc_info.value
+    assert error.status_code == 400
+    assert error.type == "invalid_request_error"
+    assert "count input tokens" in str(error), f"error must name the operation: {error}"
+    assert forwarded == [], "count input tokens must not reach the Chat backend"
+
+
+@pytest.fixture()
 def cache_breakpoint_capture_client(tmp_path_factory, request, large_output):
     """Keep 1 MiB results within the translation example's supported limits.
 
