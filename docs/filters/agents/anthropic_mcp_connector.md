@@ -29,7 +29,7 @@ Known limitation: one request cannot use a `broker_path` connector and a server 
 | `allow_client_servers` | bool | no | Whether client `mcp_servers` URLs that match no connector may be dialed directly. Off by default: unmatched servers are rejected with a 400. Turning it on requires an `outbound_chain` holding a `policy` filter with no conditions and `failure_mode: closed`, and must stay off when a connector sets `broker_path`. |
 | `tool_admission` | object | no | Operator metadata admission for MCP tools. |
 | `tool_admission.mode` | `advisory` \| `protected` | no | Admission mode (`advisory` default, or `protected`). |
-| `forward_headers` | string[] | no | Trusted request headers forwarded to configured connectors only. |
+| `forward_headers` | string[] | no | Trusted request headers forwarded to configured connectors only. Inside an agent loop the selection is captured from the effective trusted header view of the initial request and re-sent on every later round, so an `outbound_chain` `policy` filter sees the same caller identity whether a call is dispatched from the initial request or a re-entry step. |
 | `user_credential` | string | no | Callout-credential slot carrying the per-user bearer for connectors. |
 | `authorization_assertion` | string | no | Callout-credential slot carrying an opaque authorization assertion. |
 | `timeout_ms` | integer | no | Timeout for one MCP `tools/list` or `tools/call`, in milliseconds. |

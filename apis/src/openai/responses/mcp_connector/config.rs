@@ -99,6 +99,10 @@ pub(crate) struct McpConnectorConfig {
     /// `authorization` are rejected because MCP destinations are client-selected;
     /// use the MCP tool entry's dedicated `authorization` field instead. Direct,
     /// client-selected `server_url` targets never receive ambient request headers.
+    /// Inside an agent loop the selection is captured from the effective trusted
+    /// header view of the initial request and re-sent on every later round, so
+    /// an `outbound_chain` `policy` filter sees the same caller identity whether
+    /// a call is dispatched from the initial request or a re-entry step.
     #[serde(default)]
     pub forward_headers: Vec<String>,
 

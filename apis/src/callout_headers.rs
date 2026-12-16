@@ -5,7 +5,7 @@
 
 use std::borrow::Cow;
 
-use http::{HeaderMap, HeaderValue};
+use http::{HeaderMap, HeaderName, HeaderValue};
 use praxis_filter::{HttpFilterContext, TrustedHeaderMutation};
 
 /// Apply trusted body pre-read mutations to the header view used by a callout.
@@ -72,10 +72,7 @@ fn apply_grouped_mutations(ctx: &HttpFilterContext<'_>, headers: &mut Cow<'_, He
         headers.to_mut().insert(name.clone(), value.clone());
     }
     for (name, value) in &ctx.extra_request_headers {
-        match (
-            http::HeaderName::from_bytes(name.as_bytes()),
-            HeaderValue::from_str(value),
-        ) {
+        match (HeaderName::from_bytes(name.as_bytes()), HeaderValue::from_str(value)) {
             (Ok(name), Ok(value)) => {
                 headers.to_mut().append(name, value);
             },
@@ -114,10 +111,7 @@ pub fn effective_request_callout_headers<'a>(
         headers.to_mut().insert(name.clone(), value.clone());
     }
     for (name, value) in &ctx.extra_request_headers {
-        match (
-            http::HeaderName::from_bytes(name.as_bytes()),
-            HeaderValue::from_str(value),
-        ) {
+        match (HeaderName::from_bytes(name.as_bytes()), HeaderValue::from_str(value)) {
             (Ok(name), Ok(value)) => {
                 headers.to_mut().insert(name, value);
             },

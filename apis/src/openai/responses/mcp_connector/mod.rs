@@ -24,7 +24,7 @@ pub(super) mod config;
 mod tests;
 
 use std::{
-    borrow::{Borrow, Cow},
+    borrow::Borrow,
     collections::{HashMap, HashSet},
     sync::Arc,
     time::Duration,
@@ -68,7 +68,6 @@ use crate::mcp_core::{
 };
 use crate::{
     RecordAiMetadata as _,
-    callout_headers::effective_body_callout_headers,
     callout_identity::{McpCalloutIdentity, stage_mcp_callout_identity},
     json_body::{MAX_JSON_BODY_BYTES, serialized_len},
     mcp_client,
@@ -82,6 +81,7 @@ use crate::{
         fingerprint::{
             bind_credential_context, bind_forwarded_header_context, bind_owner_context, is_connector_tool_entry,
         },
+        forwarded_headers::forwarded_callout_headers,
         naming::{McpToolIndex, McpToolMatch},
     },
     state_owner::StateOwner,
@@ -505,24 +505,19 @@ impl McpConnectorFilter {
     }
 
     /// Select only configured headers from the effective body-phase request.
-    fn forwarded_headers(&self, ctx: &HttpFilterContext<'_>) -> http::HeaderMap {
-        let effective = effective_body_callout_headers(ctx, Cow::Borrowed(&ctx.request.headers));
-        let mut forwarded = http::HeaderMap::with_capacity(self.forward_headers.len());
-        for name in &self.forward_headers {
-            if let Some(value) = effective.get(name) {
-                forwarded.insert(name.clone(), value.clone());
-            }
-        }
-        forwarded
+    ///
+    /// The selection is captured on the initial agent-loop round and reused on
+    /// every later round: the IRR isolates headers on transitioned steps, so
+    /// the live view is empty from round two on, while the `policy` filter in
+    /// the connector's `outbound_chain` needs the inbound verified identity on
+    /// every round.
+    fn forwarded_headers(&self, ctx: &mut HttpFilterContext<'_>) -> http::HeaderMap {
+        forwarded_callout_headers(ctx, &self.forward_headers)
     }
 
     /// Size selected ambient header copies before creating the forwarded map.
-    fn forwarded_header_reservation(&self, ctx: &HttpFilterContext<'_>) -> Option<usize> {
-        let effective = effective_body_callout_headers(ctx, Cow::Borrowed(&ctx.request.headers));
-        self.forward_headers.iter().try_fold(0_usize, |sum, name| {
-            let Some(value) = effective.get(name) else {
-                return Some(sum);
-            };
+    fn forwarded_header_reservation(headers: &http::HeaderMap) -> Option<usize> {
+        headers.iter().try_fold(0_usize, |sum, (name, value)| {
             name.as_str()
                 .len()
                 .checked_add(value.as_bytes().len())?
@@ -1271,12 +1266,13 @@ impl HttpFilter for McpConnectorFilter {
         {
             return Ok(FilterAction::Continue);
         }
+        let forwarded_headers = self.forwarded_headers(ctx);
         if ctx
             .extensions
             .get::<ResponsesState>()
             .is_some_and(|state| state.simple_budget.is_some())
         {
-            let charge = self.forwarded_header_reservation(ctx);
+            let charge = Self::forwarded_header_reservation(&forwarded_headers);
             if !charge.is_some_and(|charge| {
                 ctx.extensions
                     .get_mut::<ResponsesState>()
@@ -1286,7 +1282,6 @@ impl HttpFilter for McpConnectorFilter {
                 return Ok(FilterAction::Reject(mcp_budget_rejection()));
             }
         }
-        let forwarded_headers = self.forwarded_headers(ctx);
 
         // Approval resume runs before the approved call is injected into
         // `tool_calls`, so stage connector identity from the resolved tool map

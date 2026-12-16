@@ -29,7 +29,7 @@ mod streaming;
 )]
 mod tests;
 
-use std::{borrow::Cow, collections::HashMap, sync::Arc, time::Instant};
+use std::{collections::HashMap, sync::Arc, time::Instant};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -56,7 +56,6 @@ use super::{
 };
 use crate::{
     RecordAiMetadata as _,
-    callout_headers::effective_body_callout_headers,
     callout_identity::{McpCalloutIdentity, stage_mcp_callout_identity},
     mcp_client,
     mcp_core::{
@@ -65,8 +64,9 @@ use crate::{
         fingerprint::{
             bind_credential_context, bind_forwarded_header_context, bind_owner_context, is_connector_tool_entry,
         },
+        forwarded_headers::forwarded_callout_headers,
         naming::{McpToolIndex, ResolvedMcpTools, index_resolved_tools},
-        tool_map::{admit_tools, insert_tools, protected_exclusion, select_forward_headers, tool_policy_for_entry},
+        tool_map::{admit_tools, insert_tools, protected_exclusion, tool_policy_for_entry},
     },
 };
 
@@ -295,9 +295,14 @@ impl AnthropicMcpConnectorFilter {
     }
 
     /// Select the operator-allowed headers forwarded to connectors.
-    fn forwarded_headers(&self, ctx: &HttpFilterContext<'_>) -> http::HeaderMap {
-        let effective = effective_body_callout_headers(ctx, Cow::Borrowed(&ctx.request.headers));
-        select_forward_headers(&self.config.forward_headers, &effective)
+    ///
+    /// The selection is captured on the initial round and reused on every
+    /// re-entry round: the IRR isolates headers on transitioned steps, so the
+    /// live view is empty from round two on, while the `policy` filter in the
+    /// connector's `outbound_chain` needs the inbound verified identity on
+    /// every round.
+    fn forwarded_headers(&self, ctx: &mut HttpFilterContext<'_>) -> http::HeaderMap {
+        forwarded_callout_headers(ctx, &self.config.forward_headers)
     }
 
     // -------------------------------------------------------------------------
@@ -374,7 +379,7 @@ impl AnthropicMcpConnectorFilter {
     )]
     async fn resolve(
         &self,
-        ctx: &HttpFilterContext<'_>,
+        ctx: &mut HttpFilterContext<'_>,
         object: &mut Map<String, Value>,
         connector: ConnectorRequest,
     ) -> Result<ConnectorState, Rejection> {

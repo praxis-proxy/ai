@@ -2649,6 +2649,182 @@ fn full_flow_mcp_policy_denies_broker_tool() {
     );
 }
 
+/// Write a per-caller policy: an api-key identity resolved from the forwarded
+/// `x-user-dept-key` header, and a tool route admitting only `alice`. A request
+/// whose header view carries no credential fails closed at global
+/// authentication.
+fn write_caller_policy(dir: &std::path::Path) {
+    use std::fmt::Write as _;
+
+    use openssl::sha::sha256;
+
+    const KEY_PREFIX: &str = "dept-test-";
+    let mut keys = String::from("keys:\n");
+    for caller in ["alice", "bob"] {
+        keys.push_str("  - hash: sha256:");
+        for byte in sha256(format!("{KEY_PREFIX}{caller}").as_bytes()) {
+            let _ = write!(keys, "{byte:02x}");
+        }
+        let _ = writeln!(keys, "\n    user: {caller}");
+    }
+    let keys_path = dir.join("keys.yaml");
+    std::fs::write(&keys_path, keys).expect("write keys.yaml");
+    let policy = format!(
+        r#"plugins:
+  - name: dept-keys
+    kind: identity/api-key
+    hooks: [identity.resolve]
+    on_error: fail
+    config:
+      credential:
+        kind: header
+        name: x-user-dept-key
+      prefix: "Bearer {KEY_PREFIX}"
+      provider:
+        kind: file
+        path: "{keys_path}"
+        index: sha256
+      record_map:
+        subject:
+          id: user
+global:
+  authentication: [dept-keys]
+  authorization:
+    pre_invocation:
+      - "require(authenticated)"
+routes:
+  - tool: weather_get_weather
+    authorization:
+      pre_invocation:
+        - "require(subject.id == 'alice')"
+"#,
+        keys_path = keys_path.display(),
+    );
+    std::fs::write(dir.join("policy.yaml"), policy).expect("write policy.yaml");
+}
+
+/// Per-caller allow and deny on a hosted MCP call in loop round two.
+///
+/// The model emits the tool call in round one; `openai_mcp_connector` executes
+/// `tools/call` on the IRR re-entry round, whose request begins with empty
+/// headers. The connector captures the trusted forwarded-credential view on the
+/// initial round and re-projects it on every later round, so the outbound-chain
+/// `policy` resolves each caller on the round-two call: `dept-test-alice` is
+/// allowed and the server executes the call, `dept-test-bob` is denied and the
+/// server never sees it. Neither identity can be supplied by the model or
+/// re-injected by the client on the re-entry round.
+#[test]
+fn full_flow_mcp_policy_decides_per_caller_in_round_two() {
+    let model = StatefulCapturingBackend::new(vec![
+        (200, mcp_function_call_round()),
+        (200, mcp_final_round()),
+        (200, mcp_function_call_round()),
+        (200, mcp_final_round()),
+    ])
+    .start_with_shutdown();
+    let mcp = start_mcp_mock_server_with_config(McpMockConfig {
+        enforce_sessions: true,
+        tools: vec![McpToolFixture::new("get_weather")],
+        ..McpMockConfig::default()
+    });
+    let clock = start_clock_mcp_server();
+    let nemo = start_backend_with_shutdown(r#"{"status":"passed","content":"safe"}"#);
+    let dir = tempfile::tempdir().expect("policy tempdir");
+    write_caller_policy(dir.path());
+    let proxy_port = free_port();
+    let db = TempSqlite::new("full_flow_mcp_caller_identity");
+    let yaml = std::fs::read_to_string(example_config_path("openai/responses/full-flow-agentic.yaml"))
+        .expect("example config should exist");
+    let yaml = yaml
+        .replace("sqlite://responses.db?mode=rwc", db.url())
+        .replace("env_var: WEB_SEARCH_API_KEY", "value: test-key")
+        .replace(
+            "config_path: examples/configs/openai/responses/full-flow-agentic.ppe.yaml",
+            &format!("config_path: {}", dir.path().join("policy.yaml").display()),
+        )
+        .replace(
+            concat!(
+                "                require_connector: true\n",
+                "                forward_headers:\n",
+                "                  - x-tenant-id\n",
+                "                  - x-user-id\n",
+            ),
+            concat!(
+                "                require_connector: true\n",
+                "                forward_headers:\n",
+                "                  - x-tenant-id\n",
+                "                  - x-user-id\n",
+                "                  - x-user-dept-key\n",
+            ),
+        );
+    let patched = patch_yaml(
+        &yaml,
+        proxy_port,
+        &HashMap::from([
+            ("127.0.0.1:3001", model.port()),
+            ("127.0.0.1:8001", mcp.port()),
+            ("127.0.0.1:8002", clock.port()),
+            ("127.0.0.1:3003", nemo.port()),
+        ]),
+    );
+    let config = praxis_core::config::Config::from_yaml(&patched).expect("patched config should parse");
+    let proxy = start_proxy(&config);
+
+    let request = json!({
+        "model": "gpt-4.1",
+        "input": "What is the weather in SF?",
+        "tools": [{
+            "type": "mcp",
+            "server_label": "weather",
+            "connector_id": "trusted-mcp",
+            "allowed_tools": ["weather_get_weather"],
+            "require_approval": "never"
+        }]
+    });
+
+    // Alice: the captured credential reaches the round-two dispatch, the
+    // outbound-chain policy admits her subject, and the server executes the call.
+    let alice = json_post_with_mcp_context("/v1/responses", &request.to_string(), MCP_CREDENTIAL, MCP_ASSERTION)
+        .replacen("\r\n\r\n", "\r\nx-user-dept-key: Bearer dept-test-alice\r\n\r\n", 1);
+    let raw = http_send(proxy.addr(), &alice);
+    assert_eq!(parse_status(&raw), 200, "alice's round trip should succeed: {raw}");
+    assert!(
+        parse_body(&raw).contains("mock result for get_weather"),
+        "alice's round-two call is allowed: {raw}"
+    );
+    assert_eq!(mcp.tool_call_count("get_weather"), 1);
+
+    // Bob: authenticated, so discovery succeeds, but the round-two call is
+    // denied by the per-caller rule and never reaches the server.
+    let bob = json_post_with_mcp_context("/v1/responses", &request.to_string(), MCP_CREDENTIAL, MCP_ASSERTION)
+        .replacen("\r\n\r\n", "\r\nx-user-dept-key: Bearer dept-test-bob\r\n\r\n", 1);
+    let raw = http_send(proxy.addr(), &bob);
+    assert_eq!(
+        parse_status(&raw),
+        200,
+        "a denied tool is a tool error, not a request error: {raw}"
+    );
+    let response: Value = serde_json::from_str(&parse_body(&raw)).expect("response should be JSON");
+    let call = response["output"]
+        .as_array()
+        .and_then(|items| items.iter().find(|item| item["type"] == "mcp_call"))
+        .unwrap_or_else(|| panic!("bob's denied call should be an mcp_call item: {response:#}"));
+    assert!(
+        call["error"].is_object() || call["error"].is_string(),
+        "denied call carries an error: {call:#}"
+    );
+    assert_eq!(
+        mcp.tool_call_count("get_weather"),
+        1,
+        "bob's denied round-two call never reaches the server"
+    );
+    assert_eq!(
+        model.requests().len(),
+        4,
+        "each caller's loop runs one dispatch round and one final round"
+    );
+}
+
 /// `require_connector` rejects a client-selected MCP `server_url` before any
 /// request reaches it.
 #[test]
