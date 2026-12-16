@@ -1,0 +1,35 @@
+# Publish resource pressure on /metrics so operators can monitor the gateway
+# approaching its configured limits. Gauges are off unless explicitly enabled;
+# enabling them does not enable overload actions.
+#
+# Try it:
+#   cargo run -p praxis-ai-proxy -- -c examples/configs/overload-gauges.yaml
+#   curl http://127.0.0.1:9901/metrics
+
+admin:
+  metrics_address: "127.0.0.1:9901"
+
+runtime:
+  overload_gauges: true
+  max_connections: 1000
+
+listeners:
+  - name: web
+    address: "127.0.0.1:8080"
+    filter_chains: [main]
+
+filter_chains:
+  - name: main
+    filters:
+      - filter: router
+        routes:
+          - path_prefix: "/"
+            cluster: backend
+      - filter: load_balancer
+        clusters:
+          - name: backend
+            endpoints:
+              - "127.0.0.1:3000"
+
+insecure_options:
+  allow_private_endpoints: true

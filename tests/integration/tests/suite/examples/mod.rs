@@ -6,6 +6,7 @@
 #[cfg(feature = "complexity-policy")]
 mod complexity_policy;
 mod operation_classifier;
+mod overload_gauges;
 mod test_utils;
 #[expect(unreachable_pub)]
 pub use test_utils::load_example_config;
