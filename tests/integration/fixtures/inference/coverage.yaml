@@ -22,7 +22,7 @@ features:
     scopes:
       - model_selection
     status: synthetic_only
-    reason: This replay covers stock respect-client behavior. Controlled HTTP tests verify respect-client forwarding of unrepresentable numeric extensions and auto-route token preservation with an injected selector; parsed JSON fixture comparisons cannot establish these properties.
+    reason: This replay covers stock respect-client behavior. Controlled HTTP tests exercise the complexity policy, distinct pool receipts and actual fixed token reservations with synthetic classifier outcomes. Production classifier and cancellation coverage are pending.
     scenarios:
       - routing/respect-client
     providers:
@@ -405,6 +405,16 @@ features:
       synthetic:
         status: synthetic_only
   - id: responses.chat.response.text
+    scopes:
+      - openai_responses_to_chat_completions
+    status: synthetic_only
+    scenarios:
+      - responses/chat-basic-nonstream
+      - responses/chat-basic-stream
+    providers:
+      synthetic:
+        status: synthetic_only
+  - id: responses.chat.usage.missing_total
     scopes:
       - openai_responses_to_chat_completions
     status: synthetic_only

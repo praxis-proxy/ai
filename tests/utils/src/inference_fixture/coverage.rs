@@ -1278,6 +1278,7 @@ mod tests {
                 vec!["openai_responses_to_chat_completions"],
                 vec!["openai_responses_to_chat_completions"],
                 vec!["openai_responses_to_chat_completions"],
+                vec!["openai_responses_to_chat_completions"],
                 vec!["responses_agentic_loop"],
                 vec!["responses_agentic_loop"],
                 vec!["responses_agentic_loop"],
@@ -1418,6 +1419,7 @@ mod tests {
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
                 CoverageStatus::LiveCovered,
                 CoverageStatus::LiveCovered,
                 CoverageStatus::SyntheticOnly,
@@ -1494,7 +1496,7 @@ mod tests {
                 CoverageStatus::SyntheticOnly,
             ]
         );
-        assert_eq!(report.features_total, 125, "manifest feature inventory count");
+        assert_eq!(report.features_total, 126, "manifest feature inventory count");
         assert_eq!(report.scenarios_total, 95, "manifest scenario inventory count");
         assert_eq!(report.recordings_total, 100, "manifest recording inventory count");
         assert_eq!(
@@ -1797,6 +1799,13 @@ mod tests {
                 ),
                 (
                     &"responses.chat.response.text".to_owned(),
+                    &vec![
+                        "responses/chat-basic-nonstream".to_owned(),
+                        "responses/chat-basic-stream".to_owned(),
+                    ]
+                ),
+                (
+                    &"responses.chat.usage.missing_total".to_owned(),
                     &vec![
                         "responses/chat-basic-nonstream".to_owned(),
                         "responses/chat-basic-stream".to_owned(),
@@ -2264,7 +2273,7 @@ mod tests {
                     "Replay covers the private Chat tool shape. You.com optional result fields are covered by tests/integration/sdk/test_you_web_search.py through buffered and streaming OpenAI and Anthropic proxy loops; independent search callouts are outside the one-exchange replay model.",
                 ),
                 "model_selection.respect_client" => Some(
-                    "This replay covers stock respect-client behavior. Controlled HTTP tests verify respect-client forwarding of unrepresentable numeric extensions and auto-route token preservation with an injected selector; parsed JSON fixture comparisons cannot establish these properties.",
+                    "This replay covers stock respect-client behavior. Controlled HTTP tests exercise the complexity policy, distinct pool receipts and actual fixed token reservations with synthetic classifier outcomes. Production classifier and cancellation coverage are pending.",
                 ),
                 "responses.native.request" => Some(
                     "Native request ordering also has controlled local Files API and SDK evidence; independent file callouts are outside the one-exchange replay model.",
@@ -2605,6 +2614,7 @@ mod tests {
                 "responses.chat.shared_controls",
                 "responses.chat.text_format_defaults",
                 "responses.chat.access_programs",
+                "responses.chat.usage.missing_total",
             ]
         );
         assert_eq!(responses_chat.turns.len(), 2);
@@ -2828,7 +2838,11 @@ mod tests {
         assert_eq!(responses_chat_stream.upstream_authority, "127.0.0.1:3001");
         assert_eq!(
             responses_chat_stream.features,
-            ["responses.chat.request", "responses.chat.response.text"]
+            [
+                "responses.chat.request",
+                "responses.chat.response.text",
+                "responses.chat.usage.missing_total",
+            ]
         );
         assert_eq!(responses_chat_stream.turns.len(), 1);
         let turn = &responses_chat_stream.turns[0];
