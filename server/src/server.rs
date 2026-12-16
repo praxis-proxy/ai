@@ -123,6 +123,19 @@ fn boot_server(
     // series appear on `/metrics` before any NeMo traffic.
     praxis_ai_filters::seed_guardrail_callout_metrics();
 
+    if config.runtime.overload_gauges {
+        server
+            .server_mut()
+            .add_service(pingora_core::services::background::background_service(
+                "overload-pressure",
+                crate::overload::PressureSampler {
+                    heap_max_bytes: config.runtime.max_memory_bytes,
+                    bands: config.runtime.overload_thresholds,
+                    signal: state.pipelines.overload(),
+                },
+            ));
+    }
+
     // Provision response-store backends as a serving-runtime startup service.
     // The service holds Pingora's ready notifier until every initial pool is
     // open and exits startup on a terminal failure.
