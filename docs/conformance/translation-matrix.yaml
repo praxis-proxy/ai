@@ -561,7 +561,7 @@ surfaces:
           the translator. How each pipeline routes or refuses WebSocket upgrades
           is config-specific; see
           docs/filters/apis/openai_responses_to_chat_completions.md.
-        evidence: apis/src/openai/responses/responses_to_chat_completions/mod.rs:927-929; apis/src/openai/responses/responses_to_chat_completions/mod.rs:1249-1291
+        evidence: apis/src/openai/responses/responses_to_chat_completions/mod.rs:937-939; apis/src/openai/responses/responses_to_chat_completions/mod.rs:1251-1301
       error-envelope:
         status: translated-lossy
         note: >-

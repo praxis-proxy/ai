@@ -143,7 +143,16 @@ struct ChatStreamOutputHandoff(usize);
 /// operation an earlier filter answers first (for example
 /// `openai_responses_store` serving the cancel, get, delete, and
 /// list-input-items operations where configured) never reaches this guard.
-/// WebSocket upgrades never reach it.
+///
+/// WebSocket upgrades never reach it either. The filter declares optional
+/// request-body access, so it does not refuse an upgrade itself; the
+/// surrounding pipeline keeps upgrades away. Depending on the config that is
+/// a dedicated WebSocket route handled natively (e.g. `full-flow-agentic.yaml`
+/// binds `GET /v1/responses` with an `Upgrade` header to a WebSocket backend),
+/// an `iterative_request_router` whose required request body makes core refuse
+/// the opaque upgrade with a 403 (e.g. `responses-to-chat-completions.yaml`),
+/// or an exact-path router that leaves a `GET /v1/responses` upgrade unrouted
+/// (the IRR-less fixture configs, which expose only `/v1/chat/completions`).
 ///
 /// Configure `path_rewrite` after this filter when the upstream endpoint must
 /// change from `/v1/responses` to `/v1/chat/completions`.
