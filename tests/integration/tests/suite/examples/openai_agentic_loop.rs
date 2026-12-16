@@ -2836,9 +2836,10 @@ mod codex_termination {
             "{}: the client should make a bounded, non-zero number of attempts, saw {attempts}",
             verdict.label()
         );
-        assert!(
-            search_calls.load(Ordering::SeqCst) >= 1,
-            "{}: the hosted search must execute before screening",
+        assert_eq!(
+            search_calls.load(Ordering::SeqCst),
+            attempts,
+            "{}: each bound reconnect repeats the hosted tool work once",
             verdict.label()
         );
         if let Some(nemo) = &nemo {
