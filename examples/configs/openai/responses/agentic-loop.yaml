@@ -165,6 +165,8 @@ listeners:
     filter_chains: [agentic-pipeline]
 
 clusters:
+  - name: vector-stores
+    endpoints: ["127.0.0.1:8001"]
   - name: "inference-backend"
     endpoints:
       - "127.0.0.1:3001"
@@ -318,13 +320,12 @@ filter_chains:
               # body and never decides whether another round runs, so it is inert
               # unless the model emits a hosted file_search_call.
               - filter: openai_file_search_dispatch
-                vector_store_url: http://127.0.0.1:8001
+                cluster: vector-stores
                 # Every vector-store sub-request runs through this chain. It may
                 # be inline ({ name, filters }) or a named top-level
                 # filter_chains reference; the chain-aware production builder
                 # resolves both forms inside iterative_request_router steps. The
-                # destination comes from vector_store_url, so the chain never
-                # selects an upstream.
+                # vector-stores cluster sets the destination.
                 outbound_chain:
                   name: vector-store-outbound
                   filters:
@@ -371,7 +372,5 @@ filter_chains:
 
 insecure_options:
   allow_private_endpoints: true # example proxies to local backends
-  # Central SSRF control for outbound callouts: permits the vector_store_url's
-  # resolved address to be private/loopback at connect time. Required only when
-  # the vector store runs on a private network (e.g. local development).
+  # Other URL-based callouts can reach private development backends.
   allow_private_upstreams: true

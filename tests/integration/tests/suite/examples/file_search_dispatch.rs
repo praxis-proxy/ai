@@ -143,6 +143,106 @@ fn file_search_callout_example_runs_model_search_model_round_trip() {
     }
 }
 
+/// Find the vector-store cluster in the shipped example.
+fn vector_store(config: &mut Config) -> &mut praxis_core::config::Cluster {
+    config
+        .clusters
+        .iter_mut()
+        .find(|cluster| cluster.name.as_ref() == "vector-stores")
+        .expect("vector-store cluster")
+}
+
+/// Run one file-search turn against the supplied, fully configured destination.
+fn search_cluster_turn(configure: impl FnOnce(u16) -> Config) -> String {
+    let model = start_stateful_backend(vec![
+        (
+            200,
+            json!({"id":"resp_search","object":"response","status":"completed","output":[{
+                "id":"fs_1","type":"file_search_call","status":"searching","queries":["Q4"]
+            }]})
+            .to_string(),
+        ),
+        (
+            200,
+            json!({"id":"resp_final","object":"response","status":"completed","output":[{
+                "id":"msg_final","type":"message","role":"assistant","status":"completed",
+                "content":[{"type":"output_text","text":"Done","annotations":[]}]
+            }]})
+            .to_string(),
+        ),
+    ]);
+    let config = configure(model.port());
+    let proxy = start_file_search_proxy(&config);
+    http_send(
+        proxy.addr(),
+        &json_post(
+            "/v1/responses",
+            r#"{"model":"llama-3.3-70b","input":"Find Q4","tools":[{"type":"file_search","vector_store_ids":["vs_q4"]}]}"#,
+        ),
+    )
+}
+
+#[test]
+fn file_search_cluster_requires_client_certificate() {
+    let certificates = praxis_test_utils::TestCertificates::generate();
+    let client = certificates.generate_client_cert();
+    let port = praxis_test_utils::start_mtls_backend(&certificates, r#"{"data":[]}"#);
+    for (with_identity, expected) in [(false, 502), (true, 200)] {
+        let response = search_cluster_turn(|model_port| {
+            let mut config = load_file_search_callout_config(
+                free_port(),
+                &HashMap::from([("127.0.0.1:8001", port), ("127.0.0.1:3001", model_port)]),
+            );
+            let mut tls = json!({"sni":"localhost", "ca":{"ca_path":certificates.ca_cert_path}});
+            if with_identity {
+                tls["client_cert"] = json!({"cert_path":client.cert_path, "key_path":client.key_path});
+            }
+            vector_store(&mut config).tls = Some(serde_json::from_value(tls).unwrap());
+            config
+        });
+        assert_eq!(
+            parse_status(&response),
+            expected,
+            "client identity present={with_identity}: {response}"
+        );
+    }
+}
+
+#[test]
+fn file_search_cluster_enforces_private_address_configuration() {
+    let source = std::fs::read_to_string(praxis_test_utils::example_config_path(
+        "openai/responses/file-search-dispatch.yaml",
+    ))
+    .unwrap();
+    let denied_literal = source.replace("allow_private_endpoints: true", "allow_private_endpoints: false");
+    let error = Config::from_yaml(&denied_literal).expect_err("private literal requires opt-in");
+    let message = error.to_string();
+    assert!(
+        message.contains("cluster 'vector-stores'") && message.contains("allow_private_endpoints"),
+        "{message}"
+    );
+
+    let search = start_capturing_backend(r#"{"data":[]}"#);
+    for (global_opt_in, trusted_endpoint, expected) in [(false, false, 502), (true, false, 200), (false, true, 502)] {
+        let response = search_cluster_turn(|model_port| {
+            let mut config =
+                load_file_search_callout_config(free_port(), &HashMap::from([("127.0.0.1:3001", model_port)]));
+            vector_store(&mut config).endpoints =
+                serde_json::from_value(json!([format!("localhost:{}", search.port())])).unwrap();
+            config.insecure_options.allow_private_upstreams = global_opt_in;
+            if trusted_endpoint {
+                vector_store(&mut config).trusted_private_endpoints = vec!["localhost".to_owned()];
+            }
+            config
+        });
+        assert_eq!(
+            parse_status(&response),
+            expected,
+            "global={global_opt_in}, trusted={trusted_endpoint}: {response}"
+        );
+    }
+}
+
 #[test]
 fn reused_file_search_ids_do_not_restore_response_wide_budget() {
     let file_call = |query: &str| {

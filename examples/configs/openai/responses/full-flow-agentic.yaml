@@ -358,6 +358,8 @@ listeners:
 #      No shared condition (see that chain's note).
 #   4. unsupported-method returns 405 if no handler accepted the request.
 clusters:
+  - name: vector-stores
+    endpoints: ["127.0.0.1:3002"]
   - name: "chat-completions-backend"
     endpoints:
       - "127.0.0.1:3001"
@@ -891,14 +893,10 @@ filter_chains:
               # response body and never decides whether another round runs,
               # so it is inert unless the model emits a hosted file_search_call.
               - filter: openai_file_search_dispatch
-                vector_store_url: http://127.0.0.1:3002
+                cluster: vector-stores
                 user_credential: ogx_files
-                # Every vector-store sub-request runs through the filtered
-                # subrequest executor, which enforces destination authority,
-                # DNS/SSRF, TLS/SNI, and Host centrally (destination from
-                # vector_store_url) — this holds even with an empty or omitted
-                # chain. The outbound chain only re-projects the trusted
-                # tenant/subject identity from the StateOwner extension.
+                # The cluster supplies TLS and address policy. The outbound chain
+                # projects the trusted tenant and subject for the vector store.
                 outbound_chain:
                   name: vector-store-outbound
                   filters:
@@ -1059,5 +1057,5 @@ filter_chains:
 
 insecure_options:
   allow_private_endpoints: true # example proxies to local backends
-  # The vector-store URL callout uses a private backend.
+  # The NeMo guardrails callout uses a private endpoint.
   allow_private_upstreams: true

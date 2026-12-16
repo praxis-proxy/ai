@@ -2621,7 +2621,7 @@ const PIPELINE = {
       "order": 26,
       "phase": "IRR step request-phase dispatcher; executes at request-body EOS on re-entry; no response phase; inert until model emits file_search_call",
       "config": {
-        "vector_store_url": "http://127.0.0.1:3002",
+        "cluster": "vector-stores",
         "user_credential": "ogx_files",
         "outbound_chain": "vector-store-outbound (project_state_owner_headers x-tenant-id/x-user-id)",
         "timeout_ms": 5000,
@@ -4302,6 +4302,15 @@ const PIPELINE = {
       "routedBy": "router path_prefix /v1/files (application_provider direct)"
     },
     {
+      "name": "vector-stores",
+      "endpoints": [
+        "127.0.0.1:3002"
+      ],
+      "definedIn": "top-level clusters",
+      "routedBy": "openai_file_search_dispatch stages this cluster for hosted file search",
+      "note": "Core injects the caller-scoped ogx_files credential after the outbound chain"
+    },
+    {
       "name": "vector-stores-backend",
       "endpoints": [
         "127.0.0.1:3002"
@@ -4368,7 +4377,7 @@ const PIPELINE = {
       "name": "Vector store",
       "endpoint": "http://127.0.0.1:3002",
       "usedBy": [
-        "openai_file_search_dispatch (vector_store_url)",
+        "openai_file_search_dispatch (cluster)",
         "vector-stores-backend cluster (/v1/vector_stores direct-services branch)"
       ],
       "credential": "user_credential ogx_files (per-user slot from x-user-ogx-key) injected on file_search callouts"
@@ -4656,11 +4665,11 @@ const WIRE = {
     "resBody": "{\n  \"id\": \"resp_final\",\n  \"object\": \"response\",\n  \"status\": \"completed\",\n  \"model\": \"gpt-4.1\",\n  \"output\": [\n    {\n      \"id\": \"fs_1\",\n      \"type\": \"file_search_call\",\n      \"status\": \"completed\",\n      \"queries\": [\n        \"deployment instructions\"\n      ],\n      \"results\": [\n        {\n          \"file_id\": \"file-readme\",\n          \"filename\": \"README.md\",\n          \"score\": 0.92,\n          \"content\": [\n            {\n              \"type\": \"text\",\n              \"text\": \"Deploy the gateway by building the container image with `make container`, then run it behind an auth boundary.\"\n            }\n          ],\n          \"attributes\": null\n        }\n      ]\n    },\n    {\n      \"id\": \"msg_final\",\n      \"type\": \"message\",\n      \"role\": \"assistant\",\n      \"status\": \"completed\",\n      \"content\": [\n        {\n          \"type\": \"output_text\",\n          \"text\": \"Deploy by building the container image and running it.\",\n          \"annotations\": [\n            {\n              \"type\": \"file_citation\",\n              \"file_id\": \"file-readme\",\n              \"filename\": \"README.md\",\n              \"index\": 54\n            }\n          ]\n        }\n      ]\n    }\n  ],\n  \"usage\": {\n    \"input_tokens\": 30,\n    \"output_tokens\": 12,\n    \"total_tokens\": 42\n  }\n}",
     "notes": "Buffered final composed object after a 2-round model-\u003etool-\u003emodel loop. Round 1: model emits a pending file_search_call (id fs_1, status \"searching\", queries). openai_file_search_dispatch POSTs a vector-store query to 127.0.0.1:3002 with body {\"query\":\"deployment instructions\",\"rewrite_query\":false}, authenticating with the ogx_files slot (Authorization: Bearer integration-ogx-key captured from x-user-ogx-key) and projected x-tenant-id/x-user-id headers; it reconciles results in place. Round 2: model composes the answer with a \u003c|file-readme|\u003e marker; the citation rewriter strips the marker (popping the preceding space) and appends a file_citation annotation at cleaned-text index 54. openai_agentic_loop publishes action=done. results[] appears only because include:[\"file_search_call.results\"] was requested (otherwise stripped). usage aggregates both rounds (10+20 / 5+7 / 15+27).",
     "provenance": [
-      "tests/integration/tests/suite/examples/full_flow_agentic.rs:1190-1305",
+      "tests/integration/tests/suite/examples/full_flow_agentic.rs:2107-2245",
       "tests/integration/tests/suite/examples/file_search_dispatch.rs:37-146",
       "apis/src/openai/responses/file_search_dispatch/citations.rs:158-213",
       "apis/src/openai/include.rs:206-224",
-      "examples/configs/openai/responses/full-flow-agentic.yaml:585-607"
+      "examples/configs/openai/responses/full-flow-agentic.yaml:888-903"
     ]
   },
   "S6": {
@@ -5055,15 +5064,16 @@ const TIMELINE = {
         "kind": "request",
         "title": "openai_file_search_dispatch searches the vector store",
         "channel": "POST http://127.0.0.1:3002/v1/vector_stores/vs_q4/search",
-        "note": "VERIFIED. Exactly one POST callout (S5 asserts search_callouts.len()==1 at :1281-1283). Body shape confirmed by the sibling assertion query==\"What were the Q4 results?\" + rewrite_query==false (file_search_dispatch.rs:131-133) and by VectorStoreSearchRequest (client.rs:120-143, rewrite_query always false at :138/:159). URL path v1/vector_stores/{store_id}/search built by search_url/resource_url (client.rs:887-903); destination is vector_store_url http://127.0.0.1:3002 (config :586). Headers asserted at :1284-1304: authorization: bearer integration-ogx-key (scoped ogx_files slot, NOT client search-key), x-tenant-id, x-user-id, no x-auth-*. Outbound chain sets X-Vector-Store-Client: praxis-ai-gateway (config :596-599). Request also carries optional filters/max_num_results/ranking_options/search_mode (omitted, skip_serializing_if none, not asserted).",
+        "note": "The file-search round trip sends one POST to the vector-stores cluster. Core injects the ogx_files credential after the outbound chain for the staged cluster. The outbound chain adds tenant and user headers from the trusted owner.",
         "bodyKind": "json",
         "body": "{\"query\": \"What were the Q4 results?\", \"rewrite_query\": false}",
         "provenance": [
-          "tests/integration/tests/suite/examples/file_search_dispatch.rs:131-133",
-          "tests/integration/tests/suite/examples/full_flow_agentic.rs:1281-1304",
+          "tests/integration/tests/suite/examples/file_search_dispatch.rs:129-131",
+          "tests/integration/tests/suite/examples/full_flow_agentic.rs:2217-2244",
           "apis/src/openai/responses/file_search_dispatch/client.rs:120-143",
-          "apis/src/openai/responses/file_search_dispatch/client.rs:786-902",
-          "examples/configs/openai/responses/full-flow-agentic.yaml:585-607"
+          "apis/src/openai/responses/file_search_dispatch/client.rs:796-812",
+          "apis/src/openai/responses/file_search_dispatch/client.rs:909-927",
+          "examples/configs/openai/responses/full-flow-agentic.yaml:888-903"
         ]
       },
       {

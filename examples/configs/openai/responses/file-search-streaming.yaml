@@ -26,20 +26,15 @@
 # into one logical Responses stream.
 #
 # Configuration:
-#   vector_store_url:         Vector store API base URL. Structural validation at
-#                             startup rejects a non-http(s) scheme, userinfo, or a
-#                             query/fragment. Private/loopback targets (literal or
-#                             resolved) are gated at connect time and permitted
-#                             only when insecure_options.allow_private_upstreams
-#                             is set.
+#   cluster:                  Top-level vector-store destination.
+#   path:                     Vector-store API base path (default /).
 #   outbound_chain:           Filter chain every vector-store sub-request runs
 #                             through (cross-cutting concerns such as credential
 #                             injection). May be inline ({ name, filters }) or a
 #                             named top-level filter_chains reference. The
 #                             chain-aware production builder resolves both forms
 #                             inside iterative_request_router steps. The
-#                             destination comes from vector_store_url, so the
-#                             chain never selects an upstream.
+#                             cluster sets the destination.
 #   timeout_ms:               Whole-call timeout in milliseconds
 #   max_response_bytes:       Maximum response bytes retained per callout
 #   max_total_response_bytes: Maximum successful bytes across one fan-out
@@ -87,13 +82,12 @@ filter_chains:
               # inside ResponsesState.accumulated_output. It never parses the
               # response body and never decides whether another round runs.
               - filter: openai_file_search_dispatch
-                vector_store_url: http://127.0.0.1:8001
+                cluster: vector-stores
                 # Every vector-store sub-request runs through this chain. It may
                 # be inline ({ name, filters }) or a named top-level
                 # filter_chains reference; the chain-aware production builder
                 # resolves both forms inside iterative_request_router steps. The
-                # destination comes from vector_store_url, so the chain never
-                # selects an upstream.
+                # vector-stores cluster sets the destination.
                 outbound_chain:
                   name: vector-store-outbound
                   filters:
@@ -138,9 +132,9 @@ filter_chains:
               - default: true
                 done: true
 
+clusters:
+  - name: vector-stores
+    endpoints: ["127.0.0.1:8001"]
+
 insecure_options:
   allow_private_endpoints: true # example proxies to local backends
-  # Central SSRF control for outbound callouts: permits the vector_store_url's
-  # resolved address to be private/loopback at connect time. Required only when
-  # the vector store runs on a private network (e.g. local development).
-  allow_private_upstreams: true
