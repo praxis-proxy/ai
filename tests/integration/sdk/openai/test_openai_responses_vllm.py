@@ -12981,9 +12981,7 @@ def chat_logprob_bytes_client(tmp_path, request, null_target):
     config = (repo / "examples/configs/openai/responses/responses-to-chat-completions.yaml").read_text()
     config = config.replace("127.0.0.1:8080", f"127.0.0.1:{port}")
     config = config.replace("127.0.0.1:3001", f"127.0.0.1:{server.server_port}")
-    config = config.replace(
-        "sqlite://responses.db?mode=rwc", f"sqlite://{database_path}?mode=rwc"
-    )
+    config = _patch_store_backend(config, str(database_path))
     config_path = tmp_path / "proxy.yaml"
     config_path.write_text(config)
     log_path = tmp_path / "proxy.log"
@@ -13006,7 +13004,7 @@ def chat_logprob_bytes_client(tmp_path, request, null_target):
                 time.sleep(0.05)
             else:
                 pytest.fail("SQLite response storage did not initialize")
-            yield client, captured, database_path
+            yield client, captured, None if DATABASE_URL.startswith("postgres") else database_path
         finally:
             client.close()
             proc.send_signal(signal.SIGINT)
@@ -13037,8 +13035,9 @@ def test_chat_logprob_bytes_contract(chat_logprob_bytes_client, null_target, str
         with pytest.raises(APIStatusError) as error:
             client.responses.create(**options)
         assert error.value.status_code == 500, error.value
-        with closing(sqlite3.connect(database_path)) as store:
-            assert store.execute("SELECT COUNT(*) FROM openai_responses").fetchone()[0] == 0
+        if database_path is not None:
+            with closing(sqlite3.connect(database_path)) as store:
+                assert store.execute("SELECT COUNT(*) FROM openai_responses").fetchone()[0] == 0
     else:
         response = client.responses.create(**options)
         if stream:
