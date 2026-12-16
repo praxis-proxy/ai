@@ -2663,9 +2663,9 @@ fn write_caller_policy(dir: &std::path::Path) {
     for caller in ["alice", "bob"] {
         keys.push_str("  - hash: sha256:");
         for byte in sha256(format!("{KEY_PREFIX}{caller}").as_bytes()) {
-            let _ = write!(keys, "{byte:02x}");
+            let _infallible = write!(keys, "{byte:02x}");
         }
-        let _ = writeln!(keys, "\n    user: {caller}");
+        let _infallible = writeln!(keys, "\n    user: {caller}");
     }
     let keys_path = dir.join("keys.yaml");
     std::fs::write(&keys_path, keys).expect("write keys.yaml");

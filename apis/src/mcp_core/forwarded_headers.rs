@@ -58,7 +58,7 @@ pub(crate) fn forwarded_callout_headers(ctx: &mut HttpFilterContext<'_>, configu
 }
 
 #[cfg(test)]
-#[expect(clippy::expect_used, clippy::unwrap_used, reason = "tests")]
+#[expect(clippy::unwrap_used, reason = "tests")]
 mod tests {
     use http::{HeaderValue, Method};
     use praxis_filter::{Request, TrustedHeaderMutation};
