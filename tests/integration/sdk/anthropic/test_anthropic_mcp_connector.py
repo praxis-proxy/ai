@@ -21,6 +21,9 @@ The `TestAnthropicMcpBrokerChain` cases drive `anthropic/mcp-broker-chain.yaml`
 instead: the request names the `tools` connector, and the `mcp` broker in the
 connector's outbound chain answers the MCP session and reaches the stub.
 
+The `TestAnthropicMcpBrokerTwoServers` cases put two real MCP servers, built on
+the official Python MCP SDK, behind the same broker.
+
 The `TestAnthropicMcpRequestNamedServers` cases drive
 `anthropic/mcp-request-named-servers.yaml`: the request names its own MCP
 server, which receives only the request's credential, and `policy` in the
@@ -37,6 +40,7 @@ Environment variables:
 import gzip
 import json
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -52,7 +56,11 @@ from urllib.parse import urlsplit
 import pytest
 from anthropic import APIStatusError, Anthropic, BadRequestError, InternalServerError
 
-from mcp_stub import McpStub, weather_result
+from mcp_stub import McpStub, two_server_broker_config, weather_result
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from mcp_sdk_harness import McpSdkServer  # noqa: E402
 
 CONFIG_PATH = "examples/configs/anthropic/mcp-connector.yaml"
 EXAMPLE_MCP_URL = "http://127.0.0.1:9100/mcp"
@@ -795,6 +803,7 @@ class _BrokerModelHandler(BaseHTTPRequestHandler):
     """Ask for the allowed and the denied broker tool, then answer."""
 
     protocol_version = "HTTP/1.1"
+    tool_names = (BROKER_ALLOWED, BROKER_DENIED)
 
     def do_POST(self):  # noqa: N802 (http.server API)
         length = int(self.headers.get("Content-Length", "0"))
@@ -805,8 +814,8 @@ class _BrokerModelHandler(BaseHTTPRequestHandler):
             content, stop = [{"type": "text", "text": FINAL_TEXT}], "end_turn"
         else:
             content = [
-                {"type": "tool_use", "id": "toolu_allowed", "name": BROKER_ALLOWED, "input": {"city": "Paris"}},
-                {"type": "tool_use", "id": "toolu_denied", "name": BROKER_DENIED, "input": {"city": "Paris"}},
+                {"type": "tool_use", "id": f"toolu_{index}", "name": name, "input": {"city": "Paris"}}
+                for index, name in enumerate(self.tool_names)
             ]
             stop = "tool_use"
         if request.get("stream"):
@@ -861,10 +870,26 @@ def broker_stack(request):
     model = ThreadingHTTPServer(("127.0.0.1", model_port), _BrokerModelHandler)
     model.captured = []
     threading.Thread(target=model.serve_forever, daemon=True).start()
-    mcp = McpStub().start()
+    outage = getattr(request, "param", None)
+    mcp = McpStub(fail_discovery=outage is not None).start()
     proxy_port = _free_port()
     with open(BROKER_CONFIG_PATH) as f:
         config = f.read()
+    anchor = "                    - filter: load_balancer\n"
+    assert config.count(anchor) == 1
+    if outage == "full":
+        before, tools = config.split("                          tools:\n", 1)
+        _, after = tools.split(anchor, 1)
+        config = before + "                          discover: true\n\n" + anchor + after
+    elif outage == "partial":
+        config = config.replace(
+            anchor,
+            "                        - name: unavailable\n"
+            "                          cluster: weather-mcp\n"
+            "                          path: /mcp\n"
+            "                          discover: true\n\n"
+            + anchor,
+        )
     for old, new in [
         ("127.0.0.1:8080", f"127.0.0.1:{proxy_port}"),
         ('endpoints: ["127.0.0.1:3001"]', f'endpoints: ["127.0.0.1:{model_port}"]'),
@@ -878,12 +903,17 @@ def broker_stack(request):
         f.write(config)
     log_fd, log_path = tempfile.mkstemp(suffix=".log")
     log_file = os.fdopen(log_fd, "w")
-    proc = subprocess.Popen([binary, "-c", config_path], stdout=log_file, stderr=subprocess.STDOUT)
+    proc = subprocess.Popen(
+        [binary, "-c", config_path],
+        stdout=log_file,
+        stderr=subprocess.STDOUT,
+        env={**os.environ, "RUST_LOG": "info,praxis_ai_apis::mcp_client=debug"},
+    )
     started = False
     try:
         _wait_for_proxy(proxy_port)
         started = True
-        yield {"proxy_port": proxy_port, "model": model, "mcp": mcp}
+        yield {"proxy_port": proxy_port, "model": model, "mcp": mcp, "log": Path(log_path)}
     finally:
         proc.send_signal(signal.SIGINT)
         try:
@@ -957,6 +987,40 @@ def _assert_broker_round(response, broker_stack):
 
 
 class TestAnthropicMcpBrokerChain:
+    @pytest.mark.parametrize("broker_stack", ["full"], indirect=True)
+    def test_discovery_failure_returns_messages_error(self, broker_client, broker_stack):
+        with pytest.raises(InternalServerError) as failure:
+            broker_client.beta.messages.create(**_broker_kwargs())
+
+        assert failure.value.status_code == 502
+        assert failure.value.response.json() == {
+            "type": "error",
+            "request_id": None,
+            "error": {
+                "type": "api_error",
+                "message": "mcp_servers[0]: the MCP server could not list its tools",
+            },
+        }
+        assert len(broker_stack["mcp"].calls("tools/list")) == 1
+        assert broker_stack["mcp"].calls("tools/call") == []
+        assert broker_stack["model"].captured == []
+
+    @pytest.mark.parametrize("broker_stack", ["partial"], indirect=True)
+    def test_partial_discovery_keeps_tools_and_reports_failed_server(self, broker_client, broker_stack):
+        response = broker_client.beta.messages.create(**_broker_kwargs())
+
+        assert response.content[-1].text == FINAL_TEXT
+        assert len(broker_stack["mcp"].calls("tools/list")) == 1
+        assert [call["params"]["name"] for call in broker_stack["mcp"].calls("tools/call")] == ["get_weather"]
+        logs = re.sub(r"\x1b\[[0-9;]*m", "", broker_stack["log"].read_text())
+        assert any(
+            "MCP broker discovery incomplete" in line
+            and "server=unavailable" in line
+            and "reason=json_rpc_error" in line
+            for line in logs.splitlines()
+        )
+        assert "stub discovery failed" not in logs
+
     def test_sdk_runs_tools_through_the_broker(self, broker_client, broker_stack):
         response = broker_client.beta.messages.create(**_broker_kwargs())
         _assert_broker_round(response, broker_stack)
@@ -972,6 +1036,98 @@ class TestAnthropicMcpBrokerChain:
         assert broker_stack["mcp"].requests == []
         assert broker_stack["model"].captured == []
 
+
+
+class _TwoServerModelHandler(_BrokerModelHandler):
+    """Ask for one tool on each server, then answer."""
+
+    tool_names = ("tools__weather_get_weather", "tools__clock_get_time")
+
+
+@pytest.fixture(scope="module")
+def two_server_stack(request):
+    """Start the model stub, two real MCP servers, and a proxy on the broker example."""
+    try:
+        binary = _find_binary()
+    except FileNotFoundError as exc:
+        pytest.skip(str(exc))
+
+    weather = McpSdkServer("weather")
+    request.addfinalizer(weather.stop)
+    clock = McpSdkServer("clock")
+    request.addfinalizer(clock.stop)
+    model = ThreadingHTTPServer(("127.0.0.1", 0), _TwoServerModelHandler)
+    model.captured = []
+    threading.Thread(target=model.serve_forever, daemon=True).start()
+    request.addfinalizer(model.server_close)
+    request.addfinalizer(model.shutdown)
+    proxy_port = _free_port()
+    config = two_server_broker_config(Path(BROKER_CONFIG_PATH).read_text(), weather.port, clock.port)
+    for old, new in [
+        ("127.0.0.1:8080", f"127.0.0.1:{proxy_port}"),
+        ('endpoints: ["127.0.0.1:3001"]', f'endpoints: ["127.0.0.1:{model.server_port}"]'),
+    ]:
+        assert old in config, f"example drift: {old!r} not found"
+        config = config.replace(old, new)
+    with tempfile.TemporaryDirectory() as directory:
+        config_path, log_path = Path(directory) / "praxis.yaml", Path(directory) / "praxis.log"
+        config_path.write_text(config)
+        started = False
+        with log_path.open("w") as log_file:
+            proc = subprocess.Popen([binary, "-c", str(config_path)], stdout=log_file, stderr=subprocess.STDOUT)
+            try:
+                _wait_for_proxy(proxy_port)
+                started = True
+                yield {"proxy_port": proxy_port, "model": model, "weather": weather, "clock": clock}
+            finally:
+                proc.send_signal(signal.SIGINT)
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+                if not started or request.session.testsfailed > 0:
+                    print(f"\n=== Praxis logs ===\n{log_path.read_text()}", file=sys.stderr)
+
+
+class TestAnthropicMcpBrokerTwoServers:
+    @pytest.mark.parametrize("streaming", [False, True], ids=["buffered", "streaming"])
+    def test_sdk_lists_and_calls_tools_on_both_servers(self, two_server_stack, streaming):
+        model, weather, clock = (two_server_stack[name] for name in ("model", "weather", "clock"))
+        model.captured.clear()
+        weather.clear()
+        clock.clear()
+        with Anthropic(
+            base_url=f"http://127.0.0.1:{two_server_stack['proxy_port']}",
+            api_key="test-anthropic-key",
+            max_retries=0,
+            timeout=60,
+        ) as client:
+            if streaming:
+                with client.beta.messages.stream(**_broker_kwargs()) as stream:
+                    response = stream.get_final_message()
+            else:
+                response = client.beta.messages.create(**_broker_kwargs())
+
+        assert {tool["name"] for tool in json.loads(model.captured[0]["raw"])["tools"]} == {
+            "tools__weather_get_weather",
+            "tools__weather_get_weather_map",
+            "tools__weather_get_report",
+            "tools__weather_get_temperature",
+            "tools__weather_get_summary",
+            "tools__clock_get_time",
+            "tools__clock_get_timezone",
+        }
+        uses = [block.name for block in response.content if block.type == "mcp_tool_use"]
+        results = [block for block in response.content if block.type == "mcp_tool_result"]
+        assert uses == ["weather_get_weather", "clock_get_time"]
+        assert [block.is_error for block in results] == [False, False], results
+        assert results[0].content[0].text == "72F and sunny in Paris"
+        assert "12:00 PM in Paris" in results[1].content[0].text
+        assert response.content[-1].text == FINAL_TEXT
+        for server, tool in ((weather, "get_weather"), (clock, "get_time")):
+            assert [call["params"]["name"] for call in server.calls("tools/call")] == [tool]
+            assert set(server.header_values("authorization")) == {f"Bearer {BROKER_TOKEN}"}
 
 
 REQUEST_NAMED_CONFIG_PATH = "examples/configs/anthropic/mcp-request-named-servers.yaml"

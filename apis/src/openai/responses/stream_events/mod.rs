@@ -49,7 +49,7 @@ use crate::{
     openai::{
         responses::{
             error::{responses_error_rejection, responses_error_sse_payload},
-            openai_client_tool_compat::{restore_snapshot, restore_snapshot_tools},
+            openai_client_tool_compat::{LossyRestore, restore_snapshot, restore_snapshot_tools},
             state::{ClientToolRestore, EmittedItem, ResponsesState},
         },
         sse::{SseFrame, SseFrameParser, SseParseError, SseParserConfig, responses::ResponsesEvent},
@@ -518,7 +518,7 @@ impl HttpFilter for StreamEventsFilter {
         Ok(FilterAction::Continue)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,
@@ -2390,18 +2390,27 @@ fn expected_phase_events(item: &Value) -> Vec<&'static str> {
             };
             vec!["response.mcp_call.in_progress", outcome]
         },
-        Some("web_search_call") => {
-            let mut events = vec![
-                "response.web_search_call.in_progress",
-                "response.web_search_call.searching",
-            ];
-            if item.get("status").and_then(Value::as_str) == Some("completed") {
-                events.push("response.web_search_call.completed");
-            }
-            events
-        },
+        Some("web_search_call") => web_search_phase_events(item),
         _ => Vec::new(),
     }
+}
+
+/// Build the hosted-search lifecycle, including calls interrupted before execution.
+fn web_search_phase_events(item: &Value) -> Vec<&'static str> {
+    // An interrupted private call has no executable action. Its item is
+    // already terminal; waiting for search progress would lose its done
+    // event, and synthesizing those phases would claim a search occurred.
+    if item.get("status").and_then(Value::as_str) == Some("failed") && item.get("action").is_none() {
+        return Vec::new();
+    }
+    let mut events = vec![
+        "response.web_search_call.in_progress",
+        "response.web_search_call.searching",
+    ];
+    if item.get("status").and_then(Value::as_str) == Some("completed") {
+        events.push("response.web_search_call.completed");
+    }
+    events
 }
 
 /// Normalize response identity, sequence numbers, and output indices.
@@ -2930,12 +2939,12 @@ fn restore_terminal_client_tools(state: &mut ResponsesState) -> Result<(), SsePa
                 reason: "terminal response object unavailable for client-tool restore".to_owned(),
             });
         }
-        restore_snapshot(&mut state.response_object, &state.client_tool_lowering).map_err(|item_type| {
-            SseParseError::ClientToolRestore {
+        restore_snapshot(&mut state.response_object, &state.client_tool_lowering).map_err(
+            |failure: LossyRestore<'_>| SseParseError::ClientToolRestore {
                 key: "terminal".to_owned(),
-                reason: format!("lossy restore of {item_type}"),
-            }
-        })?;
+                reason: format!("lossy restore of {}", failure.item_type),
+            },
+        )?;
     }
     restore_snapshot_tools(&mut state.response_object, state.client_tool_echo.as_ref());
     Ok(())

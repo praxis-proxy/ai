@@ -23,7 +23,8 @@ Workspace crates are not published to crates.io.
 Before tagging a release:
 
 - [ ] Lints are clean (`make lint`)
-- [ ] All tests pass locally (`make test`)
+- [ ] Unit tests pass locally (`make test`); the release workflow's test job
+      additionally runs the schema and integration suites
 - [ ] Dependency audit passes (`make audit`)
 - [ ] Benchmarks show performance similar to or better than the previous
       release
@@ -147,9 +148,13 @@ same tag:
 
 ## Changelog
 
-Changelogs are [GitHub Releases][gh-releases] with generated notes; there is
-no `CHANGELOG.md`. Review pull request labels before tagging so entries land
-in the categories configured in `.github/release.yml`.
+The curated changelog lives in `CHANGELOG.md` at the repository root, with
+sections for each tagged release and an `[Unreleased]` section for changes
+on `main` since the last tag. GitHub Releases carry generated notes from PR
+labels (configured in `.github/release.yml`) and link back to the
+corresponding `CHANGELOG.md` section for the full curated record. Review
+pull request labels before tagging so generated entries land in the right
+categories.
 
 Every release includes a **Release CI evidence** table with the scope, result,
 job counts, and run link for each tracked CI workflow at the release commit,
@@ -222,8 +227,6 @@ Generation reads `docs/conformance/translation-matrix.json` and
 Markdown documents. `.github/scripts/support_report.py` assembles the report;
 run `python3 -m unittest tests.qualification.test_support_report` to check
 rendering, missing-evidence handling, and diffing.
-
-[gh-releases]: https://github.com/praxis-proxy/ai/releases
 
 ## Release Branches
 

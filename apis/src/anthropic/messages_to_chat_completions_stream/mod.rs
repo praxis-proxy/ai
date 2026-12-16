@@ -22,7 +22,7 @@ use praxis_filter::{
     BodyAccess, BodyMode, FilterAction, FilterError, HttpFilter, HttpFilterContext, parse_filter_config,
 };
 use serde_json::Value;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use self::config::{AnthropicMessagesToChatCompletionsStreamConfig, build_config};
 use crate::{
@@ -171,7 +171,7 @@ impl HttpFilter for AnthropicMessagesToChatCompletionsStreamFilter {
         Ok(FilterAction::Continue)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,
@@ -675,6 +675,10 @@ fn process_event_block(
 /// Parse a non-sentinel SSE data event as a Chat Completions chunk and
 /// transform it into Anthropic events.
 ///
+/// A chunk carrying a top-level `error` member ends the client-visible stream
+/// with a terminal Anthropic error event, because backends report a failed
+/// generation in-band instead of closing a 200 response.
+///
 /// # Errors
 ///
 /// Returns [`FilterError`] when `data` is not valid JSON, is not a JSON object,
@@ -697,6 +701,10 @@ fn transform_data_event(
         return Err(FilterError::from(
             "anthropic_messages_to_chat_completions_stream: upstream SSE data event is not a JSON object",
         ));
+    }
+    if let Some(error) = chunk.get("error").filter(|error| !error.is_null()) {
+        reject_upstream_error(state, error, output);
+        return Ok(());
     }
     transform_chunk(state, &chunk, output, max_tool_blocks)
 }
@@ -750,6 +758,53 @@ fn transform_chunk(
     }
 
     Ok(())
+}
+
+/// Terminate the stream with the error object the backend sent in place of a
+/// chunk.
+///
+/// The provider message reaches the client, as it does on the non-streaming
+/// path. Only the mapped category is logged, because provider messages echo
+/// request content.
+fn reject_upstream_error(state: &mut StreamState, error: &Value, output: &mut Vec<u8>) {
+    let error_type = upstream_error_type(error);
+    warn!(
+        error_type = error_type.as_str(),
+        "upstream Chat Completions stream sent an error object"
+    );
+    let message = error
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("upstream request failed");
+    let body = crate::anthropic::wire::error_body(error_type, message, None);
+    output.extend_from_slice(b"event: error\ndata: ");
+    output.extend_from_slice(&body);
+    output.extend_from_slice(b"\n\n");
+    mark_stream_failed(state);
+}
+
+/// Map an upstream error object to the nearest pinned Anthropic category.
+///
+/// Backends either name a category in `type` or report the HTTP status in
+/// `code`. A `code` outside the HTTP error range 400–599 is a
+/// provider-specific code such as 1001, not a status, and falls back with
+/// everything else to `api_error`.
+fn upstream_error_type(error: &Value) -> crate::anthropic::wire::ErrorType {
+    use crate::anthropic::wire::ErrorType;
+
+    error
+        .get("type")
+        .and_then(Value::as_str)
+        .and_then(ErrorType::parse)
+        .or_else(|| {
+            error
+                .get("code")
+                .and_then(Value::as_u64)
+                .and_then(|code| u16::try_from(code).ok())
+                .filter(|code| (400..=599).contains(code))
+                .map(ErrorType::from_status)
+        })
+        .unwrap_or(ErrorType::Api)
 }
 
 /// Terminate when a valid Chat chunk carries output Anthropic cannot represent.
@@ -1495,13 +1550,13 @@ mod tests {
         assert!(!buffer.emitted_cr, "consume only one LF after an emitted CR");
     }
 
-    #[test]
-    fn emitted_bare_cr_consumes_split_lf_at_partial_limit() {
+    #[tokio::test]
+    async fn emitted_bare_cr_consumes_split_lf_at_partial_limit() {
         let (filter, mut ctx) = make_filter_and_context_from_yaml("max_partial_event_bytes: 9");
         let mut outputs = Vec::new();
         for chunk in ["data: {}\r", "\r", "", "\ndata: {}\r", "\r\n"] {
             let mut body = Some(Bytes::copy_from_slice(chunk.as_bytes()));
-            drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+            drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
             outputs.push(String::from_utf8(body.unwrap().to_vec()).unwrap());
         }
         assert!(
@@ -1534,15 +1589,15 @@ mod tests {
         );
     }
 
-    #[test]
-    fn split_bare_cr_pair_emits_before_eof_at_partial_limit() {
+    #[tokio::test]
+    async fn split_bare_cr_pair_emits_before_eof_at_partial_limit() {
         for limit in [9, 1024] {
             let (filter, mut ctx) = make_filter_and_context_from_yaml(&format!("max_partial_event_bytes: {limit}"));
             let mut first = Some(Bytes::from_static(b"data: {}\r"));
-            drop(filter.on_response_body(&mut ctx, &mut first, false).unwrap());
+            drop(filter.on_response_body(&mut ctx, &mut first, false).await.unwrap());
             assert!(first.unwrap().is_empty(), "single trailing CR remains deferred");
             let mut second = Some(Bytes::from_static(b"\r"));
-            drop(filter.on_response_body(&mut ctx, &mut second, false).unwrap());
+            drop(filter.on_response_body(&mut ctx, &mut second, false).await.unwrap());
             assert!(
                 String::from_utf8(second.unwrap().to_vec())
                     .unwrap()
@@ -1556,37 +1611,37 @@ mod tests {
         }
     }
 
-    #[test]
-    fn fragmented_limit_error_releases_instance_state() {
+    #[tokio::test]
+    async fn fragmented_limit_error_releases_instance_state() {
         let (filter, mut ctx) = make_filter_and_context_from_yaml("max_partial_event_bytes: 8");
         for _ in 0..8 {
             let mut body = Some(Bytes::from_static(b"x"));
-            drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+            drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
         }
         let mut body = Some(Bytes::from_static(b"x"));
-        assert!(filter.on_response_body(&mut ctx, &mut body, false).is_err());
+        assert!(filter.on_response_body(&mut ctx, &mut body, false).await.is_err());
         assert!(ctx.get_filter_state::<StreamState>().is_none());
     }
 
-    #[test]
-    fn transport_eof_releases_working_state() {
+    #[tokio::test]
+    async fn transport_eof_releases_working_state() {
         let (filter, mut ctx) = make_filter_and_context();
         let mut body = Some(Bytes::from_static(b"data: [DONE]\n\n"));
-        drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
         assert!(ctx.get_filter_state::<StreamState>().is_none());
     }
 
-    #[test]
-    fn eof_without_done_after_content_emits_error() {
+    #[tokio::test]
+    async fn eof_without_done_after_content_emits_error() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let chunk =
             "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"index\":0}]}\n\n";
         let mut body1 = Some(Bytes::from(chunk));
-        drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
 
         let mut body2 = Some(Bytes::new());
-        drop(filter.on_response_body(&mut ctx, &mut body2, true).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body2, true).await.unwrap());
 
         let out = String::from_utf8(body2.unwrap().to_vec()).unwrap();
         assert!(
@@ -1603,12 +1658,12 @@ mod tests {
         );
     }
 
-    #[test]
-    fn eof_without_done_before_content_emits_error() {
+    #[tokio::test]
+    async fn eof_without_done_before_content_emits_error() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let mut body: Option<Bytes> = None;
-        drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
         let out = String::from_utf8(body.unwrap().to_vec()).unwrap();
         assert!(
@@ -1621,17 +1676,17 @@ mod tests {
         );
     }
 
-    #[test]
-    fn eof_with_done_unchanged() {
+    #[tokio::test]
+    async fn eof_with_done_unchanged() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let chunk = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"index\":0,\"finish_reason\":\"stop\"}]}\n\n";
         let mut body1 = Some(Bytes::from(chunk));
-        drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
 
         let done = "data: [DONE]\n\n";
         let mut body2 = Some(Bytes::from(done));
-        drop(filter.on_response_body(&mut ctx, &mut body2, true).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body2, true).await.unwrap());
 
         let out = String::from_utf8(body2.unwrap().to_vec()).unwrap();
         assert!(
@@ -1644,17 +1699,17 @@ mod tests {
         );
     }
 
-    #[test]
-    fn eof_without_done_releases_state() {
+    #[tokio::test]
+    async fn eof_without_done_releases_state() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let chunk =
             "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"index\":0}]}\n\n";
         let mut body1 = Some(Bytes::from(chunk));
-        drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
 
         let mut body2 = Some(Bytes::new());
-        drop(filter.on_response_body(&mut ctx, &mut body2, true).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body2, true).await.unwrap());
 
         assert!(
             ctx.get_filter_state::<StreamState>().is_none(),
@@ -1662,19 +1717,19 @@ mod tests {
         );
     }
 
-    #[test]
-    fn eof_without_done_after_error_does_not_double_emit() {
+    #[tokio::test]
+    async fn eof_without_done_after_error_does_not_double_emit() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let chunk = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"role\":\"assistant\",\"refusal\":\"blocked\"},\"index\":0,\"finish_reason\":\"stop\"}]}\n\n";
         let mut body1 = Some(Bytes::from(chunk));
-        drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
 
         let out1 = String::from_utf8(body1.unwrap().to_vec()).unwrap();
         assert!(out1.contains("event: error"), "refusal should emit error: {out1}");
 
         let mut body2 = Some(Bytes::new());
-        drop(filter.on_response_body(&mut ctx, &mut body2, true).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body2, true).await.unwrap());
 
         assert_eq!(
             body2,
@@ -1683,17 +1738,17 @@ mod tests {
         );
     }
 
-    #[test]
-    fn eof_without_done_none_body() {
+    #[tokio::test]
+    async fn eof_without_done_none_body() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let chunk =
             "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"index\":0}]}\n\n";
         let mut body1 = Some(Bytes::from(chunk));
-        drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
 
         let mut body2: Option<Bytes> = None;
-        drop(filter.on_response_body(&mut ctx, &mut body2, true).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body2, true).await.unwrap());
 
         let out = String::from_utf8(body2.unwrap().to_vec()).unwrap();
         assert!(
@@ -1706,8 +1761,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn post_done_data_in_same_chunk_suppressed() {
+    #[tokio::test]
+    async fn post_done_data_in_same_chunk_suppressed() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let chunk = concat!(
@@ -1716,7 +1771,7 @@ mod tests {
             "data: {\"id\":\"c2\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"content\":\"extra\"},\"index\":0}]}\n\n",
         );
         let mut body = Some(Bytes::from(chunk));
-        drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
         let out = String::from_utf8(body.unwrap().to_vec()).unwrap();
         assert!(
@@ -1733,8 +1788,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn post_done_data_in_next_chunk_suppressed() {
+    #[tokio::test]
+    async fn post_done_data_in_next_chunk_suppressed() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let chunk1 = concat!(
@@ -1742,11 +1797,11 @@ mod tests {
             "data: [DONE]\n\n",
         );
         let mut body1 = Some(Bytes::from(chunk1));
-        drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
 
         let chunk2 = "data: {\"id\":\"c2\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"content\":\"extra\"},\"index\":0}]}\n\n";
         let mut body2 = Some(Bytes::from(chunk2));
-        drop(filter.on_response_body(&mut ctx, &mut body2, true).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body2, true).await.unwrap());
 
         let out1 = String::from_utf8(body1.unwrap().to_vec()).unwrap();
         assert!(
@@ -1760,18 +1815,18 @@ mod tests {
         );
     }
 
-    #[test]
-    fn unterminated_done_treated_as_truncation() {
+    #[tokio::test]
+    async fn unterminated_done_treated_as_truncation() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let chunk =
             "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"index\":0}]}\n\n";
         let mut body1 = Some(Bytes::from(chunk));
-        drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
 
         // [DONE] without terminating blank line — discarded per SSE spec.
         let mut body2 = Some(Bytes::from("data: [DONE]\n"));
-        drop(filter.on_response_body(&mut ctx, &mut body2, true).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body2, true).await.unwrap());
 
         let out = String::from_utf8(body2.unwrap().to_vec()).unwrap();
         assert!(
@@ -1780,12 +1835,12 @@ mod tests {
         );
     }
 
-    #[test]
+    #[tokio::test]
     #[expect(
         clippy::too_many_lines,
         reason = "exercise every byte split for each SSE line ending"
     )]
-    fn every_byte_boundary_preserves_utf8_and_line_endings() {
+    async fn every_byte_boundary_preserves_utf8_and_line_endings() {
         let events = |bytes: &[u8]| {
             std::str::from_utf8(bytes)
                 .unwrap()
@@ -1806,13 +1861,13 @@ mod tests {
             );
             let (filter, mut reference) = make_filter_and_context();
             let mut whole = Some(Bytes::copy_from_slice(event.as_bytes()));
-            drop(filter.on_response_body(&mut reference, &mut whole, true).unwrap());
+            drop(filter.on_response_body(&mut reference, &mut whole, true).await.unwrap());
             for split in 0..=event.len() {
                 let (filter, mut ctx) = make_filter_and_context();
                 let mut first = Some(Bytes::copy_from_slice(event.as_bytes().get(..split).unwrap()));
-                drop(filter.on_response_body(&mut ctx, &mut first, false).unwrap());
+                drop(filter.on_response_body(&mut ctx, &mut first, false).await.unwrap());
                 let mut last = Some(Bytes::copy_from_slice(event.as_bytes().get(split..).unwrap()));
-                drop(filter.on_response_body(&mut ctx, &mut last, true).unwrap());
+                drop(filter.on_response_body(&mut ctx, &mut last, true).await.unwrap());
                 let actual = [first.unwrap().as_ref(), last.unwrap().as_ref()].concat();
                 assert_eq!(
                     events(&actual),
@@ -1824,20 +1879,25 @@ mod tests {
         }
     }
 
-    #[test]
-    fn instances_keep_independent_partial_events() {
+    #[tokio::test]
+    async fn instances_keep_independent_partial_events() {
         let (filter, mut ctx) = make_filter_and_context();
         let mut partial = Some(Bytes::from_static(b"data: {\"choices\":"));
-        drop(filter.on_response_body(&mut ctx, &mut partial, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut partial, false).await.unwrap());
         let second_filter = make_filter();
         ctx.current_filter_id = Some(1);
         ctx.insert_filter_state(StreamState::default());
         let mut other = Some(Bytes::from_static(b"data: [DONE]\n\n"));
-        drop(second_filter.on_response_body(&mut ctx, &mut other, true).unwrap());
+        drop(
+            second_filter
+                .on_response_body(&mut ctx, &mut other, true)
+                .await
+                .unwrap(),
+        );
         assert!(ctx.get_filter_state::<StreamState>().is_none());
         ctx.current_filter_id = Some(0);
         let mut tail = Some(Bytes::from_static(b"[]}\n\ndata: [DONE]\n\n"));
-        drop(filter.on_response_body(&mut ctx, &mut tail, true).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut tail, true).await.unwrap());
         assert!(
             String::from_utf8(tail.unwrap().to_vec())
                 .unwrap()
@@ -1903,13 +1963,13 @@ mod tests {
         );
     }
 
-    #[test]
-    fn incremental_text_chunks_transformed_immediately() {
+    #[tokio::test]
+    async fn incremental_text_chunks_transformed_immediately() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let chunk1 = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"role\":\"assistant\"},\"index\":0}]}\n\n";
         let mut body1 = Some(Bytes::from(chunk1));
-        drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
 
         let out1 = String::from_utf8(body1.unwrap().to_vec()).unwrap();
         assert!(
@@ -1919,7 +1979,7 @@ mod tests {
 
         let chunk2 = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"content\":\"Hello\"},\"index\":0}]}\n\n";
         let mut body2 = Some(Bytes::from(chunk2));
-        drop(filter.on_response_body(&mut ctx, &mut body2, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body2, false).await.unwrap());
 
         let out2 = String::from_utf8(body2.unwrap().to_vec()).unwrap();
         assert!(
@@ -1935,17 +1995,17 @@ mod tests {
         );
     }
 
-    #[test]
-    fn reasoning_deltas_open_a_thinking_block() {
+    #[tokio::test]
+    async fn reasoning_deltas_open_a_thinking_block() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let role = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"role\":\"assistant\"},\"index\":0}]}\n\n";
         let mut body = Some(Bytes::from(role));
-        drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
 
         let reasoning = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"reasoning_content\":\"let me think\"},\"index\":0}]}\n\n";
         let mut body = Some(Bytes::from(reasoning));
-        drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
         let out = String::from_utf8(body.unwrap().to_vec()).unwrap();
 
         let start = event_data(&out, "content_block_start");
@@ -1958,17 +2018,17 @@ mod tests {
         assert_pointer(&delta, "/delta/thinking", &Value::String("let me think".into()));
     }
 
-    #[test]
-    fn text_after_reasoning_closes_the_thinking_block_first() {
+    #[tokio::test]
+    async fn text_after_reasoning_closes_the_thinking_block_first() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let reasoning = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"reasoning_content\":\"let me think\"},\"index\":0}]}\n\n";
         let mut body = Some(Bytes::from(reasoning));
-        drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
 
         let text = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"content\":\"Hello\"},\"index\":0}]}\n\n";
         let mut body = Some(Bytes::from(text));
-        drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
         let out = String::from_utf8(body.unwrap().to_vec()).unwrap();
 
         let signature = event_data(&out, "content_block_delta");
@@ -1985,15 +2045,15 @@ mod tests {
         assert!(out.contains("Hello"));
     }
 
-    #[test]
-    fn an_empty_leading_content_chunk_does_not_preempt_the_thinking_block() {
+    #[tokio::test]
+    async fn an_empty_leading_content_chunk_does_not_preempt_the_thinking_block() {
         let (filter, mut ctx) = make_filter_and_context();
 
         // vLLM's usual first chunk carries an empty content string; it must
         // not open an empty text block ahead of the reasoning that follows.
         let first = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"index\":0}]}\n\n";
         let mut body = Some(Bytes::from(first));
-        drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
         let out = String::from_utf8(body.unwrap().to_vec()).unwrap();
         assert!(
             !out.contains("content_block_start"),
@@ -2002,7 +2062,7 @@ mod tests {
 
         let reasoning = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"reasoning_content\":\"let me think\"},\"index\":0}]}\n\n";
         let mut body = Some(Bytes::from(reasoning));
-        drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
         let out = String::from_utf8(body.unwrap().to_vec()).unwrap();
 
         let start = event_data(&out, "content_block_start");
@@ -2010,17 +2070,17 @@ mod tests {
         assert_pointer(&start, "/content_block/type", &Value::String("thinking".into()));
     }
 
-    #[test]
-    fn reasoning_after_tool_calls_closes_the_tool_block_first() {
+    #[tokio::test]
+    async fn reasoning_after_tool_calls_closes_the_tool_block_first() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let tool_delta = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{}\"}}]},\"index\":0}]}\n\n";
         let mut body = Some(Bytes::from(tool_delta));
-        drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
 
         let reasoning = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"reasoning_content\":\"between calls\"},\"index\":0}]}\n\n";
         let mut body = Some(Bytes::from(reasoning));
-        drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
         let out = String::from_utf8(body.unwrap().to_vec()).unwrap();
 
         assert!(
@@ -2032,17 +2092,17 @@ mod tests {
         assert_pointer(&start, "/index", &Value::from(1_u64));
     }
 
-    #[test]
-    fn a_malformed_reasoning_delta_fails_the_stream_closed() {
+    #[tokio::test]
+    async fn a_malformed_reasoning_delta_fails_the_stream_closed() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let role = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"role\":\"assistant\"},\"index\":0}]}\n\n";
         let mut body = Some(Bytes::from(role));
-        drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
 
         let malformed = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"reasoning_content\":7},\"index\":0}]}\n\n";
         let mut body = Some(Bytes::from(malformed));
-        drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
         let out = String::from_utf8(body.unwrap().to_vec()).unwrap();
 
         assert!(
@@ -2055,7 +2115,7 @@ mod tests {
         );
 
         let mut done = Some(Bytes::from("data: [DONE]\n\n"));
-        drop(filter.on_response_body(&mut ctx, &mut done, true).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut done, true).await.unwrap());
         let out = String::from_utf8(done.unwrap().to_vec()).unwrap();
         assert!(
             !out.contains("message_stop"),
@@ -2063,17 +2123,17 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_reasoning_only_stream_closes_the_thinking_block_at_done() {
+    #[tokio::test]
+    async fn a_reasoning_only_stream_closes_the_thinking_block_at_done() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let role = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"role\":\"assistant\"},\"index\":0}]}\n\n";
         let mut body = Some(Bytes::from(role));
-        drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
 
         let reasoning = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"reasoning\":\"only thinking\"},\"index\":0}]}\n\n";
         let mut body = Some(Bytes::from(reasoning));
-        drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
         let reasoning_out = String::from_utf8(body.unwrap().to_vec()).unwrap();
         assert!(
             reasoning_out.contains("thinking_delta"),
@@ -2081,7 +2141,7 @@ mod tests {
         );
 
         let mut done = Some(Bytes::from("data: [DONE]\n\n"));
-        drop(filter.on_response_body(&mut ctx, &mut done, true).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut done, true).await.unwrap());
         let out = String::from_utf8(done.unwrap().to_vec()).unwrap();
 
         assert!(
@@ -2091,20 +2151,20 @@ mod tests {
         assert!(out.contains("message_stop"), "the stream still terminates");
     }
 
-    #[test]
-    fn partial_chunk_buffered_until_complete() {
+    #[tokio::test]
+    async fn partial_chunk_buffered_until_complete() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let partial = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"role\":\"assistant\"";
         let mut body1 = Some(Bytes::from(partial));
-        drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
 
         let out1 = body1.unwrap();
         assert!(out1.is_empty(), "partial chunk should produce no output");
 
         let rest = "},\"index\":0}]}\n\n";
         let mut body2 = Some(Bytes::from(rest));
-        drop(filter.on_response_body(&mut ctx, &mut body2, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body2, false).await.unwrap());
 
         let out2 = String::from_utf8(body2.unwrap().to_vec()).unwrap();
         assert!(
@@ -2113,17 +2173,17 @@ mod tests {
         );
     }
 
-    #[test]
-    fn done_emits_final_events() {
+    #[tokio::test]
+    async fn done_emits_final_events() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let chunk1 = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"index\":0,\"finish_reason\":\"stop\"}]}\n\n";
         let mut body1 = Some(Bytes::from(chunk1));
-        drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
 
         let done = "data: [DONE]\n\n";
         let mut body2 = Some(Bytes::from(done));
-        drop(filter.on_response_body(&mut ctx, &mut body2, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body2, false).await.unwrap());
 
         let out = String::from_utf8(body2.unwrap().to_vec()).unwrap();
         assert!(out.contains("message_delta"), "DONE should emit message_delta");
@@ -2131,9 +2191,9 @@ mod tests {
         assert!(out.contains("end_turn"), "stop reason should be end_turn");
     }
 
-    #[test]
+    #[tokio::test]
     #[expect(clippy::too_many_lines, reason = "covers all refusal/filter combinations")]
-    fn refusal_and_content_filter_emit_terminal_error() {
+    async fn refusal_and_content_filter_emit_terminal_error() {
         for (description, delta, finish_reason) in [
             ("refusal", r#"{"role":"assistant","refusal":"blocked"}"#, "stop"),
             (
@@ -2152,7 +2212,7 @@ mod tests {
                 "data: {{\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{{\"delta\":{delta},\"index\":0,\"finish_reason\":\"{finish_reason}\"}}]}}\n\n"
             );
             let mut body = Some(Bytes::from(chunk));
-            drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+            drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
 
             let output = String::from_utf8(body.unwrap().to_vec()).unwrap();
             assert!(
@@ -2171,7 +2231,12 @@ mod tests {
             );
 
             let mut trailing_body = Some(Bytes::from_static(b"data: [DONE]\n\n"));
-            drop(filter.on_response_body(&mut ctx, &mut trailing_body, true).unwrap());
+            drop(
+                filter
+                    .on_response_body(&mut ctx, &mut trailing_body, true)
+                    .await
+                    .unwrap(),
+            );
             assert_eq!(
                 trailing_body,
                 Some(Bytes::new()),
@@ -2180,8 +2245,106 @@ mod tests {
         }
     }
 
-    #[test]
-    fn message_start_usage_matches_anthropic_schema() {
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers every upstream error shape one stream passes through"
+    )]
+    #[expect(clippy::indexing_slicing, reason = "tests index known fixture shapes")]
+    async fn mid_stream_error_object_emits_terminal_error() {
+        for (description, error, expected_type, expected_message) in [
+            (
+                "named anthropic category",
+                r#"{"message":"slow down","type":"rate_limit_error"}"#,
+                "rate_limit_error",
+                "slow down",
+            ),
+            (
+                "status code only",
+                r#"{"message":"bad request","type":"BadRequestError","code":400}"#,
+                "invalid_request_error",
+                "bad request",
+            ),
+            (
+                "provider-specific code",
+                r#"{"message":"vendor failure","code":1001}"#,
+                "api_error",
+                "vendor failure",
+            ),
+            (
+                "unknown category",
+                r#"{"message":"future failure","type":"some_future_error"}"#,
+                "api_error",
+                "future failure",
+            ),
+            ("empty object", "{}", "api_error", "upstream request failed"),
+        ] {
+            let (filter, mut ctx) = make_filter_and_context();
+            let chunk = format!("data: {{\"error\":{error}}}\n\n");
+            let mut body = Some(Bytes::from(chunk));
+            drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
+
+            let output = String::from_utf8(body.unwrap().to_vec()).unwrap();
+            let event = event_data(&output, "error");
+            assert_eq!(event["type"], "error", "{description}: {output}");
+            assert_eq!(event["error"]["type"], expected_type, "{description}: {output}");
+            assert_eq!(event["error"]["message"], expected_message, "{description}: {output}");
+            assert!(!output.contains("event: message_start"), "{description}: {output}");
+            assert!(!output.contains("event: message_stop"), "{description}: {output}");
+
+            let mut trailing = Some(Bytes::from_static(
+                b"data: {\"choices\":[{\"delta\":{\"content\":\"late\"}}]}\n\ndata: [DONE]\n\n",
+            ));
+            drop(filter.on_response_body(&mut ctx, &mut trailing, true).await.unwrap());
+            assert_eq!(
+                trailing,
+                Some(Bytes::new()),
+                "{description} must suppress events after the terminal error"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn mid_stream_error_message_is_not_logged() {
+        let marker = "marker-7f3a-secret-prompt";
+        let chunk = format!("data: {{\"error\":{{\"message\":\"{marker}\",\"type\":\"server_error\"}}}}\n\n");
+        let (filter, mut ctx) = make_filter_and_context();
+        let mut body = Some(Bytes::from(chunk));
+        let (action, logs) =
+            crate::test_utils::capture_log_output_async(filter.on_response_body(&mut ctx, &mut body, false)).await;
+        drop(action.unwrap());
+        let output = String::from_utf8(body.unwrap().to_vec()).unwrap();
+        assert!(
+            output.contains(marker),
+            "the client still receives the upstream message"
+        );
+        assert!(
+            logs.contains(r#"error_type="api_error""#),
+            "the mapped category is logged: {logs}"
+        );
+        assert!(!logs.contains(marker), "provider error text must not be logged: {logs}");
+    }
+
+    #[tokio::test]
+    async fn late_error_object_after_content_terminates_open_message() {
+        let (filter, mut ctx) = make_filter_and_context();
+
+        let content = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"content\":\"partial\"},\"index\":0}]}\n\n";
+        let mut body = Some(Bytes::from_static(content.as_bytes()));
+        drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
+        let first = String::from_utf8(body.unwrap().to_vec()).unwrap();
+        assert!(first.contains("message_start"), "{first}");
+
+        let error = "data: {\"error\":{\"message\":\"connection reset\",\"type\":\"server_error\"}}\n\n";
+        let mut body = Some(Bytes::from_static(error.as_bytes()));
+        drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
+        let second = String::from_utf8(body.unwrap().to_vec()).unwrap();
+        assert!(second.contains("event: error"), "{second}");
+        assert!(!second.contains("message_stop"), "{second}");
+    }
+
+    #[tokio::test]
+    async fn message_start_usage_matches_anthropic_schema() {
         let (filter, mut ctx) = make_filter_and_context();
 
         // No usage in the first chunk: the pinned Anthropic schema requires
@@ -2189,7 +2352,7 @@ mod tests {
         // is the only schema-valid value for an unknown count.
         let chunk = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"role\":\"assistant\"},\"index\":0}]}\n\n";
         let mut body = Some(Bytes::from(chunk));
-        drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
 
         let out = String::from_utf8(body.unwrap().to_vec()).unwrap();
         let event = event_data(&out, "message_start");
@@ -2214,13 +2377,13 @@ mod tests {
         assert_u64_field(usage, "output_tokens", 0, "message_start usage");
     }
 
-    #[test]
-    fn message_start_reports_usage_from_first_chunk() {
+    #[tokio::test]
+    async fn message_start_reports_usage_from_first_chunk() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let chunk = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"role\":\"assistant\"},\"index\":0}],\"usage\":{\"prompt_tokens\":13,\"completion_tokens\":0,\"total_tokens\":13,\"prompt_tokens_details\":{\"cached_tokens\":5}}}\n\n";
         let mut body = Some(Bytes::from(chunk));
-        drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
 
         let out = String::from_utf8(body.unwrap().to_vec()).unwrap();
         let event = event_data(&out, "message_start");
@@ -2230,25 +2393,25 @@ mod tests {
         assert_u64_field(usage, "output_tokens", 0, "message_start usage");
     }
 
-    #[test]
-    fn message_delta_prefers_final_usage_over_first_chunk() {
+    #[tokio::test]
+    async fn message_delta_prefers_final_usage_over_first_chunk() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let chunk1 = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"role\":\"assistant\"},\"index\":0}],\"usage\":{\"prompt_tokens\":13,\"completion_tokens\":0,\"total_tokens\":13}}\n\n";
         let mut body1 = Some(Bytes::from(chunk1));
-        drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
 
         let chunk2 = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"index\":0,\"finish_reason\":\"stop\"}]}\n\n";
         let mut body2 = Some(Bytes::from(chunk2));
-        drop(filter.on_response_body(&mut ctx, &mut body2, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body2, false).await.unwrap());
 
         let final_usage = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[],\"usage\":{\"prompt_tokens\":14,\"completion_tokens\":2}}\n\n";
         let mut body3 = Some(Bytes::from(final_usage));
-        drop(filter.on_response_body(&mut ctx, &mut body3, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body3, false).await.unwrap());
 
         let done = "data: [DONE]\n\n";
         let mut body4 = Some(Bytes::from(done));
-        drop(filter.on_response_body(&mut ctx, &mut body4, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body4, false).await.unwrap());
 
         let out = String::from_utf8(body4.unwrap().to_vec()).unwrap();
         let event = event_data(&out, "message_delta");
@@ -2257,8 +2420,8 @@ mod tests {
         assert_u64_field(usage, "output_tokens", 2, "message_delta usage");
     }
 
-    #[test]
-    fn usage_after_first_chunk_waits_for_message_delta() {
+    #[tokio::test]
+    async fn usage_after_first_chunk_waits_for_message_delta() {
         let (filter, mut ctx) = make_filter_and_context();
 
         // A role-only first chunk emits `message_start` immediately; prompt
@@ -2266,7 +2429,7 @@ mod tests {
         // can only surface in the final `message_delta`.
         let chunk1 = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"role\":\"assistant\"},\"index\":0}]}\n\n";
         let mut body1 = Some(Bytes::from(chunk1));
-        drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
 
         let out1 = String::from_utf8(body1.unwrap().to_vec()).unwrap();
         let start = event_data(&out1, "message_start");
@@ -2275,11 +2438,11 @@ mod tests {
 
         let chunk2 = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[],\"usage\":{\"prompt_tokens\":13,\"completion_tokens\":0,\"total_tokens\":13}}\n\n";
         let mut body2 = Some(Bytes::from(chunk2));
-        drop(filter.on_response_body(&mut ctx, &mut body2, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body2, false).await.unwrap());
 
         let done = "data: [DONE]\n\n";
         let mut body3 = Some(Bytes::from(done));
-        drop(filter.on_response_body(&mut ctx, &mut body3, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body3, false).await.unwrap());
 
         let out3 = String::from_utf8(body3.unwrap().to_vec()).unwrap();
         let delta = event_data(&out3, "message_delta");
@@ -2287,8 +2450,8 @@ mod tests {
         assert_u64_field(delta_usage, "input_tokens", 13, "message_delta usage");
     }
 
-    #[test]
-    fn final_usage_without_cache_details_resets_cache_read() {
+    #[tokio::test]
+    async fn final_usage_without_cache_details_resets_cache_read() {
         let (filter, mut ctx) = make_filter_and_context();
 
         // The final usage object reports no cached tokens, so the opening
@@ -2296,7 +2459,7 @@ mod tests {
         // state is replaced per usage object, not merged field by field.
         let chunk1 = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"role\":\"assistant\"},\"index\":0}],\"usage\":{\"prompt_tokens\":13,\"completion_tokens\":0,\"total_tokens\":13,\"prompt_tokens_details\":{\"cached_tokens\":5}}}\n\n";
         let mut body1 = Some(Bytes::from(chunk1));
-        drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
 
         let out1 = String::from_utf8(body1.unwrap().to_vec()).unwrap();
         let start = event_data(&out1, "message_start");
@@ -2306,11 +2469,11 @@ mod tests {
 
         let chunk2 = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":2,\"total_tokens\":22}}\n\n";
         let mut body2 = Some(Bytes::from(chunk2));
-        drop(filter.on_response_body(&mut ctx, &mut body2, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body2, false).await.unwrap());
 
         let done = "data: [DONE]\n\n";
         let mut body3 = Some(Bytes::from(done));
-        drop(filter.on_response_body(&mut ctx, &mut body3, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body3, false).await.unwrap());
 
         let out3 = String::from_utf8(body3.unwrap().to_vec()).unwrap();
         let delta = event_data(&out3, "message_delta");
@@ -2319,8 +2482,8 @@ mod tests {
         assert_u64_field(delta_usage, "cache_read_input_tokens", 0, "message_delta usage");
     }
 
-    #[test]
-    fn message_delta_reports_matched_stop_sequence() {
+    #[tokio::test]
+    async fn message_delta_reports_matched_stop_sequence() {
         let (filter, mut ctx) = make_filter_and_context();
         ctx.record_ai_metadata(
             crate::anthropic::messages_to_chat_completions::STOP_SEQUENCES_KEY,
@@ -2329,9 +2492,9 @@ mod tests {
 
         let chunk1 = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"content\":\"Count: 1\"},\"index\":0,\"finish_reason\":\"stop\",\"stop_reason\":\",\"}]}\n\n";
         let mut body1 = Some(Bytes::from(chunk1));
-        drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
         let mut body2 = Some(Bytes::from("data: [DONE]\n\n"));
-        drop(filter.on_response_body(&mut ctx, &mut body2, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body2, false).await.unwrap());
 
         let out = String::from_utf8(body2.unwrap().to_vec()).unwrap();
         let event = event_data(&out, "message_delta");
@@ -2348,8 +2511,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn message_delta_preserves_long_matched_stop_sequence() {
+    #[tokio::test]
+    async fn message_delta_preserves_long_matched_stop_sequence() {
         let (filter, mut ctx) = make_filter_and_context();
         let stop_sequence = "s".repeat(300);
         let client_stop_sequences = Arc::<[String]>::from(vec![stop_sequence.clone()]);
@@ -2368,7 +2531,7 @@ mod tests {
             }],
         });
         let mut body = Some(Bytes::from(format!("data: {chunk}\n\ndata: [DONE]\n\n")));
-        drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
         let stream_state = ctx.get_filter_state::<StreamState>().unwrap();
         assert!(
             Arc::ptr_eq(stream_state.stop_sequences.as_ref().unwrap(), &client_stop_sequences),
@@ -2381,8 +2544,8 @@ mod tests {
         assert_stop_sequence_delta(delta, stop_sequence.as_str(), "long matched client stop");
     }
 
-    #[test]
-    fn message_delta_ignores_stop_reason_outside_client_sequences() {
+    #[tokio::test]
+    async fn message_delta_ignores_stop_reason_outside_client_sequences() {
         let (filter, mut ctx) = make_filter_and_context();
         ctx.record_ai_metadata(
             crate::anthropic::messages_to_chat_completions::STOP_SEQUENCES_KEY,
@@ -2391,9 +2554,9 @@ mod tests {
 
         let chunk1 = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"index\":0,\"finish_reason\":\"stop\",\"stop_reason\":\"</s>\"}]}\n\n";
         let mut body1 = Some(Bytes::from(chunk1));
-        drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
         let mut body2 = Some(Bytes::from("data: [DONE]\n\n"));
-        drop(filter.on_response_body(&mut ctx, &mut body2, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body2, false).await.unwrap());
 
         let out = String::from_utf8(body2.unwrap().to_vec()).unwrap();
         let event = event_data(&out, "message_delta");
@@ -2406,17 +2569,17 @@ mod tests {
         assert_null_fields(delta, &["stop_sequence"], "server-side stop");
     }
 
-    #[test]
-    fn message_delta_usage_matches_anthropic_schema() {
+    #[tokio::test]
+    async fn message_delta_usage_matches_anthropic_schema() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let chunk1 = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"index\":0,\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":15,\"completion_tokens\":7}}\n\n";
         let mut body1 = Some(Bytes::from(chunk1));
-        drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
 
         let done = "data: [DONE]\n\n";
         let mut body2 = Some(Bytes::from(done));
-        drop(filter.on_response_body(&mut ctx, &mut body2, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body2, false).await.unwrap());
 
         let out = String::from_utf8(body2.unwrap().to_vec()).unwrap();
         let event = event_data(&out, "message_delta");
@@ -2443,17 +2606,17 @@ mod tests {
         assert_u64_field(usage, "input_tokens", 15, "message_delta usage");
     }
 
-    #[test]
-    fn message_delta_usage_with_cached_tokens() {
+    #[tokio::test]
+    async fn message_delta_usage_with_cached_tokens() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let chunk1 = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"index\":0,\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":5,\"prompt_tokens_details\":{\"cached_tokens\":80}}}\n\n";
         let mut body1 = Some(Bytes::from(chunk1));
-        drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
 
         let done = "data: [DONE]\n\n";
         let mut body2 = Some(Bytes::from(done));
-        drop(filter.on_response_body(&mut ctx, &mut body2, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body2, false).await.unwrap());
 
         let out = String::from_utf8(body2.unwrap().to_vec()).unwrap();
         let event = event_data(&out, "message_delta");
@@ -2469,17 +2632,17 @@ mod tests {
         assert_u64_field(usage, "cache_read_input_tokens", 80, "message_delta usage");
     }
 
-    #[test]
-    fn message_delta_usage_without_usage_chunk() {
+    #[tokio::test]
+    async fn message_delta_usage_without_usage_chunk() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let chunk1 = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"index\":0,\"finish_reason\":\"stop\"}]}\n\n";
         let mut body1 = Some(Bytes::from(chunk1));
-        drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
 
         let done = "data: [DONE]\n\n";
         let mut body2 = Some(Bytes::from(done));
-        drop(filter.on_response_body(&mut ctx, &mut body2, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body2, false).await.unwrap());
 
         let out = String::from_utf8(body2.unwrap().to_vec()).unwrap();
         let event = event_data(&out, "message_delta");
@@ -2493,8 +2656,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn no_full_response_buffering() {
+    #[tokio::test]
+    async fn no_full_response_buffering() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let chunks = vec![
@@ -2506,7 +2669,7 @@ mod tests {
         let mut outputs_with_content = 0;
         for chunk in chunks {
             let mut body = Some(Bytes::from(chunk));
-            drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+            drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
             if !body.unwrap().is_empty() {
                 outputs_with_content += 1;
             }
@@ -2666,7 +2829,7 @@ mod tests {
 
         let encoded = Bytes::from_static(b"\x1f\x8bencoded-sse");
         let mut body = Some(encoded.clone());
-        drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
         assert_eq!(body, Some(encoded), "encoded SSE bytes should pass through unchanged");
     }
@@ -2697,7 +2860,7 @@ mod tests {
     async fn on_response_rejects_empty_body_response() {
         let filter = make_filter();
         let req = crate::test_utils::make_request(http::Method::POST, "/v1/messages");
-        let mut ctx = crate::test_utils::make_filter_context(&req);
+        let mut ctx = crate::test_utils::make_filter_context(Box::leak(Box::new(req)));
         ctx.current_filter_id = Some(0);
         let mut resp = crate::test_utils::make_response();
         resp.headers.insert(
@@ -2726,8 +2889,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn on_response_body_passes_through_when_not_armed() {
+    #[tokio::test]
+    async fn on_response_body_passes_through_when_not_armed() {
         let filter = make_filter();
         let req = crate::test_utils::make_request(http::Method::POST, "/v1/messages");
         let mut ctx = crate::test_utils::make_filter_context(Box::leak(Box::new(req)));
@@ -2736,23 +2899,23 @@ mod tests {
         let chunk =
             "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"index\":0}]}\n\n";
         let mut body = Some(Bytes::from(chunk));
-        drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
 
         let out = String::from_utf8(body.unwrap().to_vec()).unwrap();
         assert_eq!(out, chunk, "unarmed filter should pass through body unchanged");
     }
 
-    #[test]
-    fn tool_block_is_closed_at_done() {
+    #[tokio::test]
+    async fn tool_block_is_closed_at_done() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let tool_start = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_1\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{}\"}}]},\"index\":0}]}\n\n";
         let mut body1 = Some(Bytes::from(tool_start));
-        drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
 
         let done = "data: [DONE]\n\n";
         let mut body2 = Some(Bytes::from(done));
-        drop(filter.on_response_body(&mut ctx, &mut body2, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body2, false).await.unwrap());
 
         let out = String::from_utf8(body2.unwrap().to_vec()).unwrap();
         assert!(
@@ -2762,8 +2925,8 @@ mod tests {
         assert!(out.contains("message_stop"), "DONE should still emit message_stop");
     }
 
-    #[test]
-    fn matched_stop_sequence_preserves_open_tool_block_state() {
+    #[tokio::test]
+    async fn matched_stop_sequence_preserves_open_tool_block_state() {
         let (filter, mut ctx) = make_filter_and_context();
         ctx.extensions
             .insert(crate::anthropic::messages_to_chat_completions::ClientStopSequences(
@@ -2772,7 +2935,7 @@ mod tests {
 
         let tool_start = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_1\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{}\"}}]},\"index\":0}]}\n\n";
         let mut body1 = Some(Bytes::from(tool_start));
-        drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
         let start_indices = event_indices(
             std::str::from_utf8(body1.as_deref().unwrap()).unwrap(),
             "content_block_start",
@@ -2780,10 +2943,10 @@ mod tests {
 
         let matched_stop = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{},\"index\":0,\"finish_reason\":\"stop\",\"stop_reason\":\",\"}]}\n\n";
         let mut body2 = Some(Bytes::from(matched_stop));
-        drop(filter.on_response_body(&mut ctx, &mut body2, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body2, false).await.unwrap());
 
         let mut body3 = Some(Bytes::from("data: [DONE]\n\n"));
-        drop(filter.on_response_body(&mut ctx, &mut body3, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body3, false).await.unwrap());
 
         let out = std::str::from_utf8(body3.as_deref().unwrap()).unwrap();
         assert_eq!(
@@ -2796,13 +2959,13 @@ mod tests {
         assert_stop_sequence_delta(delta, ",", "matched client stop");
     }
 
-    #[test]
-    fn tool_call_delta_emits_tool_use_block_and_input_delta() {
+    #[tokio::test]
+    async fn tool_call_delta_emits_tool_use_block_and_input_delta() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let tool_start = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_1\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\"}}]},\"index\":0}]}\n\n";
         let mut body = Some(Bytes::from(tool_start));
-        drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
 
         let out = String::from_utf8(body.unwrap().to_vec()).unwrap();
         assert!(
@@ -2830,20 +2993,20 @@ mod tests {
     }
 
     /// A streamed named tool call maps an upstream `stop` to `tool_use`.
-    #[test]
-    fn message_delta_reports_tool_use_when_named_tool_stream_finishes_with_stop() {
+    #[tokio::test]
+    async fn message_delta_reports_tool_use_when_named_tool_stream_finishes_with_stop() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let tool_start = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{}\"}}]},\"index\":0}]}\n\n";
         let mut body1 = Some(Bytes::from(tool_start));
-        drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
 
         let finish = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{},\"index\":0,\"finish_reason\":\"stop\"}]}\n\n";
         let mut body2 = Some(Bytes::from(finish));
-        drop(filter.on_response_body(&mut ctx, &mut body2, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body2, false).await.unwrap());
 
         let mut done = Some(Bytes::from("data: [DONE]\n\n"));
-        drop(filter.on_response_body(&mut ctx, &mut done, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut done, false).await.unwrap());
 
         let out = String::from_utf8(done.unwrap().to_vec()).unwrap();
         let event = event_data(&out, "message_delta");
@@ -2859,8 +3022,8 @@ mod tests {
     }
 
     /// A matched client stop sequence takes precedence over an open tool block.
-    #[test]
-    fn message_delta_prefers_matched_stop_sequence_over_tool_use() {
+    #[tokio::test]
+    async fn message_delta_prefers_matched_stop_sequence_over_tool_use() {
         let (filter, mut ctx) = make_filter_and_context();
         ctx.record_ai_metadata(
             crate::anthropic::messages_to_chat_completions::STOP_SEQUENCES_KEY,
@@ -2869,14 +3032,14 @@ mod tests {
 
         let tool_start = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{}\"}}]},\"index\":0}]}\n\n";
         let mut body1 = Some(Bytes::from(tool_start));
-        drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
 
         let finish = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{},\"index\":0,\"finish_reason\":\"stop\",\"stop_reason\":\",\"}]}\n\n";
         let mut body2 = Some(Bytes::from(finish));
-        drop(filter.on_response_body(&mut ctx, &mut body2, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body2, false).await.unwrap());
 
         let mut done = Some(Bytes::from("data: [DONE]\n\n"));
-        drop(filter.on_response_body(&mut ctx, &mut done, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut done, false).await.unwrap());
 
         let out = String::from_utf8(done.unwrap().to_vec()).unwrap();
         let event = event_data(&out, "message_delta");
@@ -2893,8 +3056,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn many_tool_blocks_keep_all_terminal_stops() {
+    #[tokio::test]
+    async fn many_tool_blocks_keep_all_terminal_stops() {
         let (filter, mut ctx) = make_filter_and_context();
         let tool_calls = (0..64)
             .map(|index| {
@@ -2911,7 +3074,7 @@ mod tests {
             "choices": [{"delta": {"tool_calls": tool_calls}, "index": 0}]
         });
         let mut body = Some(Bytes::from(format!("data: {chunk}\n\n")));
-        drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
         let first_output = body.take().unwrap();
         let first_output = std::str::from_utf8(&first_output).unwrap();
         assert_many_tool_block_indices(first_output, "content_block_start", "start");
@@ -2919,7 +3082,7 @@ mod tests {
         assert_tool_state_counts(state, 64, "before DONE");
 
         let mut done = Some(Bytes::from("data: [DONE]\n\n"));
-        drop(filter.on_response_body(&mut ctx, &mut done, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut done, false).await.unwrap());
         let output = done.unwrap();
         let output = std::str::from_utf8(&output).unwrap();
         assert_many_tool_block_indices(output, "content_block_stop", "stop");
@@ -2980,15 +3143,15 @@ mod tests {
         ),
     ];
 
-    #[test]
-    fn invalid_unopened_tool_call_deltas_emit_one_terminal_error() {
+    #[tokio::test]
+    async fn invalid_unopened_tool_call_deltas_emit_one_terminal_error() {
         for (description, tool_call, expected_error) in INVALID_TOOL_CALL_CASES {
             let (filter, mut ctx) = make_filter_and_context();
             let chunk = format!(
                 "data: {{\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{{\"delta\":{{\"tool_calls\":[{tool_call}]}},\"index\":0}}]}}\n\n"
             );
             let mut body = Some(Bytes::from(chunk));
-            drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+            drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
             let output = String::from_utf8(body.unwrap().to_vec()).unwrap();
             assert!(
                 output.contains("event: error")
@@ -3003,26 +3166,31 @@ mod tests {
             assert!(error.to_string().contains(expected_error));
 
             let mut trailing_body = Some(Bytes::from_static(b"data: [DONE]\n\n"));
-            drop(filter.on_response_body(&mut ctx, &mut trailing_body, true).unwrap());
+            drop(
+                filter
+                    .on_response_body(&mut ctx, &mut trailing_body, true)
+                    .await
+                    .unwrap(),
+            );
             assert_eq!(trailing_body, Some(Bytes::new()));
         }
     }
 
-    #[test]
-    fn interleaved_tool_call_argument_delta_uses_matching_tool_block_index() {
+    #[tokio::test]
+    async fn interleaved_tool_call_argument_delta_uses_matching_tool_block_index() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let call_0_start = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_0\",\"function\":{\"name\":\"first\",\"arguments\":\"{\\\"first\\\":\"}}]},\"index\":0}]}\n\n";
         let mut body1 = Some(Bytes::from(call_0_start));
-        drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
 
         let call_1_start = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"call_1\",\"function\":{\"name\":\"second\",\"arguments\":\"{\\\"second\\\":\"}}]},\"index\":0}]}\n\n";
         let mut body2 = Some(Bytes::from(call_1_start));
-        drop(filter.on_response_body(&mut ctx, &mut body2, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body2, false).await.unwrap());
 
         let call_0_args = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"value\\\"}\"}}]},\"index\":0}]}\n\n";
         let mut body3 = Some(Bytes::from(call_0_args));
-        drop(filter.on_response_body(&mut ctx, &mut body3, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body3, false).await.unwrap());
 
         let out = String::from_utf8(body3.unwrap().to_vec()).unwrap();
         let delta = event_data(&out, "content_block_delta");
@@ -3033,21 +3201,21 @@ mod tests {
         );
     }
 
-    #[test]
-    fn done_closes_all_open_tool_blocks() {
+    #[tokio::test]
+    async fn done_closes_all_open_tool_blocks() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let call_0_start = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_0\",\"function\":{\"name\":\"first\",\"arguments\":\"{\\\"first\\\":\"}}]},\"index\":0}]}\n\n";
         let mut body1 = Some(Bytes::from(call_0_start));
-        drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
 
         let call_1_start = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"call_1\",\"function\":{\"name\":\"second\",\"arguments\":\"{\\\"second\\\":\"}}]},\"index\":0}]}\n\n";
         let mut body2 = Some(Bytes::from(call_1_start));
-        drop(filter.on_response_body(&mut ctx, &mut body2, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body2, false).await.unwrap());
 
         let done = "data: [DONE]\n\n";
         let mut body3 = Some(Bytes::from(done));
-        drop(filter.on_response_body(&mut ctx, &mut body3, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body3, false).await.unwrap());
 
         let out = String::from_utf8(body3.unwrap().to_vec()).unwrap();
         assert_eq!(
@@ -3078,7 +3246,7 @@ mod tests {
 
         let error_body = r#"{"type":"error","error":{"type":"rate_limit_error","message":"Rate limited"}}"#;
         let mut body = Some(Bytes::from(error_body));
-        drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
         let out = String::from_utf8(body.unwrap().to_vec()).unwrap();
         assert_eq!(out, error_body, "error body should pass through unchanged");
@@ -3095,15 +3263,15 @@ mod tests {
         );
     }
 
-    #[test]
-    fn split_utf8_character_buffered_across_chunks() {
+    #[tokio::test]
+    async fn split_utf8_character_buffered_across_chunks() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let mut chunk1 = Vec::new();
         chunk1.extend_from_slice(b"data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"content\":\"");
         chunk1.extend_from_slice(&[0xE2, 0x82]);
         let mut body1 = Some(Bytes::from(chunk1));
-        drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
         assert!(
             body1.unwrap().is_empty(),
             "incomplete UTF-8 at chunk boundary should produce no output"
@@ -3112,18 +3280,18 @@ mod tests {
         let mut chunk2 = vec![0xAC];
         chunk2.extend_from_slice(b"\"},\"index\":0}]}\n\n");
         let mut body2 = Some(Bytes::from(chunk2));
-        drop(filter.on_response_body(&mut ctx, &mut body2, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body2, false).await.unwrap());
         let out = String::from_utf8(body2.unwrap().to_vec()).unwrap();
         assert!(out.contains("text_delta"), "completed UTF-8 should emit text_delta");
         assert!(out.contains('\u{20ac}'), "Euro sign should appear in the output");
     }
 
-    #[test]
-    fn invalid_utf8_rejected() {
+    #[tokio::test]
+    async fn invalid_utf8_rejected() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let mut body1 = Some(Bytes::from(vec![0xFF]));
-        let error = filter.on_response_body(&mut ctx, &mut body1, false).unwrap_err();
+        let error = filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap_err();
         assert!(
             error.to_string().contains("upstream SSE contains malformed UTF-8"),
             "malformed UTF-8 should fail the transformed stream"
@@ -3135,33 +3303,33 @@ mod tests {
         );
     }
 
-    #[test]
-    fn invalid_utf8_after_stream_start_rejected() {
+    #[tokio::test]
+    async fn invalid_utf8_after_stream_start_rejected() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let chunk =
             "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"content\":\"ok\"},\"index\":0}]}\n\n";
         let mut body1 = Some(Bytes::from(chunk));
-        drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
         assert!(
             body1.unwrap().starts_with(b"event: message_start"),
             "setup chunk should start an Anthropic event stream"
         );
 
         let mut body2 = Some(Bytes::from(vec![0xFF]));
-        let error = filter.on_response_body(&mut ctx, &mut body2, false).unwrap_err();
+        let error = filter.on_response_body(&mut ctx, &mut body2, false).await.unwrap_err();
         assert!(
             error.to_string().contains("upstream SSE contains malformed UTF-8"),
             "malformed UTF-8 should fail after transformed events were emitted"
         );
     }
 
-    #[test]
-    fn truncated_utf8_at_end_of_stream_rejected() {
+    #[tokio::test]
+    async fn truncated_utf8_at_end_of_stream_rejected() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let mut body = Some(Bytes::from(vec![0xE2, 0x82]));
-        let error = filter.on_response_body(&mut ctx, &mut body, true).unwrap_err();
+        let error = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap_err();
         assert!(
             error.to_string().contains("upstream SSE contains malformed UTF-8"),
             "truncated final UTF-8 should fail the transformed stream"
@@ -3173,19 +3341,19 @@ mod tests {
         );
     }
 
-    #[test]
-    fn pending_utf8_rejected_by_none_end_of_stream_body() {
+    #[tokio::test]
+    async fn pending_utf8_rejected_by_none_end_of_stream_body() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let mut body1 = Some(Bytes::from(vec![0xE2]));
-        drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
         assert!(
             body1.unwrap().is_empty(),
             "incomplete UTF-8 should wait for the next chunk"
         );
 
         let mut body2 = None;
-        let error = filter.on_response_body(&mut ctx, &mut body2, true).unwrap_err();
+        let error = filter.on_response_body(&mut ctx, &mut body2, true).await.unwrap_err();
         assert!(
             error.to_string().contains("upstream SSE contains malformed UTF-8"),
             "missing final body should reject pending incomplete UTF-8"
@@ -3197,20 +3365,20 @@ mod tests {
         );
     }
 
-    #[test]
-    fn malformed_utf8_discards_partial_sse_buffer() {
+    #[tokio::test]
+    async fn malformed_utf8_discards_partial_sse_buffer() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let mut chunk1 = Vec::new();
         chunk1.extend_from_slice(b"data: {\"id\":\"c1\",\"choices\":[{\"delta\":{\"content\":\"");
         chunk1.extend_from_slice(&[0xE2]);
         let mut body1 = Some(Bytes::from(chunk1));
-        drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
         assert!(body1.unwrap().is_empty(), "setup chunk should produce no output");
         assert_stream_buffers_present(&ctx, true);
 
         let mut body2 = Some(Bytes::from(vec![0xFF]));
-        let error = filter.on_response_body(&mut ctx, &mut body2, false).unwrap_err();
+        let error = filter.on_response_body(&mut ctx, &mut body2, false).await.unwrap_err();
         assert!(
             error.to_string().contains("upstream SSE contains malformed UTF-8"),
             "malformed UTF-8 should fail the transformed stream"
@@ -3223,13 +3391,13 @@ mod tests {
         assert_stream_buffers_present(&ctx, false);
     }
 
-    #[test]
-    fn crlf_event_boundaries_parsed() {
+    #[tokio::test]
+    async fn crlf_event_boundaries_parsed() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let chunk = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"index\":0}]}\r\n\r\n";
         let mut body = Some(Bytes::from(chunk));
-        drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
 
         let out = String::from_utf8(body.unwrap().to_vec()).unwrap();
         assert!(out.contains("message_start"), "CRLF boundaries should be recognized");
@@ -3239,13 +3407,13 @@ mod tests {
         );
     }
 
-    #[test]
-    fn crlf_split_across_chunks_not_false_boundary() {
+    #[tokio::test]
+    async fn crlf_split_across_chunks_not_false_boundary() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let chunk1 = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"role\":\"assistant\"},\"index\":0}]}\r";
         let mut body1 = Some(Bytes::from(chunk1));
-        drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
         assert!(
             body1.unwrap().is_empty(),
             "trailing CR should not prematurely complete an event"
@@ -3253,7 +3421,7 @@ mod tests {
 
         let chunk2 = "\n\r\n";
         let mut body2 = Some(Bytes::from(chunk2));
-        drop(filter.on_response_body(&mut ctx, &mut body2, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body2, false).await.unwrap());
         let out = String::from_utf8(body2.unwrap().to_vec()).unwrap();
         assert!(
             out.contains("message_start"),
@@ -3261,14 +3429,14 @@ mod tests {
         );
     }
 
-    #[test]
-    fn data_without_space_after_colon_accepted() {
+    #[tokio::test]
+    async fn data_without_space_after_colon_accepted() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let chunk =
             "data:{\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"content\":\"test\"},\"index\":0}]}\n\n";
         let mut body = Some(Bytes::from(chunk));
-        drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
 
         let out = String::from_utf8(body.unwrap().to_vec()).unwrap();
         assert!(
@@ -3281,14 +3449,14 @@ mod tests {
         );
     }
 
-    #[test]
-    fn multiline_data_fields_are_joined_before_json_parsing() {
+    #[tokio::test]
+    async fn multiline_data_fields_are_joined_before_json_parsing() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let chunk = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\n\
                      data: \"choices\":[{\"delta\":{\"content\":\"Hi\"},\"index\":0}]}\n\n";
         let mut body = Some(Bytes::from(chunk));
-        drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
 
         let out = String::from_utf8(body.unwrap().to_vec()).unwrap();
         assert!(
@@ -3298,17 +3466,17 @@ mod tests {
         assert!(out.contains("Hi"), "joined JSON content should be transformed");
     }
 
-    #[test]
-    fn done_sentinel_without_space_after_colon() {
+    #[tokio::test]
+    async fn done_sentinel_without_space_after_colon() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let chunk1 = "data:{\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"index\":0,\"finish_reason\":\"stop\"}]}\n\n";
         let mut body1 = Some(Bytes::from(chunk1));
-        drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
 
         let done = "data:[DONE]\n\n";
         let mut body2 = Some(Bytes::from(done));
-        drop(filter.on_response_body(&mut ctx, &mut body2, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body2, false).await.unwrap());
 
         let out = String::from_utf8(body2.unwrap().to_vec()).unwrap();
         assert!(
@@ -3317,88 +3485,88 @@ mod tests {
         );
     }
 
-    #[test]
-    fn bare_data_field_before_done_fails_closed() {
+    #[tokio::test]
+    async fn bare_data_field_before_done_fails_closed() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let chunk1 = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"index\":0,\"finish_reason\":\"stop\"}]}\n\n";
         let mut body1 = Some(Bytes::from(chunk1));
-        drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
 
         // A leading bare `data` line joins as "\n[DONE]", which is neither the
         // sentinel nor valid JSON. It must fail closed rather than be silently
         // discarded or mistaken for the DONE sentinel.
         let done = "data\ndata: [DONE]\n\n";
         let mut body2 = Some(Bytes::from(done));
-        let err = filter.on_response_body(&mut ctx, &mut body2, false).unwrap_err();
+        let err = filter.on_response_body(&mut ctx, &mut body2, false).await.unwrap_err();
         assert!(
             err.to_string().contains("not valid JSON"),
             "a preceding empty data field should prevent DONE recognition and fail closed, got: {err}"
         );
     }
 
-    #[test]
-    fn malformed_json_data_event_fails_closed() {
+    #[tokio::test]
+    async fn malformed_json_data_event_fails_closed() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let chunk1 =
             "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"index\":0}]}\n\n";
         let mut body1 = Some(Bytes::from(chunk1));
-        drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
 
         // A complete data event that is neither [DONE] nor valid JSON must not
         // be silently discarded; any text, tool call, finish reason, or usage
         // it carried would otherwise disappear from a successful stream.
         let mut body2 = Some(Bytes::from("data: not-json\n\n"));
-        let err = filter.on_response_body(&mut ctx, &mut body2, false).unwrap_err();
+        let err = filter.on_response_body(&mut ctx, &mut body2, false).await.unwrap_err();
         assert!(
             err.to_string().contains("not valid JSON"),
             "malformed JSON data event should fail closed, got: {err}"
         );
     }
 
-    #[test]
-    fn malformed_first_event_then_done_fails_closed() {
+    #[tokio::test]
+    async fn malformed_first_event_then_done_fails_closed() {
         let (filter, mut ctx) = make_filter_and_context();
 
         // Reproduction from the finding: a malformed first event followed by
         // [DONE] must fail closed instead of emitting terminal events with no
         // preceding message_start.
         let mut body = Some(Bytes::from("data: not-json\n\ndata: [DONE]\n\n"));
-        let err = filter.on_response_body(&mut ctx, &mut body, false).unwrap_err();
+        let err = filter.on_response_body(&mut ctx, &mut body, false).await.unwrap_err();
         assert!(
             err.to_string().contains("not valid JSON"),
             "malformed first event should fail the stream before [DONE], got: {err}"
         );
     }
 
-    #[test]
-    fn non_object_json_data_event_fails_closed() {
+    #[tokio::test]
+    async fn non_object_json_data_event_fails_closed() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let chunk1 =
             "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"index\":0}]}\n\n";
         let mut body1 = Some(Bytes::from(chunk1));
-        drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
 
         // Valid JSON that is not an object is not a Chat Completions chunk and
         // must fail closed rather than be silently ignored.
         let mut body2 = Some(Bytes::from("data: 123\n\n"));
-        let err = filter.on_response_body(&mut ctx, &mut body2, false).unwrap_err();
+        let err = filter.on_response_body(&mut ctx, &mut body2, false).await.unwrap_err();
         assert!(
             err.to_string().contains("not a JSON object"),
             "non-object JSON data event should fail closed, got: {err}"
         );
     }
 
-    #[test]
-    fn lone_done_synthesizes_message_start_before_terminal_events() {
+    #[tokio::test]
+    async fn lone_done_synthesizes_message_start_before_terminal_events() {
         let (filter, mut ctx) = make_filter_and_context();
 
         // [DONE] with no preceding chunk must still yield a structurally valid
         // Anthropic stream: message_start precedes message_delta and message_stop.
         let mut body = Some(Bytes::from("data: [DONE]\n\n"));
-        drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
 
         let out = String::from_utf8(body.unwrap().to_vec()).unwrap();
         let start = out.find("event: message_start");
@@ -3410,17 +3578,17 @@ mod tests {
         );
     }
 
-    #[test]
-    fn cr_only_done_at_end_of_stream_emits_stop() {
+    #[tokio::test]
+    async fn cr_only_done_at_end_of_stream_emits_stop() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let chunk1 = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"index\":0,\"finish_reason\":\"stop\"}]}\n\n";
         let mut body1 = Some(Bytes::from(chunk1));
-        drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
 
         let done = "data:[DONE]\r\r";
         let mut body2 = Some(Bytes::from(done));
-        drop(filter.on_response_body(&mut ctx, &mut body2, true).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body2, true).await.unwrap());
 
         let out = String::from_utf8(body2.unwrap().to_vec()).unwrap();
         assert!(
@@ -3429,20 +3597,20 @@ mod tests {
         );
     }
 
-    #[test]
-    fn deferred_cr_flushed_by_empty_end_of_stream_body() {
+    #[tokio::test]
+    async fn deferred_cr_flushed_by_empty_end_of_stream_body() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let done = "data:[DONE]\r\n\r";
         let mut body1 = Some(Bytes::from(done));
-        drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
         assert!(
             body1.unwrap().is_empty(),
             "split CRLF delimiter should wait for final boundary"
         );
 
         let mut body2 = Some(Bytes::new());
-        drop(filter.on_response_body(&mut ctx, &mut body2, true).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body2, true).await.unwrap());
 
         let out = String::from_utf8(body2.unwrap().to_vec()).unwrap();
         assert!(
@@ -3451,16 +3619,16 @@ mod tests {
         );
     }
 
-    #[test]
-    fn deferred_cr_flushed_by_none_end_of_stream_body() {
+    #[tokio::test]
+    async fn deferred_cr_flushed_by_none_end_of_stream_body() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let done = "data:[DONE]\r\n\r";
         let mut body1 = Some(Bytes::from(done));
-        drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
 
         let mut body2 = None;
-        drop(filter.on_response_body(&mut ctx, &mut body2, true).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body2, true).await.unwrap());
 
         let out = String::from_utf8(body2.unwrap().to_vec()).unwrap();
         assert!(
@@ -3469,14 +3637,14 @@ mod tests {
         );
     }
 
-    #[test]
-    fn split_event_above_64k_uses_configured_default_limit() {
+    #[tokio::test]
+    async fn split_event_above_64k_uses_configured_default_limit() {
         let (filter, mut ctx) = make_filter_and_context();
         let content = "x".repeat(70_000);
         let chunk1 =
             format!("data: {{\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{{\"delta\":{{\"content\":\"{content}");
         let mut body1 = Some(Bytes::from(chunk1));
-        drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
         assert!(
             body1.unwrap().is_empty(),
             "large split SSE event should be buffered until its delimiter arrives"
@@ -3484,7 +3652,7 @@ mod tests {
 
         let chunk2 = "\"},\"index\":0}]}\n\n";
         let mut body2 = Some(Bytes::from(chunk2));
-        drop(filter.on_response_body(&mut ctx, &mut body2, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body2, false).await.unwrap());
 
         let out = String::from_utf8(body2.unwrap().to_vec()).unwrap();
         assert!(
@@ -3493,14 +3661,14 @@ mod tests {
         );
     }
 
-    #[test]
-    fn configured_oversized_partial_event_rejected() {
+    #[tokio::test]
+    async fn configured_oversized_partial_event_rejected() {
         let (filter, mut ctx) = make_filter_and_context_from_yaml("max_partial_event_bytes: 32");
         let filler = "x".repeat(33);
         let chunk = format!("data: {filler}");
         let mut body = Some(Bytes::from(chunk));
 
-        let result = filter.on_response_body(&mut ctx, &mut body, false);
+        let result = filter.on_response_body(&mut ctx, &mut body, false).await;
 
         let err = result.unwrap_err();
         assert!(
@@ -3727,8 +3895,8 @@ mod tests {
         assert!(result.is_err(), "streaming filter should reject a zero max_tool_blocks");
     }
 
-    #[test]
-    fn exceeding_max_tool_blocks_fails_closed() {
+    #[tokio::test]
+    async fn exceeding_max_tool_blocks_fails_closed() {
         let (filter, mut ctx) = make_filter_and_context_from_yaml("max_tool_blocks: 2");
 
         let block = |index: u64| {
@@ -3738,13 +3906,13 @@ mod tests {
         };
 
         let mut body0 = Some(Bytes::from(block(0)));
-        drop(filter.on_response_body(&mut ctx, &mut body0, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body0, false).await.unwrap());
 
         let mut body1 = Some(Bytes::from(block(1)));
-        drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
 
         let mut body2 = Some(Bytes::from(block(2)));
-        let result = filter.on_response_body(&mut ctx, &mut body2, false);
+        let result = filter.on_response_body(&mut ctx, &mut body2, false).await;
 
         let err = result.unwrap_err();
         assert!(

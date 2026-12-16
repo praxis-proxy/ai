@@ -186,8 +186,9 @@
             "kind": "json",
             "value": {
               "error": {
-                "code": 400,
+                "code": "invalid_request",
                 "message": "fixture backend rejected sampling",
+                "param": null,
                 "type": "invalid_request_error"
               }
             }

@@ -29,8 +29,8 @@ LINT_FMT_CARGO = PATH="$$(dirname "$$(rustup which --toolchain nightly cargo)"):
 # Experimental filter features are package-specific and off by default.
 # Basic Auth is exposed by praxis-ai-proxy and forwarded by the integration-test
 # crate; it is not a praxis-ai-filters feature.
-FILTER_EXPERIMENTAL_FEATURES := azure-ad-filter,gcp-adc-filter,http-callout-filter,token-rate-limit-filter,token-quota-filter,token-ceiling-filter,inflight-tracker-filter,model-catalog-filter,vertex-anthropic-filter,anthropic-mcp-connector-filter
-INTEGRATION_EXPERIMENTAL_FEATURES := azure-ad-filter,basic-auth-filter,gcp-adc-filter,http-callout-filter,token-rate-limit-filter,token-quota-filter,token-ceiling-filter,inflight-tracker-filter,model-catalog-filter,vertex-anthropic-filter,anthropic-mcp-connector-filter
+FILTER_EXPERIMENTAL_FEATURES := complexity-policy,azure-ad-filter,gcp-adc-filter,http-callout-filter,token-rate-limit-filter,token-quota-filter,token-ceiling-filter,inflight-tracker-filter,model-catalog-filter,vertex-anthropic-filter,anthropic-mcp-connector-filter
+INTEGRATION_EXPERIMENTAL_FEATURES := complexity-policy,azure-ad-filter,basic-auth-filter,gcp-adc-filter,http-callout-filter,token-rate-limit-filter,token-quota-filter,token-ceiling-filter,inflight-tracker-filter,model-catalog-filter,vertex-anthropic-filter,anthropic-mcp-connector-filter
 # Experimental praxis-ai-apis features, whose unit tests live in that crate.
 APIS_EXPERIMENTAL_FEATURES := vertex-anthropic,anthropic-mcp-connector
 # Release and container builds exclude experimental Responses and agents.
@@ -69,6 +69,7 @@ endif
 	test-responses-features \
 	test-s3-file-store test-s3-file-store-unit test-s3-file-store-e2e \
 	test-postgres-unit test-postgres-integration test-environment test-environment-suite \
+	test-environment-real-epp \
 	test-token-rate-limit-valkey-unit test-token-rate-limit-valkey-integration \
 	test-token-rate-limit-sentinel-integration \
 	test-kuadrant-acceptance \
@@ -254,7 +255,7 @@ test-responses-features:
 		uv run tests/integration/sdk/openai/test_openai_conversations.py \
 		-k 'passthrough_chain_forwards_create or agentic_loop_requires_separate_feature'
 	PRAXIS_TEST_BINARY=$(abspath $(or $(CARGO_TARGET_DIR),target)/debug/praxis-ai) PRAXIS_TEST_RESPONSES_ONLY=1 \
-		uv run --script tests/integration/sdk/openai/test_cloud_gateway_access.py -k responses-to-chat
+		uv run --script tests/integration/sdk/openai/test_cloud_gateway_access.py -k 'responses-to-chat or native-responses'
 
 test-feature-isolation: test-responses-features
 	@for group in openai-responses openai-agentic-loop openai-file-resolve-filter openai-mcp-tools; do \
@@ -289,7 +290,7 @@ test-integration-experimental:
 	PRAXIS_AI_BIN=$(abspath $(or $(CARGO_TARGET_DIR),target)/debug/praxis-ai) \
 	cargo test -p praxis-tests-integration --features openai-all,store-all,$(INTEGRATION_EXPERIMENTAL_FEATURES) --test suite \
 		-- examples::azure_ad examples::gcp_adc examples::lakera_guard examples::token_rate_limit examples::token_quota examples::token_ceiling examples::inflight_tracking \
-		examples::model_catalog examples::vertex_anthropic examples::anthropic_mcp_connector examples::anthropic_mcp_request_named_servers body_contracts \
+		examples::complexity_policy examples::model_catalog examples::vertex_anthropic examples::anthropic_mcp_connector examples::anthropic_mcp_request_named_servers body_contracts \
 		$(if $(V),--nocapture)
 
 test-inference-fixtures: test-inference-fixtures-core test-inference-xtask
@@ -348,12 +349,12 @@ test-postgres-integration:
 
 # The API unit tests use an in-memory store but compile only with the S3 gate.
 # The live lane supplies HTTP transport and crypto only in this explicit test
-# command; the production openai-files-s3 feature remains aws-base only.
+# command; the production openai-files-s3 feature uses aws-core.
 test-s3-file-store: test-s3-file-store-unit test-s3-file-store-e2e
 
 test-s3-file-store-unit:
 	cargo test -p praxis-ai-apis --no-default-features --features openai-files-s3 \
-		--lib openai::files::store $(if $(V),-- --nocapture)
+		--lib openai::files $(if $(V),-- --nocapture)
 
 test-s3-file-store-e2e: | require-container-engine
 	CONTAINER_ENGINE="$(CONTAINER_ENGINE)" V="$(V)" \
@@ -419,6 +420,9 @@ test-environment:
 	cargo test -p praxis-ai-llmd-ext-proc $(_NOCAPTURE)
 	cargo test -p praxis-tests-environment --features llmd-ext-proc $(_NOCAPTURE)
 
+test-environment-real-epp:
+	python3 tests/environment/real_epp/run.py
+
 # The llmd-ext-proc integration suite is the heaviest compile in this group;
 # split into its own parallel CI job so it no longer serializes behind the
 # ext-proc and environment crates.
@@ -443,7 +447,7 @@ lint: lint-clippy lint-xtask
 lint-clippy: setup-lint-toolchains
 	$(LINT_CARGO) clippy --workspace --all-targets -- -D warnings
 	$(LINT_CARGO) clippy --workspace --all-targets \
-		--features $(STORE_ALL_WORKSPACE_FEATURES),xtask/openai-all,praxis-ai-proxy/azure-ad-filter,praxis-ai-proxy/basic-auth-filter,praxis-ai-proxy/gcp-adc-filter,praxis-ai-proxy/http-callout-filter,praxis-ai-proxy/token-rate-limit-filter,praxis-ai-proxy/token-quota-filter,praxis-ai-proxy/token-ceiling-filter,praxis-ai-proxy/inflight-tracker-filter,praxis-ai-proxy/model-catalog-filter,praxis-ai-proxy/vertex-anthropic-filter,praxis-tests-integration/azure-ad-filter,praxis-tests-integration/basic-auth-filter,praxis-tests-integration/gcp-adc-filter,praxis-tests-integration/http-callout-filter,praxis-tests-integration/token-rate-limit-filter,praxis-tests-integration/token-quota-filter,praxis-tests-integration/token-ceiling-filter,praxis-tests-integration/inflight-tracker-filter,praxis-tests-integration/model-catalog-filter,praxis-tests-integration/vertex-anthropic-filter \
+		--features $(STORE_ALL_WORKSPACE_FEATURES),xtask/openai-all,praxis-ai-proxy/complexity-policy,praxis-tests-integration/complexity-policy,praxis-ai-proxy/azure-ad-filter,praxis-ai-proxy/basic-auth-filter,praxis-ai-proxy/gcp-adc-filter,praxis-ai-proxy/http-callout-filter,praxis-ai-proxy/token-rate-limit-filter,praxis-ai-proxy/token-quota-filter,praxis-ai-proxy/token-ceiling-filter,praxis-ai-proxy/inflight-tracker-filter,praxis-ai-proxy/model-catalog-filter,praxis-ai-proxy/vertex-anthropic-filter,praxis-tests-integration/azure-ad-filter,praxis-tests-integration/basic-auth-filter,praxis-tests-integration/gcp-adc-filter,praxis-tests-integration/http-callout-filter,praxis-tests-integration/token-rate-limit-filter,praxis-tests-integration/token-quota-filter,praxis-tests-integration/token-ceiling-filter,praxis-tests-integration/inflight-tracker-filter,praxis-tests-integration/model-catalog-filter,praxis-tests-integration/vertex-anthropic-filter \
 		-- -D warnings
 	$(LINT_CARGO) clippy -p praxis-ai-apis --all-targets --no-default-features \
 		--features openai-files-s3 -- -D warnings
@@ -1080,7 +1084,7 @@ help:
 	@echo "  test-postgres-unit       postgres store unit tests (needs DATABASE_URL)"
 	@echo "  test-postgres-integration postgres store integration tests (needs container engine)"
 	@echo "  test-s3-file-store       S3 unit tests and live RustFS FileStore E2E (needs Docker/Podman and AWS CLI)"
-	@echo "  test-s3-file-store-unit  S3 adapter unit tests with production aws-base feature"
+	@echo "  test-s3-file-store-unit  S3 adapter unit tests with production aws-core feature"
 	@echo "  test-s3-file-store-e2e   live RustFS FileStore E2E (needs Docker/Podman and AWS CLI; port 9000)"
 	@echo "  test-token-rate-limit-valkey-unit        token_rate_limit Valkey unit tests (needs TOKEN_RATE_LIMIT_VALKEY_URL)"
 	@echo "  test-token-rate-limit-valkey-integration token_rate_limit Valkey integration test (needs TOKEN_RATE_LIMIT_VALKEY_URL)"
@@ -1088,6 +1092,7 @@ help:
 	@echo "  test-kuadrant-acceptance Kuadrant MCP Gateway per-user authz acceptance (needs container engine, kubectl, uv)"
 	@echo "  test-environment          llm-d ext_proc environment tests"
 	@echo "  test-environment-suite    llmd-ext-proc integration suite"
+	@echo "  test-environment-real-epp live llm-d EPP and vLLM tests (Podman + kind)"
 	@echo "  openai-conformance   compare registered API areas with OpenAI's OpenAPI spec"
 	@echo "  check-openai-conformance-reference  verify the pinned complete OpenAI reference"
 	@echo "  test-responses-conformance  Run OpenResponses suite against the translation filter (needs bun, uv, vLLM)"

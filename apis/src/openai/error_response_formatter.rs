@@ -13,9 +13,12 @@ use bytes::Bytes;
 use http::HeaderValue;
 use praxis_filter::{ErrorResponseContext, ErrorResponseFormatter, FormattedErrorResponse};
 
+use super::error_envelope::build_error_body;
+
 /// Formats Praxis fatal proxy failures as OpenAI error JSON.
 ///
-/// Produces `{"error":{"message":"…","type":"…","param":null,"code":"…"}}`.
+/// Produces `{"error":{"message":"…","type":"…","param":null,"code":"…"}}`
+/// through the shared envelope serializer.
 ///
 /// Mapping:
 /// - `error.message` ← `context.message`
@@ -41,19 +44,9 @@ impl ErrorResponseFormatter for OpenAiErrorFormatter {
     fn format(&self, context: &ErrorResponseContext<'_>) -> FormattedErrorResponse {
         let error_type = map_error_type(context.status);
 
-        let body = serde_json::json!({
-            "error": {
-                "message": context.message,
-                "type": error_type,
-                "param": null,
-                "code": context.code,
-            },
-        });
+        let body = build_error_body(context.message, error_type, context.code);
 
-        FormattedErrorResponse::new(
-            Bytes::from(body.to_string()),
-            HeaderValue::from_static("application/json"),
-        )
+        FormattedErrorResponse::new(Bytes::from(body), HeaderValue::from_static("application/json"))
     }
 }
 

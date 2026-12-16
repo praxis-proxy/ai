@@ -1631,6 +1631,37 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_private_web_search_preserves_incomplete_without_an_action() {
+        for tool_type in ["web_search", "web_search_preview"] {
+            let request = json!({"model": "m", "tools": [{"type": tool_type}]});
+            let context =
+                super::chat_completions::ResponseContext::from_responses_request(&request, "resp_ws".to_owned(), 0);
+            for (finish_reason, reason) in [("length", "max_output_tokens"), ("content_filter", "content_filter")] {
+                for arguments in ["", "{\"queries\":[\"par", "{\"queries\":[\"complete\"]}"] {
+                    let response = json!({"id": "c1", "object": "chat.completion", "model": "m", "choices": [{
+                        "finish_reason": finish_reason,
+                        "message": {"role": "assistant", "content": "Before search", "tool_calls": [{
+                            "id": "call_ws", "type": "function",
+                            "function": {"name": "web_search", "arguments": arguments}
+                        }]}
+                    }]});
+                    let mapped =
+                        super::chat_completions::chat_response_to_response_resource(&response, &context).unwrap();
+                    assert_eq!(mapped["status"], "incomplete");
+                    assert_eq!(mapped["incomplete_details"], json!({"reason": reason}));
+                    assert_eq!(mapped["output"][0]["content"][0]["text"], "Before search");
+                    assert_eq!(
+                        mapped["output"][1],
+                        json!({
+                            "id": "call_ws", "type": "web_search_call", "status": "failed"
+                        })
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn malformed_private_web_search_arguments_are_rejected() {
         let request = json!({"model": "m", "tools": [{"type": "web_search"}]});
         let context =
@@ -4516,6 +4547,78 @@ mod tests {
         assert_eq!(mapped["usage"]["input_tokens_details"]["cached_tokens"], 0);
         assert_eq!(mapped["usage"]["input_tokens_details"]["cache_write_tokens"], 0);
         assert_eq!(mapped["usage"]["output_tokens_details"]["reasoning_tokens"], 0);
+    }
+
+    #[test]
+    fn translated_usage_follows_six_case_contract() {
+        let request = json!({"model": "m", "input": "hello"});
+        let context = make_response_context(&request);
+        let cases = [
+            ("absent usage", None, 0, 0, 0),
+            ("input only", Some(json!({"prompt_tokens": 10})), 10, 0, 10),
+            ("output only", Some(json!({"completion_tokens": 8})), 0, 8, 8),
+            (
+                "components without total",
+                Some(json!({"prompt_tokens": 10, "completion_tokens": 8})),
+                10,
+                8,
+                18,
+            ),
+            (
+                "explicit conflicting total",
+                Some(json!({"prompt_tokens": 10, "completion_tokens": 8, "total_tokens": 99})),
+                10,
+                8,
+                99,
+            ),
+            (
+                "cache and reasoning breakdowns",
+                Some(json!({
+                    "prompt_tokens": 100,
+                    "completion_tokens": 20,
+                    "prompt_tokens_details": {"cached_tokens": 70, "cache_write_tokens": 10},
+                    "completion_tokens_details": {"reasoning_tokens": 6}
+                })),
+                100,
+                20,
+                120,
+            ),
+        ];
+
+        for (label, usage, input, output, total) in cases {
+            let mut response = json!({
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "m",
+                "choices": [{"finish_reason": "stop", "index": 0, "message": {"role": "assistant", "content": "ok"}}]
+            });
+            if let Some(usage) = usage {
+                response["usage"] = usage;
+            }
+            let mapped = super::chat_completions::chat_response_to_response_resource(&response, &context).unwrap();
+            assert_eq!(mapped["usage"]["input_tokens"], input, "{label}");
+            assert_eq!(mapped["usage"]["output_tokens"], output, "{label}");
+            assert_eq!(mapped["usage"]["total_tokens"], total, "{label}");
+        }
+    }
+
+    #[test]
+    fn translated_usage_total_saturates_on_overflow() {
+        let request = json!({"model": "m", "input": "hello"});
+        let context = make_response_context(&request);
+        let response = json!({
+            "id": "chatcmpl-1",
+            "object": "chat.completion",
+            "created": 0,
+            "model": "m",
+            "choices": [{"finish_reason": "stop", "index": 0, "message": {"role": "assistant", "content": "ok"}}],
+            "usage": {"prompt_tokens": u64::MAX, "completion_tokens": 1}
+        });
+
+        let mapped = super::chat_completions::chat_response_to_response_resource(&response, &context).unwrap();
+
+        assert_eq!(mapped["usage"]["total_tokens"], u64::MAX);
     }
 
     #[test]

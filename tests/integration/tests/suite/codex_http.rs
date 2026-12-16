@@ -45,14 +45,17 @@ use nix::{
 };
 use praxis_test_utils::{
     CapturedHttpRequest, HttpBackendEvent, HttpServerAction, build_pipeline, example_config_path, free_port, http_send,
-    parse_body, parse_status, patch_yaml, start_proxy, start_scripted_http_backend, start_scripted_http_backend_turns,
-    start_uri_echo_backend,
+    json_post, parse_body, parse_status, patch_yaml, start_proxy, start_scripted_http_backend,
+    start_scripted_http_backend_turns, start_uri_echo_backend,
 };
 #[cfg(feature = "store-sqlite")]
 use praxis_test_utils::{McpMockConfig, McpToolFixture, start_mcp_mock_server_with_config};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-use super::harness::{CODEX_PINNED_VERSION, CodexCompactionWorkspace, TempWorkspace, child_path};
+use super::{
+    harness::{CODEX_PINNED_VERSION, CodexCompactionWorkspace, TempWorkspace, child_path},
+    live_vllm::acceptance_filter_chain,
+};
 
 // -----------------------------------------------------------------------------
 // Constants
@@ -104,6 +107,17 @@ const COMPACTION_XFAIL_CHILD_TIMEOUT: Duration = Duration::from_secs(180);
 /// proof stays a hard assertion; only task completion is downgraded on this model.
 /// See docs/developing/gpu-nightly-suite.md.
 const COMPACTION_XFAIL_MODEL: &str = "qwen3-8b";
+
+/// Model identifier whose live web-search turn may skip the final exact-citation
+/// assertion. Everything up to the citation is hard on every model: the pinned
+/// Codex client completed a clean turn through Praxis, and the relay observed at
+/// least one real, correctly credentialed Tavily exchange returning absolute
+/// URLs. Qwen3-8B receives those results but does not reliably copy a returned
+/// source URL into its own final answer — it cites a URL of its own or none at
+/// all — the same documented limitation as the Claude Code lane's server-side
+/// web search. Mirrors [`allows_compaction_xfail`]: a candidate dispatch never
+/// uses this fallback. See docs/developing/gpu-nightly-suite.md.
+const WEB_SEARCH_XFAIL_MODEL: &str = "qwen3-8b";
 
 /// Codex 0.167.0 catalog entry that enables grammar-based `apply_patch`.
 /// The older gpt-5.4 entry was removed and falls back to metadata without it.
@@ -688,6 +702,7 @@ async fn pinned_codex_completes_developer_mcp_tool_round_trip_over_http() {
         example,
         &options,
         transport,
+        &acceptance_filter_chain(&config),
         &[("developer-configured MCP tool round-trip", "passed")],
     );
 }
@@ -801,25 +816,14 @@ async fn run_codex_web_search(translated: bool) {
         no_proxy: &format!("127.0.0.1,localhost,{}", live.listen_address),
         netns: live.netns.as_deref(),
         reasoning_effort: None,
-        tolerate_timeout: false,
+        // Report timeouts here without printing the live search transcript.
+        tolerate_timeout: true,
         compaction_limits: None,
         mcp_servers: &[],
     };
     let output = run_codex(&live.codex_bin, options).await;
-    // This controlled acceptance prompt contains no user data. Keep provider
-    // credentials out of the retained CLI trace.
-    eprintln!(
-        "Codex search stdout: {}\nstderr: {}",
-        output
-            .stdout
-            .replace(&key, "<REDACTED>")
-            .replace(&live.backend_token, "<REDACTED>"),
-        output
-            .stderr
-            .replace(&key, "<REDACTED>")
-            .replace(&live.backend_token, "<REDACTED>")
-    );
-    assert!(output.status.success(), "Codex search exited unsuccessfully");
+    assert!(!output.timed_out, "Codex live search exceeded {LIVE_CHILD_TIMEOUT:?}");
+    assert!(output.status.success(), "Codex search exited with {}", output.status);
     let captures = relay.captures();
     assert!(!captures.is_empty(), "Praxis made no Tavily request");
     let authorization = format!("Bearer {key}");
@@ -844,13 +848,54 @@ async fn run_codex_web_search(translated: bool) {
         }
     }
     assert!(
-        completed_codex_answer_cites(&output.stdout, &sources),
-        "completed Codex answer must cite an exact URL returned by Tavily"
+        !sources.is_empty(),
+        "Tavily returned no source URLs across {} searches",
+        captures.len()
+    );
+    let citation =
+        completed_codex_citation(&output.stdout, &sources).expect("Codex must complete a turn with an agent answer");
+    // XFAIL on the known-limited model, mirroring the compaction lane: the
+    // exchange invariants above stay hard on every model, but Qwen3-8B does not
+    // reliably copy a returned source URL into its own final answer, so the
+    // citation stays unverified instead of failing the job. A candidate
+    // dispatch or a capable model falls through to the full assertion.
+    if !citation.exact_match && allows_web_search_xfail(&live.model, live.candidate) {
+        record_codex_capabilities(
+            example,
+            &options,
+            observer.assert_http_only(),
+            &acceptance_filter_chain(&config),
+            &[("cited live search source", "unverified")],
+        );
+        eprintln!(
+            "XFAIL (model `{model}`, documented Qwen3-8B limitation): the pinned Codex \
+             client completed a clean turn through Praxis and the relay observed \
+             {searches} valid Tavily search(es) returning {sources} URL(s), but the final \
+             answer did not cite one of them verbatim ({answer_urls} answer URL token(s), \
+             trailing-slash-only difference: {trailing_slash}). Only the model-cited \
+             citation is unverified. Point the lane at a capable model to enforce the \
+             exact match. See docs/developing/gpu-nightly-suite.md.",
+            model = live.model,
+            searches = captures.len(),
+            sources = sources.len(),
+            answer_urls = citation.answer_urls,
+            trailing_slash = citation.trailing_slash_difference,
+        );
+        return;
+    }
+    assert!(
+        citation.exact_match,
+        "completed Codex answer must cite an exact URL returned by Tavily: {} searches, {} returned URLs, {} answer URL tokens, trailing-slash-only difference: {}",
+        captures.len(),
+        sources.len(),
+        citation.answer_urls,
+        citation.trailing_slash_difference
     );
     record_codex_capabilities(
         example,
         &options,
         observer.assert_http_only(),
+        &acceptance_filter_chain(&config),
         &[("cited live search source", "passed")],
     );
 }
@@ -958,42 +1003,68 @@ async fn codex_search_builds_the_dispatch_loop_on_both_routes() {
     }
 }
 
-fn completed_codex_answer_cites(stdout: &str, sources: &[&str]) -> bool {
-    let mut cited = false;
+/// Content-free evidence from the final agent message of a completed turn.
+#[derive(Debug, Default)]
+struct CodexCitation {
+    answer_urls: usize,
+    exact_match: bool,
+    trailing_slash_difference: bool,
+}
+
+fn completed_codex_citation(stdout: &str, sources: &[&str]) -> Option<CodexCitation> {
+    let mut citation = None;
     for line in stdout.lines() {
-        let Ok(event) = serde_json::from_str::<serde_json::Value>(line) else {
-            return false;
-        };
+        let event: serde_json::Value = serde_json::from_str(line).ok()?;
         match event["type"].as_str() {
             Some("item.completed") if event["item"]["type"] == "agent_message" => {
-                cited = event["item"]["text"].as_str().is_some_and(|answer| {
-                    answer
-                        .split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '<' | '>'))
-                        .any(|word| sources.contains(&word))
+                citation = event["item"]["text"].as_str().map(|answer| {
+                    let mut evidence = CodexCitation::default();
+                    for token in answer.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '<' | '>')) {
+                        if token.starts_with("https://") || token.starts_with("http://") {
+                            evidence.answer_urls += 1;
+                            evidence.exact_match |= sources.contains(&token);
+                            evidence.trailing_slash_difference |= sources.iter().any(|&source| {
+                                token.strip_suffix('/') == Some(source) || source.strip_suffix('/') == Some(token)
+                            });
+                        }
+                    }
+                    evidence
                 });
             },
-            Some("turn.completed") => return cited,
-            Some("turn.failed" | "error") => return false,
+            Some("turn.completed") => return citation,
+            Some("turn.failed" | "error") => return None,
             _ => {},
         }
     }
-    false
+    None
 }
 
 #[test]
 fn codex_search_requires_a_completed_answer_with_a_returned_source() {
     let source = "https://example.org/release";
-    let item = |kind, text| serde_json::json!({"type":"item.completed","item":{"type":kind,"text":text}}).to_string();
+    let item =
+        |kind, text: &str| serde_json::json!({"type":"item.completed","item":{"type":kind,"text":text}}).to_string();
     let done = r#"{"type":"turn.completed"}"#;
-    let answer = item("agent_message", source);
-    assert!(completed_codex_answer_cites(&format!("{answer}\n{done}"), &[source]));
-    for trace in [
-        answer.clone(),
-        format!("{}\n{done}", item("command_execution", source)),
-        format!("{}\n{done}", item("agent_message", "https://example.org/releases")),
-        format!("{answer}\n{}\n{done}", item("agent_message", "No source")),
+    let answer = item("agent_message", &format!("[Release]({source})"));
+    let completed = |trace: &str| completed_codex_citation(trace, &[source]);
+    let exact = completed(&format!("{answer}\n{done}")).unwrap();
+    assert!(exact.exact_match);
+    assert_eq!(exact.answer_urls, 1);
+    assert!(!exact.trailing_slash_difference);
+
+    for trace in [answer.clone(), format!("{}\n{done}", item("command_execution", source))] {
+        assert!(completed(&trace).is_none());
+    }
+    for (text, count, trailing_slash) in [
+        ("No source", 0, false),
+        ("https://example.org/releases", 1, false),
+        ("[Release](https://example.org/release/)", 1, true),
     ] {
-        assert!(!completed_codex_answer_cites(&trace, &[source]));
+        let last = item("agent_message", text);
+        let evidence = completed(&format!("{answer}\n{last}\n{done}")).unwrap();
+        assert_eq!(evidence.answer_urls, count);
+        assert_eq!(evidence.trailing_slash_difference, trailing_slash);
+        assert!(!evidence.exact_match);
     }
 }
 
@@ -1039,21 +1110,51 @@ async fn pinned_codex_compaction_crosses_context_window_over_http() {
 const LIVE_VERIFY_INSTRUCTION: &str = "Run exactly `./verify.sh` with default permissions, omit the sandbox_permissions argument, and confirm it exits 0.";
 
 /// Persist only assertions reached by this invocation for the CI qualification artifact.
-fn record_codex_capabilities(example: &str, options: &CodexRunOptions<'_>, transport: &str, outcomes: &[(&str, &str)]) {
+fn record_codex_capabilities(
+    example: &str,
+    options: &CodexRunOptions<'_>,
+    transport: &str,
+    filters: &[String],
+    outcomes: &[(&str, &str)],
+) {
     if let Some(path) = std::env::var_os("PRAXIS_TEST_CODEX_EVIDENCE") {
-        let evidence = serde_json::json!({
-            "example": example,
-            "client_version": CODEX_PINNED_VERSION,
-            "client_model": options.model,
-            "transport": transport,
-            "sandbox": options.sandbox,
-            "web_search": options.web_search,
-            "outcomes": outcomes,
-        });
+        let evidence = capability_evidence(
+            example,
+            options.model,
+            transport,
+            options.sandbox,
+            options.web_search,
+            filters,
+            outcomes,
+        );
         if let Err(error) = std::fs::write(path, evidence.to_string()) {
             eprintln!("Could not write Codex capability evidence: {error}");
         }
     }
+}
+
+/// Build the capability evidence. Separated from I/O so a unit test can pin the
+/// JSON contract the qualification capture and report consume.
+#[expect(clippy::too_many_arguments, reason = "one flat record mirroring the evidence keys")]
+fn capability_evidence(
+    example: &str,
+    client_model: &str,
+    transport: &str,
+    sandbox: &str,
+    web_search: &str,
+    filters: &[String],
+    outcomes: &[(&str, &str)],
+) -> serde_json::Value {
+    serde_json::json!({
+        "example": example,
+        "client_version": CODEX_PINNED_VERSION,
+        "client_model": client_model,
+        "transport": transport,
+        "sandbox": sandbox,
+        "web_search": web_search,
+        "gateway_filters": filters,
+        "outcomes": outcomes,
+    })
 }
 
 /// Drive a pinned-Codex apply_patch task through one live Praxis pipeline.
@@ -1128,7 +1229,13 @@ async fn run_live_codex_apply_patch_workflow(
     );
     observer.assert_apply_patch_output_traversed_praxis();
     workspace.assert_successful_completion();
-    record_codex_capabilities(example, &options, transport, &[("verified file edit", "passed")]);
+    record_codex_capabilities(
+        example,
+        &options,
+        transport,
+        &acceptance_filter_chain(&config),
+        &[("verified file edit", "passed")],
+    );
 }
 
 /// Drive a pinned-Codex coding task whose growing context forces the client's own
@@ -1232,6 +1339,7 @@ async fn run_live_codex_compaction_workflow(
             example,
             &options,
             transport,
+            &acceptance_filter_chain(&config),
             &[
                 ("client compaction observed", "passed"),
                 ("post-compaction task completion", completion),
@@ -1282,6 +1390,11 @@ fn allows_compaction_xfail(model: &str, candidate: bool) -> bool {
     !candidate && model == COMPACTION_XFAIL_MODEL
 }
 
+/// Mirror of [`allows_compaction_xfail`] for the live web-search citation.
+fn allows_web_search_xfail(model: &str, candidate: bool) -> bool {
+    !candidate && model == WEB_SEARCH_XFAIL_MODEL
+}
+
 /// Emit only ordered filter names from the loaded acceptance config. Never
 /// serialize the filter options: they include the live backend credential.
 fn print_acceptance_filter_chain(config: &praxis_core::config::Config) {
@@ -1289,27 +1402,82 @@ fn print_acceptance_filter_chain(config: &praxis_core::config::Config) {
     eprintln!("Codex acceptance filter chain: {json}");
 }
 
-fn acceptance_filter_chain(config: &praxis_core::config::Config) -> Vec<&str> {
-    let [chain] = config.filter_chains.as_slice() else {
-        panic!("Codex acceptance should use a single chain");
-    };
-    let mut filter_names = Vec::new();
-    for filter in &chain.filters {
-        filter_names.push(filter.filter_type.as_str());
-        if filter.filter_type == "iterative_request_router" {
-            let steps = filter.config["steps"].as_sequence().expect("router must define steps");
-            let [step] = steps.as_slice() else {
-                panic!("Codex acceptance should use a single inference step");
-            };
-            let inference = step["filters"].as_sequence().expect("inference must define filters");
-            filter_names.extend(
-                inference
-                    .iter()
-                    .map(|filter| filter["filter"].as_str().expect("inference filter must have a name")),
-            );
-        }
+/// The capability writer is the contract between this harness and the Python
+/// qualification capture, which is hand-fixtured in the Python tests. Pin the
+/// JSON shape here so the two sides cannot drift without a test failing.
+#[test]
+fn capability_writer_persists_the_evidence_contract() {
+    let filters = vec!["basic_auth".to_owned(), "iterative_request_router".to_owned()];
+    let outcomes = [
+        ("verified file edit", "passed"),
+        ("post-compaction task completion", "unverified"),
+    ];
+
+    let evidence = capability_evidence(
+        "openai/responses/client-tool-compat.yaml",
+        "qwen3-8b",
+        "HTTP/SSE",
+        "danger-full-access",
+        "disabled",
+        &filters,
+        &outcomes,
+    );
+
+    assert_eq!(evidence["example"], "openai/responses/client-tool-compat.yaml");
+    assert_eq!(evidence["client_version"], CODEX_PINNED_VERSION);
+    assert_eq!(evidence["client_model"], "qwen3-8b");
+    assert_eq!(evidence["transport"], "HTTP/SSE");
+    assert_eq!(evidence["sandbox"], "danger-full-access");
+    assert_eq!(evidence["web_search"], "disabled");
+    assert_eq!(
+        evidence["gateway_filters"],
+        serde_json::json!(["basic_auth", "iterative_request_router"])
+    );
+    assert_eq!(
+        evidence["outcomes"],
+        serde_json::json!([
+            ["verified file edit", "passed"],
+            ["post-compaction task completion", "unverified"]
+        ])
+    );
+}
+
+/// Codex must record the same ordered filter names Claude Code records, so the
+/// release report carries provenance for both routes rather than only one.
+#[test]
+fn gateway_filters_list_each_tested_route_in_execution_order() {
+    fn filters(example: &str) -> Vec<String> {
+        let path = example_config_path(example);
+        let yaml = std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("read {path}: {error}"));
+        acceptance_filter_chain(
+            &praxis_core::config::Config::from_yaml(&yaml).unwrap_or_else(|error| panic!("parse {example}: {error}")),
+        )
     }
-    filter_names
+    let native = filters("openai/responses/client-tool-compat.yaml");
+    assert_eq!(
+        native,
+        [
+            "ai_operation",
+            "openai_responses_request",
+            "openai_responses_request",
+            "state_owner",
+            "openai_responses_store",
+            "openai_responses_rehydrate",
+            "iterative_request_router",
+            "openai_stream_events",
+            "openai_agentic_loop",
+            "openai_client_tool_compat",
+            "openai_responses_proxy",
+            "router",
+            "load_balancer",
+        ]
+    );
+    assert!(
+        filters("openai/responses/client-tool-compat-chat-completions.yaml")
+            .iter()
+            .any(|name| name == "openai_responses_to_chat_completions"),
+        "the translated route must record its translation filter"
+    );
 }
 
 /// Keep the live backend credential ephemeral rather than coupled to the example fixture.
@@ -1486,6 +1654,81 @@ async fn translated_chat_sse_reaches_client_before_upstream_finishes() {
         .await
         .expect("client should receive a translated delta before the delayed terminal Chat chunk")
         .expect("client reader task should finish");
+}
+
+/// A terminal Chat usage chunk without `total_tokens` is translated to a
+/// Responses completed event with the overflow-safe sum of its components.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn translated_chat_sse_derives_missing_total_usage() {
+    let first_chunk = serde_json::json!({
+        "id": "chatcmpl-usage",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": "test-model",
+        "choices": [{"index": 0, "delta": {"role": "assistant", "content": "ok"}, "finish_reason": null}]
+    });
+    let usage_chunk = serde_json::json!({
+        "id": "chatcmpl-usage",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": "test-model",
+        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+        "usage": {
+            "prompt_tokens": 10,
+            "completion_tokens": 8,
+            "prompt_tokens_details": {"cached_tokens": 4},
+            "completion_tokens_details": {"reasoning_tokens": 3}
+        }
+    });
+    let mut backend = start_scripted_http_backend_turns(
+        "POST",
+        "/v1/chat/completions",
+        vec![HttpServerAction::StreamSse {
+            events: vec![
+                chat_sse_data(&first_chunk),
+                chat_sse_data(&usage_chunk),
+                "data: [DONE]\n".to_owned(),
+            ],
+            inter_event_delay: Duration::ZERO,
+        }],
+    )
+    .await;
+    let proxy_port = free_port();
+    let yaml = std::fs::read_to_string(example_config_path("openai/responses/codex-http-chat-translation.yaml"))
+        .expect("Codex translated-provider example should exist");
+    let patched = patch_yaml(&yaml, proxy_port, &HashMap::from([("127.0.0.1:3001", backend.port())]));
+    let config = praxis_core::config::Config::from_yaml(&patched).expect("patched config should parse");
+    let proxy = start_proxy(&config);
+
+    let raw = http_send(
+        proxy.addr(),
+        &json_post(
+            "/v1/responses",
+            r#"{"model":"test-model","input":"ping","stream":true}"#,
+        ),
+    );
+    let event = backend
+        .next_event()
+        .await
+        .expect("backend should receive translated request");
+    let HttpBackendEvent::Request(request) = event else {
+        panic!("expected a captured translated request, got {event:?}");
+    };
+    assert_eq!(request.path, "/v1/chat/completions");
+    assert_eq!(parse_status(&raw), 200, "translated SSE should succeed: {raw}");
+    let body = parse_body(&raw);
+    assert!(
+        body.contains("\"total_tokens\":18"),
+        "missing total should be derived: {body}"
+    );
+    assert!(
+        body.contains("\"cached_tokens\":4"),
+        "cache detail should be preserved: {body}"
+    );
+    assert!(
+        body.contains("\"reasoning_tokens\":3"),
+        "reasoning detail should be preserved: {body}"
+    );
 }
 
 /// Prove a bodyless probe survives the translated chain.
@@ -1896,12 +2139,11 @@ pub(super) struct CodexRunOptions<'a> {
     pub(super) netns: Option<&'a str>,
     /// Optional pinned-Codex reasoning effort for the native candidate test.
     pub(super) reasoning_effort: Option<&'a str>,
-    /// When `true`, a child that exceeds `execution_timeout` is reported via
-    /// [`CodexOutput::timed_out`] instead of panicking. Only the compaction
-    /// acceptance test opts in: on Qwen3-8B the model can loop past the deadline
-    /// after it has already self-compacted, and that lane treats the unfinished
-    /// downstream task as an expected (XFAIL) model limitation rather than a proxy
-    /// failure. Every other run keeps the strict panic-on-timeout contract.
+    /// When `true`, report a deadline overrun via [`CodexOutput::timed_out`].
+    /// The compaction acceptance test uses this to classify an unfinished task
+    /// after Qwen3-8B self-compacts as an expected model limitation (XFAIL).
+    /// The live web-search test fails on timeout without logging the transcript.
+    /// When `false`, the runner panics on timeout.
     pub(super) tolerate_timeout: bool,
     /// Optional advertised context window and auto-compaction token limit.
     ///
@@ -2628,7 +2870,7 @@ pub(super) fn http_response_script() -> Vec<HttpServerAction> {
 
 /// A single checked-in Responses SSE turn.
 #[expect(clippy::large_stack_frames, reason = "scripted turns are test fixtures")]
-fn http_response_turn() -> HttpServerAction {
+pub(super) fn http_response_turn() -> HttpServerAction {
     let reasoning = serde_json::json!({
         "id": "rs_http_acceptance",
         "type": "reasoning",
@@ -3326,12 +3568,37 @@ pub(super) async fn run_codex_with_client(
     options: CodexRunOptions<'_>,
     client_value: Option<&str>,
 ) -> CodexOutput {
+    run_codex_with_config(codex_bin, options, client_value, CodexProfile::Acceptance).await
+}
+
+/// Which `config.toml` an isolated Codex child runs with.
+#[derive(Clone, Copy)]
+pub(super) enum CodexProfile<'a> {
+    /// The acceptance profile: the [`CodexRunOptions`] settings plus
+    /// `[features]` opt-outs that keep acceptance runs deterministic.
+    Acceptance,
+    /// Codex's shipped defaults: only the model and the test provider, then
+    /// `extra_config` verbatim (for example, an `[mcp_servers.<name>]` table).
+    /// Ignores `web_search`, `reasoning_effort`, and `compaction_limits`.
+    ShippedDefaults {
+        /// TOML appended after the provider table.
+        extra_config: &'a str,
+    },
+}
+
+/// Run the isolated client with the `config.toml` that `profile` selects.
+pub(super) async fn run_codex_with_config(
+    codex_bin: &OsStr,
+    options: CodexRunOptions<'_>,
+    client_value: Option<&str>,
+    profile: CodexProfile<'_>,
+) -> CodexOutput {
     let execution_timeout = options.execution_timeout;
     let tolerate_timeout = options.tolerate_timeout;
     let SpawnedCodex {
         child,
         codex_home: _home,
-    } = spawn_codex(codex_bin, options, client_value);
+    } = spawn_codex_with_config(codex_bin, options, client_value, profile);
     let captured = capture_child_output(child, execution_timeout).await;
 
     let output = CodexOutput {
@@ -3358,7 +3625,18 @@ pub(super) struct SpawnedCodex {
 }
 
 /// Start an isolated Codex process with an optional synthetic owner value.
+#[cfg(all(feature = "store-sqlite", unix))]
 pub(super) fn spawn_codex(codex_bin: &OsStr, options: CodexRunOptions<'_>, client_value: Option<&str>) -> SpawnedCodex {
+    spawn_codex_with_config(codex_bin, options, client_value, CodexProfile::Acceptance)
+}
+
+/// Start an isolated Codex process with the `config.toml` that `profile` selects.
+pub(super) fn spawn_codex_with_config(
+    codex_bin: &OsStr,
+    options: CodexRunOptions<'_>,
+    client_value: Option<&str>,
+    profile: CodexProfile<'_>,
+) -> SpawnedCodex {
     let CodexRunOptions {
         web_search,
         proxy_base_url,
@@ -3395,8 +3673,17 @@ pub(super) fn spawn_codex(codex_bin: &OsStr, options: CodexRunOptions<'_>, clien
             )
         })
         .collect::<String>();
-    let config = format!(
-        r#"model = "{model}"
+    let provider = format!(
+        r#"[model_providers.praxis]
+name = "Praxis test gateway"
+base_url = "{proxy_base_url}/v1"
+wire_api = "responses"
+env_key = "PRAXIS_TEST_API_KEY"
+{mcp_server_keys}"#
+    );
+    let config = match profile {
+        CodexProfile::Acceptance => format!(
+            r#"model = "{model}"
 model_provider = "praxis"
 approval_policy = "never"
 web_search = "{web_search}"
@@ -3411,13 +3698,12 @@ image_generation = false
 multi_agent = false
 tool_suggest = false
 
-[model_providers.praxis]
-name = "Praxis test gateway"
-base_url = "{proxy_base_url}/v1"
-wire_api = "responses"
-env_key = "PRAXIS_TEST_API_KEY"
-{mcp_server_keys}"#
-    );
+{provider}"#
+        ),
+        CodexProfile::ShippedDefaults { extra_config } => {
+            format!("model = \"{model}\"\nmodel_provider = \"praxis\"\n\n{provider}{extra_config}")
+        },
+    };
     std::fs::write(codex_home.path().join("config.toml"), config).expect("test config should be written");
 
     let mut child = match netns {
@@ -3804,6 +4090,13 @@ fn candidate_compaction_never_uses_qwen_xfail() {
     assert!(!allows_compaction_xfail("qwen3-8b-candidate", false));
 }
 
+#[test]
+fn candidate_web_search_never_uses_qwen_xfail() {
+    assert!(allows_web_search_xfail("qwen3-8b", false));
+    assert!(!allows_web_search_xfail("qwen3-8b", true));
+    assert!(!allows_web_search_xfail("gpt-oss-120b", false));
+}
+
 /// Validate the compaction run's JSONL.
 ///
 /// Pinned Codex (verified 0.144.1 through 0.167.0) emits exactly one
@@ -4175,7 +4468,9 @@ async fn collect_pipe(
 
 /// Drain queued observations and assert that every accepted request is a
 /// `POST /v1/responses` carrying the synthetic credential.
-async fn observe_codex_requests(backend: &mut praxis_test_utils::HttpBackendGuard) -> Vec<CapturedHttpRequest> {
+pub(super) async fn observe_codex_requests(
+    backend: &mut praxis_test_utils::HttpBackendGuard,
+) -> Vec<CapturedHttpRequest> {
     let mut requests = Vec::new();
     let first_timeout = Duration::from_secs(10);
     let followup_timeout = Duration::from_secs(5);

@@ -49,9 +49,17 @@ openai-conversations = ["store", "dep:jsonschema", "dep:utoipa"]
 # Files API contract, service-layer traits and the `openai_files` filter. It
 # needs `store`: the catalog is provisioned through the store registry.
 openai-files = ["store", "experimental", "dep:utoipa"]
+# Vector Stores API contract: wire DTOs, generated OpenAPI and conformance checks.
+openai-vector-stores = ["experimental", "dep:utoipa"]
 # Streaming S3 byte storage for Files with OpenSSL signing and caller-supplied
 # HTTP transport.
-openai-files-s3 = ["openai-files", "dep:object_store", "object_store/aws-base"]
+openai-files-s3 = [
+    "openai-files",
+    "dep:object_store",
+    "object_store/aws-core",
+    # object_store 0.14.3 gates STRICT_PATH_ENCODE_SET on aws-base or gcp-base.
+    "object_store/gcp-base",
+]
 # Context compaction with tiktoken token estimation.
 openai-compact = ["store", "dep:tiktoken-rs"]
 # MCP client transport over filtered subrequests and the public session
@@ -65,7 +73,7 @@ mcp = ["mcp-client", "dep:jsonschema"]
 # MCP tool resolution and dispatch through the rmcp client (approvals persist).
 openai-mcp-tools = ["store", "mcp"]
 # Every OpenAI group, including experimental capabilities, without a backend.
-openai-all = ["openai-agentic-loop", "openai-file-resolve-filter", "openai-conversations", "openai-files", "openai-compact", "openai-mcp-tools", "openai-responses-openapi"]
+openai-all = ["openai-agentic-loop", "openai-file-resolve-filter", "openai-conversations", "openai-files", "openai-vector-stores", "openai-compact", "openai-mcp-tools", "openai-responses-openapi"]
 # Every non-experimental capability. Experimental OpenAI groups stay opt-in.
 full = []
 # Passive marker activated by experimental capabilities; enables none itself.
@@ -140,6 +148,7 @@ schemars = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
 tokio-util = { workspace = true }
+toml = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [[bench]]

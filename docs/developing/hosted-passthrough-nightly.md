@@ -19,7 +19,8 @@ over TLS to OpenAI. It uses OpenAI Python `3.49.0` and model
 `gpt-4.1-mini-2025-04-14`. It checks completions and token usage, streaming,
 tool result continuation, and the upstream error for an unknown model.
 It also checks embedding batch indices, requested vector dimensions, and usage
-for `text-embedding-3-small`. Responses passthrough checks completed text, usage,
+for `text-embedding-3-small`. The [vLLM embeddings qualification](vllm-qualification.md#cpu-embeddings)
+covers the same endpoint against a local model. Responses passthrough checks completed text, usage,
 streaming text events, and stateless tool-result continuation with `store: false` on `gpt-4.1-mini-2025-04-14`.
 A buffered Responses request for an unknown model returns HTTP 404 with `model_not_found`.
 
@@ -83,7 +84,8 @@ The Anthropic job runs on Mondays at cron `43 5 * * 1` (UTC) and
 on manual dispatch. It uses the `ANTHROPIC_API_KEY` Actions secret and the
 [local gateway fixture](../../tests/integration/fixtures/anthropic/messages-live.yaml).
 The [SDK case](../../tests/integration/sdk/anthropic/test_official_anthropic_live.py)
-uses `claude-haiku-4-5-20251001` and API version `2023-06-01`. It makes at most two
+uses `claude-haiku-4-5-20251001`; requests carry the SDK's default
+`anthropic-version` (`2023-06-01`). It makes at most two
 inference requests with a 64-token output cap per request and SDK retries
 disabled. It checks tool arguments, streamed tool-result continuation,
 completion, and usage. JUnit results are in `hosted-anthropic-passthrough-results`.

@@ -11,7 +11,7 @@ Use on an incoming JSON inference chain, before API validation requiring a model
 
 Bypassed requests retain client-supplied routing-header values, including `X-Gateway-Model-Name` with the default configuration. On bypassed requests, either remove or overwrite the configured header in a separate step, or ensure the router's routes do not match it; otherwise clients can choose routes by supplying the header. Model-keyed quota has the same trust boundary: with `header: X-Model` and `key: model`, bypassed requests can choose and rotate their quota bucket. Scope the limiter to requests processed by selection using the same filter-level `conditions`. Requests outside those conditions consume no quota from that limiter. If bypassed operations still need quota, use a separate limiter for them, or keep the shared limiter and remove or overwrite the model header before the limiter runs. Per-rule `match:` supports header values, not method/path conditions. Excluding a header from routing alone does not protect quota identity.
 
-Respect mode preserves body bytes. The subsequent fail-closed model router owns catalog validation (unknown = 404). Auto mode allows an omitted model, removes any supplied model from selector input, and writes its selected model into both body and routing header. A configured selector is required for auto mode; absence returns 503. Its typed JSON input requires numbers representable by `serde_json::Value`. Respect mode borrows the model and leaves unrelated numeric values uninterpreted.
+Respect mode preserves body bytes. The subsequent fail-closed model router owns catalog validation (unknown = 404). Auto mode allows an omitted model, removes any supplied model from selector input, and writes its selected model into both body and routing header. A configured selector is required for auto mode; absence returns 503. Its typed JSON input requires numbers representable by `serde_json::Value`. Respect mode borrows the model and leaves unrelated numeric values uninterpreted. The experimental `complexity-policy` feature can supply that selector through `complexity_policy` configuration. It consumes typed classifier evidence, requires publication-bound `intelligent_route`, and inherits the configured request and buffer ceilings for its selected-upstream route check. The AI listener builder rejects branches before this filter, mutable request conditions on it (only method/path predicates are supported), and nested or repeated complexity selectors. This keeps final verification reachable after pre-read selection. Custom pipeline builders must call `praxis_ai::validate_complexity_policy_pipeline` before building the pipeline. See the complexity-policy example and architecture guide.
 
 Model identities must be strings of 1-256 ASCII bytes without control characters or surrounding whitespace. ASCII is required by downstream trusted-header readers. The validation contract is:
 
@@ -25,7 +25,7 @@ Model identities must be strings of 1-256 ASCII bytes without control characters
 
 - A missing selector or invalid selected identity returns 503 before publication or forwarding. Invalid client identities use the `invalid_model` error code.
 
-- Selector rejections, including overload 429 or unavailable 503, retain their status, body, and headers without rewriting the request or selecting a pool.
+- Selector rejections retain their status, body, and headers without rewriting the request or selecting a pool. The configured complexity policy rejects classifier overload with 503.
 
 Unlike `model_to_header` (permissive field promotion) and `openai_responses_model_rewrite` (static aliases/defaults), this filter owns the decision to invoke semantic selection. Do not run another writer of the same routing header after it.
 
@@ -33,6 +33,23 @@ Unlike `model_to_header` (permissive field promotion) and `openai_responses_mode
 
 | Field | Type | Required | Description |
 |-------|------|---------|-------------|
+| `complexity_policy` | object | no | Complexity-only mapping over typed classifier evidence and the published routing overlay. Requires the experimental complexity-policy feature and `auto_route` mode. |
+| `complexity_policy.revision` | string | yes | Operator revision, changed with each policy update. |
+| `complexity_policy.overlay_file` | PathBuf | yes | Same trusted, versioned publication overlay consumed by `intelligent_route`. |
+| `complexity_policy.expected_overlay_scope` | ExpectedOverlayScope | yes | Required publication scope: `network`, `gateway`, `namespace` and `local_site` must all be present and match. |
+| `complexity_policy.allowed_sites` | string[] | yes | Explicit residency boundary; every candidate for a target must be inside it. |
+| `complexity_policy.classifier` | object | yes | Exact tuple used to qualify label and score semantics. |
+| `complexity_policy.classifier.classifier_id` | string | yes | Classifier implementation/mode identity. |
+| `complexity_policy.classifier.model_revision` | string | yes | Model artifact revision. |
+| `complexity_policy.classifier.tokenizer_revision` | string | yes | Tokenizer revision. |
+| `complexity_policy.classifier.taxonomy_revision` | string | yes | Label taxonomy revision. |
+| `complexity_policy.classifier.score_semantics` | string | yes | Name of the documented raw-score semantics used to qualify the margin. |
+| `complexity_policy.mappings` | object<`SIMPLE` \| `MEDIUM` \| `COMPLEX` \| `REASONING`, Mapping> | yes | Top-label to public-model mapping; supported keys are SIMPLE, MEDIUM, COMPLEX and REASONING. A subset is allowed; an unmapped top label follows `on_failure` rather than a lower-ranked mapping. |
+| `complexity_policy.mappings.model` | string | yes | Published public identity; never a URL, endpoint, or invented cluster. |
+| `complexity_policy.mappings.min_margin` | number | yes | Minimum top-minus-second score for the pinned classifier tuple. A margin equal to this threshold passes. There is no default. |
+| `complexity_policy.on_failure` | object<`unavailable` \| `overload` \| `abstain` \| `invalid_evidence` \| `unmapped_label` \| `low_margin`, `fallback` \| `reject`> | no | Explicit degradation decisions. Missing entries reject with 503. Each key maps to `{action: fallback, model: ...}` or `{action: reject, status: ...}`. Overload must reject with 503. Timeout shares the unavailable policy while the caller has budget. All fallback models use the same publication and residency checks. |
+| `complexity_policy.on_failure.model` | string | one of | Published fallback model. |
+| `complexity_policy.on_failure.status` | integer | one of | Use 503 for `overload`, `abstain` and `low_margin` rejections. Other rejection entries accept 429 or 503. |
 | `mode` | `respect_client` \| `auto_route` | no | `respect_client` (default) or `auto_route`. Set on the inference filter chain. |
 | `header` | string | no | Trusted routing header. Defaults to `X-Gateway-Model-Name`. |
 

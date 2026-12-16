@@ -278,17 +278,104 @@ pub(super) fn generate_files_ddl(files: &str) -> Result<Vec<String>, StoreError>
     ])
 }
 
+/// The configured byte store differs from the one this catalog is bound to.
+///
+/// Carries only store identities (bucket and prefix), never a connection URL.
+#[derive(Debug)]
+pub struct StoreBindingMismatch {
+    /// Identity recorded in the binding row.
+    pub bound: String,
+    /// Identity from the current configuration.
+    pub configured: String,
+}
+
+impl std::fmt::Display for StoreBindingMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "file catalog is bound to store '{}' but the configuration names store '{}'; one catalog serves one \
+             bucket and prefix, so use a new files_table or follow the store rotation runbook",
+            self.bound, self.configured
+        )
+    }
+}
+
+impl std::error::Error for StoreBindingMismatch {}
+
+/// Failure of [`initialize_files_schema`].
+#[derive(Debug)]
+pub(crate) enum InitializationError {
+    /// DDL, validation, version or database failure.
+    Store(StoreError),
+    /// The catalog is bound to a different byte store.
+    Binding(StoreBindingMismatch),
+}
+
+impl std::fmt::Display for InitializationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Store(e) => e.fmt(f),
+            Self::Binding(e) => e.fmt(f),
+        }
+    }
+}
+
+impl From<StoreError> for InitializationError {
+    fn from(e: StoreError) -> Self {
+        Self::Store(e)
+    }
+}
+
+/// Bind the catalog to `store_id`, or verify an existing binding.
+///
+/// The first build inserts the singleton row; later builds read it back.
+/// Runs inside the initialization transaction, so the schema lock serializes
+/// concurrent first builds and exactly one identity wins.
+async fn bind_store(
+    connection: &mut sqlx::PgConnection,
+    files: &str,
+    store_id: &str,
+) -> Result<(), InitializationError> {
+    let binding = binding_table(files);
+    let database = |e: sqlx::Error| InitializationError::Store(StoreError::Database(e.to_string()));
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO {binding} (store_id) VALUES ($1) ON CONFLICT (singleton) DO NOTHING"
+    )))
+    .bind(store_id)
+    .execute(&mut *connection)
+    .await
+    .map_err(database)?;
+    let bound: String = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT store_id FROM {binding}")))
+        .fetch_one(&mut *connection)
+        .await
+        .map_err(database)?;
+    if bound == store_id {
+        Ok(())
+    } else {
+        Err(InitializationError::Binding(StoreBindingMismatch {
+            bound,
+            configured: store_id.to_owned(),
+        }))
+    }
+}
+
 /// Create and validate the files schema under the shared schema lock.
 ///
 /// Runs in one transaction: take the lock, run the DDL, validate the table
 /// against its contract (an existing incompatible table would otherwise be kept
-/// silently by `IF NOT EXISTS`), then stamp or check the schema version.
+/// silently by `IF NOT EXISTS`), stamp or check the schema version, then bind
+/// the catalog to `store_id` or verify the existing binding.
 ///
 /// # Errors
 ///
-/// Returns [`StoreError::Database`] for an invalid table name, a DDL or
-/// database failure, an incompatible existing table, or a version mismatch.
-pub(crate) async fn initialize_files_schema(pool: &sqlx::PgPool, files: &str) -> Result<(), StoreError> {
+/// Returns [`InitializationError::Store`] for an invalid table name, a DDL or
+/// database failure, an incompatible existing table, or a version mismatch, and
+/// [`InitializationError::Binding`] when the catalog is bound to another store.
+pub(crate) async fn initialize_files_schema(
+    pool: &sqlx::PgPool,
+    files: &str,
+    store_id: &str,
+) -> Result<(), InitializationError> {
     let ddl = generate_files_ddl(files)?;
     let mut initialization = begin_initialization(pool).await?;
     run_ddl(&mut initialization, &ddl).await?;
@@ -298,8 +385,9 @@ pub(crate) async fn initialize_files_schema(pool: &sqlx::PgPool, files: &str) ->
     )
     .await?;
     check_schema_version(&mut initialization, &version_table(files), FILES_SCHEMA_VERSION).await?;
+    bind_store(&mut initialization, files, store_id).await?;
     initialization
         .commit()
         .await
-        .map_err(|e| StoreError::Database(e.to_string()))
+        .map_err(|e| InitializationError::Store(StoreError::Database(e.to_string())))
 }

@@ -721,6 +721,7 @@ async fn stateless_discovery_lists_without_a_session() {
     let (status, body) = json_of(&action);
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["result"]["tools"][0]["name"], "weather_radar");
+    assert!(body["result"].get("_meta").is_none(), "{body}");
     assert_eq!(
         body["result"]["cacheScope"], "private",
         "per-caller listings are private"
@@ -767,6 +768,10 @@ async fn a_stale_stateless_catalog_is_not_cacheable() {
         "served within the grace"
     );
     assert_eq!(body["result"]["ttlMs"], 0, "an aged catalog must not be reused");
+    assert_eq!(
+        body["result"]["_meta"]["io.github.praxis-proxy/discoveryFailures"],
+        json!([{"server": "weather", "reason": "timeout"}])
+    );
 }
 
 // -----------------------------------------------------------------------------
@@ -833,9 +838,20 @@ async fn a_partial_outage_lists_the_surviving_tools() {
     let filter = current_broker(&backend, DISCOVER_ONLY_YAML);
     let gateway = issue(&filter).await;
 
-    let names = listed_names(&filter, &request(Some(&gateway), "Bearer alice")).await;
+    let req = request(Some(&gateway), "Bearer alice");
+    let expected = json!([{"server": "weather", "reason": "timeout"}]);
 
-    assert_eq!(names, ["maps_route"]);
+    for _ in 0..2 {
+        let (action, ..) = send(&filter, &req, TOOLS_LIST).await;
+        let (status, body) = json_of(&action);
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["result"]["tools"][0]["name"], "maps_route");
+        assert_eq!(
+            body["result"]["_meta"]["io.github.praxis-proxy/discoveryFailures"], expected,
+            "{body}"
+        );
+    }
+    assert_eq!(backend.page_requests("weather-mcp").len(), 1);
 }
 
 #[tokio::test]
@@ -850,6 +866,33 @@ async fn an_empty_listing_is_not_an_outage() {
     let (_, body) = json_of(&action);
 
     assert_eq!(body["result"]["tools"], json!([]), "{body}");
+    assert_eq!(
+        body["result"]["_meta"]["io.github.praxis-proxy/discoveryFailures"],
+        json!([{"server": "maps", "reason": "timeout"}])
+    );
+}
+
+#[tokio::test]
+async fn stateless_partial_outage_reports_the_failed_server() {
+    let backend = Arc::new(ScriptedBackend::default());
+    backend.fail("weather-mcp", McpBackendError::Transport);
+    backend.serve("maps-mcp", &["route"]);
+    let yaml = DISCOVER_ONLY_YAML.replace("backend_sessions:\n  max_sessions: 16", "protocol_profile: stateless");
+    let filter = stateless_broker(&backend, &yaml);
+
+    let (action, ..) = send(
+        &filter,
+        &stateless_request("tools/list", None),
+        &stateless_body("tools/list", ""),
+    )
+    .await;
+    let (status, body) = json_of(&action);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["result"]["tools"][0]["name"], "maps_route");
+    assert_eq!(
+        body["result"]["_meta"]["io.github.praxis-proxy/discoveryFailures"],
+        json!([{"server": "weather", "reason": "transport"}])
+    );
 }
 
 #[tokio::test]

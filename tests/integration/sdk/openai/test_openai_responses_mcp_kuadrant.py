@@ -325,12 +325,22 @@ def _full_flow_config(proxy_port, model_port, gateway_url, nemo_port, db_path):
         cfg = cfg.replace(old, new)
 
     replace_exact('127.0.0.1:8080', f'127.0.0.1:{proxy_port}')
-    replace_exact('127.0.0.1:3001', f'127.0.0.1:{model_port}', expected=6)
-    # The broker reaches the gateway through the trusted-mcp cluster and keeps
-    # the /mcp path, so only the cluster endpoint changes.
+    replace_exact('127.0.0.1:3001', f'127.0.0.1:{model_port}', expected=5)
+    # The gateway is the only MCP server here and already prefixes its tools, so
+    # the example's first server keeps its /mcp path but loses its prefix, and
+    # the second server is removed.
     gateway = urlparse(gateway_url)
     assert gateway.path == "/mcp", gateway_url
     replace_exact('endpoints: ["127.0.0.1:8001"]', f'endpoints: ["{gateway.netloc}"]')
+    replace_exact('                          tool_prefix: "weather_"\n', "")
+    replace_exact(
+        "                        - name: clock\n"
+        "                          cluster: clock-mcp\n"
+        "                          path: /mcp\n"
+        '                          tool_prefix: "clock_"\n'
+        "                          discover: true\n",
+        "",
+    )
     replace_exact(
         'sqlite://responses.db?mode=rwc',
         f'sqlite://{db_path}?mode=rwc',

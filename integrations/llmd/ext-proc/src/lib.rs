@@ -208,14 +208,14 @@ struct ExtProcConfig {
 
     /// Enforce the Endpoint Picker Protocol header/metadata contract.
     ///
-    /// Requires `runtime.work_stealing: true`: the response-body reporting
-    /// bridge runs asynchronous gRPC work from a synchronous hook and needs
-    /// Tokio's multi-thread runtime.
-    ///
     /// EPP accounts for the response the worker sent. Response-body hooks run
     /// in reverse filter order, so list any filter that rewrites the response
     /// body, such as a protocol translator, before `ext_proc`. Praxis AI
     /// rejects a pipeline that lists one after it.
+    ///
+    /// Requires an unconditional filter entry: `response_conditions` must be
+    /// empty. EPP response-header and response-body hooks share one lifecycle
+    /// and must therefore be dispatched together.
     #[serde(default)]
     endpoint_picker_protocol: bool,
 
@@ -1384,12 +1384,8 @@ impl ExtProcFilter {
 
     /// Report one streamed response chunk to EPP through the shared session.
     ///
-    /// The Praxis response-body hook is currently synchronous, so
-    /// [`HttpFilter::on_response_body`] bridges to this method with
-    /// `block_in_place`. Keep the asynchronous gRPC exchange here so the
-    /// bridge can be replaced by the generic async response hook tracked by
-    /// `praxis#1105` when it becomes available. The session drains EPP output
-    /// continuously, while only the terminal event waits for EPP completion.
+    /// The session drains EPP output continuously. Only the terminal event
+    /// waits for EPP completion.
     async fn report_response_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
@@ -1695,6 +1691,7 @@ impl ResponseBodySession {
 }
 
 /// Run the full-duplex EPP response-body exchange for one HTTP response.
+#[expect(clippy::too_many_lines, reason = "handles session lifecycle outcomes inline")]
 async fn run_response_body_session(
     mut exchange: ExtProcExchange,
     mut chunks: TokioMpsc::Receiver<HttpBody>,
@@ -1714,10 +1711,18 @@ async fn run_response_body_session(
                 return;
             },
             body = chunks.recv(), if !sent_eos => if let Some(body) = body {
-                sent_eos = body.end_of_stream;
-                if let Err(error) = send_response_body_event(&mut exchange, body, message_timeout).await {
-                    drop(outcome.send(ResponseBodyOutcome::Error(error)));
-                    return;
+                let body_ends_stream = body.end_of_stream;
+                match send_response_body_event(&mut exchange, body, sent_eos, message_timeout).await {
+                    Ok(Some(result)) => {
+                        exchange.finish_sending();
+                        drop(outcome.send(result));
+                        return;
+                    },
+                    Ok(None) => sent_eos = body_ends_stream,
+                    Err(error) => {
+                        drop(outcome.send(ResponseBodyOutcome::Error(error)));
+                        return;
+                    },
                 }
             } else {
                 exchange.finish_sending();
@@ -1757,15 +1762,66 @@ fn response_body_event_outcome(
 async fn send_response_body_event(
     exchange: &mut ExtProcExchange,
     body: HttpBody,
+    sent_eos: bool,
     message_timeout: Duration,
-) -> Result<(), String> {
-    tokio::time::timeout(
-        message_timeout,
-        exchange.send(processing_request::Request::ResponseBody(body)),
-    )
-    .await
-    .map_err(|_elapsed| "ext_proc: message timeout sending response body".to_owned())?
-    .map_err(|error| format!("ext_proc: {error}"))
+) -> Result<Option<ResponseBodyOutcome>, String> {
+    let prepared = exchange
+        .prepare_established_send(processing_request::Request::ResponseBody(body))
+        .map_err(|error| format!("ext_proc: {error}"))?;
+    let deadline = response_body_deadline(message_timeout)?;
+    let reserve = prepared.reserve();
+    tokio::pin!(reserve);
+
+    loop {
+        tokio::select! {
+            biased;
+            event = exchange.receive() => {
+                if let Some(outcome) = response_body_event_outcome(event, sent_eos) {
+                    return Ok(Some(outcome));
+                }
+            },
+            reserved = &mut reserve => if let Ok(reserved) = reserved {
+                exchange.commit_prepared_send(reserved).map_err(|error| format!("ext_proc: {error}"))?;
+                return Ok(None);
+            } else {
+                // The peer stopped accepting request messages, but may
+                // still send a terminal response on the open receive half.
+                exchange.finish_sending();
+                return receive_terminal_response_body_outcome(exchange, sent_eos, deadline).await.map(Some);
+            },
+            _ = tokio::time::sleep_until(deadline) => {
+                return Err("ext_proc: message timeout awaiting terminal response".to_owned());
+            },
+        }
+    }
+}
+
+/// Build the response-body deadline without panicking on an extreme timeout.
+fn response_body_deadline(message_timeout: Duration) -> Result<tokio::time::Instant, String> {
+    tokio::time::Instant::now()
+        .checked_add(message_timeout)
+        .ok_or_else(|| ExchangeError::DeadlineOverflow.to_string())
+}
+
+/// Receive the terminal EPP result after the outbound half has closed.
+async fn receive_terminal_response_body_outcome(
+    exchange: &mut ExtProcExchange,
+    sent_eos: bool,
+    deadline: tokio::time::Instant,
+) -> Result<ResponseBodyOutcome, String> {
+    loop {
+        tokio::select! {
+            biased;
+            event = exchange.receive() => {
+                if let Some(outcome) = response_body_event_outcome(event, sent_eos) {
+                    return Ok(outcome);
+                }
+            },
+            _ = tokio::time::sleep_until(deadline) => {
+                return Err("ext_proc: message timeout sending response body".to_owned());
+            },
+        }
+    }
 }
 
 
@@ -2274,7 +2330,7 @@ impl HttpFilter for ExtProcFilter {
         )))
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,
@@ -2294,21 +2350,7 @@ impl HttpFilter for ExtProcFilter {
             return Ok(FilterAction::Continue);
         }
 
-        let handle = match tokio::runtime::Handle::try_current() {
-            Ok(handle) if matches!(handle.runtime_flavor(), tokio::runtime::RuntimeFlavor::MultiThread) => handle,
-            Ok(_) => {
-                return Ok(self.call_or_reject(Err(
-                    "ext_proc: full-duplex response processing requires a multi-thread Tokio runtime".into(),
-                )));
-            },
-            Err(_) => {
-                return Ok(self.call_or_reject(Err(
-                    "ext_proc: full-duplex response processing requires a Tokio runtime".into(),
-                )));
-            },
-        };
-        let result =
-            tokio::task::block_in_place(|| handle.block_on(self.report_response_body(ctx, body, end_of_stream)));
+        let result = self.report_response_body(ctx, body, end_of_stream).await;
         Ok(self.call_or_reject(result))
     }
 }

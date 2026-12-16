@@ -726,7 +726,7 @@ fn append_ancestor_support_files(
     }
 }
 
-/// Append direct child `.rs` support files from one directory.
+/// Append sibling support files and their nested modules, excluding filter anchors.
 fn append_direct_support_files(dir: &Path, all_anchors: &[FilterAnchor], out: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -738,7 +738,12 @@ fn append_direct_support_files(dir: &Path, all_anchors: &[FilterAnchor], out: &m
             && path.file_name().is_some_and(|n| n != "tests.rs")
             && !all_anchors.iter().any(|anchor| anchor.file == path)
         {
+            let module_dir = path.with_extension("");
             out.push(path);
+            let excluded: HashSet<&Path> = all_anchors.iter().filter_map(|anchor| anchor.file.parent()).collect();
+            if module_dir.is_dir() && !excluded.contains(module_dir.as_path()) {
+                scope_files_recursive(&module_dir, &excluded, out);
+            }
         }
     }
 }
@@ -1588,7 +1593,7 @@ fn render_type_path(tp: &syn::TypePath, enums: &BTreeMap<String, EnumInfo>) -> S
     let ident = last.ident.to_string();
 
     match ident.as_str() {
-        "Vec" => render_vec_type(last, enums),
+        "Vec" | "BTreeSet" | "HashSet" => render_vec_type(last, enums),
         "Option" | "Zeroizing" => render_inner_or(last, enums, "any"),
         "Arc" => render_arc_type(last, enums),
         "BTreeMap" | "HashMap" => render_map_type(last, enums),
@@ -2192,6 +2197,44 @@ fn relative_path(root: &Path, path: &Path) -> PathBuf {
 )]
 mod tests {
     use super::*;
+
+    /// Assert that generated filter fields contain the expected configuration paths.
+    fn assert_fields_present(fields: &BTreeMap<&str, &str>, names: &[&str]) {
+        for name in names {
+            assert!(fields.contains_key(name), "missing {name}");
+        }
+    }
+
+    #[test]
+    fn model_selection_includes_nested_policy_support_types() {
+        let category = Path::new(env!("CARGO_MANIFEST_DIR")).join("../filters/src/inference");
+        let anchors = discover_filter_anchors(&category);
+        let anchor = anchors.iter().find(|anchor| anchor.name == "model_selection").unwrap();
+        let files = scope_files_for_anchor(anchor, &category, &anchors);
+        assert!(files.iter().any(|path| path.ends_with("complexity_policy/config.rs")));
+        let mut items = ModuleItems::new();
+        for path in files {
+            let source = fs::read_to_string(path).unwrap();
+            parse_file_items(&syn::parse_file(&source).unwrap(), &mut items);
+        }
+        let filter = build_filter(&items, "model_selection", Some("ModelSelectionConfig"));
+        let fields: BTreeMap<_, _> = filter
+            .fields
+            .iter()
+            .map(|field| (field.name.as_str(), field.type_str.as_str()))
+            .collect();
+        assert_eq!(fields.get("complexity_policy.allowed_sites"), Some(&"string[]"));
+        assert_eq!(fields.get("complexity_policy.on_failure.status"), Some(&"integer"));
+        let on_failure = fields.get("complexity_policy.on_failure").unwrap();
+        assert!(
+            !on_failure.contains("timeout"),
+            "timeouts reuse the unavailable policy and are not configurable failure-table keys: {on_failure}"
+        );
+        assert_fields_present(
+            &fields,
+            &["complexity_policy.revision", "complexity_policy.mappings.model"],
+        );
+    }
 
     #[test]
     fn to_snake_case_basic() {

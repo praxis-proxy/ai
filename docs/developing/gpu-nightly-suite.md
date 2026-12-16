@@ -24,8 +24,10 @@ to force the main suite on a PR.
 ## Hardware and model
 
 - **Instance:** `g5.xlarge`: NVIDIA A10G, 24 GiB, compute capability 8.6
-  (FlashAttention-2 available). An ephemeral EC2 runner, always torn down
-  after the run (`gpu-start-runner` / `gpu-stop-runner`).
+  (FlashAttention-2 available). Full qualification launches two ephemeral EC2
+  runners in parallel, one for the Responses suite and one shared by Claude
+  Code, Codex, OpenCode, and pi. Each runner has its own cleanup job.
+  Acceptance-only dispatches launch only the shared client runner.
 - **Model:** `Qwen/Qwen3-8B` (~15.3 GiB bf16). It supports tool calling
   (file_search, MCP); the 0.6B CPU model used on PRs does not.
 - **Images:** `ghcr.io/praxis-proxy/vllm-gpu:Qwen3-8B` (main suite and every
@@ -109,7 +111,14 @@ Details per use case:
   agentic loop transition to its client-tool compatibility example. The native
   case enables `native_tool_compat` to expose search to function-only inference. A host-side
   relay records the real Tavily exchange while the isolated CLI reaches Praxis.
-  A passing case requires a completed CLI answer citing a returned source URL.
+  A passing case requires a clean completed CLI turn and valid Tavily exchanges
+  on every model, plus a completed answer citing an exact returned source URL.
+  On a citation mismatch, the search step reports how many URLs Tavily returned,
+  how many URL tokens the final answer contained, and whether a trailing slash
+  alone separated any pair. Only an exact URL match passes, except on the
+  known-limited Qwen3-8B, where the citation is recorded `unverified` instead
+  (see the known-limitation section below; a candidate dispatch never uses that
+  fallback).
   Read the independent `codex_native_search` and `codex_translated_search` results
   in `suites.codex_acceptance.cases`. Fork PRs and compaction-only runs skip both.
 - **Claude Code.** A pinned Claude Code binary completes the same multi-step
@@ -307,6 +316,19 @@ oracle classifies each failure (`WebSearchFailure`):
   answer. On `qwen3-8b` these are skipped with an `XFAIL (...)` line, and
   the child must still run to completion cleanly through Praxis.
 
+The Codex live web-search lanes see the other half of the same limitation.
+Codex declares the hosted `web_search` tool with default tool choice; Qwen3-8B
+opens the search loop and completes its turn — the relay observes real,
+correctly credentialed Tavily exchanges — but does not reliably copy a
+returned source URL into the final answer, citing a URL of its own or none at
+all. Every assertion up to the citation stays hard on every model: a clean
+completed CLI turn through Praxis, HTTP-only transport, and valid
+authenticated Tavily exchanges. Only the exact-citation assertion is XFAIL on
+`WEB_SEARCH_XFAIL_MODEL` (`codex_http.rs`): the case records `cited live
+search source` as `unverified` and logs an `XFAIL (...)` line. A candidate
+dispatch never uses the fallback, so a qualifying model must still cite a
+returned URL verbatim.
+
 Having the proxy force `tool_choice` for the managed web-search tool would let
 this lane drop the XFAIL. That is tracked separately as a possible filter
 feature.
@@ -327,15 +349,14 @@ a local build instead of breaking the run or qualifying a stale backend.
 In the main suite, each Qwen3-8B job goes through
 [`prepare-vllm-gpu-image`](../../.github/actions/prepare-vllm-gpu-image/action.yml),
 which builds the image if resolution fails, including when GHCR login fails.
-The jobs run one after another on the same instance, so client acceptance jobs
-first look for an image an earlier job prepared there and serve it without
-pulling. After a local build this matters, because the registry still holds
-the stale tag. An acceptance-only dispatch (`run_claude_acceptance`,
-`run_compaction_only`, and the other client inputs) skips the full suite, so
-its first acceptance job pulls the published image or, when none matches the
-checkout (for example right after a vLLM bump), builds it. Only that build
-gets the Hugging Face token; no serving container receives it, and no job
-downloads weights at run time. The exception is a
+The Responses suite and the first client job on the acceptance runner each
+resolve the image independently. Both use the checkpoint revision in
+`vllm/images.json`. If the published tag does not match the checkout, both
+runners can build locally. The remaining client jobs run sequentially and
+reuse the image prepared on their runner. They also reuse Cargo build output
+from outside the checkout, keeping separate fingerprints for each suite’s
+feature set. Only image builds receive the
+Hugging Face token. The exception is a
 [Codex candidate dispatch](#qualifying-a-codex-candidate-checkpoint): its
 serving container gets the token and downloads the checkpoint.
 
@@ -345,12 +366,19 @@ The qualification report records which image each lane served; see
 ## Jobs in the main suite (`vllm-integration.yaml`)
 
 - `changes`: path-filter gate.
+- `gpu-validate-dispatch`: validates workflow-dispatch inputs (Codex candidate
+  model, served alias, tensor-parallel size, context window) before any GPU
+  runner starts; runs only on manual dispatch in the upstream repository.
 - `vllm-responses`, `vllm-responses-postgres`: fast CPU coverage on PRs
   against `llm-d-inference-sim`.
 - `vllm-live-cpu`: CPU coverage on PRs against real vLLM serving
   `Qwen/Qwen3-0.6B`.
-- `gpu-start-runner` / `gpu-stop-runner`: provision and tear down the GPU EC2
-  instance.
+- `vllm-decisions-cpu`: Decisions and System One requests through Praxis
+  against a pinned vLLM CPU image serving a pinned revision of
+  `Qwen/Qwen3-0.6B` ([qualification details](vllm-qualification.md)).
+- `gpu-start-runner` / `gpu-stop-runner`: manage the client acceptance runner.
+- `gpu-start-suite-runner` / `gpu-stop-suite-runner`: manage the Responses
+  suite runner.
 - `vllm-gpu-full-suite`: resolves the model-baked image (pulling the published
   build, or building from source when it does not match the checkout) and runs
   the complete live Responses SDK suite (SDK 2.x + 3.x) plus the OpenAI Agents
@@ -453,7 +481,7 @@ VLLM_MODEL=Qwen/Qwen3-8B VLLM_TEST_BACKEND=live \
   regression, the headless `opencode run` and `pi --print` forms, each
   OpenCode major's credential recipes, and how the 2.x plugin and pi's
   credential recipe behave when they fail.
-- [`vllm/README.md`](../../vllm/README.md): GPU container build, run, health
-  check, and hardware/model rationale.
+- [`vllm/README.md`](../../vllm/README.md): vLLM container build, run, health
+  check, and hardware/model rationale (GPU and CPU).
 - [llmd-integration-testing.md](llmd-integration-testing.md): adjacent CPU-side
   `llm-d-inference-sim` tests.

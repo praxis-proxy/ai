@@ -20,7 +20,7 @@ See [build groups](../features.md#cargo-features).
 | Messages → native Anthropic or native vLLM | Native; [recipe](../guides/anthropic.md#native-messages), [hosted Anthropic YAML](../anthropic-messages.md#passthrough-to-anthropic-api) | Standard; recipe adds `basic-auth-filter` | Hosted `x-api-key` or caller bearer; vLLM uses isolated backend bearer. Native backend determines operation support |
 | Messages → Chat backend | Translation, plus the SSE adapter for streaming; [recipe](../guides/anthropic.md#translated-messages) | Standard; isolated recipe adds `basic-auth-filter` | Strip caller Anthropic credentials, inject backend key; thinking/cache opt-ins are lossy; no count-tokens translation |
 | Chat Completions → Anthropic Messages | Selected-provider translation; [operator recipe](../guides/anthropic.md#chat-client-to-selected-messages-provider), [compatibility guide](../developing/openai-anthropic-compatibility.md) | Standard | Projected selected-provider secret via `credential_inject`; explicit translation permission required; supported versions and ignored/rejected fields in [reference](../filters/apis/openai_chat_completions_to_anthropic.md) |
-| Chat Completions → Azure OpenAI | Adaptation (API version, response normalization); [provider recipe](../guides/providers/azure-openai.md), [reference](../filters/providers/openai_chat_completions_to_azureai_chat_completions.md) | Standard; Entra injection adds `azure-ad-filter` | Resource/deployment/API version plus API key or supported Entra client secret flow; safety annotation loss is a [known gap](../conformance/translation-matrix.md#known-gaps) |
+| Chat Completions → Azure OpenAI | Adaptation (API version, response normalization); [provider recipe](../guides/providers/azure-openai.md), [reference](../filters/providers/openai_chat_completions_to_azureai_chat_completions.md) | Standard; Entra injection adds `azure-ad-filter` | Resource/deployment/API version plus API key or supported Entra client secret flow; safety annotations are stripped unless the operator [opts in](../filters/providers/openai_chat_completions_to_azureai_chat_completions.md) |
 | Chat Completions → Vertex Gemini | Translation to `generateContent`; [provider recipe](../guides/providers/vertex-gemini.md), [reference](../filters/providers/openai_chat_completions_to_vertexai_gemini.md) | Standard; token acquisition adds `gcp-adc-filter` | Authorized GCP identity, project/location/model; schema strictness, reasoning/cache accounting gaps in [matrix](../conformance/translation-matrix.md) |
 | Messages → Vertex Anthropic | Endpoint adaptation to `rawPredict`; [provider recipe](../guides/providers/vertex-anthropic.md), [reference](../filters/providers/anthropic_messages_to_vertexai_anthropic.md) | `vertex-anthropic-filter`; add `gcp-adc-filter` for token acquisition | Authorized GCP identity and model access; selected cluster metadata and model/provider resolution required |
 | Chat Completions → Bedrock Converse | Translation; [provider recipe](../guides/providers/bedrock.md), [compatibility matrix](../conformance/translation-matrix.md) | Standard includes signer | AWS key/secret/region and model access; signing alone is not translation. History, reasoning and cache gaps remain; see [audit](../developing/documentation-audit.md) for reference gap |
@@ -59,17 +59,39 @@ and read **Codex CLI capabilities** in its attached `support-report.md`.
 
 | Capability | Native Responses | Responses → Chat Completions | What the test verifies |
 | --- | --- | --- | --- |
-| Apply a file patch | Release report | Release report | Codex applies the patch, returns tool output through Praxis, and writes the exact expected file. |
-| Cite a live web search | Release report | Release report | Codex completes a turn citing an exact source URL from a successful Tavily search through Praxis. |
-| Compact a session | Release report | Outside test scope | Codex sends a summarization request and resumes with compacted history. |
-| Finish a task after compaction | Release report | Outside test scope | Codex finishes the task and verifies the resulting file. |
+| Apply a patch, send the tool result and run a shell verifier | Release report | Release report | Codex applies the patch, returns tool output through Praxis, and writes the exact expected file. |
+| Hosted web search from Codex | Release report | Release report | Codex completes a turn citing an exact source URL from a successful Tavily search through Praxis. |
+| Trigger client self-compaction | Release report | Outside test scope | Codex sends a summarization request and resumes with compacted history. |
+| Finish and verify the task after compaction | Release report | Outside test scope | Codex finishes the task and verifies the resulting file. |
 
 All scenarios use HTTP/SSE. Edit and compaction disable web search and use full-access sandbox mode. The dedicated search cases enable live web search in read-only mode. The release report gives the outcome for the model tested on that release.
 The matching `support-report.json` records each case's configuration (model
-names, vLLM image, parsers, example configuration) under
-`live_validation.suites.codex_acceptance.cases[].capabilities`, and its live
+names, vLLM image, parsers, example configuration, ordered gateway filter names)
+under `live_validation.suites.codex_acceptance.cases[].capabilities`, and its live
 validation section names the tested commit. The
 [GPU scenario guide](../developing/gpu-nightly-suite.md) describes the test setup.
+
+### Claude Code qualification
+
+Open the [release you intend to deploy](https://github.com/praxis-proxy/ai/releases)
+and read **Claude Code capabilities** in its attached `support-report.md`.
+
+| Capability | Native Messages | Messages → Chat Completions | What the test verifies |
+| --- | --- | --- | --- |
+| Complete the coding task in acceptEdits mode | Release report | Release report | Claude Code reads the input, writes the expected file, and passes the verifier through Praxis. |
+| Complete the coding task in auto mode | Release report | Release report | The same task completes with no preapproved tools after client-side auto-mode classification. |
+| Finish read-only planning | Release report | Outside test scope | Claude Code returns a plan within its turn budget without reasoning-channel text. |
+| Trigger client self-compaction | Release report | Outside test scope | Claude Code emits its auto-compaction boundary after a marker read through Praxis. |
+| Make a tool call after compaction | Release report | Outside test scope | Claude Code requests a tool through Praxis after the compaction boundary. |
+| Complete the task after compaction | Release report | Outside test scope | Claude Code writes the pre-compaction marker into the expected file and passes the verifier. |
+| Resolve built-in WebSearch and deliver a usable final answer | Outside test scope | Release report | Praxis resolves WebSearch through Tavily without a client tool call, and Claude Code answers. |
+
+The coding, planning and compaction scenarios run the pinned CLI with the
+permission mode listed in the report. The release report gives the outcome for
+the model tested on that release, and each verified row lists its example
+configuration and ordered gateway filters. The matching `support-report.json`
+records the executable version, model names, vLLM image and parsers under
+`live_validation.suites.claude_acceptance.cases[].capabilities`.
 
 ## Provider authentication
 

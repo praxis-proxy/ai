@@ -8,10 +8,9 @@
 
 use std::time::{Duration, Instant};
 
-use praxis_filter::{
-    DeferredCredential, FilterError, HttpFilterContext, IterationState, PendingCredentials, RequestExtensions,
-    TraceContext,
-};
+#[cfg(any(test, feature = "openai-responses"))]
+use praxis_filter::{DeferredCredential, PendingCredentials};
+use praxis_filter::{FilterError, HttpFilterContext, IterationState, RequestExtensions, TraceContext};
 use secrecy::{ExposeSecret as _, SecretString};
 
 use crate::{CalloutCredentials, state_owner::StateOwner};
@@ -64,6 +63,7 @@ impl CalloutIdentity {
     ///
     /// The credential is never placed on the in-chain request. Praxis Core injects it only
     /// after resolving the destination and drops it on an authority mismatch.
+    #[cfg(any(test, feature = "openai-responses"))]
     pub(crate) fn stage_header_credential_into(
         &self,
         child: &mut RequestExtensions,

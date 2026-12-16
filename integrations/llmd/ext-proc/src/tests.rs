@@ -6696,6 +6696,16 @@ async fn duplex_deadline_overflow_returns_error_not_panic() {
     );
 }
 
+#[test]
+fn response_body_deadline_overflow_returns_error_not_panic() {
+    let result = response_body_deadline(Duration::MAX);
+    assert_eq!(
+        result.unwrap_err(),
+        ExchangeError::DeadlineOverflow.to_string(),
+        "Duration::MAX should return a deadline-overflow error, not panic"
+    );
+}
+
 #[tokio::test]
 async fn open_with_request_headers_rejects_non_headers() {
     use crate::proto::envoy::service::ext_proc::v3::HttpBody;
@@ -8378,6 +8388,307 @@ processing_mode:
 }
 
 #[tokio::test]
+async fn response_body_terminal_outcome_remains_readable_after_send_closure() {
+    struct TerminalAfterRequestClose {
+        request_closed: tokio::sync::mpsc::UnboundedSender<()>,
+        release_terminal: std::sync::Arc<tokio::sync::Mutex<Option<oneshot::Receiver<()>>>>,
+    }
+
+    #[async_trait]
+    impl ExternalProcessor for TerminalAfterRequestClose {
+        type ProcessStream = Pin<Box<dyn Stream<Item = Result<ProcessingResponse, tonic::Status>> + Send>>;
+
+        async fn process(
+            &self,
+            request: tonic::Request<tonic::Streaming<ProcessingRequest>>,
+        ) -> Result<tonic::Response<Self::ProcessStream>, tonic::Status> {
+            let mut stream = request.into_inner();
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            let request_closed = self.request_closed.clone();
+            let release_terminal = self
+                .release_terminal
+                .lock()
+                .await
+                .take()
+                .expect("one Process call should own the terminal signal");
+
+            tokio::spawn(async move {
+                for expected in ["request headers", "request body", "response headers"] {
+                    let Some(Ok(message)) = stream.message().await.transpose() else {
+                        return;
+                    };
+                    if tx.send(Ok(build_noop_response(&message))).await.is_err() {
+                        return;
+                    }
+                    let valid = matches!(
+                        (expected, message.request),
+                        ("request headers", Some(processing_request::Request::RequestHeaders(_)))
+                            | (
+                                "request body",
+                                Some(processing_request::Request::RequestBody(HttpBody {
+                                    end_of_stream: true,
+                                    ..
+                                })),
+                            )
+                            | (
+                                "response headers",
+                                Some(processing_request::Request::ResponseHeaders(_))
+                            )
+                    );
+                    if !valid {
+                        return;
+                    }
+                }
+
+                // A closed request half does not close the processor's response
+                // half. Hold the terminal response until Praxis has closed its
+                // sender, then prove that it still consumes this outcome.
+                drop(stream);
+                let _ = request_closed.send(());
+                if release_terminal.await.is_err() {
+                    return;
+                }
+                drop(tx.send(Ok(build_immediate_response(429, "rate limited"))).await);
+            });
+
+            Ok(tonic::Response::new(Box::pin(
+                tokio_stream::wrappers::ReceiverStream::new(rx),
+            )))
+        }
+    }
+
+    let (request_closed_tx, mut request_closed_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (release_terminal_tx, release_terminal_rx) = oneshot::channel();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let svc = ExternalProcessorServer::new(TerminalAfterRequestClose {
+        request_closed: request_closed_tx,
+        release_terminal: std::sync::Arc::new(tokio::sync::Mutex::new(Some(release_terminal_rx))),
+    });
+    tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .add_service(svc)
+            .serve_with_incoming_shutdown(tokio_stream::wrappers::TcpListenerStream::new(listener), async {
+                let _ = shutdown_rx.await;
+            })
+            .await
+            .unwrap();
+    });
+    wait_for_server(addr).await;
+    let _guard = MockServerGuard {
+        shutdown: Some(shutdown_tx),
+    };
+
+    let channel = connect_channel(addr).await;
+    let mut exchange = ExtProcExchange::open(channel, &full_duplex_exchange_config());
+    exchange.send(make_request_headers()).await.unwrap();
+    assert!(matches!(
+        exchange.receive().await,
+        Ok(ExchangeEvent::RequestHeaders { .. })
+    ));
+    exchange.send(make_request_body(b"request", true)).await.unwrap();
+    assert!(matches!(
+        exchange.receive().await,
+        Ok(ExchangeEvent::RequestBody { .. })
+    ));
+    exchange.send(make_response_headers()).await.unwrap();
+    assert!(matches!(
+        exchange.receive().await,
+        Ok(ExchangeEvent::ResponseHeaders { .. })
+    ));
+
+    tokio::time::timeout(Duration::from_secs(1), request_closed_rx.recv())
+        .await
+        .expect("processor should observe request-half closure")
+        .expect("processor closure signal should be sent");
+    exchange.finish_sending();
+    let _ = release_terminal_tx.send(());
+
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(1),
+        receive_terminal_response_body_outcome(
+            &mut exchange,
+            false,
+            tokio::time::Instant::now() + Duration::from_millis(500),
+        ),
+    )
+    .await
+    .expect("terminal EPP outcome should arrive after send closure")
+    .expect("terminal EPP outcome should be valid");
+    assert!(matches!(
+        outcome,
+        ResponseBodyOutcome::Immediate { response, .. }
+            if response.status.as_ref().is_some_and(|status| status.code == 429)
+    ));
+}
+
+#[tokio::test]
+async fn response_body_send_receives_rejection_while_outbound_channel_is_full() {
+    struct RejectWhileSendPending {
+        release_rejection: std::sync::Arc<tokio::sync::Mutex<Option<oneshot::Receiver<()>>>>,
+        request_stream_closed: tokio::sync::mpsc::UnboundedSender<()>,
+        response_body_seen: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait]
+    impl ExternalProcessor for RejectWhileSendPending {
+        type ProcessStream = Pin<Box<dyn Stream<Item = Result<ProcessingResponse, tonic::Status>> + Send>>;
+
+        async fn process(
+            &self,
+            request: tonic::Request<tonic::Streaming<ProcessingRequest>>,
+        ) -> Result<tonic::Response<Self::ProcessStream>, tonic::Status> {
+            let mut stream = request.into_inner();
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            let release_rejection = self
+                .release_rejection
+                .lock()
+                .await
+                .take()
+                .expect("one Process call should own the rejection signal");
+            let request_stream_closed = self.request_stream_closed.clone();
+            let response_body_seen = self.response_body_seen.clone();
+
+            tokio::spawn(async move {
+                for expected in ["request headers", "request body", "response headers"] {
+                    let Some(Ok(message)) = stream.message().await.transpose() else {
+                        return;
+                    };
+                    if tx.send(Ok(build_noop_response(&message))).await.is_err() {
+                        return;
+                    }
+                    let valid = matches!(
+                        (expected, message.request),
+                        ("request headers", Some(processing_request::Request::RequestHeaders(_)))
+                            | (
+                                "request body",
+                                Some(processing_request::Request::RequestBody(HttpBody {
+                                    end_of_stream: true,
+                                    ..
+                                })),
+                            )
+                            | (
+                                "response headers",
+                                Some(processing_request::Request::ResponseHeaders(_))
+                            )
+                    );
+                    if !valid {
+                        return;
+                    }
+                }
+
+                if release_rejection.await.is_err() {
+                    return;
+                }
+                if tx
+                    .send(Ok(build_immediate_response(429, "rate limited")))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                while let Ok(Some(message)) = stream.message().await {
+                    if matches!(message.request, Some(processing_request::Request::ResponseBody(_))) {
+                        response_body_seen.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+                let _ = request_stream_closed.send(());
+            });
+
+            Ok(tonic::Response::new(Box::pin(
+                tokio_stream::wrappers::ReceiverStream::new(rx),
+            )))
+        }
+    }
+
+    let (release_rejection_tx, release_rejection_rx) = oneshot::channel();
+    let (request_stream_closed_tx, mut request_stream_closed_rx) = tokio::sync::mpsc::unbounded_channel();
+    let response_body_seen = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let svc = ExternalProcessorServer::new(RejectWhileSendPending {
+        release_rejection: std::sync::Arc::new(tokio::sync::Mutex::new(Some(release_rejection_rx))),
+        request_stream_closed: request_stream_closed_tx,
+        response_body_seen: response_body_seen.clone(),
+    });
+    tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .add_service(svc)
+            .serve_with_incoming_shutdown(tokio_stream::wrappers::TcpListenerStream::new(listener), async {
+                let _ = shutdown_rx.await;
+            })
+            .await
+            .unwrap();
+    });
+    wait_for_server(addr).await;
+    let _guard = MockServerGuard {
+        shutdown: Some(shutdown_tx),
+    };
+
+    let channel = connect_channel(addr).await;
+    let mut exchange = ExtProcExchange::open(channel, &full_duplex_exchange_config());
+    exchange.send(make_request_headers()).await.unwrap();
+    assert!(matches!(
+        exchange.receive().await,
+        Ok(ExchangeEvent::RequestHeaders { .. })
+    ));
+    exchange.send(make_request_body(b"request", true)).await.unwrap();
+    assert!(matches!(
+        exchange.receive().await,
+        Ok(ExchangeEvent::RequestBody { .. })
+    ));
+    exchange.send(make_response_headers()).await.unwrap();
+    assert!(matches!(
+        exchange.receive().await,
+        Ok(ExchangeEvent::ResponseHeaders { .. })
+    ));
+
+    // Occupy the capacity that `send_response_body_event` must reserve. This
+    // makes its send future pending without relying on transport timing.
+    let held_permit = tokio::time::timeout(Duration::from_secs(1), exchange.reserve_outbound_capacity_for_test())
+        .await
+        .expect("outbound channel should become available")
+        .expect("outbound channel should remain connected");
+
+    let _ = release_rejection_tx.send(());
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(1),
+        send_response_body_event(
+            &mut exchange,
+            HttpBody {
+                body: Bytes::from_static(b"pending"),
+                end_of_stream: false,
+            },
+            false,
+            Duration::from_secs(2),
+        ),
+    )
+    .await
+    .expect("EPP rejection must win before the pending send deadline")
+    .expect("EPP rejection should be valid")
+    .expect("EPP rejection should finish response reporting");
+    assert!(matches!(
+        outcome,
+        ResponseBodyOutcome::Immediate { response, .. }
+            if response.status.as_ref().is_some_and(|status| status.code == 429)
+    ));
+
+    drop(held_permit);
+    exchange.finish_sending();
+    drop(exchange);
+    tokio::time::timeout(Duration::from_secs(1), request_stream_closed_rx.recv())
+        .await
+        .expect("processor should observe request-stream closure")
+        .expect("processor closure signal should be sent");
+    assert!(
+        !response_body_seen.load(std::sync::atomic::Ordering::Relaxed),
+        "a pending body event must not be committed after the terminal rejection"
+    );
+}
+
+#[tokio::test]
 async fn response_body_session_closes_exchange_when_eos_waiter_times_out() {
     struct SilentAfterResponseEos {
         response_eos_seen: tokio::sync::mpsc::UnboundedSender<()>,
@@ -8855,7 +9166,7 @@ async fn response_body_session_releases_when_epp_closes_cleanly_during_response_
     assert!(matches!(outcome, ResponseBodyOutcome::Released));
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn full_duplex_endpoint_picker_reuses_exchange_when_epp_replies_after_response_eos() {
     type ResponseBodyChunks = std::sync::Arc<tokio::sync::Mutex<Vec<(Vec<u8>, bool)>>>;
 
@@ -9087,6 +9398,7 @@ processing_mode:
     let mut first_response_chunk = Some(Bytes::from_static(b"first token"));
     let action = filter
         .on_response_body(&mut ctx, &mut first_response_chunk, false)
+        .await
         .unwrap();
     assert!(matches!(action, FilterAction::Continue));
     assert_eq!(
@@ -9107,7 +9419,10 @@ processing_mode:
         "the first chunk must be reported on its own, not held until EOS"
     );
     let mut response_eos = Some(Bytes::from_static(b"second token"));
-    let action = filter.on_response_body(&mut ctx, &mut response_eos, true).unwrap();
+    let action = filter
+        .on_response_body(&mut ctx, &mut response_eos, true)
+        .await
+        .unwrap();
     assert!(matches!(action, FilterAction::Continue));
     assert_eq!(
         response_eos,
@@ -9282,7 +9597,10 @@ processing_mode:
 
     let mut response_body = Some(Bytes::from_static(b"{\"input_tokens\": 12}"));
     assert!(matches!(
-        filter.on_response_body(&mut ctx, &mut response_body, true).unwrap(),
+        filter
+            .on_response_body(&mut ctx, &mut response_body, true)
+            .await
+            .unwrap(),
         FilterAction::Continue
     ));
     assert_eq!(response_body, Some(Bytes::from_static(b"{\"input_tokens\": 12}")));
@@ -9294,7 +9612,7 @@ processing_mode:
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn response_body_on_current_thread_runtime_rejects_without_panicking() {
+async fn response_body_without_exchange_rejects_with_status_on_error() {
     let yaml: serde_yaml::Value = serde_yaml::from_str(
         r#"
 target: "http://127.0.0.1:50051"
@@ -9314,11 +9632,12 @@ processing_mode:
 
     let action = filter
         .on_response_body(&mut ctx, &mut body, true)
-        .expect("an unsupported Tokio runtime must fail closed rather than panic");
+        .await
+        .expect("missing exchange state should fail closed");
 
     assert!(
         matches!(action, FilterAction::Reject(Rejection { status: 503, .. })),
-        "current-thread runtime should use status_on_error, got {action:?}"
+        "missing exchange state should use status_on_error, got {action:?}"
     );
 }
 
