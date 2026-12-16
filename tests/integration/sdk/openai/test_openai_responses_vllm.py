@@ -13414,7 +13414,7 @@ def test_invalid_tool_choice_raises_bad_request(openai_client):
 
 
 @pytest.fixture(scope="module")
-def nullable_function_tool_env(tmp_path_factory):
+def nullable_function_tool_env(tmp_path_factory, request):
     """Run the shipped Chat bridge against a controlled strict Chat backend."""
     class StrictChatHandler(BaseHTTPRequestHandler):
         recorded: ClassVar[list[tuple[str, dict]]] = []
@@ -13474,8 +13474,8 @@ def nullable_function_tool_env(tmp_path_factory):
     config = config.replace("127.0.0.1:8080", f"127.0.0.1:{port}")
     config = config.replace("127.0.0.1:3001", f"127.0.0.1:{server.server_port}")
     config = _patch_store_backend(config, str(directory / "responses.db"))
-    config_path = directory / "proxy.yaml"
-    config_path.write_text(config)
+    config_path = _persist_config(config)
+    request.addfinalizer(lambda: os.unlink(config_path))
     log_path = str(directory / "proxy.log")
     with open(log_path, "w") as log:
         proc = subprocess.Popen([_find_binary(), "-c", str(config_path)], stdout=log, stderr=log)
@@ -13493,6 +13493,60 @@ def nullable_function_tool_env(tmp_path_factory):
             server.shutdown()
             worker.join()
             server.server_close()
+
+
+@qualification_profile("supporting")
+@pytest.mark.parametrize("uid", [0, 1000], ids=["root", "non-root"])
+@pytest.mark.parametrize(
+    "database_url", ["", "postgres://test:test@127.0.0.1:3001/responses"], ids=["sqlite", "postgres"],
+)
+@pytest.mark.parametrize("startup_failure", [False, True], ids=["started", "startup-failed"])
+def test_nullable_function_tool_fixture_inherits_runner_mode(
+    tmp_path_factory, monkeypatch, uid, database_url, startup_failure,
+):
+    monkeypatch.setattr(os, "geteuid", lambda: uid)
+    monkeypatch.setattr(sys.modules[__name__], "DATABASE_URL", database_url)
+    monkeypatch.setattr(sys.modules[__name__], "_find_binary", lambda: "praxis-ai")
+    configs = []
+    finalizers = []
+    fixture_request = Mock()
+    fixture_request.addfinalizer.side_effect = finalizers.append
+
+    def launch_proxy(argv, **kwargs):
+        config_path = Path(argv[2])
+        configs.append(config_path)
+        config = config_path.read_text()
+        if uid == 0:
+            assert config.count("allow_root: true") == 1, config
+        else:
+            assert "allow_root:" not in config, config
+        if database_url:
+            assert "backend: postgres" in config, config
+            assert f'database_url: "{database_url}"' in config, config
+        else:
+            assert "backend: sqlite" in config, config
+        return Mock()
+
+    def wait_for_proxy(*args):
+        if startup_failure:
+            raise RuntimeError("simulated proxy startup failure")
+
+    monkeypatch.setattr(subprocess, "Popen", launch_proxy)
+    monkeypatch.setattr(sys.modules[__name__], "_wait_for_proxy", wait_for_proxy)
+    fixture = nullable_function_tool_env.__wrapped__(tmp_path_factory, fixture_request)
+    try:
+        if startup_failure:
+            with pytest.raises(RuntimeError, match="simulated proxy startup failure"):
+                next(fixture)
+        else:
+            next(fixture)
+        assert len(configs) == 1
+        assert configs[0].is_file()
+    finally:
+        fixture.close()
+        for finalizer in reversed(finalizers):
+            finalizer()
+    assert not configs[0].exists(), "the fixture must remove its temporary config after teardown"
 
 
 @qualification_profile("supporting")

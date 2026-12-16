@@ -9,6 +9,26 @@ FROM docker.io/vllm/vllm-openai-cpu:v0.34.0@sha256:1640fdc27ae499572f611ffd4dc55
 
 RUN pip install --no-cache-dir "huggingface-hub[cli]==1.*"
 
+# Backport the upstream vLLM workaround for triton-cpu 3.8.0 generating
+# AVX-512 on VMs that hide it. Keep native sampling (TRITON_INTERPRET breaks
+# vLLM's top-k/top-p kernels). Remove when the CPU wheel includes
+# https://github.com/triton-lang/triton-cpu/pull/350.
+# Source: https://github.com/wenxuan-elastix/vllm/commit/50c3ebafd86c734283910a673e87c80425bfd12a
+COPY vllm/cpu_target.py /tmp/cpu_target.py
+# Include the copied source's digest in this file: image reuse compares the
+# Containerfile hash, so changing the workaround must invalidate old images.
+RUN echo "ac0956747f76cf05d79fa7fc1bf335f8e17dc8c30c6de2c652d2adf3a04f4455  /tmp/cpu_target.py" | sha256sum -c -
+RUN python3 - <<'PY'
+import importlib.util
+from pathlib import Path
+
+package = Path(importlib.util.find_spec("vllm").origin).parent / "triton_utils"
+(package / "cpu_target.py").write_bytes(Path("/tmp/cpu_target.py").read_bytes())
+with (package / "__init__.py").open("a") as module:
+    module.write("\nfrom .cpu_target import install as _install_cpu_target\n_install_cpu_target()\n")
+Path("/tmp/cpu_target.py").unlink()
+PY
+
 ARG INFERENCE_MODEL=""
 ARG INFERENCE_REVISION=""
 
