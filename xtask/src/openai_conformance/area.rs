@@ -28,6 +28,15 @@ pub(super) const RESPONSES_SCOPE: OperationScope =
 pub(super) const FILES_SCOPE: OperationScope =
     OperationScope::new("files", "Files", &["/files"]).without_inherited_security();
 
+/// Vector Stores operations selected from the full OpenAI reference.
+///
+/// `file_batches` is out of scope: it is routed but declares no contract.
+/// Inherited security is excluded, as for Files.
+pub(super) const VECTOR_STORES_SCOPE: OperationScope =
+    OperationScope::new("vector_stores", "Vector Stores", &["/vector_stores"])
+        .excluding(&["/vector_stores/{vector_store_id}/file_batches"])
+        .without_inherited_security();
+
 /// Runtime checks executed while generating the Conversations conformance report.
 const CONVERSATIONS_RUNTIME_CHECKS: &[RuntimeVerificationCheck] = &[
     RuntimeVerificationCheck {
@@ -286,6 +295,66 @@ const fn files_object_type_exception(
     }
 }
 
+/// Runtime checks executed while generating the Vector Stores conformance report.
+const VECTOR_STORES_RUNTIME_CHECKS: &[RuntimeVerificationCheck] = &[
+    RuntimeVerificationCheck {
+        kind: "route_dispatch",
+        evidence: "openai::vector_stores::tests::conformance_vector_stores_routes_match_runtime_registry",
+        success_sentinel: "PRAXIS_CONFORMANCE_OK vector_stores route_dispatch",
+    },
+    RuntimeVerificationCheck {
+        kind: "success_response_contract",
+        evidence: "openai::vector_stores::tests::conformance_vector_stores_success_payloads_match_generated_response_schemas",
+        success_sentinel: "PRAXIS_CONFORMANCE_OK vector_stores success_response_contract",
+    },
+    RuntimeVerificationCheck {
+        kind: "schema_check_sensitivity",
+        evidence: "openai::vector_stores::tests::conformance_vector_stores_generated_schema_check_rejects_invalid_payload",
+        success_sentinel: "PRAXIS_CONFORMANCE_OK vector_stores schema_check_sensitivity",
+    },
+    RuntimeVerificationCheck {
+        kind: "error_response_contract",
+        evidence: "openai::vector_stores::tests::conformance_vector_stores_error_responses_match_pinned_contract",
+        success_sentinel: "PRAXIS_CONFORMANCE_OK vector_stores error_response_contract",
+    },
+];
+
+/// Evidence-backed discrepancies for Vector Stores operations.
+const VECTOR_STORES_CONTRACT_EXCEPTIONS: &[ContractException] = &[
+    ContractException {
+        kind: super::model::ContractDriftKind::Request,
+        method: Some("POST"),
+        path: Some("/vector_stores/{vector_store_id}"),
+        detail: "requestBody.content.application/json.schema.properties.expires_after.allOf.deleted",
+        rationale: "intentional correction: the pin is already OpenAPI 3.1, where `allOf: [$ref, {nullable: true}]` ignores `nullable` and still requires an object, so null is rejected; the generated `anyOf: [$ref, {type: null}]` accepts null so a client can clear the expiration policy",
+        evidence: "docs/conformance/specs/openai-openapi.yaml: UpdateVectorStoreRequest.expires_after is `allOf: [$ref VectorStoreExpirationAfter, {nullable: true}]`",
+    },
+    ContractException {
+        kind: super::model::ContractDriftKind::Request,
+        method: Some("POST"),
+        path: Some("/vector_stores/{vector_store_id}"),
+        detail: "requestBody.content.application/json.schema.properties.expires_after.anyOf.added",
+        rationale: "intentional correction: the pin is already OpenAPI 3.1, where `allOf: [$ref, {nullable: true}]` ignores `nullable` and still requires an object, so null is rejected; the generated `anyOf: [$ref, {type: null}]` accepts null so a client can clear the expiration policy",
+        evidence: "docs/conformance/specs/openai-openapi.yaml: UpdateVectorStoreRequest.expires_after is `allOf: [$ref VectorStoreExpirationAfter, {nullable: true}]`",
+    },
+    ContractException {
+        kind: super::model::ContractDriftKind::Request,
+        method: Some("POST"),
+        path: Some("/vector_stores/{vector_store_id}/search"),
+        detail: "requestBody.content.application/json.schema.properties.query.oneOf.modified",
+        rationale: "the pin puts the array keyword `minItems: 1` on a string schema; Praxis reproduces it, but utoipa always serializes the array default `items: {}` beside it, which the pin omits",
+        evidence: "docs/conformance/specs/openai-openapi.yaml: VectorStoreSearchRequest.query oneOf array branch declares `items: {type: string, minItems: 1}`",
+    },
+    ContractException {
+        kind: super::model::ContractDriftKind::Response,
+        method: Some("POST"),
+        path: Some("/vector_stores/{vector_store_id}/search"),
+        detail: "responses.200.content.application/json.schema.properties.search_query.items.items.schemaAdded",
+        rationale: "the pin puts the array keyword `minItems: 1` on a string schema; Praxis reproduces it, but utoipa always serializes the array default `items: {}` beside it, which the pin omits",
+        evidence: "docs/conformance/specs/openai-openapi.yaml: VectorStoreSearchResultsPage.search_query items declare `type: string, minItems: 1`",
+    },
+];
+
 /// Evidence-backed discrepancies for Responses operations.
 const RESPONSES_CONTRACT_EXCEPTIONS: &[ContractException] = &[
     ContractException {
@@ -517,6 +586,27 @@ pub(super) const CONFORMANCE_AREAS: &[ApiArea] = &[
         runtime_checks: FILES_RUNTIME_CHECKS,
         contract_exceptions: FILES_CONTRACT_EXCEPTIONS,
     },
+    ApiArea {
+        scope: VECTOR_STORES_SCOPE,
+        implementation_source: "generated:praxis-ai-apis/openai/vector_stores",
+        implementation_spec: vector_stores_implementation_spec,
+        supported_operations: vector_stores_supported_operations,
+        runtime_test_command: "cargo test -p praxis-ai-apis --no-default-features --features openai-vector-stores --lib conformance_vector_stores_ -- --show-output",
+        runtime_test_args: &[
+            "test",
+            "-p",
+            "praxis-ai-apis",
+            "--no-default-features",
+            "--features",
+            "openai-vector-stores",
+            "--lib",
+            "conformance_vector_stores_",
+            "--",
+            "--show-output",
+        ],
+        runtime_checks: VECTOR_STORES_RUNTIME_CHECKS,
+        contract_exceptions: VECTOR_STORES_CONTRACT_EXCEPTIONS,
+    },
 ];
 
 /// Generate the Conversations implementation spec from crate code.
@@ -579,6 +669,43 @@ fn files_supported_operations() -> Vec<SupportedOperation> {
             area: "Files".to_owned(),
             mode: coverage_mode(spec.mode()),
             evidence: format!("praxis_ai_apis::openai::files_operation_specs::{:?}", spec.operation),
+            contract_declared: spec.declares_contract(),
+        })
+        .collect()
+}
+
+/// Generate the Vector Stores implementation spec from crate code.
+fn vector_stores_implementation_spec() -> Result<String, String> {
+    #[cfg(feature = "openai-all")]
+    {
+        praxis_ai_apis::openai::vector_stores_openapi_json()
+            .map_err(|e| format!("failed to generate Vector Stores implementation OpenAPI spec: {e}"))
+    }
+    #[cfg(not(feature = "openai-all"))]
+    {
+        Err(
+            "Vector Stores conformance requires the experimental APIs: use cargo xtask or cargo run -p xtask --features openai-all --"
+                .to_owned(),
+        )
+    }
+}
+
+/// Return the contracted Vector Stores operations from the runtime route table.
+///
+/// Uncontracted routes (`file_batches`) are out of the pinned scope and not claimed.
+fn vector_stores_supported_operations() -> Vec<SupportedOperation> {
+    praxis_ai_apis::openai::vector_stores_operation_specs()
+        .iter()
+        .filter(|spec| VECTOR_STORES_SCOPE.matches(spec.spec_path))
+        .map(|spec| SupportedOperation {
+            method: spec.method().as_str().to_owned(),
+            path: spec.spec_path.to_owned(),
+            area: "Vector Stores".to_owned(),
+            mode: coverage_mode(spec.mode()),
+            evidence: format!(
+                "praxis_ai_apis::openai::vector_stores_operation_specs::{:?}",
+                spec.operation
+            ),
             contract_declared: spec.declares_contract(),
         })
         .collect()

@@ -1,0 +1,51 @@
+# Azure OpenAI to Chat Completions with content-filter metadata
+#
+# Proxies standard Chat Completions requests to an Azure OpenAI
+# deployment and forwards Azure content-filter metadata to clients.
+# `preserve_content_filter_metadata: true` keeps `prompt_filter_results`
+# and per-choice `content_filter_results`, `content_filter_offsets`, and
+# `content_filter_raw` in JSON and streaming responses. Async-filter
+# annotation chunks are forwarded with an empty `delta` so OpenAI SDKs
+# can parse them; clients read the Azure fields as extra fields.
+#
+# Credential injection is handled separately by `azure_ad` or
+# `credential_inject` depending on the authentication method.
+
+listeners:
+  - name: azure-gateway
+    address: "127.0.0.1:8080"
+    filter_chains: [azure-transform]
+
+filter_chains:
+  - name: azure-transform
+    filters:
+      # path_rewrite must run before the Azure filter so api-version is
+      # appended to the deployment path rather than overwriting it.
+      - filter: path_rewrite
+        replace:
+          pattern: "^/v1/chat/completions$"
+          replacement: "/openai/deployments/gpt-4o/chat/completions"
+        conditions:
+          - when:
+              path_prefix: "/v1/chat/completions"
+
+      - filter: openai_chat_completions_to_azureai_chat_completions
+        api_version: "2024-10-21"
+        preserve_content_filter_metadata: true
+        conditions:
+          - when:
+              path: "/v1/chat/completions"
+
+      - filter: router
+        routes:
+          - path_prefix: "/"
+            cluster: "azure-backend"
+
+      - filter: load_balancer
+        clusters:
+          - name: "azure-backend"
+            endpoints:
+              - "my-resource.openai.azure.com:443"
+
+insecure_options:
+  allow_private_endpoints: true # example proxies to local backends

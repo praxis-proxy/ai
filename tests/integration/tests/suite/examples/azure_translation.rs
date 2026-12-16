@@ -18,9 +18,17 @@ use praxis_test_utils::{
 use super::load_example_config;
 
 fn azure_proxy(backend_port: u16) -> praxis_test_utils::ProxyGuard {
+    azure_example_proxy("azure/chat-completions-to-openai.yaml", backend_port)
+}
+
+fn azure_preserving_proxy(backend_port: u16) -> praxis_test_utils::ProxyGuard {
+    azure_example_proxy("azure/chat-completions-preserve-content-filter.yaml", backend_port)
+}
+
+fn azure_example_proxy(example: &str, backend_port: u16) -> praxis_test_utils::ProxyGuard {
     let proxy_port = free_port();
     let config = load_example_config(
-        "azure/chat-completions-to-openai.yaml",
+        example,
         proxy_port,
         HashMap::from([("my-resource.openai.azure.com:443", backend_port)]),
     );
@@ -259,6 +267,74 @@ fn azure_translation_strips_content_filter_from_sse_events() {
         "content should be preserved"
     );
     assert!(response_body.contains("[DONE]"), "DONE sentinel should be preserved");
+}
+
+#[test]
+fn azure_preserve_example_forwards_content_filter_fields() {
+    let azure_response = serde_json::json!({
+        "id": "chatcmpl-abc",
+        "object": "chat.completion",
+        "choices": [{
+            "message": {"role": "assistant", "content": "Hello"},
+            "finish_reason": "stop",
+            "content_filter_results": {"hate": {"filtered": false, "severity": "safe"}}
+        }],
+        "usage": {"prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6},
+        "prompt_filter_results": [{"prompt_index": 0, "content_filter_results": {}}]
+    });
+    let backend = Backend::fixed(&azure_response.to_string())
+        .header("content-type", "application/json")
+        .start_with_shutdown();
+    let proxy = azure_preserving_proxy(backend.port());
+
+    let body = r#"{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}"#;
+    let raw = http_send(proxy.addr(), &json_post("/v1/chat/completions", body));
+    let response: serde_json::Value = serde_json::from_str(&parse_body(&raw)).expect("response should be JSON");
+
+    assert_eq!(parse_status(&raw), 200, "{raw}");
+    assert_eq!(
+        response, azure_response,
+        "the Azure response must reach the client unchanged"
+    );
+}
+
+#[test]
+fn azure_preserve_example_forwards_annotation_only_sse_frames() {
+    let sse_body = concat!(
+        "data: {\"id\":\"chatcmpl-abc\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"},\"content_filter_results\":{}}],\"prompt_filter_results\":[{\"prompt_index\":0,\"content_filter_results\":{}}]}\n\n",
+        "data: {\"id\":\"\",\"choices\":[{\"index\":0,\"finish_reason\":null,\"content_filter_results\":{\"hate\":{\"filtered\":false}},\"content_filter_offsets\":{\"check_offset\":2,\"start_offset\":0,\"end_offset\":2}}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let backend = Backend::fixed(sse_body)
+        .header("content-type", "text/event-stream")
+        .start_with_shutdown();
+    let proxy = azure_preserving_proxy(backend.port());
+
+    let body = r#"{"messages":[{"role":"user","content":"hi"}],"stream":true}"#;
+    let raw = http_send(proxy.addr(), &json_post("/v1/chat/completions", body));
+    assert_eq!(parse_status(&raw), 200, "{raw}");
+
+    let response_body = parse_body(&raw);
+    let frames: Vec<&str> = response_body
+        .split("\n\n")
+        .filter_map(|frame| frame.strip_prefix("data: "))
+        .collect();
+    assert_eq!(frames.len(), 3, "every Azure frame must be forwarded: {response_body}");
+
+    let content: serde_json::Value = serde_json::from_str(frames[0]).unwrap();
+    assert_eq!(content["choices"][0]["delta"]["content"], "Hi");
+    assert_eq!(content["choices"][0]["content_filter_results"], serde_json::json!({}));
+    assert_eq!(content["prompt_filter_results"][0]["prompt_index"], 0);
+
+    let annotation: serde_json::Value = serde_json::from_str(frames[1]).unwrap();
+    assert_eq!(annotation["choices"][0]["delta"], serde_json::json!({}));
+    assert_eq!(
+        annotation["choices"][0]["content_filter_results"]["hate"]["filtered"],
+        false
+    );
+    assert_eq!(annotation["choices"][0]["content_filter_offsets"]["end_offset"], 2);
+
+    assert_eq!(frames[2], "[DONE]");
 }
 
 #[test]
