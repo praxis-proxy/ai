@@ -99,7 +99,9 @@ pub(crate) struct AuditState {
     pub session_id: Option<String>,
     /// MCP protocol version from the body, if present.
     pub protocol_version: Option<String>,
-    /// Tenant identifier from `x-tenant-id` header, if present.
+    /// Tenant identifier from [`StateOwner`](praxis_ai_apis::StateOwner),
+    /// populated by the `state_owner` filter after authentication.
+    /// Omitted when no `state_owner` filter is configured.
     pub tenant: Option<String>,
 }
 
