@@ -3,15 +3,17 @@
 
 //! Azure OpenAI response transformation.
 //!
-//! Azure OpenAI responses are Chat Completions-compatible. The only
-//! normalization needed is stripping Azure-specific content-filter
+//! Azure OpenAI responses are Chat Completions-compatible. By default the
+//! only normalization needed is stripping Azure-specific content-filter
 //! fields (`prompt_filter_results`, per-choice `content_filter_results`,
 //! `content_filter_offsets`, `content_filter_raw`) so downstream clients
 //! receive a clean Chat Completions response.
 //!
 //! Streaming `data:` payloads are parsed once via [`normalize_sse_payload`],
 //! which both strips those fields and classifies async-filter annotation
-//! chunks.
+//! chunks. When the operator opts in to content-filter metadata,
+//! [`preserve_sse_payload`] keeps those fields and only gives annotation
+//! choices the `delta` object Chat Completions clients expect.
 
 #[cfg(test)]
 use std::cell::Cell;
@@ -57,6 +59,36 @@ pub(crate) fn normalize_sse_payload(data: &[u8]) -> SsePayloadAction<'_> {
             return rewritten_or_original(data, &value);
         }
         return SsePayloadAction::Drop;
+    }
+
+    if modified {
+        rewritten_or_original(data, &value)
+    } else {
+        SsePayloadAction::ForwardOriginal(data)
+    }
+}
+
+/// Parse a streaming payload once and keep its Azure content-filter fields.
+///
+/// A choice that carries Azure annotations without a `delta` (an async-filter
+/// annotation chunk) gains an empty `delta` object so Chat Completions clients
+/// that require one can parse the chunk. Every other payload, including
+/// malformed JSON, is forwarded unchanged.
+pub(crate) fn preserve_sse_payload(data: &[u8]) -> SsePayloadAction<'_> {
+    let Some(mut value) = parse_sse_json(data) else {
+        return SsePayloadAction::ForwardOriginal(data);
+    };
+
+    let Some(Value::Array(choices)) = value.get_mut("choices") else {
+        return SsePayloadAction::ForwardOriginal(data);
+    };
+    let mut modified = false;
+    for choice in choices.iter_mut().filter_map(Value::as_object_mut) {
+        let annotated = CHOICE_STRIP.iter().any(|key| choice.contains_key(*key));
+        if annotated && !choice.contains_key("delta") {
+            choice.insert("delta".to_owned(), Value::Object(serde_json::Map::new()));
+            modified = true;
+        }
     }
 
     if modified {
@@ -361,6 +393,102 @@ mod tests {
         let parsed: Value = serde_json::from_slice(rewritten_slice(&action)).unwrap();
         assert_eq!(parsed["choices"], serde_json::json!([]));
         assert_eq!(parsed["service_tier"], "default");
+    }
+
+    // -------------------------------------------------------------------------
+    // preserve_sse_payload tests
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn preserve_sse_payload_keeps_azure_fields_on_content_chunk() {
+        let action = preserve_sse_payload(WITH_AZURE_FIELDS);
+        assert!(
+            matches!(&action, SsePayloadAction::ForwardOriginal(payload) if std::ptr::eq(*payload, WITH_AZURE_FIELDS)),
+            "content chunk with a delta must be forwarded unchanged, got {action:?}"
+        );
+    }
+
+    #[test]
+    fn preserve_sse_payload_adds_empty_delta_to_annotation_only_chunk() {
+        let chunk = serde_json::json!({
+            "id": "",
+            "choices": [{
+                "index": 0,
+                "finish_reason": null,
+                "content_filter_results": {"hate": {"filtered": false, "severity": "safe"}},
+                "content_filter_offsets": {"check_offset": 44, "start_offset": 0, "end_offset": 44}
+            }]
+        });
+        let binding = chunk.to_string();
+        let action = preserve_sse_payload(binding.as_bytes());
+        let parsed: Value = serde_json::from_slice(rewritten_slice(&action)).unwrap();
+
+        assert_eq!(parsed["choices"][0]["delta"], serde_json::json!({}));
+        assert_eq!(
+            parsed["choices"][0]["content_filter_results"]["hate"]["severity"], "safe",
+            "content_filter_results must reach the client"
+        );
+        assert_eq!(parsed["choices"][0]["content_filter_offsets"]["end_offset"], 44);
+        assert!(parsed["choices"][0]["finish_reason"].is_null());
+    }
+
+    #[test]
+    fn preserve_sse_payload_keeps_prompt_filter_results_and_usage() {
+        let chunk = serde_json::json!({
+            "id": "chatcmpl-abc",
+            "choices": [{"index": 0, "finish_reason": null, "content_filter_results": {}}],
+            "prompt_filter_results": [{"prompt_index": 0, "content_filter_results": {}}],
+            "usage": {"total_tokens": 3}
+        });
+        let binding = chunk.to_string();
+        let action = preserve_sse_payload(binding.as_bytes());
+        let parsed: Value = serde_json::from_slice(rewritten_slice(&action)).unwrap();
+
+        assert_eq!(parsed["prompt_filter_results"][0]["prompt_index"], 0);
+        assert_eq!(parsed["usage"]["total_tokens"], 3);
+        assert_eq!(parsed["choices"][0]["delta"], serde_json::json!({}));
+        assert_eq!(parsed["choices"][0]["content_filter_results"], serde_json::json!({}));
+    }
+
+    #[test]
+    fn preserve_sse_payload_adds_delta_only_to_annotated_choices() {
+        let chunk = br#"{"choices":[{"index":0,"finish_reason":"stop"},{"index":1,"finish_reason":null,"content_filter_raw":[]}]}"#;
+        let action = preserve_sse_payload(chunk);
+        let parsed: Value = serde_json::from_slice(rewritten_slice(&action)).unwrap();
+
+        assert!(parsed["choices"][0].get("delta").is_none());
+        assert_eq!(parsed["choices"][1]["delta"], serde_json::json!({}));
+        assert_eq!(parsed["choices"][1]["content_filter_raw"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn preserve_sse_payload_forwards_unannotated_and_malformed_payloads() {
+        for data in [
+            CLEAN_DELTA,
+            EMPTY_CHOICES,
+            br#"{"prompt_filter_results":[]}"#.as_slice(),
+            b"not json {",
+            b"[1,2,3]",
+        ] {
+            let action = preserve_sse_payload(data);
+            assert!(
+                matches!(&action, SsePayloadAction::ForwardOriginal(payload) if std::ptr::eq(*payload, data)),
+                "expected original-slice ForwardOriginal, got {action:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn preserve_sse_payload_parses_each_payload_once() {
+        for data in [CLEAN_DELTA, FILTER_ONLY, b"not json".as_slice()] {
+            reset_sse_payload_parse_count();
+            drop(preserve_sse_payload(data));
+            assert_eq!(
+                take_sse_payload_parse_count(),
+                1,
+                "each SSE payload must be parsed once"
+            );
+        }
     }
 
     // -------------------------------------------------------------------------
