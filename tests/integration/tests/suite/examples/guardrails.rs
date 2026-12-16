@@ -51,6 +51,42 @@ fn model_selection_guardrails_example_defers_redaction_and_blocks_dispatch() {
 }
 
 #[test]
+fn deferred_guardrails_provider_error_honors_failure_mode() {
+    use praxis_core::config::FailureMode;
+
+    let input = r#"{"model":"small","messages":[{"role":"user","content":"hello"}]}"#;
+    for mode in [FailureMode::Closed, FailureMode::Open] {
+        let backend = StatefulCapturingBackend::new(vec![(200, "ok".into())]).start_with_shutdown();
+        let nemo = StatefulCapturingBackend::new(vec![(503, "unavailable".into())]).start_with_shutdown();
+        let mut config = load_example_config(
+            "model-selection-guardrails.yaml",
+            free_port(),
+            HashMap::from([("127.0.0.1:3000", backend.port()), ("127.0.0.1:3001", nemo.port())]),
+        );
+        config.insecure_options.allow_open_security_filters = mode == FailureMode::Open;
+        config
+            .filter_chains
+            .iter_mut()
+            .flat_map(|chain| &mut chain.filters)
+            .find(|entry| entry.filter_type == "ai_guardrails")
+            .expect("guardrail fixture")
+            .failure_mode = mode;
+        let proxy = start_proxy(&config);
+        let (status, response) = http_post(proxy.addr(), "/v1/chat/completions", input);
+        assert_eq!(nemo.requests().len(), 1, "screening must be attempted once");
+        let forwarded = backend.requests();
+        if mode == FailureMode::Open {
+            assert_eq!(status, 200, "explicit fail-open must reach the worker: {response}");
+            assert_eq!(forwarded.len(), 1, "worker must receive the request once");
+            assert_eq!(forwarded[0].body, input, "worker must receive the original body");
+        } else {
+            assert!((500..600).contains(&status), "provider failure must reject: {response}");
+            assert!(forwarded.is_empty(), "fail-closed must stop before the worker");
+        }
+    }
+}
+
+#[test]
 fn nemo_guardrails_config_parses_correctly() {
     let config = load_example_config(
         "nemo-guardrails.yaml",

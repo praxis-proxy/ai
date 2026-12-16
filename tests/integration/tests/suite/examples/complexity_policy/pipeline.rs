@@ -239,6 +239,13 @@ routes:
         "move the HTTP identity policy before selection"
     );
     chain.insert(0, identity);
+    let mut early_model_policy = early.clone();
+    configured_filter(&mut early_model_policy, "policy")["config_path"] = policy.path().to_str().unwrap().into();
+    let early_model_policy =
+        praxis_core::config::Config::from_yaml(&serde_yaml::to_string(&early_model_policy).unwrap()).unwrap();
+    let error =
+        validate_pipeline(&early_model_policy, &registry()).expect_err("model-aware policy must follow selection");
+    assert!(error.to_string().contains("Core policy after selection"), "{error}");
     let early = praxis_core::config::Config::from_yaml(&serde_yaml::to_string(&early).unwrap()).unwrap();
     validate_pipeline(&early, &registry()).expect("a streaming HTTP identity policy may precede selection");
     let streaming = praxis_core::config::Config::from_yaml(&serde_yaml::to_string(&streaming).unwrap()).unwrap();

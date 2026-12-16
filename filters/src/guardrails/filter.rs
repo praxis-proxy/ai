@@ -508,7 +508,11 @@ impl HttpFilter for AiGuardrailsFilter {
         if self.defer_request_processing {
             // Bytes shares Core's bounded pre-read storage; no payload copy.
             let mut body = ctx.buffered_request_body.clone();
-            let action = self.screen_request(ctx, &mut body).await?;
+            let action = self.screen_request(ctx, &mut body).await.inspect_err(|_| {
+                // Core decides whether to continue on error. If it does, dispatch
+                // must distinguish this attempted screening from a skipped hook.
+                ctx.insert_filter_state(DeferredRequestBody(None));
+            })?;
             if matches!(action, FilterAction::Continue) {
                 let changed =
                     body.as_ref()
