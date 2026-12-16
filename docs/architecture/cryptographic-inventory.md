@@ -19,8 +19,9 @@ Crate versions below are documentary; `Cargo.lock` is the source of truth.
 
 ## Build profiles
 
-- **full**: currently `standard` (`make release` and the published container).
-  Experimental Responses, the agentic loop and stores require explicit opt-in.
+- **full**: currently `standard` + `opentelemetry` (`make release` and the
+  published container). Experimental Responses, the agentic loop and stores
+  require explicit opt-in.
 - **fips**: the reduced FIPS runtime, built `--no-default-features` with
   `aws-sigv4-filter`, shared from `xtask/src/fips.rs::FIPS_FEATURES`.
   The certificate-only PostgreSQL profile is an experimental opt-in.
@@ -105,6 +106,7 @@ Disposition legend:
 | T5 | `file_resolve` `file_url` download TLS (SSRF-guarded, redirect-free) | TLS 1.2/1.3 over `SubRequestConnector` | OpenSSL (installed provider) | full, fips | non-validated |
 | T7 | Policy Valkey/Redis session-store TLS (`rediss://`) | TLS 1.2/1.3 via `redis` `tls-rustls` | OpenSSL (installed provider, `tokio-rustls`) | full | non-validated |
 | T9 | TLS handshake CSPRNG | handshake randoms + key material | OpenSSL `RAND_priv_bytes` (provider `SecureRandom::fill`) | full, fips | non-validated |
+| T10 | OTLP exporter outbound TLS (telemetry spans → collector, when a `telemetry.otlp_endpoint` / `OTEL_EXPORTER_OTLP_ENDPOINT` is configured) | TLS 1.2/1.3 client handshake over tonic HTTP/2; trust anchors from the OS native store | OpenSSL (installed provider; `rustls` + `rustls-native-certs` via core's exporter) | full | non-validated |
 | C1 | Upstream + sub-request server-cert chain & hostname verify | X.509 path + `CertificateVerify` + hostname match | `rustls-webpki` (chain) + OpenSSL (signatures) | full, fips | non-validated |
 | C2 | Downstream mTLS client-cert verify | X.509 client-cert path + signature (optional CRL) | `rustls-webpki` + OpenSSL | full, fips | non-validated |
 | C5 | OS native trust-store load | load system CA anchors (no primitive) | `rustls-native-certs` (+ `security-framework` macOS, `schannel` Windows) | full, fips | n/a |
