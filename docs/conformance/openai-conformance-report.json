@@ -4,10 +4,14 @@
     "areas": [
       "Conversations",
       "Files",
-      "Responses"
+      "Responses",
+      "Vector Stores"
     ],
     "include_deprecated": false,
-    "include_beta": false
+    "include_beta": false,
+    "excluded_routes": [
+      "/vector_stores/{vector_store_id}/file_batches"
+    ]
   },
   "reference": {
     "source": "docs/conformance/specs/openai-openapi.yaml",
@@ -40,11 +44,18 @@
       "projection_sha256": "ed9723726e09ec9b0638644c759afe6def671d9fd7e41132dbfd18076e0c4fc7",
       "operations": 5,
       "inherited_security": "deployment"
+    },
+    {
+      "area_id": "vector_stores",
+      "area": "Vector Stores",
+      "projection_sha256": "20f7eaf4cf46176c6cfba5a01a39a4e3843ee084dfc8530ac5f5e5a40750d1d8",
+      "operations": 12,
+      "inherited_security": "deployment"
     }
   ],
   "capability_coverage": {
-    "total_operations": 20,
-    "covered_operations_count": 20,
+    "total_operations": 32,
+    "covered_operations_count": 32,
     "missing_operations_count": 0,
     "coverage_percent": 100.0,
     "ignored": {
@@ -72,12 +83,19 @@
         "covered": 7,
         "missing": 0,
         "coverage_percent": 100.0
+      },
+      {
+        "area": "Vector Stores",
+        "total": 12,
+        "covered": 12,
+        "missing": 0,
+        "coverage_percent": 100.0
       }
     ],
     "by_mode": [
       {
         "mode": "passthrough",
-        "operations": 11
+        "operations": 23
       },
       {
         "mode": "inspect",
@@ -492,6 +510,246 @@
           "mode": "passthrough",
           "evidence": "praxis_ai_apis::openai::files_operation_specs::CreateFile"
         }
+      },
+      {
+        "operation": {
+          "method": "DELETE",
+          "path": "/vector_stores/{vector_store_id}",
+          "operation": "DELETE /vector_stores/{vector_store_id}",
+          "area": "Vector Stores",
+          "tag": "Vector stores",
+          "operation_id": "deleteVectorStore",
+          "deprecated": false,
+          "beta": false
+        },
+        "support": {
+          "method": "DELETE",
+          "path": "/vector_stores/{vector_store_id}",
+          "operation": "DELETE /vector_stores/{vector_store_id}",
+          "area": "Vector Stores",
+          "mode": "passthrough",
+          "evidence": "praxis_ai_apis::openai::vector_stores_operation_specs::DeleteVectorStore"
+        }
+      },
+      {
+        "operation": {
+          "method": "DELETE",
+          "path": "/vector_stores/{vector_store_id}/files/{file_id}",
+          "operation": "DELETE /vector_stores/{vector_store_id}/files/{file_id}",
+          "area": "Vector Stores",
+          "tag": "Vector stores",
+          "operation_id": "deleteVectorStoreFile",
+          "deprecated": false,
+          "beta": false
+        },
+        "support": {
+          "method": "DELETE",
+          "path": "/vector_stores/{vector_store_id}/files/{file_id}",
+          "operation": "DELETE /vector_stores/{vector_store_id}/files/{file_id}",
+          "area": "Vector Stores",
+          "mode": "passthrough",
+          "evidence": "praxis_ai_apis::openai::vector_stores_operation_specs::DeleteVectorStoreFile"
+        }
+      },
+      {
+        "operation": {
+          "method": "GET",
+          "path": "/vector_stores",
+          "operation": "GET /vector_stores",
+          "area": "Vector Stores",
+          "tag": "Vector stores",
+          "operation_id": "listVectorStores",
+          "deprecated": false,
+          "beta": false
+        },
+        "support": {
+          "method": "GET",
+          "path": "/vector_stores",
+          "operation": "GET /vector_stores",
+          "area": "Vector Stores",
+          "mode": "passthrough",
+          "evidence": "praxis_ai_apis::openai::vector_stores_operation_specs::ListVectorStores"
+        }
+      },
+      {
+        "operation": {
+          "method": "GET",
+          "path": "/vector_stores/{vector_store_id}",
+          "operation": "GET /vector_stores/{vector_store_id}",
+          "area": "Vector Stores",
+          "tag": "Vector stores",
+          "operation_id": "getVectorStore",
+          "deprecated": false,
+          "beta": false
+        },
+        "support": {
+          "method": "GET",
+          "path": "/vector_stores/{vector_store_id}",
+          "operation": "GET /vector_stores/{vector_store_id}",
+          "area": "Vector Stores",
+          "mode": "passthrough",
+          "evidence": "praxis_ai_apis::openai::vector_stores_operation_specs::GetVectorStore"
+        }
+      },
+      {
+        "operation": {
+          "method": "GET",
+          "path": "/vector_stores/{vector_store_id}/files",
+          "operation": "GET /vector_stores/{vector_store_id}/files",
+          "area": "Vector Stores",
+          "tag": "Vector stores",
+          "operation_id": "listVectorStoreFiles",
+          "deprecated": false,
+          "beta": false
+        },
+        "support": {
+          "method": "GET",
+          "path": "/vector_stores/{vector_store_id}/files",
+          "operation": "GET /vector_stores/{vector_store_id}/files",
+          "area": "Vector Stores",
+          "mode": "passthrough",
+          "evidence": "praxis_ai_apis::openai::vector_stores_operation_specs::ListVectorStoreFiles"
+        }
+      },
+      {
+        "operation": {
+          "method": "GET",
+          "path": "/vector_stores/{vector_store_id}/files/{file_id}",
+          "operation": "GET /vector_stores/{vector_store_id}/files/{file_id}",
+          "area": "Vector Stores",
+          "tag": "Vector stores",
+          "operation_id": "getVectorStoreFile",
+          "deprecated": false,
+          "beta": false
+        },
+        "support": {
+          "method": "GET",
+          "path": "/vector_stores/{vector_store_id}/files/{file_id}",
+          "operation": "GET /vector_stores/{vector_store_id}/files/{file_id}",
+          "area": "Vector Stores",
+          "mode": "passthrough",
+          "evidence": "praxis_ai_apis::openai::vector_stores_operation_specs::GetVectorStoreFile"
+        }
+      },
+      {
+        "operation": {
+          "method": "GET",
+          "path": "/vector_stores/{vector_store_id}/files/{file_id}/content",
+          "operation": "GET /vector_stores/{vector_store_id}/files/{file_id}/content",
+          "area": "Vector Stores",
+          "tag": "Vector stores",
+          "operation_id": "retrieveVectorStoreFileContent",
+          "deprecated": false,
+          "beta": false
+        },
+        "support": {
+          "method": "GET",
+          "path": "/vector_stores/{vector_store_id}/files/{file_id}/content",
+          "operation": "GET /vector_stores/{vector_store_id}/files/{file_id}/content",
+          "area": "Vector Stores",
+          "mode": "passthrough",
+          "evidence": "praxis_ai_apis::openai::vector_stores_operation_specs::RetrieveVectorStoreFileContent"
+        }
+      },
+      {
+        "operation": {
+          "method": "POST",
+          "path": "/vector_stores",
+          "operation": "POST /vector_stores",
+          "area": "Vector Stores",
+          "tag": "Vector stores",
+          "operation_id": "createVectorStore",
+          "deprecated": false,
+          "beta": false
+        },
+        "support": {
+          "method": "POST",
+          "path": "/vector_stores",
+          "operation": "POST /vector_stores",
+          "area": "Vector Stores",
+          "mode": "passthrough",
+          "evidence": "praxis_ai_apis::openai::vector_stores_operation_specs::CreateVectorStore"
+        }
+      },
+      {
+        "operation": {
+          "method": "POST",
+          "path": "/vector_stores/{vector_store_id}",
+          "operation": "POST /vector_stores/{vector_store_id}",
+          "area": "Vector Stores",
+          "tag": "Vector stores",
+          "operation_id": "modifyVectorStore",
+          "deprecated": false,
+          "beta": false
+        },
+        "support": {
+          "method": "POST",
+          "path": "/vector_stores/{vector_store_id}",
+          "operation": "POST /vector_stores/{vector_store_id}",
+          "area": "Vector Stores",
+          "mode": "passthrough",
+          "evidence": "praxis_ai_apis::openai::vector_stores_operation_specs::ModifyVectorStore"
+        }
+      },
+      {
+        "operation": {
+          "method": "POST",
+          "path": "/vector_stores/{vector_store_id}/files",
+          "operation": "POST /vector_stores/{vector_store_id}/files",
+          "area": "Vector Stores",
+          "tag": "Vector stores",
+          "operation_id": "createVectorStoreFile",
+          "deprecated": false,
+          "beta": false
+        },
+        "support": {
+          "method": "POST",
+          "path": "/vector_stores/{vector_store_id}/files",
+          "operation": "POST /vector_stores/{vector_store_id}/files",
+          "area": "Vector Stores",
+          "mode": "passthrough",
+          "evidence": "praxis_ai_apis::openai::vector_stores_operation_specs::CreateVectorStoreFile"
+        }
+      },
+      {
+        "operation": {
+          "method": "POST",
+          "path": "/vector_stores/{vector_store_id}/files/{file_id}",
+          "operation": "POST /vector_stores/{vector_store_id}/files/{file_id}",
+          "area": "Vector Stores",
+          "tag": "Vector stores",
+          "operation_id": "updateVectorStoreFileAttributes",
+          "deprecated": false,
+          "beta": false
+        },
+        "support": {
+          "method": "POST",
+          "path": "/vector_stores/{vector_store_id}/files/{file_id}",
+          "operation": "POST /vector_stores/{vector_store_id}/files/{file_id}",
+          "area": "Vector Stores",
+          "mode": "passthrough",
+          "evidence": "praxis_ai_apis::openai::vector_stores_operation_specs::UpdateVectorStoreFileAttributes"
+        }
+      },
+      {
+        "operation": {
+          "method": "POST",
+          "path": "/vector_stores/{vector_store_id}/search",
+          "operation": "POST /vector_stores/{vector_store_id}/search",
+          "area": "Vector Stores",
+          "tag": "Vector stores",
+          "operation_id": "searchVectorStore",
+          "deprecated": false,
+          "beta": false
+        },
+        "support": {
+          "method": "POST",
+          "path": "/vector_stores/{vector_store_id}/search",
+          "operation": "POST /vector_stores/{vector_store_id}/search",
+          "area": "Vector Stores",
+          "mode": "passthrough",
+          "evidence": "praxis_ai_apis::openai::vector_stores_operation_specs::SearchVectorStore"
+        }
       }
     ],
     "missing_operations": [],
@@ -879,17 +1137,85 @@
           }
         ],
         "all_exact": true
+      },
+      {
+        "area_id": "vector_stores",
+        "area": "Vector Stores",
+        "implementation_source": "generated:praxis-ai-apis/openai/vector_stores",
+        "operation_contracts": {
+          "total": 12,
+          "exact": 12,
+          "missing": 0,
+          "drifted": 0,
+          "request_drifted": 0,
+          "response_drifted": 0,
+          "other_drifted": 0,
+          "exact_percent": 100.0,
+          "missing_operations": [],
+          "drifted_operations": []
+        },
+        "inherited_contract": {
+          "exact": true,
+          "details": []
+        },
+        "upstream_spec_exceptions": [
+          {
+            "kind": "request",
+            "operation": {
+              "method": "POST",
+              "path": "/vector_stores/{vector_store_id}",
+              "operation": "POST /vector_stores/{vector_store_id}"
+            },
+            "detail": "requestBody.content.application/json.schema.properties.expires_after.allOf.deleted",
+            "rationale": "intentional correction: the pin is already OpenAPI 3.1, where `allOf: [$ref, {nullable: true}]` ignores `nullable` and still requires an object, so null is rejected; the generated `anyOf: [$ref, {type: null}]` accepts null so a client can clear the expiration policy",
+            "evidence": "docs/conformance/specs/openai-openapi.yaml: UpdateVectorStoreRequest.expires_after is `allOf: [$ref VectorStoreExpirationAfter, {nullable: true}]`"
+          },
+          {
+            "kind": "request",
+            "operation": {
+              "method": "POST",
+              "path": "/vector_stores/{vector_store_id}",
+              "operation": "POST /vector_stores/{vector_store_id}"
+            },
+            "detail": "requestBody.content.application/json.schema.properties.expires_after.anyOf.added",
+            "rationale": "intentional correction: the pin is already OpenAPI 3.1, where `allOf: [$ref, {nullable: true}]` ignores `nullable` and still requires an object, so null is rejected; the generated `anyOf: [$ref, {type: null}]` accepts null so a client can clear the expiration policy",
+            "evidence": "docs/conformance/specs/openai-openapi.yaml: UpdateVectorStoreRequest.expires_after is `allOf: [$ref VectorStoreExpirationAfter, {nullable: true}]`"
+          },
+          {
+            "kind": "request",
+            "operation": {
+              "method": "POST",
+              "path": "/vector_stores/{vector_store_id}/search",
+              "operation": "POST /vector_stores/{vector_store_id}/search"
+            },
+            "detail": "requestBody.content.application/json.schema.properties.query.oneOf.modified",
+            "rationale": "the pin puts the array keyword `minItems: 1` on a string schema; Praxis reproduces it, but utoipa always serializes the array default `items: {}` beside it, which the pin omits",
+            "evidence": "docs/conformance/specs/openai-openapi.yaml: VectorStoreSearchRequest.query oneOf array branch declares `items: {type: string, minItems: 1}`"
+          },
+          {
+            "kind": "response",
+            "operation": {
+              "method": "POST",
+              "path": "/vector_stores/{vector_store_id}/search",
+              "operation": "POST /vector_stores/{vector_store_id}/search"
+            },
+            "detail": "responses.200.content.application/json.schema.properties.search_query.items.items.schemaAdded",
+            "rationale": "the pin puts the array keyword `minItems: 1` on a string schema; Praxis reproduces it, but utoipa always serializes the array default `items: {}` beside it, which the pin omits",
+            "evidence": "docs/conformance/specs/openai-openapi.yaml: VectorStoreSearchResultsPage.search_query items declare `type: string, minItems: 1`"
+          }
+        ],
+        "all_exact": true
       }
     ],
     "operation_contracts": {
-      "total": 14,
-      "exact": 13,
+      "total": 26,
+      "exact": 25,
       "missing": 0,
       "drifted": 1,
       "request_drifted": 0,
       "response_drifted": 1,
       "other_drifted": 0,
-      "exact_percent": 92.85714285714286,
+      "exact_percent": 96.15384615384616,
       "by_area": [
         {
           "area": "Conversations",
@@ -923,6 +1249,17 @@
           "response_drifted": 1,
           "other_drifted": 0,
           "conformance_percent": 0.0
+        },
+        {
+          "area": "Vector Stores",
+          "total": 12,
+          "conformant": 12,
+          "missing": 0,
+          "drifted": 0,
+          "request_drifted": 0,
+          "response_drifted": 0,
+          "other_drifted": 0,
+          "conformance_percent": 100.0
         }
       ]
     },
@@ -939,6 +1276,11 @@
       },
       {
         "area": "Responses",
+        "exact": true,
+        "details": []
+      },
+      {
+        "area": "Vector Stores",
         "exact": true,
         "details": []
       }
@@ -1150,6 +1492,32 @@
           {
             "kind": "error_response_contract",
             "evidence": "openai::files::tests::conformance_files_error_responses_match_pinned_contract"
+          }
+        ]
+      },
+      {
+        "area": "Vector Stores",
+        "modes": [
+          "passthrough"
+        ],
+        "status": "passed",
+        "command": "cargo test -p praxis-ai-apis --no-default-features --features openai-vector-stores --lib conformance_vector_stores_ -- --show-output",
+        "checks": [
+          {
+            "kind": "route_dispatch",
+            "evidence": "openai::vector_stores::tests::conformance_vector_stores_routes_match_runtime_registry"
+          },
+          {
+            "kind": "success_response_contract",
+            "evidence": "openai::vector_stores::tests::conformance_vector_stores_success_payloads_match_generated_response_schemas"
+          },
+          {
+            "kind": "schema_check_sensitivity",
+            "evidence": "openai::vector_stores::tests::conformance_vector_stores_generated_schema_check_rejects_invalid_payload"
+          },
+          {
+            "kind": "error_response_contract",
+            "evidence": "openai::vector_stores::tests::conformance_vector_stores_error_responses_match_pinned_contract"
           }
         ]
       }
