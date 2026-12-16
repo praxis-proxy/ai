@@ -1,0 +1,55 @@
+# OpenTelemetry Trace Export
+#
+# Export request, routing, and upstream spans to an OTLP collector. The
+# exporter ships in the default `full` build and stays inert until an
+# endpoint is configured; this example enables it through
+# `telemetry.otlp_endpoint`. See docs/architecture/opentelemetry.md for the
+# span semantics and the fields the spans never record.
+#
+# Usage:
+#   cargo run -p praxis-ai-proxy -- -c examples/configs/telemetry-otlp.yaml
+#
+# Point a collector (for example the OpenTelemetry Collector listening on
+# OTLP/gRPC at 4317) at the endpoint below, send traffic through the proxy,
+# and inspect the trace in the collector's backend.
+
+telemetry:
+  # OTLP collector endpoint. When omitted, the OTEL_EXPORTER_OTLP_ENDPOINT
+  # environment variable is used as a fallback; with neither set, the
+  # proxy starts without an exporter runtime and exports nothing.
+  otlp_endpoint: "http://127.0.0.1:4317"
+
+  # OTel resource attributes added to every span.
+  service_name: "praxis-ai"
+  environment: "example"
+
+  # Flush pending spans every 2 seconds instead of the 5-second default,
+  # so short example runs still export their traces.
+  batch_interval_secs: 2
+
+# The health and metrics endpoints (/healthy, /ready, /metrics) bind here.
+admin:
+  metrics_address: "127.0.0.1:9901"
+
+listeners:
+  - name: default
+    address: "127.0.0.1:8080"
+    filter_chains:
+      - main
+
+filter_chains:
+  - name: main
+    filters:
+      - filter: router
+        routes:
+          - path_prefix: "/"
+            cluster: backend
+
+      - filter: load_balancer
+        clusters:
+          - name: backend
+            endpoints:
+              - "127.0.0.1:3000"
+
+insecure_options:
+  allow_private_endpoints: true # example proxies to a local backend

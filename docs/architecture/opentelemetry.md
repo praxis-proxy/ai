@@ -1,15 +1,28 @@
 # OpenTelemetry Routing Semantics
 
 Praxis AI can add AI routing decisions to the request trace created and
-exported by Praxis core. Build the proxy with:
+exported by Praxis core.
+
+The `opentelemetry` feature is part of the default `full` feature set, so the
+standard binary and release image ship with it compiled in:
 
 ```sh
-cargo build --release -p praxis-ai-proxy --features opentelemetry
+cargo build --release -p praxis-ai-proxy
 ```
 
-The feature is disabled by default. It does not install an exporter or parse
-OpenTelemetry environment variables. Configure exporting, propagation,
-sampling, and request lifecycle tracing through Praxis core.
+Minimal builds that drop `full` can add the feature back explicitly:
+
+```sh
+cargo build --release -p praxis-ai-proxy --no-default-features \
+  --features standard,opentelemetry
+```
+
+The feature is inert until a Collector endpoint is configured. Set
+`telemetry.otlp_endpoint` in the proxy configuration, or export
+`OTEL_EXPORTER_OTLP_ENDPOINT` (used as a fallback when the config field is
+not set). With no endpoint configured, the proxy starts normally and creates
+no exporter runtime. Exporting, propagation, sampling, and request lifecycle
+tracing are configured through Praxis core.
 
 After `intelligent_route` successfully selects a provider, the feature emits a
 short `routing.select` child span. The span contains bounded routing identity,

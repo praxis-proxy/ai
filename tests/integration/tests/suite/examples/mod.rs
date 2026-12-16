@@ -106,6 +106,7 @@ mod responses_routing;
 #[cfg(feature = "store-sqlite")]
 mod session_replay;
 mod stream_usage_inject;
+mod telemetry_otlp;
 mod time_to_first_token;
 #[cfg(feature = "token-ceiling-filter")]
 mod token_ceiling;

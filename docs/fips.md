@@ -31,6 +31,7 @@ which features to pick:
 | SQLite store, Conversations API, context compaction, MCP tools | yes | no: their additional dependency boundaries have not been cleared for this profile |
 | `openai_file_resolve` | yes | yes: uses the shared subrequest transport |
 | `azure_ad`, `gcp_adc`, MCP tool dispatch | `full` / experimental | no: their dependency boundaries have not been cleared for this profile |
+| OpenTelemetry tracing | yes (inert until an OTLP endpoint is configured) | no: the exporter dependency boundary has not been cleared for this profile |
 | Base image | Alpine, praxis-ai built with upstream Rust | `ubi9/ubi-minimal`, praxis-ai built with Red Hat's `rust-toolset` on `ubi9/ubi`, both pinned by digest and signature-verified |
 | OpenSSL | Alpine's, dynamically linked | UBI's, dynamically linked (`openssl-libs` and `openssl-fips-provider-so`), the validated module on a FIPS host |
 | Published tags | `<version>`, `<major>.<minor>`, `sha-<hash>` (see [image tags](release.md#image-tags)) | the same with a `-fips` suffix (`0.3.0-fips`) |

@@ -381,6 +381,10 @@ coverage-check:
 #   azure-ad-filter, gcp-adc-filter
 #                        experimental; off for the same reasons they are off
 #                        in the standard build
+#   opentelemetry       part of `full` (core's OTLP exporter plus the AI
+#                        routing spans), but the exporter dependency boundary
+#                        (opentelemetry-otlp, tonic, reqwest) has not been
+#                        cleared for this profile
 #
 # The remaining non-experimental groups compile cleanly: openai-responses
 # (the Responses kernel, no crates), openai-file-resolve-filter (migrated

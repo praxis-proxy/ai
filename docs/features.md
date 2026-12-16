@@ -78,15 +78,19 @@ what is left out and why.
 | `openai-compact` | `openai_responses_compact` | `tiktoken-rs`, a store backend |
 | `openai-mcp-tools` | `openai_mcp_tool_resolve`, `openai_mcp_dispatch`, `openai_mcp_streaming_selector` | `rmcp`, a store backend |
 | `openai-all` | every OpenAI group above, without choosing a store backend | |
-| `full` | `standard`, `openai-all`, and `store-postgres` | |
+| `full` | `standard`, `openai-all`, `store-postgres`, and `opentelemetry` | |
 
 The store-backed groups need a backend at runtime, so pair them with
 `store-postgres`, `store-postgres-cert-auth`, or `store-sqlite` (for example
-`--features openai-all,store-sqlite`). The experimental `http-callout-filter`,
-`azure-ad-filter`, `gcp-adc-filter`, `token-rate-limit-filter`, and
-`basic-auth-filter` features, and the `llmd-ext-proc` and `opentelemetry`
-features, are opt-in as before. A configuration that names a filter the binary
-was built without fails at startup with an unknown filter type error.
+`--features openai-all,store-sqlite`). The `opentelemetry` feature is included
+in `full`; it compiles in core's OTLP exporter and the AI routing-decision
+spans but stays inert until a Collector endpoint is configured (see
+[OpenTelemetry routing semantics](architecture/opentelemetry.md)). The
+experimental `http-callout-filter`, `azure-ad-filter`, `gcp-adc-filter`,
+`token-rate-limit-filter`, and `basic-auth-filter` features, and the
+`llmd-ext-proc` feature, remain opt-in. A configuration that names a filter
+the binary was built without fails at startup with an unknown filter type
+error.
 
 ## Extensibility
 
