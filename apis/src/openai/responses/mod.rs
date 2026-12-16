@@ -383,6 +383,9 @@ pub fn record_local_tool_guardrail_failure(
         return false;
     };
     state.dispatch_failure = Some(state::DispatchFailure { status, code, message });
+    // The rejected result was already appended to the round's output. Keep the
+    // terminal error path from flushing it to a committed stream.
+    state.suppress_local_tool_output = true;
     true
 }
 

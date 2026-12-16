@@ -20,9 +20,10 @@ use std::{
 };
 
 use praxis_test_utils::{
-    McpMockConfig, McpToolFixture, StatefulCapturingBackend, TempSqlite, build_pipeline, example_config_path,
-    free_port, http_get, http_send, json_post, parse_body, parse_status, patch_yaml, start_body_aware_backend,
-    start_mcp_mock_server_with_config, start_proxy, start_proxy_with_registry, test_subrequest_client,
+    McpMockConfig, McpToolFixture, StatefulCapturingBackend, StatefulCapturingGuard, TempSqlite, build_pipeline,
+    example_config_path, free_port, http_get, http_send, json_post, parse_body, parse_status, patch_yaml,
+    start_body_aware_backend, start_mcp_mock_server_with_config, start_proxy, start_proxy_with_registry,
+    test_subrequest_client,
 };
 
 // -----------------------------------------------------------------------------
@@ -1393,7 +1394,10 @@ fn agentic_guardrail_blocks_mcp_result_before_second_inference() {
     let check: serde_json::Value = serde_json::from_str(&checks[0].body).expect("NeMo request should contain JSON");
     assert_eq!(check["guardrails"]["rail_types"], serde_json::json!(["input"]));
     assert_eq!(check["messages"].as_array().map(Vec::len), Some(1));
-    assert_eq!(check["messages"][0]["role"], "user");
+    assert_eq!(
+        check["messages"][0]["role"], "user",
+        "screened results use the chat shape"
+    );
     assert!(
         check["messages"][0]["content"]
             .as_str()
@@ -1880,6 +1884,992 @@ fn agentic_guardrail_block_ends_committed_stream_with_sse_error() {
         1,
         "a blocked tool result must never reach a second streamed inference"
     );
+}
+
+// -----------------------------------------------------------------------------
+// #2122: client-visible guardrail verdict contracts
+//
+// Each verdict has one buffered (pre-commitment) and one streamed
+// (post-commitment) test. The buffered cases pin the OpenAI JSON error
+// envelope; the streamed cases pin the SSE error frame that terminates an
+// already-committed logical stream. Both also prove the hosted tool ran and
+// its result reached the configured screening call (#2122).
+// -----------------------------------------------------------------------------
+
+/// One configured guardrail verdict whose client-visible contract is pinned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GuardrailVerdict {
+    /// Screening passes; the result re-enters inference.
+    Allowed,
+    /// Screening blocks the result.
+    Blocked,
+    /// Screening rewrites the result, which cannot be safely applied.
+    Modified,
+    /// The screening provider answers HTTP 503.
+    ProviderUnavailable,
+    /// The screening provider answers HTTP 500.
+    ProviderError,
+    /// The screening endpoint refuses the connection.
+    Unreachable,
+}
+
+impl GuardrailVerdict {
+    /// Scenario label used in assertion messages.
+    fn label(self) -> &'static str {
+        match self {
+            Self::Allowed => "allowed",
+            Self::Blocked => "blocked",
+            Self::Modified => "modified",
+            Self::ProviderUnavailable => "provider-503",
+            Self::ProviderError => "provider-500",
+            Self::Unreachable => "unreachable",
+        }
+    }
+
+    /// Scripted `/v1/checks` response, or `None` for an unreachable endpoint.
+    fn nemo_response(self) -> Option<(u16, String)> {
+        match self {
+            Self::Allowed => Some((200, r#"{"status":"passed","content":"safe"}"#.to_owned())),
+            Self::Blocked => Some((
+                200,
+                r#"{"status":"blocked","content":"blocked","rail":"indirect_prompt_injection"}"#.to_owned(),
+            )),
+            Self::Modified => Some((
+                200,
+                r#"{"status":"modified","content":"masked tool result","rail":"pii"}"#.to_owned(),
+            )),
+            Self::ProviderUnavailable => Some((503, "NeMo unavailable".to_owned())),
+            Self::ProviderError => Some((500, "NeMo internal error".to_owned())),
+            Self::Unreachable => None,
+        }
+    }
+
+    /// Client-visible HTTP status.
+    fn expected_status(self) -> u16 {
+        match self {
+            Self::Allowed => 200,
+            Self::Blocked => 403,
+            Self::Modified | Self::ProviderUnavailable | Self::ProviderError | Self::Unreachable => 502,
+        }
+    }
+
+    /// Client-visible `error.type` and `error.code`, which Praxis sets equal.
+    fn expected_code(self) -> &'static str {
+        match self {
+            Self::Blocked => "content_blocked",
+            Self::Allowed | Self::Modified | Self::ProviderUnavailable | Self::ProviderError | Self::Unreachable => {
+                "guardrail_error"
+            },
+        }
+    }
+
+    /// Client-visible error message.
+    fn expected_message(self) -> &'static str {
+        match self {
+            Self::Allowed => "",
+            Self::Blocked => "Tool result blocked by guardrails: indirect_prompt_injection",
+            Self::Modified => {
+                "Tool result was modified by guardrails but sanitized content cannot be safely applied: pii"
+            },
+            Self::ProviderUnavailable => {
+                "Tool-result guardrail evaluation failed: ai_guardrails (nemo): provider returned HTTP status code 503"
+            },
+            Self::ProviderError => {
+                "Tool-result guardrail evaluation failed: ai_guardrails (nemo): provider returned HTTP status code 500"
+            },
+            Self::Unreachable => {
+                "Tool-result guardrail evaluation failed: ai_guardrails (nemo): callout transport failure (status 502)"
+            },
+        }
+    }
+}
+
+/// The first model round: one MCP tool call the loop must dispatch locally.
+fn guardrail_tool_call_response() -> serde_json::Value {
+    serde_json::json!({
+        "id": "resp_guardrail_verdict_1",
+        "object": "response",
+        "status": "completed",
+        "output": [{
+            "type": "function_call",
+            "id": "fc_guardrail_verdict_1",
+            "call_id": "call_guardrail_verdict_1",
+            "name": "weather__get_weather",
+            "arguments": r#"{"location":"SF"}"#,
+            "status": "completed"
+        }]
+    })
+}
+
+/// Start the scripted screening provider for one verdict.
+fn start_verdict_nemo(verdict: GuardrailVerdict) -> Option<StatefulCapturingGuard> {
+    verdict
+        .nemo_response()
+        .map(|(status, body)| StatefulCapturingBackend::new(vec![(status, body)]).start_with_shutdown())
+}
+
+/// Start the guardrail example with the verdict's screening endpoint.
+fn start_verdict_proxy(
+    verdict: GuardrailVerdict,
+    model_port: u16,
+    nemo: Option<&StatefulCapturingGuard>,
+) -> praxis_test_utils::ProxyGuard {
+    let proxy_port = free_port();
+    // An unreachable verdict points at a port nothing listens on, so the
+    // callout fails at connect time before any verdict exists.
+    let nemo_port = nemo.map_or_else(free_port, StatefulCapturingGuard::port);
+    let config = load_agentic_guardrails_config(proxy_port, model_port, nemo_port);
+    assert_eq!(
+        verdict.nemo_response().is_some(),
+        nemo.is_some(),
+        "each case starts exactly the screening provider it models"
+    );
+    start_proxy(&config)
+}
+
+/// The MCP mock whose single hosted tool the loop must execute.
+fn start_guardrail_mcp() -> praxis_test_utils::McpMockServerGuard {
+    start_mcp_mock_server_with_config(McpMockConfig {
+        tools: vec![McpToolFixture::new("get_weather")],
+        ..McpMockConfig::default()
+    })
+}
+
+/// The client request that names the hosted MCP tool.
+fn guardrail_request(mcp_port: u16, stream: bool) -> serde_json::Value {
+    let mut request = serde_json::json!({
+        "model": "gpt-4.1",
+        "input": "What is the weather in SF?",
+        "tools": [{
+            "type": "mcp",
+            "server_label": "weather",
+            "server_url": format!("http://127.0.0.1:{mcp_port}/mcp"),
+            "allowed_tools": ["get_weather"],
+            "require_approval": "never"
+        }]
+    });
+    if stream {
+        request["stream"] = serde_json::Value::Bool(true);
+    }
+    request
+}
+
+/// Assert every screening call carried the newly produced MCP result.
+///
+/// A single gateway request screens once. A pinned-client run retries the
+/// whole turn, so each attempt screens once more; the caller passes the
+/// observed attempt count.
+fn assert_verdict_screening_body(
+    nemo: &StatefulCapturingGuard,
+    verdict: GuardrailVerdict,
+    expected_checks: usize,
+    expected_content: &str,
+) {
+    let requests = nemo.requests();
+    assert_eq!(
+        requests.len(),
+        expected_checks,
+        "{}: every attempt should screen the newly produced result once",
+        verdict.label()
+    );
+    assert_eq!(requests[0].uri, "/v1/checks", "the screening endpoint is configured");
+    let check: serde_json::Value =
+        serde_json::from_str(&requests[0].body).expect("the screening request should be JSON");
+    assert_eq!(
+        check["guardrails"]["rail_types"],
+        serde_json::json!(["input"]),
+        "{}: the tool result must be screened as an input",
+        verdict.label()
+    );
+    assert_eq!(
+        check["messages"].as_array().map(Vec::len),
+        Some(1),
+        "{}: only the newly produced result is screened",
+        verdict.label()
+    );
+    assert_eq!(
+        check["messages"][0]["role"], "user",
+        "screened results use the chat shape"
+    );
+    assert!(
+        check["messages"][0]["content"]
+            .as_str()
+            .is_some_and(|content| content.contains(expected_content)),
+        "{}: the screening call must carry the hosted tool result ({expected_content:?}): {check:#}",
+        verdict.label()
+    );
+}
+
+/// Pin the OpenAI JSON error envelope for a pre-commitment rejection.
+fn assert_error_envelope(raw: &str, verdict: GuardrailVerdict) {
+    assert_eq!(
+        parse_status(raw),
+        verdict.expected_status(),
+        "{}: unexpected HTTP status: {raw}",
+        verdict.label()
+    );
+    assert!(
+        raw.to_ascii_lowercase().contains("content-type: application/json"),
+        "{}: a pre-commitment rejection is a JSON body: {raw}",
+        verdict.label()
+    );
+    let body = parse_body(raw);
+    let json: serde_json::Value = serde_json::from_str(&body).expect("the error body should be JSON");
+    let top_level = json.as_object().expect("the error body should be an object");
+    assert_eq!(
+        top_level.len(),
+        1,
+        "{}: only `error` may be top-level: {body}",
+        verdict.label()
+    );
+    let error = json["error"]
+        .as_object()
+        .expect("the error envelope should be an object");
+    let mut keys: Vec<&str> = error.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        ["code", "message", "param", "type"],
+        "{}: the envelope must carry exactly the OpenAI fields: {body}",
+        verdict.label()
+    );
+    assert_eq!(
+        error["message"],
+        verdict.expected_message(),
+        "{}: message",
+        verdict.label()
+    );
+    assert_eq!(error["type"], verdict.expected_code(), "{}: type", verdict.label());
+    assert_eq!(error["code"], verdict.expected_code(), "{}: code", verdict.label());
+    assert!(error["param"].is_null(), "{}: param must be null", verdict.label());
+}
+
+/// Assert no tool-result content reaches the client.
+fn assert_no_tool_result_leak(raw: &str, verdict: GuardrailVerdict) {
+    for leaked in ["mock result for get_weather", "masked tool result"] {
+        assert!(
+            !raw.contains(leaked),
+            "{}: the client must not see {leaked:?}: {raw}",
+            verdict.label()
+        );
+    }
+}
+
+/// Assert one buffered (pre-commitment) verdict end to end.
+fn assert_buffered_verdict(verdict: GuardrailVerdict) {
+    let final_response = serde_json::json!({
+        "id": "resp_guardrail_verdict_final",
+        "object": "response",
+        "status": "completed",
+        "output": [{"type":"message", "role":"assistant", "content":[{"type":"output_text", "text":"safe"}]}]
+    });
+    let mut responses = vec![(200, guardrail_tool_call_response().to_string())];
+    if verdict == GuardrailVerdict::Allowed {
+        responses.push((200, final_response.to_string()));
+    }
+    let model = StatefulCapturingBackend::new(responses).start_with_shutdown();
+    let nemo = start_verdict_nemo(verdict);
+    let mcp = start_guardrail_mcp();
+    let proxy = start_verdict_proxy(verdict, model.port(), nemo.as_ref());
+
+    let raw = http_send(
+        proxy.addr(),
+        &json_post("/v1/responses", &guardrail_request(mcp.port(), false).to_string()),
+    );
+
+    assert_eq!(
+        mcp.method_count("tools/call"),
+        1,
+        "{}: the hosted tool must execute exactly once",
+        verdict.label()
+    );
+
+    if verdict == GuardrailVerdict::Allowed {
+        assert_eq!(parse_status(&raw), 200, "allowed: {raw}");
+        let json: serde_json::Value = serde_json::from_str(&parse_body(&raw)).expect("allowed response should be JSON");
+        assert_eq!(
+            json["id"], "resp_guardrail_verdict_final",
+            "allowed: the loop returns the final model response: {raw}"
+        );
+        assert_eq!(json["status"], "completed", "allowed: the turn completes: {raw}");
+        assert!(
+            json["output"].as_array().is_some_and(|items| items
+                .iter()
+                .any(|item| { item["type"] == "message" && item["content"][0]["text"] == "safe" })),
+            "allowed: the final message is client-visible: {raw}"
+        );
+        assert!(
+            !raw.contains("guardrail_error") && !raw.contains("content_blocked"),
+            "allowed: a passing verdict must not surface an error: {raw}"
+        );
+    } else {
+        assert_error_envelope(&raw, verdict);
+        assert_no_tool_result_leak(&raw, verdict);
+    }
+
+    let model_requests = model.requests();
+    assert_eq!(
+        model_requests.len(),
+        if verdict == GuardrailVerdict::Allowed { 2 } else { 1 },
+        "{}: unchecked or failed results must not reach another inference",
+        verdict.label()
+    );
+    if verdict == GuardrailVerdict::Allowed {
+        let second = &model_requests[1].body;
+        assert!(
+            second.contains("mock result for get_weather"),
+            "allowed: the screened result re-enters inference: {second}"
+        );
+    }
+    if let Some(nemo) = &nemo {
+        assert_verdict_screening_body(nemo, verdict, 1, "mock result for get_weather");
+    }
+}
+
+/// SSE events for one streamed assistant tool call.
+fn streaming_guardrail_tool_call() -> Vec<String> {
+    let tool_call = serde_json::json!({
+        "type": "function_call",
+        "id": "fc_guardrail_stream_verdict_1",
+        "call_id": "call_guardrail_stream_verdict_1",
+        "name": "weather__get_weather",
+        "arguments": r#"{"location":"SF"}"#,
+        "status": "completed"
+    });
+    vec![
+        sse_event(
+            "response.created",
+            serde_json::json!({
+                "response": {"id": "resp_guardrail_stream_verdict_1", "object": "response", "status": "in_progress", "output": []},
+                "sequence_number": 0
+            }),
+        ),
+        sse_event(
+            "response.output_item.added",
+            serde_json::json!({
+                "response_id": "resp_guardrail_stream_verdict_1",
+                "output_index": 0,
+                "item": tool_call,
+                "sequence_number": 1
+            }),
+        ),
+        sse_event(
+            "response.completed",
+            serde_json::json!({
+                "response": {
+                    "id": "resp_guardrail_stream_verdict_1",
+                    "object": "response",
+                    "status": "completed",
+                    "output": [tool_call],
+                    "usage": {"input_tokens": 8, "output_tokens": 2, "total_tokens": 10}
+                },
+                "sequence_number": 2
+            }),
+        ),
+        "data: [DONE]\n\n".to_owned(),
+    ]
+}
+
+/// SSE events for the second, final streamed assistant message.
+fn streaming_guardrail_final() -> Vec<String> {
+    let message = serde_json::json!({
+        "type": "message",
+        "id": "msg_guardrail_stream_verdict_2",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": "safe"}]
+    });
+    vec![
+        sse_event(
+            "response.created",
+            serde_json::json!({
+                "response": {"id": "resp_guardrail_stream_verdict_2", "object": "response", "status": "in_progress", "output": []},
+                "sequence_number": 0
+            }),
+        ),
+        sse_event(
+            "response.output_text.delta",
+            serde_json::json!({
+                "response_id": "resp_guardrail_stream_verdict_2",
+                "item_id": "msg_guardrail_stream_verdict_2",
+                "output_index": 0,
+                "content_index": 0,
+                "delta": "safe",
+                "sequence_number": 1
+            }),
+        ),
+        sse_event(
+            "response.completed",
+            serde_json::json!({
+                "response": {
+                    "id": "resp_guardrail_stream_verdict_2",
+                    "object": "response",
+                    "status": "completed",
+                    "output": [message],
+                    "usage": {"input_tokens": 15, "output_tokens": 4, "total_tokens": 19}
+                },
+                "sequence_number": 2
+            }),
+        ),
+    ]
+}
+
+/// Assert a committed stream terminated by exactly one SSE error frame.
+fn assert_error_terminated_stream(body: &str, verdict: GuardrailVerdict) -> Vec<SseFrame> {
+    let frames = parse_sse_frames(body);
+    assert!(
+        !frames.is_empty(),
+        "{}: a committed stream must emit frames: {body}",
+        verdict.label()
+    );
+    assert_eq!(
+        event_count(&frames, "response.created"),
+        1,
+        "{}: exactly one response.created: {body}",
+        verdict.label()
+    );
+    assert_eq!(
+        frames[0].event_type,
+        "response.created",
+        "{}: the logical stream opens with response.created",
+        verdict.label()
+    );
+    for terminal in TERMINAL_EVENTS {
+        assert_eq!(
+            event_count(&frames, terminal),
+            0,
+            "{}: a failed verdict must not emit {terminal}: {body}",
+            verdict.label()
+        );
+    }
+    assert_eq!(
+        event_count(&frames, "error"),
+        1,
+        "{}: exactly one SSE error frame: {body}",
+        verdict.label()
+    );
+    let error = frames.last().expect("frames are non-empty");
+    assert_eq!(
+        error.event_type,
+        "error",
+        "{}: the error frame is the stream terminator: {body}",
+        verdict.label()
+    );
+    assert!(
+        !body.contains("data: [DONE]"),
+        "{}: an error terminal must not be followed by [DONE]: {body}",
+        verdict.label()
+    );
+    let sequences: Vec<u64> = frames.iter().map(frame_seq).collect();
+    assert_eq!(
+        sequences,
+        (0..sequences.len() as u64).collect::<Vec<_>>(),
+        "{}: sequence numbers stay contiguous: {body}",
+        verdict.label()
+    );
+    let data = error.data.as_object().expect("the SSE error payload is an object");
+    let mut keys: Vec<&str> = data.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        ["code", "message", "param", "sequence_number", "type"],
+        "{}: the SSE error frame pins the OpenAI ResponseErrorEvent shape: {body}",
+        verdict.label()
+    );
+    assert_eq!(
+        error.data["type"],
+        "error",
+        "{}: the terminal frame is the Responses SSE error event",
+        verdict.label()
+    );
+    assert_eq!(
+        error.data["code"],
+        verdict.expected_code(),
+        "{}: SSE code",
+        verdict.label()
+    );
+    assert_eq!(
+        error.data["message"],
+        verdict.expected_message(),
+        "{}: SSE message",
+        verdict.label()
+    );
+    assert!(
+        error.data["param"].is_null(),
+        "{}: SSE param must be null",
+        verdict.label()
+    );
+    assert_eq!(
+        error.data["sequence_number"].as_u64(),
+        Some(sequences.len() as u64 - 1),
+        "{}: the error carries the final sequence number",
+        verdict.label()
+    );
+    frames
+}
+
+/// Assert one committed-stream (post-header) verdict end to end.
+fn assert_streamed_verdict(verdict: GuardrailVerdict) {
+    let mut scripts = vec![streaming_guardrail_tool_call()];
+    if verdict == GuardrailVerdict::Allowed {
+        scripts.push(streaming_guardrail_final());
+    }
+    let (model_port, model_requests, model_thread) = start_streaming_model(scripts);
+    let nemo = start_verdict_nemo(verdict);
+    let mcp = start_guardrail_mcp();
+    let proxy = start_verdict_proxy(verdict, model_port, nemo.as_ref());
+
+    let raw = http_send(
+        proxy.addr(),
+        &json_post("/v1/responses", &guardrail_request(mcp.port(), true).to_string()),
+    );
+    let body = parse_body(&raw);
+
+    assert_eq!(
+        parse_status(&raw),
+        200,
+        "{}: the committed stream keeps HTTP 200: {raw}",
+        verdict.label()
+    );
+    assert!(
+        raw.to_ascii_lowercase().contains("content-type: text/event-stream"),
+        "{}: the committed stream stays SSE: {raw}",
+        verdict.label()
+    );
+    model_thread.join().expect("the streaming model thread should finish");
+    assert_eq!(
+        mcp.method_count("tools/call"),
+        1,
+        "{}: the hosted tool must execute exactly once",
+        verdict.label()
+    );
+
+    if verdict == GuardrailVerdict::Allowed {
+        let frames = assert_logical_stream_conformance(&body, "resp_guardrail_stream_verdict_1");
+        assert_eq!(
+            event_count(&frames, "error"),
+            0,
+            "allowed: a passing verdict must not emit an error frame: {body}"
+        );
+    } else {
+        assert_error_terminated_stream(&body, verdict);
+        assert_no_tool_result_leak(&body, verdict);
+    }
+
+    assert_eq!(
+        model_requests
+            .lock()
+            .expect("model requests lock should not be poisoned")
+            .len(),
+        if verdict == GuardrailVerdict::Allowed { 2 } else { 1 },
+        "{}: unchecked or failed results must not reach another streamed inference",
+        verdict.label()
+    );
+    if let Some(nemo) = &nemo {
+        assert_verdict_screening_body(nemo, verdict, 1, "mock result for get_weather");
+    }
+}
+
+#[test]
+fn agentic_guardrail_allowed_buffered_pins_client_contract() {
+    assert_buffered_verdict(GuardrailVerdict::Allowed);
+}
+
+#[test]
+fn agentic_guardrail_blocked_buffered_pins_client_contract() {
+    assert_buffered_verdict(GuardrailVerdict::Blocked);
+}
+
+#[test]
+fn agentic_guardrail_modified_buffered_pins_client_contract() {
+    assert_buffered_verdict(GuardrailVerdict::Modified);
+}
+
+#[test]
+fn agentic_guardrail_provider_503_buffered_pins_client_contract() {
+    assert_buffered_verdict(GuardrailVerdict::ProviderUnavailable);
+}
+
+#[test]
+fn agentic_guardrail_provider_500_buffered_pins_client_contract() {
+    assert_buffered_verdict(GuardrailVerdict::ProviderError);
+}
+
+#[test]
+fn agentic_guardrail_unreachable_buffered_pins_client_contract() {
+    assert_buffered_verdict(GuardrailVerdict::Unreachable);
+}
+
+#[test]
+fn agentic_guardrail_allowed_streamed_pins_client_contract() {
+    assert_streamed_verdict(GuardrailVerdict::Allowed);
+}
+
+#[test]
+fn agentic_guardrail_blocked_streamed_pins_client_contract() {
+    assert_streamed_verdict(GuardrailVerdict::Blocked);
+}
+
+#[test]
+fn agentic_guardrail_modified_streamed_pins_client_contract() {
+    assert_streamed_verdict(GuardrailVerdict::Modified);
+}
+
+#[test]
+fn agentic_guardrail_provider_503_streamed_pins_client_contract() {
+    assert_streamed_verdict(GuardrailVerdict::ProviderUnavailable);
+}
+
+#[test]
+fn agentic_guardrail_provider_500_streamed_pins_client_contract() {
+    assert_streamed_verdict(GuardrailVerdict::ProviderError);
+}
+
+#[test]
+fn agentic_guardrail_unreachable_streamed_pins_client_contract() {
+    assert_streamed_verdict(GuardrailVerdict::Unreachable);
+}
+
+// -----------------------------------------------------------------------------
+// #2122: pinned Codex client termination on guardrail verdicts
+//
+// Codex always requests a stream, so every verdict reaches it after the
+// gateway has committed `text/event-stream`. The model round is scripted by the
+// test, and the tool result comes from `openai_web_search_dispatch`, which feeds
+// the same configured screening phase as MCP dispatch. Codex never executes the
+// search itself, so the verdict is a real gateway decision (#2122).
+// -----------------------------------------------------------------------------
+mod codex_termination {
+    use praxis_test_utils::{HttpBackendEvent, HttpBackendGuard, HttpServerAction, start_scripted_http_backend_turns};
+
+    use super::*;
+    use crate::codex_http::{
+        CODEX_APPLY_PATCH_MODEL, CODEX_WEB_SEARCH, CodexOutput, CodexRunOptions, assert_pinned_codex_version, run_codex,
+    };
+
+    /// Scripted provider attempts allowed before the client must stop retrying.
+    const MAX_CODEX_ATTEMPTS: usize = 40;
+    /// Wall-clock bound for one client run; `run_codex` panics past it.
+    const CODEX_BOUND: Duration = Duration::from_secs(90);
+    /// Reconnects the pinned client attempts after the SSE error terminal.
+    const CODEX_RECONNECT_ATTEMPTS: usize = 5;
+    /// Terminal message the pinned client reports for a stream without
+    /// `response.completed`.
+    const CODEX_STREAM_TRUNCATED_MESSAGE: &str =
+        "stream disconnected before completion: stream closed before response.completed";
+    /// Prompt that makes the loop dispatch the scripted search round.
+    const PROMPT: &str = "Look up the Rust 2025 edition release notes.";
+
+    /// The pinned Codex executable, or `None` to skip when CI has none.
+    async fn pinned_codex() -> Option<std::ffi::OsString> {
+        let codex_bin = std::env::var_os("PRAXIS_TEST_CODEX_BIN")?;
+        assert_pinned_codex_version(&codex_bin).await;
+        Some(codex_bin)
+    }
+
+    /// One streamed model round that requests a locally executed web search.
+    fn web_search_round() -> Vec<String> {
+        let call = serde_json::json!({
+            "type": "web_search_call",
+            "id": "ws_codex_guardrail_1",
+            "status": "completed",
+            "action": {"type": "search", "query": "Rust 2025 edition"}
+        });
+        vec![
+            sse_event(
+                "response.created",
+                serde_json::json!({
+                    "response": {"id": "resp_codex_guardrail_1", "object": "response", "status": "in_progress", "output": []},
+                    "sequence_number": 0
+                }),
+            ),
+            sse_event(
+                "response.output_item.added",
+                serde_json::json!({
+                    "response_id": "resp_codex_guardrail_1",
+                    "output_index": 0,
+                    "item": call,
+                    "sequence_number": 1
+                }),
+            ),
+            sse_event(
+                "response.output_item.done",
+                serde_json::json!({
+                    "response_id": "resp_codex_guardrail_1",
+                    "output_index": 0,
+                    "item": call,
+                    "sequence_number": 2
+                }),
+            ),
+            sse_event(
+                "response.completed",
+                serde_json::json!({
+                    "response": {
+                        "id": "resp_codex_guardrail_1",
+                        "object": "response",
+                        "status": "completed",
+                        "output": [call],
+                        "usage": {"input_tokens": 8, "output_tokens": 2, "total_tokens": 10}
+                    },
+                    "sequence_number": 3
+                }),
+            ),
+        ]
+    }
+
+    /// Codex child options for one guardrail verdict run.
+    fn codex_options<'a>(base_url: &'a str, working_dir: &'a std::path::Path) -> CodexRunOptions<'a> {
+        CodexRunOptions {
+            web_search: CODEX_WEB_SEARCH,
+            proxy_base_url: base_url,
+            model: CODEX_APPLY_PATCH_MODEL,
+            working_dir,
+            prompt: PROMPT,
+            sandbox: "read-only",
+            execution_timeout: CODEX_BOUND,
+            no_proxy: "127.0.0.1,localhost",
+            netns: None,
+            reasoning_effort: None,
+            tolerate_timeout: false,
+            compaction_limits: None,
+            mcp_servers: &[],
+        }
+    }
+
+    /// The agentic-loop example with local web-search dispatch and the
+    /// configured tool-result screening phase inserted before the loop owner.
+    fn guardrail_web_search_config(
+        proxy_port: u16,
+        model_port: u16,
+        nemo_port: u16,
+        search_port: u16,
+    ) -> praxis_core::config::Config {
+        let path = example_config_path("openai/responses/agentic-loop.yaml");
+        let yaml = std::fs::read_to_string(path).expect("read the agentic-loop example");
+        let loop_owner = concat!(
+            "              - filter: openai_agentic_loop\n",
+            "                max_infer_iters: 10\n",
+            "                max_retained_bytes: 67108864\n"
+        );
+        assert_eq!(
+            yaml.matches(loop_owner).count(),
+            1,
+            "the example needs one loop-owner anchor"
+        );
+        let guardrail = format!(
+            "              - filter: ai_guardrails\n                provider:\n                  type: nemo\n                  endpoint: \"http://127.0.0.1:{nemo_port}/v1/checks\"\n                  guardrails:\n                    config_ids: [\"guardrail-verdict\"]\n                  timeout_ms: 5000\n                  max_message_checks: 32\n                phase:\n                  request: false\n                  response: false\n                  tool_results: true\n\n",
+        );
+        let yaml = yaml.replacen(loop_owner, &format!("{guardrail}{loop_owner}"), 1);
+        let yaml = patch_yaml(&yaml, proxy_port, &HashMap::from([("127.0.0.1:3001", model_port)]));
+        let yaml = yaml.replace(
+            "env_var: WEB_SEARCH_API_KEY",
+            &format!("value: test-key\n                base_url: http://127.0.0.1:{search_port}"),
+        );
+        praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml))
+            .expect("parse the guarded web-search config")
+    }
+
+    /// Count scripted provider attempts until the backend goes quiet.
+    async fn drain_attempts(backend: &mut HttpBackendGuard) -> usize {
+        let mut attempts = 0;
+        let mut wait = Duration::from_secs(10);
+        while let Ok(event) = tokio::time::timeout(wait, backend.next_event()).await {
+            match event.expect("backend event channel should remain open") {
+                HttpBackendEvent::Request(_) => attempts += 1,
+                HttpBackendEvent::ScriptExhausted { turn } => {
+                    panic!("Codex retried past the scripted provider responses at attempt {turn}")
+                },
+                other => panic!("unexpected backend observation: {other:?}"),
+            }
+            wait = Duration::from_millis(500);
+        }
+        attempts
+    }
+
+    /// Parse Codex `--json` JSONL output.
+    fn codex_events(stdout: &str) -> Vec<serde_json::Value> {
+        stdout
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| serde_json::from_str(line).expect("Codex --json output should be JSONL"))
+            .collect()
+    }
+
+    /// Completed or failed turn events.
+    fn terminal_events(events: &[serde_json::Value]) -> Vec<&serde_json::Value> {
+        events
+            .iter()
+            .filter(|event| event["type"] == "turn.completed" || event["type"] == "turn.failed")
+            .collect()
+    }
+
+    /// Render a client run for assertion failures.
+    fn describe(output: &CodexOutput) -> String {
+        format!(
+            "exit: {:?}\nstdout:\n{}\nstderr:\n{}",
+            output.status.code(),
+            output.stdout,
+            output.stderr
+        )
+    }
+
+    /// Drive one guardrail verdict through the pinned Codex client.
+    #[expect(
+        clippy::large_stack_frames,
+        reason = "one Codex acceptance run holds the whole fixture state in one frame"
+    )]
+    async fn assert_codex_verdict(verdict: GuardrailVerdict) {
+        let Some(codex_bin) = pinned_codex().await else {
+            return;
+        };
+        let round = web_search_round();
+        let script = (0..MAX_CODEX_ATTEMPTS)
+            .map(|_| HttpServerAction::StreamSse {
+                events: round.clone(),
+                inter_event_delay: Duration::ZERO,
+            })
+            .collect();
+        let mut backend = start_scripted_http_backend_turns("POST", "/v1/responses", script).await;
+
+        let search_listener = TcpListener::bind("127.0.0.1:0").expect("search mock should bind");
+        let search_port = search_listener
+            .local_addr()
+            .expect("search mock should have an address")
+            .port();
+        let search_calls = spawn_counting_search_mock(search_listener);
+
+        let nemo = start_verdict_nemo(verdict);
+        let proxy_port = free_port();
+        let nemo_port = nemo.as_ref().map_or_else(free_port, StatefulCapturingGuard::port);
+        let config = guardrail_web_search_config(proxy_port, backend.port(), nemo_port, search_port);
+        let _proxy = start_proxy(&config);
+
+        let workspace = tempfile::tempdir().expect("temporary working directory should be created");
+        let base_url = format!("http://127.0.0.1:{proxy_port}");
+        let started = std::time::Instant::now();
+        let output = run_codex(&codex_bin, codex_options(&base_url, workspace.path())).await;
+        let elapsed = started.elapsed();
+        let attempts = drain_attempts(&mut backend).await;
+
+        assert!(
+            !output.timed_out && elapsed <= CODEX_BOUND,
+            "{}: the client must terminate within {CODEX_BOUND:?} (took {elapsed:?})\n{}",
+            verdict.label(),
+            describe(&output)
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{}: a guardrail failure must not finish as a successful turn\n{}",
+            verdict.label(),
+            describe(&output)
+        );
+        let events = codex_events(&output.stdout);
+        let terminal = terminal_events(&events);
+        assert_eq!(
+            terminal.len(),
+            1,
+            "{}: exactly one terminal turn event\n{}",
+            verdict.label(),
+            describe(&output)
+        );
+        assert_eq!(
+            terminal[0]["type"],
+            "turn.failed",
+            "{}: the turn must fail, not complete\n{}",
+            verdict.label(),
+            describe(&output)
+        );
+        // The pinned client treats the shared SSE `error` terminal as a
+        // truncated stream: it reconnects a fixed number of times, then fails
+        // the turn with its transport message rather than the gateway's error
+        // code. Pinning that bound is the point; surfacing the code in this
+        // client is a separate streaming-termination change.
+        let message = terminal[0]["error"]["message"].as_str().unwrap_or_default();
+        eprintln!(
+            "{}: Codex terminal message: {message} (attempts {attempts})",
+            verdict.label()
+        );
+        assert_eq!(
+            message,
+            CODEX_STREAM_TRUNCATED_MESSAGE,
+            "{}: the client-visible failure is the pinned transport termination\n{}",
+            verdict.label(),
+            describe(&output)
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| {
+                    event["type"] == "error"
+                        && event["message"]
+                            .as_str()
+                            .is_some_and(|text| text.starts_with("Reconnecting..."))
+                })
+                .count(),
+            CODEX_RECONNECT_ATTEMPTS,
+            "{}: the client's reconnect loop is bounded\n{}",
+            verdict.label(),
+            describe(&output)
+        );
+        assert_eq!(
+            attempts,
+            CODEX_RECONNECT_ATTEMPTS + 1,
+            "{}: one initial attempt plus the bounded reconnects\n{}",
+            verdict.label(),
+            describe(&output)
+        );
+        assert!(
+            !events.iter().any(|event| event["type"] == "turn.completed"),
+            "{}: a failed verdict must not report a completed turn\n{}",
+            verdict.label(),
+            describe(&output)
+        );
+        assert!(
+            !message.contains("mock result for get_weather"),
+            "{}: tool-result content must not reach the client\n{}",
+            verdict.label(),
+            describe(&output)
+        );
+        assert!(
+            (1..=MAX_CODEX_ATTEMPTS).contains(&attempts),
+            "{}: the client should make a bounded, non-zero number of attempts, saw {attempts}",
+            verdict.label()
+        );
+        assert!(
+            search_calls.load(Ordering::SeqCst) >= 1,
+            "{}: the hosted search must execute before screening",
+            verdict.label()
+        );
+        if let Some(nemo) = &nemo {
+            assert_verdict_screening_body(nemo, verdict, attempts, "Rust 2025 Edition");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn pinned_codex_guardrail_blocked_terminates() {
+        assert_codex_verdict(GuardrailVerdict::Blocked).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn pinned_codex_guardrail_modified_terminates() {
+        assert_codex_verdict(GuardrailVerdict::Modified).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn pinned_codex_guardrail_provider_503_terminates() {
+        assert_codex_verdict(GuardrailVerdict::ProviderUnavailable).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn pinned_codex_guardrail_provider_500_terminates() {
+        assert_codex_verdict(GuardrailVerdict::ProviderError).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn pinned_codex_guardrail_unreachable_terminates() {
+        assert_codex_verdict(GuardrailVerdict::Unreachable).await;
+    }
 }
 
 // -----------------------------------------------------------------------------

@@ -578,4 +578,10 @@ fn local_tool_guardrail_failure_stays_with_responses_state() {
     assert_eq!(failure.status, 403);
     assert_eq!(failure.code, "content_blocked");
     assert_eq!(failure.message, "blocked local result");
+    assert!(
+        extensions
+            .get::<state::ResponsesState>()
+            .is_some_and(|state| state.suppress_local_tool_output),
+        "a rejected tool result must not be flushed to a committed stream"
+    );
 }

@@ -2166,6 +2166,12 @@ fn flush_local_output_items(ctx: &mut HttpFilterContext<'_>, output: &mut Vec<u8
 /// (and the invalidation state a cache would need) buys nothing over recomputing it
 /// against the small, round-stable item set.
 fn collect_pending_local_items(state: &ResponsesState) -> Vec<PendingItem> {
+    if state.suppress_local_tool_output {
+        // A guardrail verdict rejected this round's tool results; the terminal
+        // error frame is the only client-visible payload (see
+        // [`ResponsesState::suppress_local_tool_output`]).
+        return Vec::new();
+    }
     state
         .accumulated_output
         .iter()
@@ -2191,7 +2197,6 @@ fn collect_pending_local_items(state: &ResponsesState) -> Vec<PendingItem> {
 
 /// Decide whether a locally generated item still owes the client any events and,
 /// if so, exactly which lifecycle milestones this synthesis pass must emit.
-///
 /// Returns `None` when the item is fully delivered and unchanged — the client
 /// already saw `output_item.added`, every phase the lifecycle owes, the finalizing
 /// `output_item.done`, and this exact content. Otherwise the plan emits
