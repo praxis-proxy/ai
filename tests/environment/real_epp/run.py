@@ -16,6 +16,8 @@ import tempfile
 import time
 import uuid
 
+from request_log import WORKER_ERROR, WORKER_INGRESS
+
 FIXTURE = Path(__file__).resolve().parent
 REPO = FIXTURE.parents[2]
 KIND_NODE_IMAGE = (
@@ -38,7 +40,10 @@ RUNNING = "llm_d_epp_request_running"
 QUEUED = "llm_d_epp_flow_control_queue_size"
 SUCCESS = "vllm:request_success_total"
 CACHE_HITS = "vllm:prefix_cache_hits_total"
-WORKER_INGRESS = "real-epp chat request "
+ENGINE_STOPPING = "[shutdown] API server: stopping engine client "
+# vLLM v0.34.0 serializes EngineDeadError with this client message even
+# when error stack logging is disabled.
+ENGINE_DEAD_MESSAGE = "The server had an error while processing your request."
 
 # The example allows 10 seconds for the picker lifecycle. Allow a further
 # 5 seconds for failure delivery and scheduling overhead on the test host.
@@ -72,8 +77,9 @@ def run(*args, timeout=30, capture=False, input_text=None, deadline=None):
     ).stdout
 
 
-def wait_for(description, check, timeout=60):
-    deadline = time.monotonic() + timeout
+def wait_for(description, check, timeout=60, *, deadline=None):
+    expires = time.monotonic() + timeout
+    deadline = expires if deadline is None else min(deadline, expires)
     try:
         while True:
             # Check the budget before starting another poll.
@@ -98,6 +104,15 @@ def restore_after(restore, *args):
         raise
     else:
         restore(*args)
+
+
+def stop_process(process):
+    process.terminate()
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
 
 
 def metric_samples(metrics, name):
@@ -136,6 +151,7 @@ class Response:
     drop_reason: str | None
     response_id: str | None
     has_completion: bool
+    engine_dead: bool = False
 
 
 def is_chat_completion(payload):
@@ -157,6 +173,20 @@ def is_chat_completion(payload):
         ):
             return False
     return True
+
+
+def is_engine_dead_error(payload):
+    try:
+        body = json.loads(payload)
+    except ValueError:
+        return False
+    error = body.get("error") if isinstance(body, dict) else None
+    return error == {
+        "type": "InternalServerError",
+        "code": 500,
+        "message": ENGINE_DEAD_MESSAGE,
+        "param": None,
+    }
 
 
 def chat(
@@ -211,6 +241,7 @@ def chat(
         drop_reason or None,
         response_id or None,
         status == 200 and is_chat_completion(payload),
+        engine_dead=status == 500 and is_engine_dead_error(payload),
     )
     print(f"{case}: {result}", flush=True)
     require(
@@ -268,8 +299,14 @@ class Cluster:
         )
         print(f"{name} rollout ready in {time.monotonic() - start:.1f}s", flush=True)
 
-    def scale(self, deployment, replicas):
-        run(*self.kube, "scale", f"deployment/{deployment}", f"--replicas={replicas}")
+    def scale(self, deployment, replicas, *, deadline=None):
+        run(
+            *self.kube,
+            "scale",
+            f"deployment/{deployment}",
+            f"--replicas={replicas}",
+            deadline=deadline,
+        )
 
     def config_map(self, name, key, value):
         data = {
@@ -305,6 +342,68 @@ class Cluster:
             if line.startswith(WORKER_INGRESS):
                 requests.append(json.loads(line.removeprefix(WORKER_INGRESS)))
         return requests
+
+    @contextlib.contextmanager
+    def follow_worker_logs(self, *, deadline):
+        with contextlib.ExitStack() as cleanup:
+            captures = {}
+            followers = {}
+            for pod in self.pods("worker", deadline=deadline):
+                name = pod["metadata"]["name"]
+                log = cleanup.enter_context(tempfile.TemporaryFile())
+                # Drop kubectl's per-request timeout for the streaming call.
+                follower = subprocess.Popen(
+                    (
+                        *self.kube[:-1],
+                        "logs",
+                        f"pod/{name}",
+                        "-c",
+                        "worker",
+                        "--follow",
+                        "--tail=1",
+                    ),
+                    stdout=log,
+                )
+                cleanup.enter_context(restore_after(stop_process, follower))
+                captures[name] = log
+                followers[name] = follower
+
+            def attached(_deadline):
+                for name, follower in followers.items():
+                    require(
+                        follower.poll() is None,
+                        f"kubectl logs exited before scale-down for {name}: {follower.returncode}",
+                    )
+                # The backlog line confirms each follower has attached.
+                return all(os.fstat(log.fileno()).st_size for log in captures.values())
+
+            try:
+                wait_for("worker log followers to attach", attached, deadline=deadline)
+                yield captures
+            except BaseException:
+                limit = 16 * 1024
+                for name, log in captures.items():
+                    exit_code = followers[name].poll()
+                    if exit_code is not None:
+                        print(
+                            f"Worker log follower for {name} exited with status {exit_code}",
+                            flush=True,
+                        )
+                    try:
+                        size = os.fstat(log.fileno()).st_size
+                        tail = os.pread(log.fileno(), limit, max(0, size - limit))
+                        if tail:
+                            print(
+                                f"Captured worker log tail for {name}:\n"
+                                f"{tail.decode(errors='replace').rstrip()}",
+                                flush=True,
+                            )
+                    except OSError as error:
+                        print(
+                            f"Could not read captured logs for {name}: {error}",
+                            flush=True,
+                        )
+                raise
 
     def picker_metrics(self, *, deadline=None):
         pods = self.ready_pods("picker", deadline=deadline)
@@ -369,12 +468,7 @@ class Cluster:
                     ) from error
                 yield port
             finally:
-                process.terminate()
-                try:
-                    process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait()
+                stop_process(process)
 
     @contextlib.contextmanager
     def gateway_port(self):
@@ -524,22 +618,71 @@ def check_affinity(cluster, port):
             )
 
 
+def worker_returned_shutdown_error(logs, request_id):
+    error = WORKER_ERROR + json.dumps(request_id)
+    shutting_down = False
+    for line in logs.splitlines():
+        if line == error:
+            return shutting_down
+        if ENGINE_STOPPING in line:
+            shutting_down = True
+    return False
+
+
+def confirm_shutdown_response(cluster, captures, response, *, deadline):
+    def terminating_worker(check_deadline):
+        for name, log in captures.items():
+            output = os.pread(log.fileno(), os.fstat(log.fileno()).st_size, 0)
+            if not worker_returned_shutdown_error(
+                output.decode(errors="replace"), response.request_id
+            ):
+                continue
+            live_workers = {
+                pod["metadata"]["name"]
+                for pod in cluster.pods("worker", deadline=check_deadline)
+                if not pod["metadata"].get("deletionTimestamp")
+            }
+            # The follower can retain the evidence even after the pod disappears.
+            if name not in live_workers:
+                return name
+        return None
+
+    description = f"terminating worker evidence for {response}"
+    try:
+        return wait_for(
+            description, terminating_worker, timeout=FAILURE_TIMEOUT, deadline=deadline
+        )
+    except (OSError, subprocess.CalledProcessError) as error:
+        raise RuntimeError(f"could not collect {description}: {error}") from error
+
+
 def check_empty_pool(cluster, port):
     def probe_until_empty(deadline):
         if not cluster.pods("worker", deadline=deadline) and cluster.picker_observes(
             READY, 0, deadline=deadline
         ):
             return True
-        # EPP can still advertise a worker whose listener has stopped.
+        # EPP can still advertise a worker while it is shutting down.
         response = chat(
             port,
             "scale down",
             "Say yes.",
             timeout=remaining_time(deadline, FAILURE_TIMEOUT),
         )
+        if response.engine_dead and response.response_id == response.request_id:
+            pod = confirm_shutdown_response(
+                cluster, captures, response, deadline=deadline
+            )
+            print(
+                f"scale down: {pod} returned HTTP 500 during engine shutdown "
+                f"for {response.request_id}",
+                flush=True,
+            )
+            return False
         require(
             response.has_completion or response.status in (502, 503),
-            f"expected a bounded completion or HTTP 502/503 during scale-down, got {response}",
+            "expected a bounded completion, HTTP 502/503, or an HTTP 500 confirmed "
+            f"by terminating worker logs during scale-down, got {response}",
         )
         return False
 
@@ -547,15 +690,21 @@ def check_empty_pool(cluster, port):
         restore_after(cluster.scale, "worker", 2),
         cluster.collect_diagnostics_on_failure(),
     ):
-        cluster.scale("worker", 0)
-        wait_for(
-            "Kubernetes and EPP to report an empty pool", probe_until_empty, timeout=90
-        )
-        response = chat(port, "empty pool", "Say yes.", timeout=FAILURE_TIMEOUT)
-        require(
-            response.status == 503 and response.drop_reason == "rejected-no-endpoints",
-            f"expected EPP to reject the empty pool with HTTP 503, got {response}",
-        )
+        deadline = time.monotonic() + 90
+        with cluster.follow_worker_logs(deadline=deadline) as captures:
+            cluster.scale("worker", 0, deadline=deadline)
+            wait_for(
+                "Kubernetes and EPP to report an empty pool",
+                probe_until_empty,
+                timeout=90,
+                deadline=deadline,
+            )
+            response = chat(port, "empty pool", "Say yes.", timeout=FAILURE_TIMEOUT)
+            require(
+                response.status == 503
+                and response.drop_reason == "rejected-no-endpoints",
+                f"expected EPP to reject the empty pool with HTTP 503, got {response}",
+            )
     cluster.rollout("worker", timeout=660)
     cluster.wait_for_workers(2)
     checked_pick(cluster, port, "empty pool recovery", "Say yes.")
