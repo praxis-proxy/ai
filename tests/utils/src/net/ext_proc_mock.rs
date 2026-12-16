@@ -217,7 +217,39 @@ pub fn start_mock_routing_processor(destination: &str) -> MockProcessorGuard {
 #[must_use]
 pub fn start_mock_routing_processor_with_reply_header(destination: &str, header: (&str, &str)) -> MockProcessorGuard {
     start_mock_processor(
-        build_routing_response(Some(destination), Some(header)),
+        build_routing_response(
+            Some(destination),
+            Some(reply_header(
+                header.0,
+                header.1,
+                HeaderAppendAction::AppendIfExistsOrAdd,
+            )),
+        ),
+        build_body_response(None),
+    )
+}
+
+/// Start a routing mock whose reply replaces one request header.
+///
+/// This models an EPP publishing one authoritative routing input, rather than
+/// adding another client-controlled value for the same header.
+///
+/// # Panics
+/// Panics if the mock cannot start its listener or runtime.
+#[must_use]
+pub fn start_mock_routing_processor_with_overwrite_reply_header(
+    destination: &str,
+    header: (&str, &str),
+) -> MockProcessorGuard {
+    start_mock_processor(
+        build_routing_response(
+            Some(destination),
+            Some(reply_header(
+                header.0,
+                header.1,
+                HeaderAppendAction::OverwriteIfExistsOrAdd,
+            )),
+        ),
         build_body_response(None),
     )
 }
@@ -284,7 +316,7 @@ fn start_mock_processor(routing_response: ProcessingResponse, body_response: Pro
 }
 
 /// Build an EPP reply with the configured request-header mutations.
-fn build_routing_response(destination: Option<&str>, appended_header: Option<(&str, &str)>) -> ProcessingResponse {
+fn build_routing_response(destination: Option<&str>, response_header: Option<HeaderValueOption>) -> ProcessingResponse {
     let metadata = destination.map(endpoint_metadata);
     let destination = destination.map(|value| {
         reply_header(
@@ -293,14 +325,11 @@ fn build_routing_response(destination: Option<&str>, appended_header: Option<(&s
             HeaderAppendAction::OverwriteIfExistsOrAdd,
         )
     });
-    let appended_header =
-        appended_header.map(|(key, value)| reply_header(key, value, HeaderAppendAction::AppendIfExistsOrAdd));
-
     ProcessingResponse {
         response: Some(processing_response::Response::RequestHeaders(HeadersResponse {
             response: Some(CommonResponse {
                 header_mutation: Some(HeaderMutation {
-                    set_headers: destination.into_iter().chain(appended_header).collect(),
+                    set_headers: destination.into_iter().chain(response_header).collect(),
                     ..Default::default()
                 }),
                 ..Default::default()

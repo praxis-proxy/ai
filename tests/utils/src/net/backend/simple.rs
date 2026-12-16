@@ -485,7 +485,7 @@ impl StatefulCapturingBackend {
     }
 }
 
-/// Start a backend whose response is selected from the captured request body.
+/// Start a backend whose response is selected from the captured request.
 ///
 /// The returned guard captures every request, while the handler makes response
 /// selection independent of concurrent request arrival order.
@@ -494,8 +494,8 @@ impl StatefulCapturingBackend {
 ///
 /// Panics if the backend cannot bind or if the handler panics while serving a
 /// request.
-pub fn start_body_aware_backend(
-    handler: impl Fn(&str) -> (u16, String) + Send + Sync + 'static,
+fn start_request_aware_backend(
+    handler: impl Fn(&CapturedRequest) -> (u16, String) + Send + Sync + 'static,
 ) -> StatefulCapturingGuard {
     use std::sync::{Arc, Mutex};
 
@@ -509,22 +509,21 @@ pub fn start_body_aware_backend(
         let raw = read_full_request(&mut stream);
         let (method, uri, headers, body) = parse_raw_request(&raw);
 
-        captured_clone
-            .lock()
-            .expect("captured requests mutex not poisoned")
-            .push(CapturedRequest {
-                method: method.clone(),
-                uri: uri.clone(),
-                headers,
-                body: body.clone(),
-            });
+        let request = CapturedRequest {
+            method: method.clone(),
+            uri: uri.clone(),
+            headers,
+            body,
+        };
 
         if is_probe_request(&method, &uri) {
+            capture_request(&captured_clone, request);
             let _ = stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nOK");
             return;
         }
 
-        let (status, response_body) = handler_clone(&body);
+        let (status, response_body) = handler_clone(&request);
+        capture_request(&captured_clone, request);
         let response = format_http_response(status, &response_body);
         let _ = stream.write_all(&response);
     });
@@ -533,6 +532,29 @@ pub fn start_body_aware_backend(
         guard,
         requests: captured,
     }
+}
+
+/// Store one request in the backend's capture log.
+fn capture_request(captured: &std::sync::Mutex<Vec<CapturedRequest>>, request: CapturedRequest) {
+    captured
+        .lock()
+        .expect("captured requests mutex not poisoned")
+        .push(request);
+}
+
+/// Start a backend whose response is selected from the captured request body.
+///
+/// This is a convenience wrapper around the internal request-aware backend for
+/// tests that do not need request metadata.
+///
+/// # Panics
+///
+/// Panics if the backend cannot bind or if the handler panics while serving a
+/// request.
+pub fn start_body_aware_backend(
+    handler: impl Fn(&str) -> (u16, String) + Send + Sync + 'static,
+) -> StatefulCapturingGuard {
+    start_request_aware_backend(move |request| handler(&request.body))
 }
 
 /// Check if request is a probe.
