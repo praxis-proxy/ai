@@ -12,8 +12,8 @@ use praxis_filter::HttpFilterContext;
 use super::tool_map::select_forward_headers;
 use crate::callout_headers::effective_body_callout_headers;
 
-/// Snapshot of the operator-forwarded identity headers captured on the initial
-/// agent-loop round and carried into every later round.
+/// The trusted effective header view of the initial agent-loop round, carried
+/// into every later round.
 ///
 /// Core's `iterative_request_router` isolates headers on every transitioned
 /// step ("every transitioned step begins with empty headers"), so the live
@@ -24,37 +24,42 @@ use crate::callout_headers::effective_body_callout_headers;
 /// This snapshot takes the route `StateOwner` already uses: request extensions
 /// carry it into each IRR step.
 ///
-/// Values are captured once from the effective (post-trusted-mutation) header
-/// view of the initial round — what ingress filters actually set, never raw
-/// client input an earlier security filter removed or replaced. The model
-/// cannot influence headers at all, and on later rounds the client cannot
-/// inject values because the step request is synthetic and its header map is
-/// empty. The value is request-scoped and never serialized into persisted
-/// continuation state.
+/// The view is captured once, on the initial round, from the effective
+/// (post-trusted-mutation) header map — what ingress filters actually set,
+/// never raw client input an earlier security filter removed or replaced. It
+/// is shared by every connector in the pipeline, so each one applies its own
+/// `forward_headers` policy to the same trusted view instead of inheriting
+/// another connector's selection. The stored map can therefore contain headers
+/// no connector lists, but it is exactly what the proxy already held on the
+/// initial request, lives only as long as the request, and is never serialized
+/// into persisted continuation state. The model cannot influence headers at
+/// all, and on later rounds the client cannot inject values because the step
+/// request is synthetic and its header map is empty.
 #[derive(Debug, Clone)]
 pub(crate) struct ForwardedCalloutHeaders(Arc<HeaderMap>);
 
-/// Select the configured forwarded headers, capturing them on the first round
-/// and reusing the capture on every later agent-loop round.
+/// Select this connector's configured forwarded headers from the trusted view,
+/// capturing that view on the first agent-loop round and reusing it on every
+/// later round.
 ///
-/// On the initial round this computes the effective trusted header view,
-/// selects the operator-configured `forward_headers` names from it, and stores
-/// the selection as the [`ForwardedCalloutHeaders`] request extension. On every
-/// later round the stored selection is returned unchanged, so the outbound
-/// chain observes one stable identity view across the whole loop and the
-/// connector's approval fingerprints cannot drift between rounds.
+/// On the initial round this computes the effective trusted header view and
+/// stores it as the [`ForwardedCalloutHeaders`] request extension. On every
+/// round — including the first — only the caller's own operator-configured
+/// `forward_headers` names are selected from that view, so a pipeline running
+/// two connectors with different lists never forwards a header outside the
+/// receiving connector's allowlist, and an empty allowlist forwards nothing.
+/// The outbound chain therefore observes one stable identity view across the
+/// whole loop, and the connector's approval fingerprints cannot drift between
+/// rounds.
 #[must_use]
 pub(crate) fn forwarded_callout_headers(ctx: &mut HttpFilterContext<'_>, configured: &[HeaderName]) -> HeaderMap {
     if let Some(captured) = ctx.extensions.get::<ForwardedCalloutHeaders>() {
-        return (*captured.0).clone();
+        return select_forward_headers(configured, &captured.0);
     }
     let effective = effective_body_callout_headers(ctx, Cow::Borrowed(&ctx.request.headers));
-    let selected = select_forward_headers(configured, &effective);
-    // The borrow of `ctx` ends with `effective`; the capture is stored before
-    // the selection is returned so every later round reuses it.
-    ctx.extensions
-        .insert(ForwardedCalloutHeaders(Arc::new(selected.clone())));
-    selected
+    let view = Arc::new(effective.into_owned());
+    ctx.extensions.insert(ForwardedCalloutHeaders(Arc::clone(&view)));
+    select_forward_headers(configured, &view)
 }
 
 #[cfg(test)]
@@ -144,5 +149,66 @@ mod tests {
         second_ctx.extensions = carried;
         let second = forwarded_callout_headers(&mut second_ctx, &configured());
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn each_connector_applies_its_own_allowlist() {
+        // Two connector filters with different `forward_headers` share one
+        // captured view; each selects only its own configured names, so the
+        // second connector never receives a header outside its allowlist.
+        const TENANT_ONLY: HeaderName = HeaderName::from_static("x-tenant-id");
+        const SUBJECT_ONLY: HeaderName = HeaderName::from_static("x-user-id");
+        let request = request_with_headers();
+        let mut ctx = make_filter_context(&request);
+
+        let first = forwarded_callout_headers(&mut ctx, &[TENANT_ONLY]);
+        assert_eq!(first.keys().count(), 1);
+        assert_eq!(first.get(TENANT).unwrap(), "acme");
+
+        let second = forwarded_callout_headers(&mut ctx, &[SUBJECT_ONLY]);
+        assert_eq!(second.keys().count(), 1);
+        assert_eq!(second.get(SUBJECT).unwrap(), "alice");
+        assert!(
+            second.get(TENANT).is_none(),
+            "one connector's selection must not leak into another's"
+        );
+    }
+
+    #[test]
+    fn late_first_run_reads_the_captured_view() {
+        // A connector whose first run is a later round (empty step headers)
+        // still selects its own configured names from the captured trusted
+        // view rather than capturing an empty selection.
+        let initial = request_with_headers();
+        let mut first_ctx = make_filter_context(&initial);
+        drop(forwarded_callout_headers(&mut first_ctx, &configured()));
+        let carried = std::mem::take(&mut first_ctx.extensions);
+
+        let empty_step = make_request(Method::POST, "/v1/responses");
+        let mut second_ctx = make_filter_context(&empty_step);
+        second_ctx.extensions = carried;
+        let late = forwarded_callout_headers(&mut second_ctx, &[HeaderName::from_static("x-not-configured-earlier")]);
+        // The name is absent from the initial view, so nothing is forwarded —
+        // but the empty result comes from the trusted view, not from an empty
+        // capture that would shadow it for everyone.
+        assert!(late.is_empty());
+        assert!(
+            second_ctx
+                .extensions
+                .get::<ForwardedCalloutHeaders>()
+                .is_some_and(|captured| captured.0.get(TENANT).is_some()),
+            "the captured view stays intact for other connectors"
+        );
+    }
+
+    #[test]
+    fn empty_allowlist_forwards_nothing() {
+        let request = request_with_headers();
+        let mut ctx = make_filter_context(&request);
+        assert!(forwarded_callout_headers(&mut ctx, &[]).is_empty());
+        // The trusted view is still captured, so a later connector with a
+        // non-empty allowlist is not starved by an earlier empty one.
+        let selected = forwarded_callout_headers(&mut ctx, &[SUBJECT]);
+        assert_eq!(selected.get(SUBJECT).unwrap(), "alice");
     }
 }
