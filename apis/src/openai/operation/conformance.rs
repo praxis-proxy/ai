@@ -149,10 +149,18 @@ pub(crate) fn schema_matches_value(spec: &Value, schema: &Value, value: &Value) 
 
     // Numeric bounds constrain numbers only.
     if let Some(number) = value.as_f64() {
-        if schema.get("minimum").and_then(Value::as_f64).is_some_and(|min| number < min) {
+        if schema
+            .get("minimum")
+            .and_then(Value::as_f64)
+            .is_some_and(|min| number < min)
+        {
             return false;
         }
-        if schema.get("maximum").and_then(Value::as_f64).is_some_and(|max| number > max) {
+        if schema
+            .get("maximum")
+            .and_then(Value::as_f64)
+            .is_some_and(|max| number > max)
+        {
             return false;
         }
     }

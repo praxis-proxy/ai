@@ -359,10 +359,6 @@ fn response_matcher_enforces_score_bounds() {
 
     for (score, accepted) in [(0.5, true), (0.0, true), (1.0, true), (1.1, false), (-0.1, false)] {
         payload["data"][0]["score"] = json!(score);
-        assert_eq!(
-            schema_matches_value(&spec, schema, &payload),
-            accepted,
-            "score {score}"
-        );
+        assert_eq!(schema_matches_value(&spec, schema, &payload), accepted, "score {score}");
     }
 }
