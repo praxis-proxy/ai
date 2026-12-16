@@ -554,23 +554,14 @@ surfaces:
         status: rejected
         note: >-
           The translator rejects any Responses HTTP operation other than
-          createResponse that reaches its body hook, returning a 400 with an
-          OpenAI-shaped error naming the operation. The guard fires after
-          upstream routing, so earlier filters may serve an operation before
-          the translator sees it (openai_responses_store answers
-          cancel/get/delete/input_items locally on translated routes that
-          include it). WebSocket upgrades never reach the translator; the
-          client-visible outcome depends on the selected pipeline. A config
-          with a dedicated WebSocket route passes the GET /v1/responses
-          upgrade through natively to a WebSocket backend (e.g.
-          full-flow-agentic.yaml). Where the request is routed through an
-          iterative_request_router instead, its Required request-body access
-          makes core refuse the opaque upgrade with a generic 403 before the
-          body phase. IRR-less fixture configs declare no body-requiring
-          filter, so their exact-path router (exposing only
-          /v1/chat/completions) never matches the upgrade. The route registry
-          is matched directly, so the guard does not depend on ai_operation.
-        evidence: apis/src/openai/responses/responses_to_chat_completions/mod.rs:919-921; apis/src/openai/responses/responses_to_chat_completions/mod.rs:1247-1286
+          createResponse that reaches it, returning a 400 with an OpenAI-shaped
+          error naming the operation, and WebSocket upgrades never reach it. An
+          operation an earlier filter answers first (e.g. openai_responses_store
+          serving cancel/get/delete/input_items where configured) is not seen by
+          the translator. How each pipeline routes or refuses WebSocket upgrades
+          is config-specific; see
+          docs/filters/apis/openai_responses_to_chat_completions.md.
+        evidence: apis/src/openai/responses/responses_to_chat_completions/mod.rs:927-929; apis/src/openai/responses/responses_to_chat_completions/mod.rs:1249-1291
       error-envelope:
         status: translated-lossy
         note: >-

@@ -136,6 +136,15 @@ struct ChatStreamOutputHandoff(usize);
 /// status even when search arguments are unfinished. The interrupted search
 /// item has status `failed` and no action, and is never dispatched.
 ///
+/// Only `createResponse` has a Chat Completions translation. Any other
+/// Responses HTTP operation that reaches this filter (compact, count input
+/// tokens, cancel, get, delete, list input items) is rejected with a 400
+/// naming the operation rather than forwarded to the Chat backend. An
+/// operation an earlier filter answers first (for example
+/// `openai_responses_store` serving the cancel, get, delete, and
+/// list-input-items operations where configured) never reaches this guard.
+/// WebSocket upgrades never reach it.
+///
 /// Configure `path_rewrite` after this filter when the upstream endpoint must
 /// change from `/v1/responses` to `/v1/chat/completions`.
 ///
@@ -1233,17 +1242,11 @@ fn non_ok_sse_rejection() -> FilterAction {
 /// Reject a non-create Responses HTTP operation, or pass through traffic
 /// that is not a Responses operation at all.
 ///
-/// Uses the route registry directly so the guard does not depend on
-/// `ai_operation` being in the pipeline. WebSocket upgrades never reach
-/// this point; the client-visible outcome depends on the selected
-/// pipeline. A config with a dedicated WebSocket route passes the
-/// `GET /v1/responses` upgrade through natively to a WebSocket backend
-/// (e.g. `full-flow-agentic.yaml`). Where the request is routed through
-/// an `iterative_request_router` instead, its `Required` request-body
-/// access makes core refuse the opaque upgrade with a generic 403 before
-/// the body phase. IRR-less fixture configs declare no body-requiring
-/// filter, so their exact-path router (exposing only
-/// `/v1/chat/completions`) never matches the upgrade.
+/// Matches the route registry under `Transport::Http` so the guard does not
+/// depend on `ai_operation` being in the pipeline. WebSocket upgrades never
+/// reach this point; how the surrounding pipeline keeps them away (native
+/// WebSocket route, `iterative_request_router` body requirement, or exact-path
+/// router) is config-specific and documented in the filter's pipeline notes.
 fn reject_untranslatable_operation(ctx: &HttpFilterContext<'_>) -> SelectedUpstreamBodyOutcome {
     if let Some(matched) =
         responses_routes::match_route(ctx.request.method.as_str(), ctx.request.uri.path(), Transport::Http)
@@ -1255,6 +1258,9 @@ fn reject_untranslatable_operation(ctx: &HttpFilterContext<'_>) -> SelectedUpstr
         );
         return SelectedUpstreamBodyOutcome::Reject(untranslatable_rejection(matched.spec.operation));
     }
+    // No registry match under `Transport::Http` (e.g. a plain `GET /v1/responses`,
+    // which is registered only as the WebSocket handshake) passes through
+    // unchanged, as does non-Responses traffic.
     SelectedUpstreamBodyOutcome::Continue
 }
 

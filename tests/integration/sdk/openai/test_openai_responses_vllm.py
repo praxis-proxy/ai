@@ -2680,9 +2680,10 @@ def translation_only_capture_client(tmp_path_factory, request):
     """Translation-only proxy (responses-to-chat-completions.yaml) with a
     capturing mock Chat backend.
 
-    This pipeline has no openai_responses_compact and does not store-serve the
-    resource endpoints, so unsupported Responses operations reach the
-    translator's guard and are rejected there rather than answered earlier.
+    This pipeline has no openai_responses_compact, so compact and input_tokens
+    reach the translator's guard and are rejected there. (The store still
+    answers cancel/get/delete/input_items before the translator, so those stay
+    covered by the unit tests rather than here.)
     """
     yield from _reasoning_capture_session(tmp_path_factory, request, translation_only=True)
 
