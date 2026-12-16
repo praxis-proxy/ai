@@ -31,7 +31,7 @@ openai-conversations = ["store", "praxis-ai-proxy/openai-conversations", "praxis
 openai-compact = ["store", "praxis-ai-proxy/openai-compact", "praxis-test-utils/openai-compact"]
 openai-mcp-tools = ["store", "praxis-ai-proxy/openai-mcp-tools", "praxis-test-utils/openai-mcp-tools"]
 openai-all = ["openai-agentic-loop", "openai-file-resolve-filter", "openai-conversations", "openai-compact", "openai-mcp-tools"]
-full = ["standard"]
+full = ["standard", "praxis-ai-proxy/opentelemetry"]
 # Passive marker; experimental capabilities remain individually selected.
 experimental = ["praxis-ai-proxy/experimental"]
 cpex-policy-engine = []

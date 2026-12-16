@@ -23,6 +23,16 @@ not set). With no endpoint configured, the proxy starts normally and creates
 no exporter runtime. Exporting, propagation, sampling, and request lifecycle
 tracing are configured through Praxis core.
 
+**Upgrade note:** before the exporter shipped in `full`, `OTEL_*` settings
+were ignored with a warning when the feature was compiled out. With the
+feature compiled in, a startup that configures an endpoint but cannot build
+the exporter now exits with an error instead. Two settings that used to start
+fine now fail: `OTEL_EXPORTER_OTLP_PROTOCOL=http/json` (unsupported
+protocol) and a malformed `OTEL_EXPORTER_OTLP_HEADERS` value. Deployments
+that inject `OTEL_*` variables from a shared environment (for example the
+OTel Operator) should verify them against the supported values before
+upgrading.
+
 No span from this feature records request or response bodies, prompts,
 credentials, authorization headers, cookies, or session keys. `provider.route`
 also omits raw request identifiers.

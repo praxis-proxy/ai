@@ -1,6 +1,6 @@
 # OpenTelemetry Trace Export
 #
-# Export request, routing, and upstream spans to an OTLP collector. The
+# Export request and upstream spans to an OTLP collector. The
 # exporter ships in the default `full` build and stays inert until an
 # endpoint is configured; this example enables it through
 # `telemetry.otlp_endpoint`. See docs/architecture/opentelemetry.md for the

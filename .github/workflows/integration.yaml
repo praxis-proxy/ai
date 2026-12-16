@@ -639,6 +639,39 @@ jobs:
         run: uv run tests/integration/sdk/anthropic/test_vertex_anthropic.py -s
 
   # ----------------------------------------------------------------------------
+  # OpenTelemetry export against a real Collector
+  # ----------------------------------------------------------------------------
+
+  telemetry-sdk:
+    needs: [changes]
+    if: |
+      always() &&
+      (needs.changes.result == 'skipped' || needs.changes.outputs.relevant == 'true')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust
+        uses: praxis-proxy/conventions/.github/actions/setup-rust@bfc40bbccc0effc2ea53be93d0d415dbed50a90c # v0.8.0
+        with:
+          cache-suffix: telemetry-sdk-cargo
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          cache-dependency-glob: tests/integration/sdk/telemetry/*.py
+
+      - name: Run telemetry export tests
+        run: make test-telemetry-sdk
+
+
+  # ----------------------------------------------------------------------------
   # Pinned Codex CLI HTTP acceptance
   # ----------------------------------------------------------------------------
 
