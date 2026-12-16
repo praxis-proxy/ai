@@ -43,8 +43,8 @@ const DESTINATION: &str = "x-gateway-destination-endpoint";
 const LB_NAMESPACE: &str = "envoy.lb";
 const SERVED: &str = "x-gateway-destination-endpoint-served";
 struct MockRoutingProcessor {
-    /// Reply to send after receiving the complete request.
-    routing_response: ProcessingResponse,
+    /// Reply to send after receiving the complete request, or stay pending.
+    routing_response: Option<ProcessingResponse>,
     /// Reply that completes request-body processing.
     body_response: ProcessingResponse,
     /// Request observations reported to the test.
@@ -90,6 +90,10 @@ impl ExternalProcessor for MockRoutingProcessor {
                 .lock()
                 .expect("request bodies lock poisoned")
                 .push(body);
+            let Some(routing_response) = routing_response else {
+                tx.closed().await;
+                return;
+            };
             if tx.send(Ok(routing_response)).await.is_err() || tx.send(Ok(body_response)).await.is_err() {
                 return;
             }
@@ -205,7 +209,7 @@ impl MockProcessorGuard {
 #[must_use]
 pub fn start_mock_routing_processor(destination: &str) -> MockProcessorGuard {
     start_mock_processor(
-        build_routing_response(Some(destination), None),
+        Some(build_routing_response(Some(destination), None)),
         build_body_response(None),
     )
 }
@@ -217,14 +221,14 @@ pub fn start_mock_routing_processor(destination: &str) -> MockProcessorGuard {
 #[must_use]
 pub fn start_mock_routing_processor_with_reply_header(destination: &str, header: (&str, &str)) -> MockProcessorGuard {
     start_mock_processor(
-        build_routing_response(
+        Some(build_routing_response(
             Some(destination),
             Some(reply_header(
                 header.0,
                 header.1,
                 HeaderAppendAction::AppendIfExistsOrAdd,
             )),
-        ),
+        )),
         build_body_response(None),
     )
 }
@@ -242,14 +246,14 @@ pub fn start_mock_routing_processor_with_overwrite_reply_header(
     header: (&str, &str),
 ) -> MockProcessorGuard {
     start_mock_processor(
-        build_routing_response(
+        Some(build_routing_response(
             Some(destination),
             Some(reply_header(
                 header.0,
                 header.1,
                 HeaderAppendAction::OverwriteIfExistsOrAdd,
             )),
-        ),
+        )),
         build_body_response(None),
     )
 }
@@ -261,7 +265,7 @@ pub fn start_mock_routing_processor_with_overwrite_reply_header(
 #[must_use]
 pub fn start_mock_routing_processor_with_body_replacement(destination: &str, body: &[u8]) -> MockProcessorGuard {
     start_mock_processor(
-        build_routing_response(Some(destination), None),
+        Some(build_routing_response(Some(destination), None)),
         build_body_response(Some(body)),
     )
 }
@@ -272,7 +276,13 @@ pub fn start_mock_routing_processor_with_body_replacement(destination: &str, bod
 /// Panics if the mock cannot start its listener or runtime.
 #[must_use]
 pub fn start_mock_processor_without_destination() -> MockProcessorGuard {
-    start_mock_processor(build_routing_response(None, None), build_body_response(None))
+    start_mock_processor(Some(build_routing_response(None, None)), build_body_response(None))
+}
+
+/// Receive the complete request and hold the stream open without a routing reply.
+#[must_use]
+pub fn start_stalled_mock_routing_processor() -> MockProcessorGuard {
+    start_mock_processor(None, build_body_response(None))
 }
 
 /// Bind the listener before starting its runtime thread.
@@ -280,7 +290,10 @@ pub fn start_mock_processor_without_destination() -> MockProcessorGuard {
     clippy::too_many_lines,
     reason = "bind the listener before starting its runtime thread"
 )]
-fn start_mock_processor(routing_response: ProcessingResponse, body_response: ProcessingResponse) -> MockProcessorGuard {
+fn start_mock_processor(
+    routing_response: Option<ProcessingResponse>,
+    body_response: ProcessingResponse,
+) -> MockProcessorGuard {
     let capture = Arc::new(ProcessorCapture::default());
     let processor = MockRoutingProcessor {
         routing_response,
