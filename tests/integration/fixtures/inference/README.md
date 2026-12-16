@@ -110,6 +110,7 @@ The manifest declares **126 features** across **13 scopes**, linked to **95 scen
 | `chat_completions_to_bedrock_converse` | `bedrock.converse.streaming.malformed_event` | `synthetic_only` | `bedrock/basic-nonstream` | `synthetic`: `synthetic_only` |
 | `openai_chat_completions_to_azureai_chat_completions` | `azure.chat.request.preservation` | `synthetic_only` | `azure/request-preservation` | `synthetic`: `synthetic_only` |
 | `openai_chat_completions_to_azureai_chat_completions` | `azure.chat.response.annotation_stream` | `synthetic_only` | `azure/annotation-stream` | `synthetic`: `synthetic_only` |
+| `openai_chat_completions_to_azureai_chat_completions` | `azure.chat.response.content_filter_metadata` | `synthetic_only` | `azure/annotation-stream-preserved` | `synthetic`: `synthetic_only` |
 | `openai_chat_completions_to_azureai_chat_completions` | `azure.chat.response.error_status_event_stream` | `synthetic_only` | `azure/error-status-event-stream` | `synthetic`: `synthetic_only` |
 | `openai_chat_completions_to_vertexai_gemini` | `vertex.gemini.request.invalid_content` | `synthetic_only` | `vertex/invalid-content` | `synthetic`: `synthetic_only` |
 | `openai_chat_completions_to_vertexai_gemini` | `vertex.gemini.request.strict_json_schema` | `synthetic_only` | `vertex/invalid-content` | `synthetic`: `synthetic_only` |
