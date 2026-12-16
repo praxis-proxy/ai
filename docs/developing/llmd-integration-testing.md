@@ -130,7 +130,8 @@ make test-environment-real-epp
 ```
 
 Requires Linux amd64 with AVX2, Podman, kubectl, curl 7.84 or later, and
-Python 3.10 or later. Use [kind v0.33.0] to match CI. Network access is
+Python 3.10 or later. Use [kind v0.33.0] or later; CI runs the suite with the
+runner's preinstalled kind and records its version. Network access is
 required for the build dependencies, CRDs, images and model.
 Use a host with at least 4 CPUs. The two workers together request 2.5 CPUs
 and 10 GiB of memory. Allow additional memory for Kubernetes, the gateway

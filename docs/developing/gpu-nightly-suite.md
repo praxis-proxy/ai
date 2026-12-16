@@ -366,10 +366,16 @@ The qualification report records which image each lane served; see
 ## Jobs in the main suite (`vllm-integration.yaml`)
 
 - `changes`: path-filter gate.
+- `gpu-validate-dispatch`: validates workflow-dispatch inputs (Codex candidate
+  model, served alias, tensor-parallel size, context window) before any GPU
+  runner starts; runs only on manual dispatch in the upstream repository.
 - `vllm-responses`, `vllm-responses-postgres`: fast CPU coverage on PRs
   against `llm-d-inference-sim`.
 - `vllm-live-cpu`: CPU coverage on PRs against real vLLM serving
   `Qwen/Qwen3-0.6B`.
+- `vllm-decisions-cpu`: Decisions and System One requests through Praxis
+  against a pinned vLLM CPU image serving a pinned revision of
+  `Qwen/Qwen3-0.6B` ([qualification details](vllm-qualification.md)).
 - `gpu-start-runner` / `gpu-stop-runner`: manage the client acceptance runner.
 - `gpu-start-suite-runner` / `gpu-stop-suite-runner`: manage the Responses
   suite runner.

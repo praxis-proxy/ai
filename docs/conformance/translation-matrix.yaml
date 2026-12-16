@@ -202,9 +202,9 @@ native_surfaces:
     evidence: apis/src/anthropic/protocol/mod.rs:141-207; apis/src/anthropic/safeguards.rs:76-84; apis/src/anthropic/routes.rs:195-260; apis/src/anthropic/messages_request/mod.rs:193-219
 
 conformance_claim_caveat: >-
-  The report's "15/15, 100%" counts non-beta Conversations and Responses
-  operations only — 7 of 14 projected Responses operations are scored. Publish
-  the qualified number, never the bare percentage.
+  The report's "20/20, 100%" counts non-beta Conversations, Responses, and
+  Files operations only — 7 of 14 projected Responses operations are scored.
+  Publish the qualified number, never the bare percentage.
 
 # ---------------------------------------------------------------------------
 # Translation surfaces.
