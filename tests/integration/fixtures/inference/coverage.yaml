@@ -199,6 +199,15 @@ features:
     providers:
       synthetic:
         status: synthetic_only
+  - id: messages.streaming.leading_bom
+    scopes:
+      - messages_to_chat_completions
+    status: synthetic_only
+    scenarios:
+      - messages/leading-bom-stream
+    providers:
+      synthetic:
+        status: synthetic_only
   - id: messages.error.upstream
     scopes:
       - messages_to_chat_completions
