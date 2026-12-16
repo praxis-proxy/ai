@@ -527,6 +527,10 @@ fn validate_objects(name: &str, first: &[SchemaObject], second: &[SchemaObject])
 
 /// Form a combined table set only when non-table identities also match.
 ///
+/// `conversations_table` values that differ only by ASCII case identify the
+/// same SQLite table, so they still coalesce (private in-memory SQLite would
+/// otherwise allocate two databases for one logical conversation).
+///
 /// Schema-object collisions are not checked here. Speculative pairings still
 /// participate in candidate enumeration so ambiguous topologies stay
 /// unpromoted; [`coalesce_compatible_filter_refs`] rejects collisions only when
@@ -544,19 +548,58 @@ fn combined_config(
         return Ok(None);
     };
     if connection_key(response, factory)? != connection_key(conversation, factory)?
-        || response.config.get("conversations_table") != conversation.config.get("conversations_table")
+        || !same_conversations_table(
+            response.config.get("conversations_table"),
+            conversation.config.get("conversations_table"),
+        )
     {
         return Ok(None);
     }
-    let Some(items_table) = conversation.config.get("items_table").cloned() else {
+    let Some(items_value) = conversation.config.get("items_table") else {
         return Ok(None);
     };
     let mut combined = response.config.clone();
     let Some(object) = combined.as_object_mut() else {
         return Ok(None);
     };
-    object.insert("items_table".to_owned(), items_table);
+    // Fold so ASCII case-only spellings share one SQLite effective_key.
+    ascii_lowercase_table_fields(object, &["responses_table", "conversations_table"]);
+    object.insert("items_table".to_owned(), ascii_lowercase_value(items_value));
     Ok(Some(combined))
+}
+
+/// Lowercase string table-name fields in place; leave non-strings untouched.
+#[cfg(feature = "openai-conversations")]
+fn ascii_lowercase_table_fields(object: &mut serde_json::Map<String, Value>, fields: &[&str]) {
+    for field in fields {
+        if let Some(name) = object.get(*field).and_then(Value::as_str) {
+            let canonical = name.to_ascii_lowercase();
+            if canonical != name {
+                object.insert((*field).to_owned(), Value::String(canonical));
+            }
+        }
+    }
+}
+
+/// Lowercase a string [`Value`]; clone other JSON types unchanged.
+#[cfg(feature = "openai-conversations")]
+fn ascii_lowercase_value(value: &Value) -> Value {
+    match value.as_str() {
+        Some(name) => Value::String(name.to_ascii_lowercase()),
+        None => value.clone(),
+    }
+}
+
+/// True when both values name the same conversation table for coalescing.
+///
+/// Strings use ASCII case folding so private-memory SQLite refs that differ
+/// only by case still share a backend. Non-strings keep exact [`Value`] equality.
+#[cfg(feature = "openai-conversations")]
+fn same_conversations_table(left: Option<&Value>, right: Option<&Value>) -> bool {
+    match (left.and_then(Value::as_str), right.and_then(Value::as_str)) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        _ => left == right,
+    }
 }
 
 /// One compatible pairing and its complete factory-normalized identity.
@@ -1145,6 +1188,59 @@ mod tests {
         assert_eq!(plans[0][0].config, plans[1][0].config);
         assert_eq!(plans[0][0].config["items_table"], "items");
         validate_sql_namespace_collisions(&plans, &factories()).expect("combined schema");
+    }
+
+    #[cfg(feature = "openai-conversations")]
+    #[test]
+    fn ascii_case_only_conversations_table_still_coalesces() {
+        let mut response = reference(DEFAULT_STORE_NAME, "sqlite::memory:");
+        response.config["responses_table"] = json!("responses");
+        response.config["conversations_table"] = json!("Conversations");
+        let mut conversation = reference(CONVERSATIONS_STORE_NAME, "sqlite::memory:");
+        conversation.config["responses_table"] = json!("unused_responses");
+        conversation.config["conversations_table"] = json!("CONVERSATIONS");
+        conversation.config["items_table"] = json!("items");
+        let mut plans = vec![vec![response], vec![conversation]];
+        let promoted = coalesce_compatible_filter_refs(&mut plans, &factories()).expect("case-only table names");
+        assert_eq!(promoted.len(), 2);
+        assert_eq!(plans[0][0].config, plans[1][0].config);
+        assert_eq!(plans[0][0].config["conversations_table"], "conversations");
+        assert_eq!(plans[0][0].config["items_table"], "items");
+        assert!(same_conversations_table(
+            Some(&json!("conversations")),
+            Some(&json!("CONVERSATIONS"))
+        ));
+        assert!(!same_conversations_table(
+            Some(&json!("conversations")),
+            Some(&json!("other_conversations"))
+        ));
+    }
+
+    #[cfg(feature = "openai-conversations")]
+    #[test]
+    fn ascii_case_only_conversations_table_unifies_multiple_responses_keys() {
+        // Case-only spellings on responses/conversations/items must share one
+        // effective key, or private memory splits and nothing promotes.
+        let mut responses_lower = reference(DEFAULT_STORE_NAME, "sqlite::memory:");
+        responses_lower.config["responses_table"] = json!("responses");
+        responses_lower.config["conversations_table"] = json!("conversations");
+        let mut responses_upper = reference(DEFAULT_STORE_NAME, "sqlite::memory:");
+        responses_upper.config["responses_table"] = json!("RESPONSES");
+        responses_upper.config["conversations_table"] = json!("CONVERSATIONS");
+        let mut conversation = reference(CONVERSATIONS_STORE_NAME, "sqlite::memory:");
+        conversation.config["conversations_table"] = json!("Conversations");
+        conversation.config["items_table"] = json!("ITEMS");
+        let mut plans = vec![
+            vec![responses_lower, conversation.clone()],
+            vec![responses_upper, conversation],
+        ];
+        let promoted = coalesce_compatible_filter_refs(&mut plans, &factories()).expect("case-only keys");
+        assert_eq!(promoted.len(), 4);
+        assert_eq!(plans[0][0].config, plans[0][1].config);
+        assert_eq!(plans[0][0].config, plans[1][0].config);
+        assert_eq!(plans[0][0].config["responses_table"], "responses");
+        assert_eq!(plans[0][0].config["conversations_table"], "conversations");
+        assert_eq!(plans[0][0].config["items_table"], "items");
     }
 
     #[cfg(feature = "openai-conversations")]

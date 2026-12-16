@@ -1917,6 +1917,68 @@ filter_chains:
         lease.release().await;
     }
 
+    #[cfg(all(feature = "openai-conversations", feature = "store-sqlite"))]
+    #[tokio::test]
+    async fn in_memory_sqlite_ascii_case_only_conversations_table_shares_state() {
+        let mut config = responses_and_conversations_config_for("sqlite", "sqlite::memory:");
+        let conversations = config
+            .filter_chains
+            .get_mut(1)
+            .and_then(|chain| chain.filters.first_mut())
+            .expect("Conversations filter");
+        conversations
+            .config
+            .as_mapping_mut()
+            .expect("Conversations config")
+            .insert(
+                serde_yaml::Value::String("conversations_table".to_owned()),
+                serde_yaml::Value::String("CONVERSATIONS".to_owned()),
+            );
+
+        let (_registries, provisioner, _reload, _readiness) =
+            build_store_wiring(&config).expect("ASCII case-only conversations_table must coalesce");
+        let plan = provisioner.plans.first().expect("combined listener plan");
+        assert_eq!(
+            plan.refs.first().map(|store_ref| &store_ref.config),
+            plan.refs.get(1).map(|store_ref| &store_ref.config),
+            "both filters must resolve to one combined backend"
+        );
+
+        let lease = provisioner
+            .cache
+            .provision_into(&plan.refs, &plan.registry)
+            .await
+            .expect("combined in-memory backend");
+        let owner = StateOwner::from_trusted_parts("tenant", "issuer", "subject").expect("owner");
+        let conversations_store = plan
+            .registry
+            .get_scoped(CONVERSATIONS_STORE_NAME, &owner)
+            .expect("Conversations store");
+        conversations_store
+            .upsert_conversation(&ConversationRecord {
+                conversation_id: "conv_case".to_owned(),
+                owner: owner.clone(),
+                created_at: 1,
+                metadata: json!({}),
+                messages: json!([]),
+            })
+            .await
+            .expect("create conversation");
+        let responses_store = plan
+            .registry
+            .get_scoped(DEFAULT_STORE_NAME, &owner)
+            .expect("Responses store");
+        assert!(
+            responses_store
+                .get_conversation("conv_case")
+                .await
+                .expect("read conversation through Responses")
+                .is_some(),
+            "Responses must observe Conversations state across ASCII case-only table spellings"
+        );
+        lease.release().await;
+    }
+
     #[cfg(feature = "openai-conversations")]
     #[test]
     fn ambiguous_table_sets_preserve_shared_conversations_identity() {
