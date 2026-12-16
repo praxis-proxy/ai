@@ -34,6 +34,10 @@ inputs:
     description: Optional token for gated models, used only when the image must be built.
     required: false
     default: ""
+  published-digest:
+    description: Prevalidated registry digest required for full GPU qualification.
+    required: false
+    default: ""
   record:
     description: >-
       Optional path to write a JSON record of the image this job will serve
@@ -73,7 +77,9 @@ outputs:
     description: Default vLLM reasoning parser.
     value: ${{ steps.spec.outputs.reasoning-parser }}
   digest:
-    description: Registry digest when this step pulled the image, otherwise empty.
+    description: >-
+      Registry digest when pulling an image or reusing one by verified digest.
+      Empty for a local build or reuse without a known registry digest.
     value: ${{ steps.resolve.outputs.digest }}
   source:
     description: '"registry", "runner" (prepared by an earlier job on this runner), or "build".'
@@ -97,14 +103,13 @@ runs:
         revision: ${{ steps.spec.outputs.revision }}
         runtime: ${{ inputs.runtime }}
         reuse-local: "true"
+        published-digest: ${{ inputs.published-digest }}
         registry-username: ${{ inputs.registry-username }}
         registry-token: ${{ inputs.registry-token }}
         containerfile: ${{ inputs.containerfile }}
 
-    # Only reached when neither the runner nor GHCR holds an image matching this
-    # checkout: the vllm-full-suite label on a PR that edits the Containerfile,
-    # or a publish that has not landed yet. Building here keeps such a run
-    # validated against the image the checkout describes.
+    # Without a supplied digest, build locally when neither the runner nor
+    # GHCR has an image matching the checkout.
     - name: Build image
       if: steps.resolve.outputs.build-required == 'true'
       uses: ./.github/actions/build-vllm-gpu

@@ -34,10 +34,10 @@ the workflow SHA and attempt are recorded separately.
 binary, **not** the published release container.
 
 `backend.local_image_id` is the immutable ID of the model-baked vLLM image the
-suite served; its mutable tag is recorded separately. The suite reuses the
-build published by `vllm-gpu-container.yaml` when it matches the checkout and
-builds from source otherwise (see
-[Reusing published images](gpu-nightly-suite.md#reusing-published-images)):
+suite served. The report records its tag separately. Full qualification pulls
+the digest verified by `gpu-published-image`. Focused acceptance dispatches and
+the vision companion can build locally when the matching image is unavailable.
+See [Reusing published images](gpu-nightly-suite.md#reusing-published-images).
 
 | Field | Meaning |
 | --- | --- |
@@ -54,9 +54,9 @@ inferred value.
 Each client lane using baked weights also records the image its own container
 served under `suites.<client>_acceptance.backend`: the tag, local image ID,
 model, revision, base image, and `image_source` (`registry`, `runner` for an
-image an earlier job prepared, or `build`), plus the registry digest when that
-job pulled it. Matching local image IDs show the suite and the clients ran
-against the same image.
+image an earlier job prepared, or `build`). Clients record the registry digest
+after a pull or when reusing an image by verified digest. Matching digests
+identify the same published image across runners.
 
 | Field | Meaning |
 | --- | --- |

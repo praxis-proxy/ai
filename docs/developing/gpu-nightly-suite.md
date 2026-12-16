@@ -335,30 +335,23 @@ feature.
 
 ## Reusing published images
 
-Neither nightly rebuilds the model-baked image by default. Each job serving a
-baked model calls
-[`resolve-vllm-gpu-image`](../../.github/actions/resolve-vllm-gpu-image/action.yml),
-which pulls the published tag and keeps it only when the image's provenance
-labels match the checkout: the same `vllm/Containerfile` hash, model ID, and
-pinned model revision. On a mismatch, an unreachable registry, or a missing
-tag, it builds from source. A nightly with no changes skips a multi-gigabyte
-rebuild, a PR that edits the `Containerfile` or repins a model is tested
-against the image it describes, and a lagging or failed publish falls back to
-a local build instead of breaking the run or qualifying a stale backend.
+Full Responses qualification checks the published Qwen3-8B image before
+provisioning EC2. The check reads GHCR manifest and config metadata to verify
+the Containerfile hash, model ID, and checkpoint revision from
+[`vllm/images.json`](../../vllm/images.json). Both runners pull the verified
+Linux amd64 digest. Later client jobs reuse that digest on the acceptance runner
+and reuse Cargo build output from outside the checkout.
 
-In the main suite, each Qwen3-8B job goes through
-[`prepare-vllm-gpu-image`](../../.github/actions/prepare-vllm-gpu-image/action.yml),
-which builds the image if resolution fails, including when GHCR login fails.
-The Responses suite and the first client job on the acceptance runner each
-resolve the image independently. Both use the checkpoint revision in
-`vllm/images.json`. If the published tag does not match the checkout, both
-runners can build locally. The remaining client jobs run sequentially and
-reuse the image prepared on their runner. They also reuse Cargo build output
-from outside the checkout, keeping separate fingerprints for each suite’s
-feature set. Only image builds receive the
-Hugging Face token. The exception is a
-[Codex candidate dispatch](#qualifying-a-codex-candidate-checkpoint): its
-serving container gets the token and downloads the checkpoint.
+If the digest is unavailable or the provenance differs, check
+[`vllm-gpu-container.yaml`](../../.github/workflows/vllm-gpu-container.yaml)
+for the matching validated build. When image inputs change, finish publishing
+the matching image before retrying full qualification. The workflow reports a
+preflight failure before paying for either GPU runner.
+
+Focused acceptance dispatches and the vision companion can build locally when
+their matching image is unavailable. The
+[Codex candidate dispatch](#qualifying-a-codex-candidate-checkpoint) downloads
+its checkpoint when starting the serving container.
 
 The qualification report records which image each lane served; see
 [image provenance fields](vllm-qualification.md#report-version-and-interpretation).
@@ -370,13 +363,13 @@ The qualification report records which image each lane served; see
   against `llm-d-inference-sim`.
 - `vllm-live-cpu`: CPU coverage on PRs against real vLLM serving
   `Qwen/Qwen3-0.6B`.
+- `gpu-published-image`: validate and pin the published digest before launch.
 - `gpu-start-runner` / `gpu-stop-runner`: manage the client acceptance runner.
 - `gpu-start-suite-runner` / `gpu-stop-suite-runner`: manage the Responses
   suite runner.
-- `vllm-gpu-full-suite`: resolves the model-baked image (pulling the published
-  build, or building from source when it does not match the checkout) and runs
-  the complete live Responses SDK suite (SDK 2.x + 3.x) plus the OpenAI Agents
-  SDK loop against real Qwen3-8B with a PostgreSQL store.
+- `vllm-gpu-full-suite`: pulls the digest verified by `gpu-published-image` and
+  runs the live Responses SDK suite (SDK 2.x and 3.x) and the OpenAI Agents SDK
+  loop with Qwen3-8B and PostgreSQL.
 - `vllm-gpu-claude-acceptance`: pinned Claude Code over native and translated
   Anthropic paths (acceptEdits + auto mode), including the #1418 planning-turn
   regression guard, in a locked-down network namespace. It also runs the
