@@ -1055,7 +1055,6 @@ impl HttpFilter for IntelligentRouteFilter {
         self.reported_clusters.clone()
     }
 
-    #[tracing::instrument(name = "route", skip_all)]
     async fn on_request(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
         self.claim_snapshot_gauge();
         // A policy-validated public model cannot use another publication revision

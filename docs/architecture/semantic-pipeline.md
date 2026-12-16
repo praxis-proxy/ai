@@ -39,12 +39,13 @@ for every rule when the key, rule match or filter condition reads the stamp.
 A single body-based rule moves the whole limiter into pre-read. This requirement applies in both routing modes, including
 respect-client pipelines without guardrails or EPP. Independent limiters, such
 as a global limiter scoped to embeddings, can still estimate from the body.
-Every model key dimension must read the configured stamp, including dimensions
+For limiters that can run on Chat Completions, every model key dimension must read the configured stamp, including dimensions
 in composite keys. The
 unqualified `model` dimension reads `X-Model`. An allowed fallback follows
 the same admission path as an ordinary selection.
 
-Request guardrails screen the inference payload after admission. Use the
+Listeners without model-aware admission can retain pre-read guardrails, including combined request and response screening.
+On listeners with model-aware admission, request guardrails screen the inference payload after admission. Use the
 [deferred guardrail example](../../examples/configs/model-selection-guardrails.yaml)
 to configure request-only screening in that phase. A redaction updates the
 buffer visible to deferred EPP and is committed before forwarding. Keep
@@ -77,8 +78,8 @@ classifier call.
 
 The local HTTP/gRPC tests use controlled classifier evidence and an authorization
 witness, a Core LLM policy, the complexity policy, guardrails, quota, and
-distinct EPP/worker test servers. For deployment acceptance, capture the
-classifier, selection, admission, guardrail, route and EPP spans under the same
+distinct EPP/worker test servers. For deployment acceptance, capture Core hook spans for the
+classifier, selection, admission, guardrails, router and EPP under the same
 request trace and check the chosen worker against the authorized model. Check
 the disabled path has no classifier calls. The real classifier handoff and
 Authorino policy still need joined verification with #2338 and the serving

@@ -155,7 +155,7 @@ pub trait SemanticModelSelector: Send + Sync {
 /// conditions on it (only method/path predicates are supported), and nested or
 /// repeated complexity selectors. This keeps final verification reachable after
 /// pre-read selection. Custom pipeline builders must call
-/// `praxis_ai::validate_complexity_policy_pipeline` before building the pipeline.
+/// `praxis_ai::build_model_selection_pipeline` when building the pipeline.
 /// See the complexity-policy example and architecture guide.
 ///
 /// Model identities must be strings of 1-256 ASCII bytes without control characters
@@ -449,13 +449,10 @@ impl HttpFilter for ModelSelectionFilter {
             Ok(parsed) => parsed,
             Err(rejection) => return Ok(FilterAction::Reject(rejection)),
         };
-        let model =
-            match tracing::Instrument::instrument(self.select(ctx, &request), tracing::info_span!("model_selection"))
-                .await
-            {
-                Ok(model) => model,
-                Err(rejection) => return Ok(FilterAction::Reject(rejection)),
-            };
+        let model = match self.select(ctx, &request).await {
+            Ok(model) => model,
+            Err(rejection) => return Ok(FilterAction::Reject(rejection)),
+        };
         let object_is_empty = request.is_empty();
         drop(request);
         if original.as_deref() != Some(model.as_str()) {

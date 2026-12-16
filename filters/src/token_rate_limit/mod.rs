@@ -2130,9 +2130,10 @@ impl TokenRateLimitFilter {
         config: &serde_yaml::Value,
         selected_header: &str,
         conditioned_on_model: bool,
+        overlaps_chat: bool,
     ) -> Result<bool, FilterError> {
         let cfg: TokenRateLimitConfig = parse_filter_config("token_rate_limit", config)?;
-        let mut consumes_model = compile_key_spec(cfg.key)?.reads_selected_model(selected_header)?;
+        let mut consumes_model = compile_key_spec(cfg.key)?.reads_selected_model(selected_header, overlaps_chat)?;
         consumes_model |= conditioned_on_model
             || cfg.rules.iter().any(|rule| {
                 rule.r#match.as_ref().is_some_and(|matcher| {
@@ -2142,18 +2143,21 @@ impl TokenRateLimitFilter {
                         .any(|name| name.eq_ignore_ascii_case(selected_header))
                 })
             });
-        if consumes_model
-            && cfg.rules.iter().any(|rule| {
-                rule.reserved_tokens.is_none()
-                    && !rule
-                        .estimation
-                        .as_ref()
-                        .is_some_and(|estimation| matches!(estimation.strategy, EstimationStrategy::Fixed))
-            })
-        {
-            return Err(
-                "token_rate_limit that consumes the selected model requires fixed reservations for every rule".into(),
-            );
+        if consumes_model {
+            for rule in cfg.rules {
+                let estimate = compile_estimation(
+                    &rule.name,
+                    rule.reserved_tokens,
+                    rule.estimation,
+                    rule.algorithm.capacity(),
+                )?;
+                if estimate.needs_body() {
+                    return Err(
+                        "token_rate_limit that consumes the selected model requires fixed reservations for every rule"
+                            .into(),
+                    );
+                }
+            }
         }
         Ok(consumes_model)
     }

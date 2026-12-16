@@ -60,6 +60,13 @@ async fn deferred_request_screening_waits_for_admission_and_updates_epp_body() {
         screened.get("model").and_then(serde_json::Value::as_str),
         Some("reasoning")
     );
+    // A bound writer starts from the screened body and publishes its
+    // translation as the canonical input to the selected-upstream phase.
+    let mut translated = screened;
+    *translated.get_mut("model").unwrap() = "backend-alias".into();
+    let canonical = bytes::Bytes::from(serde_json::to_vec(&translated).unwrap());
+    ctx.buffered_request_body = Some(canonical.clone());
+    body = Some(canonical);
     let outcome = filter
         .on_selected_upstream_request_body(&mut ctx, &mut body)
         .await
@@ -69,6 +76,31 @@ async fn deferred_request_screening_waits_for_admission_and_updates_epp_body() {
         body, ctx.buffered_request_body,
         "dispatch must use the same screened payload"
     );
+}
+
+#[tokio::test]
+async fn deferred_screening_allows_bodiless_requests() {
+    let mut filter = AiGuardrailsFilter::with_verdict(
+        GuardResult::Block {
+            reason: "unexpected call".into(),
+        },
+        PhaseConfig::default(),
+    )
+    .unwrap();
+    filter.defer_request_processing = true;
+    let req = crate::test_utils::make_request(http::Method::GET, "/v1/models");
+    for body in [None, Some(bytes::Bytes::new())] {
+        let mut ctx = crate::test_utils::make_filter_context(&req);
+        ctx.current_filter_id = Some(0);
+        ctx.buffered_request_body = body;
+        assert!(
+            matches!(
+                filter.on_request(&mut ctx).await.unwrap(),
+                praxis_filter::FilterAction::Continue
+            ),
+            "nothing to screen"
+        );
+    }
 }
 
 #[tokio::test]

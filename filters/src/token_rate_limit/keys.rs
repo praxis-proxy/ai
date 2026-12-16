@@ -94,12 +94,15 @@ pub(super) struct KeyInputs<'a> {
 
 impl CompiledKeySpec {
     /// Check selected-model dependence using the same normalized headers as key resolution.
-    pub(super) fn reads_selected_model(&self, selected_header: &str) -> Result<bool, FilterError> {
+    pub(super) fn reads_selected_model(&self, selected_header: &str, overlaps_chat: bool) -> Result<bool, FilterError> {
         let mut consumes_model = false;
         for dimension in &self.dimensions {
             match dimension {
                 CompiledDimension::Model { header } => {
                     if !header.as_str().eq_ignore_ascii_case(selected_header) {
+                        if !overlaps_chat {
+                            continue;
+                        }
                         return Err(format!(
                             "token_rate_limit model key reads {header}, but model_selection stamps {selected_header}"
                         )

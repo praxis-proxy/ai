@@ -7,6 +7,8 @@ use std::collections::{HashMap, HashSet};
 
 use praxis_core::config::{Condition, ConditionMatch, FailureMode, FilterEntry};
 
+use super::{config_bool, config_str, is_picker};
+
 /// The operation for which model selection commits a public identity.
 const CHAT_PATH: &str = "/v1/chat/completions";
 
@@ -17,19 +19,24 @@ pub(super) fn validate_policy_phase(
     listener: &str,
 ) -> Result<(), praxis_filter::FilterError> {
     if pipeline.contains_filter("model_selection") && pipeline.contains_filter("policy") {
+        let mut seen_selection = false;
         let mut public_body = false;
         for filter in pipeline.introspection() {
+            if !may_cover_chat(&filter.conditions) {
+                continue;
+            }
+            let body = filter.request_body.map(|body| (body.access, body.mode));
             if filter.filter == "model_selection" {
+                seen_selection = true;
                 public_body = true;
             } else if filter.filter == "policy" {
-                if !public_body
-                    || !filter
-                        .request_body
-                        .is_some_and(|body| body.access == "read_only" && body.mode == "stream_buffer")
-                {
+                if !seen_selection && body == Some(("read_only", "stream")) {
+                    continue; // An earlier HTTP-only policy can establish caller identity.
+                }
+                if !public_body || body != Some(("read_only", "stream_buffer")) {
                     return Err(format!("listener '{listener}': model admission requires a buffered read-only Core policy after selection and before backend body rewrites; configure an LLM route for the public model").into());
                 }
-            } else if filter.request_body.is_some_and(|body| body.access == "read_write") {
+            } else if body.is_some_and(|(access, _)| access == "read_write") {
                 public_body = false;
             }
         }
@@ -49,6 +56,34 @@ fn covers_chat(owner: &FilterEntry) -> bool {
                 headers: http::HeaderMap::new(),
             },
         )
+}
+
+/// Ignore mutable predicates when deciding whether a policy can see chat.
+fn may_cover_chat(conditions: &[Condition]) -> bool {
+    let chat = praxis_filter::Request {
+        method: http::Method::POST,
+        uri: http::Uri::from_static(CHAT_PATH),
+        headers: http::HeaderMap::new(),
+    };
+    conditions.iter().all(|condition| {
+        if stable_condition(condition) {
+            return praxis_filter::should_execute(std::slice::from_ref(condition), &chat);
+        }
+        let Condition::When(predicate) = condition else {
+            return true;
+        };
+        let target = Condition::When(ConditionMatch {
+            methods: predicate.methods.clone(),
+            path: predicate.path.clone(),
+            path_prefix: predicate.path_prefix.clone(),
+            grpc: None,
+            headers: None,
+            headers_present: None,
+            bound_upstream: None,
+            selected_upstream: None,
+        });
+        praxis_filter::should_execute(&[target], &chat)
+    })
 }
 
 /// Only method and path survive pre-read and request-phase header mutations.
@@ -96,10 +131,9 @@ pub(super) fn validate(
     #[cfg(not(feature = "token-rate-limit-filter"))]
     let last_model_limiter: Option<usize> = None;
     let phase_sensitive = |entry: &FilterEntry| {
-        matches!(
-            entry.filter_type.as_str(),
-            "policy" | "semantic_classifier" | "ai_guardrails"
-        ) || is_picker(entry)
+        matches!(entry.filter_type.as_str(), "semantic_classifier" | "ai_guardrails")
+            || (entry.filter_type == "policy" && may_cover_chat(&entry.conditions))
+            || is_picker(entry)
     };
     if !automatic
         && last_model_limiter.is_none()
@@ -112,10 +146,7 @@ pub(super) fn validate(
         return Err(invalid("use one model_selection owner per listener pipeline"));
     }
     if super::branch_contains(entries, chains, &mut HashSet::new(), &|entry| {
-        matches!(
-            entry.filter_type.as_str(),
-            "model_selection" | "semantic_classifier" | "ai_guardrails" | "policy"
-        ) || is_picker(entry)
+        entry.filter_type == "model_selection" || phase_sensitive(entry)
     }) {
         return Err(invalid(
             "selection, classification, guardrails and EPP require main-chain lifecycle hooks",
@@ -125,6 +156,7 @@ pub(super) fn validate(
     let mut routed = false;
     let mut iterated = false;
     let mut screened = false;
+    let mut model_admission = false;
     for (index, entry) in entries.iter().enumerate() {
         match entry.filter_type.as_str() {
             "semantic_classifier" => {
@@ -155,7 +187,7 @@ pub(super) fn validate(
                 {
                     continue; // Response-only screening has no request callout to order.
                 }
-                if index < selection || !flag(entry, "defer_request_processing") {
+                if index < selection || (model_admission && !config_bool(entry, "defer_request_processing")) {
                     return Err(invalid(
                         "ai_guardrails must follow model_selection with defer_request_processing: true so screening runs after admission",
                     ));
@@ -167,9 +199,9 @@ pub(super) fn validate(
                 }
                 screened = true;
             },
+            "policy" if index < selection || !may_cover_chat(&entry.conditions) => {},
             "policy"
-                if index < selection
-                    || !covers_chat(owner)
+                if !covers_chat(owner)
                     || entry.failure_mode != FailureMode::Closed
                     || screened
                     || routed
@@ -179,8 +211,12 @@ pub(super) fn validate(
                     "fail-closed model admission must follow selection for POST /v1/chat/completions and precede guardrails and routing",
                 ));
             },
-            "token_rate_limit" if last_model_limiter == Some(index) && (screened || routed || iterated) => {
-                return Err(invalid("model admission must precede guardrails and pool routing"));
+            "policy" => model_admission = true,
+            "token_rate_limit" if last_model_limiter == Some(index) => {
+                model_admission = true;
+                if screened || routed || iterated {
+                    return Err(invalid("model admission must precede guardrails and pool routing"));
+                }
             },
             "iterative_request_router" => {
                 if index < selection {
@@ -188,13 +224,15 @@ pub(super) fn validate(
                 }
                 iterated = true;
             },
-            "router" | "intelligent_route" | "provider_route" => {
+            // These filters resolve inference requests to pools. An MCP broker
+            // selects tool backends; a load balancer selects a worker.
+            "router" | "intelligent_route" | "provider_route" | "model_to_provider" => {
                 if index < selection {
                     return Err(invalid("pool routing must follow model_selection"));
                 }
                 routed = true;
             },
-            "ext_proc" if is_picker(entry) && (!routed || !flag(entry, "defer_request_processing")) => {
+            "ext_proc" if is_picker(entry) && (!routed || !config_bool(entry, "defer_request_processing")) => {
                 return Err(invalid(
                     "EPP requires preceding pool routing and defer_request_processing: true",
                 ));
@@ -245,6 +283,7 @@ fn validate_model_limiters(
             &entry.config,
             header,
             conditioned_on_model,
+            may_cover_chat(&entry.conditions),
         )? {
             if !scoped_to_chat || index < selection || !entries.get(selection).is_some_and(covers_chat) {
                 return Err("model-aware token_rate_limit requires an exact POST /v1/chat/completions condition after a fail-closed model_selection covering that operation".into());
@@ -288,9 +327,8 @@ fn validate_picker_destination(entries: &[FilterEntry]) -> Result<(), praxis_fil
     };
     let selector = entries.iter().enumerate().skip(last_picker + 1).find(|(_, entry)| {
         entry.filter_type == "endpoint_selector"
-            && entry.conditions.is_empty()
-            && entry.failure_mode == FailureMode::Closed
-            && flag(entry, "required")
+            && super::unconditional_closed(entry)
+            && config_bool(entry, "required")
             && entry
                 .config
                 .get("source_header")
@@ -301,34 +339,22 @@ fn validate_picker_destination(entries: &[FilterEntry]) -> Result<(), praxis_fil
         return Err("semantic EPP requires an unconditional, required endpoint_selector for x-gateway-destination-endpoint after all pickers".into());
     };
     if entries.iter().take(index).any(|entry| {
-        entry.filter_type == "iterative_request_router"
+        matches!(entry.filter_type.as_str(), "iterative_request_router" | "load_balancer")
             || entry
                 .branch_chains
                 .as_ref()
                 .is_some_and(|branches| !branches.is_empty())
     }) {
-        return Err("semantic EPP cannot branch or iteratively dispatch before its required endpoint_selector".into());
+        return Err(
+            "semantic EPP cannot branch, balance or iteratively dispatch before its required endpoint_selector".into(),
+        );
     }
     Ok(())
 }
 
-/// Identify the llm-d EPP profile of the `ext_proc` filter.
-fn is_picker(entry: &FilterEntry) -> bool {
-    entry.filter_type == "ext_proc" && flag(entry, "endpoint_picker_protocol")
-}
-
 /// Resolve a model writer's configured output header or its own default.
 fn stamp_header<'a>(entry: &'a FilterEntry, default: &'a str) -> &'a str {
-    entry
-        .config
-        .get("header")
-        .and_then(serde_yaml::Value::as_str)
-        .unwrap_or(default)
-}
-
-/// Read an explicitly enabled boolean from a flattened filter configuration.
-fn flag(entry: &FilterEntry, field: &str) -> bool {
-    entry.config.get(field).and_then(serde_yaml::Value::as_bool) == Some(true)
+    config_str(entry, "header").unwrap_or(default)
 }
 
 #[cfg(test)]
@@ -349,7 +375,7 @@ mod tests {
             "- filter: model_selection\n  mode: auto_route\n- filter: semantic_classifier",
             "- filter: router\n- filter: model_selection\n  mode: auto_route",
             "- filter: model_selection\n  mode: auto_route\n- filter: model_to_header\n  header: x-gateway-model-name",
-            "- filter: model_selection\n  mode: auto_route\n- filter: ai_guardrails",
+            "- filter: model_selection\n  mode: auto_route\n- filter: policy\n- filter: ai_guardrails",
             "- filter: model_selection\n- filter: ext_proc\n  endpoint_picker_protocol: true",
             "- filter: model_selection\n- filter: router\n- filter: ext_proc\n  endpoint_picker_protocol: true",
             "- filter: model_selection\n  mode: auto_route\n- filter: model_selection",
@@ -429,6 +455,7 @@ mod tests {
         let scoped =
             limiter("X-Gateway-Model-Name", "global", estimate).replace("/v1/chat/completions", "/v1/embeddings");
         assert!(check(&scoped));
+        assert!(check(&scoped.replace("key: global", "key: model")));
     }
 
     #[cfg(feature = "token-rate-limit-filter")]
@@ -485,11 +512,19 @@ mod tests {
         assert!(!check(
             "- filter: model_selection\n- filter: policy\n- filter: ai_guardrails"
         ));
-        assert!(!check("- filter: policy\n- filter: model_selection"));
+        // Resolved policy validation distinguishes an early HTTP policy from an LLM policy.
+        assert!(check("- filter: policy\n- filter: model_selection"));
+        assert!(check(
+            "- filter: model_selection\n- filter: ai_guardrails\n  phase: {request: true, response: true}"
+        ));
+        assert!(!check(
+            "- filter: model_selection\n- filter: model_to_provider\n- filter: ai_guardrails\n  defer_request_processing: true"
+        ));
         let pickers = "- filter: model_selection\n- filter: router\n- filter: ext_proc\n  endpoint_picker_protocol: true\n  defer_request_processing: true\n  required_pool: small";
         let selector = "- filter: endpoint_selector\n  source_header: x-gateway-destination-endpoint\n  required: true";
         let valid = format!("{pickers}\n{selector}");
         assert!(check(&valid));
+        assert!(check(&valid.replace("filter: router", "filter: model_to_provider")));
         for invalid in [
             pickers.to_owned(),
             format!("{selector}\n{pickers}"),

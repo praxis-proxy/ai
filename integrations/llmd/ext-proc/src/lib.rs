@@ -77,7 +77,6 @@ use praxis_filter::{
 use serde::Deserialize;
 use tokio::sync::{mpsc as TokioMpsc, oneshot as TokioOneshot};
 use tonic::transport::{Channel, Endpoint};
-use tracing::Instrument as _;
 
 use crate::{
     duplex::{ExchangeConfig, ExchangeError, ExchangeEvent, ExtProcExchange},
@@ -221,6 +220,7 @@ struct ExtProcConfig {
     endpoint_picker_protocol: bool,
 
     /// Require this exact routed cluster before opening a deferred EPP exchange.
+    // Core cluster-condition follow-up: https://github.com/praxis-proxy/praxis/issues/1830
     #[serde(default)]
     required_pool: Option<String>,
 
@@ -2215,18 +2215,8 @@ impl HttpFilter for ExtProcFilter {
 
     async fn on_request(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
         if self.defer_request_processing {
-            let span = if self.endpoint_picker_protocol {
-                tracing::info_span!("epp")
-            } else {
-                tracing::Span::none()
-            };
             return Ok(
-                match tokio::time::timeout(
-                    self.lifecycle_timeout,
-                    self.process_deferred_request(ctx).instrument(span),
-                )
-                .await
-                {
+                match tokio::time::timeout(self.lifecycle_timeout, self.process_deferred_request(ctx)).await {
                     Ok(result) => self.call_or_reject(result),
                     Err(_) => self.call_or_reject(Err("ext_proc: lifecycle timeout during deferred request".into())),
                 },

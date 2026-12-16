@@ -164,17 +164,9 @@ fn resolve_listener_pipeline(
         .map(|(name, filters)| (name.as_str(), filters.as_slice()))
         .collect();
 
-    #[cfg(feature = "complexity-policy")]
-    praxis_ai::validate_complexity_policy_pipeline(&entries, &chains, &listener.name)
-        .unwrap_or_else(|error| panic!("invalid complexity policy pipeline: {error}"));
-    let mut pipeline = FilterPipeline::build_with_chains(
-        &mut entries,
-        registry,
-        &chains,
-        &config.insecure_options,
-        &config.clusters,
-    )
-    .unwrap();
+    let mut pipeline =
+        praxis_ai::build_model_selection_pipeline(&mut entries, registry, &chains, config, &listener.name)
+            .unwrap_or_else(|error| panic!("invalid listener pipeline: {error}"));
     #[cfg(feature = "openai-responses")]
     let request_body_limit = praxis_ai::agentic_request_body_cap(config.body_limits.max_request_bytes, budget_policy);
     #[cfg(not(feature = "openai-responses"))]

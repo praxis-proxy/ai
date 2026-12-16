@@ -39,7 +39,7 @@ fn semantic_pipeline_authorizes_selected_model_before_pool_specific_epp() {
         ],
     );
     let config = praxis_core::config::Config::from_yaml(&serde_yaml::to_string(&yaml).unwrap()).unwrap();
-    let proxy = start_pipeline(&config);
+    let proxy = start_proxy_with_registry(&config, &registry());
 
     let denied = http_send(proxy.addr(), &post("REASONING", "X-Test-Deny: reasoning-model\r\n"));
     assert_eq!(parse_status(&denied), 403, "{denied}");
@@ -138,7 +138,7 @@ fn semantic_pipeline_rejects_missing_or_wrong_pool_before_opening_epp_stream() {
         let filters = yaml["filter_chains"][0]["filters"].as_sequence_mut().unwrap();
         install_pickers(filters, &[("small-model", required_pool, picker.port())]);
         let config = praxis_core::config::Config::from_yaml(&serde_yaml::to_string(&yaml).unwrap()).unwrap();
-        let proxy = start_pipeline(&config);
+        let proxy = start_proxy_with_registry(&config, &registry());
         let response = http_send(proxy.addr(), &post("SIMPLE", ""));
         assert_eq!(parse_status(&response), 502, "{response}");
         assert_eq!(
@@ -165,7 +165,7 @@ fn semantic_pipeline_skipped_picker_stops_before_fallback_balancing() {
     install_pickers(filters, &[("small-model", "small", picker.port())]);
     filters.push(balancer);
     let config = praxis_core::config::Config::from_yaml(&serde_yaml::to_string(&yaml).unwrap()).unwrap();
-    let proxy = start_pipeline(&config);
+    let proxy = start_proxy_with_registry(&config, &registry());
     let response = http_send(proxy.addr(), &post("REASONING", ""));
     assert_eq!(parse_status(&response), 500, "{response}");
     assert_eq!(
@@ -222,10 +222,29 @@ routes:
     .unwrap();
     let mut streaming = yaml.clone();
     configured_filter(&mut streaming, "policy")["config_path"] = l7_policy.path().to_str().unwrap().into();
+    let mut embeddings = streaming.clone();
+    configured_filter(&mut embeddings, "policy")["conditions"] =
+        serde_yaml::from_str("[{when: {path: /v1/embeddings}}]").unwrap();
+    let embeddings = praxis_core::config::Config::from_yaml(&serde_yaml::to_string(&embeddings).unwrap()).unwrap();
+    let error = validate_pipeline(&embeddings, &registry()).expect_err("Core rejects conditional security by default");
+    assert!(
+        error.to_string().contains("will be bypassed for non-matching requests"),
+        "the embeddings policy should pass semantic validation and reach Core's conditional-security check: {error}"
+    );
+    let mut early = streaming.clone();
+    let chain = early["filter_chains"][0]["filters"].as_sequence_mut().unwrap();
+    let identity = chain.remove(auth + 1); // ai_operation was inserted at index zero
+    assert_eq!(
+        identity["filter"], "policy",
+        "move the HTTP identity policy before selection"
+    );
+    chain.insert(0, identity);
+    let early = praxis_core::config::Config::from_yaml(&serde_yaml::to_string(&early).unwrap()).unwrap();
+    validate_pipeline(&early, &registry()).expect("a streaming HTTP identity policy may precede selection");
     let streaming = praxis_core::config::Config::from_yaml(&serde_yaml::to_string(&streaming).unwrap()).unwrap();
     let error = validate_pipeline(&streaming, &registry()).expect_err("HTTP policy can authorize on the first chunk");
     assert!(error.to_string().contains("buffered read-only Core policy"), "{error}");
-    let proxy = start_pipeline(&config);
+    let proxy = start_proxy_with_registry(&config, &registry());
     let body = r#"{"model":"small-model","messages":[{"role":"user","content":"message"}]}"#;
     let denied = http_send(proxy.addr(), &post_body("REASONING", "", body));
     assert_eq!(parse_status(&denied), 403, "{denied}");
@@ -341,7 +360,7 @@ rules:
         .unwrap(),
     );
     let config = praxis_core::config::Config::from_yaml(&serde_yaml::to_string(&yaml).unwrap()).unwrap();
-    let proxy = start_pipeline(&config);
+    let proxy = start_proxy_with_registry(&config, &registry());
     let noncanonical = post("REASONING", "").replacen("POST ", "post ", 1);
     let rejected = http_send(proxy.addr(), &noncanonical);
     // RFC 9110 §9.1 makes methods case-sensitive; §15.5.6 requires Allow on 405.
@@ -376,12 +395,6 @@ rules:
         fixture.remote.requests().is_empty(),
         "quota cases should never dispatch to the remote worker"
     );
-}
-
-fn start_pipeline(config: &praxis_core::config::Config) -> praxis_test_utils::ProxyGuard {
-    let registry = registry();
-    validate_pipeline(config, &registry).expect("the production resolver must accept the composed pipeline");
-    start_proxy_with_registry(config, &registry)
 }
 
 fn validate_pipeline(

@@ -409,7 +409,7 @@ fn complexity_policy_reserves_tokens_only_after_successful_selection() {
     filters.insert(
         router,
         serde_yaml::from_str(
-            "filter: token_rate_limit\nbackend: {kind: memory}\nkey: {header: X-Gateway-Model-Name}\nrules:\n  - {name: classifier_fallback_2351, algorithm: sliding_window, window: 1h, capacity: 12, reserved_tokens: 12}",
+            "filter: token_rate_limit\nconditions: [{when: {methods: [POST], path: /v1/chat/completions}}]\nbackend: {kind: memory}\nkey: {header: X-Gateway-Model-Name}\nrules:\n  - {name: classifier_fallback_2351, algorithm: sliding_window, window: 1h, capacity: 12, reserved_tokens: 12}",
         )
         .unwrap(),
     );

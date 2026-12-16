@@ -476,7 +476,8 @@ fn test_outbound_chain() -> Result<Arc<FilterPipeline>, FilterError> {
     Ok(Arc::new(pipeline))
 }
 
-/// Screened request shared with later hooks and moved into Core at dispatch.
+/// Original pre-read handle when screening redacted the body. Core can dispatch
+/// from this handle or from a subsequent canonical bound-upstream rewrite.
 struct DeferredRequestBody(Option<Bytes>);
 
 
@@ -507,16 +508,7 @@ impl HttpFilter for AiGuardrailsFilter {
         if self.defer_request_processing {
             // Bytes shares Core's bounded pre-read storage; no payload copy.
             let mut body = ctx.buffered_request_body.clone();
-            if body.is_none() {
-                return Ok(FilterAction::Reject(
-                    Rejection::status(503).with_body("Request screening is unavailable. Contact your administrator."),
-                ));
-            }
-            let action = tracing::Instrument::instrument(
-                self.screen_request(ctx, &mut body),
-                tracing::info_span!("request_guardrails"),
-            )
-            .await?;
+            let action = self.screen_request(ctx, &mut body).await?;
             if matches!(action, FilterAction::Continue) {
                 let changed =
                     body.as_ref()
@@ -524,11 +516,12 @@ impl HttpFilter for AiGuardrailsFilter {
                         .is_some_and(|(screened, original)| {
                             screened.as_ptr() != original.as_ptr() || screened.len() != original.len()
                         });
-                // Later request hooks (including deferred EPP) see the screened payload.
-                if changed {
-                    ctx.buffered_request_body.clone_from(&body);
-                }
-                ctx.insert_filter_state(DeferredRequestBody(if changed { body } else { None }));
+                let original = if changed {
+                    std::mem::replace(&mut ctx.buffered_request_body, body)
+                } else {
+                    None
+                };
+                ctx.insert_filter_state(DeferredRequestBody(original));
             }
             return Ok(action);
         }
@@ -641,8 +634,21 @@ impl HttpFilter for AiGuardrailsFilter {
                     503,
                 )));
             };
-            if let Some(replacement) = screened.0 {
-                *body = Some(replacement);
+            if let Some(original) = screened.0 {
+                // Core starts dispatch with the pre-read bytes unless a bound
+                // writer published a new canonical body after screening.
+                if body
+                    .as_ref()
+                    .is_some_and(|bytes| bytes.as_ptr() == original.as_ptr() && bytes.len() == original.len())
+                {
+                    body.clone_from(&ctx.buffered_request_body);
+                } else if *body != ctx.buffered_request_body {
+                    // An earlier selected-upstream writer changed a different
+                    // working copy. Its input cannot be verified as screened.
+                    return Ok(praxis_filter::SelectedUpstreamBodyOutcome::Reject(Rejection::status(
+                        503,
+                    )));
+                }
             }
         }
         Ok(praxis_filter::SelectedUpstreamBodyOutcome::Continue)
