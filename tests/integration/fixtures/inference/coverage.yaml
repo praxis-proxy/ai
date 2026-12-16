@@ -263,6 +263,15 @@ features:
     providers:
       synthetic:
         status: synthetic_only
+  - id: messages.response.cache_usage
+    scopes:
+      - messages_to_chat_completions
+    status: synthetic_only
+    scenarios:
+      - messages/cache-write-usage
+    providers:
+      synthetic:
+        status: synthetic_only
   - id: messages.request.replay_unsigned_thinking
     scopes:
       - messages_to_chat_completions
