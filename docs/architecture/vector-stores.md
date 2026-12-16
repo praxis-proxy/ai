@@ -3,8 +3,9 @@
 This proposal covers the twelve store, search, and attached-file operations. One
 `VectorStoreService` serves the HTTP handlers and delegates search to a `Searcher`.
 A SQL catalog owns membership, job claims, and publication. `IngestionWorker`
-writes parsed text and indexed chunks under one generation. The catalog makes
-both available in a single commit. File batch endpoints are outside this design.
+writes chunks and their embeddings to the vector index. One catalog commit
+publishes the generation for both content reads and search. File batch endpoints
+are outside this design.
 [API reference](https://developers.openai.com/api/reference/resources/vector_stores/index.md) · [Route registry](../../apis/src/openai/vector_stores/routes/mod.rs#L118)
 
 See the [endpoint flows](vector-store-endpoint-flows.md) for requests, responses,
@@ -232,10 +233,9 @@ aggregation and activity behavior.
 
 `IngestionWorker` shares `FileService`, `FileParser`, and `Embedder` across jobs.
 It creates one `Chunker` per claim so chunks can span text part boundaries.
-The protocol below shows a deployment that stores parsed content.
 
 ```text
-struct Chunk { ordinal: UInt, text: String }
+struct Chunk { ordinal: UInt, start_byte: UInt64, text: String }
 struct EmbeddedChunk { chunk: Chunk, vector: EmbeddingVector }
 
 struct IngestionWorker {
@@ -243,7 +243,6 @@ struct IngestionWorker {
     files: Shared<FileService>
     parser: Shared<FileParser>
     embedder: Shared<Embedder>
-    content: Shared<ParsedContentStore>
     index: Shared<VectorIndex>
 }
 trait FileParser { parse(source: FileDownload) -> ParseResult<Stream<TextPart, ParseError>> }
@@ -255,20 +254,26 @@ object Chunker {
 trait Embedder {
     embed(profile: &EmbeddingProfile, texts: &[&str]) -> EmbeddingResult<List<EmbeddingVector>>
 }
-trait ParsedContentStore {
-    put_part(generation: &GenerationKey, ordinal: UInt, part: TextPart) -> ContentResult<()>
-    seal(generation: &GenerationKey) -> ContentResult<()>
-    open(generation: &GenerationKey) -> ContentResult<Stream<TextPart, ContentError>>
-    discard(generation: &GenerationKey) -> ContentResult<()>
-}
 trait VectorIndex {
     put_chunks(generation: &GenerationKey, chunks: List<EmbeddedChunk>) -> IndexResult<()>
     seal(generation: &GenerationKey) -> IndexResult<IndexedUsage>
+    open_chunks(generation: &GenerationKey) -> IndexResult<Stream<Chunk, IndexError>>
     nearest(scope: &SearchScope, query: &EmbeddingVector, limit: UInt) -> IndexResult<List<Candidate>>
     discard(generation: &GenerationKey) -> IndexResult<()>
 }
 struct IndexedUsage { bytes: UInt64 }
+
+object ContentAssembler {
+    assemble(chunks: Stream<Chunk, IndexError>) -> Stream<TextPart, ServiceError>
+}
 ```
+
+The parsed text is the concatenation of `TextPart.text` in parser order, including
+whitespace, with no added separators. `Chunker` assigns consecutive ordinals from
+zero. Each `Chunk.text` is an exact UTF-8 slice of the parsed text. `start_byte`
+is its zero-based byte offset in that text, independent of source file offsets,
+token counts, and part boundaries. Chunks start in nondecreasing order and cover
+the entire text without gaps. Overlapping ranges contain identical bytes.
 
 1. **Claim a generation.** The catalog durably reserves a fresh generation and lease.
    Reclaiming an expired lease retires its generation in the same transaction. The worker
@@ -277,10 +282,8 @@ struct IndexedUsage { bytes: UInt64 }
 2. **Stream the file.** The worker calls `FileService::content` with the claim's owner
    and file ID, checks the 512 MB source limit, and passes the download to
    `FileParser::parse`. It calls `Chunker::new` with the claim's chunk sizes and
-   profile tokenizer. For each `TextPart`, the worker feeds its text to `push` and
-   writes the part to `ParsedContentStore::put_part` with the generation and part
-   ordinal. The worker counts each source token once, before chunk overlap, against
-   the 5,000,000-token limit.
+   profile tokenizer. The worker calls `push` with each part's text and counts
+   each source token once, before chunk overlap, against the 5,000,000-token limit.
    [Retrieval limits](https://developers.openai.com/api/docs/guides/retrieval#limits)
 3. **Embed and index as chunks arrive.** As `push` returns chunks, the worker sends
    bounded batches of their text to `Embedder::embed` with the claim's profile. It checks for
@@ -288,15 +291,13 @@ struct IndexedUsage { bytes: UInt64 }
    chunks in input order, and calls `VectorIndex::put_chunks` under the same generation.
    When the parser stream ends successfully, the worker calls `Chunker::finish` and
    handles any remaining chunks the same way.
-4. **Seal both outputs.** The worker seals the parsed content and index only after
-   all writes succeed, including the final batch. A repeated write at the same
-   ordinal must match its original payload. Sealed data is immutable. A successful
-   content seal guarantees a durable read of the parser's parts
-   in order, with each part appearing once even when indexed chunks overlap. A successful
-   index seal guarantees durable chunks that are queryable when the catalog publishes
-   the generation. It returns usage for indexed chunk text and embeddings. Repeating a
-   seal returns the same result. [Vector store storage](https://developers.openai.com/api/docs/guides/retrieval#pricing)
-5. **Publish once.** After both seals succeed, `finish_ingestion(Publish)` checks the
+4. **Seal the index.** After all writes succeed, including the final batch, the worker
+   calls `VectorIndex::seal`. A repeated write at the same ordinal must match the
+   original offset, text, and vector. The sealed generation is durable, immutable,
+   and ready for both ordered reads and similarity search. Sealing returns usage
+   for indexed chunk text and embeddings. Repeating a seal returns the same result.
+   [Vector store storage](https://developers.openai.com/api/docs/guides/retrieval#pricing)
+5. **Publish once.** After the seal succeeds, `finish_ingestion(Publish)` checks the
    current lease, live attachment instance, visible source, and store deadline. One
    transaction records the outcome, publishes the generation, updates counts and usage,
    and advances the search revision. An exact replay of an accepted outcome returns
@@ -307,21 +308,48 @@ struct IndexedUsage { bytes: UInt64 }
    [Files completion precedent](../../store/src/files/catalog.rs#L65)
 6. **Retire and clean up.** Retry retires the attempt and schedules a new claim. Terminal
    failure stores `last_error` and retires the attempt. Cleanup acts only on catalog-issued
-   claims for retired generations. It discards both outputs before acknowledging the
-   claim. Each backend fences future writes and seals for a discarded generation, even
-   if discard arrived before its first write. Repeated discards are idempotent.
-   `finish_cleanup` verifies the cleanup lease token. If a cleaner stops halfway through,
-   its successor can repeat both discards and acknowledge the claim.
+   claims for retired generations. `VectorIndex::discard` removes the generation and
+   fences future writes and seals, even if discard arrived before the first write.
+   The reaper acknowledges the discard with `finish_cleanup`, which verifies the
+   cleanup lease token. If the reaper stops, its successor can safely repeat the discard.
    An ambiguous publication response alone never authorizes cleanup.
 
-For `content`, the service resolves the published generation and opens its ordered
-reader before returning `ContentPage`. An open reader may finish after a concurrent
-detach. If cleanup wins before open, resolve visibility again. Surface the current
-missing, expired, or unready result, or open the replacement generation. Missing
-material for a still-published generation is a backend error. Once the handler has
-sent the HTTP headers, a late read failure terminates the body. The existing default
-`FileService::content` is tracked in #501 and is a dependency for a live ingestion
-test. [Files content trait](../../apis/src/openai/files/service.rs#L199) · [Default implementation](../../apis/src/openai/files/service/default.rs#L129)
+The default `FileService::content` is tracked in #501 and is a dependency for a
+live ingestion test. [Files content trait](../../apis/src/openai/files/service.rs#L199) · [Default implementation](../../apis/src/openai/files/service/default.rs#L129)
+
+### Streaming parsed content
+
+`VectorStoreService::content` resolves the generation with `published_content(owner, key)`
+and calls `VectorIndex::open_chunks` before returning `ContentPage`. The index
+streams every chunk of that sealed generation once in ascending ordinal order.
+It reads only `ordinal`, `start_byte`, and `text` without loading embeddings.
+An empty sealed generation opens successfully and yields an empty `data` array.
+
+An open reader may finish after a concurrent detach. If cleanup wins before
+open, the service resolves visibility again. It returns the current missing,
+expired, or unready error, or opens the replacement generation. A missing
+generation that is still published is a backend error.
+
+The service wraps the reader with `ContentAssembler::assemble` to produce
+`ContentPage.parts`. All index backends share this adapter. It consumes chunks
+on demand and retains no prior text. Each stream starts at ordinal zero with
+`next_byte = 0`, the number of bytes emitted. For every chunk, the assembler
+checks and advances the expected ordinal, then computes
+`end = start_byte + text.len()` in bytes with checked arithmetic.
+
+- If `start_byte > next_byte`, the text has a gap. Fail the stream.
+- If `end <= next_byte`, the entire chunk is already covered. Emit nothing.
+- Otherwise emit `text[next_byte - start_byte..]` as one `TextPart` and set
+  `next_byte = end`.
+
+For example, `"café"` at byte 0 advances `next_byte` to 5. The next chunk
+`"é noir"` at byte 3 contributes only `" noir"`. Concatenating the returned
+parts reproduces the parsed text exactly. Part boundaries can differ from
+the parser's original boundaries.
+
+An unexpected ordinal, offset overflow, invalid UTF-8 slice boundary, gap, or
+index read failure is a backend error. After HTTP headers have been sent, the
+handler terminates the body on error without closing the JSON page.
 
 ## Search
 
@@ -414,7 +442,8 @@ A deployment that rejects a documented option provides partial search compatibil
    transaction. An attribute replacement takes effect without re-embedding a file.
 5. **Build the page.** `DefaultSearcher` joins the surviving candidates to current
    file metadata, applies `max_results`, and returns the matches and `queries_used`
-   in `SearchPage`. The handler maps `queries_used` to `search_query`.
+   in `SearchPage`. Each match retains its full chunk text, including any overlap
+   with other hits. The handler maps `queries_used` to `search_query`.
 
 ## Errors
 
@@ -453,4 +482,4 @@ has its own code and message. [Files error rendering](../../apis/src/openai/file
 | Missing store, attachment, or source | Missing and inaccessible resources have the same outcome per operation. A missing initial source on create returns 404. For attach, map an invalid source to 400 on `file_id` and a missing store to 404. A missing store or attachment on content returns 404. [Create-store errors](../conformance/specs/openai-openapi.yaml#L26598) · [Attach errors](../conformance/specs/openai-openapi.yaml#L27614) |
 | Invalid request or expired store | Return 400 for invalid fields and attach capacity limits. The proposed cursor policy returns 400 naming `before` or `after`. Content returns 400 for an expired store or an unready attachment. Search returns 400 for an expired store. A store metadata read can return the `expired` resource. [Content errors](../conformance/specs/openai-openapi.yaml#L28017) · [Search errors](../conformance/specs/openai-openapi.yaml#L28083) |
 | Access, rate, conflict, or availability | The authorization layer owns the store-update 403. The rate limiter owns 429 and its computed retry delay. For operations with a documented 409, propagate `Retry-After` in positive seconds when a migration supplies a delay. A temporarily unavailable store list returns 503. Backend causes stay internal. [Update authorization](../conformance/specs/openai-openapi.yaml#L26772) · [Conflict header](../conformance/specs/openai-openapi.yaml#L27627) · [Rate-limit response](../conformance/specs/openai-openapi.yaml#L124652) |
-| Worker failure | An unsupported format maps to `unsupported_file`. Malformed content or a document exceeding the processing limit maps to `invalid_file`. Retry transient parser, embedding, content-store, or index failures within the job budget. An exhausted dependency failure maps to `server_error`. Persist only controlled messages. Lease loss ends that worker attempt. [File failure codes](../conformance/specs/openai-openapi.yaml#L81653) |
+| Worker failure | An unsupported format maps to `unsupported_file`. Malformed content or a document exceeding the processing limit maps to `invalid_file`. Retry transient parser, embedding, or index failures within the job budget. An exhausted dependency failure maps to `server_error`. Persist only controlled messages. Lease loss ends that worker attempt. [File failure codes](../conformance/specs/openai-openapi.yaml#L81653) |

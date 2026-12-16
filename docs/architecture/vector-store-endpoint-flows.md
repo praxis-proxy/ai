@@ -117,7 +117,7 @@ sequenceDiagram
     participant S as VectorStoreService
     participant D as SQL catalog
     participant W as Cleanup worker
-    participant B as Content and index backends
+    participant I as VectorIndex
 
     C->>H: Store ID
     H->>S: delete by store ID
@@ -131,8 +131,8 @@ sequenceDiagram
         loop Each retired generation
             W->>D: Claim cleanup
             D-->>W: Generation and cleanup lease
-            W->>B: Discard parsed text and indexed chunks<br/>and fence future writes and seals
-            B-->>W: Both discards acknowledged
+            W->>I: discard(generation)
+            I-->>W: Generation discarded, future writes and seals fenced
             W->>D: finish_cleanup with lease
             D->>D: Verify lease and acknowledge cleanup
         end
@@ -242,7 +242,7 @@ An invalid source returns 400 on `file_id`. A missing store returns 404.
 #### Background ingestion
 
 Once admission commits, `IngestionWorker` can claim the job independently of
-the HTTP response. This flow shows a deployment that stores parsed content.
+the HTTP response. The same generation serves content reads and search.
 [Ingestion protocol](vector-stores.md#ingestion-and-content)
 
 ```mermaid
@@ -253,7 +253,6 @@ sequenceDiagram
     participant W as IngestionWorker
     participant K as Chunker
     participant E as Embedder
-    participant T as ParsedContentStore
     participant I as VectorIndex
 
     W->>D: claim_ingestion
@@ -264,11 +263,11 @@ sequenceDiagram
     W->>P: parse(source)
     P-->>W: Stream of text parts
     W->>K: new(chunking, profile.tokenizer)
+    Note over K: Track ordinal and start_byte across parser parts.
     loop Each text part and one final flush
         alt Next text part
             W->>K: push(part.text)
             K-->>W: Zero or more chunks
-            W->>T: put_part(generation, ordinal, part)
         else Stream ended successfully
             W->>K: finish()
             K-->>W: Any remaining chunks
@@ -281,13 +280,11 @@ sequenceDiagram
         end
     end
     opt Stream, chunking, embedding and writes succeeded
-        W->>T: seal(generation)
-        T-->>W: Durable ordered content
         W->>I: seal(generation)
         I-->>W: Indexed usage bytes
     end
     W->>D: finish_ingestion with outcome
-    alt Both outputs sealed and publish accepted
+    alt Index sealed and publish accepted
         D->>D: Verify current lease, live membership,<br/>source readiness and store deadline
         D->>D: Atomically publish generation and mark completed<br/>with counts, usage and search revision updated
     else Retry or terminal failure accepted
@@ -382,7 +379,7 @@ sequenceDiagram
     D-->>S: Visibility committed
     S-->>H: Success
     H-->>C: 200 vector_store.file.deleted<br/>with file ID and deleted true
-    Note over D: Cleanup targets only the retired parsed<br/>content and indexed chunks for this membership.
+    Note over D: Cleanup discards only this membership's<br/>retired generations from the index.
 ```
 
 ### Retrieve parsed file content
@@ -395,33 +392,40 @@ sequenceDiagram
     participant H as HTTP handler
     participant S as VectorStoreService
     participant D as SQL catalog
-    participant T as Parsed content store
+    participant I as VectorIndex
+    participant A as ContentAssembler
 
     C->>H: Store ID and file ID
     H->>S: content with attachment key
-    S->>D: published_content
+    S->>D: published_content(owner, key)
     D->>D: Check store deadline before attachment lookup,<br/>then check source visibility and publication
     D-->>S: Published generation or current error
     opt Published generation found
         loop Open the generation and retry if a replacement is found
-            S->>T: Open ordered reader for generation
-            T-->>S: Reader or missing material
-            opt Material missing before open
-                S->>D: Resolve current visibility again
+            S->>I: open_chunks(generation)
+            I-->>S: Ordered chunk stream without embeddings<br/>or missing generation
+            opt Generation missing before open
+                S->>D: published_content(owner, key)
                 D-->>S: Current error, same generation or replacement
             end
         end
     end
-    alt Reader is open
-        S-->>H: ContentPage with ordered reader
+    alt Chunk stream is open
+        S->>A: assemble(chunks)
+        A-->>S: Stream of text parts
+        S-->>H: ContentPage with streaming parts
         H-->>C: 200 vector_store.file_content.page<br/>with opening of data array
-        loop Ordered parser parts
-            T-->>H: Stream next text part through reader
-            H-->>C: Stream text item into data array
+        loop As the handler consumes the stream
+            I-->>A: Next ordinal, start_byte and text
+            A->>A: Check order and skip bytes already emitted
+            opt Chunk contributes new bytes
+                A-->>H: TextPart with the unseen suffix
+                H-->>C: Stream text item into data array
+            end
         end
-        alt Reader completes
+        alt Stream completes
             H-->>C: Finish JSON with has_more false and next_page null
-        else Late read failure
+        else Late read or assembly failure
             H-->>C: Terminate response body
         end
     else Reader unavailable
@@ -432,3 +436,5 @@ sequenceDiagram
 
 An open reader can finish after detach. Before headers, a missing store or
 attachment returns 404, and an expired store or unready attachment returns 400.
+See [streaming parsed content](vector-stores.md#streaming-parsed-content) for
+the overlap rules and an example.

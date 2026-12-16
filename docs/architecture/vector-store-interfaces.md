@@ -1,14 +1,16 @@
 # Vector Stores interfaces and dependencies
 
-The diagrams include the proposed option to configure parsed-content storage
-per deployment. The full trait signatures are in the [service design](vector-stores.md).
+Each diagram shows the operations its caller uses. See the
+[service design](vector-stores.md) for the full trait signatures.
 
 ## VectorStoreService
 
-HTTP handlers pass a trusted `StateOwner`. The service uses the catalog for
-store and attachment operations, including resolving published content. It
-delegates search to `Searcher` with the same owner, store ID, and request.
-[Service and response pages](vector-stores.md#service-and-response-pages)
+HTTP handlers pass a trusted `StateOwner`. For [parsed content](vector-stores.md#streaming-parsed-content),
+the service resolves the published generation through the catalog and opens
+an ordered stream of chunks without embeddings. The shared `ContentAssembler`
+turns that stream into non-overlapping text parts with per-read state.
+The service delegates search to `Searcher` with the same owner, store ID, and
+request. [Service and response pages](vector-stores.md#service-and-response-pages)
 
 ```mermaid
 classDiagram
@@ -47,9 +49,13 @@ classDiagram
         +published_content()
     }
 
-    class ParsedContentStore {
+    class VectorIndex {
         <<interface>>
-        +open()
+        +open_chunks(generation)
+    }
+
+    class ContentAssembler {
+        +assemble(chunks)
     }
 
     class Searcher {
@@ -59,7 +65,8 @@ classDiagram
 
     HttpHandlers ..> VectorStoreService
     VectorStoreService ..> VectorStoreCatalog
-    VectorStoreService ..> ParsedContentStore : content when configured
+    VectorStoreService ..> VectorIndex : ordered chunks
+    VectorStoreService ..> ContentAssembler : stream text parts
     VectorStoreService ..> Searcher : search
 ```
 
@@ -118,10 +125,10 @@ classDiagram
 ## IngestionWorker
 
 For each leased generation, the worker opens the source through `FileService`
-and passes it to `FileParser`. It feeds successive text parts to one `Chunker`
-and calls `Embedder` on bounded batches of chunk text, including any chunks
-returned by `finish()`. The worker submits a publish outcome to the catalog
-once it has sealed the index and, when configured, the parsed content.
+and passes it to `FileParser`. One `Chunker` assigns each chunk an ordinal and
+`start_byte` across successive text parts. The worker embeds and indexes bounded
+batches, including any chunks returned by `finish()`. It submits a publish
+outcome to the catalog after sealing the index.
 [Ingestion protocol](vector-stores.md#ingestion-and-content)
 
 ```mermaid
@@ -164,27 +171,20 @@ classDiagram
         +seal(generation)
     }
 
-    class ParsedContentStore {
-        <<interface>>
-        +put_part(generation, ordinal, part)
-        +seal(generation)
-    }
-
     IngestionWorker ..> VectorStoreCatalog : ingestion lease and outcome
     IngestionWorker ..> FileService : source stream
     IngestionWorker ..> FileParser : text parts
     IngestionWorker ..> Chunker : one per claim
     IngestionWorker ..> Embedder : chunk embeddings
     IngestionWorker ..> VectorIndex : embedded chunks
-    IngestionWorker ..> ParsedContentStore : parsed text when configured
 ```
 
 ## Reaper
 
 The reaper claims retired generations from the catalog. Each claim carries the
 generation key and a cleanup lease token. The reaper acknowledges the claim
-after every applicable backend has discarded its output and fenced future
-writes. [Retirement and cleanup](vector-stores.md#ingestion-and-content)
+after the index discards the generation and fences future writes and seals.
+[Retirement and cleanup](vector-stores.md#ingestion-and-content)
 
 ```mermaid
 classDiagram
@@ -203,12 +203,6 @@ classDiagram
         +discard(generation)
     }
 
-    class ParsedContentStore {
-        <<interface>>
-        +discard(generation)
-    }
-
     Reaper ..> VectorStoreCatalog : claims and acknowledgments
     Reaper ..> VectorIndex : discard indexed chunks
-    Reaper ..> ParsedContentStore : generations with parsed content enabled
 ```
