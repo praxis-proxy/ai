@@ -12982,8 +12982,7 @@ def chat_logprob_bytes_client(tmp_path, request, null_target):
     config = config.replace("127.0.0.1:8080", f"127.0.0.1:{port}")
     config = config.replace("127.0.0.1:3001", f"127.0.0.1:{server.server_port}")
     config = _patch_store_backend(config, str(database_path))
-    config_path = tmp_path / "proxy.yaml"
-    config_path.write_text(config)
+    config_path = _persist_config(config)
     log_path = tmp_path / "proxy.log"
     client = OpenAI(
         base_url=f"http://127.0.0.1:{port}/v1", api_key="fixture",
@@ -13016,6 +13015,7 @@ def chat_logprob_bytes_client(tmp_path, request, null_target):
             server.shutdown()
             thread.join()
             server.server_close()
+            os.unlink(config_path)
             if request.session.testsfailed:
                 print(log_path.read_text(), file=sys.stderr)
 
