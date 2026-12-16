@@ -6,9 +6,13 @@
 use async_trait::async_trait;
 use bytes::Bytes;
 use http::HeaderName;
+use praxis_ai_apis::{
+    RecordAiMetadata as _,
+    model_field::{self, ModelScan},
+};
 use praxis_filter::{
-    BodyAccess, BodyMode, FilterAction, FilterError, HttpFilter, HttpFilterContext, builtins::JsonBodyFieldFilter,
-    parse_filter_config,
+    BodyAccess, BodyMode, FilterAction, FilterError, HttpFilter, HttpFilterContext, Rejection,
+    builtins::JsonBodyFieldFilter, parse_filter_config,
 };
 use serde::Deserialize;
 
@@ -46,9 +50,26 @@ fn default_header() -> String {
 
 /// Promotes the JSON `"model"` field from the request body to a request header.
 ///
+/// The promoted value is also published to `model_to_header.model` metadata for
+/// downstream consumers (e.g. the `llm_metrics` model label), so those readers
+/// use the server-validated value instead of a client-supplied request header.
+///
+/// A body whose top-level `model` occurs more than once, including identical
+/// repeats, is refused with HTTP 400 before anything is promoted. The
+/// delegated core extractor keeps the last occurrence, while a backend reading
+/// the forwarded bytes could honor another.
+///
 /// Promotion is deferred until end-of-stream so a later body-writing filter
 /// (for example `llmisvc_model_provider_resolver`) can observe the pending
 /// header in the same `StreamBuffer` pre-read pass.
+///
+/// Body inspection inherits the pipeline's `body_limits.max_buffer_bytes`
+/// and `body_limits.max_request_bytes`; the smaller bound applies. To accept
+/// requests above the default 10 MiB request limit, raise `max_request_bytes`
+/// and ensure `max_buffer_bytes` is at least as large (its default is 64 MiB).
+/// These bounds govern the shared pipeline buffer even when another filter
+/// declares a smaller buffer. Filters can still enforce separate validation
+/// limits while processing the body.
 ///
 /// # YAML configuration
 ///
@@ -138,7 +159,9 @@ impl HttpFilter for ModelToHeaderFilter {
     }
 
     fn request_body_mode(&self) -> BodyMode {
-        self.inner.request_body_mode()
+        // The inner JSON extractor's 10 MiB default would silently prevent
+        // operators from raising the pipeline's configured inspection bound.
+        BodyMode::StreamBuffer { max_bytes: None }
     }
 
     fn response_body_mode(&self) -> BodyMode {
@@ -158,6 +181,14 @@ impl HttpFilter for ModelToHeaderFilter {
         if !end_of_stream {
             return Ok(FilterAction::Continue);
         }
+        // The core extractor collapses repeated keys, so count them first.
+        if body
+            .as_deref()
+            .is_some_and(|raw| matches!(model_field::scan(raw), ModelScan::Duplicate))
+        {
+            tracing::debug!("model_to_header: refusing a repeated top-level model");
+            return Ok(FilterAction::Reject(Rejection::status(400)));
+        }
         if !ctx.request_headers_to_remove.contains(&self.header) {
             ctx.request_headers_to_remove.push(self.header.clone());
             tracing::debug!(
@@ -165,16 +196,30 @@ impl HttpFilter for ModelToHeaderFilter {
                 "model_to_header: dropping client-supplied promotion header (anti-spoofing)"
             );
         }
-        self.inner.on_request_body(ctx, body, end_of_stream).await
+        let appended_from = ctx.extra_request_headers.len();
+        let action = self.inner.on_request_body(ctx, body, end_of_stream).await?;
+        // The promoted value is published as `model_to_header.model` metadata so
+        // downstream consumers (e.g. the `llm_metrics` model label) can read a
+        // server-validated model instead of a client-supplied request header.
+        let model = ctx
+            .extra_request_headers
+            .iter()
+            .skip(appended_from)
+            .find(|(name, _)| name.as_ref().eq_ignore_ascii_case(self.header.as_str()))
+            .map(|(_, value)| value.clone());
+        if let Some(model) = model {
+            ctx.record_ai_metadata(crate::llm_metrics::META_MODEL_TO_HEADER_MODEL, model);
+        }
+        Ok(action)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,
         end_of_stream: bool,
     ) -> Result<FilterAction, FilterError> {
-        self.inner.on_response_body(ctx, body, end_of_stream)
+        self.inner.on_response_body(ctx, body, end_of_stream).await
     }
 }
 
@@ -192,6 +237,8 @@ impl HttpFilter for ModelToHeaderFilter {
     reason = "tests"
 )]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     #[test]
@@ -240,17 +287,36 @@ mod tests {
         let filter = ModelToHeaderFilter::from_config(&serde_yaml::Value::Null).unwrap();
         assert_eq!(
             filter.request_body_access(),
-            BodyAccess::ReadOnly,
-            "body access should delegate to inner"
+            BodyAccess::ReadOnly(praxis_filter::BodyRequirement::Required),
+            "body access should delegate to the required body inspector"
         );
-        assert!(
-            matches!(
-                filter.request_body_mode(),
-                BodyMode::StreamBuffer {
-                    max_bytes: Some(limit)
-                } if limit > 0
-            ),
-            "body mode should be StreamBuffer with a default size limit"
+        assert_eq!(
+            filter.request_body_mode(),
+            BodyMode::StreamBuffer { max_bytes: None },
+            "inspection should inherit the configured pipeline limits"
+        );
+    }
+
+    #[test]
+    fn inherited_bounds_govern_the_shared_buffer_with_other_filters() {
+        let mut entries = serde_yaml::from_str::<Vec<praxis_core::config::FilterEntry>>(
+            "
+- filter: model_to_header
+- filter: prompt_enrich
+  max_body_bytes: 1024
+  prepend: [{role: system, content: hello}]
+",
+        )
+        .unwrap();
+        let mut pipeline = praxis_filter::FilterPipeline::build(&mut entries, &crate::build_ai_registry()).unwrap();
+        let limits = serde_yaml::from_str("max_request_bytes: 33554432\nmax_buffer_bytes: 33554432").unwrap();
+        pipeline.configure_body_limits(&limits, false).unwrap();
+        assert_eq!(
+            pipeline.body_capabilities().request_body_mode,
+            BodyMode::StreamBuffer {
+                max_bytes: Some(33_554_432)
+            },
+            "filter mode declarations request shared capacity; listener bounds are the hard limits"
         );
     }
 
@@ -383,6 +449,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rejects_repeated_top_level_model_before_promotion() {
+        let filter = ModelToHeaderFilter::from_config(&serde_yaml::Value::Null).unwrap();
+        for json in [
+            br#"{"model":"a","model":"b"}"#.as_slice(),
+            br#"{"model":"a","prompt":"hi","model":"a"}"#,
+            br#"{"model":"a","mo\u0064el":"b"}"#,
+        ] {
+            let req = crate::test_utils::make_request(http::Method::POST, "/v1/chat");
+            let mut ctx = crate::test_utils::make_filter_context(&req);
+            let mut body = Some(Bytes::copy_from_slice(json));
+
+            let action = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap();
+
+            let json = String::from_utf8_lossy(json);
+            assert!(
+                matches!(&action, FilterAction::Reject(r) if r.status == 400),
+                "repeated model must be refused: {json}"
+            );
+            assert!(ctx.extra_request_headers.is_empty(), "nothing is promoted: {json}");
+            assert!(
+                ctx.filter_metadata
+                    .get(crate::llm_metrics::META_MODEL_TO_HEADER_MODEL)
+                    .is_none(),
+                "no model metadata is published: {json}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn promotes_single_top_level_model_beside_nested_models() {
+        let filter = ModelToHeaderFilter::from_config(&serde_yaml::Value::Null).unwrap();
+        let req = crate::test_utils::make_request(http::Method::POST, "/v1/chat");
+        let mut ctx = crate::test_utils::make_filter_context(&req);
+        let json = br#"{"model":"top","metadata":{"model":"nested"},"tools":[{"model":"x"}]}"#;
+        let mut body = Some(Bytes::from_static(json));
+
+        let action = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap();
+
+        assert!(matches!(action, FilterAction::BodyDone), "single model promotes");
+        assert_eq!(ctx.extra_request_headers[0].1, "top", "the top-level model is promoted");
+    }
+
+    #[tokio::test]
     async fn on_request_is_noop() {
         let filter = ModelToHeaderFilter::from_config(&serde_yaml::Value::Null).unwrap();
         let req = crate::test_utils::make_request(http::Method::POST, "/v1/chat");
@@ -439,18 +548,123 @@ mod tests {
         );
     }
 
-    #[test]
-    fn on_response_body_delegates_to_inner() {
+    #[tokio::test]
+    async fn on_response_body_delegates_to_inner() {
         let filter = ModelToHeaderFilter::from_config(&serde_yaml::Value::Null).unwrap();
         let req = crate::test_utils::make_request(http::Method::POST, "/v1/chat");
         let mut ctx = crate::test_utils::make_filter_context(&req);
         let mut body = Some(Bytes::from_static(b"response data"));
 
-        let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+        let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
 
         assert!(
             matches!(action, FilterAction::Continue),
             "on_response_body should delegate to inner and return Continue"
         );
+    }
+
+    #[tokio::test]
+    async fn on_request_body_publishes_model_metadata() {
+        let filter = ModelToHeaderFilter::from_config(&serde_yaml::Value::Null).unwrap();
+        let mut req = crate::test_utils::make_request(http::Method::POST, "/v1/chat/completions");
+        req.headers
+            .insert("x-model", http::HeaderValue::from_static("client-spoofed-model"));
+        let mut ctx = crate::test_utils::make_filter_context(&req);
+        let mut body = Some(Bytes::from_static(br#"{"model":"gpt-x","messages":[]}"#));
+
+        drop(filter.on_request_body(&mut ctx, &mut body, true).await.unwrap());
+        assert_eq!(
+            ctx.filter_metadata.get(crate::llm_metrics::META_MODEL_TO_HEADER_MODEL),
+            Some("gpt-x"),
+            "model_to_header should publish the promoted body model, not a spoofed client header"
+        );
+    }
+
+    #[tokio::test]
+    async fn on_request_body_without_model_publishes_nothing() {
+        let filter = ModelToHeaderFilter::from_config(&serde_yaml::Value::Null).unwrap();
+        let req = crate::test_utils::make_request(http::Method::POST, "/v1/chat/completions");
+        let mut ctx = crate::test_utils::make_filter_context(&req);
+        let mut body = Some(Bytes::from_static(br#"{"messages":[]}"#));
+
+        drop(filter.on_request_body(&mut ctx, &mut body, true).await.unwrap());
+        assert_eq!(
+            ctx.filter_metadata.get(crate::llm_metrics::META_MODEL_TO_HEADER_MODEL),
+            None,
+            "no model in the body should publish no model metadata"
+        );
+    }
+
+    /// Report the duplicate-model traversal this filter adds before delegation.
+    ///
+    /// `scan_ns` isolates the added pass; `hook_ns` also includes the delegated
+    /// `JsonBodyFieldFilter` parse of the same bytes. Every fixture keeps `model`
+    /// first and pads one string, so both passes read the whole document.
+    /// Iteration counts shrink with body size to bound total runtime.
+    #[tokio::test]
+    #[ignore = "manual latency microbenchmark; run optimized with --ignored --nocapture"]
+    #[expect(
+        clippy::print_stderr,
+        reason = "manual benchmark reports timings without a platform-dependent threshold"
+    )]
+    async fn duplicate_model_scan_latency_microbenchmark() {
+        let filter = ModelToHeaderFilter::from_config(&serde_yaml::Value::Null).unwrap();
+        let request = crate::test_utils::make_request(http::Method::POST, "/v1/chat/completions");
+        for (prompt_bytes, iterations) in [
+            (64_usize, 10_000_usize),
+            (1_024, 10_000),
+            (16_384, 4_000),
+            (262_144, 500),
+            (1_048_576, 128),
+        ] {
+            let raw = benchmark_body(prompt_bytes);
+            let iterations_u128 = iterations as u128;
+
+            let scan_started = std::time::Instant::now();
+            for _iteration in 0..iterations {
+                std::hint::black_box(model_field::scan(std::hint::black_box(&raw)));
+            }
+            let scan_nanos = scan_started.elapsed().as_nanos() / iterations_u128;
+
+            let hook_started = std::time::Instant::now();
+            for _iteration in 0..iterations {
+                run_benchmark_hook(filter.as_ref(), &request, &raw).await;
+            }
+            let hook_nanos = hook_started.elapsed().as_nanos() / iterations_u128;
+
+            eprintln!(
+                "model_to_header body_bytes={} prompt_bytes={prompt_bytes} iterations={iterations} scan_ns={scan_nanos} hook_ns={hook_nanos}",
+                raw.len()
+            );
+        }
+    }
+
+    /// Build a single-model body whose padded user message sets its size.
+    fn benchmark_body(prompt_bytes: usize) -> Bytes {
+        let raw = Bytes::from(
+            json!({
+                "model": "gpt-4.1",
+                "messages": [{ "role": "user", "content": "x".repeat(prompt_bytes) }],
+            })
+            .to_string(),
+        );
+        assert!(
+            matches!(model_field::scan(&raw), ModelScan::One(_)),
+            "fixture must carry exactly one top-level model"
+        );
+        raw
+    }
+
+    /// Run one end-of-stream body hook with a fresh context.
+    async fn run_benchmark_hook(filter: &dyn HttpFilter, request: &praxis_filter::Request, raw: &Bytes) {
+        let mut ctx = crate::test_utils::make_filter_context(request);
+        // Each invocation owns the body it may replace; Bytes shares the fixture allocation.
+        let mut body = Some(std::hint::black_box(raw.clone()));
+        let action = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap();
+        assert!(
+            matches!(action, FilterAction::Continue | FilterAction::BodyDone),
+            "fixture must forward after promotion"
+        );
+        std::hint::black_box((body, ctx.filter_metadata, ctx.extra_request_headers));
     }
 }

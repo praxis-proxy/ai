@@ -9,7 +9,7 @@
 
 mod config;
 
-use std::borrow::Cow;
+use std::{borrow::Cow, sync::Arc};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -17,13 +17,13 @@ use praxis_filter::{
     BodyAccess, BodyMode, FilterAction, FilterError, HttpFilter, HttpFilterContext, parse_filter_config,
 };
 use serde_json::Value;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use self::config::{AnthropicMessagesToChatCompletionsStreamConfig, build_config};
 use crate::{
     anthropic::{
         messages_to_chat_completions::client_stop_sequences,
-        wire::{ContentBlock, MessageDeltaUsage, MessageUsage},
+        wire::{ContentBlock, MessageDeltaUsage, MessageUsage, non_cached_input_tokens},
     },
     is_event_stream_content_type,
 };
@@ -32,64 +32,8 @@ use crate::{
 // Constants
 // -----------------------------------------------------------------------------
 
-/// Metadata key for the partial line buffer between chunks.
-const LINE_BUFFER_KEY: &str = "anthropic_stream.line_buffer";
-
-/// Metadata key for the internal streaming state.
-const STREAM_STATE_KEY: &str = "anthropic_stream.state";
-
-/// Internal stream state value recorded after emitting `message_start`.
-const STREAM_STATE_STARTED: &str = "started";
-
-/// Internal stream state value recorded after emitting a terminal error event.
-const STREAM_STATE_FAILED: &str = "failed";
-
-/// OpenAI Chat Completions SSE sentinel that marks logical stream completion.
+/// OpenAI logical stream completion sentinel.
 const OPENAI_DONE_SENTINEL: &str = "[DONE]";
-
-/// Metadata key tracking whether a text content block is open.
-const TEXT_BLOCK_OPEN_KEY: &str = "anthropic_stream.text_block_open";
-
-/// Metadata key prefix for per-tool-call content block state.
-const TOOL_BLOCK_KEY_PREFIX: &str = "anthropic_stream.tool_block.";
-
-/// Metadata key suffix for a tool call's Anthropic content block index.
-const TOOL_BLOCK_INDEX_SUFFIX: &str = ".index";
-
-/// Metadata key suffix tracking whether a tool call's content block is open.
-const TOOL_BLOCK_OPEN_SUFFIX: &str = ".open";
-
-/// Metadata key counting distinct tool-call content blocks opened so far.
-///
-/// Each opened block pins per-block state (index and open/closed flag)
-/// for the response's lifetime; this count bounds that growth against
-/// `max_tool_blocks`. The trailing token is `tool_block_count`, not
-/// `tool_block.<key>`, so it never matches [`TOOL_BLOCK_KEY_PREFIX`].
-const TOOL_BLOCK_COUNT_KEY: &str = "anthropic_stream.tool_block_count";
-
-/// Metadata key for the finish reason from the upstream provider.
-const FINISH_REASON_KEY: &str = "anthropic_stream.finish_reason";
-
-/// Metadata key for the client stop sequence the upstream reported as matched.
-const STOP_SEQUENCE_KEY: &str = "anthropic_stream.stop_sequence";
-
-/// Metadata key for accumulated output token count.
-const OUTPUT_TOKENS_KEY: &str = "anthropic_stream.output_tokens";
-
-/// Metadata key for accumulated input (prompt) token count.
-const INPUT_TOKENS_KEY: &str = "anthropic_stream.input_tokens";
-
-/// Metadata key for cached input token count.
-const CACHE_READ_TOKENS_KEY: &str = "anthropic_stream.cache_read_tokens";
-
-/// Metadata key for the current content block index.
-const BLOCK_INDEX_KEY: &str = "anthropic_stream.block_index";
-
-/// Metadata key for incomplete UTF-8 bytes (hex-encoded) between chunks.
-const UTF8_BUFFER_KEY: &str = "anthropic_stream.utf8_buffer";
-
-/// Metadata key indicating the filter is armed for streaming transformation.
-const ARMED_KEY: &str = "anthropic_stream.armed";
 
 // -----------------------------------------------------------------------------
 // AnthropicMessagesToChatCompletionsStreamFilter
@@ -152,13 +96,19 @@ impl AnthropicMessagesToChatCompletionsStreamFilter {
         bytes: &Bytes,
         end_of_stream: bool,
     ) -> Result<Option<Bytes>, FilterError> {
-        decode_and_process_chunk(
-            ctx,
+        let mut state = ctx.remove_filter_state::<StreamState>().unwrap_or_default();
+        state.stop_sequences.get_or_insert_with(|| client_stop_sequences(ctx));
+        let result = decode_and_process_chunk(
+            &mut state,
             bytes,
             end_of_stream,
             self.config.max_partial_event_bytes,
             self.config.max_tool_blocks,
-        )
+        );
+        if result.is_ok() && !end_of_stream {
+            ctx.insert_filter_state(state);
+        }
+        result
     }
 }
 
@@ -177,7 +127,7 @@ impl HttpFilter for AnthropicMessagesToChatCompletionsStreamFilter {
     }
 
     fn response_body_access(&self) -> BodyAccess {
-        BodyAccess::ReadWrite
+        BodyAccess::ReadWrite(praxis_filter::BodyRequirement::Optional)
     }
 
     fn response_body_mode(&self) -> BodyMode {
@@ -190,11 +140,12 @@ impl HttpFilter for AnthropicMessagesToChatCompletionsStreamFilter {
     }
 
     async fn on_response(&self, ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
+        ctx.remove_filter_state::<StreamState>();
         if !should_arm(ctx) {
             return Ok(FilterAction::Continue);
         }
 
-        ctx.set_metadata(ARMED_KEY, "true".to_owned());
+        ctx.insert_filter_state(StreamState::default());
 
         if let Some(resp) = &mut ctx.response_header {
             resp.headers.remove(http::header::CONTENT_LENGTH);
@@ -207,7 +158,7 @@ impl HttpFilter for AnthropicMessagesToChatCompletionsStreamFilter {
         Ok(FilterAction::Continue)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,
@@ -217,7 +168,10 @@ impl HttpFilter for AnthropicMessagesToChatCompletionsStreamFilter {
             return Ok(FilterAction::Continue);
         }
 
-        if is_stream_failed(ctx) {
+        if ctx.get_filter_state::<StreamState>().is_some_and(is_stream_failed) {
+            if end_of_stream {
+                ctx.remove_filter_state::<StreamState>();
+            }
             if body.is_some() {
                 *body = Some(Bytes::new());
             }
@@ -254,16 +208,15 @@ impl HttpFilter for AnthropicMessagesToChatCompletionsStreamFilter {
 /// the valid prefix, buffer any trailing incomplete sequence, and
 /// run SSE processing on the valid portion.
 fn decode_and_process_chunk(
-    ctx: &mut HttpFilterContext<'_>,
+    state: &mut StreamState,
     bytes: &Bytes,
     end_of_stream: bool,
     max_partial_event_bytes: usize,
     max_tool_blocks: usize,
 ) -> Result<Option<Bytes>, FilterError> {
-    let combined = combine_pending_utf8(ctx, bytes);
-    let Some(valid_up_to) = valid_utf8_prefix_len(ctx, combined.as_slice(), end_of_stream) else {
+    let combined = combine_pending_utf8(state, bytes);
+    let Some(valid_up_to) = valid_utf8_prefix_len(state, combined.as_slice(), end_of_stream) else {
         // Never mix raw upstream bytes into an Anthropic event stream.
-        ctx.filter_metadata.remove(LINE_BUFFER_KEY);
         return Err(FilterError::from(
             "anthropic_messages_to_chat_completions_stream: upstream SSE contains malformed UTF-8",
         ));
@@ -279,23 +232,29 @@ fn decode_and_process_chunk(
         return Ok(None);
     }
 
-    process_sse_chunk(ctx, chunk_str, end_of_stream, max_partial_event_bytes, max_tool_blocks).map(Some)
+    process_sse_chunk(
+        state,
+        chunk_str,
+        end_of_stream,
+        max_partial_event_bytes,
+        max_tool_blocks,
+    )
+    .map(Some)
 }
 
 /// Prefix any incomplete UTF-8 bytes retained from the previous chunk.
-fn combine_pending_utf8<'a>(ctx: &mut HttpFilterContext<'_>, bytes: &'a Bytes) -> CombinedUtf8Chunk<'a> {
-    match ctx.filter_metadata.remove(UTF8_BUFFER_KEY) {
-        Some(hex) => {
-            let mut pending = decode_hex_bytes(&hex);
-            pending.extend_from_slice(bytes);
-            CombinedUtf8Chunk::Owned(pending)
-        },
-        None => CombinedUtf8Chunk::Borrowed(bytes),
+fn combine_pending_utf8<'a>(state: &mut StreamState, bytes: &'a Bytes) -> CombinedUtf8Chunk<'a> {
+    let mut pending = std::mem::take(&mut state.utf8);
+    if pending.is_empty() {
+        CombinedUtf8Chunk::Borrowed(bytes)
+    } else {
+        pending.extend_from_slice(bytes);
+        CombinedUtf8Chunk::Owned(pending)
     }
 }
 
 /// Find the valid UTF-8 prefix and retain only a trailing incomplete suffix.
-fn valid_utf8_prefix_len(ctx: &mut HttpFilterContext<'_>, combined: &[u8], end_of_stream: bool) -> Option<usize> {
+fn valid_utf8_prefix_len(state: &mut StreamState, combined: &[u8], end_of_stream: bool) -> Option<usize> {
     match std::str::from_utf8(combined) {
         Ok(_) => Some(combined.len()),
         Err(e) if e.error_len().is_none() => {
@@ -307,8 +266,7 @@ fn valid_utf8_prefix_len(ctx: &mut HttpFilterContext<'_>, combined: &[u8], end_o
             if tail.len() > 3 {
                 return None;
             }
-            ctx.filter_metadata
-                .insert(UTF8_BUFFER_KEY.to_owned(), encode_hex_bytes(tail));
+            state.utf8.extend_from_slice(tail);
             Some(valid)
         },
         Err(_) => None,
@@ -334,6 +292,122 @@ impl CombinedUtf8Chunk<'_> {
     }
 }
 
+/// Incremental normalized event buffer. Scanning resumes at the last byte
+/// inspected, including one byte of overlap for a split blank line.
+#[derive(Default)]
+struct EventBuffer {
+    /// Normalized partial event text.
+    text: String,
+    /// Next delimiter search offset, including one byte of overlap.
+    scanned: usize,
+    /// A trailing CR may belong to a split CRLF pair.
+    pending_cr: bool,
+    /// A normalized trailing CR still consumes a following LF from the wire.
+    emitted_cr: bool,
+}
+
+impl EventBuffer {
+    /// Find the next blank line without rescanning the retained prefix.
+    fn next_event_end(&self) -> Option<usize> {
+        self.text
+            .as_bytes()
+            .get(self.scanned..)?
+            .windows(2)
+            .position(|pair| pair == b"\n\n")
+            .map(|offset| self.scanned + offset)
+    }
+
+    /// Consume the LF half of a CRLF whose CR was already emitted.
+    fn skip_split_lf<'a>(&mut self, chunk: &'a str) -> &'a str {
+        if chunk.is_empty() {
+            return chunk;
+        }
+        if std::mem::take(&mut self.emitted_cr) {
+            chunk.strip_prefix('\n').unwrap_or(chunk)
+        } else {
+            chunk
+        }
+    }
+
+    /// Append and normalize only incoming text, preserving a split CRLF pair.
+    fn append(&mut self, chunk_str: &str, end_of_stream: bool) {
+        let mut incoming = chunk_str;
+        if self.pending_cr {
+            self.text.push('\n');
+            incoming = incoming.strip_prefix('\n').unwrap_or(incoming);
+        }
+        // Two consecutive bare CRs complete a blank line immediately,
+        // including when the pair spans chunks.
+        let flush_cr_pair = self.pending_cr && chunk_str == "\r";
+        let (text, pending_cr) = split_deferred_trailing_cr(incoming, end_of_stream || flush_cr_pair);
+        self.emitted_cr = !pending_cr && text.ends_with('\r');
+        self.pending_cr = pending_cr;
+        self.text.push_str(&normalize_line_endings(text));
+    }
+}
+
+/// Progress of the client-visible stream.
+#[derive(Default)]
+enum StreamProgress {
+    /// No message start has been emitted.
+    #[default]
+    Waiting,
+    /// A message is in progress.
+    Started,
+    /// A terminal error was emitted; suppress subsequent chunks.
+    Failed,
+}
+
+/// Private state owned by one pipeline filter instance.
+#[derive(Default)]
+struct StreamState {
+    /// Incremental SSE framing state.
+    buffer: EventBuffer,
+    /// Client stop sequences used to validate an upstream match.
+    stop_sequences: Option<Arc<[String]>>,
+    /// Incomplete UTF-8 suffix, at most three bytes.
+    utf8: Vec<u8>,
+    /// Message and terminal-error progress.
+    progress: StreamProgress,
+    /// Whether the current text block needs closing.
+    text_open: bool,
+    /// Whether the current thinking block needs closing.
+    thinking_open: bool,
+    /// Next Anthropic content block index.
+    block_index: u32,
+    /// Number of distinct tool blocks opened against the configured limit.
+    tool_count: usize,
+    /// Upstream tool index to Anthropic index and open flag.
+    tools: std::collections::HashMap<String, (u32, bool)>,
+    /// Most recently reported upstream finish reason.
+    finish_reason: Option<String>,
+    /// Matched client-provided stop sequence.
+    stop_sequence: Option<String>,
+    /// Most recently reported completion token count.
+    output_tokens: u64,
+    /// Most recently reported prompt token count.
+    input_tokens: Option<u64>,
+    /// Most recently reported cached prompt token count.
+    cache_read_tokens: Option<u64>,
+    /// Cached prompt token count emitted in the opening `message_start`.
+    start_cache_read_tokens: Option<u64>,
+}
+
+/// Seed or access instance state in direct-hook tests.
+#[cfg(test)]
+#[expect(
+    clippy::expect_used,
+    reason = "pipeline assigns a filter ID and this filter owns its state slot"
+)]
+fn state_mut<'a>(state: &'a mut HttpFilterContext<'_>) -> &'a mut StreamState {
+    if state.get_filter_state::<StreamState>().is_none() {
+        state.insert_filter_state(StreamState::default());
+    }
+    state
+        .get_filter_state_mut::<StreamState>()
+        .expect("stream filter requires pipeline instance ID")
+}
+
 /// Parse SSE event boundaries from the combined buffer, transform
 /// each complete event, and store any leftover partial data.
 ///
@@ -342,54 +416,94 @@ impl CombinedUtf8Chunk<'_> {
 /// end-of-stream because it might be the first half of a `\r\n`
 /// pair split across chunks.
 fn process_sse_chunk(
-    ctx: &mut HttpFilterContext<'_>,
+    state: &mut StreamState,
     chunk_str: &str,
     end_of_stream: bool,
     max_partial_event_bytes: usize,
     max_tool_blocks: usize,
 ) -> Result<Bytes, FilterError> {
-    let leftover = ctx.filter_metadata.get(LINE_BUFFER_KEY).map(String::as_str);
-    let combined = combine_chunk_with_leftover(leftover, chunk_str);
-    let (to_normalize, pending_cr) = split_deferred_trailing_cr(combined.as_ref(), end_of_stream);
-    let normalized = normalize_line_endings(to_normalize);
-    let mut output = Vec::new();
-    let remaining = process_complete_event_blocks(ctx, &normalized, &mut output, max_tool_blocks)?;
-
-    let to_buffer = if pending_cr {
-        format!("{remaining}\r")
-    } else {
-        remaining.to_owned()
-    };
-
-    store_line_buffer(ctx, to_buffer, max_partial_event_bytes)?;
-
-    if output.is_empty() {
-        Ok(Bytes::new())
-    } else {
-        Ok(Bytes::from(output))
+    let chunk_str = state.buffer.skip_split_lf(chunk_str);
+    if state.buffer.text.is_empty() && !state.buffer.pending_cr {
+        return process_unbuffered_chunk(
+            state,
+            chunk_str,
+            end_of_stream,
+            max_partial_event_bytes,
+            max_tool_blocks,
+        );
     }
-}
-
-/// Transform complete SSE event blocks and return the unconsumed suffix.
-fn process_complete_event_blocks<'a>(
-    ctx: &mut HttpFilterContext<'_>,
-    mut remaining: &'a str,
-    output: &mut Vec<u8>,
-    max_tool_blocks: usize,
-) -> Result<&'a str, FilterError> {
-    while let Some((event_block, rest)) = remaining.split_once("\n\n") {
-        remaining = rest;
-        process_event_block(ctx, event_block, output, max_tool_blocks)?;
-        if is_stream_failed(ctx) {
-            return Ok("");
+    let mut buffer = std::mem::take(&mut state.buffer);
+    buffer.append(chunk_str, end_of_stream);
+    let mut output = Vec::new();
+    let mut consumed = 0;
+    while let Some(end) = buffer.next_event_end() {
+        let block = buffer.text.get(consumed..end).ok_or("invalid SSE event boundary")?;
+        process_event_block(state, block, &mut output, max_tool_blocks)?;
+        consumed = end + 2;
+        buffer.scanned = consumed;
+        if is_stream_failed(state) {
+            return Ok(Bytes::from(output));
         }
     }
-    Ok(remaining)
+    store_event_buffer(state, buffer, consumed, end_of_stream, max_partial_event_bytes)?;
+    Ok(Bytes::from(output))
+}
+
+/// Borrow complete incoming events and retain only an unfinished tail.
+fn process_unbuffered_chunk(
+    state: &mut StreamState,
+    chunk: &str,
+    end_of_stream: bool,
+    max_partial_event_bytes: usize,
+    max_tool_blocks: usize,
+) -> Result<Bytes, FilterError> {
+    let (text, pending_cr) = split_deferred_trailing_cr(chunk, end_of_stream);
+    let normalized = normalize_line_endings(text);
+    let mut remaining = normalized.as_ref();
+    let mut output = Vec::new();
+    while let Some((block, tail)) = remaining.split_once("\n\n") {
+        process_event_block(state, block, &mut output, max_tool_blocks)?;
+        if is_stream_failed(state) {
+            return Ok(Bytes::from(output));
+        }
+        remaining = tail;
+    }
+    let mut buffer = EventBuffer::default();
+    buffer.text.push_str(remaining);
+    buffer.pending_cr = pending_cr;
+    buffer.emitted_cr = !pending_cr && text.ends_with('\r');
+    store_event_buffer(state, buffer, 0, end_of_stream, max_partial_event_bytes)?;
+    Ok(Bytes::from(output))
+}
+
+/// Compact completed events once, enforce the partial-event limit, and retain
+/// the owned buffer until the next chunk or transport EOF.
+fn store_event_buffer(
+    state: &mut StreamState,
+    mut buffer: EventBuffer,
+    consumed: usize,
+    end_of_stream: bool,
+    max_partial_event_bytes: usize,
+) -> Result<(), FilterError> {
+    if consumed != 0 {
+        buffer.text.drain(..consumed);
+    }
+    buffer.scanned = buffer.text.len().saturating_sub(1);
+    if buffer.text.len() + usize::from(buffer.pending_cr) > max_partial_event_bytes {
+        return Err(format!(
+            "Anthropic Messages stream event exceeds a size limit set by the platform administrator (maximum {max_partial_event_bytes} bytes). Ask your platform administrator to increase the translation event size limit or check why the upstream sends oversized events."
+        ).into());
+    }
+    if !end_of_stream && (!buffer.text.is_empty() || buffer.pending_cr || buffer.emitted_cr) {
+        state.buffer = buffer;
+    }
+    Ok(())
 }
 
 /// Prefix the current chunk with any buffered incomplete SSE text.
 ///
 /// Returns borrowed `chunk_str` when there is no leftover prefix.
+#[cfg(test)]
 fn combine_chunk_with_leftover<'a>(leftover: Option<&str>, chunk_str: &'a str) -> Cow<'a, str> {
     match leftover {
         Some(prefix) if !prefix.is_empty() => {
@@ -413,39 +527,14 @@ fn split_deferred_trailing_cr(combined: &str, end_of_stream: bool) -> (&str, boo
         .map_or((combined, false), |without| (without, true))
 }
 
-/// Store bounded incomplete SSE event data between response chunks.
-fn store_line_buffer(
-    ctx: &mut HttpFilterContext<'_>,
-    buffer: String,
-    max_partial_event_bytes: usize,
-) -> Result<(), FilterError> {
-    if buffer.is_empty() {
-        ctx.filter_metadata.remove(LINE_BUFFER_KEY);
-        return Ok(());
-    }
-
-    if buffer.len() > max_partial_event_bytes {
-        ctx.filter_metadata.remove(LINE_BUFFER_KEY);
-        let msg = format!(
-            "anthropic_messages_to_chat_completions_stream: incomplete SSE event exceeds {max_partial_event_bytes} bytes"
-        );
-        return Err(msg.into());
-    }
-
-    ctx.filter_metadata.insert(LINE_BUFFER_KEY.to_owned(), buffer);
-    Ok(())
-}
-
 /// Whether the filter has been armed in the response phase.
 fn is_armed(ctx: &HttpFilterContext<'_>) -> bool {
-    ctx.filter_metadata.get(ARMED_KEY).is_some_and(|v| v == "true")
+    ctx.get_filter_state::<StreamState>().is_some()
 }
 
 /// Whether a terminal error event has already ended the client-visible stream.
-fn is_stream_failed(ctx: &HttpFilterContext<'_>) -> bool {
-    ctx.filter_metadata
-        .get(STREAM_STATE_KEY)
-        .is_some_and(|v| v == STREAM_STATE_FAILED)
+fn is_stream_failed(state: &StreamState) -> bool {
+    matches!(state.progress, StreamProgress::Failed)
 }
 
 /// Whether the filter should arm: streaming request, SSE Content-Type, success status.
@@ -469,7 +558,7 @@ fn should_arm(ctx: &HttpFilterContext<'_>) -> bool {
     let is_encoded = ctx
         .response_header
         .as_ref()
-        .is_some_and(|response| response.headers.contains_key(http::header::CONTENT_ENCODING));
+        .is_some_and(|response| !super::has_identity_encoding(&response.headers));
     if is_encoded {
         debug!("streaming SSE response is encoded; skipping stream transformation");
         return false;
@@ -509,7 +598,7 @@ fn is_streaming_request(ctx: &HttpFilterContext<'_>) -> bool {
 /// silently discarded, which would erase their content from a stream that still
 /// reports success.
 fn process_event_block(
-    ctx: &mut HttpFilterContext<'_>,
+    state: &mut StreamState,
     block: &str,
     output: &mut Vec<u8>,
     max_tool_blocks: usize,
@@ -537,9 +626,9 @@ fn process_event_block(
 
     if let Some(data) = event_data {
         if data == OPENAI_DONE_SENTINEL {
-            emit_done(ctx, output);
+            emit_done(state, output);
         } else {
-            transform_data_event(ctx, &data, output, max_tool_blocks)?;
+            transform_data_event(state, &data, output, max_tool_blocks)?;
         }
     }
 
@@ -549,6 +638,10 @@ fn process_event_block(
 /// Parse a non-sentinel SSE data event as a Chat Completions chunk and
 /// transform it into Anthropic events.
 ///
+/// A chunk carrying a top-level `error` member ends the client-visible stream
+/// with a terminal Anthropic error event, because backends report a failed
+/// generation in-band instead of closing a 200 response.
+///
 /// # Errors
 ///
 /// Returns [`FilterError`] when `data` is not valid JSON, is not a JSON object,
@@ -557,7 +650,7 @@ fn process_event_block(
 /// any text, tool call, finish reason, or usage it carried while the
 /// transformed stream still reports success.
 fn transform_data_event(
-    ctx: &mut HttpFilterContext<'_>,
+    state: &mut StreamState,
     data: &str,
     output: &mut Vec<u8>,
     max_tool_blocks: usize,
@@ -572,7 +665,11 @@ fn transform_data_event(
             "anthropic_messages_to_chat_completions_stream: upstream SSE data event is not a JSON object",
         ));
     }
-    transform_chunk(ctx, &chunk, output, max_tool_blocks)
+    if let Some(error) = chunk.get("error").filter(|error| !error.is_null()) {
+        reject_upstream_error(state, error, output);
+        return Ok(());
+    }
+    transform_chunk(state, &chunk, output, max_tool_blocks)
 }
 
 // -----------------------------------------------------------------------------
@@ -581,62 +678,147 @@ fn transform_data_event(
 
 /// Transform a single `OpenAI` SSE chunk into Anthropic events.
 fn transform_chunk(
-    ctx: &mut HttpFilterContext<'_>,
+    state: &mut StreamState,
     chunk: &Value,
     output: &mut Vec<u8>,
     max_tool_blocks: usize,
 ) -> Result<(), FilterError> {
-    let started = ctx
-        .filter_metadata
-        .get(STREAM_STATE_KEY)
-        .is_some_and(|v| v == STREAM_STATE_STARTED);
-
-    if !started {
-        emit_message_start(ctx, chunk, output);
+    let choice = extract_first_choice(chunk);
+    if choice.is_some_and(|choice| reject_untranslatable_choice(state, choice, output)) {
+        return Ok(());
     }
 
-    if let Some(choice) = extract_first_choice(chunk) {
+    let started = matches!(state.progress, StreamProgress::Started);
+
+    // Retain usage before emitting `message_start` so a prompt token count
+    // carried by the first upstream chunk reaches the opening event.
+    extract_usage_tokens(state, chunk);
+
+    if !started {
+        emit_message_start(state, chunk, output);
+    }
+
+    if let Some(choice) = choice {
         if let Some(delta) = choice.get("delta") {
-            transform_delta(ctx, delta, output, max_tool_blocks)?;
+            transform_delta(state, delta, output, max_tool_blocks)?;
+            if is_stream_failed(state) {
+                return Ok(());
+            }
         }
         if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
-            ctx.set_metadata(FINISH_REASON_KEY, reason.to_owned());
+            state.finish_reason = Some(reason.to_owned());
         }
         // vLLM reports the matched stop string in a choice-level `stop_reason`;
         // only a client-provided sequence may be reported back as one.
         if let Some(matched) = choice.get("stop_reason").and_then(Value::as_str)
-            && client_stop_sequences(ctx).iter().any(|sequence| sequence == matched)
+            && state
+                .stop_sequences
+                .as_ref()
+                .is_some_and(|sequences| sequences.iter().any(|sequence| sequence == matched))
         {
-            ctx.set_metadata(STOP_SEQUENCE_KEY, matched.to_owned());
+            state.stop_sequence = Some(matched.to_owned());
         }
     }
 
-    extract_usage_tokens(ctx, chunk);
     Ok(())
 }
 
-/// Extract token usage from a chunk and store in filter metadata.
-fn extract_usage_tokens(ctx: &mut HttpFilterContext<'_>, chunk: &Value) {
+/// Terminate the stream with the error object the backend sent in place of a
+/// chunk.
+///
+/// The provider message reaches the client, as it does on the non-streaming
+/// path. Only the mapped category is logged, because provider messages echo
+/// request content.
+fn reject_upstream_error(state: &mut StreamState, error: &Value, output: &mut Vec<u8>) {
+    let error_type = upstream_error_type(error);
+    warn!(
+        error_type = error_type.as_str(),
+        "upstream Chat Completions stream sent an error object"
+    );
+    let message = error
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("upstream request failed");
+    let body = crate::anthropic::wire::error_body(error_type, message, None);
+    output.extend_from_slice(b"event: error\ndata: ");
+    output.extend_from_slice(&body);
+    output.extend_from_slice(b"\n\n");
+    mark_stream_failed(state);
+}
+
+/// Map an upstream error object to the nearest pinned Anthropic category.
+///
+/// Backends either name a category in `type` or report the HTTP status in
+/// `code`. A `code` outside the HTTP error range 400–599 is a
+/// provider-specific code such as 1001, not a status, and falls back with
+/// everything else to `api_error`.
+fn upstream_error_type(error: &Value) -> crate::anthropic::wire::ErrorType {
+    use crate::anthropic::wire::ErrorType;
+
+    error
+        .get("type")
+        .and_then(Value::as_str)
+        .and_then(ErrorType::parse)
+        .or_else(|| {
+            error
+                .get("code")
+                .and_then(Value::as_u64)
+                .and_then(|code| u16::try_from(code).ok())
+                .filter(|code| (400..=599).contains(code))
+                .map(ErrorType::from_status)
+        })
+        .unwrap_or(ErrorType::Api)
+}
+
+/// Terminate when a valid Chat chunk carries output Anthropic cannot represent.
+fn reject_untranslatable_choice(state: &mut StreamState, choice: &Value, output: &mut Vec<u8>) -> bool {
+    let has_refusal = choice
+        .get("delta")
+        .and_then(|delta| delta.get("refusal"))
+        .is_some_and(|refusal| !refusal.is_null());
+    let was_content_filtered = choice
+        .get("finish_reason")
+        .and_then(Value::as_str)
+        .is_some_and(|reason| reason == "content_filter");
+
+    if !has_refusal && !was_content_filtered {
+        return false;
+    }
+
+    debug!(
+        has_refusal,
+        was_content_filtered, "untranslatable upstream streaming outcome"
+    );
+    emit_upstream_transform_error(output);
+    mark_stream_failed(state);
+    true
+}
+
+/// Retain typed token usage from a chunk.
+///
+/// Each usage object replaces the input-side counts as a unit: a cache-read
+/// detail is only retained alongside the prompt count it arrived with, so a
+/// later usage object without `prompt_tokens_details` resets the cache count
+/// instead of mixing chunks' counts.
+fn extract_usage_tokens(state: &mut StreamState, chunk: &Value) {
     if let Some(usage) = chunk.get("usage") {
         if let Some(ot) = usage.get("completion_tokens").and_then(Value::as_u64) {
-            ctx.set_metadata(OUTPUT_TOKENS_KEY, ot.to_string());
+            state.output_tokens = ot;
         }
         if let Some(pt) = usage.get("prompt_tokens").and_then(Value::as_u64) {
-            ctx.set_metadata(INPUT_TOKENS_KEY, pt.to_string());
-        }
-        if let Some(ct) = usage
-            .get("prompt_tokens_details")
-            .and_then(|d| d.get("cached_tokens"))
-            .and_then(Value::as_u64)
-        {
-            ctx.set_metadata(CACHE_READ_TOKENS_KEY, ct.to_string());
+            state.input_tokens = Some(pt);
+            state.cache_read_tokens = usage
+                .get("prompt_tokens_details")
+                .and_then(|d| d.get("cached_tokens"))
+                .and_then(Value::as_u64);
         }
     }
 }
 
 /// Emit the initial `message_start` event and mark the stream as started.
-fn emit_message_start(ctx: &mut HttpFilterContext<'_>, chunk: &Value, output: &mut Vec<u8>) {
+fn emit_message_start(state: &mut StreamState, chunk: &Value, output: &mut Vec<u8>) {
     let model = chunk.get("model").and_then(Value::as_str).unwrap_or("");
+    let usage = message_start_usage(state);
 
     emit_event(
         output,
@@ -652,12 +834,13 @@ fn emit_message_start(ctx: &mut HttpFilterContext<'_>, chunk: &Value, output: &m
                 "stop_reason": null,
                 "stop_sequence": null,
                 "stop_details": null,
-                "usage": message_start_usage(),
+                "usage": usage,
                 "container": null
             }
         }),
     );
-    ctx.set_metadata(STREAM_STATE_KEY, STREAM_STATE_STARTED.to_owned());
+    state.start_cache_read_tokens = state.cache_read_tokens;
+    state.progress = StreamProgress::Started;
 }
 
 /// Extract the first choice from a Chat Completions streaming chunk.
@@ -683,20 +866,28 @@ fn generate_timestamp_id() -> u128 {
 
 /// Transform a delta object from a streaming chunk.
 fn transform_delta(
-    ctx: &mut HttpFilterContext<'_>,
+    state: &mut StreamState,
     delta: &Value,
     output: &mut Vec<u8>,
     max_tool_blocks: usize,
 ) -> Result<(), FilterError> {
-    if let Some(content) = delta.get("content").and_then(Value::as_str) {
-        emit_text_delta(ctx, content, output);
+    transform_reasoning_delta(state, delta, output);
+
+    if let Some(content) = delta
+        .get("content")
+        .and_then(Value::as_str)
+        .filter(|content| !content.is_empty())
+    {
+        close_thinking_block_if_open(state, output);
+        emit_text_delta(state, content, output);
     }
 
     if let Some(Value::Array(tool_calls)) = delta.get("tool_calls") {
-        close_text_block_if_open(ctx, output);
+        close_thinking_block_if_open(state, output);
+        close_text_block_if_open(state, output);
         for tc in tool_calls {
-            transform_tool_delta(ctx, tc, output, max_tool_blocks)?;
-            if is_stream_failed(ctx) {
+            transform_tool_delta(state, tc, output, max_tool_blocks)?;
+            if is_stream_failed(state) {
                 break;
             }
         }
@@ -706,9 +897,9 @@ fn transform_delta(
 }
 
 /// Emit a text content delta, opening a new block if needed.
-fn emit_text_delta(ctx: &mut HttpFilterContext<'_>, content: &str, output: &mut Vec<u8>) {
-    if !is_text_block_open(ctx) {
-        let idx = get_block_index(ctx);
+fn emit_text_delta(state: &mut StreamState, content: &str, output: &mut Vec<u8>) {
+    if !is_text_block_open(state) {
+        let idx = get_block_index(state);
         let content_block = ContentBlock::text("");
         emit_event(
             output,
@@ -719,10 +910,10 @@ fn emit_text_delta(ctx: &mut HttpFilterContext<'_>, content: &str, output: &mut 
                 "content_block": content_block
             }),
         );
-        ctx.set_metadata(TEXT_BLOCK_OPEN_KEY, "true".to_owned());
+        state.text_open = true;
     }
 
-    let idx = get_block_index(ctx);
+    let idx = get_block_index(state);
     emit_event(
         output,
         "content_block_delta",
@@ -738,40 +929,60 @@ fn emit_text_delta(ctx: &mut HttpFilterContext<'_>, content: &str, output: &mut 
 // Tool Delta Transformation
 // -----------------------------------------------------------------------------
 
+/// Transform one delta's reasoning field, if any.
+///
+/// A malformed reasoning field is an upstream outcome Anthropic's schema
+/// cannot represent, the same treatment a refusal gets: the stream fails
+/// closed instead of completing without the reasoning.
+fn transform_reasoning_delta(state: &mut StreamState, delta: &Value, output: &mut Vec<u8>) {
+    match delta_reasoning(delta) {
+        ReasoningDelta::Absent => {},
+        ReasoningDelta::Text(reasoning) => {
+            close_open_tool_blocks(state, output);
+            close_text_block_if_open(state, output);
+            emit_thinking_delta(state, reasoning, output);
+        },
+        ReasoningDelta::Malformed => {
+            emit_upstream_transform_error(output);
+            mark_stream_failed(state);
+        },
+    }
+}
+
 /// Transform a tool call delta into Anthropic content block events.
 fn transform_tool_delta(
-    ctx: &mut HttpFilterContext<'_>,
+    state: &mut StreamState,
     tc: &Value,
     output: &mut Vec<u8>,
     max_tool_blocks: usize,
 ) -> Result<(), FilterError> {
     let tool_call_key = tool_call_key(tc);
 
-    if !is_tool_block_open(ctx, &tool_call_key)
-        && !emit_tool_block_start(ctx, &tool_call_key, tc, output, max_tool_blocks)?
+    if !is_tool_block_open(state, &tool_call_key)
+        && !emit_tool_block_start(state, &tool_call_key, tc, output, max_tool_blocks)?
     {
         return Ok(());
     }
 
-    emit_tool_arguments_delta(ctx, &tool_call_key, tc, output);
+    emit_tool_arguments_delta(state, &tool_call_key, tc, output);
 
     Ok(())
 }
 
 /// Close any open text content block and advance the block index.
-fn close_text_block_if_open(ctx: &mut HttpFilterContext<'_>, output: &mut Vec<u8>) {
-    if !is_text_block_open(ctx) {
+fn close_text_block_if_open(state: &mut StreamState, output: &mut Vec<u8>) {
+    if !is_text_block_open(state) {
         return;
     }
 
-    let idx = get_block_index(ctx);
+    let idx = get_block_index(state);
     emit_event(
         output,
         "content_block_stop",
         &serde_json::json!({"type": "content_block_stop", "index": idx}),
     );
-    increment_block_index(ctx);
-    ctx.set_metadata(TEXT_BLOCK_OPEN_KEY, "false".to_owned());
+    increment_block_index(state);
+    state.text_open = false;
 }
 
 /// Return the stable key used to associate OpenAI tool-call deltas.
@@ -789,22 +1000,22 @@ fn tool_call_key(tc: &Value) -> String {
 /// `max_tool_blocks + 1`th block, bounding the per-response tool-call
 /// state that would otherwise grow with every unique upstream index.
 fn emit_tool_block_start(
-    ctx: &mut HttpFilterContext<'_>,
+    state: &mut StreamState,
     tool_call_key: &str,
     tc: &Value,
     output: &mut Vec<u8>,
     max_tool_blocks: usize,
 ) -> Result<bool, FilterError> {
-    let opened = get_tool_block_count(ctx);
+    let opened = get_tool_block_count(state);
     if opened >= max_tool_blocks {
         return Err(format!(
-            "anthropic_messages_to_chat_completions_stream: streaming tool-call content blocks exceed max_tool_blocks ({max_tool_blocks})"
+            "Upstream streaming tool call count exceeds the limit set by the platform administrator (maximum {max_tool_blocks}). Ask your platform administrator to increase the streaming tool-call limit."
         )
         .into());
     }
 
-    let idx = get_block_index(ctx);
-    let Some((id, name)) = extract_or_fail_tool_call(ctx, tc, output) else {
+    let idx = get_block_index(state);
+    let Some((id, name)) = extract_or_fail_tool_call(state, tc, output) else {
         return Ok(false);
     };
     let content_block = ContentBlock::tool_use(id, serde_json::Map::new(), name);
@@ -818,17 +1029,17 @@ fn emit_tool_block_start(
             "content_block": content_block
         }),
     );
-    set_tool_block_index(ctx, tool_call_key, idx);
-    set_tool_block_open(ctx, tool_call_key, true);
-    increment_block_index(ctx);
-    ctx.set_metadata(TOOL_BLOCK_COUNT_KEY, (opened + 1).to_string());
+    set_tool_block_index(state, tool_call_key, idx);
+    set_tool_block_open(state, tool_call_key, true);
+    increment_block_index(state);
+    state.tool_count = opened + 1;
 
     Ok(true)
 }
 
 /// Validate an upstream tool call or terminate the client-visible stream.
 fn extract_or_fail_tool_call<'a>(
-    ctx: &mut HttpFilterContext<'_>,
+    state: &mut StreamState,
     tc: &'a Value,
     output: &mut Vec<u8>,
 ) -> Option<(&'a str, &'a str)> {
@@ -837,12 +1048,18 @@ fn extract_or_fail_tool_call<'a>(
         Err(error) => {
             debug!(%error, "invalid upstream streaming tool call");
             emit_upstream_transform_error(output);
-            ctx.filter_metadata.remove(LINE_BUFFER_KEY);
-            ctx.filter_metadata.remove(UTF8_BUFFER_KEY);
-            ctx.set_metadata(STREAM_STATE_KEY, STREAM_STATE_FAILED.to_owned());
+            mark_stream_failed(state);
             None
         },
     }
+}
+
+/// Discard parser state and suppress every event after a terminal stream error.
+fn mark_stream_failed(state: &mut StreamState) {
+    *state = StreamState {
+        progress: StreamProgress::Failed,
+        ..StreamState::default()
+    };
 }
 
 /// Extract and validate the tool-call ID and function name from an OpenAI tool-call delta.
@@ -875,7 +1092,7 @@ fn extract_tool_id_and_name(tc: &Value) -> Result<(&str, &str), FilterError> {
 }
 
 /// Emit an `input_json_delta` if the tool call has non-empty arguments.
-fn emit_tool_arguments_delta(ctx: &HttpFilterContext<'_>, tool_call_key: &str, tc: &Value, output: &mut Vec<u8>) {
+fn emit_tool_arguments_delta(state: &StreamState, tool_call_key: &str, tc: &Value, output: &mut Vec<u8>) {
     let Some(args) = tc
         .get("function")
         .and_then(|f| f.get("arguments"))
@@ -888,7 +1105,7 @@ fn emit_tool_arguments_delta(ctx: &HttpFilterContext<'_>, tool_call_key: &str, t
         return;
     }
 
-    let idx = get_tool_block_index(ctx, tool_call_key).unwrap_or_else(|| get_block_index(ctx));
+    let idx = get_tool_block_index(state, tool_call_key).unwrap_or_else(|| get_block_index(state));
     emit_event(
         output,
         "content_block_delta",
@@ -901,12 +1118,12 @@ fn emit_tool_arguments_delta(ctx: &HttpFilterContext<'_>, tool_call_key: &str, t
 }
 
 /// Close a specific open tool content block.
-fn close_tool_block(ctx: &mut HttpFilterContext<'_>, tool_call_key: &str, output: &mut Vec<u8>) {
-    if !is_tool_block_open(ctx, tool_call_key) {
+fn close_tool_block(state: &mut StreamState, tool_call_key: &str, output: &mut Vec<u8>) {
+    if !is_tool_block_open(state, tool_call_key) {
         return;
     }
 
-    let Some(idx) = get_tool_block_index(ctx, tool_call_key) else {
+    let Some(idx) = get_tool_block_index(state, tool_call_key) else {
         return;
     };
 
@@ -915,7 +1132,7 @@ fn close_tool_block(ctx: &mut HttpFilterContext<'_>, tool_call_key: &str, output
         "content_block_stop",
         &serde_json::json!({"type": "content_block_stop", "index": idx}),
     );
-    set_tool_block_open(ctx, tool_call_key, false);
+    set_tool_block_open(state, tool_call_key, false);
 }
 
 // -----------------------------------------------------------------------------
@@ -928,45 +1145,47 @@ fn close_tool_block(ctx: &mut HttpFilterContext<'_>, tool_call_key: &str, output
 /// `message_start` is synthesized first so the terminal `message_delta` and
 /// `message_stop` never appear without the required opening event, yielding a
 /// structurally valid (empty) Anthropic stream instead of a malformed one.
-fn emit_done(ctx: &mut HttpFilterContext<'_>, output: &mut Vec<u8>) {
-    if is_stream_failed(ctx) {
+fn emit_done(state: &mut StreamState, output: &mut Vec<u8>) {
+    if is_stream_failed(state) {
         return;
     }
 
-    let started = ctx
-        .filter_metadata
-        .get(STREAM_STATE_KEY)
-        .is_some_and(|v| v == STREAM_STATE_STARTED);
+    let started = matches!(state.progress, StreamProgress::Started);
     if !started {
-        emit_message_start(ctx, &Value::Null, output);
+        emit_message_start(state, &Value::Null, output);
     }
 
-    emit_final_block_stop(ctx, output);
-    emit_message_delta(ctx, output);
+    emit_final_block_stop(state, output);
+    emit_message_delta(state, output);
     emit_event(output, "message_stop", &serde_json::json!({"type": "message_stop"}));
     debug!("streaming transformation complete");
 }
 
 /// Close any open content block at end of stream.
-fn emit_final_block_stop(ctx: &mut HttpFilterContext<'_>, output: &mut Vec<u8>) {
-    if is_text_block_open(ctx) {
-        close_text_block_if_open(ctx, output);
+fn emit_final_block_stop(state: &mut StreamState, output: &mut Vec<u8>) {
+    if is_thinking_block_open(state) {
+        close_thinking_block_if_open(state, output);
     }
-    for (_, tool_call_key) in open_tool_blocks(ctx) {
-        close_tool_block(ctx, &tool_call_key, output);
+    if is_text_block_open(state) {
+        close_text_block_if_open(state, output);
+    }
+    for (_, tool_call_key) in open_tool_blocks(state) {
+        close_tool_block(state, &tool_call_key, output);
     }
 }
 
 /// Emit the `message_delta` event with stop reason and usage.
-fn emit_message_delta(ctx: &HttpFilterContext<'_>, output: &mut Vec<u8>) {
-    let stop_sequence = ctx.filter_metadata.get(STOP_SEQUENCE_KEY);
-    let stop_reason = match ctx.filter_metadata.get(FINISH_REASON_KEY).map(String::as_str) {
+fn emit_message_delta(state: &StreamState, output: &mut Vec<u8>) {
+    let stop_sequence = state.stop_sequence.as_ref();
+    let has_tool_use = get_tool_block_count(state) > 0;
+    let stop_reason = match state.finish_reason.as_deref() {
         Some("stop") if stop_sequence.is_some() => "stop_sequence",
+        Some("stop") if has_tool_use => "tool_use",
         Some(reason) => map_stop_reason(reason),
         None => "end_turn",
     };
 
-    let usage = collect_delta_usage(ctx);
+    let usage = collect_delta_usage(state);
 
     emit_event(
         output,
@@ -984,32 +1203,41 @@ fn emit_message_delta(ctx: &HttpFilterContext<'_>, output: &mut Vec<u8>) {
     );
 }
 
-/// Collect token counts from metadata and build the terminal delta usage.
-fn collect_delta_usage(ctx: &HttpFilterContext<'_>) -> MessageDeltaUsage {
-    let output_tokens: u64 = ctx
-        .filter_metadata
-        .get(OUTPUT_TOKENS_KEY)
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
+/// Build terminal delta usage from the retained typed counts.
+///
+/// A cache count cleared by the final usage object is emitted as an explicit
+/// zero rather than null: SDK accumulation treats an omitted delta count as
+/// "the `message_start` value survives", so null would leave the opening
+/// event's stale cache count in the client's final message.
+fn collect_delta_usage(state: &StreamState) -> MessageDeltaUsage {
+    let cache_read = match state.cache_read_tokens {
+        Some(cached) => Some(cached),
+        None => state.start_cache_read_tokens.map(|_| 0),
+    };
 
-    let prompt_tokens: Option<u64> = ctx.filter_metadata.get(INPUT_TOKENS_KEY).and_then(|v| v.parse().ok());
-
-    let cache_read: Option<u64> = ctx
-        .filter_metadata
-        .get(CACHE_READ_TOKENS_KEY)
-        .and_then(|v| v.parse().ok());
-
-    let input_tokens = prompt_tokens.map(|pt| match cache_read {
-        Some(cached) => pt.saturating_sub(cached),
-        None => pt,
-    });
-
-    MessageDeltaUsage::new(output_tokens, input_tokens, cache_read)
+    MessageDeltaUsage::new(
+        state.output_tokens,
+        non_cached_input_tokens(state.input_tokens, state.cache_read_tokens),
+        cache_read,
+    )
 }
 
-/// Build a schema-complete Anthropic `Message.usage` value.
-fn message_start_usage() -> MessageUsage {
-    MessageUsage::new(0, 0, None)
+/// Build a schema-complete Anthropic `Message.usage` value for `message_start`.
+///
+/// The pinned Anthropic schema requires `input_tokens` and `output_tokens` as
+/// non-nullable integers, so an unknown count has no representation other than
+/// `0`. A prompt token count carried by the first upstream chunk is reported
+/// here — with the same non-cached semantics as the terminal delta — instead
+/// of asserting a false zero; usage arriving in later chunks, even before the
+/// first text delta, can only surface in the final `message_delta` because the
+/// opening event has already been emitted. `output_tokens` stays `0`: the
+/// authoritative output count arrives in the final `message_delta` usage.
+fn message_start_usage(state: &StreamState) -> MessageUsage {
+    MessageUsage::new(
+        non_cached_input_tokens(state.input_tokens, state.cache_read_tokens).unwrap_or(0),
+        0,
+        state.cache_read_tokens,
+    )
 }
 
 /// Map `OpenAI` finish reasons to Anthropic stop reasons.
@@ -1026,82 +1254,170 @@ fn map_stop_reason(reason: &str) -> &str {
 // -----------------------------------------------------------------------------
 
 /// Check whether a text content block is currently open.
-fn is_text_block_open(ctx: &HttpFilterContext<'_>) -> bool {
-    ctx.filter_metadata
-        .get(TEXT_BLOCK_OPEN_KEY)
-        .is_some_and(|v| v == "true")
+fn is_text_block_open(state: &StreamState) -> bool {
+    state.text_open
 }
 
-/// Get the current block index from metadata.
-fn get_block_index(ctx: &HttpFilterContext<'_>) -> u32 {
-    ctx.filter_metadata
-        .get(BLOCK_INDEX_KEY)
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0)
+/// What one upstream delta's reasoning field carries.
+enum ReasoningDelta<'a> {
+    /// No reasoning field, or an empty string: nothing to emit.
+    Absent,
+    /// Reasoning text to surface.
+    Text(&'a str),
+    /// A reasoning field that is neither null nor a string. The finite path
+    /// rejects the same shape, so the stream must not silently drop it.
+    Malformed,
 }
 
-/// Increment the block index in metadata.
-fn increment_block_index(ctx: &mut HttpFilterContext<'_>) {
-    let current = get_block_index(ctx);
-    ctx.set_metadata(BLOCK_INDEX_KEY, (current + 1).to_string());
+/// Read one upstream delta's reasoning field.
+///
+/// The field list is shared with the finite translator
+/// ([`REASONING_FIELDS`](crate::anthropic::messages_to_chat_completions::response::REASONING_FIELDS))
+/// so the two paths cannot drift when an alias is added: vLLM prefers
+/// `reasoning` and keeps `reasoning_content` as a deprecated alias, and other
+/// backends emit only `reasoning_content`.
+fn delta_reasoning(delta: &Value) -> ReasoningDelta<'_> {
+    for field in crate::anthropic::messages_to_chat_completions::response::REASONING_FIELDS {
+        let Some(value) = delta.get(field) else {
+            continue;
+        };
+        if value.is_null() {
+            continue;
+        }
+        // An empty string falls through to the next alias, like the finite
+        // path's field preference does.
+        if let Some(reasoning) = value.as_str() {
+            if !reasoning.is_empty() {
+                return ReasoningDelta::Text(reasoning);
+            }
+        } else {
+            return ReasoningDelta::Malformed;
+        }
+    }
+    ReasoningDelta::Absent
+}
+
+/// Close every open tool block, in block order, before other content opens.
+///
+/// Interleaved thinking arrives after a tool call's arguments; Anthropic
+/// permits one open block at a time, so the tool closes first and the
+/// thinking follows it.
+fn close_open_tool_blocks(state: &mut StreamState, output: &mut Vec<u8>) {
+    for (_, tool_call_key) in open_tool_blocks(state) {
+        close_tool_block(state, &tool_call_key, output);
+    }
+}
+
+/// Whether the current thinking block needs closing.
+fn is_thinking_block_open(state: &StreamState) -> bool {
+    state.thinking_open
+}
+
+/// Emit a thinking content delta, opening a new block if needed.
+///
+/// Mirrors Anthropic's extended-thinking event sequence: the block opens as
+/// an empty thinking block, deltas append reasoning, and closing emits an
+/// empty `signature_delta` — the upstream Chat Completions protocol has no
+/// signature to carry, so the block cannot be replayed to a native Anthropic
+/// API, but the reasoning itself is preserved.
+fn emit_thinking_delta(state: &mut StreamState, reasoning: &str, output: &mut Vec<u8>) {
+    if !is_thinking_block_open(state) {
+        let idx = get_block_index(state);
+        let content_block = ContentBlock::thinking("");
+        emit_event(
+            output,
+            "content_block_start",
+            &serde_json::json!({
+                "type": "content_block_start",
+                "index": idx,
+                "content_block": content_block
+            }),
+        );
+        state.thinking_open = true;
+    }
+
+    let idx = get_block_index(state);
+    emit_event(
+        output,
+        "content_block_delta",
+        &serde_json::json!({
+            "type": "content_block_delta",
+            "index": idx,
+            "delta": {"type": "thinking_delta", "thinking": reasoning}
+        }),
+    );
+}
+
+/// Close the open thinking block, emitting the empty signature delta.
+fn close_thinking_block_if_open(state: &mut StreamState, output: &mut Vec<u8>) {
+    if !is_thinking_block_open(state) {
+        return;
+    }
+
+    let idx = get_block_index(state);
+    emit_event(
+        output,
+        "content_block_delta",
+        &serde_json::json!({
+            "type": "content_block_delta",
+            "index": idx,
+            "delta": {"type": "signature_delta", "signature": ""}
+        }),
+    );
+    emit_event(
+        output,
+        "content_block_stop",
+        &serde_json::json!({"type": "content_block_stop", "index": idx}),
+    );
+    increment_block_index(state);
+    state.thinking_open = false;
+}
+
+/// Get the current block index.
+fn get_block_index(state: &StreamState) -> u32 {
+    state.block_index
+}
+
+/// Increment the block index.
+fn increment_block_index(state: &mut StreamState) {
+    let current = get_block_index(state);
+    state.block_index = current + 1;
 }
 
 /// Return how many tool-call content blocks have opened this response.
-fn get_tool_block_count(ctx: &HttpFilterContext<'_>) -> usize {
-    ctx.filter_metadata
-        .get(TOOL_BLOCK_COUNT_KEY)
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0)
+fn get_tool_block_count(state: &StreamState) -> usize {
+    state.tool_count
 }
 
-/// Build the metadata key for a tool call's Anthropic block index.
-fn tool_block_index_key(tool_call_key: &str) -> String {
-    format!("{TOOL_BLOCK_KEY_PREFIX}{tool_call_key}{TOOL_BLOCK_INDEX_SUFFIX}")
+/// Record the block index assigned to a tool call.
+fn set_tool_block_index(state: &mut StreamState, key: &str, idx: u32) {
+    state.tools.entry(key.to_owned()).or_default().0 = idx;
 }
 
-/// Build the metadata key for a tool call's open/closed state.
-fn tool_block_open_key(tool_call_key: &str) -> String {
-    format!("{TOOL_BLOCK_KEY_PREFIX}{tool_call_key}{TOOL_BLOCK_OPEN_SUFFIX}")
+/// Return the Anthropic index assigned to a tool call.
+fn get_tool_block_index(state: &StreamState, key: &str) -> Option<u32> {
+    state.tools.get(key).map(|block| block.0)
 }
 
-/// Record the Anthropic block index assigned to an OpenAI tool-call index.
-fn set_tool_block_index(ctx: &mut HttpFilterContext<'_>, tool_call_key: &str, idx: u32) {
-    ctx.set_metadata(tool_block_index_key(tool_call_key), idx.to_string());
+/// Update the open flag of an existing tool block.
+fn set_tool_block_open(state: &mut StreamState, key: &str, open: bool) {
+    if let Some(block) = state.tools.get_mut(key) {
+        block.1 = open;
+    }
 }
 
-/// Return the Anthropic block index assigned to an OpenAI tool-call index.
-fn get_tool_block_index(ctx: &HttpFilterContext<'_>, tool_call_key: &str) -> Option<u32> {
-    ctx.filter_metadata
-        .get(&tool_block_index_key(tool_call_key))
-        .and_then(|v| v.parse().ok())
+/// Whether an existing tool block is open.
+fn is_tool_block_open(state: &StreamState, key: &str) -> bool {
+    state.tools.get(key).is_some_and(|block| block.1)
 }
 
-/// Record whether a tool call's Anthropic content block remains open.
-fn set_tool_block_open(ctx: &mut HttpFilterContext<'_>, tool_call_key: &str, open: bool) {
-    ctx.set_metadata(tool_block_open_key(tool_call_key), open.to_string());
-}
-
-/// Check whether a tool call's Anthropic content block is currently open.
-fn is_tool_block_open(ctx: &HttpFilterContext<'_>, tool_call_key: &str) -> bool {
-    ctx.filter_metadata
-        .get(&tool_block_open_key(tool_call_key))
-        .is_some_and(|v| v == "true")
-}
-
-/// Return open tool blocks ordered by their Anthropic content block index.
-fn open_tool_blocks(ctx: &HttpFilterContext<'_>) -> Vec<(u32, String)> {
-    let mut blocks = ctx
-        .filter_metadata
+/// Return open blocks in Anthropic index order.
+fn open_tool_blocks(state: &StreamState) -> Vec<(u32, String)> {
+    let mut blocks = state
+        .tools
         .iter()
-        .filter_map(|(key, value)| {
-            if value != "true" {
-                return None;
-            }
-            let tool_call_key = key
-                .strip_prefix(TOOL_BLOCK_KEY_PREFIX)?
-                .strip_suffix(TOOL_BLOCK_OPEN_SUFFIX)?;
-            get_tool_block_index(ctx, tool_call_key).map(|idx| (idx, tool_call_key.to_owned()))
-        })
+        .filter(|(_, block)| block.1)
+        .map(|(key, block)| (block.0, key.to_owned()))
         .collect::<Vec<_>>();
     blocks.sort_by_key(|(idx, _)| *idx);
     blocks
@@ -1126,12 +1442,12 @@ fn emit_event(output: &mut Vec<u8>, event_type: &str, data: &Value) {
     output.extend_from_slice(b"\n\n");
 }
 
-/// Emit a client-safe terminal error when an upstream tool call cannot be
+/// Emit a client-safe terminal error for an upstream outcome that cannot be
 /// represented in Anthropic's streaming schema.
 fn emit_upstream_transform_error(output: &mut Vec<u8>) {
     let body = crate::anthropic::wire::error_body(
         crate::anthropic::wire::ErrorType::Api,
-        "upstream response could not be transformed",
+        "upstream response could not be transformed. Ask your platform administrator to check whether the Chat Completions backend returns valid streaming choices and tool calls.",
         None,
     );
     output.extend_from_slice(b"event: error\ndata: ");
@@ -1150,32 +1466,6 @@ fn normalize_line_endings(s: &str) -> Cow<'_, str> {
     }
 }
 
-/// Hex-encode a byte slice (for buffering incomplete UTF-8 sequences).
-fn encode_hex_bytes(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// Decode a hex-encoded byte slice.
-fn decode_hex_bytes(hex: &str) -> Vec<u8> {
-    hex.as_bytes()
-        .chunks_exact(2)
-        .filter_map(|pair| {
-            let hi = hex_nibble(*pair.first()?)?;
-            let lo = hex_nibble(*pair.last()?)?;
-            Some(hi << 4 | lo)
-        })
-        .collect()
-}
-
-/// Convert a single lowercase hex digit to its numeric value.
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        _ => None,
-    }
-}
-
 // -----------------------------------------------------------------------------
 // Tests
 // -----------------------------------------------------------------------------
@@ -1186,6 +1476,205 @@ mod tests {
     use std::borrow::Cow;
 
     use super::*;
+    use crate::RecordAiMetadata as _;
+
+    #[test]
+    fn empty_chunk_preserves_emitted_cr_marker() {
+        let mut buffer = EventBuffer {
+            emitted_cr: true,
+            ..EventBuffer::default()
+        };
+        assert_eq!(
+            buffer.skip_split_lf(""),
+            "",
+            "empty chunks leave the wire boundary unresolved"
+        );
+        assert!(buffer.emitted_cr, "retain the marker until a wire byte arrives");
+        assert_eq!(buffer.skip_split_lf("\n"), "", "consume the matching LF");
+        assert!(!buffer.emitted_cr, "consume only one LF after an emitted CR");
+    }
+
+    #[tokio::test]
+    async fn emitted_bare_cr_consumes_split_lf_at_partial_limit() {
+        let (filter, mut ctx) = make_filter_and_context_from_yaml("max_partial_event_bytes: 9");
+        let mut outputs = Vec::new();
+        for chunk in ["data: {}\r", "\r", "", "\ndata: {}\r", "\r\n"] {
+            let mut body = Some(Bytes::copy_from_slice(chunk.as_bytes()));
+            drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
+            outputs.push(String::from_utf8(body.unwrap().to_vec()).unwrap());
+        }
+        assert!(
+            outputs.get(1).unwrap().contains("message_start"),
+            "emit the first event before EOF"
+        );
+        assert!(
+            outputs.get(3).unwrap().is_empty(),
+            "the split LF must not dispatch an extra event"
+        );
+        let state = ctx.get_filter_state::<StreamState>().unwrap();
+        assert!(
+            state.buffer.text.is_empty(),
+            "both completed events leave no partial text"
+        );
+        assert!(!state.buffer.pending_cr, "the final CRLF is complete");
+    }
+
+    #[test]
+    fn complete_comment_event_borrows_incoming_chunk() {
+        let chunk = format!(":{}\n\n", "x".repeat(64 * 1024));
+        let mut state = StreamState::default();
+        let allocations = allocation_counter::measure(|| {
+            let output = process_sse_chunk(&mut state, &chunk, false, 1024, 10).unwrap();
+            assert!(output.is_empty(), "comments do not emit translated events");
+        });
+        assert_eq!(
+            allocations.bytes_total, 0,
+            "complete LF events must not copy incoming text"
+        );
+    }
+
+    #[tokio::test]
+    async fn split_bare_cr_pair_emits_before_eof_at_partial_limit() {
+        for limit in [9, 1024] {
+            let (filter, mut ctx) = make_filter_and_context_from_yaml(&format!("max_partial_event_bytes: {limit}"));
+            let mut first = Some(Bytes::from_static(b"data: {}\r"));
+            drop(filter.on_response_body(&mut ctx, &mut first, false).await.unwrap());
+            assert!(first.unwrap().is_empty(), "single trailing CR remains deferred");
+            let mut second = Some(Bytes::from_static(b"\r"));
+            drop(filter.on_response_body(&mut ctx, &mut second, false).await.unwrap());
+            assert!(
+                String::from_utf8(second.unwrap().to_vec())
+                    .unwrap()
+                    .contains("message_start"),
+                "the second bare CR must emit the completed event before EOF at limit {limit}"
+            );
+            assert!(
+                state_mut(&mut ctx).buffer.text.is_empty(),
+                "completed event must not count toward the partial limit"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn fragmented_limit_error_releases_instance_state() {
+        let (filter, mut ctx) = make_filter_and_context_from_yaml("max_partial_event_bytes: 8");
+        for _ in 0..8 {
+            let mut body = Some(Bytes::from_static(b"x"));
+            drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
+        }
+        let mut body = Some(Bytes::from_static(b"x"));
+        assert!(filter.on_response_body(&mut ctx, &mut body, false).await.is_err());
+        assert!(ctx.get_filter_state::<StreamState>().is_none());
+    }
+
+    #[tokio::test]
+    async fn transport_eof_releases_working_state() {
+        let (filter, mut ctx) = make_filter_and_context();
+        let mut body = Some(Bytes::from_static(b"data: [DONE]\n\n"));
+        drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
+        assert!(ctx.get_filter_state::<StreamState>().is_none());
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercise every byte split for each SSE line ending"
+    )]
+    async fn every_byte_boundary_preserves_utf8_and_line_endings() {
+        let events = |bytes: &[u8]| {
+            std::str::from_utf8(bytes)
+                .unwrap()
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .map(|data| {
+                    let mut value: Value = serde_json::from_str(data).unwrap();
+                    if let Some(message) = value.get_mut("message").and_then(Value::as_object_mut) {
+                        message.remove("id"); // Generated independently for each response.
+                    }
+                    value
+                })
+                .collect::<Vec<_>>()
+        };
+        for ending in ["\n", "\r\n", "\r"] {
+            let event = format!(
+                "data: {{\"id\":\"fixed\",\"choices\":[{{\"delta\":{{\"content\":\"é🌍\"}}}}]}}{ending}{ending}data: [DONE]{ending}{ending}"
+            );
+            let (filter, mut reference) = make_filter_and_context();
+            let mut whole = Some(Bytes::copy_from_slice(event.as_bytes()));
+            drop(filter.on_response_body(&mut reference, &mut whole, true).await.unwrap());
+            for split in 0..=event.len() {
+                let (filter, mut ctx) = make_filter_and_context();
+                let mut first = Some(Bytes::copy_from_slice(event.as_bytes().get(..split).unwrap()));
+                drop(filter.on_response_body(&mut ctx, &mut first, false).await.unwrap());
+                let mut last = Some(Bytes::copy_from_slice(event.as_bytes().get(split..).unwrap()));
+                drop(filter.on_response_body(&mut ctx, &mut last, true).await.unwrap());
+                let actual = [first.unwrap().as_ref(), last.unwrap().as_ref()].concat();
+                assert_eq!(
+                    events(&actual),
+                    events(whole.as_ref().unwrap().as_ref()),
+                    "split {split}, ending {ending:?}"
+                );
+                assert!(ctx.get_filter_state::<StreamState>().is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn instances_keep_independent_partial_events() {
+        let (filter, mut ctx) = make_filter_and_context();
+        let mut partial = Some(Bytes::from_static(b"data: {\"choices\":"));
+        drop(filter.on_response_body(&mut ctx, &mut partial, false).await.unwrap());
+        let second_filter = make_filter();
+        ctx.current_filter_id = Some(1);
+        ctx.insert_filter_state(StreamState::default());
+        let mut other = Some(Bytes::from_static(b"data: [DONE]\n\n"));
+        drop(
+            second_filter
+                .on_response_body(&mut ctx, &mut other, true)
+                .await
+                .unwrap(),
+        );
+        assert!(ctx.get_filter_state::<StreamState>().is_none());
+        ctx.current_filter_id = Some(0);
+        let mut tail = Some(Bytes::from_static(b"[]}\n\ndata: [DONE]\n\n"));
+        drop(filter.on_response_body(&mut ctx, &mut tail, true).await.unwrap());
+        assert!(
+            String::from_utf8(tail.unwrap().to_vec())
+                .unwrap()
+                .contains("message_stop")
+        );
+        assert!(ctx.filter_state.is_empty());
+    }
+
+    #[test]
+    #[expect(clippy::print_stderr, reason = "report the focused allocation measurement")]
+    fn fragmented_large_event_allocation_measurement() {
+        let input = format!(":{}", "x".repeat(256 * 1024));
+        let chunks = input.as_bytes().chunks(128).collect::<Vec<_>>();
+        let mut old = String::new();
+        let baseline = allocation_counter::measure(|| {
+            for chunk in &chunks {
+                let combined = combine_chunk_with_leftover(Some(&old), std::str::from_utf8(chunk).unwrap());
+                let normalized = normalize_line_endings(&combined);
+                old = normalized
+                    .rsplit_once("\n\n")
+                    .map_or_else(|| normalized.as_ref(), |(_, tail)| tail)
+                    .to_owned();
+            }
+        });
+        let (_, mut ctx) = make_filter_and_context();
+        let state = state_mut(&mut ctx);
+        let incremental = allocation_counter::measure(|| {
+            for chunk in &chunks {
+                process_sse_chunk(state, std::str::from_utf8(chunk).unwrap(), false, 1024 * 1024, 10).unwrap();
+            }
+        });
+        eprintln!(
+            "fragmented 256KiB / 128B: baseline allocations={} bytes={}; incremental allocations={} bytes={}",
+            baseline.count_total, baseline.bytes_total, incremental.count_total, incremental.bytes_total
+        );
+        assert!(incremental.bytes_total < baseline.bytes_total);
+    }
 
     #[test]
     fn default_config_parses() {
@@ -1204,6 +1693,7 @@ mod tests {
         let filter = make_filter();
         let req = crate::test_utils::make_request(http::Method::POST, "/v1/messages");
         let mut ctx = crate::test_utils::make_filter_context(&req);
+        ctx.current_filter_id = Some(0);
 
         drop(filter.on_request(&mut ctx).await.unwrap());
 
@@ -1213,13 +1703,13 @@ mod tests {
         );
     }
 
-    #[test]
-    fn incremental_text_chunks_transformed_immediately() {
+    #[tokio::test]
+    async fn incremental_text_chunks_transformed_immediately() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let chunk1 = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"role\":\"assistant\"},\"index\":0}]}\n\n";
         let mut body1 = Some(Bytes::from(chunk1));
-        drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
 
         let out1 = String::from_utf8(body1.unwrap().to_vec()).unwrap();
         assert!(
@@ -1229,7 +1719,7 @@ mod tests {
 
         let chunk2 = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"content\":\"Hello\"},\"index\":0}]}\n\n";
         let mut body2 = Some(Bytes::from(chunk2));
-        drop(filter.on_response_body(&mut ctx, &mut body2, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body2, false).await.unwrap());
 
         let out2 = String::from_utf8(body2.unwrap().to_vec()).unwrap();
         assert!(
@@ -1245,20 +1735,176 @@ mod tests {
         );
     }
 
-    #[test]
-    fn partial_chunk_buffered_until_complete() {
+    #[tokio::test]
+    async fn reasoning_deltas_open_a_thinking_block() {
+        let (filter, mut ctx) = make_filter_and_context();
+
+        let role = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"role\":\"assistant\"},\"index\":0}]}\n\n";
+        let mut body = Some(Bytes::from(role));
+        drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
+
+        let reasoning = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"reasoning_content\":\"let me think\"},\"index\":0}]}\n\n";
+        let mut body = Some(Bytes::from(reasoning));
+        drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
+        let out = String::from_utf8(body.unwrap().to_vec()).unwrap();
+
+        let start = event_data(&out, "content_block_start");
+        assert_pointer(&start, "/index", &Value::from(0_u64));
+        assert_pointer(&start, "/content_block/type", &Value::String("thinking".into()));
+        assert_pointer(&start, "/content_block/signature", &Value::String(String::new()));
+
+        let delta = event_data(&out, "content_block_delta");
+        assert_pointer(&delta, "/delta/type", &Value::String("thinking_delta".into()));
+        assert_pointer(&delta, "/delta/thinking", &Value::String("let me think".into()));
+    }
+
+    #[tokio::test]
+    async fn text_after_reasoning_closes_the_thinking_block_first() {
+        let (filter, mut ctx) = make_filter_and_context();
+
+        let reasoning = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"reasoning_content\":\"let me think\"},\"index\":0}]}\n\n";
+        let mut body = Some(Bytes::from(reasoning));
+        drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
+
+        let text = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"content\":\"Hello\"},\"index\":0}]}\n\n";
+        let mut body = Some(Bytes::from(text));
+        drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
+        let out = String::from_utf8(body.unwrap().to_vec()).unwrap();
+
+        let signature = event_data(&out, "content_block_delta");
+        assert_pointer(&signature, "/delta/type", &Value::String("signature_delta".into()));
+        assert_pointer(&signature, "/delta/signature", &Value::String(String::new()));
+        assert!(
+            out.contains("content_block_stop"),
+            "the thinking block must close before text opens"
+        );
+
+        let text_start = event_data(&out, "content_block_start");
+        assert_pointer(&text_start, "/index", &Value::from(1_u64));
+        assert_pointer(&text_start, "/content_block/type", &Value::String("text".into()));
+        assert!(out.contains("Hello"));
+    }
+
+    #[tokio::test]
+    async fn an_empty_leading_content_chunk_does_not_preempt_the_thinking_block() {
+        let (filter, mut ctx) = make_filter_and_context();
+
+        // vLLM's usual first chunk carries an empty content string; it must
+        // not open an empty text block ahead of the reasoning that follows.
+        let first = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"index\":0}]}\n\n";
+        let mut body = Some(Bytes::from(first));
+        drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
+        let out = String::from_utf8(body.unwrap().to_vec()).unwrap();
+        assert!(
+            !out.contains("content_block_start"),
+            "an empty content string must not open a block: {out}"
+        );
+
+        let reasoning = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"reasoning_content\":\"let me think\"},\"index\":0}]}\n\n";
+        let mut body = Some(Bytes::from(reasoning));
+        drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
+        let out = String::from_utf8(body.unwrap().to_vec()).unwrap();
+
+        let start = event_data(&out, "content_block_start");
+        assert_pointer(&start, "/index", &Value::from(0_u64));
+        assert_pointer(&start, "/content_block/type", &Value::String("thinking".into()));
+    }
+
+    #[tokio::test]
+    async fn reasoning_after_tool_calls_closes_the_tool_block_first() {
+        let (filter, mut ctx) = make_filter_and_context();
+
+        let tool_delta = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{}\"}}]},\"index\":0}]}\n\n";
+        let mut body = Some(Bytes::from(tool_delta));
+        drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
+
+        let reasoning = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"reasoning_content\":\"between calls\"},\"index\":0}]}\n\n";
+        let mut body = Some(Bytes::from(reasoning));
+        drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
+        let out = String::from_utf8(body.unwrap().to_vec()).unwrap();
+
+        assert!(
+            out.contains("content_block_stop"),
+            "the open tool block must close before thinking opens: {out}"
+        );
+        let start = event_data(&out, "content_block_start");
+        assert_pointer(&start, "/content_block/type", &Value::String("thinking".into()));
+        assert_pointer(&start, "/index", &Value::from(1_u64));
+    }
+
+    #[tokio::test]
+    async fn a_malformed_reasoning_delta_fails_the_stream_closed() {
+        let (filter, mut ctx) = make_filter_and_context();
+
+        let role = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"role\":\"assistant\"},\"index\":0}]}\n\n";
+        let mut body = Some(Bytes::from(role));
+        drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
+
+        let malformed = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"reasoning_content\":7},\"index\":0}]}\n\n";
+        let mut body = Some(Bytes::from(malformed));
+        drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
+        let out = String::from_utf8(body.unwrap().to_vec()).unwrap();
+
+        assert!(
+            out.contains("error"),
+            "a non-string reasoning delta must fail the stream: {out}"
+        );
+        assert!(
+            is_stream_failed(state_mut(&mut ctx)),
+            "the stream must be marked failed"
+        );
+
+        let mut done = Some(Bytes::from("data: [DONE]\n\n"));
+        drop(filter.on_response_body(&mut ctx, &mut done, true).await.unwrap());
+        let out = String::from_utf8(done.unwrap().to_vec()).unwrap();
+        assert!(
+            !out.contains("message_stop"),
+            "a failed stream must not terminate as a success"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reasoning_only_stream_closes_the_thinking_block_at_done() {
+        let (filter, mut ctx) = make_filter_and_context();
+
+        let role = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"role\":\"assistant\"},\"index\":0}]}\n\n";
+        let mut body = Some(Bytes::from(role));
+        drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
+
+        let reasoning = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"reasoning\":\"only thinking\"},\"index\":0}]}\n\n";
+        let mut body = Some(Bytes::from(reasoning));
+        drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
+        let reasoning_out = String::from_utf8(body.unwrap().to_vec()).unwrap();
+        assert!(
+            reasoning_out.contains("thinking_delta"),
+            "the reasoning field is read too: {reasoning_out}"
+        );
+
+        let mut done = Some(Bytes::from("data: [DONE]\n\n"));
+        drop(filter.on_response_body(&mut ctx, &mut done, true).await.unwrap());
+        let out = String::from_utf8(done.unwrap().to_vec()).unwrap();
+
+        assert!(
+            out.contains("signature_delta") && out.contains("content_block_stop"),
+            "DONE must close the open thinking block: {out}"
+        );
+        assert!(out.contains("message_stop"), "the stream still terminates");
+    }
+
+    #[tokio::test]
+    async fn partial_chunk_buffered_until_complete() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let partial = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"role\":\"assistant\"";
         let mut body1 = Some(Bytes::from(partial));
-        drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
 
         let out1 = body1.unwrap();
         assert!(out1.is_empty(), "partial chunk should produce no output");
 
         let rest = "},\"index\":0}]}\n\n";
         let mut body2 = Some(Bytes::from(rest));
-        drop(filter.on_response_body(&mut ctx, &mut body2, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body2, false).await.unwrap());
 
         let out2 = String::from_utf8(body2.unwrap().to_vec()).unwrap();
         assert!(
@@ -1267,17 +1913,17 @@ mod tests {
         );
     }
 
-    #[test]
-    fn done_emits_final_events() {
+    #[tokio::test]
+    async fn done_emits_final_events() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let chunk1 = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"index\":0,\"finish_reason\":\"stop\"}]}\n\n";
         let mut body1 = Some(Bytes::from(chunk1));
-        drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
 
         let done = "data: [DONE]\n\n";
         let mut body2 = Some(Bytes::from(done));
-        drop(filter.on_response_body(&mut ctx, &mut body2, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body2, false).await.unwrap());
 
         let out = String::from_utf8(body2.unwrap().to_vec()).unwrap();
         assert!(out.contains("message_delta"), "DONE should emit message_delta");
@@ -1285,13 +1931,168 @@ mod tests {
         assert!(out.contains("end_turn"), "stop reason should be end_turn");
     }
 
-    #[test]
-    fn message_start_usage_matches_anthropic_schema() {
+    #[tokio::test]
+    #[expect(clippy::too_many_lines, reason = "covers all refusal/filter combinations")]
+    async fn refusal_and_content_filter_emit_terminal_error() {
+        for (description, delta, finish_reason) in [
+            ("refusal", r#"{"role":"assistant","refusal":"blocked"}"#, "stop"),
+            (
+                "filtered refusal",
+                r#"{"role":"assistant","refusal":"blocked"}"#,
+                "content_filter",
+            ),
+            (
+                "filtered content",
+                r#"{"role":"assistant","content":"partial"}"#,
+                "content_filter",
+            ),
+        ] {
+            let (filter, mut ctx) = make_filter_and_context();
+            let chunk = format!(
+                "data: {{\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{{\"delta\":{delta},\"index\":0,\"finish_reason\":\"{finish_reason}\"}}]}}\n\n"
+            );
+            let mut body = Some(Bytes::from(chunk));
+            drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
+
+            let output = String::from_utf8(body.unwrap().to_vec()).unwrap();
+            assert!(
+                output.contains("event: error")
+                    && output.contains(r#""type":"api_error""#)
+                    && output.contains("upstream response could not be transformed"),
+                "{description} should emit a terminal Anthropic error: {output}"
+            );
+            assert!(
+                !output.contains("text_delta"),
+                "{description} must not emit lossy content"
+            );
+            assert!(
+                !output.contains("event: message_stop"),
+                "{description} must terminate without message_stop: {output}"
+            );
+
+            let mut trailing_body = Some(Bytes::from_static(b"data: [DONE]\n\n"));
+            drop(
+                filter
+                    .on_response_body(&mut ctx, &mut trailing_body, true)
+                    .await
+                    .unwrap(),
+            );
+            assert_eq!(
+                trailing_body,
+                Some(Bytes::new()),
+                "{description} must suppress events after the terminal error"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers every upstream error shape one stream passes through"
+    )]
+    #[expect(clippy::indexing_slicing, reason = "tests index known fixture shapes")]
+    async fn mid_stream_error_object_emits_terminal_error() {
+        for (description, error, expected_type, expected_message) in [
+            (
+                "named anthropic category",
+                r#"{"message":"slow down","type":"rate_limit_error"}"#,
+                "rate_limit_error",
+                "slow down",
+            ),
+            (
+                "status code only",
+                r#"{"message":"bad request","type":"BadRequestError","code":400}"#,
+                "invalid_request_error",
+                "bad request",
+            ),
+            (
+                "provider-specific code",
+                r#"{"message":"vendor failure","code":1001}"#,
+                "api_error",
+                "vendor failure",
+            ),
+            (
+                "unknown category",
+                r#"{"message":"future failure","type":"some_future_error"}"#,
+                "api_error",
+                "future failure",
+            ),
+            ("empty object", "{}", "api_error", "upstream request failed"),
+        ] {
+            let (filter, mut ctx) = make_filter_and_context();
+            let chunk = format!("data: {{\"error\":{error}}}\n\n");
+            let mut body = Some(Bytes::from(chunk));
+            drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
+
+            let output = String::from_utf8(body.unwrap().to_vec()).unwrap();
+            let event = event_data(&output, "error");
+            assert_eq!(event["type"], "error", "{description}: {output}");
+            assert_eq!(event["error"]["type"], expected_type, "{description}: {output}");
+            assert_eq!(event["error"]["message"], expected_message, "{description}: {output}");
+            assert!(!output.contains("event: message_start"), "{description}: {output}");
+            assert!(!output.contains("event: message_stop"), "{description}: {output}");
+
+            let mut trailing = Some(Bytes::from_static(
+                b"data: {\"choices\":[{\"delta\":{\"content\":\"late\"}}]}\n\ndata: [DONE]\n\n",
+            ));
+            drop(filter.on_response_body(&mut ctx, &mut trailing, true).await.unwrap());
+            assert_eq!(
+                trailing,
+                Some(Bytes::new()),
+                "{description} must suppress events after the terminal error"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn mid_stream_error_message_is_not_logged() {
+        let marker = "marker-7f3a-secret-prompt";
+        let chunk = format!("data: {{\"error\":{{\"message\":\"{marker}\",\"type\":\"server_error\"}}}}\n\n");
+        let (filter, mut ctx) = make_filter_and_context();
+        let mut body = Some(Bytes::from(chunk));
+        let (action, logs) =
+            crate::test_utils::capture_log_output_async(filter.on_response_body(&mut ctx, &mut body, false)).await;
+        drop(action.unwrap());
+        let output = String::from_utf8(body.unwrap().to_vec()).unwrap();
+        assert!(
+            output.contains(marker),
+            "the client still receives the upstream message"
+        );
+        assert!(
+            logs.contains(r#"error_type="api_error""#),
+            "the mapped category is logged: {logs}"
+        );
+        assert!(!logs.contains(marker), "provider error text must not be logged: {logs}");
+    }
+
+    #[tokio::test]
+    async fn late_error_object_after_content_terminates_open_message() {
         let (filter, mut ctx) = make_filter_and_context();
 
+        let content = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"content\":\"partial\"},\"index\":0}]}\n\n";
+        let mut body = Some(Bytes::from_static(content.as_bytes()));
+        drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
+        let first = String::from_utf8(body.unwrap().to_vec()).unwrap();
+        assert!(first.contains("message_start"), "{first}");
+
+        let error = "data: {\"error\":{\"message\":\"connection reset\",\"type\":\"server_error\"}}\n\n";
+        let mut body = Some(Bytes::from_static(error.as_bytes()));
+        drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
+        let second = String::from_utf8(body.unwrap().to_vec()).unwrap();
+        assert!(second.contains("event: error"), "{second}");
+        assert!(!second.contains("message_stop"), "{second}");
+    }
+
+    #[tokio::test]
+    async fn message_start_usage_matches_anthropic_schema() {
+        let (filter, mut ctx) = make_filter_and_context();
+
+        // No usage in the first chunk: the pinned Anthropic schema requires
+        // `input_tokens` and `output_tokens` as non-nullable integers, so `0`
+        // is the only schema-valid value for an unknown count.
         let chunk = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"role\":\"assistant\"},\"index\":0}]}\n\n";
         let mut body = Some(Bytes::from(chunk));
-        drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
 
         let out = String::from_utf8(body.unwrap().to_vec()).unwrap();
         let event = event_data(&out, "message_start");
@@ -1316,19 +2117,124 @@ mod tests {
         assert_u64_field(usage, "output_tokens", 0, "message_start usage");
     }
 
-    #[test]
-    fn message_delta_reports_matched_stop_sequence() {
+    #[tokio::test]
+    async fn message_start_reports_usage_from_first_chunk() {
         let (filter, mut ctx) = make_filter_and_context();
-        ctx.set_metadata(
+
+        let chunk = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"role\":\"assistant\"},\"index\":0}],\"usage\":{\"prompt_tokens\":13,\"completion_tokens\":0,\"total_tokens\":13,\"prompt_tokens_details\":{\"cached_tokens\":5}}}\n\n";
+        let mut body = Some(Bytes::from(chunk));
+        drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
+
+        let out = String::from_utf8(body.unwrap().to_vec()).unwrap();
+        let event = event_data(&out, "message_start");
+        let usage = event.pointer("/message/usage").unwrap();
+        assert_u64_field(usage, "input_tokens", 8, "message_start usage");
+        assert_u64_field(usage, "cache_read_input_tokens", 5, "message_start usage");
+        assert_u64_field(usage, "output_tokens", 0, "message_start usage");
+    }
+
+    #[tokio::test]
+    async fn message_delta_prefers_final_usage_over_first_chunk() {
+        let (filter, mut ctx) = make_filter_and_context();
+
+        let chunk1 = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"role\":\"assistant\"},\"index\":0}],\"usage\":{\"prompt_tokens\":13,\"completion_tokens\":0,\"total_tokens\":13}}\n\n";
+        let mut body1 = Some(Bytes::from(chunk1));
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
+
+        let chunk2 = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"index\":0,\"finish_reason\":\"stop\"}]}\n\n";
+        let mut body2 = Some(Bytes::from(chunk2));
+        drop(filter.on_response_body(&mut ctx, &mut body2, false).await.unwrap());
+
+        let final_usage = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[],\"usage\":{\"prompt_tokens\":14,\"completion_tokens\":2}}\n\n";
+        let mut body3 = Some(Bytes::from(final_usage));
+        drop(filter.on_response_body(&mut ctx, &mut body3, false).await.unwrap());
+
+        let done = "data: [DONE]\n\n";
+        let mut body4 = Some(Bytes::from(done));
+        drop(filter.on_response_body(&mut ctx, &mut body4, false).await.unwrap());
+
+        let out = String::from_utf8(body4.unwrap().to_vec()).unwrap();
+        let event = event_data(&out, "message_delta");
+        let usage = event.get("usage").unwrap();
+        assert_u64_field(usage, "input_tokens", 14, "message_delta usage");
+        assert_u64_field(usage, "output_tokens", 2, "message_delta usage");
+    }
+
+    #[tokio::test]
+    async fn usage_after_first_chunk_waits_for_message_delta() {
+        let (filter, mut ctx) = make_filter_and_context();
+
+        // A role-only first chunk emits `message_start` immediately; prompt
+        // usage arriving in a later chunk — even before the first text delta —
+        // can only surface in the final `message_delta`.
+        let chunk1 = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"role\":\"assistant\"},\"index\":0}]}\n\n";
+        let mut body1 = Some(Bytes::from(chunk1));
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
+
+        let out1 = String::from_utf8(body1.unwrap().to_vec()).unwrap();
+        let start = event_data(&out1, "message_start");
+        let start_usage = start.pointer("/message/usage").unwrap();
+        assert_u64_field(start_usage, "input_tokens", 0, "message_start usage");
+
+        let chunk2 = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[],\"usage\":{\"prompt_tokens\":13,\"completion_tokens\":0,\"total_tokens\":13}}\n\n";
+        let mut body2 = Some(Bytes::from(chunk2));
+        drop(filter.on_response_body(&mut ctx, &mut body2, false).await.unwrap());
+
+        let done = "data: [DONE]\n\n";
+        let mut body3 = Some(Bytes::from(done));
+        drop(filter.on_response_body(&mut ctx, &mut body3, false).await.unwrap());
+
+        let out3 = String::from_utf8(body3.unwrap().to_vec()).unwrap();
+        let delta = event_data(&out3, "message_delta");
+        let delta_usage = delta.get("usage").unwrap();
+        assert_u64_field(delta_usage, "input_tokens", 13, "message_delta usage");
+    }
+
+    #[tokio::test]
+    async fn final_usage_without_cache_details_resets_cache_read() {
+        let (filter, mut ctx) = make_filter_and_context();
+
+        // The final usage object reports no cached tokens, so the opening
+        // chunk's cache count must not be applied to its prompt count: usage
+        // state is replaced per usage object, not merged field by field.
+        let chunk1 = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"role\":\"assistant\"},\"index\":0}],\"usage\":{\"prompt_tokens\":13,\"completion_tokens\":0,\"total_tokens\":13,\"prompt_tokens_details\":{\"cached_tokens\":5}}}\n\n";
+        let mut body1 = Some(Bytes::from(chunk1));
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
+
+        let out1 = String::from_utf8(body1.unwrap().to_vec()).unwrap();
+        let start = event_data(&out1, "message_start");
+        let start_usage = start.pointer("/message/usage").unwrap();
+        assert_u64_field(start_usage, "input_tokens", 8, "message_start usage");
+        assert_u64_field(start_usage, "cache_read_input_tokens", 5, "message_start usage");
+
+        let chunk2 = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":2,\"total_tokens\":22}}\n\n";
+        let mut body2 = Some(Bytes::from(chunk2));
+        drop(filter.on_response_body(&mut ctx, &mut body2, false).await.unwrap());
+
+        let done = "data: [DONE]\n\n";
+        let mut body3 = Some(Bytes::from(done));
+        drop(filter.on_response_body(&mut ctx, &mut body3, false).await.unwrap());
+
+        let out3 = String::from_utf8(body3.unwrap().to_vec()).unwrap();
+        let delta = event_data(&out3, "message_delta");
+        let delta_usage = delta.get("usage").unwrap();
+        assert_u64_field(delta_usage, "input_tokens", 20, "message_delta usage");
+        assert_u64_field(delta_usage, "cache_read_input_tokens", 0, "message_delta usage");
+    }
+
+    #[tokio::test]
+    async fn message_delta_reports_matched_stop_sequence() {
+        let (filter, mut ctx) = make_filter_and_context();
+        ctx.record_ai_metadata(
             crate::anthropic::messages_to_chat_completions::STOP_SEQUENCES_KEY,
             r#"[","]"#,
         );
 
         let chunk1 = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"content\":\"Count: 1\"},\"index\":0,\"finish_reason\":\"stop\",\"stop_reason\":\",\"}]}\n\n";
         let mut body1 = Some(Bytes::from(chunk1));
-        drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
         let mut body2 = Some(Bytes::from("data: [DONE]\n\n"));
-        drop(filter.on_response_body(&mut ctx, &mut body2, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body2, false).await.unwrap());
 
         let out = String::from_utf8(body2.unwrap().to_vec()).unwrap();
         let event = event_data(&out, "message_delta");
@@ -1345,19 +2251,52 @@ mod tests {
         );
     }
 
-    #[test]
-    fn message_delta_ignores_stop_reason_outside_client_sequences() {
+    #[tokio::test]
+    async fn message_delta_preserves_long_matched_stop_sequence() {
         let (filter, mut ctx) = make_filter_and_context();
-        ctx.set_metadata(
+        let stop_sequence = "s".repeat(300);
+        let client_stop_sequences = Arc::<[String]>::from(vec![stop_sequence.clone()]);
+        ctx.extensions
+            .insert(crate::anthropic::messages_to_chat_completions::ClientStopSequences(
+                Arc::clone(&client_stop_sequences),
+            ));
+        let chunk = serde_json::json!({
+            "id": "c1",
+            "model": "gpt-4",
+            "choices": [{
+                "delta": {"content": "partial"},
+                "index": 0,
+                "finish_reason": "stop",
+                "stop_reason": stop_sequence,
+            }],
+        });
+        let mut body = Some(Bytes::from(format!("data: {chunk}\n\ndata: [DONE]\n\n")));
+        drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
+        let stream_state = ctx.get_filter_state::<StreamState>().unwrap();
+        assert!(
+            Arc::ptr_eq(stream_state.stop_sequences.as_ref().unwrap(), &client_stop_sequences),
+            "stream state should share the request extension allocation"
+        );
+
+        let out = std::str::from_utf8(body.as_deref().unwrap()).unwrap();
+        let event = event_data(out, "message_delta");
+        let delta = event.get("delta").unwrap();
+        assert_stop_sequence_delta(delta, stop_sequence.as_str(), "long matched client stop");
+    }
+
+    #[tokio::test]
+    async fn message_delta_ignores_stop_reason_outside_client_sequences() {
+        let (filter, mut ctx) = make_filter_and_context();
+        ctx.record_ai_metadata(
             crate::anthropic::messages_to_chat_completions::STOP_SEQUENCES_KEY,
             r#"[","]"#,
         );
 
         let chunk1 = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"index\":0,\"finish_reason\":\"stop\",\"stop_reason\":\"</s>\"}]}\n\n";
         let mut body1 = Some(Bytes::from(chunk1));
-        drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
         let mut body2 = Some(Bytes::from("data: [DONE]\n\n"));
-        drop(filter.on_response_body(&mut ctx, &mut body2, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body2, false).await.unwrap());
 
         let out = String::from_utf8(body2.unwrap().to_vec()).unwrap();
         let event = event_data(&out, "message_delta");
@@ -1370,17 +2309,17 @@ mod tests {
         assert_null_fields(delta, &["stop_sequence"], "server-side stop");
     }
 
-    #[test]
-    fn message_delta_usage_matches_anthropic_schema() {
+    #[tokio::test]
+    async fn message_delta_usage_matches_anthropic_schema() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let chunk1 = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"index\":0,\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":15,\"completion_tokens\":7}}\n\n";
         let mut body1 = Some(Bytes::from(chunk1));
-        drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
 
         let done = "data: [DONE]\n\n";
         let mut body2 = Some(Bytes::from(done));
-        drop(filter.on_response_body(&mut ctx, &mut body2, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body2, false).await.unwrap());
 
         let out = String::from_utf8(body2.unwrap().to_vec()).unwrap();
         let event = event_data(&out, "message_delta");
@@ -1407,17 +2346,17 @@ mod tests {
         assert_u64_field(usage, "input_tokens", 15, "message_delta usage");
     }
 
-    #[test]
-    fn message_delta_usage_with_cached_tokens() {
+    #[tokio::test]
+    async fn message_delta_usage_with_cached_tokens() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let chunk1 = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"index\":0,\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":5,\"prompt_tokens_details\":{\"cached_tokens\":80}}}\n\n";
         let mut body1 = Some(Bytes::from(chunk1));
-        drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
 
         let done = "data: [DONE]\n\n";
         let mut body2 = Some(Bytes::from(done));
-        drop(filter.on_response_body(&mut ctx, &mut body2, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body2, false).await.unwrap());
 
         let out = String::from_utf8(body2.unwrap().to_vec()).unwrap();
         let event = event_data(&out, "message_delta");
@@ -1433,17 +2372,17 @@ mod tests {
         assert_u64_field(usage, "cache_read_input_tokens", 80, "message_delta usage");
     }
 
-    #[test]
-    fn message_delta_usage_without_usage_chunk() {
+    #[tokio::test]
+    async fn message_delta_usage_without_usage_chunk() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let chunk1 = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"index\":0,\"finish_reason\":\"stop\"}]}\n\n";
         let mut body1 = Some(Bytes::from(chunk1));
-        drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
 
         let done = "data: [DONE]\n\n";
         let mut body2 = Some(Bytes::from(done));
-        drop(filter.on_response_body(&mut ctx, &mut body2, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body2, false).await.unwrap());
 
         let out = String::from_utf8(body2.unwrap().to_vec()).unwrap();
         let event = event_data(&out, "message_delta");
@@ -1457,8 +2396,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn no_full_response_buffering() {
+    #[tokio::test]
+    async fn no_full_response_buffering() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let chunks = vec![
@@ -1470,7 +2409,7 @@ mod tests {
         let mut outputs_with_content = 0;
         for chunk in chunks {
             let mut body = Some(Bytes::from(chunk));
-            drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+            drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
             if !body.unwrap().is_empty() {
                 outputs_with_content += 1;
             }
@@ -1487,13 +2426,14 @@ mod tests {
         let filter = make_filter();
         let req = crate::test_utils::make_request(http::Method::POST, "/v1/messages");
         let mut ctx = crate::test_utils::make_filter_context(&req);
+        ctx.current_filter_id = Some(0);
         let mut resp = crate::test_utils::make_response();
         resp.headers.insert(
             http::header::CONTENT_TYPE,
             http::HeaderValue::from_static("text/event-stream"),
         );
         ctx.response_header = Some(&mut resp);
-        ctx.set_metadata("anthropic_messages_request.stream", "true".to_owned());
+        ctx.record_ai_metadata("anthropic_messages_request.stream", "true".to_owned());
 
         drop(filter.on_response(&mut ctx).await.unwrap());
 
@@ -1512,13 +2452,14 @@ mod tests {
         let filter = make_filter();
         let req = crate::test_utils::make_request(http::Method::POST, "/v1/messages");
         let mut ctx = crate::test_utils::make_filter_context(&req);
+        ctx.current_filter_id = Some(0);
         let mut resp = crate::test_utils::make_response();
         resp.headers.insert(
             http::header::CONTENT_TYPE,
             http::HeaderValue::from_static("text/event-stream; charset=utf-8"),
         );
         ctx.response_header = Some(&mut resp);
-        ctx.set_metadata("anthropic_messages_to_chat_completions.streaming", "true".to_owned());
+        ctx.record_ai_metadata("anthropic_messages_to_chat_completions.streaming", "true".to_owned());
 
         drop(filter.on_response(&mut ctx).await.unwrap());
 
@@ -1533,13 +2474,14 @@ mod tests {
         let filter = make_filter();
         let req = crate::test_utils::make_request(http::Method::POST, "/v1/messages");
         let mut ctx = crate::test_utils::make_filter_context(&req);
+        ctx.current_filter_id = Some(0);
         let mut resp = crate::test_utils::make_response();
         resp.headers.insert(
             http::header::CONTENT_TYPE,
             http::HeaderValue::from_static("Text/Event-Stream"),
         );
         ctx.response_header = Some(&mut resp);
-        ctx.set_metadata("anthropic_messages_to_chat_completions.streaming", "true".to_owned());
+        ctx.record_ai_metadata("anthropic_messages_to_chat_completions.streaming", "true".to_owned());
 
         drop(filter.on_response(&mut ctx).await.unwrap());
 
@@ -1554,6 +2496,7 @@ mod tests {
         let filter = make_filter();
         let req = crate::test_utils::make_request(http::Method::POST, "/v1/messages");
         let mut ctx = crate::test_utils::make_filter_context(&req);
+        ctx.current_filter_id = Some(0);
         let mut resp = crate::test_utils::make_response();
         resp.headers.insert(
             http::header::CONTENT_TYPE,
@@ -1575,13 +2518,14 @@ mod tests {
         let filter = make_filter();
         let req = crate::test_utils::make_request(http::Method::POST, "/v1/messages");
         let mut ctx = crate::test_utils::make_filter_context(&req);
+        ctx.current_filter_id = Some(0);
         let mut resp = crate::test_utils::make_response();
         resp.headers.insert(
             http::header::CONTENT_TYPE,
             http::HeaderValue::from_static("application/json"),
         );
         ctx.response_header = Some(&mut resp);
-        ctx.set_metadata("anthropic_messages_to_chat_completions.streaming", "true".to_owned());
+        ctx.record_ai_metadata("anthropic_messages_to_chat_completions.streaming", "true".to_owned());
 
         drop(filter.on_response(&mut ctx).await.unwrap());
 
@@ -1604,6 +2548,7 @@ mod tests {
         let filter = make_filter();
         let req = crate::test_utils::make_request(http::Method::POST, "/v1/messages");
         let mut ctx = crate::test_utils::make_filter_context(&req);
+        ctx.current_filter_id = Some(0);
         let mut resp = crate::test_utils::make_response();
         resp.headers.insert(
             http::header::CONTENT_TYPE,
@@ -1612,7 +2557,7 @@ mod tests {
         resp.headers
             .insert(http::header::CONTENT_ENCODING, http::HeaderValue::from_static("gzip"));
         ctx.response_header = Some(&mut resp);
-        ctx.set_metadata("anthropic_messages_to_chat_completions.streaming", "true".to_owned());
+        ctx.record_ai_metadata("anthropic_messages_to_chat_completions.streaming", "true".to_owned());
 
         drop(filter.on_response(&mut ctx).await.unwrap());
 
@@ -1624,7 +2569,7 @@ mod tests {
 
         let encoded = Bytes::from_static(b"\x1f\x8bencoded-sse");
         let mut body = Some(encoded.clone());
-        drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
         assert_eq!(body, Some(encoded), "encoded SSE bytes should pass through unchanged");
     }
@@ -1634,13 +2579,14 @@ mod tests {
         let filter = make_filter();
         let req = crate::test_utils::make_request(http::Method::POST, "/v1/messages");
         let mut ctx = crate::test_utils::make_filter_context(&req);
+        ctx.current_filter_id = Some(0);
         let mut resp = crate::test_utils::make_response();
         resp.headers.insert(
             http::header::CONTENT_TYPE,
             http::HeaderValue::from_static("text/event-stream"),
         );
         ctx.response_header = Some(&mut resp);
-        ctx.set_metadata("anthropic_messages_request.stream", "true".to_owned());
+        ctx.record_ai_metadata("anthropic_messages_request.stream", "true".to_owned());
 
         drop(filter.on_response(&mut ctx).await.unwrap());
 
@@ -1650,32 +2596,33 @@ mod tests {
         );
     }
 
-    #[test]
-    fn on_response_body_passes_through_when_not_armed() {
+    #[tokio::test]
+    async fn on_response_body_passes_through_when_not_armed() {
         let filter = make_filter();
         let req = crate::test_utils::make_request(http::Method::POST, "/v1/messages");
         let mut ctx = crate::test_utils::make_filter_context(Box::leak(Box::new(req)));
+        ctx.current_filter_id = Some(0);
 
         let chunk =
             "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"index\":0}]}\n\n";
         let mut body = Some(Bytes::from(chunk));
-        drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
 
         let out = String::from_utf8(body.unwrap().to_vec()).unwrap();
         assert_eq!(out, chunk, "unarmed filter should pass through body unchanged");
     }
 
-    #[test]
-    fn tool_block_is_closed_at_done() {
+    #[tokio::test]
+    async fn tool_block_is_closed_at_done() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let tool_start = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_1\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{}\"}}]},\"index\":0}]}\n\n";
         let mut body1 = Some(Bytes::from(tool_start));
-        drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
 
         let done = "data: [DONE]\n\n";
         let mut body2 = Some(Bytes::from(done));
-        drop(filter.on_response_body(&mut ctx, &mut body2, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body2, false).await.unwrap());
 
         let out = String::from_utf8(body2.unwrap().to_vec()).unwrap();
         assert!(
@@ -1685,13 +2632,47 @@ mod tests {
         assert!(out.contains("message_stop"), "DONE should still emit message_stop");
     }
 
-    #[test]
-    fn tool_call_delta_emits_tool_use_block_and_input_delta() {
+    #[tokio::test]
+    async fn matched_stop_sequence_preserves_open_tool_block_state() {
+        let (filter, mut ctx) = make_filter_and_context();
+        ctx.extensions
+            .insert(crate::anthropic::messages_to_chat_completions::ClientStopSequences(
+                vec![",".to_owned()].into(),
+            ));
+
+        let tool_start = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_1\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{}\"}}]},\"index\":0}]}\n\n";
+        let mut body1 = Some(Bytes::from(tool_start));
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
+        let start_indices = event_indices(
+            std::str::from_utf8(body1.as_deref().unwrap()).unwrap(),
+            "content_block_start",
+        );
+
+        let matched_stop = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{},\"index\":0,\"finish_reason\":\"stop\",\"stop_reason\":\",\"}]}\n\n";
+        let mut body2 = Some(Bytes::from(matched_stop));
+        drop(filter.on_response_body(&mut ctx, &mut body2, false).await.unwrap());
+
+        let mut body3 = Some(Bytes::from("data: [DONE]\n\n"));
+        drop(filter.on_response_body(&mut ctx, &mut body3, false).await.unwrap());
+
+        let out = std::str::from_utf8(body3.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            event_indices(out, "content_block_stop"),
+            start_indices,
+            "DONE should close the tool block retained across the matched stop"
+        );
+        let event = event_data(out, "message_delta");
+        let delta = event.get("delta").unwrap();
+        assert_stop_sequence_delta(delta, ",", "matched client stop");
+    }
+
+    #[tokio::test]
+    async fn tool_call_delta_emits_tool_use_block_and_input_delta() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let tool_start = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_1\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\"}}]},\"index\":0}]}\n\n";
         let mut body = Some(Bytes::from(tool_start));
-        drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
 
         let out = String::from_utf8(body.unwrap().to_vec()).unwrap();
         assert!(
@@ -1717,6 +2698,130 @@ mod tests {
             "tool arguments should stream as input_json_delta"
         );
     }
+
+    /// A streamed named tool call maps an upstream `stop` to `tool_use`.
+    #[tokio::test]
+    async fn message_delta_reports_tool_use_when_named_tool_stream_finishes_with_stop() {
+        let (filter, mut ctx) = make_filter_and_context();
+
+        let tool_start = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{}\"}}]},\"index\":0}]}\n\n";
+        let mut body1 = Some(Bytes::from(tool_start));
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
+
+        let finish = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{},\"index\":0,\"finish_reason\":\"stop\"}]}\n\n";
+        let mut body2 = Some(Bytes::from(finish));
+        drop(filter.on_response_body(&mut ctx, &mut body2, false).await.unwrap());
+
+        let mut done = Some(Bytes::from("data: [DONE]\n\n"));
+        drop(filter.on_response_body(&mut ctx, &mut done, false).await.unwrap());
+
+        let out = String::from_utf8(done.unwrap().to_vec()).unwrap();
+        let event = event_data(&out, "message_delta");
+        let stop_reason = event
+            .get("delta")
+            .and_then(|delta| delta.get("stop_reason"))
+            .and_then(Value::as_str);
+        assert_eq!(
+            stop_reason,
+            Some("tool_use"),
+            "a named tool block must not be reported as end_turn when upstream uses stop"
+        );
+    }
+
+    /// A matched client stop sequence takes precedence over an open tool block.
+    #[tokio::test]
+    async fn message_delta_prefers_matched_stop_sequence_over_tool_use() {
+        let (filter, mut ctx) = make_filter_and_context();
+        ctx.record_ai_metadata(
+            crate::anthropic::messages_to_chat_completions::STOP_SEQUENCES_KEY,
+            r#"[","]"#,
+        );
+
+        let tool_start = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{}\"}}]},\"index\":0}]}\n\n";
+        let mut body1 = Some(Bytes::from(tool_start));
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
+
+        let finish = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{},\"index\":0,\"finish_reason\":\"stop\",\"stop_reason\":\",\"}]}\n\n";
+        let mut body2 = Some(Bytes::from(finish));
+        drop(filter.on_response_body(&mut ctx, &mut body2, false).await.unwrap());
+
+        let mut done = Some(Bytes::from("data: [DONE]\n\n"));
+        drop(filter.on_response_body(&mut ctx, &mut done, false).await.unwrap());
+
+        let out = String::from_utf8(done.unwrap().to_vec()).unwrap();
+        let event = event_data(&out, "message_delta");
+        let delta = event.get("delta").unwrap();
+        assert_eq!(
+            delta.get("stop_reason").and_then(Value::as_str),
+            Some("stop_sequence"),
+            "a matched client stop must take precedence over tool_use"
+        );
+        assert_eq!(
+            delta.get("stop_sequence").and_then(Value::as_str),
+            Some(","),
+            "the matched client stop sequence must be reported"
+        );
+    }
+
+    #[tokio::test]
+    async fn many_tool_blocks_keep_all_terminal_stops() {
+        let (filter, mut ctx) = make_filter_and_context();
+        let tool_calls = (0..64)
+            .map(|index| {
+                serde_json::json!({
+                    "index": index,
+                    "id": format!("call_{index}"),
+                    "function": {"name": "tool", "arguments": "{}"}
+                })
+            })
+            .collect::<Vec<_>>();
+        let chunk = serde_json::json!({
+            "id": "c1",
+            "model": "gpt-4",
+            "choices": [{"delta": {"tool_calls": tool_calls}, "index": 0}]
+        });
+        let mut body = Some(Bytes::from(format!("data: {chunk}\n\n")));
+        drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
+        let first_output = body.take().unwrap();
+        let first_output = std::str::from_utf8(&first_output).unwrap();
+        assert_many_tool_block_indices(first_output, "content_block_start", "start");
+        let state = ctx.get_filter_state::<StreamState>().unwrap();
+        assert_tool_state_counts(state, 64, "before DONE");
+
+        let mut done = Some(Bytes::from("data: [DONE]\n\n"));
+        drop(filter.on_response_body(&mut ctx, &mut done, false).await.unwrap());
+        let output = done.unwrap();
+        let output = std::str::from_utf8(&output).unwrap();
+        assert_many_tool_block_indices(output, "content_block_stop", "stop");
+        assert_message_stop_follows_blocks(output);
+    }
+
+    #[test]
+    fn tool_block_state_isolated_between_filter_instances() {
+        let (_, mut ctx) = make_filter_and_context();
+
+        ctx.current_filter_id = Some(0);
+        let state = ctx.get_filter_state_mut::<StreamState>().unwrap();
+        set_tool_block_index(state, "first", 0);
+        set_tool_block_open(state, "first", true);
+        state.tool_count = 1;
+
+        ctx.current_filter_id = Some(1);
+        ctx.insert_filter_state(StreamState::default());
+        let state = ctx.get_filter_state_mut::<StreamState>().unwrap();
+        assert_tool_state_counts(state, 0, "new filter ID");
+        set_tool_block_index(state, "second", 0);
+        set_tool_block_open(state, "second", true);
+        state.tool_count = 1;
+
+        ctx.current_filter_id = Some(0);
+        let state = ctx.get_filter_state::<StreamState>().unwrap();
+        assert_single_open_tool(state, "first", "filter ID 0");
+        ctx.current_filter_id = Some(1);
+        let state = ctx.get_filter_state::<StreamState>().unwrap();
+        assert_single_open_tool(state, "second", "filter ID 1");
+    }
+
     const INVALID_TOOL_CALL_CASES: [(&str, &str, &str); 5] = [
         (
             "missing id",
@@ -1745,15 +2850,15 @@ mod tests {
         ),
     ];
 
-    #[test]
-    fn invalid_unopened_tool_call_deltas_emit_one_terminal_error() {
+    #[tokio::test]
+    async fn invalid_unopened_tool_call_deltas_emit_one_terminal_error() {
         for (description, tool_call, expected_error) in INVALID_TOOL_CALL_CASES {
             let (filter, mut ctx) = make_filter_and_context();
             let chunk = format!(
                 "data: {{\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{{\"delta\":{{\"tool_calls\":[{tool_call}]}},\"index\":0}}]}}\n\n"
             );
             let mut body = Some(Bytes::from(chunk));
-            drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+            drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
             let output = String::from_utf8(body.unwrap().to_vec()).unwrap();
             assert!(
                 output.contains("event: error")
@@ -1768,27 +2873,31 @@ mod tests {
             assert!(error.to_string().contains(expected_error));
 
             let mut trailing_body = Some(Bytes::from_static(b"data: [DONE]\n\n"));
-            drop(filter.on_response_body(&mut ctx, &mut trailing_body, true).unwrap());
+            drop(
+                filter
+                    .on_response_body(&mut ctx, &mut trailing_body, true)
+                    .await
+                    .unwrap(),
+            );
             assert_eq!(trailing_body, Some(Bytes::new()));
         }
     }
 
-
-    #[test]
-    fn interleaved_tool_call_argument_delta_uses_matching_tool_block_index() {
+    #[tokio::test]
+    async fn interleaved_tool_call_argument_delta_uses_matching_tool_block_index() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let call_0_start = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_0\",\"function\":{\"name\":\"first\",\"arguments\":\"{\\\"first\\\":\"}}]},\"index\":0}]}\n\n";
         let mut body1 = Some(Bytes::from(call_0_start));
-        drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
 
         let call_1_start = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"call_1\",\"function\":{\"name\":\"second\",\"arguments\":\"{\\\"second\\\":\"}}]},\"index\":0}]}\n\n";
         let mut body2 = Some(Bytes::from(call_1_start));
-        drop(filter.on_response_body(&mut ctx, &mut body2, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body2, false).await.unwrap());
 
         let call_0_args = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"value\\\"}\"}}]},\"index\":0}]}\n\n";
         let mut body3 = Some(Bytes::from(call_0_args));
-        drop(filter.on_response_body(&mut ctx, &mut body3, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body3, false).await.unwrap());
 
         let out = String::from_utf8(body3.unwrap().to_vec()).unwrap();
         let delta = event_data(&out, "content_block_delta");
@@ -1799,21 +2908,21 @@ mod tests {
         );
     }
 
-    #[test]
-    fn done_closes_all_open_tool_blocks() {
+    #[tokio::test]
+    async fn done_closes_all_open_tool_blocks() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let call_0_start = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_0\",\"function\":{\"name\":\"first\",\"arguments\":\"{\\\"first\\\":\"}}]},\"index\":0}]}\n\n";
         let mut body1 = Some(Bytes::from(call_0_start));
-        drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
 
         let call_1_start = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"call_1\",\"function\":{\"name\":\"second\",\"arguments\":\"{\\\"second\\\":\"}}]},\"index\":0}]}\n\n";
         let mut body2 = Some(Bytes::from(call_1_start));
-        drop(filter.on_response_body(&mut ctx, &mut body2, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body2, false).await.unwrap());
 
         let done = "data: [DONE]\n\n";
         let mut body3 = Some(Bytes::from(done));
-        drop(filter.on_response_body(&mut ctx, &mut body3, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body3, false).await.unwrap());
 
         let out = String::from_utf8(body3.unwrap().to_vec()).unwrap();
         assert_eq!(
@@ -1832,7 +2941,7 @@ mod tests {
             http::HeaderValue::from_static("text/event-stream"),
         );
         ctx.response_header = Some(&mut resp);
-        ctx.set_metadata("anthropic_messages_to_chat_completions.streaming", "true".to_owned());
+        ctx.record_ai_metadata("anthropic_messages_to_chat_completions.streaming", "true".to_owned());
 
         drop(filter.on_response(&mut ctx).await.unwrap());
 
@@ -1844,7 +2953,7 @@ mod tests {
 
         let error_body = r#"{"type":"error","error":{"type":"rate_limit_error","message":"Rate limited"}}"#;
         let mut body = Some(Bytes::from(error_body));
-        drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
         let out = String::from_utf8(body.unwrap().to_vec()).unwrap();
         assert_eq!(out, error_body, "error body should pass through unchanged");
@@ -1861,15 +2970,15 @@ mod tests {
         );
     }
 
-    #[test]
-    fn split_utf8_character_buffered_across_chunks() {
+    #[tokio::test]
+    async fn split_utf8_character_buffered_across_chunks() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let mut chunk1 = Vec::new();
         chunk1.extend_from_slice(b"data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"content\":\"");
         chunk1.extend_from_slice(&[0xE2, 0x82]);
         let mut body1 = Some(Bytes::from(chunk1));
-        drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
         assert!(
             body1.unwrap().is_empty(),
             "incomplete UTF-8 at chunk boundary should produce no output"
@@ -1878,120 +2987,124 @@ mod tests {
         let mut chunk2 = vec![0xAC];
         chunk2.extend_from_slice(b"\"},\"index\":0}]}\n\n");
         let mut body2 = Some(Bytes::from(chunk2));
-        drop(filter.on_response_body(&mut ctx, &mut body2, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body2, false).await.unwrap());
         let out = String::from_utf8(body2.unwrap().to_vec()).unwrap();
         assert!(out.contains("text_delta"), "completed UTF-8 should emit text_delta");
         assert!(out.contains('\u{20ac}'), "Euro sign should appear in the output");
     }
 
-    #[test]
-    fn invalid_utf8_rejected() {
+    #[tokio::test]
+    async fn invalid_utf8_rejected() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let mut body1 = Some(Bytes::from(vec![0xFF]));
-        let error = filter.on_response_body(&mut ctx, &mut body1, false).unwrap_err();
+        let error = filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap_err();
         assert!(
             error.to_string().contains("upstream SSE contains malformed UTF-8"),
             "malformed UTF-8 should fail the transformed stream"
         );
         assert!(
-            !ctx.filter_metadata.contains_key(UTF8_BUFFER_KEY),
+            ctx.get_filter_state::<StreamState>()
+                .is_none_or(|state| state.utf8.is_empty()),
             "malformed UTF-8 should not be buffered as incomplete"
         );
     }
 
-    #[test]
-    fn invalid_utf8_after_stream_start_rejected() {
+    #[tokio::test]
+    async fn invalid_utf8_after_stream_start_rejected() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let chunk =
             "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"content\":\"ok\"},\"index\":0}]}\n\n";
         let mut body1 = Some(Bytes::from(chunk));
-        drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
         assert!(
             body1.unwrap().starts_with(b"event: message_start"),
             "setup chunk should start an Anthropic event stream"
         );
 
         let mut body2 = Some(Bytes::from(vec![0xFF]));
-        let error = filter.on_response_body(&mut ctx, &mut body2, false).unwrap_err();
+        let error = filter.on_response_body(&mut ctx, &mut body2, false).await.unwrap_err();
         assert!(
             error.to_string().contains("upstream SSE contains malformed UTF-8"),
             "malformed UTF-8 should fail after transformed events were emitted"
         );
     }
 
-    #[test]
-    fn truncated_utf8_at_end_of_stream_rejected() {
+    #[tokio::test]
+    async fn truncated_utf8_at_end_of_stream_rejected() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let mut body = Some(Bytes::from(vec![0xE2, 0x82]));
-        let error = filter.on_response_body(&mut ctx, &mut body, true).unwrap_err();
+        let error = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap_err();
         assert!(
             error.to_string().contains("upstream SSE contains malformed UTF-8"),
             "truncated final UTF-8 should fail the transformed stream"
         );
         assert!(
-            !ctx.filter_metadata.contains_key(UTF8_BUFFER_KEY),
+            ctx.get_filter_state::<StreamState>()
+                .is_none_or(|state| state.utf8.is_empty()),
             "truncated final UTF-8 should not leave buffered bytes"
         );
     }
 
-    #[test]
-    fn pending_utf8_rejected_by_none_end_of_stream_body() {
+    #[tokio::test]
+    async fn pending_utf8_rejected_by_none_end_of_stream_body() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let mut body1 = Some(Bytes::from(vec![0xE2]));
-        drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
         assert!(
             body1.unwrap().is_empty(),
             "incomplete UTF-8 should wait for the next chunk"
         );
 
         let mut body2 = None;
-        let error = filter.on_response_body(&mut ctx, &mut body2, true).unwrap_err();
+        let error = filter.on_response_body(&mut ctx, &mut body2, true).await.unwrap_err();
         assert!(
             error.to_string().contains("upstream SSE contains malformed UTF-8"),
             "missing final body should reject pending incomplete UTF-8"
         );
         assert!(
-            !ctx.filter_metadata.contains_key(UTF8_BUFFER_KEY),
+            ctx.get_filter_state::<StreamState>()
+                .is_none_or(|state| state.utf8.is_empty()),
             "rejected pending UTF-8 should clear the buffer"
         );
     }
 
-    #[test]
-    fn malformed_utf8_discards_partial_sse_buffer() {
+    #[tokio::test]
+    async fn malformed_utf8_discards_partial_sse_buffer() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let mut chunk1 = Vec::new();
         chunk1.extend_from_slice(b"data: {\"id\":\"c1\",\"choices\":[{\"delta\":{\"content\":\"");
         chunk1.extend_from_slice(&[0xE2]);
         let mut body1 = Some(Bytes::from(chunk1));
-        drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
         assert!(body1.unwrap().is_empty(), "setup chunk should produce no output");
         assert_stream_buffers_present(&ctx, true);
 
         let mut body2 = Some(Bytes::from(vec![0xFF]));
-        let error = filter.on_response_body(&mut ctx, &mut body2, false).unwrap_err();
+        let error = filter.on_response_body(&mut ctx, &mut body2, false).await.unwrap_err();
         assert!(
             error.to_string().contains("upstream SSE contains malformed UTF-8"),
             "malformed UTF-8 should fail the transformed stream"
         );
         assert!(
-            !ctx.filter_metadata.contains_key(LINE_BUFFER_KEY),
+            ctx.get_filter_state::<StreamState>()
+                .is_none_or(|state| state.buffer.text.is_empty()),
             "malformed UTF-8 should discard buffered SSE data"
         );
         assert_stream_buffers_present(&ctx, false);
     }
 
-    #[test]
-    fn crlf_event_boundaries_parsed() {
+    #[tokio::test]
+    async fn crlf_event_boundaries_parsed() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let chunk = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"index\":0}]}\r\n\r\n";
         let mut body = Some(Bytes::from(chunk));
-        drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
 
         let out = String::from_utf8(body.unwrap().to_vec()).unwrap();
         assert!(out.contains("message_start"), "CRLF boundaries should be recognized");
@@ -2001,13 +3114,13 @@ mod tests {
         );
     }
 
-    #[test]
-    fn crlf_split_across_chunks_not_false_boundary() {
+    #[tokio::test]
+    async fn crlf_split_across_chunks_not_false_boundary() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let chunk1 = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"role\":\"assistant\"},\"index\":0}]}\r";
         let mut body1 = Some(Bytes::from(chunk1));
-        drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
         assert!(
             body1.unwrap().is_empty(),
             "trailing CR should not prematurely complete an event"
@@ -2015,7 +3128,7 @@ mod tests {
 
         let chunk2 = "\n\r\n";
         let mut body2 = Some(Bytes::from(chunk2));
-        drop(filter.on_response_body(&mut ctx, &mut body2, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body2, false).await.unwrap());
         let out = String::from_utf8(body2.unwrap().to_vec()).unwrap();
         assert!(
             out.contains("message_start"),
@@ -2023,14 +3136,14 @@ mod tests {
         );
     }
 
-    #[test]
-    fn data_without_space_after_colon_accepted() {
+    #[tokio::test]
+    async fn data_without_space_after_colon_accepted() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let chunk =
             "data:{\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"content\":\"test\"},\"index\":0}]}\n\n";
         let mut body = Some(Bytes::from(chunk));
-        drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
 
         let out = String::from_utf8(body.unwrap().to_vec()).unwrap();
         assert!(
@@ -2043,14 +3156,14 @@ mod tests {
         );
     }
 
-    #[test]
-    fn multiline_data_fields_are_joined_before_json_parsing() {
+    #[tokio::test]
+    async fn multiline_data_fields_are_joined_before_json_parsing() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let chunk = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\n\
                      data: \"choices\":[{\"delta\":{\"content\":\"Hi\"},\"index\":0}]}\n\n";
         let mut body = Some(Bytes::from(chunk));
-        drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
 
         let out = String::from_utf8(body.unwrap().to_vec()).unwrap();
         assert!(
@@ -2060,17 +3173,17 @@ mod tests {
         assert!(out.contains("Hi"), "joined JSON content should be transformed");
     }
 
-    #[test]
-    fn done_sentinel_without_space_after_colon() {
+    #[tokio::test]
+    async fn done_sentinel_without_space_after_colon() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let chunk1 = "data:{\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"index\":0,\"finish_reason\":\"stop\"}]}\n\n";
         let mut body1 = Some(Bytes::from(chunk1));
-        drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
 
         let done = "data:[DONE]\n\n";
         let mut body2 = Some(Bytes::from(done));
-        drop(filter.on_response_body(&mut ctx, &mut body2, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body2, false).await.unwrap());
 
         let out = String::from_utf8(body2.unwrap().to_vec()).unwrap();
         assert!(
@@ -2079,88 +3192,88 @@ mod tests {
         );
     }
 
-    #[test]
-    fn bare_data_field_before_done_fails_closed() {
+    #[tokio::test]
+    async fn bare_data_field_before_done_fails_closed() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let chunk1 = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"index\":0,\"finish_reason\":\"stop\"}]}\n\n";
         let mut body1 = Some(Bytes::from(chunk1));
-        drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
 
         // A leading bare `data` line joins as "\n[DONE]", which is neither the
         // sentinel nor valid JSON. It must fail closed rather than be silently
         // discarded or mistaken for the DONE sentinel.
         let done = "data\ndata: [DONE]\n\n";
         let mut body2 = Some(Bytes::from(done));
-        let err = filter.on_response_body(&mut ctx, &mut body2, false).unwrap_err();
+        let err = filter.on_response_body(&mut ctx, &mut body2, false).await.unwrap_err();
         assert!(
             err.to_string().contains("not valid JSON"),
             "a preceding empty data field should prevent DONE recognition and fail closed, got: {err}"
         );
     }
 
-    #[test]
-    fn malformed_json_data_event_fails_closed() {
+    #[tokio::test]
+    async fn malformed_json_data_event_fails_closed() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let chunk1 =
             "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"index\":0}]}\n\n";
         let mut body1 = Some(Bytes::from(chunk1));
-        drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
 
         // A complete data event that is neither [DONE] nor valid JSON must not
         // be silently discarded; any text, tool call, finish reason, or usage
         // it carried would otherwise disappear from a successful stream.
         let mut body2 = Some(Bytes::from("data: not-json\n\n"));
-        let err = filter.on_response_body(&mut ctx, &mut body2, false).unwrap_err();
+        let err = filter.on_response_body(&mut ctx, &mut body2, false).await.unwrap_err();
         assert!(
             err.to_string().contains("not valid JSON"),
             "malformed JSON data event should fail closed, got: {err}"
         );
     }
 
-    #[test]
-    fn malformed_first_event_then_done_fails_closed() {
+    #[tokio::test]
+    async fn malformed_first_event_then_done_fails_closed() {
         let (filter, mut ctx) = make_filter_and_context();
 
         // Reproduction from the finding: a malformed first event followed by
         // [DONE] must fail closed instead of emitting terminal events with no
         // preceding message_start.
         let mut body = Some(Bytes::from("data: not-json\n\ndata: [DONE]\n\n"));
-        let err = filter.on_response_body(&mut ctx, &mut body, false).unwrap_err();
+        let err = filter.on_response_body(&mut ctx, &mut body, false).await.unwrap_err();
         assert!(
             err.to_string().contains("not valid JSON"),
             "malformed first event should fail the stream before [DONE], got: {err}"
         );
     }
 
-    #[test]
-    fn non_object_json_data_event_fails_closed() {
+    #[tokio::test]
+    async fn non_object_json_data_event_fails_closed() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let chunk1 =
             "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"index\":0}]}\n\n";
         let mut body1 = Some(Bytes::from(chunk1));
-        drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
 
         // Valid JSON that is not an object is not a Chat Completions chunk and
         // must fail closed rather than be silently ignored.
         let mut body2 = Some(Bytes::from("data: 123\n\n"));
-        let err = filter.on_response_body(&mut ctx, &mut body2, false).unwrap_err();
+        let err = filter.on_response_body(&mut ctx, &mut body2, false).await.unwrap_err();
         assert!(
             err.to_string().contains("not a JSON object"),
             "non-object JSON data event should fail closed, got: {err}"
         );
     }
 
-    #[test]
-    fn lone_done_synthesizes_message_start_before_terminal_events() {
+    #[tokio::test]
+    async fn lone_done_synthesizes_message_start_before_terminal_events() {
         let (filter, mut ctx) = make_filter_and_context();
 
         // [DONE] with no preceding chunk must still yield a structurally valid
         // Anthropic stream: message_start precedes message_delta and message_stop.
         let mut body = Some(Bytes::from("data: [DONE]\n\n"));
-        drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
 
         let out = String::from_utf8(body.unwrap().to_vec()).unwrap();
         let start = out.find("event: message_start");
@@ -2172,17 +3285,17 @@ mod tests {
         );
     }
 
-    #[test]
-    fn cr_only_done_at_end_of_stream_emits_stop() {
+    #[tokio::test]
+    async fn cr_only_done_at_end_of_stream_emits_stop() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let chunk1 = "data: {\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"index\":0,\"finish_reason\":\"stop\"}]}\n\n";
         let mut body1 = Some(Bytes::from(chunk1));
-        drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
 
         let done = "data:[DONE]\r\r";
         let mut body2 = Some(Bytes::from(done));
-        drop(filter.on_response_body(&mut ctx, &mut body2, true).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body2, true).await.unwrap());
 
         let out = String::from_utf8(body2.unwrap().to_vec()).unwrap();
         assert!(
@@ -2191,20 +3304,20 @@ mod tests {
         );
     }
 
-    #[test]
-    fn deferred_cr_flushed_by_empty_end_of_stream_body() {
+    #[tokio::test]
+    async fn deferred_cr_flushed_by_empty_end_of_stream_body() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let done = "data:[DONE]\r\n\r";
         let mut body1 = Some(Bytes::from(done));
-        drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
         assert!(
             body1.unwrap().is_empty(),
             "split CRLF delimiter should wait for final boundary"
         );
 
         let mut body2 = Some(Bytes::new());
-        drop(filter.on_response_body(&mut ctx, &mut body2, true).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body2, true).await.unwrap());
 
         let out = String::from_utf8(body2.unwrap().to_vec()).unwrap();
         assert!(
@@ -2213,16 +3326,16 @@ mod tests {
         );
     }
 
-    #[test]
-    fn deferred_cr_flushed_by_none_end_of_stream_body() {
+    #[tokio::test]
+    async fn deferred_cr_flushed_by_none_end_of_stream_body() {
         let (filter, mut ctx) = make_filter_and_context();
 
         let done = "data:[DONE]\r\n\r";
         let mut body1 = Some(Bytes::from(done));
-        drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
 
         let mut body2 = None;
-        drop(filter.on_response_body(&mut ctx, &mut body2, true).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body2, true).await.unwrap());
 
         let out = String::from_utf8(body2.unwrap().to_vec()).unwrap();
         assert!(
@@ -2231,14 +3344,14 @@ mod tests {
         );
     }
 
-    #[test]
-    fn split_event_above_64k_uses_configured_default_limit() {
+    #[tokio::test]
+    async fn split_event_above_64k_uses_configured_default_limit() {
         let (filter, mut ctx) = make_filter_and_context();
         let content = "x".repeat(70_000);
         let chunk1 =
             format!("data: {{\"id\":\"c1\",\"model\":\"gpt-4\",\"choices\":[{{\"delta\":{{\"content\":\"{content}");
         let mut body1 = Some(Bytes::from(chunk1));
-        drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
         assert!(
             body1.unwrap().is_empty(),
             "large split SSE event should be buffered until its delimiter arrives"
@@ -2246,7 +3359,7 @@ mod tests {
 
         let chunk2 = "\"},\"index\":0}]}\n\n";
         let mut body2 = Some(Bytes::from(chunk2));
-        drop(filter.on_response_body(&mut ctx, &mut body2, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body2, false).await.unwrap());
 
         let out = String::from_utf8(body2.unwrap().to_vec()).unwrap();
         assert!(
@@ -2255,22 +3368,23 @@ mod tests {
         );
     }
 
-    #[test]
-    fn configured_oversized_partial_event_rejected() {
+    #[tokio::test]
+    async fn configured_oversized_partial_event_rejected() {
         let (filter, mut ctx) = make_filter_and_context_from_yaml("max_partial_event_bytes: 32");
         let filler = "x".repeat(33);
         let chunk = format!("data: {filler}");
         let mut body = Some(Bytes::from(chunk));
 
-        let result = filter.on_response_body(&mut ctx, &mut body, false);
+        let result = filter.on_response_body(&mut ctx, &mut body, false).await;
 
         let err = result.unwrap_err();
         assert!(
-            err.to_string().contains("exceeds 32 bytes"),
-            "oversized incomplete SSE event should mention the configured limit"
+            err.to_string().contains("platform administrator (maximum 32 bytes)"),
+            "oversized incomplete SSE event should attribute the configured limit to the platform administrator"
         );
         assert!(
-            !ctx.filter_metadata.contains_key(LINE_BUFFER_KEY),
+            ctx.get_filter_state::<StreamState>()
+                .is_none_or(|state| state.buffer.text.is_empty()),
             "oversized incomplete SSE event should not remain buffered"
         );
     }
@@ -2488,8 +3602,8 @@ mod tests {
         assert!(result.is_err(), "streaming filter should reject a zero max_tool_blocks");
     }
 
-    #[test]
-    fn exceeding_max_tool_blocks_fails_closed() {
+    #[tokio::test]
+    async fn exceeding_max_tool_blocks_fails_closed() {
         let (filter, mut ctx) = make_filter_and_context_from_yaml("max_tool_blocks: 2");
 
         let block = |index: u64| {
@@ -2499,22 +3613,93 @@ mod tests {
         };
 
         let mut body0 = Some(Bytes::from(block(0)));
-        drop(filter.on_response_body(&mut ctx, &mut body0, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body0, false).await.unwrap());
 
         let mut body1 = Some(Bytes::from(block(1)));
-        drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
 
         let mut body2 = Some(Bytes::from(block(2)));
-        let result = filter.on_response_body(&mut ctx, &mut body2, false);
+        let result = filter.on_response_body(&mut ctx, &mut body2, false).await;
 
         let err = result.unwrap_err();
         assert!(
-            err.to_string().contains("max_tool_blocks"),
-            "exceeding the tool-block cap should fail closed and mention max_tool_blocks, got: {err}"
+            err.to_string()
+                .contains("limit set by the platform administrator (maximum 2)"),
+            "exceeding the tool-block cap should identify the administrator-set limit, got: {err}"
         );
     }
 
     // Test Utilities
+
+    fn assert_many_tool_block_indices(output: &str, event_type: &str, action: &str) {
+        assert_eq!(
+            event_indices(output, event_type),
+            (0..64).collect::<Vec<_>>(),
+            "all 64 tool blocks should {action} once in block-index order"
+        );
+    }
+
+    fn assert_message_stop_follows_blocks(output: &str) {
+        assert_eq!(
+            output.matches("event: message_stop").count(),
+            1,
+            "DONE should emit exactly one terminal message_stop"
+        );
+        let last_block_stop = output.rfind("event: content_block_stop");
+        let message_stop = output.find("event: message_stop");
+        assert!(
+            matches!(
+                (last_block_stop, message_stop),
+                (Some(block_stop_position), Some(message_stop_position))
+                    if block_stop_position < message_stop_position
+            ),
+            "message_stop should follow every content_block_stop"
+        );
+    }
+
+    fn assert_single_open_tool(state: &StreamState, expected_name: &str, label: &str) {
+        assert_eq!(
+            get_tool_block_count(state),
+            1,
+            "{label} should retain its tracked tool block"
+        );
+        assert_eq!(
+            open_tool_blocks(state),
+            vec![(0, expected_name.to_owned())],
+            "{label} should retain only its own open block"
+        );
+    }
+
+    fn assert_stop_sequence_delta(delta: &Value, expected: &str, label: &str) {
+        assert_eq!(
+            delta.get("stop_reason").and_then(Value::as_str),
+            Some("stop_sequence"),
+            "{label} should report the stop_sequence reason"
+        );
+        assert_eq!(
+            delta.get("stop_sequence").and_then(Value::as_str),
+            Some(expected),
+            "{label} should remain intact in the terminal delta"
+        );
+    }
+
+    fn assert_tool_state_counts(state: &StreamState, expected: usize, label: &str) {
+        assert_eq!(
+            state.tools.len(),
+            expected,
+            "{label} should have {expected} tracked tool blocks"
+        );
+        assert_eq!(
+            open_tool_blocks(state).len(),
+            expected,
+            "{label} should have {expected} open tool blocks"
+        );
+    }
+
+    /// Assert one JSON pointer path in an event's data.
+    fn assert_pointer(value: &Value, path: &str, expected: &Value) {
+        assert_eq!(value.pointer(path), Some(expected), "at {path}: {value}");
+    }
 
     fn event_data(output: &str, event_type: &str) -> Value {
         let marker = format!("event: {event_type}\n");
@@ -2553,12 +3738,14 @@ mod tests {
 
     fn assert_stream_buffers_present(ctx: &HttpFilterContext<'_>, expected: bool) {
         assert_eq!(
-            ctx.filter_metadata.contains_key(LINE_BUFFER_KEY),
+            ctx.get_filter_state::<StreamState>()
+                .is_some_and(|state| !state.buffer.text.is_empty()),
             expected,
             "SSE line buffer presence should be {expected}"
         );
         assert_eq!(
-            ctx.filter_metadata.contains_key(UTF8_BUFFER_KEY),
+            ctx.get_filter_state::<StreamState>()
+                .is_some_and(|state| !state.utf8.is_empty()),
             expected,
             "UTF-8 buffer presence should be {expected}"
         );
@@ -2592,7 +3779,8 @@ mod tests {
     fn make_filter_and_context_from_yaml(yaml: &str) -> (Box<dyn HttpFilter>, HttpFilterContext<'static>) {
         let req = crate::test_utils::make_request(http::Method::POST, "/v1/messages");
         let mut ctx = crate::test_utils::make_filter_context(Box::leak(Box::new(req)));
-        ctx.set_metadata(ARMED_KEY, "true".to_owned());
+        ctx.current_filter_id = Some(0);
+        ctx.insert_filter_state(StreamState::default());
         (make_filter_from_yaml(yaml), ctx)
     }
 }

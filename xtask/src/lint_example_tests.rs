@@ -23,9 +23,10 @@ const SKIP: &[&str] = &[
     // Fixture-only config backing the `messages/degrade-features` inference
     // fixture; exercised through the replay harness, not a `.rs` example test.
     "anthropic/messages-to-openai-degrade-fixture.yaml",
-    "anthropic/messages-to-openai.yaml",
+    // Fixture-only config backing the text-only image inference fixtures;
+    // exercised through the replay harness, not a `.rs` example test.
+    "anthropic/messages-to-openai-text-only-fixture.yaml",
     "anthropic/request-validate.yaml",
-    "anthropic/unified-gateway.yaml",
     "credential-injection.yaml",
     "json-rpc-routing.yaml",
     "mcp-classifier-routing.yaml",

@@ -38,24 +38,205 @@ fn create_request() -> Request {
 ///
 /// The consumer consumes operation identity from the typed match the classifier
 /// publishes, so every test must stage that match first. Running the real
-/// classifier — through the same body hook core drives in a `StreamBuffer`
-/// pre-read — exercises the production two-filter handoff rather than a
-/// hand-built extension.
+/// classifier — through the same request-head phase core drives before any
+/// `StreamBuffer` pre-read — exercises the production two-filter handoff rather
+/// than a hand-built extension.
 async fn classify_head(ctx: &mut HttpFilterContext<'_>) {
     let classifier =
         crate::operation_classifier::AiOperationFilter::from_config(&serde_yaml::from_str("{}").unwrap()).unwrap();
-    drop(classifier.on_request_body(ctx, &mut None, true).await.unwrap());
+    drop(classifier.on_request_head(ctx).await.unwrap());
 }
 
 /// Build a filter context with the operation match already published.
 ///
-/// Mirrors the chain order the workaround requires: `ai_operation` ahead of
-/// `openai_responses_request`, so the match is in extensions before the consumer
-/// reads it.
+/// Mirrors the production order: `ai_operation` classifies in the request-head
+/// phase ahead of `openai_responses_request`, so the match is in extensions
+/// before the consumer reads it.
 async fn classified_context(request: &Request) -> HttpFilterContext<'_> {
     let mut ctx = make_filter_context(request);
     classify_head(&mut ctx).await;
     ctx
+}
+
+#[tokio::test]
+async fn budgeted_plain_create_initializes_shared_charge() {
+    let request = create_request();
+    let mut ctx = classified_context(&request).await;
+    let policy = super::super::AgenticBudgetPolicy::from_config(&serde_yaml::Value::Null).unwrap();
+    ctx.extensions.insert(policy);
+    let mut body = Some(Bytes::from_static(
+        br#"{"model":"gpt-4.1","input":"hello","store":false}"#,
+    ));
+    let action = default_filter()
+        .on_request_body(&mut ctx, &mut body, true)
+        .await
+        .unwrap();
+    assert!(matches!(action, FilterAction::Release));
+    assert!(ctx.extensions.get::<ResponsesState>().unwrap().simple_budget.is_some());
+}
+
+#[tokio::test]
+async fn budgeted_create_accepts_default_store_with_shared_charge() {
+    let request = create_request();
+    let mut ctx = classified_context(&request).await;
+    ctx.extensions
+        .insert(super::super::AgenticBudgetPolicy::from_config(&serde_yaml::Value::Null).unwrap());
+    let mut body = Some(Bytes::from_static(br#"{"model":"gpt-4.1","input":"hello"}"#));
+
+    let action = default_filter()
+        .on_request_body(&mut ctx, &mut body, true)
+        .await
+        .unwrap();
+    assert!(
+        matches!(action, FilterAction::Release),
+        "default Store must remain available for plain creates"
+    );
+    assert!(ctx.extensions.get::<ResponsesState>().unwrap().simple_budget.is_some());
+}
+
+#[tokio::test]
+async fn budgeted_create_preserves_provider_owned_parameters() {
+    let request = create_request();
+    let mut ctx = classified_context(&request).await;
+    ctx.extensions
+        .insert(super::super::AgenticBudgetPolicy::from_config(&serde_yaml::Value::Null).unwrap());
+    let original = json!({
+        "model": "gpt-4.1",
+        "input": "hello",
+        "store": false,
+        "reasoning": {"effort": "medium"},
+        "metadata": {"caller": "test"},
+        "temperature": "backend validates this"
+    });
+    let mut body = Some(Bytes::from(serde_json::to_vec(&original).unwrap()));
+
+    let action = default_filter()
+        .on_request_body(&mut ctx, &mut body, true)
+        .await
+        .unwrap();
+    assert!(
+        matches!(action, FilterAction::Release),
+        "provider parameters must reach the backend"
+    );
+    // `input` is moved out of request_body into state.input (#1618); every other
+    // provider parameter is preserved in the parameter object.
+    let mut expected_params = original.clone();
+    expected_params.as_object_mut().unwrap().remove("input");
+    assert_eq!(
+        ctx.extensions.get::<ResponsesState>().unwrap().request_body,
+        expected_params
+    );
+}
+
+#[tokio::test]
+async fn budgeted_fused_request_leaves_compaction_body_to_handler() {
+    let filter = default_filter();
+    let req = make_request(http::Method::POST, "/v1/responses/compact");
+    let mut ctx = make_filter_context(&req);
+    ctx.extensions
+        .insert(super::super::AgenticBudgetPolicy::from_config(&serde_yaml::Value::Null).unwrap());
+    let mut body = Some(Bytes::from_static(br#"{"model":"test","input":"hello"}"#));
+
+    let action = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap();
+    assert!(
+        matches!(action, FilterAction::Release),
+        "fused classifier must leave compact parsing to its budgeted owner"
+    );
+    assert!(
+        ctx.extensions.get::<ResponsesState>().is_none(),
+        "fused classifier must not retain a second compact input tree"
+    );
+}
+
+#[tokio::test]
+async fn budgeted_create_rejects_large_body_before_parse() {
+    let request = create_request();
+    let mut ctx = classified_context(&request).await;
+    let config: serde_yaml::Value = serde_yaml::from_str("max_retained_bytes: 4096").unwrap();
+    ctx.extensions
+        .insert(super::super::AgenticBudgetPolicy::from_config(&config).unwrap());
+    let mut body = Some(Bytes::from(
+        format!(r#"{{"input":"{}","store":false}}"#, "a".repeat(200)).into_bytes(),
+    ));
+    let action = default_filter()
+        .on_request_body(&mut ctx, &mut body, true)
+        .await
+        .unwrap();
+    assert!(matches!(action, FilterAction::Reject(rejection) if rejection.status == 413));
+    assert!(ctx.extensions.get::<ResponsesState>().is_none());
+}
+
+#[tokio::test]
+async fn budgeted_create_admits_stream_tools_and_typed_input() {
+    let request = create_request();
+    let filter = default_filter();
+    for body in [
+        json!({"model":"gpt-4.1","input":"hello","store":false,"stream":true}),
+        json!({"model":"gpt-4.1","input":"hello","store":false,"tools":[{"type":"web_search_preview"}],"tool_choice":"auto"}),
+        json!({"model":"gpt-4.1","input":[{"type":"function_call_output","call_id":"call_1","output":"done"}],"store":false}),
+        json!({"model":"gpt-4.1","input":[{"type":"mcp_approval_response","approval_request_id":"approval_1","approve":true}],"store":false}),
+        json!({"model":"gpt-4.1","input":[{"type":"message","role":"user","content":[{"type":"input_audio","input_audio":{"data":"YQ==","format":"wav"}}]}],"store":false}),
+        json!({"model":"gpt-4.1","input":"next","previous_response_id":"resp_1","context_management":[{"type":"compaction","compact_threshold":1000}]}),
+    ] {
+        let mut ctx = classified_context(&request).await;
+        ctx.extensions
+            .insert(super::super::AgenticBudgetPolicy::from_config(&serde_yaml::Value::Null).unwrap());
+        let mut bytes = Some(Bytes::from(serde_json::to_vec(&body).unwrap()));
+        let action = filter.on_request_body(&mut ctx, &mut bytes, true).await.unwrap();
+        assert!(matches!(action, FilterAction::Release), "{body}");
+        let state = ctx.extensions.get::<ResponsesState>().unwrap();
+        // `input` is moved out of request_body into state.input (#1618); the
+        // parameter object retains everything else.
+        let mut expected_params = body.clone();
+        expected_params.as_object_mut().unwrap().remove("input");
+        assert_eq!(state.request_body, expected_params, "{body}");
+        assert!(state.simple_budget.is_some());
+    }
+}
+
+#[tokio::test]
+async fn budgeted_create_keeps_context_management_for_bounded_compaction() {
+    let request = create_request();
+    let mut ctx = classified_context(&request).await;
+    ctx.extensions
+        .insert(super::super::AgenticBudgetPolicy::from_config(&serde_yaml::Value::Null).unwrap());
+    let context = json!([{"type":"compaction","compact_threshold":1000}]);
+    let mut bytes = Some(Bytes::from(
+        serde_json::to_vec(&json!({"input":"hello","store":false,"context_management":context})).unwrap(),
+    ));
+
+    let action = default_filter()
+        .on_request_body(&mut ctx, &mut bytes, true)
+        .await
+        .unwrap();
+
+    assert!(matches!(action, FilterAction::Release));
+    let state = ctx.extensions.get::<ResponsesState>().unwrap();
+    assert_eq!(state.context_management, Some(context));
+    assert!(state.simple_budget.is_some());
+}
+
+#[tokio::test]
+async fn budgeted_create_keeps_history_selector_for_bounded_restore() {
+    let request = create_request();
+    for body in [json!({"input":"hello","store":false,"previous_response_id":"resp_old"})] {
+        let mut ctx = classified_context(&request).await;
+        ctx.extensions
+            .insert(super::super::AgenticBudgetPolicy::from_config(&serde_yaml::Value::Null).unwrap());
+        let mut bytes = Some(Bytes::from(serde_json::to_vec(&body).unwrap()));
+        let action = default_filter()
+            .on_request_body(&mut ctx, &mut bytes, true)
+            .await
+            .unwrap();
+        assert!(matches!(action, FilterAction::Release), "{body}");
+        assert!(
+            ctx.extensions
+                .get::<ResponsesState>()
+                .and_then(|state| state.simple_budget)
+                .is_some(),
+            "request-wide budget must survive through bounded restore"
+        );
+    }
 }
 
 /// Drive one body through the filter and return the action.
@@ -92,6 +273,172 @@ fn assert_prompt_template_rejection(action: FilterAction) {
     }
 }
 
+/// Assert that Code Interpreter is rejected with the gateway's OpenAI error envelope.
+fn assert_unsupported_tool_rejection(action: FilterAction) {
+    assert!(
+        matches!(&action, FilterAction::Reject(_)),
+        "unsupported Responses tools must be rejected before upstream contact"
+    );
+    let FilterAction::Reject(rejection) = action else {
+        unreachable!("the assertion above requires a rejection");
+    };
+    assert_eq!(
+        rejection.status, 400,
+        "unsupported tool rejection must be a client error"
+    );
+    let body: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        body.pointer("/error/type").and_then(serde_json::Value::as_str),
+        Some("invalid_request_error"),
+        "unsupported tool rejection must use the OpenAI invalid-request error type"
+    );
+    assert_eq!(
+        body.pointer("/error/code").and_then(serde_json::Value::as_str),
+        Some("invalid_request_error"),
+        "unsupported tool rejection must use the same error code as Chat Completions translation"
+    );
+    assert_eq!(
+        body.pointer("/error/message").and_then(serde_json::Value::as_str),
+        Some("The code_interpreter tool is not supported by this gateway."),
+        "unsupported tool rejection must identify the tool the gateway cannot execute"
+    );
+}
+
+/// Build a Code Interpreter request in either stream mode.
+fn code_interpreter_body(model: &str, stream: bool) -> Bytes {
+    Bytes::from(
+        serde_json::to_vec(&json!({
+            "model": model,
+            "input": "Compute 1 + 1.",
+            "stream": stream,
+            "tools": [{"type": "code_interpreter", "container": {"type": "auto"}}]
+        }))
+        .unwrap(),
+    )
+}
+
+/// The managed owner must reject unsupported tools with either a fresh or cached parse.
+#[tokio::test]
+async fn code_interpreter_is_rejected_only_by_the_managed_owner() {
+    for pre_routing in [false, true] {
+        for stream in [false, true] {
+            let request = create_request();
+            let mut ctx = classified_context(&request).await;
+            let original = code_interpreter_body("gpt-4.1", stream);
+            let mut body = Some(original.clone());
+
+            if pre_routing {
+                let facts = filter("initialize_state: false");
+                let action = facts.on_request_body(&mut ctx, &mut body, true).await.unwrap();
+                assert!(
+                    matches!(action, FilterAction::Release),
+                    "the facts-only pass must leave tool policy to the selected provider"
+                );
+            }
+
+            let managed = default_filter();
+            let action = managed.on_request_body(&mut ctx, &mut body, true).await.unwrap();
+
+            assert_unsupported_tool_rejection(action);
+            assert_eq!(
+                body.as_deref(),
+                Some(original.as_ref()),
+                "rejecting an unsupported tool must leave the request body unchanged"
+            );
+            assert!(
+                ctx.extensions.get::<ResponsesState>().is_none(),
+                "unsupported tools must be rejected before managed response state is initialized"
+            );
+        }
+    }
+}
+
+/// A facts-only chain must preserve provider-owned tools, even across repeated classification.
+#[tokio::test]
+async fn code_interpreter_is_preserved_by_facts_only_passes() {
+    let facts = filter("initialize_state: false");
+    for stream in [false, true] {
+        let request = create_request();
+        let mut ctx = classified_context(&request).await;
+        let original = code_interpreter_body("gpt-5", stream);
+        let mut body = Some(original.clone());
+
+        for _ in 0..2 {
+            let action = facts.on_request_body(&mut ctx, &mut body, true).await.unwrap();
+            assert!(
+                matches!(action, FilterAction::Release),
+                "facts-only passes must preserve Code Interpreter for the selected provider"
+            );
+            assert_eq!(
+                body.as_deref(),
+                Some(original.as_ref()),
+                "facts-only passes must forward provider-owned tool declarations unchanged"
+            );
+            assert_eq!(
+                ctx.filter_metadata.get("openai_responses_request.model"),
+                Some("gpt-5"),
+                "Code Interpreter must not suppress the facts needed to route to OpenAI"
+            );
+            assert!(
+                ctx.extensions.get::<ResponsesState>().is_none(),
+                "facts-only passes must not initialize managed state"
+            );
+        }
+    }
+}
+
+/// Token counting accepts tools without executing them, so Code Interpreter declarations pass through.
+#[tokio::test]
+async fn code_interpreter_is_preserved_for_input_token_counting() {
+    let request = make_request(http::Method::POST, "/v1/responses/input_tokens");
+    let mut ctx = classified_context(&request).await;
+    let original = code_interpreter_body("gpt-4.1", false);
+    let mut body = Some(original.clone());
+
+    let action = default_filter()
+        .on_request_body(&mut ctx, &mut body, true)
+        .await
+        .unwrap();
+
+    assert!(
+        matches!(action, FilterAction::Release),
+        "token counting must allow Code Interpreter declarations"
+    );
+    assert_eq!(
+        body.as_deref(),
+        Some(original.as_ref()),
+        "the complete token-count request must pass through unchanged"
+    );
+    assert!(
+        ctx.extensions.get::<ResponsesState>().is_none(),
+        "token counting does not initialize response creation state"
+    );
+}
+
+/// The hosted-tool restriction must preserve client-owned function tools in either role.
+#[tokio::test]
+async fn supported_function_tool_is_not_rejected_by_managed_tool_policy() {
+    for initialize_state in [true, false] {
+        let request_filter = if initialize_state {
+            default_filter()
+        } else {
+            filter("initialize_state: false")
+        };
+        let request = create_request();
+        let mut ctx = classified_context(&request).await;
+        let mut body = Some(Bytes::from_static(
+            br#"{"model":"gpt-4.1","input":"Call nothing.","tools":[{"type":"function","name":"lookup","parameters":{"type":"object","properties":{}}}],"tool_choice":"none"}"#,
+        ));
+
+        let action = request_filter.on_request_body(&mut ctx, &mut body, true).await.unwrap();
+
+        assert!(
+            matches!(action, FilterAction::Release),
+            "the unsupported-tool policy must accept client function tools in both filter roles"
+        );
+    }
+}
+
 /// Drive one streaming create request and return its context.
 async fn run_streaming_create<'a>(filter: &dyn HttpFilter, request: &'a Request) -> HttpFilterContext<'a> {
     let mut ctx = classified_context(request).await;
@@ -104,6 +451,52 @@ async fn run_streaming_create<'a>(filter: &dyn HttpFilter, request: &'a Request)
     ctx
 }
 
+/// The request-head phase publishes the match before this consumer's pre-read.
+///
+/// This is the invariant the migration off the body-phase workaround relies on:
+/// `ai_operation` classifies in core's request-head phase, which runs before any
+/// filter's buffered body pre-read, so a `BodyMode::StreamBuffer` consumer finds
+/// the typed match already in `ctx.extensions` when its pre-read begins — no
+/// chain ordering and no body-phase re-classification required. Drive the real
+/// classifier head hook with no body buffered, confirm the match is published,
+/// then run the consumer's pre-read and confirm it consumed that identity.
+#[tokio::test]
+async fn the_request_head_phase_publishes_the_match_before_the_pre_read() {
+    let classifier =
+        crate::operation_classifier::AiOperationFilter::from_config(&serde_yaml::from_str("{}").unwrap()).unwrap();
+    let request = create_request();
+    let mut ctx = make_filter_context(&request);
+
+    // The head hook runs with nothing buffered — exactly core's ordering.
+    assert!(
+        ctx.buffered_request_body.is_none(),
+        "no body is read before the head phase"
+    );
+    drop(classifier.on_request_head(&mut ctx).await.unwrap());
+
+    let matched = ctx
+        .extensions
+        .get::<AiOperationMatch>()
+        .expect("the head phase publishes the match before any body is read");
+    assert_eq!(matched.application_protocol.as_str(), "openai_responses");
+
+    // The StreamBuffer consumer's pre-read now observes that head-published match.
+    let consumer = default_filter();
+    let mut body = Some(Bytes::from(
+        serde_json::to_vec(&json!({"model": "gpt-4.1", "input": "hi"})).unwrap(),
+    ));
+    let action = consumer.on_request_body(&mut ctx, &mut body, true).await.unwrap();
+    assert!(
+        matches!(action, FilterAction::Release),
+        "the consumer processes the matched Responses body"
+    );
+    assert_eq!(
+        ctx.filter_metadata.get("openai_responses_request.format"),
+        Some("openai_responses"),
+        "the pre-read consumed the head-published operation identity"
+    );
+}
+
 #[tokio::test]
 async fn a_create_request_publishes_classification_metadata() {
     let filter = default_filter();
@@ -112,17 +505,10 @@ async fn a_create_request_publishes_classification_metadata() {
 
     // Published under the namespace downstream filters already read.
     assert_eq!(
-        ctx.filter_metadata
-            .get("openai_responses_request.format")
-            .map(String::as_str),
+        ctx.filter_metadata.get("openai_responses_request.format"),
         Some("openai_responses")
     );
-    assert_eq!(
-        ctx.filter_metadata
-            .get("openai_responses_request.stream")
-            .map(String::as_str),
-        Some("true")
-    );
+    assert_eq!(ctx.filter_metadata.get("openai_responses_request.stream"), Some("true"));
 }
 
 #[tokio::test]
@@ -132,12 +518,9 @@ async fn a_create_request_publishes_validated_facts_and_state_from_one_parse() {
     let ctx = run_streaming_create(filter.as_ref(), &request).await;
 
     // Derived from the same parse rather than round-tripped through metadata.
+    assert_eq!(ctx.filter_metadata.get("responses.stream"), Some("true"));
     assert_eq!(
-        ctx.filter_metadata.get("responses.stream").map(String::as_str),
-        Some("true")
-    );
-    assert_eq!(
-        ctx.filter_metadata.get("responses.store").map(String::as_str),
+        ctx.filter_metadata.get("responses.store"),
         Some("true"),
         "store defaults to true per the OpenAI specification"
     );
@@ -186,9 +569,7 @@ async fn a_model_only_create_is_classified_from_the_endpoint() {
 
     assert!(matches!(action, FilterAction::Release));
     assert_eq!(
-        ctx.filter_metadata
-            .get("openai_responses_request.format")
-            .map(String::as_str),
+        ctx.filter_metadata.get("openai_responses_request.format"),
         Some("openai_responses"),
         "body heuristics find no discriminator, but the create endpoint decides"
     );
@@ -231,9 +612,7 @@ async fn a_matched_operation_overrides_body_shape() {
     drop(filter.on_request_body(&mut ctx, &mut body, true).await.unwrap());
 
     assert_eq!(
-        ctx.filter_metadata
-            .get("openai_responses_request.format")
-            .map(String::as_str),
+        ctx.filter_metadata.get("openai_responses_request.format"),
         Some("openai_responses"),
         "the endpoint identity is authoritative; JSON shape cannot override it"
     );
@@ -333,7 +712,10 @@ async fn filter_results_are_published_under_this_filter() {
     let mut body = Some(Bytes::from(
         serde_json::to_vec(&json!({
             "model": "gpt-4.1",
-            "input": "hi",
+            "input": [{
+                "role": "user",
+                "content": [{"type": "input_image", "file_id": "file_123"}]
+            }],
             "previous_response_id": "resp_1"
         }))
         .unwrap(),
@@ -346,11 +728,27 @@ async fn filter_results_are_published_under_this_filter() {
         .get("openai_responses_request")
         .expect("results belong to the filter that published them");
     assert_eq!(results.get("format"), Some("openai_responses"));
+    assert_eq!(results.get("modality"), Some("image"));
+    assert_eq!(ctx.filter_metadata.get("ai.modality"), Some("image"));
     assert_eq!(
         results.get("mode"),
         Some("stateful"),
         "the routing fact a branch condition matches on"
     );
+}
+
+/// A classifier pass on a text body clears a preceding modality fact.
+#[tokio::test]
+async fn text_classification_clears_previous_modality() {
+    let filter = filter("initialize_state: false\n");
+    let request = create_request();
+    let mut ctx = classified_context(&request).await;
+    ctx.record_ai_metadata("ai.modality", "image");
+    let mut body = Some(Bytes::from_static(br#"{"model":"gpt-4.1","input":"hello"}"#));
+
+    drop(filter.on_request_body(&mut ctx, &mut body, true).await.unwrap());
+
+    assert_eq!(ctx.filter_metadata.get("ai.modality"), None);
 }
 
 /// A passthrough chain consumes no state, so it can opt out of building it.
@@ -368,16 +766,12 @@ async fn initialize_state_false_classifies_without_building_state() {
 
     assert!(matches!(action, FilterAction::Release));
     assert_eq!(
-        ctx.filter_metadata
-            .get("openai_responses_request.format")
-            .map(String::as_str),
+        ctx.filter_metadata.get("openai_responses_request.format"),
         Some("openai_responses"),
         "classification is still published so routing is unaffected"
     );
     assert_eq!(
-        ctx.filter_metadata
-            .get("openai_responses_request.stream")
-            .map(String::as_str),
+        ctx.filter_metadata.get("openai_responses_request.stream"),
         Some("true"),
         "promoted routing facts are still published"
     );
@@ -409,9 +803,7 @@ async fn a_facts_publisher_caches_its_parse_for_a_managed_owner() {
 
     assert!(matches!(action, FilterAction::Release));
     assert_eq!(
-        ctx.filter_metadata
-            .get("openai_responses_request.format")
-            .map(String::as_str),
+        ctx.filter_metadata.get("openai_responses_request.format"),
         Some("openai_responses"),
         "a facts publisher still promotes routing facts"
     );
@@ -548,9 +940,7 @@ async fn a_model_rewrite_invalidates_the_cached_parse_so_the_owner_reparses() {
             .unwrap(),
     );
     assert_eq!(
-        ctx.filter_metadata
-            .get("openai_responses_request.model")
-            .map(String::as_str),
+        ctx.filter_metadata.get("openai_responses_request.model"),
         Some("new-model"),
         "the owner re-parsed the rewritten body; a reused stale parse would read old-model"
     );
@@ -595,9 +985,7 @@ async fn an_intervening_body_rewrite_makes_the_owner_reparse_without_explicit_in
             .unwrap(),
     );
     assert_eq!(
-        ctx.filter_metadata
-            .get("openai_responses_request.model")
-            .map(String::as_str),
+        ctx.filter_metadata.get("openai_responses_request.model"),
         Some("new-model"),
         "a reused stale parse would publish old-model; the owner must re-parse the rewritten body"
     );
@@ -697,9 +1085,7 @@ async fn bodyless_responses_operations_publish_identity_without_state() {
             "{method} {path} must not initialize state"
         );
         assert_eq!(
-            ctx.filter_metadata
-                .get("openai_responses_request.format")
-                .map(String::as_str),
+            ctx.filter_metadata.get("openai_responses_request.format"),
             Some("openai_responses"),
             "{method} {path} still publishes its identity so header routing can see it"
         );
@@ -722,9 +1108,7 @@ async fn an_absent_optional_body_is_not_an_invalid_body() {
 
         assert!(matches!(action, FilterAction::Release), "{path} should forward");
         assert_eq!(
-            ctx.filter_metadata
-                .get("openai_responses_request.format")
-                .map(String::as_str),
+            ctx.filter_metadata.get("openai_responses_request.format"),
             Some("openai_responses"),
             "{path} still publishes its identity so header routing can see it"
         );
@@ -784,9 +1168,7 @@ async fn other_body_bearing_responses_operations_are_processed() {
 
         assert!(matches!(action, FilterAction::Release), "{path}");
         assert_eq!(
-            ctx.filter_metadata
-                .get("openai_responses_request.format")
-                .map(String::as_str),
+            ctx.filter_metadata.get("openai_responses_request.format"),
             Some("openai_responses"),
             "{path} should publish its classification"
         );
@@ -892,6 +1274,195 @@ async fn null_prompt_is_allowed() {
     );
 }
 
+/// Build a create body carrying vLLM's `previous_input_messages` extension.
+fn previous_input_messages_body(previous_input_messages: &serde_json::Value, extra: &serde_json::Value) -> Bytes {
+    let mut body = json!({
+        "model": "m",
+        "input": "follow up",
+        "previous_input_messages": previous_input_messages,
+    });
+    if let (Some(target), Some(fields)) = (body.as_object_mut(), extra.as_object()) {
+        target.extend(fields.iter().map(|(key, value)| (key.clone(), value.clone())));
+    }
+    Bytes::from(serde_json::to_vec(&body).unwrap())
+}
+
+/// Assert the canonical `previous_input_messages` rejection envelope.
+fn assert_previous_input_messages_rejection(action: FilterAction) {
+    assert!(
+        matches!(&action, FilterAction::Reject(_)),
+        "a non-empty previous_input_messages must be rejected before inference"
+    );
+    let FilterAction::Reject(rejection) = action else {
+        unreachable!("the assertion above requires a rejection");
+    };
+    assert_eq!(rejection.status, 400, "the rejection must be a client error");
+    let body: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        body,
+        json!({"error": {
+            "type": "invalid_request_error",
+            "code": "unsupported_parameter",
+            "param": "previous_input_messages",
+            "message": "previous_input_messages is not supported on gateway-managed routes; include earlier \
+                        messages in input, or resume stored history with previous_response_id or conversation.",
+        }}),
+        "the rejection must name the member and point callers at input and the stored-history selectors"
+    );
+}
+
+/// Run one managed create carrying caller history, optionally after a facts-only pass.
+async fn assert_managed_owner_rejects_caller_history(extra: &serde_json::Value, pre_routing: bool) {
+    let request = create_request();
+    let mut ctx = classified_context(&request).await;
+    let history = json!([{"role": "user", "content": "never persisted"}]);
+    let mut body = Some(previous_input_messages_body(&history, extra));
+
+    if pre_routing {
+        let action = filter("initialize_state: false")
+            .on_request_body(&mut ctx, &mut body, true)
+            .await
+            .unwrap();
+        assert!(
+            matches!(action, FilterAction::Release),
+            "the facts-only pass must leave the extension to the selected provider"
+        );
+    }
+
+    let action = default_filter()
+        .on_request_body(&mut ctx, &mut body, true)
+        .await
+        .unwrap();
+    assert_previous_input_messages_rejection(action);
+    assert!(
+        ctx.extensions.get::<ResponsesState>().is_none(),
+        "rejected caller history must not initialize managed state ({extra})"
+    );
+}
+
+/// Caller-supplied history is rejected on first turns and continuations, in both
+/// store modes, with a fresh or cached parse.
+#[tokio::test]
+async fn non_empty_previous_input_messages_is_rejected_by_the_managed_owner() {
+    let shapes = [
+        json!({}),
+        json!({"store": false}),
+        json!({"previous_response_id": "resp_1"}),
+        json!({"previous_response_id": "resp_1", "store": false}),
+        json!({"conversation": "conv_1"}),
+        json!({"stream": true}),
+    ];
+    for extra in &shapes {
+        for pre_routing in [false, true] {
+            assert_managed_owner_rejects_caller_history(extra, pre_routing).await;
+        }
+    }
+}
+
+/// The create endpoint, not the body shape, decides the protocol. A Chat-shaped
+/// body on `POST /v1/responses` still gets managed state and rehydration, so
+/// caller-supplied history is rejected there too.
+#[tokio::test]
+async fn previous_input_messages_is_rejected_on_a_chat_shaped_create_body() {
+    let request = create_request();
+    let mut ctx = classified_context(&request).await;
+    let mut body = Some(Bytes::from(
+        serde_json::to_vec(&json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "previous_input_messages": [{"role": "user", "content": "never persisted"}],
+        }))
+        .unwrap(),
+    ));
+
+    let action = default_filter()
+        .on_request_body(&mut ctx, &mut body, true)
+        .await
+        .unwrap();
+
+    assert_previous_input_messages_rejection(action);
+    assert!(
+        ctx.extensions.get::<ResponsesState>().is_none(),
+        "rejected caller history must not initialize managed state"
+    );
+}
+
+/// Any non-null value other than an empty array is caller-supplied history.
+#[tokio::test]
+async fn non_array_previous_input_messages_is_rejected() {
+    for value in [json!("text"), json!({"role": "user"}), json!(false)] {
+        let request = create_request();
+        let mut ctx = classified_context(&request).await;
+        let mut body = Some(previous_input_messages_body(&value, &json!({})));
+        let action = default_filter()
+            .on_request_body(&mut ctx, &mut body, true)
+            .await
+            .unwrap();
+        assert_previous_input_messages_rejection(action);
+    }
+}
+
+/// Absent, `null`, and `[]` carry no history and are accepted unchanged.
+#[tokio::test]
+async fn empty_previous_input_messages_is_accepted() {
+    let absent = Bytes::from(serde_json::to_vec(&json!({"model": "m", "input": "hi"})).unwrap());
+    let bodies = [
+        absent,
+        previous_input_messages_body(&serde_json::Value::Null, &json!({})),
+        previous_input_messages_body(&json!([]), &json!({})),
+        previous_input_messages_body(&json!([]), &json!({"previous_response_id": "resp_1"})),
+    ];
+    for original in bodies {
+        let request = create_request();
+        let mut ctx = classified_context(&request).await;
+        let mut body = Some(original.clone());
+        let action = default_filter()
+            .on_request_body(&mut ctx, &mut body, true)
+            .await
+            .unwrap();
+        assert!(
+            matches!(action, FilterAction::Release),
+            "absent, null, and empty previous_input_messages must be accepted"
+        );
+        assert_eq!(
+            body.as_deref(),
+            Some(original.as_ref()),
+            "an accepted request body must be left unchanged"
+        );
+        assert!(
+            ctx.extensions.get::<ResponsesState>().is_some(),
+            "an accepted request must initialize managed state"
+        );
+    }
+}
+
+/// A facts-only pass preserves the extension for provider-owned passthrough.
+#[tokio::test]
+async fn previous_input_messages_is_preserved_by_facts_only_passes() {
+    let request = create_request();
+    let mut ctx = classified_context(&request).await;
+    let original = previous_input_messages_body(
+        &json!([{"role": "user", "content": "provider-owned"}]),
+        &json!({"previous_response_id": "resp_1"}),
+    );
+    let mut body = Some(original.clone());
+
+    let action = filter("initialize_state: false")
+        .on_request_body(&mut ctx, &mut body, true)
+        .await
+        .unwrap();
+
+    assert!(
+        matches!(action, FilterAction::Release),
+        "facts-only passes must not apply managed history policy"
+    );
+    assert_eq!(
+        body.as_deref(),
+        Some(original.as_ref()),
+        "facts-only passes must forward previous_input_messages unchanged"
+    );
+}
+
 #[tokio::test]
 async fn an_unclassifiable_body_follows_on_invalid_continue() {
     // The default is `continue`. The classifier this replaces forwarded such a
@@ -910,10 +1481,7 @@ async fn an_unclassifiable_body_follows_on_invalid_continue() {
         let action = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap();
 
         assert!(matches!(action, FilterAction::Release), "{label} body should forward");
-        let published = ctx
-            .filter_metadata
-            .get("openai_responses_request.format")
-            .map(String::as_str);
+        let published = ctx.filter_metadata.get("openai_responses_request.format");
         assert!(
             published == Some("non_json") || published == Some("invalid_json"),
             "{label} body should publish its format, got {published:?}"
@@ -943,6 +1511,93 @@ async fn an_unclassifiable_body_follows_on_invalid_reject() {
     }
 }
 
+/// A repeated top-level `model` is refused before any routing fact, on the
+/// pre-routing facts publisher and the managed owner alike, whatever
+/// `on_invalid` says.
+#[tokio::test]
+async fn a_repeated_top_level_model_is_refused_before_any_fact() {
+    for yaml in [
+        "{}",
+        "on_invalid: reject\n",
+        "on_invalid: continue\n",
+        "initialize_state: false\n",
+    ] {
+        for raw in [
+            r#"{"model":"gpt-4.1","input":"hi","model":"gpt-4o"}"#,
+            r#"{"model":"gpt-4.1","model":"gpt-4.1","input":"hi"}"#,
+        ] {
+            let filter = filter(yaml);
+            let request = create_request();
+            let mut ctx = classified_context(&request).await;
+            let mut body = Some(Bytes::from_static(raw.as_bytes()));
+
+            let action = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap();
+
+            assert_duplicate_model_rejection(&action, yaml);
+            assert_no_body_facts(&ctx, yaml);
+        }
+    }
+}
+
+/// Assert an OpenAI-shaped 400 for a repeated top-level `model`.
+fn assert_duplicate_model_rejection(action: &FilterAction, label: &str) {
+    let FilterAction::Reject(rejection) = action else {
+        unreachable!("{label}: repeated model must be refused, got {action:?}");
+    };
+    assert_eq!(rejection.status, 400, "{label}: client error");
+    let error: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        error.pointer("/error/type").and_then(serde_json::Value::as_str),
+        Some("invalid_request_error"),
+        "{label}: OpenAI error shape"
+    );
+}
+
+/// Assert no body-derived routing fact, cached parse, or state was published.
+fn assert_no_body_facts(ctx: &HttpFilterContext<'_>, label: &str) {
+    assert!(
+        !ctx.filter_metadata
+            .keys()
+            .any(|key| key.starts_with("openai_responses_request.") || key.starts_with("responses.")),
+        "{label}: no classification or state metadata is published: {:?}",
+        ctx.filter_metadata
+    );
+    assert!(
+        !ctx.request_headers_to_set
+            .iter()
+            .any(|(name, _)| name == "x-praxis-ai-model" || name == "x-praxis-ai-format"),
+        "{label}: no body-derived routing header is promoted: {:?}",
+        ctx.request_headers_to_set
+    );
+    assert!(
+        ctx.extensions.get::<CachedRequestParse>().is_none(),
+        "{label}: no parse is cached for a later pass"
+    );
+    assert!(
+        ctx.extensions.get::<ResponsesState>().is_none(),
+        "{label}: no state is built"
+    );
+}
+
+/// `model` keys inside `input` items or tools are not repeats.
+#[tokio::test]
+async fn nested_model_keys_do_not_count_as_repeats() {
+    let filter = default_filter();
+    let request = create_request();
+    let mut ctx = classified_context(&request).await;
+    let mut body = Some(Bytes::from_static(
+        br#"{"model":"gpt-4.1","input":[{"role":"user","content":"hi","model":"x"}],"metadata":{"model":"y"}}"#,
+    ));
+
+    let action = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap();
+
+    assert!(matches!(action, FilterAction::Release));
+    assert_eq!(
+        ctx.filter_metadata.get("openai_responses_request.model"),
+        Some("gpt-4.1")
+    );
+}
+
 #[tokio::test]
 async fn store_and_background_defaults_follow_the_specification() {
     let filter = default_filter();
@@ -954,24 +1609,18 @@ async fn store_and_background_defaults_follow_the_specification() {
 
     drop(filter.on_request_body(&mut ctx, &mut body, true).await.unwrap());
 
-    assert_eq!(
-        ctx.filter_metadata.get("responses.store").map(String::as_str),
-        Some("true")
-    );
-    assert_eq!(
-        ctx.filter_metadata.get("responses.background").map(String::as_str),
-        Some("false")
-    );
-    assert_eq!(
-        ctx.filter_metadata.get("responses.stream").map(String::as_str),
-        Some("false")
-    );
+    assert_eq!(ctx.filter_metadata.get("responses.store"), Some("true"));
+    assert_eq!(ctx.filter_metadata.get("responses.background"), Some("false"));
+    assert_eq!(ctx.filter_metadata.get("responses.stream"), Some("false"));
 }
 
 #[test]
 fn the_filter_declares_bounded_buffering() {
     let filter = default_filter();
-    assert_eq!(filter.request_body_access(), BodyAccess::ReadOnly);
+    assert_eq!(
+        filter.request_body_access(),
+        BodyAccess::ReadOnly(praxis_filter::BodyRequirement::Optional)
+    );
     assert!(matches!(
         filter.request_body_mode(),
         BodyMode::StreamBuffer { max_bytes: Some(_) }
@@ -985,10 +1634,13 @@ fn the_filter_declares_bounded_buffering() {
 #[test]
 fn declares_both_request_body_phases() {
     let filter = default_filter();
-    assert_eq!(filter.request_body_access(), BodyAccess::ReadOnly);
+    assert_eq!(
+        filter.request_body_access(),
+        BodyAccess::ReadOnly(praxis_filter::BodyRequirement::Optional)
+    );
     assert_eq!(
         filter.bound_upstream_request_body_access(),
-        BodyAccess::ReadOnly,
+        BodyAccess::ReadOnly(praxis_filter::BodyRequirement::Optional),
         "a chain must be able to defer this filter until a provider is bound"
     );
 }
@@ -996,7 +1648,10 @@ fn declares_both_request_body_phases() {
 #[test]
 fn declares_a_streamed_response_body() {
     let filter = default_filter();
-    assert_eq!(filter.response_body_access(), BodyAccess::ReadOnly);
+    assert_eq!(
+        filter.response_body_access(),
+        BodyAccess::ReadOnly(praxis_filter::BodyRequirement::Optional)
+    );
     assert!(
         matches!(filter.response_body_mode(), BodyMode::Stream),
         "the response path is teardown only and must not buffer"
@@ -1103,9 +1758,13 @@ async fn the_managed_pass_reuses_the_pre_routing_parse() {
         .get::<ResponsesState>()
         .expect("the managed pass initializes state from the cached parse");
     assert_eq!(
-        state.request_body.pointer("/input").and_then(serde_json::Value::as_str),
+        state
+            .input
+            .get(0)
+            .and_then(|item| item.get("content"))
+            .and_then(serde_json::Value::as_str),
         Some("deserialize once"),
-        "state must come from the cached parse"
+        "state must come from the cached parse (input is moved out of request_body, #1618)"
     );
 }
 
@@ -1162,7 +1821,7 @@ async fn response_teardown_drains_the_mcp_session_pool_at_eos() {
     let mut ctx = classified_context(&request).await;
     ctx.extensions.insert(crate::mcp_client::McpSessionPool::new());
 
-    let action = filter.on_response_body(&mut ctx, &mut None, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut None, true).await.unwrap();
 
     assert!(matches!(action, FilterAction::Continue));
     assert!(
@@ -1179,7 +1838,7 @@ async fn response_teardown_keeps_the_pool_before_eos() {
     let mut ctx = classified_context(&request).await;
     ctx.extensions.insert(crate::mcp_client::McpSessionPool::new());
 
-    let action = filter.on_response_body(&mut ctx, &mut None, false).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut None, false).await.unwrap();
 
     assert!(matches!(action, FilterAction::Continue));
     assert!(
@@ -1214,17 +1873,17 @@ async fn a_managed_create_with_a_conversation_publishes_the_append_back_facts() 
     assert!(matches!(action, FilterAction::Release));
 
     assert_eq!(
-        ctx.get_metadata("openai_responses_request.has_conversation"),
+        ctx.filter_metadata.get("openai_responses_request.has_conversation"),
         Some("true"),
         "append-back is armed by the conversation selector"
     );
     assert_eq!(
-        ctx.get_metadata("responses.conversation_id"),
+        ctx.filter_metadata.get("responses.conversation_id"),
         Some("conv_abc123"),
         "the canonical conversation ID must be published before the owner is captured"
     );
     assert_ne!(
-        ctx.get_metadata("openai_responses_request.background"),
+        ctx.filter_metadata.get("openai_responses_request.background"),
         Some("true"),
         "a background create does not arm local append-back"
     );
@@ -1244,7 +1903,7 @@ async fn a_create_without_a_conversation_does_not_arm_append_back() {
     drop(filter.on_request_body(&mut ctx, &mut bytes, true).await.unwrap());
 
     assert_ne!(
-        ctx.get_metadata("openai_responses_request.has_conversation"),
+        ctx.filter_metadata.get("openai_responses_request.has_conversation"),
         Some("true"),
         "no conversation selector means no local append-back"
     );
@@ -1297,9 +1956,7 @@ async fn mode_is_stateless_only_when_store_false_and_no_marker() {
 
     assert_eq!(mode_result(&ctx), Some("stateless"));
     assert_eq!(
-        ctx.filter_metadata
-            .get("openai_responses_request.mode")
-            .map(String::as_str),
+        ctx.filter_metadata.get("openai_responses_request.mode"),
         Some("stateless")
     );
     assert_eq!(collect_headers(&ctx).get("x-praxis-responses-mode"), Some(&"stateless"));
@@ -1377,9 +2034,7 @@ async fn mode_is_present_for_any_body_on_the_responses_endpoint() {
         "endpoint authority makes this a Responses request, which defaults to stateful"
     );
     assert_eq!(
-        ctx.filter_metadata
-            .get("openai_responses_request.mode")
-            .map(String::as_str),
+        ctx.filter_metadata.get("openai_responses_request.mode"),
         Some("stateful"),
         "mode metadata is published for the Responses operation"
     );
@@ -1431,9 +2086,7 @@ async fn mode_header_null_suppresses_only_the_header() {
         "a null mode header suppresses emission"
     );
     assert_eq!(
-        ctx.filter_metadata
-            .get("openai_responses_request.mode")
-            .map(String::as_str),
+        ctx.filter_metadata.get("openai_responses_request.mode"),
         Some("stateless"),
         "metadata is still written when the header is disabled"
     );
@@ -1536,9 +2189,7 @@ async fn null_header_names_suppress_all_header_promotion() {
         "every promotion header is suppressed when its name is null"
     );
     assert_eq!(
-        ctx.filter_metadata
-            .get("openai_responses_request.model")
-            .map(String::as_str),
+        ctx.filter_metadata.get("openai_responses_request.model"),
         Some("gpt-4.1"),
         "metadata is still published when headers are disabled"
     );

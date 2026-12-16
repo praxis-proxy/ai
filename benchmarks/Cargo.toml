@@ -9,12 +9,22 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
+[features]
+store-all = ["praxis-ai-apis/store-all"]
+responses-state = ["praxis-ai-apis/bench-responses-state"]
+
 [lints]
 workspace = true
 
+[package.metadata.cargo-machete]
+# The Gemini benchmark imports the shared Serde-derived feature enum by path.
+ignored = ["serde"]
+
 [dev-dependencies]
 criterion = { workspace = true }
-praxis-ai-apis = { workspace = true, features = ["store-all"] }
+allocation-counter = { workspace = true }
+praxis-ai-apis = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 sqlx = { workspace = true, features = ["postgres", "sqlite", "tls-native-tls"] }
 tempfile = { workspace = true }
@@ -24,3 +34,15 @@ tokio = { workspace = true, features = ["rt-multi-thread"] }
 name = "compression"
 path = "store/compression.rs"
 harness = false
+required-features = ["store-all"]
+
+[[bench]]
+name = "gemini_translation"
+path = "gemini/translation.rs"
+harness = false
+
+[[bench]]
+name = "responses_state"
+path = "responses/state_initialization.rs"
+harness = false
+required-features = ["responses-state"]

@@ -12,7 +12,7 @@ use std::{
 
 use bytes::Bytes;
 use praxis_filter::{
-    BodyAccess, BodyMode, FilterAction, FilterEntry, FilterPipeline, HttpFilter as _, HttpFilterContext,
+    BodyAccess, BodyMode, FilterAction, FilterEntry, FilterPipeline, HttpFilter as _, HttpFilterContext, Rejection,
     StreamingTerminalResponse, parse_filter_config,
 };
 use serde_json::json;
@@ -22,6 +22,7 @@ use super::{
     config::{ResponseStoreConfig, validate_config},
 };
 use crate::{
+    RecordAiMetadata as _,
     openai::{
         include::{IncludeField, IncludeFields},
         responses::state::ResponsesState,
@@ -281,7 +282,7 @@ fn response_body_access_is_read_only() {
     let filter = make_filter();
     assert_eq!(
         filter.response_body_access(),
-        BodyAccess::ReadOnly,
+        BodyAccess::ReadOnly(praxis_filter::BodyRequirement::Optional),
         "response body access should be ReadOnly"
     );
 }
@@ -289,8 +290,14 @@ fn response_body_access_is_read_only() {
 #[test]
 fn declares_dual_phase_request_body_access() {
     let filter = make_filter();
-    assert_eq!(filter.request_body_access(), BodyAccess::ReadOnly);
-    assert_eq!(filter.bound_upstream_request_body_access(), BodyAccess::ReadOnly);
+    assert_eq!(
+        filter.request_body_access(),
+        BodyAccess::ReadOnly(praxis_filter::BodyRequirement::Optional)
+    );
+    assert_eq!(
+        filter.bound_upstream_request_body_access(),
+        BodyAccess::ReadOnly(praxis_filter::BodyRequirement::Optional)
+    );
 }
 
 #[test]
@@ -309,8 +316,8 @@ async fn on_request_selects_bounded_stream_buffer_for_non_streaming_responses() 
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut ctx = crate::test_utils::make_owned_filter_context(&req);
     install_store(&mut ctx).await;
-    ctx.set_metadata("openai_responses_request.format", "openai_responses");
-    ctx.set_metadata("openai_responses_request.stream", "false");
+    ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
+    ctx.record_ai_metadata("openai_responses_request.stream", "false");
 
     let action = filter.on_request(&mut ctx).await.unwrap();
 
@@ -324,6 +331,38 @@ async fn on_request_selects_bounded_stream_buffer_for_non_streaming_responses() 
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn budgeted_create_caps_store_response_buffer() {
+    let filter = make_filter();
+    let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
+    let mut ctx = crate::test_utils::make_owned_filter_context(&req);
+    install_store(&mut ctx).await;
+    ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
+    ctx.record_ai_metadata("openai_responses_format.stream", "false");
+    let config: serde_yaml::Value = serde_yaml::from_str("max_retained_bytes: 4096").unwrap();
+    ctx.extensions
+        .insert(crate::openai::responses::AgenticBudgetPolicy::from_config(&config).unwrap());
+
+    let action = filter.on_request(&mut ctx).await.unwrap();
+    assert!(matches!(action, FilterAction::Continue));
+    assert_eq!(ctx.response_body_mode, BodyMode::StreamBuffer { max_bytes: Some(512) });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn budgeted_store_requires_request_budget_before_input_capture() {
+    let filter = make_filter();
+    let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
+    let mut ctx = crate::test_utils::make_owned_filter_context(&req);
+    ctx.extensions
+        .insert(crate::openai::responses::AgenticBudgetPolicy::from_config(&serde_yaml::Value::Null).unwrap());
+    let original = Bytes::from_static(br#"{"input":"hello"}"#);
+    let mut body = Some(original.clone());
+
+    let action = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap();
+    assert!(matches!(action, FilterAction::Reject(rejection) if rejection.status == 500));
+    assert_eq!(body, Some(original), "misconfigured Store must not copy input");
+}
+
 // -----------------------------------------------------------------------------
 // on_request Bypass
 // -----------------------------------------------------------------------------
@@ -333,7 +372,7 @@ async fn on_request_skips_for_get_to_unrelated_path() {
     let filter = make_filter();
     let req = crate::test_utils::make_request(http::Method::GET, "/v1/models");
     let mut ctx = crate::test_utils::make_owned_filter_context(&req);
-    ctx.set_metadata("openai_responses_request.format", "openai_responses");
+    ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
 
     let action = filter.on_request(&mut ctx).await.unwrap();
     assert!(
@@ -363,7 +402,7 @@ async fn on_request_rejects_persistable_request_when_store_not_provisioned() {
     let filter = make_filter();
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut ctx = crate::test_utils::make_owned_filter_context(&req);
-    ctx.set_metadata("openai_responses_request.format", "openai_responses");
+    ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
 
     let action = filter.on_request(&mut ctx).await.unwrap();
     let rejection = expect_reject(action);
@@ -379,9 +418,9 @@ async fn on_request_continues_for_previous_response_id_with_store_provisioned() 
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut ctx = crate::test_utils::make_owned_filter_context(&req);
     install_store(&mut ctx).await;
-    ctx.set_metadata("openai_responses_request.format", "openai_responses");
-    ctx.set_metadata("openai_responses_request.store", "false");
-    ctx.set_metadata("openai_responses_request.has_previous_response_id", "true");
+    ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
+    ctx.record_ai_metadata("openai_responses_request.store", "false");
+    ctx.record_ai_metadata("openai_responses_request.has_previous_response_id", "true");
 
     let action = filter.on_request(&mut ctx).await.unwrap();
     assert!(
@@ -395,7 +434,8 @@ async fn on_request_continues_for_previous_response_id_with_store_provisioned() 
 // -----------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn on_request_body_arms_persistence_for_persisted_response() {
+#[expect(clippy::print_stdout, reason = "sentinel output for xtask conformance verification")]
+async fn conformance_responses_on_request_body_arms_persistence_for_persisted_response() {
     // A Responses create that will persist its response must publish the
     // exchange-scoped persistence-armed marker so a downstream approval pause can
     // tell that THIS response will be stored, not merely that a store exists in
@@ -406,7 +446,7 @@ async fn on_request_body_arms_persistence_for_persisted_response() {
     install_store(&mut ctx).await;
     // openai_responses_request creates ResponsesState earlier in this body phase.
     ctx.extensions.insert(ResponsesState::default());
-    ctx.set_metadata("openai_responses_request.format", "openai_responses");
+    ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
     let mut body = Some(Bytes::from_static(br#"{"model":"gpt-4.1","input":"Hi"}"#));
 
     let action = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap();
@@ -418,30 +458,55 @@ async fn on_request_body_arms_persistence_for_persisted_response() {
         ctx.extensions.get::<ResponsesState>().unwrap().store_persist_armed,
         "a persisted Responses create must arm persistence for this exchange"
     );
+    println!("PRAXIS_CONFORMANCE_OK responses persistence_default");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn on_request_body_does_not_arm_persistence_when_store_false() {
-    // store=false will not persist, so persistence must not be armed. mcp_dispatch
-    // rejects such an approval with a client-facing 400 before this point, but the
-    // marker must stay honest regardless.
-    let filter = make_filter();
-    let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
-    let mut ctx = crate::test_utils::make_owned_filter_context(&req);
-    ctx.extensions.insert(ResponsesState::default());
-    ctx.set_metadata("openai_responses_request.format", "openai_responses");
-    ctx.set_metadata("openai_responses_request.store", "false");
-    let mut body = Some(Bytes::from_static(br#"{"model":"gpt-4.1","input":"Hi","store":false}"#));
-
-    let action = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap();
-    assert!(
-        matches!(action, FilterAction::Continue),
-        "request body phase should continue"
-    );
-    assert!(
-        !ctx.extensions.get::<ResponsesState>().unwrap().store_persist_armed,
-        "store=false must not arm persistence"
-    );
+#[expect(clippy::print_stdout, reason = "sentinel output for xtask conformance verification")]
+async fn conformance_responses_on_request_body_does_not_arm_persistence_when_store_false() {
+    for stream in [false, true] {
+        let filter = make_filter();
+        let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
+        let mut ctx = crate::test_utils::make_owned_filter_context(&req);
+        let store = install_store(&mut ctx).await;
+        let response = json!({
+            "id": "resp_opt_out", "object": "response", "created_at": 1_719_900_000,
+            "model": "gpt-4.1", "status": "completed", "output": [],
+        });
+        ctx.extensions.insert(ResponsesState {
+            response_object: response.clone(),
+            ..Default::default()
+        });
+        ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
+        ctx.record_ai_metadata("openai_responses_request.store", "false");
+        ctx.record_ai_metadata("openai_responses_request.stream", if stream { "true" } else { "false" });
+        assert!(matches!(
+            filter.on_request(&mut ctx).await.unwrap(),
+            FilterAction::Continue
+        ));
+        let mut body = Some(Bytes::from_static(br#"{"model":"gpt-4.1","input":"Hi","store":false}"#));
+        assert!(matches!(
+            filter.on_request_body(&mut ctx, &mut body, true).await.unwrap(),
+            FilterAction::Continue
+        ));
+        assert!(!ctx.extensions.get::<ResponsesState>().unwrap().store_persist_armed);
+        assert!(matches!(
+            filter.on_response(&mut ctx).await.unwrap(),
+            FilterAction::Continue
+        ));
+        let raw = Bytes::from(serde_json::to_vec(&response).unwrap());
+        let mut body = Some(raw.clone());
+        drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
+        assert_eq!(body.as_ref(), Some(&raw));
+        assert!(
+            store
+                .get_response(&crate::test_utils::test_owner("default"), "resp_opt_out")
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    println!("PRAXIS_CONFORMANCE_OK responses persistence_opt_out");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -455,9 +520,9 @@ async fn on_request_body_does_not_arm_persistence_for_rehydrate_only() {
     let mut ctx = crate::test_utils::make_owned_filter_context(&req);
     install_store(&mut ctx).await;
     ctx.extensions.insert(ResponsesState::default());
-    ctx.set_metadata("openai_responses_request.format", "openai_responses");
-    ctx.set_metadata("openai_responses_request.store", "false");
-    ctx.set_metadata("openai_responses_request.has_previous_response_id", "true");
+    ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
+    ctx.record_ai_metadata("openai_responses_request.store", "false");
+    ctx.record_ai_metadata("openai_responses_request.has_previous_response_id", "true");
     let mut body = Some(Bytes::from_static(
         br#"{"model":"gpt-4.1","input":"Hi","store":false,"previous_response_id":"resp_prev"}"#,
     ));
@@ -500,7 +565,7 @@ async fn on_response_sets_skip_persist_for_non_2xx() {
     let filter = make_filter();
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut ctx = crate::test_utils::make_owned_filter_context(&req);
-    ctx.set_metadata("openai_responses_request.format", "openai_responses");
+    ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
     run_request_phase(&filter, &mut ctx).await;
 
     let mut resp = crate::test_utils::make_response();
@@ -510,7 +575,7 @@ async fn on_response_sets_skip_persist_for_non_2xx() {
     let action = filter.on_response(&mut ctx).await.unwrap();
     assert!(matches!(action, FilterAction::Continue), "should continue for non-2xx");
     assert_eq!(
-        ctx.get_metadata("responses.skip_persist"),
+        ctx.filter_metadata.get("responses.skip_persist"),
         Some("true"),
         "should set skip_persist for non-2xx responses"
     );
@@ -521,7 +586,7 @@ async fn on_response_sets_skip_persist_for_non_json_content_type() {
     let filter = make_filter();
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut ctx = crate::test_utils::make_owned_filter_context(&req);
-    ctx.set_metadata("openai_responses_request.format", "openai_responses");
+    ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
     run_request_phase(&filter, &mut ctx).await;
 
     let mut resp = crate::test_utils::make_response();
@@ -535,7 +600,7 @@ async fn on_response_sets_skip_persist_for_non_json_content_type() {
         "should continue for non-JSON content type"
     );
     assert_eq!(
-        ctx.get_metadata("responses.skip_persist"),
+        ctx.filter_metadata.get("responses.skip_persist"),
         Some("true"),
         "should set skip_persist for non-JSON responses"
     );
@@ -546,7 +611,7 @@ async fn on_response_continues_for_json_200() {
     let filter = make_filter();
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut ctx = crate::test_utils::make_owned_filter_context(&req);
-    ctx.set_metadata("openai_responses_request.format", "openai_responses");
+    ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
     run_request_phase(&filter, &mut ctx).await;
 
     let mut resp = crate::test_utils::make_response();
@@ -563,7 +628,7 @@ async fn on_response_accepts_mixed_case_json_content_type() {
     let filter = make_filter();
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut ctx = crate::test_utils::make_owned_filter_context(&req);
-    ctx.set_metadata("openai_responses_request.format", "openai_responses");
+    ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
     run_request_phase(&filter, &mut ctx).await;
 
     let mut resp = crate::test_utils::make_response();
@@ -585,8 +650,8 @@ async fn on_response_continues_for_event_stream_200() {
     let filter = make_filter();
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut ctx = crate::test_utils::make_owned_filter_context(&req);
-    ctx.set_metadata("openai_responses_request.format", "openai_responses");
-    ctx.set_metadata("openai_responses_request.stream", "true");
+    ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
+    ctx.record_ai_metadata("openai_responses_request.stream", "true");
     run_request_phase(&filter, &mut ctx).await;
 
     let mut resp = crate::test_utils::make_response();
@@ -600,7 +665,7 @@ async fn on_response_continues_for_event_stream_200() {
         "should continue for event-stream 200"
     );
     assert!(
-        ctx.get_metadata("responses.skip_persist").is_none(),
+        ctx.filter_metadata.get("responses.skip_persist").is_none(),
         "should not skip persist for event-stream content type"
     );
 }
@@ -609,15 +674,15 @@ async fn on_response_continues_for_event_stream_200() {
 // on_response_body
 // -----------------------------------------------------------------------------
 
-#[test]
-fn on_response_body_releases_skipped_non_end_of_stream() {
+#[tokio::test]
+async fn on_response_body_releases_skipped_non_end_of_stream() {
     let filter = make_filter();
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut ctx = crate::test_utils::make_owned_filter_context(&req);
-    ctx.set_metadata("openai_responses_request.format", "openai_responses");
+    ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
     let mut body = Some(Bytes::from_static(b"partial"));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, false).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, false).await.unwrap();
     assert!(
         matches!(action, FilterAction::Release),
         "should release non-persisted non-end-of-stream chunks"
@@ -629,18 +694,18 @@ async fn on_response_body_skips_streaming_persist_on_parse_error() {
     let filter = make_filter();
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut ctx = crate::test_utils::make_owned_filter_context(&req);
-    ctx.set_metadata("openai_responses_request.format", "openai_responses");
-    ctx.set_metadata("openai_responses_request.stream", "true");
+    ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
+    ctx.record_ai_metadata("openai_responses_request.stream", "true");
     run_request_phase(&filter, &mut ctx).await;
 
-    ctx.set_metadata("responses.stream_parse_error", "true");
+    ctx.record_ai_metadata("responses.stream_parse_error", "true");
     ctx.extensions.insert(ResponsesState {
         response_object: json!({"id": "resp_err", "created_at": 1, "model": "gpt-4.1"}),
         ..Default::default()
     });
 
     let mut body: Option<Bytes> = None;
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "should skip persistence when stream had parse errors"
@@ -652,14 +717,14 @@ async fn on_response_body_skips_streaming_persist_on_incomplete_stream() {
     let filter = make_filter();
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut ctx = crate::test_utils::make_owned_filter_context(&req);
-    ctx.set_metadata("openai_responses_request.format", "openai_responses");
-    ctx.set_metadata("openai_responses_request.stream", "true");
+    ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
+    ctx.record_ai_metadata("openai_responses_request.stream", "true");
     run_request_phase(&filter, &mut ctx).await;
 
-    ctx.set_metadata("responses.stream_incomplete", "true");
+    ctx.record_ai_metadata("responses.stream_incomplete", "true");
 
     let mut body: Option<Bytes> = None;
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "should skip persistence when stream was incomplete"
@@ -671,28 +736,29 @@ async fn on_response_body_skips_streaming_persist_when_no_state() {
     let filter = make_filter();
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut ctx = crate::test_utils::make_owned_filter_context(&req);
-    ctx.set_metadata("openai_responses_request.format", "openai_responses");
-    ctx.set_metadata("openai_responses_request.stream", "true");
+    ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
+    ctx.record_ai_metadata("openai_responses_request.stream", "true");
     run_request_phase(&filter, &mut ctx).await;
 
     let mut body: Option<Bytes> = None;
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "should skip persistence when ResponsesState is absent"
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn on_response_body_persists_streaming_response_at_eos() {
+#[tokio::test]
+#[expect(clippy::print_stdout, reason = "sentinel output for xtask conformance verification")]
+async fn conformance_responses_on_response_body_persists_streaming_response_at_eos() {
     let filter = make_filter();
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut ctx = crate::test_utils::make_owned_filter_context(&req);
     let owner = crate::StateOwner::from_trusted_parts("tenant-stream", "issuer-a", "alice").unwrap();
     ctx.extensions.insert(owner.clone());
     let store = install_store(&mut ctx).await;
-    ctx.set_metadata("openai_responses_request.format", "openai_responses");
-    ctx.set_metadata("openai_responses_request.stream", "true");
+    ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
+    ctx.record_ai_metadata("openai_responses_request.stream", "true");
     run_request_phase(&filter, &mut ctx).await;
 
     let response_json = json!({
@@ -709,7 +775,7 @@ async fn on_response_body_persists_streaming_response_at_eos() {
     });
 
     let mut body: Option<Bytes> = None;
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "should continue after persisting streaming response"
@@ -749,6 +815,7 @@ async fn on_response_body_persists_streaming_response_at_eos() {
         ]),
         "persisted messages should combine persisted input history with streamed output"
     );
+    println!("PRAXIS_CONFORMANCE_OK responses persistence_streamed");
 }
 
 // Record-assembly unit tests (null / missing-field / streaming-history cases)
@@ -760,12 +827,12 @@ async fn on_response_body_releases_when_skip_persist_is_true() {
     let filter = make_filter();
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut ctx = crate::test_utils::make_owned_filter_context(&req);
-    ctx.set_metadata("openai_responses_request.format", "openai_responses");
+    ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
     run_request_phase(&filter, &mut ctx).await;
-    ctx.set_metadata("responses.skip_persist", "true");
+    ctx.record_ai_metadata("responses.skip_persist", "true");
     let mut body = Some(Bytes::from_static(b"{}"));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Release),
         "should release when skip_persist is true"
@@ -778,8 +845,8 @@ async fn on_response_body_releases_streaming_request_before_eos() {
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut ctx = crate::test_utils::make_owned_filter_context(&req);
     install_store(&mut ctx).await;
-    ctx.set_metadata("openai_responses_request.format", "openai_responses");
-    ctx.set_metadata("openai_responses_request.stream", "true");
+    ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
+    ctx.record_ai_metadata("openai_responses_request.stream", "true");
     let request_action = filter.on_request(&mut ctx).await.unwrap();
     assert!(
         matches!(request_action, FilterAction::Continue),
@@ -787,7 +854,7 @@ async fn on_response_body_releases_streaming_request_before_eos() {
     );
 
     let mut body = Some(Bytes::from_static(b"event: response.output_text.delta\n\n"));
-    let action = filter.on_response_body(&mut ctx, &mut body, false).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, false).await.unwrap();
     assert!(
         matches!(action, FilterAction::Release),
         "streaming response chunks should release before EOS"
@@ -813,6 +880,23 @@ enum RecordingStoreFailure {
     Events,
 }
 
+/// CAS behavior override for cancel race tests.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum RecordingCasBehavior {
+    /// Normal compare-and-swap semantics.
+    Normal,
+    /// Every CAS call returns `Mismatch` without modifying the record.
+    AlwaysMismatch,
+    /// Every CAS call returns `NotFound`.
+    AlwaysNotFound,
+    /// Every CAS call returns a store error.
+    Error,
+    /// First CAS call sets the stored status to `"completed"` and returns
+    /// `Mismatch`; subsequent calls delegate to the normal CAS path (which
+    /// will also mismatch because the expected object is stale).
+    MismatchThenComplete,
+}
+
 struct RecordingResponseStore {
     upserts: std::sync::atomic::AtomicUsize,
     failure: RecordingStoreFailure,
@@ -821,6 +905,8 @@ struct RecordingResponseStore {
     /// `sequence_number`. Mirrors the real backend's owner-gated, insert-if-absent
     /// semantics so replay seam tests observe truthful behavior.
     events: std::sync::Mutex<std::collections::HashMap<String, Vec<crate::store::ResponseEventRecord>>>,
+    cas_behavior: RecordingCasBehavior,
+    cas_calls: std::sync::atomic::AtomicUsize,
 }
 
 impl RecordingResponseStore {
@@ -834,6 +920,8 @@ impl RecordingResponseStore {
             },
             records: std::sync::Mutex::new(std::collections::HashMap::new()),
             events: std::sync::Mutex::new(std::collections::HashMap::new()),
+            cas_behavior: RecordingCasBehavior::Normal,
+            cas_calls: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -842,6 +930,13 @@ impl RecordingResponseStore {
     fn new_failing_events() -> Self {
         Self {
             failure: RecordingStoreFailure::Events,
+            ..Self::new(false)
+        }
+    }
+
+    fn with_cas_behavior(cas_behavior: RecordingCasBehavior) -> Self {
+        Self {
+            cas_behavior,
             ..Self::new(false)
         }
     }
@@ -900,6 +995,46 @@ impl crate::store::ResponseStore for RecordingResponseStore {
             .get(id)
             .filter(|record| record.owner == *owner)
             .cloned())
+    }
+
+    async fn compare_and_swap_response_object(
+        &self,
+        owner: &crate::StateOwner,
+        id: &str,
+        expected_response_object: &serde_json::Value,
+        response_object: &serde_json::Value,
+    ) -> Result<crate::store::ResponseCasOutcome, crate::store::StoreError> {
+        let call_index = self.cas_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        match self.cas_behavior {
+            RecordingCasBehavior::AlwaysMismatch => return Ok(crate::store::ResponseCasOutcome::Mismatch),
+            RecordingCasBehavior::AlwaysNotFound => return Ok(crate::store::ResponseCasOutcome::NotFound),
+            RecordingCasBehavior::Error => {
+                return Err(crate::store::StoreError::Unavailable(
+                    "recording store: forced CAS failure".to_owned(),
+                ));
+            },
+            RecordingCasBehavior::MismatchThenComplete if call_index == 0 => {
+                let mut records = self.records.lock().expect("records mutex should not be poisoned");
+                if let Some(record) = records.get_mut(id).filter(|r| &r.owner == owner)
+                    && let Some(obj) = record.response_object.as_object_mut()
+                {
+                    obj.insert("status".to_owned(), serde_json::Value::String("completed".to_owned()));
+                }
+                return Ok(crate::store::ResponseCasOutcome::Mismatch);
+            },
+            RecordingCasBehavior::Normal | RecordingCasBehavior::MismatchThenComplete => {},
+        }
+        let mut records = self.records.lock().expect("records mutex should not be poisoned");
+        // Owner-scoped like the real backends: another principal's record is
+        // reported as missing rather than swapped.
+        match records.get_mut(id).filter(|record| &record.owner == owner) {
+            Some(record) if &record.response_object == expected_response_object => {
+                record.response_object = response_object.clone();
+                Ok(crate::store::ResponseCasOutcome::Applied)
+            },
+            Some(_) => Ok(crate::store::ResponseCasOutcome::Mismatch),
+            None => Ok(crate::store::ResponseCasOutcome::NotFound),
+        }
     }
 
     async fn delete_response(&self, _owner: &crate::StateOwner, _id: &str) -> Result<bool, crate::store::StoreError> {
@@ -1057,8 +1192,8 @@ async fn armed_streaming_ctx<'a>(
 ) -> HttpFilterContext<'a> {
     let mut ctx = crate::test_utils::make_owned_filter_context(req);
     install_recording_store(&mut ctx, store);
-    ctx.set_metadata("openai_responses_request.format", "openai_responses");
-    ctx.set_metadata("openai_responses_request.stream", "true");
+    ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
+    ctx.record_ai_metadata("openai_responses_request.stream", "true");
     run_request_phase(filter, &mut ctx).await;
 
     ctx.extensions.insert(ResponsesState {
@@ -1090,7 +1225,7 @@ async fn streaming_terminal_frame_persists_before_eos_release() {
     let mut terminal = Some(Bytes::from_static(
         b"event: response.completed\ndata: {\"type\":\"response.completed\"}\n\n",
     ));
-    let action = filter.on_response_body(&mut ctx, &mut terminal, false).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut terminal, false).await.unwrap();
     assert!(
         matches!(action, FilterAction::Release),
         "the terminal frame chunk is still released, only after persistence"
@@ -1111,7 +1246,7 @@ async fn streaming_terminal_frame_persists_before_eos_release() {
 
     // The subsequent empty end-of-stream callback must not persist again.
     let mut eos_body: Option<Bytes> = None;
-    let eos_action = filter.on_response_body(&mut ctx, &mut eos_body, true).unwrap();
+    let eos_action = filter.on_response_body(&mut ctx, &mut eos_body, true).await.unwrap();
     assert!(
         matches!(eos_action, FilterAction::Continue),
         "end-of-stream after a persisted terminal frame should continue"
@@ -1136,7 +1271,7 @@ async fn streaming_local_terminal_persists_before_release_and_only_once() {
         .local_stream_terminal_emitted = true;
 
     let mut terminal = Some(Bytes::from_static(b"event: response.completed\n\n"));
-    let action = filter.on_response_body(&mut ctx, &mut terminal, false).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut terminal, false).await.unwrap();
     assert!(matches!(action, FilterAction::Release));
     assert_eq!(
         store.upsert_count(),
@@ -1145,7 +1280,7 @@ async fn streaming_local_terminal_persists_before_release_and_only_once() {
     );
 
     let mut eos_body = None;
-    drop(filter.on_response_body(&mut ctx, &mut eos_body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut eos_body, true).await.unwrap());
     assert_eq!(
         store.upsert_count(),
         1,
@@ -1166,7 +1301,7 @@ async fn streaming_local_terminal_at_eos_still_persists() {
         .local_stream_terminal_emitted = true;
 
     let mut terminal = Some(Bytes::from_static(b"event: response.completed\n\n"));
-    drop(filter.on_response_body(&mut ctx, &mut terminal, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut terminal, true).await.unwrap());
     assert_eq!(store.upsert_count(), 1, "an EOS terminal must still be durable");
 }
 
@@ -1182,10 +1317,10 @@ async fn streaming_error_at_eos_does_not_persist_completed_upstream_snapshot() {
     // its deferred response.completed with a client-visible SSE error. The
     // inner step's error metadata does not reach this outer filter.
     let mut error = Some(Bytes::from_static(b"event: error\ndata: {\"type\":\"error\"}\n\n"));
-    let action = filter.on_response_body(&mut ctx, &mut error, false).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut error, false).await.unwrap();
     assert!(matches!(action, FilterAction::Release));
     let mut eos_body = None;
-    drop(filter.on_response_body(&mut ctx, &mut eos_body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut eos_body, true).await.unwrap());
     assert_eq!(store.upsert_count(), 0);
 }
 
@@ -1206,17 +1341,17 @@ async fn streaming_error_after_replay_decoder_overflow_does_not_persist() {
     );
     let mut body = Some(Bytes::from(created));
     assert!(matches!(
-        filter.on_response_body(&mut ctx, &mut body, false).unwrap(),
+        filter.on_response_body(&mut ctx, &mut body, false).await.unwrap(),
         FilterAction::Release
     ));
     for part in [b"event: er".as_slice(), b"ror\ndata: {\"type\":\"error\"}\n\n"] {
         let mut body = Some(Bytes::copy_from_slice(part));
         assert!(matches!(
-            filter.on_response_body(&mut ctx, &mut body, false).unwrap(),
+            filter.on_response_body(&mut ctx, &mut body, false).await.unwrap(),
             FilterAction::Release
         ));
     }
-    drop(filter.on_response_body(&mut ctx, &mut None, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut None, true).await.unwrap());
     assert_eq!(
         store.upsert_count(),
         0,
@@ -1236,7 +1371,7 @@ async fn streaming_terminal_frame_persist_failure_fails_closed() {
     let mut terminal = Some(Bytes::from_static(
         b"event: response.completed\ndata: {\"type\":\"response.completed\"}\n\n",
     ));
-    let result = filter.on_response_body(&mut ctx, &mut terminal, false);
+    let result = filter.on_response_body(&mut ctx, &mut terminal, false).await;
     assert!(
         result.is_err(),
         "a persistence failure on the terminal frame must fail closed so the client never observes response.completed"
@@ -1257,11 +1392,11 @@ async fn streaming_terminal_fail_open_error_is_not_retried_at_eos() {
     let mut ctx = armed_streaming_ctx(&filter, &req, store_dyn, "resp_410_open", true).await;
 
     let mut terminal = Some(Bytes::from_static(b"event: response.completed\n\n"));
-    assert!(filter.on_response_body(&mut ctx, &mut terminal, false).is_err());
+    assert!(filter.on_response_body(&mut ctx, &mut terminal, false).await.is_err());
     // A failure_mode: open pipeline suppresses the error above and delivers
     // the chunk. EOS must not retry state already consumed by that write.
     let mut eos_body = None;
-    let eos_action = filter.on_response_body(&mut ctx, &mut eos_body, true).unwrap();
+    let eos_action = filter.on_response_body(&mut ctx, &mut eos_body, true).await.unwrap();
     assert!(matches!(eos_action, FilterAction::Continue));
     assert_eq!(store.upsert_count(), 1);
 }
@@ -1282,8 +1417,8 @@ async fn streaming_terminal_frame_propagates_persist_rejection() {
     let mut ctx = crate::test_utils::make_filter_context(&req);
     let store_dyn: Arc<dyn PersistedStateBackend> = Arc::<RecordingResponseStore>::clone(&store);
     install_recording_store(&mut ctx, store_dyn);
-    ctx.set_metadata("openai_responses_request.format", "openai_responses");
-    ctx.set_metadata("openai_responses_request.stream", "true");
+    ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
+    ctx.record_ai_metadata("openai_responses_request.stream", "true");
     ctx.extensions.insert(ResponsesState {
         response_object: json!({
             "id": "resp_937_reject",
@@ -1299,7 +1434,7 @@ async fn streaming_terminal_frame_propagates_persist_rejection() {
     let mut terminal = Some(Bytes::from_static(
         b"event: response.completed\ndata: {\"type\":\"response.completed\"}\n\n",
     ));
-    let rejection = expect_reject(filter.on_response_body(&mut ctx, &mut terminal, false).unwrap());
+    let rejection = expect_reject(filter.on_response_body(&mut ctx, &mut terminal, false).await.unwrap());
     assert_eq!(
         rejection.status, 500,
         "a fail-closed persist rejection must propagate, not release response.completed"
@@ -1324,7 +1459,7 @@ async fn streaming_without_terminal_signal_persists_only_at_eos() {
     let mut ctx = armed_streaming_ctx(&filter, &req, store_dyn, "resp_937_fallback", false).await;
 
     let mut chunk = Some(Bytes::from_static(b"event: response.output_text.delta\n\n"));
-    let action = filter.on_response_body(&mut ctx, &mut chunk, false).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut chunk, false).await.unwrap();
     assert!(
         matches!(action, FilterAction::Release),
         "content chunks without a terminal signal release without persisting"
@@ -1336,7 +1471,7 @@ async fn streaming_without_terminal_signal_persists_only_at_eos() {
     );
 
     let mut eos_body: Option<Bytes> = None;
-    let eos_action = filter.on_response_body(&mut ctx, &mut eos_body, true).unwrap();
+    let eos_action = filter.on_response_body(&mut ctx, &mut eos_body, true).await.unwrap();
     assert!(
         matches!(eos_action, FilterAction::Continue),
         "end-of-stream should persist from accumulated state and continue"
@@ -1374,7 +1509,7 @@ async fn streaming_events_persist_at_terminal_seam() {
     // The deferred terminal frame arrives with the captured events; the seam
     // persists the record and then flushes the whole log before release.
     let mut chunk = Some(Bytes::from_static(SEAM_EVENTS_CHUNK));
-    let action = filter.on_response_body(&mut ctx, &mut chunk, false).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut chunk, false).await.unwrap();
     assert!(
         matches!(action, FilterAction::Release),
         "the terminal chunk is released after the record and log persist"
@@ -1416,7 +1551,7 @@ async fn streaming_event_flush_failure_fails_closed() {
     let mut ctx = armed_streaming_ctx(&filter, &req, store_dyn, "resp_seam_fail", true).await;
 
     let mut chunk = Some(Bytes::from_static(SEAM_EVENTS_CHUNK));
-    let result = filter.on_response_body(&mut ctx, &mut chunk, false);
+    let result = filter.on_response_body(&mut ctx, &mut chunk, false).await;
     assert!(
         result.is_err(),
         "a replay-log append failure must fail closed so the client never observes response.completed"
@@ -1440,7 +1575,7 @@ async fn streaming_events_over_budget_are_not_persisted() {
     let mut ctx = armed_streaming_ctx(&filter, &req, store_dyn, "resp_seam_budget", true).await;
 
     let mut chunk = Some(Bytes::from_static(SEAM_EVENTS_CHUNK));
-    let action = filter.on_response_body(&mut ctx, &mut chunk, false).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut chunk, false).await.unwrap();
     assert!(
         matches!(action, FilterAction::Release),
         "an over-budget capture never withholds the client bytes"
@@ -1478,7 +1613,7 @@ async fn streaming_single_event_over_line_default_is_captured() {
         "event: response.completed\ndata: {{\"type\":\"response.completed\",\"sequence_number\":0,\"pad\":\"{pad}\"}}\n\n"
     );
     let mut chunk = Some(Bytes::from(big_event));
-    let action = filter.on_response_body(&mut ctx, &mut chunk, false).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut chunk, false).await.unwrap();
     assert!(
         matches!(action, FilterAction::Release),
         "a within-budget large event is captured and released at the terminal seam"
@@ -1538,7 +1673,7 @@ async fn streaming_event_within_budget_but_over_raw_framing_is_captured() {
 
     let event = format!("event: {event_type}\ndata: {data}\n\n");
     let mut chunk = Some(Bytes::from(event));
-    let action = filter.on_response_body(&mut ctx, &mut chunk, false).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut chunk, false).await.unwrap();
     assert!(
         matches!(action, FilterAction::Release),
         "a within-budget event is captured and released at the terminal seam"
@@ -1569,11 +1704,11 @@ async fn on_response_body_buffers_persistable_non_end_of_stream() {
     let filter = make_filter();
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut ctx = crate::test_utils::make_owned_filter_context(&req);
-    ctx.set_metadata("openai_responses_request.format", "openai_responses");
+    ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
     run_request_phase(&filter, &mut ctx).await;
 
     let mut body = Some(Bytes::from_static(b"{\"id\":\"resp_partial\""));
-    let action = filter.on_response_body(&mut ctx, &mut body, false).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, false).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "persistable response should remain buffered before EOS"
@@ -1585,11 +1720,11 @@ async fn on_response_body_skips_when_body_is_none() {
     let filter = make_filter();
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut ctx = crate::test_utils::make_owned_filter_context(&req);
-    ctx.set_metadata("openai_responses_request.format", "openai_responses");
+    ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
     run_request_phase(&filter, &mut ctx).await;
     let mut body: Option<Bytes> = None;
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "should skip when body is None"
@@ -1602,7 +1737,7 @@ async fn on_response_body_continues_when_terminal_body_is_none() {
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut ctx = crate::test_utils::make_owned_filter_context(&req);
     install_store(&mut ctx).await;
-    ctx.set_metadata("openai_responses_request.format", "openai_responses");
+    ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
 
     drop(filter.on_request(&mut ctx).await.unwrap());
 
@@ -1613,7 +1748,7 @@ async fn on_response_body_continues_when_terminal_body_is_none() {
     drop(filter.on_response(&mut ctx).await.unwrap());
 
     let mut body: Option<Bytes> = None;
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "should skip terminal response with no body"
@@ -1625,11 +1760,11 @@ async fn on_response_body_skips_when_body_is_empty() {
     let filter = make_filter();
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut ctx = crate::test_utils::make_owned_filter_context(&req);
-    ctx.set_metadata("openai_responses_request.format", "openai_responses");
+    ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
     run_request_phase(&filter, &mut ctx).await;
     let mut body = Some(Bytes::new());
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "should skip when body is empty"
@@ -1641,11 +1776,11 @@ async fn on_response_body_skips_when_body_is_invalid_json() {
     let filter = make_filter();
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut ctx = crate::test_utils::make_owned_filter_context(&req);
-    ctx.set_metadata("openai_responses_request.format", "openai_responses");
+    ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
     run_request_phase(&filter, &mut ctx).await;
     let mut body = Some(Bytes::from_static(b"not json {{{"));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "should skip when body is invalid JSON"
@@ -1657,12 +1792,12 @@ async fn on_response_body_skips_when_id_field_missing() {
     let filter = make_filter();
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut ctx = crate::test_utils::make_owned_filter_context(&req);
-    ctx.set_metadata("openai_responses_request.format", "openai_responses");
+    ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
     run_request_phase(&filter, &mut ctx).await;
     let body_json = json!({"created_at": 1000, "model": "gpt-4.1"});
     let mut body = Some(Bytes::from(serde_json::to_vec(&body_json).unwrap()));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "should skip when id field is missing"
@@ -1674,12 +1809,12 @@ async fn on_response_body_skips_when_created_at_field_missing() {
     let filter = make_filter();
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut ctx = crate::test_utils::make_owned_filter_context(&req);
-    ctx.set_metadata("openai_responses_request.format", "openai_responses");
+    ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
     run_request_phase(&filter, &mut ctx).await;
     let body_json = json!({"id": "resp_test", "model": "gpt-4.1"});
     let mut body = Some(Bytes::from(serde_json::to_vec(&body_json).unwrap()));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "should skip when created_at field is missing"
@@ -1691,12 +1826,12 @@ async fn on_response_body_skips_when_model_field_missing() {
     let filter = make_filter();
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut ctx = crate::test_utils::make_owned_filter_context(&req);
-    ctx.set_metadata("openai_responses_request.format", "openai_responses");
+    ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
     run_request_phase(&filter, &mut ctx).await;
     let body_json = json!({"id": "resp_test", "created_at": 1000});
     let mut body = Some(Bytes::from(serde_json::to_vec(&body_json).unwrap()));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "should skip when model field is missing"
@@ -1704,12 +1839,50 @@ async fn on_response_body_skips_when_model_field_missing() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn on_response_body_persists_valid_response() {
+async fn on_response_body_persists_decimal_created_at() {
     let filter = make_filter();
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut ctx = crate::test_utils::make_owned_filter_context(&req);
     let store = install_store(&mut ctx).await;
-    ctx.set_metadata("openai_responses_request.format", "openai_responses");
+    ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
+    drop(filter.on_request(&mut ctx).await.unwrap());
+
+    let body_json = json!({
+        "id": "resp_decimal_created_at",
+        "created_at": 1_719_900_000.5,
+        "model": "gpt-4.1",
+        "status": "completed",
+        "output": []
+    });
+    let mut body = Some(Bytes::from(serde_json::to_vec(&body_json).unwrap()));
+
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
+    assert!(
+        matches!(action, FilterAction::Continue),
+        "decimal created_at must continue after persist"
+    );
+
+    let record = store
+        .get_response(&crate::test_utils::test_owner("default"), "resp_decimal_created_at")
+        .await
+        .expect("get_response should succeed")
+        .expect("decimal created_at must persist");
+    assert_eq!(record.created_at, 1_719_900_000, "store index is whole seconds");
+    assert_eq!(
+        record.response_object.get("created_at"),
+        Some(&json!(1_719_900_000.5)),
+        "public response_object must preserve provider created_at"
+    );
+}
+
+#[tokio::test]
+#[expect(clippy::print_stdout, reason = "sentinel output for xtask conformance verification")]
+async fn conformance_responses_on_response_body_persists_valid_response() {
+    let filter = make_filter();
+    let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
+    let mut ctx = crate::test_utils::make_owned_filter_context(&req);
+    let store = install_store(&mut ctx).await;
+    ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
 
     drop(filter.on_request(&mut ctx).await.unwrap());
 
@@ -1724,7 +1897,7 @@ async fn on_response_body_persists_valid_response() {
     });
     let mut body = Some(Bytes::from(serde_json::to_vec(&body_json).unwrap()));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "should continue after spawning persist task"
@@ -1760,6 +1933,7 @@ async fn on_response_body_persists_valid_response() {
         ]),
         "persisted messages should preserve input before output for rehydration"
     );
+    println!("PRAXIS_CONFORMANCE_OK responses persistence_buffered");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1768,7 +1942,7 @@ async fn on_response_body_persists_string_input_as_message_item() {
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut ctx = crate::test_utils::make_owned_filter_context(&req);
     let store = install_store(&mut ctx).await;
-    ctx.set_metadata("openai_responses_request.format", "openai_responses");
+    ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
 
     drop(filter.on_request(&mut ctx).await.unwrap());
 
@@ -1783,7 +1957,7 @@ async fn on_response_body_persists_string_input_as_message_item() {
     });
     let mut body = Some(Bytes::from(serde_json::to_vec(&body_json).unwrap()));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "should continue after spawning persist task"
@@ -1815,7 +1989,7 @@ async fn on_response_body_uses_request_input_when_response_omits_input() {
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut ctx = crate::test_utils::make_owned_filter_context(&req);
     let store = install_store(&mut ctx).await;
-    ctx.set_metadata("openai_responses_request.format", "openai_responses");
+    ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
     ctx.current_filter_id = Some(7);
 
     let request_input = json!([{"role": "user", "content": "Captured request input"}]);
@@ -1841,7 +2015,10 @@ async fn on_response_body_uses_request_input_when_response_omits_input() {
     let mut response_body = Some(Bytes::from(serde_json::to_vec(&response_json).unwrap()));
 
     ctx.current_filter_id = Some(7);
-    let response_action = filter.on_response_body(&mut ctx, &mut response_body, true).unwrap();
+    let response_action = filter
+        .on_response_body(&mut ctx, &mut response_body, true)
+        .await
+        .unwrap();
     assert!(
         matches!(response_action, FilterAction::Continue),
         "response body phase should persist and continue"
@@ -1871,13 +2048,69 @@ async fn on_response_body_uses_request_input_when_response_omits_input() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn on_request_body_captures_input_from_state_without_reparsing_body() {
+    // #1618: when ResponsesState already decoded the request, the store reuses its
+    // input snapshot instead of re-parsing the body. A body stripped of `input`
+    // (as ResponsesState::from_request_body leaves it) must still persist the
+    // original input, proving the capture came from state.
+    let filter = make_filter();
+    let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
+    let mut ctx = crate::test_utils::make_owned_filter_context(&req);
+    let store = install_store(&mut ctx).await;
+    ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
+    ctx.current_filter_id = Some(7);
+
+    let request_input = json!([{"role": "user", "content": "From shared state"}]);
+    let state = ResponsesState::from_request_body(json!({"model": "gpt-4.1", "input": request_input}));
+    assert!(
+        state.request_body.get("input").is_none(),
+        "precondition: #1618 strips input from request_body"
+    );
+    ctx.extensions.insert(state);
+    // Params-only body: no `input` member for the store to re-parse.
+    let mut request_body = Some(Bytes::from(serde_json::to_vec(&json!({"model": "gpt-4.1"})).unwrap()));
+    assert!(matches!(
+        filter.on_request_body(&mut ctx, &mut request_body, true).await.unwrap(),
+        FilterAction::Continue
+    ));
+
+    let response_json = json!({
+        "id": "resp_state_reuse",
+        "created_at": 1_719_900_000,
+        "model": "gpt-4.1",
+        "status": "completed",
+        "output": [{"type": "message", "content": "Stored output"}]
+    });
+    let mut response_body = Some(Bytes::from(serde_json::to_vec(&response_json).unwrap()));
+    ctx.current_filter_id = Some(7);
+    assert!(matches!(
+        filter
+            .on_response_body(&mut ctx, &mut response_body, true)
+            .await
+            .unwrap(),
+        FilterAction::Continue
+    ));
+
+    let record = store
+        .get_response(&crate::test_utils::test_owner("default"), "resp_state_reuse")
+        .await
+        .expect("get_response should succeed")
+        .expect("record should exist after persist");
+    assert_eq!(
+        record.input, request_input,
+        "stored input must be reconstructed from ResponsesState, not the input-stripped body"
+    );
+}
+
 // `streaming_record_uses_request_input_when_state_messages_are_empty` and
 // `streaming_record_preserves_mcp_metadata_from_persisted_messages` moved to the
 // service layer: `crate::service::responses` tests exercise `build_record`
 // directly against plain values.
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn pipeline_persists_after_format_request_body_classification() {
+#[expect(clippy::print_stdout, reason = "sentinel output for xtask conformance verification")]
+async fn conformance_responses_pipeline_persists_after_format_request_body_classification() {
     let (db_url, db_path) = temp_sqlite_url("pipeline_persists_after_format_request_body_classification");
 
     let mut entries: Vec<FilterEntry> = serde_yaml::from_str(&format!(
@@ -1914,6 +2147,15 @@ async fn pipeline_persists_after_format_request_body_classification() {
         "input": [{"role": "user", "content": "Hello"}]
     });
     let mut request_body = Some(Bytes::from(serde_json::to_vec(&request_json).unwrap()));
+    // Run the request-head phase first so `ai_operation` publishes its match
+    // before the body pre-read, exactly as core sequences the real pipeline.
+    assert!(
+        matches!(
+            pipeline.execute_http_request_head(&mut ctx).await.unwrap(),
+            FilterAction::Continue
+        ),
+        "request-head phase should classify before the body pre-read"
+    );
     let request_body_action = pipeline
         .execute_http_request_body(&mut ctx, &mut request_body, true)
         .await
@@ -1923,7 +2165,7 @@ async fn pipeline_persists_after_format_request_body_classification() {
         "format classifier should release the buffered request body"
     );
     assert_eq!(
-        ctx.get_metadata("openai_responses_request.format"),
+        ctx.filter_metadata.get("openai_responses_request.format"),
         Some("openai_responses"),
         "format classifier should write metadata before store filter runs"
     );
@@ -1956,6 +2198,7 @@ async fn pipeline_persists_after_format_request_body_classification() {
     let mut response_body = Some(Bytes::from(serde_json::to_vec(&response_json).unwrap()));
     let response_body_action = pipeline
         .execute_http_response_body(&mut ctx, &mut response_body, true)
+        .await
         .unwrap();
     assert!(
         matches!(response_body_action, FilterAction::Continue),
@@ -1983,6 +2226,7 @@ async fn pipeline_persists_after_format_request_body_classification() {
     drop(store);
     drop(pipeline);
     cleanup_sqlite_file(&db_path);
+    println!("PRAXIS_CONFORMANCE_OK responses persistence_pipeline");
 }
 
 #[cfg(feature = "openai-conversations")]
@@ -2024,6 +2268,15 @@ async fn pipeline_persists_chunked_response_with_unarmed_conversations_filter() 
         "input": [{"role": "user", "content": "Hello"}]
     });
     let mut request_body = Some(Bytes::from(serde_json::to_vec(&request_json).unwrap()));
+    // Run the request-head phase first so `ai_operation` publishes its match
+    // before the body pre-read, exactly as core sequences the real pipeline.
+    assert!(
+        matches!(
+            pipeline.execute_http_request_head(&mut ctx).await.unwrap(),
+            FilterAction::Continue
+        ),
+        "request-head phase should classify before the body pre-read"
+    );
     assert!(matches!(
         pipeline
             .execute_http_request_body(&mut ctx, &mut request_body, true)
@@ -2060,6 +2313,7 @@ async fn pipeline_persists_chunked_response_with_unarmed_conversations_filter() 
     let mut first_body = Some(full_body.slice(..split_at));
     let first_action = pipeline
         .execute_http_response_body(&mut ctx, &mut first_body, false)
+        .await
         .unwrap();
 
     // `StreamBuffer` releases the first chunk unchanged when a filter returns
@@ -2076,6 +2330,7 @@ async fn pipeline_persists_chunked_response_with_unarmed_conversations_filter() 
     assert!(matches!(
         pipeline
             .execute_http_response_body(&mut ctx, &mut second_body, true)
+            .await
             .unwrap(),
         FilterAction::Continue
     ));
@@ -2135,6 +2390,15 @@ async fn pipeline_persists_streaming_response_from_accumulated_state() {
         "stream": true
     });
     let mut request_body = Some(Bytes::from(serde_json::to_vec(&request_json).unwrap()));
+    // Run the request-head phase first so `ai_operation` publishes its match
+    // before the body pre-read, exactly as core sequences the real pipeline.
+    assert!(
+        matches!(
+            pipeline.execute_http_request_head(&mut ctx).await.unwrap(),
+            FilterAction::Continue
+        ),
+        "request-head phase should classify before the body pre-read"
+    );
     let request_body_action = pipeline
         .execute_http_request_body(&mut ctx, &mut request_body, true)
         .await
@@ -2144,7 +2408,7 @@ async fn pipeline_persists_streaming_response_from_accumulated_state() {
         "format classifier should release the buffered request body"
     );
     assert_eq!(
-        ctx.get_metadata("openai_responses_request.stream"),
+        ctx.filter_metadata.get("openai_responses_request.stream"),
         Some("true"),
         "format classifier should detect stream=true"
     );
@@ -2170,6 +2434,7 @@ async fn pipeline_persists_streaming_response_from_accumulated_state() {
     let mut chunk = Some(Bytes::from_static(b"event: response.output_text.delta\ndata: {}\n\n"));
     let chunk_action = pipeline
         .execute_http_response_body(&mut ctx, &mut chunk, false)
+        .await
         .unwrap();
     assert!(
         matches!(chunk_action, FilterAction::Release),
@@ -2192,6 +2457,7 @@ async fn pipeline_persists_streaming_response_from_accumulated_state() {
     let mut eos_body: Option<Bytes> = None;
     let eos_action = pipeline
         .execute_http_response_body(&mut ctx, &mut eos_body, true)
+        .await
         .unwrap();
     assert!(
         matches!(eos_action, FilterAction::Continue),
@@ -2262,6 +2528,15 @@ async fn pipeline_non_responses_post_does_not_open_sqlite_store() {
         "messages": [{"role": "user", "content": "Hello"}]
     });
     let mut request_body = Some(Bytes::from(serde_json::to_vec(&request_json).unwrap()));
+    // Run the request-head phase first so `ai_operation` publishes its match
+    // before the body pre-read, exactly as core sequences the real pipeline.
+    assert!(
+        matches!(
+            pipeline.execute_http_request_head(&mut ctx).await.unwrap(),
+            FilterAction::Continue
+        ),
+        "request-head phase should classify before the body pre-read"
+    );
     let request_body_action = pipeline
         .execute_http_request_body(&mut ctx, &mut request_body, true)
         .await
@@ -2271,7 +2546,7 @@ async fn pipeline_non_responses_post_does_not_open_sqlite_store() {
         "the fact publisher should release the buffered request body"
     );
     assert_eq!(
-        ctx.get_metadata("openai_responses_request.format"),
+        ctx.filter_metadata.get("openai_responses_request.format"),
         None,
         "a /v1/chat/completions POST is not a body-bearing Responses operation, \
          so the fact publisher classifies nothing and publishes no Responses \
@@ -2359,6 +2634,15 @@ async fn pipeline_persists_rehydrated_messages_when_response_omits_input() {
         "previous_response_id": "resp_prev"
     });
     let mut request_body = Some(Bytes::from(serde_json::to_vec(&request_json).unwrap()));
+    // Run the request-head phase first so `ai_operation` publishes its match
+    // before the body pre-read, exactly as core sequences the real pipeline.
+    assert!(
+        matches!(
+            pipeline.execute_http_request_head(&mut ctx).await.unwrap(),
+            FilterAction::Continue
+        ),
+        "request-head phase should classify before the body pre-read"
+    );
     let request_body_action = pipeline
         .execute_http_request_body(&mut ctx, &mut request_body, true)
         .await
@@ -2396,6 +2680,7 @@ async fn pipeline_persists_rehydrated_messages_when_response_omits_input() {
     let mut response_body = Some(Bytes::from(serde_json::to_vec(&response_json).unwrap()));
     let response_body_action = pipeline
         .execute_http_response_body(&mut ctx, &mut response_body, true)
+        .await
         .unwrap();
     assert!(
         matches!(response_body_action, FilterAction::Continue),
@@ -2501,6 +2786,15 @@ async fn pipeline_persists_fallback_mcp_metadata_for_future_rehydrate() {
         "previous_response_id": "resp_prev"
     });
     let mut request_body = Some(Bytes::from(serde_json::to_vec(&request_json).unwrap()));
+    // Run the request-head phase first so `ai_operation` publishes its match
+    // before the body pre-read, exactly as core sequences the real pipeline.
+    assert!(
+        matches!(
+            pipeline.execute_http_request_head(&mut ctx).await.unwrap(),
+            FilterAction::Continue
+        ),
+        "request-head phase should classify before the body pre-read"
+    );
     let request_body_action = pipeline
         .execute_http_request_body(&mut ctx, &mut request_body, true)
         .await
@@ -2538,6 +2832,7 @@ async fn pipeline_persists_fallback_mcp_metadata_for_future_rehydrate() {
     let mut response_body = Some(Bytes::from(serde_json::to_vec(&response_json).unwrap()));
     let response_body_action = pipeline
         .execute_http_response_body(&mut ctx, &mut response_body, true)
+        .await
         .unwrap();
     assert!(
         matches!(response_body_action, FilterAction::Continue),
@@ -3742,7 +4037,8 @@ fn postgres_config_rejects_empty_host() {
 // -----------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn get_response_returns_200_when_found() {
+#[expect(clippy::print_stdout, reason = "sentinel output for xtask conformance verification")]
+async fn conformance_responses_get_response_returns_200_when_found() {
     let filter = make_filter();
     let registry = init_store_and_seed("resp_found", "default", json!([{"id": "item_1", "type": "message"}])).await;
 
@@ -3760,10 +4056,12 @@ async fn get_response_returns_200_when_found() {
         body["status"], "completed",
         "body should contain the stored response_object"
     );
+    println!("PRAXIS_CONFORMANCE_OK responses lifecycle_retrieve");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn get_response_returns_404_when_not_found() {
+#[expect(clippy::print_stdout, reason = "sentinel output for xtask conformance verification")]
+async fn conformance_responses_get_response_returns_404_when_not_found() {
     let filter = make_filter();
     let registry = store_registry().await;
 
@@ -3781,6 +4079,7 @@ async fn get_response_returns_404_when_not_found() {
         body["error"]["type"], "invalid_request_error",
         "error type should be invalid_request_error"
     );
+    println!("PRAXIS_CONFORMANCE_OK responses lifecycle_missing");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3801,7 +4100,8 @@ async fn get_response_tenant_isolation() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn response_endpoints_hide_same_tenant_cross_owner_resources() {
+#[expect(clippy::print_stdout, reason = "sentinel output for xtask conformance verification")]
+async fn conformance_responses_response_endpoints_hide_same_tenant_cross_owner_resources() {
     let filter = make_filter();
     let owner = crate::StateOwner::from_trusted_parts("tenant-a", "issuer-a", "alice").unwrap();
     let other = crate::StateOwner::from_trusted_parts("tenant-a", "issuer-a", "bob").unwrap();
@@ -3831,6 +4131,7 @@ async fn response_endpoints_hide_same_tenant_cross_owner_resources() {
     ctx.extensions.insert(registry);
     let rejection = expect_reject(filter.on_request(&mut ctx).await.unwrap());
     assert_eq!(rejection.status, 200, "wrong-owner delete must not mutate the response");
+    println!("PRAXIS_CONFORMANCE_OK responses lifecycle_owner_isolation");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3981,7 +4282,8 @@ async fn get_response_no_query_still_returns_200() {
 // -----------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn replay_returns_events_in_order_ending_with_terminal() {
+#[expect(clippy::print_stdout, reason = "sentinel output for xtask conformance verification")]
+async fn conformance_responses_replay_returns_events_in_order_ending_with_terminal() {
     let filter = make_filter();
     let owner = crate::test_utils::test_owner("default");
     let registry = seed_response_with_events(
@@ -4024,6 +4326,7 @@ async fn replay_returns_events_in_order_ending_with_terminal() {
         text.contains("\"sequence_number\":2"),
         "the terminal event payload is replayed verbatim: {text}"
     );
+    println!("PRAXIS_CONFORMANCE_OK responses lifecycle_replay");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4050,8 +4353,8 @@ async fn replay_in_legacy_responses_format_pipeline_streams_not_buffers() {
     let mut ctx = crate::test_utils::make_owned_filter_context(&req);
     ctx.extensions.insert(registry);
     // The legacy classifier promotes these facts before the store filter runs.
-    ctx.set_metadata("openai_responses_request.format", "openai_responses");
-    ctx.set_metadata("openai_responses_request.stream", "false");
+    ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
+    ctx.record_ai_metadata("openai_responses_request.stream", "false");
 
     let streaming = expect_streaming(filter.on_request(&mut ctx).await.unwrap());
     assert_eq!(
@@ -4071,7 +4374,8 @@ async fn replay_in_legacy_responses_format_pipeline_streams_not_buffers() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn replay_starting_after_skips_earlier_events() {
+#[expect(clippy::print_stdout, reason = "sentinel output for xtask conformance verification")]
+async fn conformance_responses_replay_starting_after_skips_earlier_events() {
     let filter = make_filter();
     let owner = crate::test_utils::test_owner("default");
     let registry = seed_response_with_events(
@@ -4100,6 +4404,7 @@ async fn replay_starting_after_skips_earlier_events() {
         vec!["response.completed"],
         "starting_after=1 returns only events with sequence_number > 1: {text}"
     );
+    println!("PRAXIS_CONFORMANCE_OK responses lifecycle_replay_cursor");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4148,7 +4453,8 @@ async fn replay_incomplete_log_returns_400() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn replay_cross_owner_returns_404() {
+#[expect(clippy::print_stdout, reason = "sentinel output for xtask conformance verification")]
+async fn conformance_responses_replay_cross_owner_returns_404() {
     let filter = make_filter();
     let owner = crate::StateOwner::from_trusted_parts("tenant-a", "issuer-a", "alice").unwrap();
     let registry = seed_response_with_events(
@@ -4173,6 +4479,7 @@ async fn replay_cross_owner_returns_404() {
 
     let rejection = expect_reject(filter.on_request(&mut ctx).await.unwrap());
     assert_eq!(rejection.status, 404, "another owner's replay log must look absent");
+    println!("PRAXIS_CONFORMANCE_OK responses lifecycle_replay_owner");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4405,7 +4712,8 @@ async fn get_input_items_with_limit_and_order() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn get_input_items_with_cursor() {
+#[expect(clippy::print_stdout, reason = "sentinel output for xtask conformance verification")]
+async fn conformance_responses_get_input_items_with_cursor() {
     let filter = make_filter();
     let registry = init_store_and_seed(
         "resp_cursor",
@@ -4436,6 +4744,7 @@ async fn get_input_items_with_cursor() {
     assert_eq!(data[0]["id"], "item_3", "first item should be item_3 after item_2");
     assert_eq!(data[1]["id"], "item_4", "second item should be item_4");
     assert_eq!(body["has_more"], false, "should indicate no more items after this page");
+    println!("PRAXIS_CONFORMANCE_OK responses lifecycle_input_items");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4508,7 +4817,7 @@ async fn get_input_items_duplicate_ids_paginate_to_later_items() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn get_input_items_with_malformed_cursor_returns_400() {
+async fn get_input_items_with_unknown_after_id_returns_404() {
     let filter = make_filter();
     let registry = init_store_and_seed(
         "resp_bad_cursor",
@@ -4529,19 +4838,98 @@ async fn get_input_items_with_malformed_cursor_returns_400() {
 
     let action = filter.on_request(&mut ctx).await.unwrap();
     let rejection = expect_reject(action);
-    assert_eq!(rejection.status, 400, "malformed cursor should return 400");
+    assert_eq!(
+        rejection.status, 404,
+        "an after value that is not an item on this response must be 404"
+    );
     assert_has_json_content_type(&rejection);
 
     let body: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().unwrap()).unwrap();
     assert_eq!(
         body["error"]["type"], "invalid_request_error",
-        "malformed cursor should return an invalid request error"
+        "missing after item should still use invalid_request_error"
     );
     assert!(
         body["error"]["message"]
             .as_str()
-            .is_some_and(|message| message.contains("invalid input_items cursor")),
-        "error message should explain the invalid input_items cursor"
+            .is_some_and(|message| message.contains("No item found with id 'not-a-cursor'")),
+        "error message should name the missing after item"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn get_input_items_foreign_after_id_returns_404() {
+    let filter = make_filter();
+    let registry = init_store_and_seed("resp_b", "default", json!("second")).await;
+
+    // Positive control: own synthetic item ID yields an empty 200 page.
+    let own_req = crate::test_utils::make_request(
+        http::Method::GET,
+        "/v1/responses/resp_b/input_items?after=msg_resp_b_input_0&order=asc",
+    );
+    let mut own_ctx = crate::test_utils::make_owned_filter_context(&own_req);
+    own_ctx.extensions.insert(registry.clone());
+    let own = expect_reject(filter.on_request(&mut own_ctx).await.unwrap());
+    assert_eq!(own.status, 200, "own after cursor should page successfully");
+    let own_body: serde_json::Value = serde_json::from_slice(own.body.as_deref().unwrap()).unwrap();
+    assert_eq!(own_body["object"], "list");
+    assert_eq!(own_body["data"], json!([]));
+
+    // A real-looking item ID from another response must be 404, not 400.
+    let foreign = "msg_resp_a_input_0";
+    let req = crate::test_utils::make_request(
+        http::Method::GET,
+        &format!("/v1/responses/resp_b/input_items?after={foreign}&order=asc"),
+    );
+    let mut ctx = crate::test_utils::make_owned_filter_context(&req);
+    ctx.extensions.insert(registry);
+    let rejection = expect_reject(filter.on_request(&mut ctx).await.unwrap());
+    assert_eq!(
+        rejection.status, 404,
+        "foreign after item id must follow listInputItems 404"
+    );
+    let body: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().unwrap()).unwrap();
+    assert_eq!(body["error"]["type"], "invalid_request_error");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains(&format!("No item found with id '{foreign}'"))),
+        "404 body should name the missing after item: {body}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn get_input_items_malformed_position_cursor_returns_400() {
+    let filter = make_filter();
+    let registry = init_store_and_seed(
+        "resp_pos_cursor",
+        "default",
+        json!([
+            {"id": "item_1", "type": "message"},
+            {"id": "item_2", "type": "message"}
+        ]),
+    )
+    .await;
+
+    let req = crate::test_utils::make_request(
+        http::Method::GET,
+        "/v1/responses/resp_pos_cursor/input_items?after=praxis_input_items_offset:bad",
+    );
+    let mut ctx = crate::test_utils::make_owned_filter_context(&req);
+    ctx.extensions.insert(registry);
+
+    let rejection = expect_reject(filter.on_request(&mut ctx).await.unwrap());
+    assert_eq!(
+        rejection.status, 400,
+        "malformed position cursors stay invalid-request, not missing-item"
+    );
+    let body: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().unwrap()).unwrap();
+    assert_eq!(body["error"]["type"], "invalid_request_error");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("invalid input_items position cursor")),
+        "error should explain the malformed position cursor: {body}"
     );
 }
 
@@ -4658,13 +5046,14 @@ async fn get_input_items_hides_compaction_items() {
 // -----------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn delete_existing_response_returns_200() {
+#[expect(clippy::print_stdout, reason = "sentinel output for xtask conformance verification")]
+async fn conformance_responses_delete_existing_response_returns_200() {
     let filter = make_filter();
     let registry = init_store_and_seed("resp_del1", "default", json!([])).await;
 
     let req = crate::test_utils::make_request(http::Method::DELETE, "/v1/responses/resp_del1");
     let mut ctx = crate::test_utils::make_owned_filter_context(&req);
-    ctx.extensions.insert(registry);
+    ctx.extensions.insert(registry.clone());
 
     let action = filter.on_request(&mut ctx).await.unwrap();
     let rejection = expect_reject(action);
@@ -4679,6 +5068,18 @@ async fn delete_existing_response_returns_200() {
         "body should have object=response.deleted"
     );
     assert_eq!(body["deleted"], true, "body should have deleted=true");
+    for path in [
+        "/v1/responses/resp_del1",
+        "/v1/responses/resp_del1/input_items",
+        "/v1/responses/resp_del1?stream=true",
+    ] {
+        let req = crate::test_utils::make_request(http::Method::GET, path);
+        let mut ctx = crate::test_utils::make_owned_filter_context(&req);
+        ctx.extensions.insert(registry.clone());
+        let rejection = expect_reject(filter.on_request(&mut ctx).await.unwrap());
+        assert_eq!(rejection.status, 404, "deleted state must be unavailable at {path}");
+    }
+    println!("PRAXIS_CONFORMANCE_OK responses lifecycle_delete");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4757,6 +5158,478 @@ async fn delete_uses_trusted_owner_context() {
     assert_eq!(rejection.status, 200, "delete with matching owner should return 200");
 }
 
+// -----------------------------------------------------------------------------
+// Cancel Response
+// -----------------------------------------------------------------------------
+
+/// Seed a store with one response whose stored object carries `status`.
+async fn init_store_and_seed_status(id: &str, tenant_id: &str, status: &str) -> ResponseStoreRegistry {
+    init_store_and_seed_owner_object(id, crate::test_utils::test_owner(tenant_id), status).await
+}
+
+/// Seed a store with one response owned by `owner` whose stored object carries
+/// `status`.
+async fn init_store_and_seed_owner_object(id: &str, owner: crate::StateOwner, status: &str) -> ResponseStoreRegistry {
+    let (registry, store) = empty_registry().await;
+    let record = ResponseRecord {
+        id: id.to_owned(),
+        owner,
+        created_at: 1000,
+        model: "gpt-4.1".to_owned(),
+        response_object: json!({
+            "id": id,
+            "object": "response",
+            "background": true,
+            "status": status,
+            "_praxis_provenance": "gateway_managed",
+        }),
+        input: json!([]),
+        messages: json!([{"role": "user", "content": "hello"}]),
+    };
+    store
+        .upsert_response(&record)
+        .await
+        .expect("seed response should succeed");
+    registry
+}
+
+/// Run one `POST /v1/responses/{id}/cancel` against `registry` and return the
+/// filter action. Cancels carry no body, so `on_request` decides the exchange.
+async fn cancel_action(registry: &ResponseStoreRegistry, id: &str) -> FilterAction {
+    let filter = make_filter();
+    let req = crate::test_utils::make_request(http::Method::POST, &format!("/v1/responses/{id}/cancel"));
+    let mut ctx = crate::test_utils::make_owned_filter_context(&req);
+    ctx.extensions.insert(registry.clone());
+
+    filter.on_request(&mut ctx).await.unwrap()
+}
+
+/// Run a cancel that the store handles locally.
+async fn run_cancel(registry: &ResponseStoreRegistry, id: &str) -> Rejection {
+    expect_reject(cancel_action(registry, id).await)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_queued_transitions_to_cancelled() {
+    let registry = init_store_and_seed_status("resp_cq", "default", "queued").await;
+
+    let rejection = run_cancel(&registry, "resp_cq").await;
+    assert_eq!(rejection.status, 200, "cancelling a queued response should return 200");
+    assert_has_json_content_type(&rejection);
+
+    let body: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().expect("body should be present"))
+        .expect("body should be valid JSON");
+    assert_eq!(body["status"], "cancelled", "body should report the cancelled status");
+    assert_eq!(body["id"], "resp_cq", "body should be the stored response object");
+    assert!(
+        body.get("_praxis_provenance").is_none(),
+        "gateway-private provenance key must be stripped from cancel response"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_in_progress_transitions_to_cancelled() {
+    let registry = init_store_and_seed_status("resp_ci", "default", "in_progress").await;
+
+    let rejection = run_cancel(&registry, "resp_ci").await;
+    assert_eq!(
+        rejection.status, 200,
+        "cancelling an in-progress response should return 200"
+    );
+
+    let body: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().expect("body should be present"))
+        .expect("body should be valid JSON");
+    assert_eq!(body["status"], "cancelled", "body should report the cancelled status");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_is_idempotent_for_an_already_cancelled_response() {
+    let registry = init_store_and_seed_status("resp_cc", "default", "cancelled").await;
+
+    let rejection = run_cancel(&registry, "resp_cc").await;
+    assert_eq!(rejection.status, 200, "repeated cancellation should return 200");
+
+    let body: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().expect("body should be present"))
+        .expect("body should be valid JSON");
+    assert_eq!(
+        body["status"], "cancelled",
+        "body should return the stored response unchanged"
+    );
+    assert_eq!(body["id"], "resp_cc", "body should be the stored response object");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_of_a_foreground_response_is_rejected_without_changing_the_record() {
+    // The OpenAI contract permits cancellation only for responses created
+    // with background mode; a foreground record in a cancellable-looking
+    // state is rejected unchanged rather than transitioned.
+    let registry =
+        init_store_and_seed_owner_object("resp_foreground", crate::test_utils::test_owner("default"), "queued").await;
+    // Strip the background flag the status helper seeds.
+    let owner = crate::test_utils::test_owner("default");
+    let scoped = registry.get_scoped("default", &owner).expect("store should resolve");
+    let mut record = scoped
+        .get_response("resp_foreground")
+        .await
+        .expect("record should exist")
+        .expect("record should exist");
+    record.response_object["background"] = json!(false);
+    scoped.upsert_response(&record).await.expect("reseed should succeed");
+
+    let rejection = run_cancel(&registry, "resp_foreground").await;
+    assert_eq!(rejection.status, 400, "a foreground response cannot be cancelled");
+
+    let reloaded = scoped
+        .get_response("resp_foreground")
+        .await
+        .expect("record should still exist")
+        .expect("record should still exist");
+    assert_eq!(
+        reloaded.response_object["status"], "queued",
+        "a rejected foreground cancel must not modify the stored response"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_provider_owned_background_response_continues() {
+    let (registry, store) = empty_registry().await;
+    let owner = crate::test_utils::test_owner("default");
+    let record = ResponseRecord {
+        id: "resp_provider".to_owned(),
+        owner: owner.clone(),
+        created_at: 1000,
+        model: "gpt-4.1".to_owned(),
+        response_object: json!({
+            "id": "resp_provider",
+            "object": "response",
+            "background": true,
+            "status": "queued",
+            "_praxis_provenance": "provider_owned",
+        }),
+        input: json!([]),
+        messages: json!([{"role": "user", "content": "hello"}]),
+    };
+    store.upsert_response(&record).await.expect("seed should succeed");
+
+    assert!(matches!(
+        cancel_action(&registry, "resp_provider").await,
+        FilterAction::Continue
+    ));
+
+    let scoped = registry.get_scoped("default", &owner).expect("store should resolve");
+    let reloaded = scoped
+        .get_response("resp_provider")
+        .await
+        .expect("record should still exist")
+        .expect("record should still exist");
+    assert_eq!(
+        reloaded.response_object["status"], "queued",
+        "a forwarded provider-owned cancel must not modify the stored response"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_legacy_record_without_provenance_continues() {
+    let (registry, store) = empty_registry().await;
+    let owner = crate::test_utils::test_owner("default");
+    let record = ResponseRecord {
+        id: "resp_legacy".to_owned(),
+        owner: owner.clone(),
+        created_at: 1000,
+        model: "gpt-4.1".to_owned(),
+        response_object: json!({
+            "id": "resp_legacy",
+            "object": "response",
+            "background": true,
+            "status": "queued",
+        }),
+        input: json!([]),
+        messages: json!([{"role": "user", "content": "hello"}]),
+    };
+    store.upsert_response(&record).await.expect("seed should succeed");
+
+    assert!(matches!(
+        cancel_action(&registry, "resp_legacy").await,
+        FilterAction::Continue
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_completed_response_returns_400_without_changing_the_record() {
+    let registry = init_store_and_seed_status("resp_cdone", "default", "completed").await;
+
+    let rejection = run_cancel(&registry, "resp_cdone").await;
+    assert_eq!(
+        rejection.status, 400,
+        "cancelling a terminal response should return 400"
+    );
+    assert_has_json_content_type(&rejection);
+
+    let body: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().expect("body should be present"))
+        .expect("body should be valid JSON");
+    assert_eq!(
+        body["error"]["type"], "invalid_request_error",
+        "error type should be invalid_request_error"
+    );
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("Cannot cancel a response with status of 'completed'")),
+        "error message should name the terminal status, got: {}",
+        body["error"]["message"]
+    );
+
+    // The stored record is untouched by a rejected cancel.
+    let owner = crate::test_utils::test_owner("default");
+    let scoped = registry.get_scoped("default", &owner).expect("store should resolve");
+    let record = scoped
+        .get_response("resp_cdone")
+        .await
+        .expect("record should still exist")
+        .expect("record should still exist");
+    assert_eq!(
+        record.response_object["status"], "completed",
+        "a rejected cancel must not modify the stored response"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_nonexistent_response_returns_404() {
+    let registry = init_store_and_seed_status("resp_cmissing", "default", "queued").await;
+
+    let rejection = run_cancel(&registry, "resp_nope").await;
+    assert_eq!(rejection.status, 404, "cancelling a missing response should return 404");
+
+    let body: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().expect("body should be present"))
+        .expect("body should be valid JSON");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("resp_nope")),
+        "error message should reference the missing id"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_cross_tenant_returns_404() {
+    let registry = init_store_and_seed_status("resp_ctenant", "tenant_a", "queued").await;
+
+    let rejection = run_cancel(&registry, "resp_ctenant").await;
+    assert_eq!(rejection.status, 404, "cancel from wrong tenant should return 404");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_rejects_when_store_unavailable() {
+    let filter = make_filter();
+    let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses/resp_nostore/cancel");
+    let mut ctx = crate::test_utils::make_owned_filter_context(&req);
+
+    let action = filter.on_request(&mut ctx).await.unwrap();
+    let rejection = expect_reject(action);
+    assert_eq!(
+        rejection.status, 500,
+        "cancel without a provisioned store must reject with 500"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_skips_unrelated_post_paths() {
+    let filter = make_filter();
+    for path in [
+        "/v1/responses",
+        "/v1/responses/resp_x/input_items",
+        "/v1/chat/completions",
+    ] {
+        let req = crate::test_utils::make_request(http::Method::POST, path);
+        let mut ctx = crate::test_utils::make_owned_filter_context(&req);
+
+        let action = filter.on_request(&mut ctx).await.unwrap();
+        assert!(
+            matches!(action, FilterAction::Continue),
+            "POST {path} should continue, not be treated as a cancel"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_accepts_trailing_slash() {
+    let registry = init_store_and_seed_status("resp_cslash", "default", "queued").await;
+
+    let filter = make_filter();
+    let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses/resp_cslash/cancel/");
+    let mut ctx = crate::test_utils::make_owned_filter_context(&req);
+    ctx.extensions.insert(registry);
+
+    let rejection = expect_reject(filter.on_request(&mut ctx).await.unwrap());
+    assert_eq!(rejection.status, 200, "a trailing slash should still cancel");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_reads_a_completed_record_and_reports_terminal_status() {
+    // The record is already completed before cancel reads it, so the first
+    // read observes the terminal status and rejects without reaching CAS.
+    // The CAS retry path is covered by
+    // `cancel_cas_mismatch_then_completion_reports_terminal_status`.
+    let registry = init_store_and_seed_status("resp_race", "default", "in_progress").await;
+    let owner = crate::test_utils::test_owner("default");
+    let scoped = registry.get_scoped("default", &owner).expect("store should resolve");
+
+    // Complete the record out from under the cancel, simulating the worker's
+    // terminal write landing first.
+    let completed = json!({"id": "resp_race", "object": "response", "status": "completed"});
+    scoped
+        .upsert_response(&ResponseRecord {
+            id: "resp_race".to_owned(),
+            owner: owner.clone(),
+            created_at: 1000,
+            model: "gpt-4.1".to_owned(),
+            response_object: completed,
+            input: json!([]),
+            messages: json!([{"role": "user", "content": "hello"}]),
+        })
+        .await
+        .expect("worker completion should succeed");
+
+    let rejection = run_cancel(&registry, "resp_race").await;
+    assert_eq!(rejection.status, 400, "a completed response can no longer be cancelled");
+
+    let body: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().expect("body should be present"))
+        .expect("body should be valid JSON");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("'completed'")),
+        "error message should report the terminal status"
+    );
+}
+
+/// Build a registry backed by a `RecordingResponseStore` with the given CAS
+/// behavior, seeded with one cancellable in-progress background record.
+fn init_cas_racing_registry(id: &str, cas_behavior: RecordingCasBehavior) -> ResponseStoreRegistry {
+    let owner = crate::test_utils::test_owner("default");
+    let store = Arc::new(RecordingResponseStore::with_cas_behavior(cas_behavior));
+    store
+        .records
+        .lock()
+        .expect("records mutex should not be poisoned")
+        .insert(
+            id.to_owned(),
+            ResponseRecord {
+                id: id.to_owned(),
+                owner,
+                created_at: 1000,
+                model: "gpt-4.1".to_owned(),
+                response_object: json!({"id": id, "object": "response", "background": true, "status": "in_progress", "_praxis_provenance": "gateway_managed"}),
+                input: json!([]),
+                messages: json!([{"role": "user", "content": "hello"}]),
+            },
+        );
+    let store_dyn: Arc<dyn PersistedStateBackend> = store;
+    let registry = ResponseStoreRegistry::new();
+    registry
+        .register(&Arc::from(DEFAULT_STORE_NAME), store_dyn)
+        .expect("recording store should register");
+    registry
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_cas_mismatch_then_completion_reports_terminal_status() {
+    let registry = init_cas_racing_registry("resp_cas_race", RecordingCasBehavior::MismatchThenComplete);
+
+    let rejection = run_cancel(&registry, "resp_cas_race").await;
+    assert_eq!(
+        rejection.status, 400,
+        "a completion that won the CAS race should produce 400 after re-read"
+    );
+
+    let body: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().expect("body should be present"))
+        .expect("body should be valid JSON");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("'completed'")),
+        "error message should report the terminal status that won the race"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_exhausted_cas_attempts_returns_500() {
+    let registry = init_cas_racing_registry("resp_cas_exhaust", RecordingCasBehavior::AlwaysMismatch);
+
+    let rejection = run_cancel(&registry, "resp_cas_exhaust").await;
+    assert_eq!(rejection.status, 500, "exhausting all CAS attempts should return 500");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_cas_not_found_returns_404() {
+    let registry = init_cas_racing_registry("resp_cas_vanish", RecordingCasBehavior::AlwaysNotFound);
+
+    let rejection = run_cancel(&registry, "resp_cas_vanish").await;
+    assert_eq!(
+        rejection.status, 404,
+        "a record deleted between read and CAS claim should return 404"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_cas_error_returns_500() {
+    let registry = init_cas_racing_registry("resp_cas_err", RecordingCasBehavior::Error);
+
+    let rejection = run_cancel(&registry, "resp_cas_err").await;
+    assert_eq!(rejection.status, 500, "a CAS store error should return 500");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_strips_citation_files_from_success_response() {
+    use crate::openai::responses::file_search_dispatch::citations::STORED_CITATION_FILES_KEY;
+
+    let owner = crate::test_utils::test_owner("default");
+    let store = Arc::new(RecordingResponseStore::new(false));
+    store
+        .records
+        .lock()
+        .expect("records mutex should not be poisoned")
+        .insert(
+            "resp_cit".to_owned(),
+            ResponseRecord {
+                id: "resp_cit".to_owned(),
+                owner,
+                created_at: 1000,
+                model: "gpt-4.1".to_owned(),
+                response_object: json!({
+                    "id": "resp_cit",
+                    "object": "response",
+                    "background": true,
+                    "status": "in_progress",
+                    "_praxis_provenance": "gateway_managed",
+                    STORED_CITATION_FILES_KEY: {"file-abc": "content.txt"}
+                }),
+                input: json!([]),
+                messages: json!([{"role": "user", "content": "hello"}]),
+            },
+        );
+    let store_dyn: Arc<dyn PersistedStateBackend> = store;
+    let registry = ResponseStoreRegistry::new();
+    registry
+        .register(&Arc::from(DEFAULT_STORE_NAME), store_dyn)
+        .expect("recording store should register");
+
+    let rejection = run_cancel(&registry, "resp_cit").await;
+    assert_eq!(rejection.status, 200, "cancel should succeed");
+
+    let body: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().expect("body should be present"))
+        .expect("body should be valid JSON");
+    assert!(
+        body.get(STORED_CITATION_FILES_KEY).is_none(),
+        "the gateway-private citation map must be stripped from the client response"
+    );
+    assert!(
+        body.get("_praxis_provenance").is_none(),
+        "the gateway-private provenance key must be stripped from the client response"
+    );
+    assert_eq!(body["status"], "cancelled", "status should be cancelled");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn delete_rejects_when_store_unavailable() {
     let filter = make_filter();
@@ -4796,38 +5669,12 @@ async fn delete_store_failure_returns_server_error_envelope() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cancel_continues_when_store_unavailable() {
-    let filter = make_filter();
-
-    let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses/resp_abc/cancel");
-    let mut ctx = crate::test_utils::make_owned_filter_context(&req);
-    ctx.set_metadata("openai_responses_request.format", "openai_responses");
-
-    let action = filter.on_request(&mut ctx).await.unwrap();
-    assert!(
-        matches!(action, FilterAction::Continue),
-        "POST /cancel should continue on_request when store is unavailable"
-    );
-
-    let mut resp = crate::test_utils::make_response();
-    resp.headers
-        .insert(http::header::CONTENT_TYPE, "application/json".parse().unwrap());
-    ctx.response_header = Some(&mut resp);
-
-    let action = filter.on_response(&mut ctx).await.unwrap();
-    assert!(
-        matches!(action, FilterAction::Continue),
-        "POST /cancel should continue on_response when store is unavailable"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn input_tokens_continues_when_store_unavailable() {
     let filter = make_filter();
 
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses/input_tokens");
     let mut ctx = crate::test_utils::make_owned_filter_context(&req);
-    ctx.set_metadata("openai_responses_request.format", "openai_responses");
+    ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
 
     let action = filter.on_request(&mut ctx).await.unwrap();
     assert!(
@@ -4853,7 +5700,7 @@ async fn compact_continues_when_store_unavailable() {
 
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses/compact");
     let mut ctx = crate::test_utils::make_owned_filter_context(&req);
-    ctx.set_metadata("openai_responses_request.format", "openai_responses");
+    ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
 
     let action = filter.on_request(&mut ctx).await.unwrap();
     assert!(
@@ -5462,7 +6309,7 @@ fn list_input_items_numeric_cursor_fallback() {
 }
 
 #[test]
-fn list_input_items_invalid_cursor_returns_error() {
+fn list_input_items_unknown_after_id_returns_not_found() {
     let record = make_record_with_input(json!([
         {"val": 1},
         {"val": 2}
@@ -5474,7 +6321,37 @@ fn list_input_items_invalid_cursor_returns_error() {
     };
     let includes = IncludeFields::default();
     let result = list_input_items(&record, &params, includes);
-    assert!(result.is_err(), "non-numeric cursor not matching any ID should error");
+    assert!(
+        matches!(result, Err(crate::store::StoreError::NotFound)),
+        "non-numeric cursor not matching any ID is a missing after item"
+    );
+}
+
+#[test]
+fn list_input_items_foreign_msg_id_returns_not_found() {
+    let record = make_record_with_input(json!("second"));
+    let params = ListParams {
+        cursor: Some("msg_resp_a_input_0".to_owned()),
+        order: Order::Ascending,
+        ..Default::default()
+    };
+    let result = list_input_items(&record, &params, IncludeFields::default());
+    assert!(
+        matches!(result, Err(crate::store::StoreError::NotFound)),
+        "a msg_ id from another response must be NotFound"
+    );
+
+    let own = list_input_items(
+        &record,
+        &ListParams {
+            cursor: Some("msg_resp_test_input_0".to_owned()),
+            order: Order::Ascending,
+            ..Default::default()
+        },
+        IncludeFields::default(),
+    )
+    .expect("own synthetic id should page");
+    assert!(own.data.is_empty(), "after the sole item the page is empty");
 }
 
 #[test]
@@ -5694,7 +6571,7 @@ async fn on_request_body_non_end_of_stream_does_not_process() {
     let filter = make_filter();
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut ctx = crate::test_utils::make_owned_filter_context(&req);
-    ctx.set_metadata("openai_responses_request.format", "openai_responses");
+    ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
     let mut body = Some(Bytes::from_static(br#"{"model":"gpt-4.1","input":"Hi"}"#));
 
     let action = filter.on_request_body(&mut ctx, &mut body, false).await.unwrap();
@@ -5728,7 +6605,7 @@ async fn on_response_body_persists_response_with_null_output() {
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut ctx = crate::test_utils::make_owned_filter_context(&req);
     let store = install_store(&mut ctx).await;
-    ctx.set_metadata("openai_responses_request.format", "openai_responses");
+    ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
     drop(filter.on_request(&mut ctx).await.unwrap());
 
     let body_json = json!({
@@ -5740,7 +6617,7 @@ async fn on_response_body_persists_response_with_null_output() {
         "output": null
     });
     let mut body = Some(Bytes::from(serde_json::to_vec(&body_json).unwrap()));
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
 
     let record = store
@@ -5761,7 +6638,7 @@ async fn on_response_body_persists_response_with_no_output_field() {
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut ctx = crate::test_utils::make_owned_filter_context(&req);
     let store = install_store(&mut ctx).await;
-    ctx.set_metadata("openai_responses_request.format", "openai_responses");
+    ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
     drop(filter.on_request(&mut ctx).await.unwrap());
 
     let body_json = json!({
@@ -5772,7 +6649,7 @@ async fn on_response_body_persists_response_with_no_output_field() {
         "input": [{"role": "user", "content": "Hello"}]
     });
     let mut body = Some(Bytes::from(serde_json::to_vec(&body_json).unwrap()));
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
 
     let record = store
@@ -5793,7 +6670,7 @@ async fn on_response_body_persists_response_with_non_array_output() {
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut ctx = crate::test_utils::make_owned_filter_context(&req);
     let store = install_store(&mut ctx).await;
-    ctx.set_metadata("openai_responses_request.format", "openai_responses");
+    ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
     drop(filter.on_request(&mut ctx).await.unwrap());
 
     let body_json = json!({
@@ -5805,7 +6682,7 @@ async fn on_response_body_persists_response_with_non_array_output() {
         "output": {"type": "message", "content": "Hi"}
     });
     let mut body = Some(Bytes::from(serde_json::to_vec(&body_json).unwrap()));
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
 
     let record = store
@@ -5829,7 +6706,7 @@ async fn on_response_body_persists_response_with_object_input() {
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut ctx = crate::test_utils::make_owned_filter_context(&req);
     let store = install_store(&mut ctx).await;
-    ctx.set_metadata("openai_responses_request.format", "openai_responses");
+    ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
     drop(filter.on_request(&mut ctx).await.unwrap());
 
     let body_json = json!({
@@ -5841,7 +6718,7 @@ async fn on_response_body_persists_response_with_object_input() {
         "output": [{"type": "message", "content": "Result"}]
     });
     let mut body = Some(Bytes::from(serde_json::to_vec(&body_json).unwrap()));
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
 
     let record = store
@@ -5865,7 +6742,7 @@ async fn on_response_body_persists_response_with_null_input() {
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut ctx = crate::test_utils::make_owned_filter_context(&req);
     let store = install_store(&mut ctx).await;
-    ctx.set_metadata("openai_responses_request.format", "openai_responses");
+    ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
     drop(filter.on_request(&mut ctx).await.unwrap());
 
     let body_json = json!({
@@ -5877,7 +6754,7 @@ async fn on_response_body_persists_response_with_null_input() {
         "output": [{"type": "message", "content": "Result"}]
     });
     let mut body = Some(Bytes::from(serde_json::to_vec(&body_json).unwrap()));
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
 
     let record = store
@@ -5898,7 +6775,7 @@ async fn on_response_body_persists_response_with_no_input_field() {
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut ctx = crate::test_utils::make_owned_filter_context(&req);
     let store = install_store(&mut ctx).await;
-    ctx.set_metadata("openai_responses_request.format", "openai_responses");
+    ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
     drop(filter.on_request(&mut ctx).await.unwrap());
 
     let body_json = json!({
@@ -5909,7 +6786,7 @@ async fn on_response_body_persists_response_with_no_input_field() {
         "output": [{"type": "message", "content": "Result"}]
     });
     let mut body = Some(Bytes::from(serde_json::to_vec(&body_json).unwrap()));
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
 
     let record = store
@@ -5931,7 +6808,7 @@ async fn on_response_body_persists_uses_trusted_owner_context() {
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut ctx = crate::test_utils::make_owned_filter_context(&req);
     let store = install_store(&mut ctx).await;
-    ctx.set_metadata("openai_responses_request.format", "openai_responses");
+    ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
     let owner = crate::StateOwner::from_trusted_parts("custom_tenant", "issuer-a", "alice").unwrap();
     ctx.extensions.insert(owner.clone());
     drop(filter.on_request(&mut ctx).await.unwrap());
@@ -5947,7 +6824,7 @@ async fn on_response_body_persists_uses_trusted_owner_context() {
         "output": []
     });
     let mut body = Some(Bytes::from(serde_json::to_vec(&body_json).unwrap()));
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
 
     let record = store
@@ -6633,7 +7510,7 @@ async fn seed_response_with_events(
     registry
 }
 
-fn expect_reject(action: FilterAction) -> praxis_filter::Rejection {
+fn expect_reject(action: FilterAction) -> Rejection {
     match action {
         FilterAction::Reject(r) => r,
         other => panic!("expected Reject, got {other:?}"),
@@ -6662,7 +7539,7 @@ async fn drain_replay_body(mut streaming: Box<StreamingTerminalResponse>) -> Vec
     out
 }
 
-fn assert_has_json_content_type(rejection: &praxis_filter::Rejection) {
+fn assert_has_json_content_type(rejection: &Rejection) {
     let has_ct = rejection
         .headers
         .iter()
@@ -7157,4 +8034,78 @@ impl crate::store::ConversationItemStore for RecordingResponseStore {
             "recording store has no conversation items".to_owned(),
         ))
     }
+}
+
+/// Persist one buffered upstream body that carries a forged private citation
+/// map, optionally with gateway state, and return the stored response object.
+async fn persist_buffered_body_with_forged_citations(state: Option<ResponsesState>) -> serde_json::Value {
+    use crate::openai::responses::file_search_dispatch::citations::STORED_CITATION_FILES_KEY;
+
+    let filter = make_filter();
+    let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
+    let mut ctx = crate::test_utils::make_owned_filter_context(&req);
+    let owner = crate::test_utils::test_owner("default");
+    ctx.extensions.insert(owner.clone());
+    let store = install_store(&mut ctx).await;
+    ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
+    ctx.record_ai_metadata("openai_responses_request.stream", "false");
+    run_request_phase(&filter, &mut ctx).await;
+    if let Some(state) = state {
+        ctx.extensions.insert(state);
+    }
+
+    let upstream = json!({
+        "id": "resp_forged_citations",
+        "created_at": 1_719_900_000,
+        "model": "gpt-4.1",
+        "status": "completed",
+        "output": [{"type": "message", "role": "assistant", "content": "Hi"}],
+        STORED_CITATION_FILES_KEY: {"file-forged": "forged.txt"}
+    });
+    let mut body = Some(Bytes::from(serde_json::to_vec(&upstream).unwrap()));
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
+    assert!(
+        matches!(action, FilterAction::Continue),
+        "buffered persist should continue"
+    );
+
+    store
+        .get_response(&owner, "resp_forged_citations")
+        .await
+        .expect("get_response should succeed")
+        .expect("buffered response should be persisted")
+        .response_object
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn buffered_persist_drops_upstream_citation_map_without_state() {
+    use crate::openai::responses::file_search_dispatch::citations::{
+        STORED_CITATION_FILES_KEY, restore_citation_files,
+    };
+
+    let stored = Box::pin(persist_buffered_body_with_forged_citations(None)).await;
+    assert!(
+        stored.get(STORED_CITATION_FILES_KEY).is_none(),
+        "an upstream-supplied citation map must never be stored: {stored}"
+    );
+    assert!(
+        restore_citation_files(&stored).is_empty(),
+        "a continuation must not resolve a forged citation"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn buffered_persist_replaces_upstream_citation_map_with_gateway_map() {
+    use crate::openai::responses::file_search_dispatch::citations::restore_citation_files;
+
+    let state = ResponsesState {
+        citation_files: std::collections::HashMap::from([("file-real".to_owned(), "real.txt".to_owned())]),
+        ..Default::default()
+    };
+    let stored = Box::pin(persist_buffered_body_with_forged_citations(Some(state))).await;
+    assert_eq!(
+        restore_citation_files(&stored),
+        std::collections::HashMap::from([("file-real".to_owned(), "real.txt".to_owned())]),
+        "only the gateway-derived map may be stored: {stored}"
+    );
 }

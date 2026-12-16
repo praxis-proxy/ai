@@ -28,6 +28,11 @@
 //! body. Sub-resource paths such as `/v1/responses/{id}/cancel` and
 //! every other endpoint are left untouched.
 //!
+//! A body that repeats its top-level `model` is refused with HTTP 400
+//! under every `on_invalid` setting, before any fact is promoted: the
+//! alias would be resolved from one occurrence while a backend could
+//! read another.
+//!
 //! The filter name keeps its `openai_responses_` prefix for config
 //! compatibility even though it now covers Chat Completions too.
 
@@ -52,16 +57,22 @@ use std::{borrow::Cow, collections::HashMap};
 use async_trait::async_trait;
 use bytes::Bytes;
 use praxis_filter::{
-    BodyAccess, BodyMode, FilterAction, FilterError, HttpFilter, HttpFilterContext, body::MAX_JSON_BODY_BYTES,
-    parse_filter_config,
+    BodyAccess, BodyMode, FilterAction, FilterError, HttpFilter, HttpFilterContext, parse_filter_config,
 };
 use tracing::{debug, trace, warn};
 
 use self::config::{ModelRewriteConfig, OnInvalidBehavior, validate_config};
+#[cfg(feature = "openai-responses")]
+use super::agentic_loop::{
+    AgenticBudgetPolicy,
+    budget::{SimpleBudget, input_charge},
+};
 use super::error::responses_error_rejection;
 use crate::{
+    RecordAiMetadata as _,
     classifier::{is_chat_completions_create, is_responses_create},
-    json_body::replace_json_body,
+    json_body::{MAX_JSON_BODY_BYTES, replace_json_body},
+    model_field::{self, DUPLICATE_MODEL_MESSAGE, ParseError},
     promotion::is_promotable_value,
 };
 
@@ -70,6 +81,11 @@ use crate::{
 // -----------------------------------------------------------------------------
 
 /// Rewrites the `model` field in Responses and Chat Completions request bodies.
+///
+/// With `openai_agentic_loop`, place this filter before
+/// `openai_responses_validate`. The rewrite reserves its parsed input and
+/// configured model expansion against the request's retained-payload limit
+/// before either allocation.
 ///
 /// # YAML
 ///
@@ -130,6 +146,10 @@ impl ModelRewriteFilter {
     }
 
     /// Parse, rewrite, and re-serialize the request body.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the rewrite preflights the raw and replacement owners before both allocations"
+    )]
     fn rewrite_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
@@ -139,16 +159,45 @@ impl ModelRewriteFilter {
             return Ok(FilterAction::Continue);
         };
 
-        let mut value: serde_json::Value = match serde_json::from_slice(raw) {
-            Ok(v) => v,
-            Err(_) => return Ok(invalid_body_action(self.on_invalid)),
+        #[cfg(feature = "openai-responses")]
+        let budgeted_raw_charge = if ctx.extensions.get::<AgenticBudgetPolicy>().is_some()
+            && is_responses_create(&ctx.request.method, ctx.request.uri.path())
+        {
+            let Some(charge) = input_charge(raw) else {
+                return Ok(model_rewrite_budget_rejection());
+            };
+            if !reserve_model_rewrite_charge(ctx, charge) {
+                return Ok(model_rewrite_budget_rejection());
+            }
+            Some(charge)
+        } else {
+            None
         };
 
-        let Some(obj) = value.as_object_mut() else {
-            return Ok(invalid_body_action(self.on_invalid));
+        // A repeated top-level model is refused under every `on_invalid`: the
+        // rewrite would pick one occurrence while a backend may read the other.
+        let mut obj = match model_field::parse_object(raw) {
+            Ok(obj) => obj,
+            Err(ParseError::DuplicateModel) => return Ok(duplicate_model_action()),
+            Err(ParseError::Json(_) | ParseError::NotObject) => return Ok(invalid_body_action(self.on_invalid)),
         };
 
-        let result = apply_rewrite(obj, &self.model_aliases, self.default_model.as_deref());
+        #[cfg(feature = "openai-responses")]
+        if let Some(raw_charge) = budgeted_raw_charge {
+            let target_len = match obj.get("model") {
+                Some(serde_json::Value::String(model)) => resolve_alias(&self.model_aliases, model).map(str::len),
+                Some(serde_json::Value::Null) | None => self.default_model.as_ref().map(String::len),
+                Some(_) => None,
+            };
+            if let Some(target_len) = target_len {
+                let extra = target_len.checked_mul(16).and_then(|bytes| bytes.checked_add(4_096));
+                if !extra.is_some_and(|extra| reserve_model_rewrite_target(ctx, raw_charge, extra)) {
+                    return Ok(model_rewrite_budget_rejection());
+                }
+            }
+        }
+
+        let result = apply_rewrite(&mut obj, &self.model_aliases, self.default_model.as_deref());
         promote_facts(ctx, &result, &self.headers);
 
         if !result.mutated {
@@ -166,8 +215,58 @@ impl ModelRewriteFilter {
         #[cfg(feature = "openai-responses")]
         super::request::invalidate_cached_request_parse(ctx);
 
-        serialize_and_update(body, &value, &result, self.name())
+        serialize_and_update(body, &serde_json::Value::Object(obj), &result, self.name())
     }
+}
+
+/// Bound the parsed rewrite input before its first JSON allocation. A loop
+/// continuation can have prior output live, so it reserves against that state.
+#[cfg(feature = "openai-responses")]
+fn reserve_model_rewrite_charge(ctx: &mut HttpFilterContext<'_>, charge: usize) -> bool {
+    let Some(policy) = ctx.extensions.get::<AgenticBudgetPolicy>() else {
+        return true;
+    };
+    let limit = policy.max_retained_bytes();
+    if let Some(budget) = ctx
+        .extensions
+        .get_mut::<super::state::ResponsesState>()
+        .and_then(|state| state.simple_budget.as_mut())
+    {
+        budget.reserve_additional_input(charge)
+    } else {
+        SimpleBudget::new_with_store(limit, charge, false).is_some()
+    }
+}
+
+/// Reserve the model's new string, metadata copies, and outbound JSON before
+/// inserting a configured alias or default into the parsed request tree.
+#[cfg(feature = "openai-responses")]
+fn reserve_model_rewrite_target(ctx: &mut HttpFilterContext<'_>, raw_charge: usize, extra: usize) -> bool {
+    let Some(policy) = ctx.extensions.get::<AgenticBudgetPolicy>() else {
+        return true;
+    };
+    let limit = policy.max_retained_bytes();
+    if let Some(budget) = ctx
+        .extensions
+        .get_mut::<super::state::ResponsesState>()
+        .and_then(|state| state.simple_budget.as_mut())
+    {
+        budget.reserve_additional_input(extra)
+    } else {
+        raw_charge
+            .checked_add(extra)
+            .is_some_and(|charge| SimpleBudget::new_with_store(limit, charge, false).is_some())
+    }
+}
+
+/// Return the request-side retained-payload overflow response.
+#[cfg(feature = "openai-responses")]
+fn model_rewrite_budget_rejection() -> FilterAction {
+    FilterAction::Reject(responses_error_rejection(
+        413,
+        "invalid_request_error",
+        "Model rewriting exceeds a processing limit set by the platform administrator.",
+    ))
 }
 
 #[async_trait]
@@ -177,7 +276,7 @@ impl HttpFilter for ModelRewriteFilter {
     }
 
     fn request_body_access(&self) -> BodyAccess {
-        BodyAccess::ReadWrite
+        BodyAccess::ReadWrite(praxis_filter::BodyRequirement::Optional)
     }
 
     fn request_body_mode(&self) -> BodyMode {
@@ -413,19 +512,19 @@ fn write_metadata(ctx: &mut HttpFilterContext<'_>, result: &RewriteResult) {
     if let Some(orig) = &result.original_model
         && is_promotable_value(orig)
     {
-        ctx.set_metadata("openai_responses_model_rewrite.original_model", orig.clone());
+        ctx.record_ai_metadata("openai_responses_model_rewrite.original_model", orig.clone());
     }
     if !result.effective_model.is_empty() && is_promotable_value(&result.effective_model) {
-        ctx.set_metadata(
+        ctx.record_ai_metadata(
             "openai_responses_model_rewrite.effective_model",
             result.effective_model.clone(),
         );
     }
     if result.rewritten {
-        ctx.set_metadata("openai_responses_model_rewrite.rewritten", "true");
+        ctx.record_ai_metadata("openai_responses_model_rewrite.rewritten", "true");
     }
     if result.default_injected {
-        ctx.set_metadata("openai_responses_model_rewrite.default_injected", "true");
+        ctx.record_ai_metadata("openai_responses_model_rewrite.default_injected", "true");
     }
 }
 
@@ -472,10 +571,14 @@ fn set_filter_results_from_result(ctx: &mut HttpFilterContext<'_>, result: &Rewr
 /// body pre-read so branches on this filter work correctly.
 fn repopulate_filter_results(ctx: &mut HttpFilterContext<'_>) {
     let effective = ctx
-        .get_metadata("openai_responses_model_rewrite.effective_model")
+        .filter_metadata
+        .get("openai_responses_model_rewrite.effective_model")
         .map(str::to_owned);
-    let rewritten = ctx.get_metadata("openai_responses_model_rewrite.rewritten") == Some("true");
-    let default_injected = ctx.get_metadata("openai_responses_model_rewrite.default_injected") == Some("true");
+    let rewritten = ctx.filter_metadata.get("openai_responses_model_rewrite.rewritten") == Some("true");
+    let default_injected = ctx
+        .filter_metadata
+        .get("openai_responses_model_rewrite.default_injected")
+        == Some("true");
 
     if effective.is_none() && !rewritten && !default_injected {
         return;
@@ -506,6 +609,16 @@ fn set_filter_result(
     if let Err(err) = results.set(key, value) {
         warn!(error = %err, key, "failed to set model rewrite filter result");
     }
+}
+
+/// Refuse a body whose top-level `model` occurs more than once.
+fn duplicate_model_action() -> FilterAction {
+    debug!("refusing model rewrite for a repeated top-level model");
+    FilterAction::Reject(responses_error_rejection(
+        400,
+        "invalid_request_error",
+        DUPLICATE_MODEL_MESSAGE,
+    ))
 }
 
 /// Map [`OnInvalidBehavior`] to the appropriate [`FilterAction`].

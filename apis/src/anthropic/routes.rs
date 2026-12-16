@@ -43,9 +43,10 @@
 //! Distinguishing beta behavior is left to Anthropic request processing and the
 //! backend, which can read the header.
 //!
-//! That document is a pinned reference, not a wired conformance gate — there is
-//! no `oasdiff` or capability projection for Anthropic, so this registry makes
-//! no machine-checked specification-conformance claim.
+//! `cargo xtask check-anthropic-messages-registry` compares this registry's
+//! methods, paths, and operation IDs against the pinned document at CI time.
+//! There is no `oasdiff` structural comparison or capability projection for
+//! Anthropic.
 //!
 //! # Handling modes
 //!
@@ -284,6 +285,17 @@ pub(crate) fn match_route<'a>(method: &str, path: &'a str) -> Option<MatchedAnth
         spec: matched.spec,
         params: matched.params,
     })
+}
+
+/// Whether a matched operation head is the Messages create call.
+///
+/// Consumers that act on inference-bearing Anthropic traffic use this registry
+/// predicate instead of duplicating the protocol and operation ID strings.
+pub(crate) fn is_create_message(protocol: ApplicationProtocol, operation_id: &str) -> bool {
+    protocol == APPLICATION_PROTOCOL
+        && OPERATION_SPECS.iter().any(|spec| {
+            spec.operation == AnthropicMessagesOperation::CreateMessage && spec.operation_id() == operation_id
+        })
 }
 
 #[cfg(test)]

@@ -61,9 +61,6 @@
                 "mode": "explicit"
               },
               "text": {
-                "format": {
-                  "type": "text"
-                },
                 "verbosity": "high"
               }
             }
@@ -79,6 +76,7 @@
           "body": {
             "kind": "json",
             "value": {
+              "access_programs": null,
               "background": false,
               "completed_at": 0,
               "created_at": 0,
@@ -225,8 +223,7 @@
               "object": "chat.completion",
               "usage": {
                 "completion_tokens": 1,
-                "prompt_tokens": 12,
-                "total_tokens": 13
+                "prompt_tokens": 12
               }
             }
           }
@@ -265,6 +262,7 @@
           "body": {
             "kind": "json",
             "value": {
+              "access_programs": null,
               "background": false,
               "completed_at": 0,
               "created_at": 0,
@@ -396,8 +394,7 @@
               "object": "chat.completion",
               "usage": {
                 "completion_tokens": 1,
-                "prompt_tokens": 28,
-                "total_tokens": 29
+                "prompt_tokens": 28
               }
             }
           }

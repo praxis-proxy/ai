@@ -360,7 +360,76 @@ fn non_object_reasoning_block_is_rejected_before_forwarding() {
 }
 
 #[test]
-fn reasoning_summary_request_is_rejected_before_forwarding() {
+fn reasoning_summary_auto_is_best_effort_and_forwarded_without_the_summary() {
+    let chat_response = serde_json::json!({
+        "id": "chatcmpl_auto",
+        "object": "chat.completion",
+        "model": "deepseek-r1",
+        "choices": [{
+            "index": 0,
+            "message": {
+                "role": "assistant",
+                "content": "4",
+                "reasoning": "2 plus 2 is 4.",
+                "reasoning_content": null
+            },
+            "finish_reason": "stop"
+        }],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 8, "total_tokens": 18}
+    });
+    let backend = StatefulCapturingBackend::new(vec![(200, chat_response.to_string())]).start_with_shutdown();
+    let proxy_port = free_port();
+    let (config, _db) = load_test_config(
+        "reasoning_summary_auto_best_effort",
+        proxy_port,
+        &HashMap::from([("127.0.0.1:3001", backend.port())]),
+    );
+    let proxy = start_proxy(&config);
+    let request = serde_json::json!({
+        "model": "deepseek-r1",
+        "input": "What is 2+2?",
+        "reasoning": {"summary": "auto"},
+        "stream": false,
+        "store": false
+    });
+
+    let raw = http_send(proxy.addr(), &json_post("/v1/responses", &request.to_string()));
+    assert_eq!(
+        parse_status(&raw),
+        200,
+        "\"auto\" is a best-effort request and must not be rejected: {raw}"
+    );
+
+    let response: serde_json::Value = serde_json::from_str(&parse_body(&raw)).expect("client response should be JSON");
+    assert_eq!(
+        response["reasoning"]["summary"], "auto",
+        "the response must echo the requested summary"
+    );
+    assert_eq!(
+        response["output"][0]["type"], "reasoning",
+        "the promoted reasoning item must lead the output"
+    );
+    assert_eq!(
+        response["output"][0]["summary"],
+        serde_json::json!([]),
+        "raw reasoning must never be exposed as a summary"
+    );
+
+    let forwarded: Vec<_> = backend.requests().into_iter().filter(|r| r.method == "POST").collect();
+    assert_eq!(
+        forwarded.len(),
+        1,
+        "the best-effort request must reach the backend exactly once"
+    );
+    assert!(
+        !forwarded[0].body.contains("\"summary\""),
+        "a dialect without safe-summary support must drop the summary field: {}",
+        forwarded[0].body
+    );
+}
+
+#[test]
+fn reasoning_summary_explicit_request_is_rejected_before_forwarding() {
     let backend = StatefulCapturingBackend::new(vec![(
         200,
         serde_json::json!({
@@ -375,7 +444,7 @@ fn reasoning_summary_request_is_rejected_before_forwarding() {
     .start_with_shutdown();
     let proxy_port = free_port();
     let (config, _db) = load_test_config(
-        "reasoning_summary_rejected",
+        "reasoning_summary_explicit_rejected",
         proxy_port,
         &HashMap::from([("127.0.0.1:3001", backend.port())]),
     );
@@ -383,7 +452,7 @@ fn reasoning_summary_request_is_rejected_before_forwarding() {
     let request = serde_json::json!({
         "model": "deepseek-r1",
         "input": "What is 2+2?",
-        "reasoning": {"summary": "auto"},
+        "reasoning": {"summary": "concise"},
         "stream": false,
         "store": false
     });
@@ -395,7 +464,7 @@ fn reasoning_summary_request_is_rejected_before_forwarding() {
     assert_eq!(response["error"]["code"], "invalid_request_error");
     assert!(
         backend.requests().is_empty(),
-        "a summary request must not reach a dialect without a safe-summary contract"
+        "an explicit summary request must not reach a dialect without a safe-summary contract"
     );
 }
 
@@ -480,12 +549,8 @@ fn streamed_late_reasoning_followed_by_tool_call_replays_with_the_assistant_answ
     assert_late_reasoning_continuation(true);
 }
 
-fn assert_late_reasoning_continuation(with_tool_call: bool) {
-    // vLLM can stream the assistant answer *before* any reasoning delta. The
-    // message then claims output_index 0 and reasoning claims 1; the client-facing
-    // terminal must preserve those announced positions ([message, reasoning]).
-    // On a stored continuation the reasoning must still reattach to the assistant
-    // turn it justifies rather than detaching into a standalone reasoning message.
+/// Build a stream whose assistant answer arrives before its reasoning.
+fn late_reasoning_stream(with_tool_call: bool) -> String {
     let mut sse = String::new();
     let mut deltas = vec![
         serde_json::json!({"content": "Done."}),
@@ -508,8 +573,18 @@ fn assert_late_reasoning_continuation(with_tool_call: bool) {
         ));
     }
     sse.push_str("data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n");
+    sse
+}
+
+/// Verify late reasoning retains its announced position and reattaches on replay.
+fn assert_late_reasoning_continuation(with_tool_call: bool) {
+    // vLLM can stream the assistant answer *before* any reasoning delta. The
+    // message then claims output_index 0 and reasoning claims 1; the client-facing
+    // terminal must preserve those announced positions ([message, reasoning]).
+    // On a stored continuation the reasoning must still reattach to the assistant
+    // turn it justifies rather than detaching into a standalone reasoning message.
     let backend = StatefulCapturingBackend::new(vec![
-        (200, sse),
+        (200, late_reasoning_stream(with_tool_call)),
         (
             200,
             serde_json::json!({"id":"chatcmpl_followup", "object":"chat.completion", "model":"deepseek-r1",
@@ -531,7 +606,7 @@ fn assert_late_reasoning_continuation(with_tool_call: bool) {
             r#"{"model":"deepseek-r1","input":"Pick a number.","stream":true,"store":true}"#,
         ),
     );
-    assert_eq!(parse_status(&raw), 200);
+    assert_eq!(parse_status(&raw), 200, "late-reasoning stream should succeed");
     let body = parse_body(&raw);
     let events: Vec<serde_json::Value> = body
         .lines()
@@ -539,16 +614,50 @@ fn assert_late_reasoning_continuation(with_tool_call: bool) {
         .map(|data| serde_json::from_str(data).expect("translated event should be JSON"))
         .collect();
     let terminal = &events.last().expect("stream has a terminal")["response"];
-    assert_eq!(terminal["status"], "completed");
+    assert_eq!(terminal["status"], "completed", "late-reasoning stream should complete");
     // The client terminal preserves the announced positions: the message streamed
     // first (index 0) and reasoning arrived later (index 1).
-    assert_eq!(terminal["output"][0]["type"], "message");
-    assert_eq!(terminal["output"][0]["content"][0]["text"], "Done.");
-    assert_eq!(terminal["output"][1]["type"], "reasoning");
-    assert_eq!(terminal["output"][1]["content"][0]["text"], "I picked 42.");
+    assert_eq!(
+        terminal["output"][0]["type"], "message",
+        "the first output must stay a message"
+    );
+    assert_eq!(
+        terminal["output"][0]["content"][0]["text"], "Done.",
+        "the answer must be preserved"
+    );
+    assert_eq!(
+        terminal["output"][1]["type"], "reasoning",
+        "late reasoning must retain index 1"
+    );
+    assert_eq!(
+        terminal["output"][1]["content"][0]["text"], "I picked 42.",
+        "reasoning must be preserved"
+    );
     if with_tool_call {
-        assert_eq!(terminal["output"][2]["type"], "function_call");
+        assert_eq!(
+            terminal["output"][2]["type"], "function_call",
+            "the tool call must follow reasoning"
+        );
     }
+    let continuation = late_reasoning_continuation(terminal, with_tool_call);
+    let raw = http_send(proxy.addr(), &json_post("/v1/responses", &continuation.to_string()));
+    assert_eq!(
+        parse_status(&raw),
+        200,
+        "stored late-reasoning continuation should succeed"
+    );
+    let captured = backend.requests();
+    assert_eq!(
+        captured.len(),
+        2,
+        "the initial request and continuation must each reach the backend"
+    );
+    let forwarded: serde_json::Value = serde_json::from_str(&captured[1].body).unwrap();
+    assert_late_reasoning_replay(&forwarded, with_tool_call);
+}
+
+/// Build a continuation that satisfies any tool call emitted by the prior turn.
+fn late_reasoning_continuation(terminal: &serde_json::Value, with_tool_call: bool) -> serde_json::Value {
     let input = if with_tool_call {
         serde_json::json!([
             {"type": "function_call_output", "call_id": "call_lookup", "output": "42"},
@@ -557,26 +666,36 @@ fn assert_late_reasoning_continuation(with_tool_call: bool) {
     } else {
         serde_json::json!("Which number?")
     };
-    let continuation = serde_json::json!({"model":"deepseek-r1","previous_response_id":terminal["id"],
-        "input": input,"stream":false,"store":false});
-    let raw = http_send(proxy.addr(), &json_post("/v1/responses", &continuation.to_string()));
-    assert_eq!(parse_status(&raw), 200);
-    let captured = backend.requests();
-    assert_eq!(captured.len(), 2);
-    let forwarded: serde_json::Value = serde_json::from_str(&captured[1].body).unwrap();
+    serde_json::json!({"model":"deepseek-r1","previous_response_id":terminal["id"],
+        "input": input,"stream":false,"store":false})
+}
+
+/// Check replay preserves one reasoning-bearing assistant answer and any tool turn.
+fn assert_late_reasoning_replay(forwarded: &serde_json::Value, with_tool_call: bool) {
     // The reasoning reattaches to its assistant turn; it is not replayed as a
     // detached standalone reasoning message.
     assert_eq!(
         forwarded["messages"][1],
-        serde_json::json!({"role":"assistant","content":"Done.","reasoning":"I picked 42."})
+        serde_json::json!({"role":"assistant","content":"Done.","reasoning":"I picked 42."}),
+        "late reasoning must reattach to the assistant answer"
     );
     if with_tool_call {
-        assert_eq!(forwarded["messages"][2]["tool_calls"][0]["id"], "call_lookup");
-        assert!(forwarded["messages"][2].get("reasoning").is_none());
-        assert_eq!(forwarded["messages"][3]["role"], "tool");
+        assert_eq!(
+            forwarded["messages"][2]["tool_calls"][0]["id"], "call_lookup",
+            "the tool call must be replayed"
+        );
+        assert!(
+            forwarded["messages"][2].get("reasoning").is_none(),
+            "reasoning must not be duplicated on the tool call"
+        );
+        assert_eq!(
+            forwarded["messages"][3]["role"], "tool",
+            "the tool result must follow the tool call"
+        );
     }
     assert_eq!(
         forwarded["messages"].as_array().unwrap().last().unwrap(),
-        &serde_json::json!({"role":"user","content":"Which number?"})
+        &serde_json::json!({"role":"user","content":"Which number?"}),
+        "the continuation must end with the new user message"
     );
 }

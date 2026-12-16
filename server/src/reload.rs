@@ -52,6 +52,7 @@ pub(crate) fn reload_pipelines(
     live: &ListenerPipelines,
     health_shutdown: &Arc<Mutex<CancellationToken>>,
     kv_stores: &praxis_core::kv::KvStoreRegistry,
+    inflight_registry: &praxis_ai_filters::InFlightRegistry,
     subrequest_client: &praxis_core::subrequest::SubRequestClient,
     store_reload: &crate::StoreReloadHandle,
     health_slot: &crate::SharedHealthRegistry,
@@ -67,7 +68,7 @@ pub(crate) fn reload_pipelines(
 
     let health_registry = build_health_registry(&new_config.clusters);
 
-    let new_ceiling = new_config.body_limits.max_response_bytes.unwrap_or(usize::MAX);
+    let new_ceiling = crate::subrequest::buffered_response_limit(new_config);
     let updated_client = praxis_core::subrequest::SubRequestClient::with_max_response_bytes(
         subrequest_client.connector().clone(),
         new_ceiling,
@@ -87,6 +88,7 @@ pub(crate) fn reload_pipelines(
             registry,
             &health_registry,
             kv_stores,
+            inflight_registry,
             &updated_client,
             &validation_registries,
         )?;
@@ -103,6 +105,7 @@ pub(crate) fn reload_pipelines(
         registry,
         &health_registry,
         kv_stores,
+        inflight_registry,
         &updated_client,
         prepared_stores
             .as_ref()
@@ -114,11 +117,19 @@ pub(crate) fn reload_pipelines(
         registry,
         &health_registry,
         kv_stores,
+        inflight_registry,
         &updated_client,
         &crate::StoreRegistries::default(),
     );
     #[cfg(not(feature = "store"))]
-    let build = crate::pipelines::resolve_pipelines(new_config, registry, &health_registry, kv_stores, &updated_client);
+    let build = crate::pipelines::resolve_pipelines(
+        new_config,
+        registry,
+        &health_registry,
+        kv_stores,
+        inflight_registry,
+        &updated_client,
+    );
     let new_pipelines = match build {
         Ok(p) => p,
         Err(e) => {
@@ -352,13 +363,14 @@ fn detect_tls_toggles(old: &Config, new: &Config) {
 }
 
 /// Detect changes to listener settings the HTTP handler captures once at
-/// startup: connection limits and downstream timeouts.
+/// startup: protocol negotiation, connection limits and downstream timeouts.
 fn detect_listener_setting_changes(old: &Config, new: &Config) {
     for new_l in &new.listeners {
         let Some(old_l) = old.listeners.iter().find(|l| l.name == new_l.name) else {
             continue;
         };
         for (field, changed) in [
+            ("http1_only", old_l.http1_only != new_l.http1_only),
             ("max_connections", old_l.max_connections != new_l.max_connections),
             (
                 "downstream_keepalive_timeout_ms",
@@ -507,6 +519,7 @@ mod tests {
             &live,
             &shutdown,
             &empty_kv_stores(),
+            &empty_inflight_registry(),
             &test_client(),
             &crate::StoreReloadHandle::default(),
             &crate::SharedHealthRegistry::default(),
@@ -515,6 +528,102 @@ mod tests {
         assert!(result.is_ok(), "valid reload should succeed");
         let new_ptr = Arc::as_ptr(&live.get("web").unwrap().load());
         assert_ne!(old_ptr, new_ptr, "pipeline pointer should change after reload");
+    }
+
+    #[test]
+    fn reload_updates_buffer_bounds_without_changing_inflight_pipeline() {
+        let (live, mut old_config, mut registry, shutdown) = setup_live_pipelines();
+        let client = test_client();
+        praxis_ai_filters::register_ai_filters(&mut registry, Some(&client));
+        let original = live.get("web").unwrap().load_full();
+        for (request_cap, cap) in [(2048, 1024), (1024, 1024), (2048, 4096)] {
+            let mut config = old_config.clone();
+            config.body_limits.max_buffer_bytes = cap.try_into().unwrap();
+            config.body_limits.max_request_bytes = Some(request_cap);
+            config.body_limits.max_response_bytes = None;
+            config.insecure_options.allow_unbounded_body = true;
+            config.filter_chains[0].filters =
+                serde_yaml::from_str("- filter: model_to_header\n- filter: static_response\n  status: 200").unwrap();
+            let result = reload_pipelines(
+                &config,
+                &old_config,
+                &registry,
+                &live,
+                &shutdown,
+                &empty_kv_stores(),
+                &empty_inflight_registry(),
+                &client,
+                &crate::StoreReloadHandle::default(),
+                &crate::SharedHealthRegistry::default(),
+            );
+            if request_cap > cap {
+                let error = result.expect_err("reload must reject incompatible buffered limits");
+                assert!(
+                    error.to_string().contains("exceeds body_limits.max_buffer_bytes"),
+                    "{error}"
+                );
+                assert!(Arc::ptr_eq(&live.get("web").unwrap().load_full(), &original));
+                continue;
+            }
+            result.unwrap();
+            let current = live.get("web").unwrap().load();
+            assert_eq!(current.buffer_cap(), cap, "reload must apply the new buffer cap");
+            assert_eq!(
+                current.body_capabilities().request_body_mode,
+                praxis_filter::BodyMode::StreamBuffer {
+                    max_bytes: Some(request_cap)
+                },
+                "reload must retain the independent request limit"
+            );
+            assert_eq!(current.subrequest_client().unwrap().max_response_bytes(), cap);
+            assert_eq!(
+                original.buffer_cap(),
+                67_108_864,
+                "inflight snapshot must retain its cap"
+            );
+            assert_eq!(original.subrequest_client().unwrap().max_response_bytes(), 67_108_864);
+            old_config = config;
+        }
+    }
+
+    #[test]
+    fn reload_updates_max_buffer_bytes_and_subrequest_ceiling() {
+        let (live, mut old_config, registry, shutdown) = setup_live_pipelines();
+        for (buffer_cap, response_cap, expected) in [
+            (4096, Some(8192), 4096),
+            (134_217_728, None, 134_217_728),
+            (8192, Some(4096), 4096),
+        ] {
+            let mut new_config = valid_config();
+            new_config.body_limits.max_buffer_bytes = buffer_cap.try_into().unwrap();
+            new_config.body_limits.max_response_bytes = response_cap;
+            new_config.insecure_options.allow_unbounded_body = response_cap.is_none();
+            reload_pipelines(
+                &new_config,
+                &old_config,
+                &registry,
+                &live,
+                &shutdown,
+                &empty_kv_stores(),
+                &empty_inflight_registry(),
+                &test_client(),
+                &crate::StoreReloadHandle::default(),
+                &crate::SharedHealthRegistry::default(),
+            )
+            .unwrap();
+            let pipeline = live.get("web").unwrap().load();
+            assert_eq!(
+                pipeline.buffer_cap(),
+                buffer_cap,
+                "reload must update the buffering cap"
+            );
+            assert_eq!(
+                pipeline.subrequest_client().unwrap().max_response_bytes(),
+                expected,
+                "reloaded callouts must respect both response and buffering caps"
+            );
+            old_config = new_config;
+        }
     }
 
     #[test]
@@ -543,6 +652,7 @@ filter_chains:
             &live,
             &shutdown,
             &empty_kv_stores(),
+            &empty_inflight_registry(),
             &test_client(),
             &crate::StoreReloadHandle::default(),
             &crate::SharedHealthRegistry::default(),
@@ -561,8 +671,16 @@ filter_chains:
         let registry = crate::build_full_registry(&client);
         let health_registry: HealthRegistry = Arc::new(HashMap::new());
         let kv_stores = empty_kv_stores();
-        let live = resolve_pipelines(&old_config, &registry, &health_registry, &kv_stores, &client)
-            .expect("initial pipelines");
+        let inflight_registry = empty_inflight_registry();
+        let live = resolve_pipelines(
+            &old_config,
+            &registry,
+            &health_registry,
+            &kv_stores,
+            &inflight_registry,
+            &client,
+        )
+        .expect("initial pipelines");
         let temp = tempfile::tempdir().expect("tempdir");
         let outside = temp.path().join("outside.db");
         let database_url = format!("sqlite://{}/allowed/../outside.db?mode=rwc", temp.path().display());
@@ -591,6 +709,7 @@ filter_chains:
             &live,
             &Arc::new(Mutex::new(CancellationToken::new())),
             &kv_stores,
+            &inflight_registry,
             &client,
             &crate::StoreReloadHandle::default(),
             &crate::SharedHealthRegistry::default(),
@@ -619,6 +738,7 @@ filter_chains:
             &live,
             &shutdown,
             &empty_kv_stores(),
+            &empty_inflight_registry(),
             &test_client(),
             &crate::StoreReloadHandle::default(),
             &crate::SharedHealthRegistry::default(),
@@ -644,6 +764,7 @@ filter_chains:
             &live,
             &shutdown,
             &empty_kv_stores(),
+            &empty_inflight_registry(),
             &test_client(),
             &crate::StoreReloadHandle::default(),
             &crate::SharedHealthRegistry::default(),
@@ -684,6 +805,7 @@ filter_chains:
             &live,
             &shutdown,
             &empty_kv_stores(),
+            &empty_inflight_registry(),
             &test_client(),
             &crate::StoreReloadHandle::default(),
             &crate::SharedHealthRegistry::default(),
@@ -723,6 +845,7 @@ filter_chains:
             &live,
             &shutdown,
             &empty_kv_stores(),
+            &empty_inflight_registry(),
             &test_client(),
             &crate::StoreReloadHandle::default(),
             &crate::SharedHealthRegistry::default(),
@@ -897,6 +1020,17 @@ filter_chains:
     }
 
     #[test]
+    fn changing_http1_only_warns_in_both_directions() {
+        let default = config_with_listener_line("");
+        let http1 = config_with_listener_line("    http1_only: true\n");
+        for (old, new) in [(&default, &http1), (&http1, &default)] {
+            let warnings = capture_warnings(|| detect_listener_setting_changes(old, new));
+            assert_eq!(warnings.len(), 1);
+            assert!(warnings[0].contains("requires restart"));
+        }
+    }
+
+    #[test]
     fn listener_keepalive_timeout_change_warns() {
         let old = config_with_listener_line("");
         let new = config_with_listener_line("    downstream_keepalive_timeout_ms: 5000\n");
@@ -1002,8 +1136,15 @@ filter_chains:
         let config = valid_config();
         let registry = FilterRegistry::with_builtins();
         let health_registry: HealthRegistry = Arc::new(HashMap::new());
-        let pipelines =
-            resolve_pipelines(&config, &registry, &health_registry, &empty_kv_stores(), &test_client()).unwrap();
+        let pipelines = resolve_pipelines(
+            &config,
+            &registry,
+            &health_registry,
+            &empty_kv_stores(),
+            &empty_inflight_registry(),
+            &test_client(),
+        )
+        .unwrap();
         let shutdown = Arc::new(Mutex::new(CancellationToken::new()));
         (pipelines, config, registry, shutdown)
     }
@@ -1011,6 +1152,11 @@ filter_chains:
     /// Empty KV store registry for tests without KV stores.
     fn empty_kv_stores() -> praxis_core::kv::KvStoreRegistry {
         praxis_core::kv::KvStoreRegistry::new()
+    }
+
+    /// Throwaway in-flight registry for tests that don't exercise it.
+    fn empty_inflight_registry() -> praxis_ai_filters::InFlightRegistry {
+        praxis_ai_filters::InFlightRegistry::new()
     }
 
     /// Minimal sub-request client for tests. The connector builds a rustls

@@ -12,9 +12,10 @@ use crate::callout_policy::OnFailure;
 
 fn base_config() -> CompactFilterConfig {
     CompactFilterConfig {
-        allow_private_inference_url: true,
+        outbound_chain: serde_yaml::from_str("{name: compact, filters: []}").unwrap(),
         allow_pre_security_callout: true,
-        inference_url: "http://localhost:11434/v1/chat/completions".to_owned(),
+        cluster: "inference".to_owned(),
+        path: "/v1/chat/completions".to_owned(),
         default_model: "gpt-4o-mini".to_owned(),
         tiktoken_encoding: "cl100k_base".to_owned(),
         summary_prefix: None,
@@ -27,7 +28,7 @@ fn base_config() -> CompactFilterConfig {
 #[test]
 fn build_config_applies_defaults() {
     let cfg = build_config(&base_config()).unwrap();
-    assert_eq!(cfg.inference_url, "http://localhost:11434/v1/chat/completions");
+    assert_eq!(cfg.path, "/v1/chat/completions");
     assert_eq!(cfg.default_model, "gpt-4o-mini");
     assert_eq!(cfg.tiktoken_encoding, "cl100k_base");
     assert_eq!(cfg.callout.timeout_ms, 30_000);
@@ -47,43 +48,26 @@ fn build_config_rejects_missing_pre_security_ack() {
 }
 
 #[test]
-fn from_config_missing_pre_security_ack() {
-    let yaml =
-        serde_yaml::from_str::<serde_yaml::Value>("inference_url: http://localhost/v1/chat/completions").unwrap();
-    let err = CompactFilter::from_config(&yaml)
-        .err()
-        .expect("should fail without allow_pre_security_callout");
-    assert!(
-        err.to_string().contains("allow_pre_security_callout"),
-        "should mention allow_pre_security_callout: {err}"
-    );
-}
-
-#[test]
-fn from_config_accepts_pre_security_ack() {
-    let yaml = serde_yaml::from_str::<serde_yaml::Value>(
-        "allow_pre_security_callout: true\ninference_url: http://localhost/v1/chat/completions\nallow_private_inference_url: true",
-    )
-    .unwrap();
-    assert!(
-        CompactFilter::from_config(&yaml).is_ok(),
-        "explicit allow_pre_security_callout should construct"
-    );
-}
-
-#[test]
-fn build_config_rejects_empty_inference_url() {
-    let mut cfg = base_config();
-    cfg.inference_url = String::new();
-    assert!(build_config(&cfg).is_err());
-}
-
-#[test]
-fn private_inference_target_requires_explicit_opt_in() {
-    let mut cfg = base_config();
-    cfg.allow_private_inference_url = false;
-    let error = build_config(&cfg).expect_err("loopback inference target must require opt-in");
-    assert!(error.to_string().contains("localhost"), "unexpected error: {error}");
+fn rejects_invalid_cluster_config() {
+    for (fields, expected) in [
+        ("cluster: undeclared", "undeclared"),
+        ("cluster: ''", "cluster"),
+        ("path: /summary", "cluster"),
+        ("cluster: inference\ninference_url: http://localhost", "inference_url"),
+        (
+            "cluster: inference\nallow_private_inference_url: true",
+            "allow_private_inference_url",
+        ),
+        ("cluster: inference\npath: relative", "inference"),
+        ("cluster: inference\npath: /summary?x", "inference"),
+        ("cluster: inference\npath: /summary#x", "inference"),
+    ] {
+        let err = build_test_filter(fields).err().expect("invalid config");
+        assert!(
+            err.to_string().contains("openai_responses_compact") && err.to_string().contains(expected),
+            "{err}"
+        );
+    }
 }
 
 #[test]
@@ -815,16 +799,59 @@ fn conversation_text_skips_empty_compaction_summary() {
 // =============================================================================
 
 fn make_filter(on_failure: &str) -> CompactFilter {
-    let yaml = serde_yaml::from_str::<serde_yaml::Value>(&format!(
-        "allow_pre_security_callout: true\ninference_url: http://localhost/v1/chat/completions\nallow_private_inference_url: true\non_failure: {on_failure}"
+    build_test_filter(&format!("cluster: inference\non_failure: {on_failure}")).unwrap()
+}
+
+fn build_test_filter(fields: &str) -> Result<CompactFilter, FilterError> {
+    use std::sync::{Arc, Mutex};
+    let slot = Arc::new(Mutex::new(None));
+    let captured = Arc::clone(&slot);
+    let mut registry = praxis_filter::FilterRegistry::with_builtins();
+    registry.register_chain_binding(
+        "openai_responses_compact",
+        Arc::new(move |config: &serde_yaml::Value, binding: &ChainBindingContext<'_>| {
+            *captured.lock().unwrap() = Some(CompactFilter::build(config, binding, subrequest::isolated_client(1))?);
+            // The test takes the concrete filter out of the slot after binding.
+            Ok(Box::new(crate::openai::responses::RehydrateFilter))
+        }),
+    )?;
+    let fields = fields.replace('\n', "\n  ");
+    let mut entries: Vec<praxis_filter::FilterEntry> = serde_yaml::from_str(&format!(
+        "- filter: openai_responses_compact\n  allow_pre_security_callout: true\n  {fields}"
     ))
     .unwrap();
-    let cfg: CompactFilterConfig = serde_yaml::from_value(yaml).unwrap();
-    let validated = build_config(&cfg).unwrap();
-    CompactFilter {
-        client: subrequest::isolated_client(1),
-        config: validated,
+    let clusters: Vec<praxis_core::config::Cluster> =
+        serde_yaml::from_str("- name: inference\n  endpoints: [127.0.0.1:3001]").unwrap();
+    FilterPipeline::build_with_chains(
+        &mut entries,
+        &registry,
+        &std::collections::HashMap::new(),
+        &praxis_core::config::InsecureOptions::default(),
+        &clusters,
+    )?;
+    Ok(slot.lock().unwrap().take().unwrap())
+}
+
+#[tokio::test]
+async fn budgeted_compaction_filter_rejects_oversized_body_before_store_or_callout() {
+    let filter = make_filter("closed");
+    let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses/compact");
+    let mut ctx = crate::test_utils::make_filter_context(&req);
+    ctx.extensions
+        .insert(AgenticBudgetPolicy::from_config(&serde_yaml::from_str("max_retained_bytes: 4096").unwrap()).unwrap());
+    let mut body = Some(Bytes::from(json!({"model":"test","input":"x".repeat(200)}).to_string()));
+    let original = body.clone();
+
+    let action = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap();
+    match action {
+        FilterAction::Reject(rejection) => {
+            assert_eq!(rejection.status, 413, "budgeted compaction must reject before callout");
+            let text = String::from_utf8_lossy(rejection.body.as_deref().unwrap_or_default());
+            assert!(text.contains("limit set by the platform administrator"), "{text}");
+        },
+        _ => panic!("budgeted compaction must reject before callout"),
     }
+    assert_eq!(body, original, "rejection must leave the request body unchanged");
 }
 
 #[test]
@@ -872,7 +899,9 @@ fn non_2xx_response_open_mode_skips_compaction() {
     let filter = make_filter("open");
     let resp = subrequest::SubResponse {
         status: 503,
+        version: http::Version::HTTP_11,
         headers: http::HeaderMap::new(),
+        trailers: None,
         body: Bytes::from_static(b"service unavailable"),
     };
     let result = filter.handle_subrequest_result(Ok(resp));
@@ -885,7 +914,9 @@ fn non_2xx_response_closed_mode_rejects_request() {
     let filter = make_filter("closed");
     let resp = subrequest::SubResponse {
         status: 429,
+        version: http::Version::HTTP_11,
         headers: http::HeaderMap::new(),
+        trailers: None,
         body: Bytes::from_static(b"rate limited"),
     };
     let result = filter.handle_subrequest_result(Ok(resp));
@@ -940,6 +971,322 @@ fn should_compact_skips_when_previous_usage_below_threshold() {
     state.previous_usage = Some(json!({"total_tokens": 500}));
     let result = should_compact(&state, "cl100k_base").unwrap();
     assert!(result.is_none(), "should skip when previous_usage is below threshold");
+}
+
+#[test]
+fn compaction_source_rejects_non_text_content_parts() {
+    for kind in ["input_image", "input_file", "input_audio"] {
+        let messages = [json!({
+            "type": "message",
+            "role": "user",
+            "content": [{"type": kind, "image_url": "https://example.test/asset"}]
+        })];
+        let Err(FilterAction::Reject(rejection)) = validate_compaction_source(messages.iter()) else {
+            panic!("{kind} must be rejected before compaction");
+        };
+        assert_eq!(rejection.status, 400, "{kind} rejection must return HTTP 400");
+        let body = String::from_utf8_lossy(rejection.body.as_deref().unwrap_or_default());
+        assert!(body.contains("non-text"), "unexpected rejection: {body}");
+        assert!(body.contains(kind), "unexpected rejection: {body}");
+    }
+}
+
+#[test]
+fn compaction_source_rejects_mixed_text_and_image_content() {
+    let messages = [json!({
+        "role": "user",
+        "content": [
+            {"type": "input_text", "text": "look"},
+            {"type": "input_image", "image_url": "https://example.test/image.png"}
+        ]
+    })];
+    assert!(
+        validate_compaction_source(messages.iter()).is_err(),
+        "mixed text and image content must be rejected"
+    );
+}
+
+#[test]
+fn compaction_source_accepts_text_only_messages_and_function_outputs() {
+    let messages = [
+        json!({
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "hello"}]
+        }),
+        json!({
+            "type": "function_call_output",
+            "call_id": "call_1",
+            "output": [
+                {"type": "output_text", "text": "pass", "annotations": [], "logprobs": []},
+                {"type": "text", "text": "word"}
+            ]
+        }),
+    ];
+    validate_compaction_source(messages.iter()).expect("text-only source must remain compactable");
+}
+
+#[test]
+fn compaction_source_keeps_safe_reasoning_summary_and_omits_raw_reasoning() {
+    let messages = [
+        json!({
+            "type": "reasoning",
+            "id": "rs_1",
+            "status": "completed",
+            "summary": [{"type": "summary_text", "text": "safe reasoning summary"}],
+            "content": [{"type": "reasoning_text", "text": "PRIVATE-RAW-REASONING"}]
+        }),
+        json!({"type": "message", "role": "assistant", "content": "visible answer"}),
+    ];
+
+    validate_compaction_source(messages.iter()).expect("standard reasoning items should be compactable");
+    let rendered = build_conversation_text(messages.iter());
+    assert!(
+        rendered.contains("safe reasoning summary"),
+        "safe summary should reach the compactor: {rendered}"
+    );
+    assert!(
+        rendered.contains("visible answer"),
+        "visible assistant text should reach the compactor: {rendered}"
+    );
+    assert!(
+        !rendered.contains("PRIVATE-RAW-REASONING"),
+        "raw chain-of-thought must not reach the compactor"
+    );
+}
+
+#[test]
+fn compaction_source_accepts_reasoning_item_with_empty_summary() {
+    let messages = [
+        json!({"type": "reasoning", "id": "rs_qwen", "status": "completed", "summary": []}),
+        json!({"type": "message", "role": "assistant", "content": "visible answer"}),
+    ];
+
+    validate_compaction_source(messages.iter()).expect("empty reasoning summaries should not block compaction");
+    let rendered = build_conversation_text(messages.iter());
+    assert!(
+        rendered.contains("visible answer"),
+        "visible answer should reach the compactor: {rendered}"
+    );
+    assert!(
+        !rendered.contains("reasoning"),
+        "empty reasoning item should contribute no prompt text: {rendered}"
+    );
+}
+
+#[test]
+fn compaction_source_accepts_reasoning_item_with_null_status() {
+    let messages = [json!({
+        "type": "reasoning",
+        "id": "rs_null_status",
+        "status": null,
+        "summary": []
+    })];
+
+    validate_compaction_source(messages.iter()).expect("null reasoning status is equivalent to an absent status");
+}
+
+#[test]
+fn compaction_source_rejects_encrypted_reasoning_state() {
+    let messages = [json!({
+        "type": "reasoning",
+        "id": "rs_opaque",
+        "summary": [],
+        "encrypted_content": "provider-opaque-state"
+    })];
+
+    let Err(FilterAction::Reject(rejection)) = validate_compaction_source(messages.iter()) else {
+        panic!("opaque reasoning state must remain fail-closed during compaction");
+    };
+    assert_eq!(rejection.status, 400, "opaque reasoning must return HTTP 400");
+    let body = String::from_utf8_lossy(rejection.body.as_deref().unwrap_or_default());
+    assert!(body.contains("encrypted reasoning"), "unexpected rejection: {body}");
+}
+
+#[test]
+fn compaction_source_rejects_unrepresentable_reasoning_items() {
+    let cases = [
+        json!({"type": "reasoning", "id": "rs_1", "summary": [], "extra": 1}),
+        json!({"type": "reasoning", "summary": []}),
+        json!({"type": "reasoning", "id": 7, "summary": []}),
+        json!({"type": "reasoning", "id": "rs_1", "status": "bogus", "summary": []}),
+        json!({"type": "reasoning", "id": "rs_1"}),
+        json!({"type": "reasoning", "id": "rs_1", "summary": "not an array"}),
+        json!({"type": "reasoning", "id": "rs_1", "summary": [{"type": "summary_text", "text": 1}]}),
+        json!({"type": "reasoning", "id": "rs_1", "summary": [{"type": "summary_text", "text": "x", "extra": 1}]}),
+        json!({"type": "reasoning", "id": "rs_1", "summary": [], "content": "not an array"}),
+        json!({"type": "reasoning", "id": "rs_1", "summary": [], "content": [{"type": "other", "text": "x"}]}),
+        json!({"type": "reasoning", "id": "rs_1", "summary": [], "content": [{"type": "reasoning_text", "text": 1}]}),
+        json!({"type": "reasoning", "id": "rs_1", "summary": [], "content": [{"type": "reasoning_text", "text": "x", "extra": 1}]}),
+    ];
+
+    for item in cases {
+        assert_compaction_source_rejects_reasoning_item(item);
+    }
+}
+
+#[test]
+fn compaction_source_accepts_null_encrypted_reasoning_content() {
+    let messages = [json!({
+        "type": "reasoning",
+        "id": "rs_1",
+        "summary": [],
+        "encrypted_content": null
+    })];
+
+    validate_compaction_source(messages.iter()).expect("null encrypted_content carries no opaque state");
+}
+
+#[test]
+fn compaction_source_accepts_renderable_compaction_summary() {
+    let messages = [build_compaction_item(
+        "compact_prior",
+        "Prior context.",
+        DEFAULT_SUMMARY_PREFIX,
+    )];
+
+    validate_compaction_source(messages.iter()).expect("a non-empty UTF-8 compaction summary is representable");
+}
+
+#[test]
+fn compaction_source_rejects_unrenderable_compaction_summaries() {
+    for encrypted_content in ["not-valid-base64", "", "/w=="] {
+        let messages = [json!({
+            "type": "compaction",
+            "encrypted_content": encrypted_content
+        })];
+        let Err(FilterAction::Reject(rejection)) = validate_compaction_source(messages.iter()) else {
+            panic!("unrenderable compaction content must be rejected: {encrypted_content:?}");
+        };
+        assert_eq!(
+            rejection.status, 400,
+            "unrenderable compaction content must return HTTP 400"
+        );
+        let body = String::from_utf8_lossy(rejection.body.as_deref().unwrap_or_default());
+        assert!(body.contains("compaction"), "unexpected rejection: {body}");
+        assert!(body.contains("cannot be represented"), "unexpected rejection: {body}");
+    }
+}
+
+#[test]
+fn compaction_source_rejects_text_part_semantic_metadata() {
+    for (field, value) in [
+        (
+            "annotations",
+            json!([{"type": "url_citation", "url": "https://example.test"}]),
+        ),
+        ("logprobs", json!([{"token": "hello", "logprob": -0.1}])),
+        ("prompt_cache_breakpoint", json!({"mode": "explicit"})),
+    ] {
+        let mut part = json!({"type": "output_text", "text": "hello"});
+        part[field] = value;
+        let messages = [json!({"type": "message", "role": "assistant", "content": [part]})];
+
+        let Err(FilterAction::Reject(rejection)) = validate_compaction_source(messages.iter()) else {
+            panic!("{field} must be rejected before compaction");
+        };
+        assert_eq!(rejection.status, 400, "{field} rejection must return HTTP 400");
+        let body = String::from_utf8_lossy(rejection.body.as_deref().unwrap_or_default());
+        assert!(body.contains(field), "unexpected rejection: {body}");
+    }
+}
+
+#[test]
+fn reactive_source_validation_checks_only_replaced_history() {
+    let image = json!({
+        "type": "message",
+        "role": "user",
+        "content": [{"type": "input_image", "image_url": "https://example.test/image.png"}]
+    });
+    let text = json!({"type": "message", "role": "user", "content": "hello"});
+
+    let mut rejected = ResponsesState::from_request_body(json!({"model": "gpt-4o", "input": "new turn"}));
+    rejected.messages = vec![image.clone(), text.clone()].into();
+    assert!(
+        validate_reactive_compaction_source(&rejected).is_err(),
+        "non-text replaced history must be rejected"
+    );
+
+    let mut accepted = ResponsesState::from_request_body(json!({
+        "model": "gpt-4o",
+        "input": [{
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_image", "image_url": "https://example.test/image.png"}]
+        }]
+    }));
+    accepted.messages = vec![text, image].into();
+    validate_reactive_compaction_source(&accepted)
+        .expect("multimodal current-turn tail is preserved and must remain accepted");
+}
+
+#[tokio::test]
+async fn reactive_compaction_rejects_non_text_history_before_callout() {
+    let filter = make_filter("open");
+    let mut state = ResponsesState::from_request_body(json!({
+        "model": "gpt-4o",
+        "input": "new turn",
+        "context_management": [{"type": "compaction", "compact_threshold": 1000}]
+    }));
+    state.messages = vec![
+        json!({
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_image", "image_url": "https://example.test/image.png"}]
+        }),
+        json!({"type": "message", "role": "user", "content": "new turn"}),
+    ]
+    .into();
+    state.previous_usage = Some(json!({"total_tokens": 2000}));
+
+    let Err(FilterAction::Reject(rejection)) = filter
+        .check_and_summarize(
+            SubrequestRuntime::new(None, false, None, std::time::Instant::now()),
+            &mut state,
+        )
+        .await
+    else {
+        panic!("non-text history must fail closed before the summarization callout");
+    };
+    assert_eq!(rejection.status, 400, "non-text history must return HTTP 400");
+    let body = String::from_utf8_lossy(rejection.body.as_deref().unwrap_or_default());
+    assert!(body.contains("input_image"), "unexpected rejection: {body}");
+}
+
+#[tokio::test]
+async fn reactive_compaction_rejects_source_expansion_before_callout_even_when_fail_open() {
+    let filter = make_filter("open");
+    let mut state = ResponsesState::from_request_body(json!({
+        "model": "gpt-4o",
+        "input": "new turn",
+        "context_management": [{"type": "compaction", "compact_threshold": 1000}]
+    }));
+    state.messages = vec![json!({"role": "user", "content": "old context".repeat(40)})].into();
+    state.previous_usage = Some(json!({"total_tokens": 2000}));
+    state.simple_budget = SimpleBudget::new(4_096, 100);
+
+    let result = filter
+        .check_and_summarize(
+            SubrequestRuntime::new(None, false, None, std::time::Instant::now()),
+            &mut state,
+        )
+        .await;
+    let Err(FilterAction::Reject(rejection)) = result else {
+        panic!("source expansion must fail before the callout");
+    };
+    assert_eq!(rejection.status, 413);
+    let text = String::from_utf8_lossy(rejection.body.as_deref().unwrap_or_default());
+    assert!(text.contains("limit set by the platform administrator"), "{text}");
+}
+
+#[test]
+fn reactive_compaction_callout_cap_uses_remaining_request_budget() {
+    let mut budget = SimpleBudget::new(65_536, 100).unwrap();
+    assert!(budget.reserve_additional_input(30_000));
+    let cap = compaction_response_limit(Some(budget)).unwrap();
+    assert!(cap > 0 && cap < MAX_SUMMARIZATION_RESPONSE_BYTES);
+    assert!(cap * COMPACTION_RESPONSE_MULTIPLIER <= budget.remaining_bytes().unwrap());
+    assert!(compaction_response_limit(None).unwrap() == MAX_SUMMARIZATION_RESPONSE_BYTES);
 }
 
 // =============================================================================
@@ -1051,20 +1398,86 @@ async fn explicit_compaction_loads_previous_response_only_for_exact_owner() {
         .unwrap();
     let registry = ResponseStoreRegistry::new();
     registry.register(&std::sync::Arc::from("default"), backend).unwrap();
-    let request = parse_compact_request_body(&Some(Bytes::from_static(
+    let mut request = parse_compact_request_body(&Some(Bytes::from_static(
         br#"{"model":"gpt-4.1","previous_response_id":"resp_private"}"#,
     )))
     .unwrap();
 
     let wrong_store = registry.get_scoped("default", &other).unwrap();
-    let Err(FilterAction::Reject(rejection)) = collect_compact_messages(&wrong_store, &request).await else {
+    let Err(FilterAction::Reject(rejection)) = collect_compact_messages(&wrong_store, &mut request, &mut None).await
+    else {
         panic!("wrong-owner compaction must fail before its callout");
     };
     assert_eq!(rejection.status, 404);
 
     let owner_store = registry.get_scoped("default", &owner).unwrap();
-    let messages = collect_compact_messages(&owner_store, &request).await.unwrap();
+    let messages = collect_compact_messages(&owner_store, &mut request, &mut None)
+        .await
+        .unwrap();
     assert_eq!(messages, vec![json!({"role": "user", "content": "private"})]);
+}
+
+#[tokio::test]
+#[cfg(feature = "store-sqlite")]
+async fn collect_compact_messages_model_only_is_empty() {
+    // Issue #1139: `model` is the only required field, so a request with no
+    // inline input and no `previous_response_id` collects an empty conversation
+    // rather than being rejected; the caller persists a no-op compaction.
+    let backend: std::sync::Arc<dyn crate::store::PersistedStateBackend> = std::sync::Arc::new(
+        crate::store::SqliteResponseStore::new("sqlite::memory:", "responses", "conversations", None, None, None)
+            .await
+            .unwrap(),
+    );
+    let owner = StateOwner::from_trusted_parts("tenant-a", "issuer-a", "alice").unwrap();
+    let registry = ResponseStoreRegistry::new();
+    registry.register(&std::sync::Arc::from("default"), backend).unwrap();
+    let mut request = parse_compact_request_body(&Some(Bytes::from_static(br#"{"model":"gpt-4.1"}"#))).unwrap();
+
+    let store = registry.get_scoped("default", &owner).unwrap();
+    let messages = collect_compact_messages(&store, &mut request, &mut None).await.unwrap();
+    assert!(
+        messages.is_empty(),
+        "a model-only request collects an empty conversation"
+    );
+}
+
+#[tokio::test]
+#[cfg(feature = "store-sqlite")]
+async fn collect_compact_messages_empty_stored_history_is_empty() {
+    // Issue #1139: a `previous_response_id` whose stored history is empty also
+    // collects an empty conversation and is compacted as a no-op rather than
+    // rejected with "no messages to compact".
+    let backend: std::sync::Arc<dyn crate::store::PersistedStateBackend> = std::sync::Arc::new(
+        crate::store::SqliteResponseStore::new("sqlite::memory:", "responses", "conversations", None, None, None)
+            .await
+            .unwrap(),
+    );
+    let owner = StateOwner::from_trusted_parts("tenant-a", "issuer-a", "alice").unwrap();
+    backend
+        .upsert_response(&ResponseRecord {
+            id: "resp_empty".to_owned(),
+            owner: owner.clone(),
+            created_at: 1_000,
+            model: "gpt-4.1".to_owned(),
+            response_object: json!({"id": "resp_empty", "status": "completed"}),
+            input: json!([]),
+            messages: json!([]),
+        })
+        .await
+        .unwrap();
+    let registry = ResponseStoreRegistry::new();
+    registry.register(&std::sync::Arc::from("default"), backend).unwrap();
+    let mut request = parse_compact_request_body(&Some(Bytes::from_static(
+        br#"{"model":"gpt-4.1","previous_response_id":"resp_empty"}"#,
+    )))
+    .unwrap();
+
+    let store = registry.get_scoped("default", &owner).unwrap();
+    let messages = collect_compact_messages(&store, &mut request, &mut None).await.unwrap();
+    assert!(
+        messages.is_empty(),
+        "an empty stored history collects an empty conversation"
+    );
 }
 
 #[test]
@@ -1108,6 +1521,33 @@ fn parse_compact_request_body_invalid_json() {
 }
 
 #[test]
+fn parse_compact_request_body_rejects_repeated_model() {
+    // The budgeted `/v1/responses/compact` handoff releases before the request
+    // filter's duplicate check, so compact's own parse must refuse a repeat
+    // instead of collapsing it to the last occurrence.
+    for raw in [
+        &br#"{"model":"gpt-4o","input":"hello","model":"gpt-4.1"}"#[..],
+        &br#"{"model":"gpt-4o","model":"gpt-4o","input":"hello"}"#[..],
+        &br#"{"model":"gpt-4o","m\u006fdel":"gpt-4.1","input":"hello"}"#[..],
+    ] {
+        let body = Some(Bytes::from_static(raw));
+        let Err(FilterAction::Reject(rejection)) = parse_compact_request_body(&body) else {
+            panic!("a repeated model must be refused: {}", String::from_utf8_lossy(raw));
+        };
+        assert_eq!(rejection.status, 400);
+        let error: Value = serde_json::from_slice(rejection.body.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            error.pointer("/error/type").and_then(Value::as_str),
+            Some("invalid_request_error")
+        );
+        assert_eq!(
+            error.pointer("/error/message").and_then(Value::as_str),
+            Some(DUPLICATE_MODEL_MESSAGE)
+        );
+    }
+}
+
+#[test]
 fn parse_compact_request_body_missing_model() {
     // `model` is required by the contract even when content is present.
     let body = Some(Bytes::from(serde_json::to_vec(&json!({"input": "hello"})).unwrap()));
@@ -1123,10 +1563,29 @@ fn parse_compact_request_body_empty_model() {
 }
 
 #[test]
-fn parse_compact_request_body_missing_content() {
-    // `model` alone, with neither `input` nor `previous_response_id`.
+fn parse_compact_request_body_model_only_is_accepted() {
+    // Issue #1139: `model` is the only required field, so a body with neither
+    // `input` nor `previous_response_id` is schema-valid and must parse.
     let body = Some(Bytes::from(serde_json::to_vec(&json!({"model": "gpt-4o"})).unwrap()));
-    assert!(parse_compact_request_body(&body).is_err());
+    let req = parse_compact_request_body(&body).unwrap();
+    assert_eq!(req.model, "gpt-4o");
+    assert!(req.input.is_empty());
+    assert!(req.previous_response_id.is_none());
+    assert!(req.instructions.is_none());
+}
+
+#[test]
+fn parse_compact_request_body_empty_input_variants_are_accepted() {
+    // Issue #1139: explicit null, empty-string, and empty-array `input` values
+    // are all schema-valid ways to carry no conversation.
+    for field in [json!(null), json!(""), json!([])] {
+        let body = Some(Bytes::from(
+            serde_json::to_vec(&json!({"model": "gpt-4o", "input": field})).unwrap(),
+        ));
+        let req = parse_compact_request_body(&body).unwrap();
+        assert!(req.input.is_empty(), "{field} must collect an empty conversation");
+        assert!(req.previous_response_id.is_none());
+    }
 }
 
 // =============================================================================
@@ -1193,7 +1652,7 @@ fn parse_compact_input_absent_and_null_are_empty_list() {
 #[test]
 fn parse_compact_input_empty_string_is_empty_list() {
     // An empty-content string is distinct from a wrong type; it is schema-valid
-    // emptiness (tracked by #1139), not a 400.
+    // emptiness that compacts to a no-op (#1139), not a 400.
     assert!(parse_compact_input(Some(json!(""))).unwrap().is_empty());
 }
 
@@ -1269,8 +1728,9 @@ fn parse_compact_input_text_part_with_null_or_absent_text_is_rejected() {
 
 #[test]
 fn parse_compact_input_multimodal_part_without_text_is_accepted() {
-    // An image/file part legitimately carries no `text`; the formatter ignores
-    // it, so validation must not reject it as malformed.
+    // An image/file part legitimately carries no `text`, so syntax validation
+    // accepts it. Source validation rejects it later if compaction would replace
+    // the item and thereby discard its non-text content.
     let items = parse_compact_input(Some(json!([{
         "role": "user",
         "content": [
@@ -1522,8 +1982,8 @@ fn parse_compact_input_message_without_content_is_rejected() {
 
 #[test]
 fn parse_compact_input_message_with_empty_content_is_accepted() {
-    // Schema-valid emptiness (#1139) must not be rejected: an empty string and
-    // an empty content list are both well-formed.
+    // Schema-valid emptiness (#1139) is accepted, not rejected: an empty string
+    // and an empty content list are both well-formed.
     assert_eq!(
         parse_compact_input(Some(json!([{"role": "user", "content": ""}])))
             .unwrap()
@@ -1669,6 +2129,22 @@ fn compaction_item_round_trips_through_canonical_replay() {
     assert!(replayed.get("encrypted_content").is_some());
 }
 
+#[test]
+fn client_owned_custom_tool_items_round_trip_through_canonical_replay() {
+    // Client-owned custom call/output items are preserved for a downstream
+    // client-tool-compat adapter to lower, while hosted items stay excluded (#1764).
+    use crate::openai::responses::canonical_openresponses_replay_item;
+    let call = json!({"type": "custom_tool_call", "call_id": "call_history", "name": "do_work", "input": "Prior"});
+    let output = json!({"type": "custom_tool_call_output", "call_id": "call_history", "output": "sentinel"});
+    assert_eq!(canonical_openresponses_replay_item(&call).as_ref(), Some(&call));
+    assert_eq!(canonical_openresponses_replay_item(&output).as_ref(), Some(&output));
+    let hosted = json!({"type": "web_search_call", "id": "ws_1", "status": "completed"});
+    assert!(
+        canonical_openresponses_replay_item(&hosted).is_none(),
+        "hosted output items are not replayable backend input"
+    );
+}
+
 // =============================================================================
 // is_compactable tests
 // =============================================================================
@@ -1722,6 +2198,20 @@ fn is_compactable_returns_false_with_non_compaction_config() {
 // =============================================================================
 // Test Utilities
 // =============================================================================
+
+#[track_caller]
+fn assert_compaction_source_rejects_reasoning_item(item: Value) {
+    let messages = [item];
+    let Err(FilterAction::Reject(rejection)) = validate_compaction_source(messages.iter()) else {
+        panic!("unrepresentable reasoning item must be rejected");
+    };
+    assert_eq!(rejection.status, 400, "unrepresentable reasoning must return HTTP 400");
+    let body = String::from_utf8_lossy(rejection.body.as_deref().unwrap_or_default());
+    assert!(
+        body.contains("compaction cannot replace source item"),
+        "unexpected rejection: {body}"
+    );
+}
 
 /// Assert a parse result is an HTTP 400 `invalid_request_error` whose message
 /// contains `needle`. Generic over the success type so it covers both whole-body

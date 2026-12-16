@@ -17,11 +17,13 @@ use std::sync::{
 use dashmap::{DashMap, mapref::entry::Entry};
 
 use crate::{
+    factory::BackendHandle,
+    files::FileCatalog,
     owner::StateOwner,
     traits::{PersistedStateBackend, ResponseStore},
     types::{
-        ConversationItemRecord, ConversationRecord, EventLogStatus, PendingApprovalRecord, ResponseEventRecord,
-        ResponseRecord, StoreError,
+        BudgetedRecord, ConversationItemRecord, ConversationRecord, ConversationSnapshot, EventLogStatus,
+        PendingApprovalRecord, ResponseCasOutcome, ResponseEventRecord, ResponseRecord, StoreError,
     },
 };
 
@@ -32,8 +34,7 @@ use crate::{
 #[derive(Clone)]
 pub struct StoreRegistry {
     /// Named combined backends.
-    #[expect(clippy::type_complexity, reason = "DashMap of trait objects is inherently verbose")]
-    stores: Arc<DashMap<Arc<str>, Arc<dyn PersistedStateBackend>>>,
+    stores: Arc<DashMap<Arc<str>, BackendHandle>>,
     /// Set only after every backend required by this listener is registered.
     ready: Arc<AtomicBool>,
 }
@@ -73,6 +74,48 @@ impl OwnerScopedStore {
         self.store.get_response(&self.owner, id).await
     }
 
+    /// Replace a response's stored object while it still matches
+    /// `expected_response_object`, for this owner.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if serialization or the database operation fails.
+    pub async fn compare_and_swap_response_object(
+        &self,
+        id: &str,
+        expected_response_object: &serde_json::Value,
+        response_object: &serde_json::Value,
+    ) -> Result<ResponseCasOutcome, StoreError> {
+        self.store
+            .compare_and_swap_response_object(&self.owner, id, expected_response_object, response_object)
+            .await
+    }
+
+    /// Fetch a response within a caller-supplied payload ceiling.
+    ///
+    /// # Errors
+    ///
+    /// Returns the backend's read or size error.
+    pub async fn get_response_bounded(&self, id: &str, max_bytes: usize) -> Result<Option<ResponseRecord>, StoreError> {
+        self.store.get_response_bounded(&self.owner, id, max_bytes).await
+    }
+
+    /// Fetch a response after measuring its retained payload against a charge allowance.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::PayloadTooLarge`] when the measured record exceeds
+    /// `max_charge_bytes`, or the backend's read error.
+    pub async fn get_response_budgeted(
+        &self,
+        id: &str,
+        max_charge_bytes: usize,
+    ) -> Result<Option<BudgetedRecord<ResponseRecord>>, StoreError> {
+        self.store
+            .get_response_budgeted(&self.owner, id, max_charge_bytes)
+            .await
+    }
+
     /// Delete a response visible to this owner.
     ///
     /// # Errors
@@ -92,6 +135,35 @@ impl OwnerScopedStore {
         // ResponseStore read-only view. Upcast to disambiguate.
         let store: &dyn ResponseStore = self.store.as_ref();
         store.get_conversation(&self.owner, id).await
+    }
+
+    /// Fetch a conversation within a caller-supplied payload ceiling.
+    ///
+    /// # Errors
+    ///
+    /// Returns the backend's read or size error.
+    pub async fn get_conversation_bounded(
+        &self,
+        id: &str,
+        max_bytes: usize,
+    ) -> Result<Option<ConversationRecord>, StoreError> {
+        let store: &dyn ResponseStore = self.store.as_ref();
+        store.get_conversation_bounded(&self.owner, id, max_bytes).await
+    }
+
+    /// Fetch reconstructed history after measuring it against a charge allowance.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::PayloadTooLarge`] when the measured history exceeds
+    /// `max_charge_bytes`, or the backend's read error.
+    pub async fn get_conversation_budgeted(
+        &self,
+        id: &str,
+        max_charge_bytes: usize,
+    ) -> Result<Option<BudgetedRecord<ConversationRecord>>, StoreError> {
+        let store: &dyn ResponseStore = self.store.as_ref();
+        store.get_conversation_budgeted(&self.owner, id, max_charge_bytes).await
     }
 
     /// Persist a response only when its immutable owner matches this handle.
@@ -124,6 +196,23 @@ impl OwnerScopedStore {
             .await
     }
 
+    /// Atomically insert this owner's response and approvals without replacing
+    /// an existing response with the same ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns a store error when owner validation or the backend write fails.
+    pub async fn persist_response_with_pending_approvals_if_absent(
+        &self,
+        record: &ResponseRecord,
+        pending_approvals: &[PendingApprovalRecord],
+    ) -> Result<bool, StoreError> {
+        self.require_matching_owner(&record.owner)?;
+        self.store
+            .persist_response_with_pending_approvals_if_absent(record, pending_approvals)
+            .await
+    }
+
     /// Retrieve pending approvals issued to this owner.
     ///
     /// # Errors
@@ -136,6 +225,21 @@ impl OwnerScopedStore {
     ) -> Result<Vec<PendingApprovalRecord>, StoreError> {
         self.store
             .get_pending_approvals(&self.owner, response_id, approval_ids)
+            .await
+    }
+
+    /// Size matching pending approvals before fetching their payload columns.
+    ///
+    /// # Errors
+    ///
+    /// Returns a store error when the backend query fails.
+    pub async fn pending_approval_payload_bytes(
+        &self,
+        response_id: &str,
+        approval_ids: &[&str],
+    ) -> Result<usize, StoreError> {
+        self.store
+            .pending_approval_payload_bytes(&self.owner, response_id, approval_ids)
             .await
     }
 
@@ -204,6 +308,23 @@ impl OwnerScopedStore {
     pub async fn upsert_conversation(&self, record: &ConversationRecord) -> Result<(), StoreError> {
         self.require_matching_owner(&record.owner)?;
         self.store.upsert_conversation(record).await
+    }
+
+    /// Atomically create a conversation and items within this owner's scope.
+    ///
+    /// # Errors
+    ///
+    /// Returns an owner mismatch or the backend persistence error.
+    pub async fn create_conversation_with_items(
+        &self,
+        record: &ConversationRecord,
+        items: &[ConversationItemRecord],
+    ) -> Result<(), StoreError> {
+        self.require_matching_owner(&record.owner)?;
+        for item in items {
+            self.require_matching_owner(&item.owner)?;
+        }
+        self.store.create_conversation_with_items(record, items).await
     }
 
     /// Update only this owner's conversation message cache.
@@ -389,6 +510,40 @@ impl OwnerScopedStore {
             .await
     }
 
+    /// Append items only if the new write and any legacy-prefix migration fit the budget.
+    ///
+    /// # Errors
+    ///
+    /// Returns an owner mismatch, budget overflow, or backend error.
+    pub async fn create_items_and_sync_messages_bounded(
+        &self,
+        conversation_id: &str,
+        items: &[ConversationItemRecord],
+        max_append_charge_bytes: usize,
+    ) -> Result<(), StoreError> {
+        for item in items {
+            self.require_matching_owner(&item.owner)?;
+        }
+        self.store
+            .create_items_and_sync_messages_bounded(&self.owner, conversation_id, items, max_append_charge_bytes)
+            .await
+    }
+
+    /// Delete an item and return the conversation snapshot under the same lock.
+    ///
+    /// # Errors
+    ///
+    /// Returns a store error when the backend mutation fails.
+    pub async fn delete_item_and_get_conversation(
+        &self,
+        conversation_id: &str,
+        item_id: &str,
+    ) -> Result<Option<ConversationSnapshot>, StoreError> {
+        self.store
+            .delete_item_and_get_conversation(&self.owner, conversation_id, item_id)
+            .await
+    }
+
     /// Atomically delete an item and invalidate this owner's retired message cache.
     ///
     /// # Errors
@@ -433,9 +588,19 @@ impl StoreRegistry {
     /// Returns `StoreError::Unavailable` if a store with the same name is
     /// already registered.
     pub fn register(&self, name: &Arc<str>, store: Arc<dyn PersistedStateBackend>) -> Result<(), StoreError> {
+        self.register_handle(name, BackendHandle::persisted_state(store))
+    }
+
+    /// Register a named backend of any kind.
+    ///
+    /// # Errors
+    ///
+    /// Returns `StoreError::Unavailable` if a backend with the same name is
+    /// already registered.
+    pub fn register_handle(&self, name: &Arc<str>, handle: BackendHandle) -> Result<(), StoreError> {
         match self.stores.entry(Arc::clone(name)) {
             Entry::Vacant(entry) => {
-                entry.insert(store);
+                entry.insert(handle);
                 Ok(())
             },
             Entry::Occupied(_) => Err(StoreError::Unavailable(format!(
@@ -465,6 +630,26 @@ impl StoreRegistry {
         self.stores.contains_key(name)
     }
 
+    /// Look up the raw combined backend handle by name.
+    ///
+    /// Returned for process-wide maintenance that runs outside any single
+    /// request, such as the TTL reaper, which deletes expired rows un-scoped by
+    /// owner. Request-path code must use [`Self::get_scoped`] instead so every
+    /// query stays bound to one tenant.
+    #[must_use]
+    pub fn backend(&self, name: &str) -> Option<Arc<dyn PersistedStateBackend>> {
+        self.get_backend(name)
+    }
+
+    /// Look up a file catalog by name.
+    ///
+    /// Returns `None` when the name is unregistered or holds a different kind
+    /// of backend. Clones the handle's `Arc`s only.
+    #[must_use]
+    pub fn file_catalog(&self, name: &str) -> Option<Arc<dyn FileCatalog>> {
+        self.get_file_catalog(name)
+    }
+
     /// Mark this listener's complete store set ready for request traffic.
     pub fn mark_ready(&self) {
         self.ready.store(true, Ordering::Release);
@@ -476,9 +661,25 @@ impl StoreRegistry {
         self.ready.load(Ordering::Acquire)
     }
 
+    /// Internal lookup of the registered handle of any kind.
+    fn get_handle(&self, name: &str) -> Option<BackendHandle> {
+        self.stores.get(name).map(|r| r.value().clone())
+    }
+
     /// Internal raw lookup used only to construct a constrained facade.
     fn get_backend(&self, name: &str) -> Option<Arc<dyn PersistedStateBackend>> {
-        self.stores.get(name).map(|r| Arc::clone(r.value()))
+        match self.get_handle(name)? {
+            BackendHandle::PersistedState(backend) => Some(backend),
+            BackendHandle::FileCatalog(_) => None,
+        }
+    }
+
+    /// Internal lookup of a file catalog by name.
+    fn get_file_catalog(&self, name: &str) -> Option<Arc<dyn FileCatalog>> {
+        match self.get_handle(name)? {
+            BackendHandle::FileCatalog(catalog) => Some(catalog),
+            BackendHandle::PersistedState(_) => None,
+        }
     }
 
     /// Return whether two registry handles share the same backing storage.
@@ -491,5 +692,57 @@ impl StoreRegistry {
 impl Default for StoreRegistry {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+#[cfg(feature = "test-support")]
+mod tests {
+    #![expect(clippy::expect_used, reason = "test fixtures")]
+
+    use super::*;
+    use crate::{files::StubCatalog, memory::InMemoryStore};
+
+    fn files_handle() -> BackendHandle {
+        BackendHandle::file_catalog(Arc::new(StubCatalog::failing()))
+    }
+
+    fn persisted_handle() -> BackendHandle {
+        BackendHandle::persisted_state(Arc::new(InMemoryStore::new()))
+    }
+
+    #[test]
+    fn kind_mismatch_lookups_return_none() {
+        let registry = StoreRegistry::new();
+        let files: Arc<str> = Arc::from("files");
+        let state: Arc<str> = Arc::from("state");
+        registry
+            .register_handle(&files, files_handle())
+            .expect("register files");
+        registry
+            .register_handle(&state, persisted_handle())
+            .expect("register state");
+
+        let owner = StateOwner::from_trusted_parts("tenant", "issuer", "subject").expect("owner");
+        assert!(
+            registry.backend("files").is_none(),
+            "files handle is not persisted state"
+        );
+        assert!(registry.get_scoped("files", &owner).is_none());
+        assert!(registry.file_catalog("state").is_none(), "persisted state is not files");
+        assert!(registry.file_catalog("missing").is_none());
+        assert!(registry.backend("state").is_some());
+        assert!(registry.file_catalog("files").is_some());
+        assert!(registry.contains("files"), "contains is kind-agnostic");
+    }
+
+    #[test]
+    fn register_handle_rejects_duplicates_across_kinds() {
+        let registry = StoreRegistry::new();
+        let name: Arc<str> = Arc::from("files");
+        registry.register_handle(&name, files_handle()).expect("first");
+        assert!(registry.register_handle(&name, files_handle()).is_err());
+        assert!(registry.register_handle(&name, persisted_handle()).is_err());
+        assert!(registry.register(&name, Arc::new(InMemoryStore::new())).is_err());
     }
 }

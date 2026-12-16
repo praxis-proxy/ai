@@ -7,28 +7,48 @@
 //! frame buffer when possible and only allocates when unescaping is required.
 //! Unknown provider fields are ignored; only fields the translation needs are
 //! modeled.
+//!
+//! Plain `Option<Cow<'_, str>>` with `#[serde(borrow)]` still allocates: serde
+//! does not forward borrowing through that combination. Optional string fields
+//! therefore deserialize through [`option_cow_str`], which wraps a borrowed
+//! newtype the same way the reasoning decoder already does for bare [`Cow`].
 
 use std::borrow::Cow;
 
-use serde::{Deserialize, de::IgnoredAny};
+use serde::{Deserialize, Deserializer, de::IgnoredAny};
 use serde_json::{Value, value::RawValue};
 
 use crate::openai::translation::reasoning::{RawReasoningField, ReasoningDialect};
+
+/// Deserialize `Option<Cow<'_, str>>` so unescaped strings borrow the input.
+///
+/// Serde's derived `Option<Cow>` path always owns; a transparent newtype with
+/// `#[serde(borrow)]` restores borrow-when-possible for optional fields.
+fn option_cow_str<'de, D>(deserializer: D) -> Result<Option<Cow<'de, str>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(transparent)]
+    struct CowStr<'a>(#[serde(borrow)] Cow<'a, str>);
+
+    Ok(Option::<CowStr<'_>>::deserialize(deserializer)?.map(|CowStr(text)| text))
+}
 
 /// One Chat Completions streaming chunk (`chat.completion.chunk`).
 #[derive(Debug, Deserialize)]
 pub(super) struct ChatChunk<'a> {
     /// Stable completion id, when present.
-    #[serde(default, borrow)]
+    #[serde(default, borrow, deserialize_with = "option_cow_str")]
     pub id: Option<Cow<'a, str>>,
     /// Object discriminator, expected to be `chat.completion.chunk`.
-    #[serde(default, borrow)]
+    #[serde(default, borrow, deserialize_with = "option_cow_str")]
     pub object: Option<Cow<'a, str>>,
     /// Provider model name, when present.
-    #[serde(default, borrow)]
+    #[serde(default, borrow, deserialize_with = "option_cow_str")]
     pub model: Option<Cow<'a, str>>,
     /// Provider service tier, when present.
-    #[serde(default, borrow)]
+    #[serde(default, borrow, deserialize_with = "option_cow_str")]
     pub service_tier: Option<Cow<'a, str>>,
     /// Response choices; only index `0` is supported by the translation.
     #[serde(default)]
@@ -48,7 +68,7 @@ pub(super) struct ChatChoice<'a> {
     #[serde(default, borrow)]
     pub delta: Option<ChatDelta<'a>>,
     /// Terminal finish reason, present on the final content chunk.
-    #[serde(default, borrow)]
+    #[serde(default, borrow, deserialize_with = "option_cow_str")]
     pub finish_reason: Option<Cow<'a, str>>,
     /// Token logprobs for this choice, when requested.
     #[serde(default)]
@@ -65,13 +85,13 @@ pub(super) struct ChatDelta<'a> {
     #[serde(default, borrow)]
     pub reasoning_content: Option<&'a RawValue>,
     /// Message role, when the provider repeats it in a delta.
-    #[serde(default, borrow)]
+    #[serde(default, borrow, deserialize_with = "option_cow_str")]
     pub role: Option<Cow<'a, str>>,
     /// Incremental assistant text.
-    #[serde(default, borrow)]
+    #[serde(default, borrow, deserialize_with = "option_cow_str")]
     pub content: Option<Cow<'a, str>>,
     /// Incremental refusal text.
-    #[serde(default, borrow)]
+    #[serde(default, borrow, deserialize_with = "option_cow_str")]
     pub refusal: Option<Cow<'a, str>>,
     /// Incremental tool-call fragments keyed by their own index.
     #[serde(default)]
@@ -115,10 +135,10 @@ pub(super) struct ChatToolCallFragment<'a> {
     #[serde(default)]
     pub index: Option<u64>,
     /// Tool discriminator, required to be `function` across the assembled call.
-    #[serde(default, borrow, rename = "type")]
+    #[serde(default, borrow, rename = "type", deserialize_with = "option_cow_str")]
     pub tool_type: Option<Cow<'a, str>>,
     /// Tool-call id fragment, typically present on the first fragment.
-    #[serde(default, borrow)]
+    #[serde(default, borrow, deserialize_with = "option_cow_str")]
     pub id: Option<Cow<'a, str>>,
     /// Function name and argument fragments.
     #[serde(default, borrow)]
@@ -129,10 +149,10 @@ pub(super) struct ChatToolCallFragment<'a> {
 #[derive(Debug, Deserialize)]
 pub(super) struct ChatFunctionFragment<'a> {
     /// Function name fragment.
-    #[serde(default, borrow)]
+    #[serde(default, borrow, deserialize_with = "option_cow_str")]
     pub name: Option<Cow<'a, str>>,
     /// Function argument fragment.
-    #[serde(default, borrow)]
+    #[serde(default, borrow, deserialize_with = "option_cow_str")]
     pub arguments: Option<Cow<'a, str>>,
 }
 
@@ -170,14 +190,43 @@ mod tests {
     }
 
     #[test]
+    fn unescaped_optional_fields_borrow_from_frame() {
+        let raw = br#"{"id":"chatcmpl_fixture","object":"chat.completion.chunk","model":"fixture","choices":[{"index":0,"delta":{"role":"assistant","content":"hello"},"finish_reason":null}]}"#;
+        let chunk: ChatChunk<'_> = serde_json::from_slice(raw).unwrap();
+        let delta = chunk.choices[0].delta.as_ref().unwrap();
+        assert!(matches!(chunk.id, Some(Cow::Borrowed("chatcmpl_fixture"))));
+        assert!(matches!(chunk.object, Some(Cow::Borrowed("chat.completion.chunk"))));
+        assert!(matches!(chunk.model, Some(Cow::Borrowed("fixture"))));
+        assert!(matches!(delta.role, Some(Cow::Borrowed("assistant"))));
+        assert!(matches!(delta.content, Some(Cow::Borrowed("hello"))));
+        assert!(chunk.choices[0].finish_reason.is_none());
+    }
+
+    #[test]
+    fn optional_string_null_and_absent_stay_none() {
+        let absent: ChatChunk<'_> = serde_json::from_slice(br#"{"choices":[]}"#).unwrap();
+        assert!(absent.id.is_none());
+        assert!(absent.model.is_none());
+
+        let nulls: ChatChunk<'_> =
+            serde_json::from_slice(br#"{"id":null,"model":null,"choices":[{"index":0,"delta":{"content":null}}]}"#)
+                .unwrap();
+        assert!(nulls.id.is_none());
+        assert!(nulls.model.is_none());
+        assert!(nulls.choices[0].delta.as_ref().unwrap().content.is_none());
+    }
+
+    #[test]
     fn borrows_escaped_content_by_allocating() {
         let raw = br#"{"choices":[{"index":0,"delta":{"content":"line\n\"quoted\""}}]}"#;
         let chunk: ChatChunk<'_> = serde_json::from_slice(raw).unwrap();
+        let content = chunk.choices[0].delta.as_ref().unwrap().content.as_ref();
         assert_eq!(
-            chunk.choices[0].delta.as_ref().unwrap().content.as_deref(),
+            content.map(Cow::as_ref),
             Some("line\n\"quoted\""),
             "escaped content should be unescaped correctly"
         );
+        assert!(matches!(content, Some(Cow::Owned(_))), "escaped content must allocate");
     }
 
     #[test]
@@ -189,6 +238,12 @@ mod tests {
         assert_eq!(call.tool_type.as_deref(), Some("function"));
         assert_eq!(call.id.as_deref(), Some("call_1"));
         assert_eq!(call.function.as_ref().unwrap().name.as_deref(), Some("get_weather"));
+        assert!(matches!(call.tool_type, Some(Cow::Borrowed("function"))));
+        assert!(matches!(call.id, Some(Cow::Borrowed("call_1"))));
+        assert!(matches!(
+            call.function.as_ref().unwrap().name,
+            Some(Cow::Borrowed("get_weather"))
+        ));
     }
 
     #[test]
@@ -196,6 +251,7 @@ mod tests {
         let raw = br#"{"id":"x","system_fingerprint":"fp","choices":[{"index":0,"delta":{},"provider_extra":true}]}"#;
         let chunk: ChatChunk<'_> = serde_json::from_slice(raw).unwrap();
         assert_eq!(chunk.id.as_deref(), Some("x"));
+        assert!(matches!(chunk.id, Some(Cow::Borrowed("x"))));
     }
 
     #[test]

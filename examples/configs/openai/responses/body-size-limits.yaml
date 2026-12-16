@@ -5,7 +5,7 @@
 # OpenAI Responses filters that each buffer the request body.
 #
 # Every body-buffering Responses filter (openai_file_resolve,
-# openai_doc_extract, openai_tool_parse, openai_mcp_tool_resolve,
+# openai_doc_extract, openai_tool_parse, openai_mcp_connector,
 # openai_responses_proxy) declares a StreamBuffer body mode with a
 # fixed 64 MiB ceiling. Praxis core merges those per-filter modes per
 # direction, keeping the largest, then clamps the merged mode to the
@@ -55,16 +55,16 @@ listeners:
     address: "127.0.0.1:8080"
     filter_chains: [responses-body-limits]
 
+clusters:
+  - name: files-api
+    endpoints: ["127.0.0.1:9999"]
+
 filter_chains:
   - name: responses-body-limits
     filters:
       - filter: openai_file_resolve
-        files_api_url: "http://127.0.0.1:9999"
+        cluster: files-api
         allow_pre_security_callout: true
-        # file_id callouts run through this outbound filter chain via the
-        # filtered subrequest executor. SSRF protection for files_api_url
-        # derives from the pipeline's allow_private_upstreams; client
-        # file_url downloads never traverse this chain.
         outbound_chain:
           name: files-api-outbound
           filters:
@@ -77,28 +77,41 @@ filter_chains:
         allow_pre_security_callout: true
         on_unsupported: continue
 
+      - filter: ai_operation
+
+      - filter: openai_responses_request
+        on_invalid: continue
+
       - filter: openai_tool_parse
 
-      - filter: openai_mcp_tool_resolve
+      - filter: iterative_request_router
+        initial_step: inference
+        max_iterations: 1
+        steps:
+          - name: inference
+            filters:
+              - filter: openai_mcp_connector
 
-      - filter: openai_responses_proxy
+              - filter: openai_responses_proxy
 
-      - filter: router
-        routes:
-          - path_prefix: "/v1/responses"
-            cluster: "inference-backend"
-          - path_prefix: "/"
-            cluster: "default-backend"
+              - filter: router
+                routes:
+                  - path_prefix: "/v1/responses"
+                    cluster: "inference-backend"
+                  - path_prefix: "/"
+                    cluster: "default-backend"
 
-      - filter: load_balancer
-        clusters:
-          - name: "inference-backend"
-            endpoints:
-              - "127.0.0.1:3001"
-          - name: "default-backend"
-            endpoints:
-              - "127.0.0.1:3002"
+              - filter: load_balancer
+                clusters:
+                  - name: "inference-backend"
+                    endpoints:
+                      - "127.0.0.1:3001"
+                  - name: "default-backend"
+                    endpoints:
+                      - "127.0.0.1:3002"
+            on_result:
+              - default: true
+                done: true
 
 insecure_options:
   allow_private_endpoints: true # example proxies to local backends
-  allow_private_upstreams: true # file_id callouts reach the loopback Files API

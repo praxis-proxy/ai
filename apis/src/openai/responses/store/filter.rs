@@ -21,13 +21,10 @@
 //!   early.
 //!
 //! - **`on_response_body`**: at the terminal chunk for streams or at end-of-stream for buffered responses, extracts the
-//!   record from the response JSON or accumulated streaming [`ResponsesState`] and persists it synchronously via
-//!   [`block_in_place`] before returning to Pingora. This guarantees the record is durable before the client observes
-//!   the completed response, preventing races with subsequent operations like `DELETE /v1/responses/{id}`.
-//!   Non-persistable exchanges release chunks immediately via [`FilterAction::Release`] to avoid holding pass-through
-//!   traffic in the `StreamBuffer`.
-//!
-//! [`block_in_place`]: tokio::task::block_in_place
+//!   record from the response JSON or accumulated streaming [`ResponsesState`]. It awaits persistence before releasing
+//!   the completed response so a subsequent `DELETE /v1/responses/{id}` cannot race the upsert. Non-persistable
+//!   exchanges release chunks immediately via [`FilterAction::Release`] to avoid holding pass-through traffic in the
+//!   `StreamBuffer`.
 //!
 //! The repeated `should_skip_persist()` calls at each phase are
 //! intentional. Each phase learns something new (request metadata,
@@ -55,7 +52,7 @@ use bytes::Bytes;
 use praxis_filter::{
     BoundUpstreamBodyOutcome, FilterAction, FilterError, HttpFilter, HttpFilterContext, Rejection,
     StreamingResponseBody, StreamingTerminalResponse,
-    body::{BodyAccess, BodyMode, MAX_JSON_BODY_BYTES},
+    body::{BodyAccess, BodyMode},
     parse_filter_config,
     sse::{SseDecoder, SseLimits, SseRecord},
 };
@@ -63,26 +60,57 @@ use serde_json::Value;
 use tracing::{debug, trace, warn};
 
 use super::{
-    super::{DEFAULT_STORE_NAME, bound_body_outcome, error::responses_error_rejection, state::ResponsesState},
+    super::{
+        DEFAULT_STORE_NAME, bound_body_outcome,
+        error::responses_error_rejection,
+        file_search_dispatch::citations::{persist_citation_files, strip_stored_citation_files},
+        request_input::input_echo_value,
+        state::ResponsesState,
+    },
     config::{ResponseStoreConfig, validate_config},
 };
 use crate::{
+    RecordAiMetadata as _,
     classifier::is_responses_create,
     is_event_stream_content_type,
-    openai::include::{IncludeFields, decode_query_component_strict, parse_include},
+    json_body::MAX_JSON_BODY_BYTES,
+    openai::{
+        include::{IncludeFields, parse_include},
+        query::decode_query_component_strict,
+    },
     service::responses::{
         InputItemPage, ListParams, MAX_PAGE_LIMIT, Order, StoredOutputPlan, build_record, list_input_items,
     },
     state_owner::{StateOwner, require_state_owner},
     store::{
-        EventLogStatus, OwnerScopedResponseStore, PendingApprovalRecord, ResponseEventRecord, ResponseRecord,
-        ResponseStoreRegistry, StoreError,
+        EventLogStatus, OwnerScopedResponseStore, PendingApprovalRecord, ResponseCasOutcome, ResponseEventRecord,
+        ResponseRecord, ResponseStoreRegistry, StoreError,
     },
 };
 
 /// Number of replay-log events fetched from the store per streamed page. Bounds
 /// the memory a replay holds at once; the whole log is never loaded.
 pub(crate) const REPLAY_PAGE_LIMIT: u32 = 256;
+
+/// Gateway-private JSON key recording which pipeline persisted the record.
+///
+/// `"gateway_managed"` — the managed request processor ran; cancellation is
+/// handled locally by the store.
+/// `"provider_owned"` — the create was forwarded to a provider-owned backend;
+/// the proxy cannot stop the provider's job, so local cancel is rejected.
+const STORED_PROVENANCE_KEY: &str = "_praxis_provenance";
+
+/// Provenance value for records persisted through the gateway-managed pipeline.
+const PROVENANCE_GATEWAY_MANAGED: &str = "gateway_managed";
+
+/// Provenance value for records persisted through a provider-owned pipeline.
+const PROVENANCE_PROVIDER_OWNED: &str = "provider_owned";
+
+/// How many times a cancel re-reads a record whose status changed between the
+/// read and its compare-and-set claim. Each retry costs one store read, and a
+/// record losing every race is being written at least as fast as this handler
+/// observes it, so the bound only stops a pathological livelock.
+const CANCEL_CLAIM_ATTEMPTS: u32 = 8;
 
 /// Headroom added to the SSE decoder's line and record limits above the
 /// configured `max_event_bytes` payload budget.
@@ -196,6 +224,63 @@ impl ResponseStoreFilter {
         }
     }
 
+    /// Intercept `POST /v1/responses/{id}/cancel`.
+    ///
+    /// Runs in [`Self::on_request`], before request-body validation, so the
+    /// route's documented empty POST body reaches the handler. Returns `None`
+    /// for every other request.
+    ///
+    /// Gateway-managed records are cancelled through the store. A provider-owned
+    /// background record continues through the configured upstream pipeline after
+    /// the owner-scoped lookup succeeds.
+    async fn try_handle_cancel(&self, ctx: &HttpFilterContext<'_>) -> Result<Option<FilterAction>, FilterError> {
+        if ctx.request.method != http::Method::POST {
+            return Ok(None);
+        }
+        let Some(id) = extract_cancel_response_id(ctx.request.uri.path()) else {
+            return Ok(None);
+        };
+        let owner = match require_state_owner(ctx) {
+            Ok(owner) => owner.clone(),
+            Err(action) => return Ok(Some(action)),
+        };
+        Ok(Some(self.handle_cancel(ctx, &owner, id).await?))
+    }
+
+    /// Handle `POST /v1/responses/{id}/cancel`.
+    ///
+    /// Serves the OpenAI cancel contract against stored state: `queued` and
+    /// `in_progress` transition to `cancelled` via compare-and-set, an
+    /// already-`cancelled` response is returned unchanged (idempotent), and
+    /// any other status is terminal and rejected without changing the record.
+    ///
+    /// The CAS guards the cancel-over-complete direction (a completed record
+    /// triggers a re-read and a 400). The reverse — a worker completing after
+    /// cancel — requires the runtime write path to check the current status
+    /// before persisting; this handler does not enforce that invariant.
+    async fn handle_cancel(
+        &self,
+        ctx: &HttpFilterContext<'_>,
+        owner: &StateOwner,
+        id: &str,
+    ) -> Result<FilterAction, FilterError> {
+        let Some(store) = resolve_store(ctx, owner) else {
+            return Ok(FilterAction::Reject(reject_store_error()));
+        };
+
+        for _ in 0..CANCEL_CLAIM_ATTEMPTS {
+            if let Some(action) = try_cancel_once(&store, id).await {
+                return Ok(action);
+            }
+        }
+
+        // Every attempt lost the claim race: the record is being written at
+        // least as fast as this handler observes it. Report the store as
+        // unavailable rather than guessing a status.
+        warn!(id, "cancel lost every compare-and-set race");
+        Ok(FilterAction::Reject(reject_store_error()))
+    }
+
     /// Return whether this exchange should release response body
     /// chunks immediately instead of waiting for EOS.
     fn should_release_skipped_response_body(ctx: &HttpFilterContext<'_>) -> bool {
@@ -203,23 +288,12 @@ impl ResponseStoreFilter {
     }
 
     /// Persist a streaming response from accumulated `ResponsesState`.
-    fn persist_from_streaming_state(ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
-        if should_skip_persist(ctx) {
-            return Ok(FilterAction::Continue);
-        }
-
+    async fn persist_from_streaming_state(ctx: &mut HttpFilterContext<'_>) -> Result<FilterAction, FilterError> {
         if stream_has_errors(ctx) {
             trace!("skipping streaming persistence: stream had errors or was incomplete");
             return Ok(FilterAction::Continue);
         }
 
-        if !store_available(ctx) {
-            trace!("skipping streaming persistence: store unavailable");
-            return Ok(FilterAction::Continue);
-        }
-
-        // Capture the proxy-issued pending approvals before taking the context.
-        let pending_approvals = pending_approvals_from_ctx(ctx);
         let persist = match take_persist_context(ctx) {
             Ok(parts) => parts,
             Err(action) => return Ok(action),
@@ -231,37 +305,30 @@ impl ResponseStoreFilter {
             return Ok(FilterAction::Continue);
         };
 
-        persist_response_blocking(&persist.store, &record, &pending_approvals)?;
+        persist_response(&persist.store, &record, pending_approvals_from_ctx(ctx)).await?;
         // Flush the replay event log only after the record is durable, so the
         // parent-exists gate is satisfied, and before releasing the terminal
         // frame, so a client never observes completion for a response whose
         // replay log did not persist.
-        flush_event_log_blocking(
+        flush_event_log(
             &persist.store,
             &record,
             persist.captured_events,
             persist.events_over_budget,
-        )?;
+        )
+        .await?;
         Ok(FilterAction::Continue)
     }
 
     /// Persist a non-streaming response from the buffered body bytes.
-    fn persist_from_buffered_body(
+    async fn persist_from_buffered_body(
         ctx: &mut HttpFilterContext<'_>,
         body: &Option<Bytes>,
     ) -> Result<FilterAction, FilterError> {
-        if should_skip_persist(ctx) {
-            return Ok(FilterAction::Continue);
-        }
         let Some(bytes) = body.as_ref().filter(|b| !b.is_empty()) else {
             return Ok(FilterAction::Continue);
         };
-        if !store_available(ctx) {
-            return Ok(FilterAction::Continue);
-        }
 
-        // Capture the proxy-issued pending approvals before taking the context.
-        let pending_approvals = pending_approvals_from_ctx(ctx);
         // A non-streaming response captures no SSE events, so the event log is
         // always empty here; only the buffered record is persisted.
         let PersistContext {
@@ -278,7 +345,7 @@ impl ResponseStoreFilter {
             return Ok(FilterAction::Continue);
         };
 
-        persist_response_blocking(&store, &record, &pending_approvals)?;
+        persist_response(&store, &record, pending_approvals_from_ctx(ctx)).await?;
         Ok(FilterAction::Continue)
     }
 
@@ -472,10 +539,17 @@ fn build_streaming_record(
     request_input: Option<Value>,
 ) -> Option<ResponseRecord> {
     let state = ctx.extensions.get::<ResponsesState>()?;
-    let response_object = state.response_object.clone();
+    let mut response_object = state.response_object.clone();
+    persist_citation_files(
+        &mut response_object,
+        &state.citation_files,
+        &state.restored_citation_file_ids,
+    );
+    inject_provenance(&mut response_object, is_gateway_managed_pipeline(ctx));
     // The durable record owns independent JSON. Materialize shared values only
     // at this persistence boundary, not while reading or projecting history.
-    let state_messages = (!state.persisted_messages.is_empty()).then(|| state.persisted_messages.clone().into_values());
+    let state_messages = (state.captures_persistence_history() && !state.persisted_messages.is_empty())
+        .then(|| state.persisted_messages.clone().into_values());
     build_record(
         response_object,
         owner,
@@ -497,11 +571,19 @@ fn build_buffered_record(
     owner: StateOwner,
     request_input: Option<Value>,
 ) -> Option<ResponseRecord> {
-    let json = decode_response_body(bytes)?;
+    let mut json = decode_response_body(bytes)?;
     let state = ctx.extensions.get::<ResponsesState>();
+    // Only the gateway writes the citation key; never store one from upstream.
+    strip_stored_citation_files(&mut json);
+    if let Some(state) = state {
+        persist_citation_files(&mut json, &state.citation_files, &state.restored_citation_file_ids);
+    }
+    inject_provenance(&mut json, is_gateway_managed_pipeline(ctx));
     // The durable record owns independent JSON. Materialize shared values only
     // at this persistence boundary, not while reading or projecting history.
-    let state_messages = state.map(|state| state.persisted_messages.clone().into_values());
+    let state_messages = state
+        .filter(|state| state.captures_persistence_history())
+        .map(|state| state.persisted_messages.clone().into_values());
     let plan = state.map_or(StoredOutputPlan::EMPTY, |state| StoredOutputPlan {
         reasoning_replay: &state.translated_reasoning_replay,
         collected_rounds: &state.collected_rounds,
@@ -662,13 +744,23 @@ pub(super) fn extract_response_id(path: &str) -> Option<&str> {
     (!id.is_empty() && !id.contains('/')).then_some(id)
 }
 
+/// Extract the response ID from a `/v1/responses/{id}/cancel` path.
+///
+/// Returns `None` if the path does not match the expected pattern.
+pub(super) fn extract_cancel_response_id(path: &str) -> Option<&str> {
+    let path = path.strip_suffix('/').unwrap_or(path);
+    let rest = path.strip_prefix("/v1/responses/")?;
+    let id = rest.strip_suffix("/cancel")?;
+    (!id.is_empty() && !id.contains('/')).then_some(id)
+}
+
 // -----------------------------------------------------------------------------
 // Persistence Arming
 // -----------------------------------------------------------------------------
 
 /// Mark this exchange as persistence-armed on the shared [`ResponsesState`].
 ///
-/// This is the exchange-scoped signal `mcp_dispatch` requires before emitting an
+/// This is the exchange-scoped signal `mcp_connector` requires before emitting an
 /// `mcp_approval_request`. It is set only when the request classifies as one
 /// whose response this filter will persist, so, unlike pipeline-scoped registry
 /// membership, it proves persistence is armed for THIS exchange and catches a
@@ -715,6 +807,219 @@ fn delete_not_found_rejection(id: &str) -> Rejection {
 }
 
 // -----------------------------------------------------------------------------
+// Cancel Response Helpers
+// -----------------------------------------------------------------------------
+
+/// Whether a stored response was created with background mode.
+///
+/// The OpenAI cancel contract permits cancellation only for background
+/// responses; a foreground record never legitimately carries `queued` or
+/// `in_progress`, so one in those states is rejected unchanged rather than
+/// transitioned.
+fn is_background_record(response_object: &Value) -> bool {
+    response_object
+        .get("background")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// Whether a stored response was persisted through a provider-owned pipeline.
+///
+/// Provider-owned records carry `_praxis_provenance: "provider_owned"`.
+/// Records without provenance (persisted before this field existed) are
+/// treated as provider-owned when they carry `background: true`, since
+/// the gateway-managed processor rejected background creates before
+/// provenance tracking was added.
+fn is_provider_owned_record(response_object: &Value) -> bool {
+    match response_object.get(STORED_PROVENANCE_KEY).and_then(Value::as_str) {
+        Some(p) => p == PROVENANCE_PROVIDER_OWNED,
+        None => true,
+    }
+}
+
+/// One cancel attempt: read the record, then act on its status.
+///
+/// Returns `None` when the compare-and-set claim lost a race and the caller
+/// should re-read, and `Some(action)` for every decided outcome.
+async fn try_cancel_once(store: &OwnerScopedResponseStore, id: &str) -> Option<FilterAction> {
+    let record = match load_for_cancel(store, id).await {
+        Ok(record) => record,
+        Err(action) => return Some(action),
+    };
+
+    // The owner-scoped lookup above must succeed before the configured
+    // upstream pipeline can receive a provider-owned cancel.
+    if is_background_record(&record.response_object) && is_provider_owned_record(&record.response_object) {
+        return Some(FilterAction::Continue);
+    }
+
+    let Some(status) = record
+        .response_object
+        .get("status")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+    else {
+        warn!(id, "stored response has no status field");
+        return Some(FilterAction::Reject(reject_store_error()));
+    };
+
+    dispatch_cancel(store, id, &status, record).await
+}
+
+/// Dispatch a local cancel based on record status and background eligibility.
+async fn dispatch_cancel(
+    store: &OwnerScopedResponseStore,
+    id: &str,
+    status: &str,
+    record: ResponseRecord,
+) -> Option<FilterAction> {
+    match (status, is_background_record(&record.response_object)) {
+        ("queued" | "in_progress", true) => try_claim_cancelled(store, id, record).await,
+        ("cancelled", _) => {
+            debug!(id, "cancel is idempotent for an already-cancelled response");
+            Some(cancel_success_rejection(record.response_object))
+        },
+        (other, _) => {
+            debug!(
+                id,
+                status = other,
+                "cancel rejected for a response that cannot be cancelled"
+            );
+            Some(FilterAction::Reject(cancel_terminal_rejection(id, other)))
+        },
+    }
+}
+
+/// Load the record a cancel targets, mapping lookup failures to actions.
+async fn load_for_cancel(store: &OwnerScopedResponseStore, id: &str) -> Result<ResponseRecord, FilterAction> {
+    match store.get_response(id).await {
+        Ok(Some(record)) => Ok(record),
+        Ok(None) => {
+            debug!(id, "response not found for cancel");
+            Err(FilterAction::Reject(reject_not_found(id)))
+        },
+        Err(e) => {
+            warn!(id, error = %e, "response cancel lookup failed");
+            Err(FilterAction::Reject(reject_store_error()))
+        },
+    }
+}
+
+/// Build a cancelled copy of the stored response object.
+///
+/// Returns `None` when the stored value is not a JSON object.
+fn build_cancelled_object(response_object: &Value) -> Option<Value> {
+    let mut cancelled = response_object.clone();
+    let object = cancelled.as_object_mut()?;
+    object.insert("status".to_owned(), Value::String("cancelled".to_owned()));
+    Some(cancelled)
+}
+
+/// Atomically claim a cancellable record for cancellation.
+///
+/// The stored object is cloned because the compare-and-set boundary needs an
+/// owned replacement document; only the status field changes.
+async fn try_claim_cancelled(
+    store: &OwnerScopedResponseStore,
+    id: &str,
+    record: ResponseRecord,
+) -> Option<FilterAction> {
+    let Some(cancelled) = build_cancelled_object(&record.response_object) else {
+        warn!(id, "stored response is not a JSON object");
+        return Some(FilterAction::Reject(reject_store_error()));
+    };
+
+    map_cas_outcome(
+        store
+            .compare_and_swap_response_object(id, &record.response_object, &cancelled)
+            .await,
+        id,
+        cancelled,
+    )
+}
+
+/// Translate a compare-and-set outcome into a cancel filter action.
+fn map_cas_outcome(result: Result<ResponseCasOutcome, StoreError>, id: &str, cancelled: Value) -> Option<FilterAction> {
+    match result {
+        Ok(ResponseCasOutcome::Applied) => {
+            debug!(id, "response cancelled");
+            Some(cancel_success_rejection(cancelled))
+        },
+        Ok(ResponseCasOutcome::Mismatch) => None,
+        Ok(ResponseCasOutcome::NotFound) => {
+            debug!(id, "response vanished before cancel claim");
+            Some(FilterAction::Reject(reject_not_found(id)))
+        },
+        Err(e) => {
+            warn!(id, error = %e, "response cancel claim failed");
+            Some(FilterAction::Reject(reject_store_error()))
+        },
+    }
+}
+
+/// Build the 200 rejection returning a stored response for the cancel endpoint.
+///
+/// Strips gateway-private keys (citation file map, provenance) so the
+/// response matches what `GET /v1/responses/{id}` returns. Takes ownership
+/// to avoid a redundant clone when the caller already holds an owned value.
+fn cancel_success_rejection(mut object: Value) -> FilterAction {
+    strip_stored_citation_files(&mut object);
+    strip_stored_provenance(&mut object);
+    match serde_json::to_vec(&object) {
+        Ok(body) => FilterAction::Reject(
+            Rejection::status(200)
+                .with_header("content-type", "application/json")
+                .with_body(body),
+        ),
+        Err(e) => {
+            warn!(error = %e, "cancel response serialization failed");
+            FilterAction::Reject(reject_store_error())
+        },
+    }
+}
+
+/// Build the 400 rejection for cancelling a terminal response.
+///
+/// The stored response is not modified.
+fn cancel_terminal_rejection(id: &str, status: &str) -> Rejection {
+    responses_error_rejection(
+        400,
+        "invalid_request_error",
+        &format!("Cannot cancel a response with status of '{status}'. (response id: '{id}')"),
+    )
+}
+
+/// Inject pipeline provenance into a response object before persistence.
+///
+/// Only background records carry provenance: the cancel handler checks it to
+/// distinguish gateway-managed from provider-owned jobs, and foreground
+/// records never reach that path.
+fn inject_provenance(response_object: &mut Value, gateway_managed: bool) {
+    let is_background = response_object
+        .get("background")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !is_background {
+        return;
+    }
+    if let Some(object) = response_object.as_object_mut() {
+        let provenance = if gateway_managed {
+            PROVENANCE_GATEWAY_MANAGED
+        } else {
+            PROVENANCE_PROVIDER_OWNED
+        };
+        object.insert(STORED_PROVENANCE_KEY.to_owned(), Value::String(provenance.to_owned()));
+    }
+}
+
+/// Remove the private provenance key before a stored response reaches a client.
+fn strip_stored_provenance(response_object: &mut Value) {
+    if let Some(object) = response_object.as_object_mut() {
+        object.remove(STORED_PROVENANCE_KEY);
+    }
+}
+
+// -----------------------------------------------------------------------------
 // Bypass Helpers
 // -----------------------------------------------------------------------------
 
@@ -738,6 +1043,28 @@ fn request_will_persist_response(ctx: &HttpFilterContext<'_>) -> bool {
         && !is_store_disabled(ctx)
 }
 
+/// Bound the Store's buffered response before it owns another payload copy.
+fn response_buffer_limit(ctx: &HttpFilterContext<'_>) -> usize {
+    if !is_responses_create(&ctx.request.method, ctx.request.uri.path()) {
+        return MAX_JSON_BODY_BYTES;
+    }
+    ctx.extensions
+        .get::<super::super::AgenticBudgetPolicy>()
+        .map_or(MAX_JSON_BODY_BYTES, |policy| {
+            MAX_JSON_BODY_BYTES.min(policy.max_irr_response_bytes())
+        })
+}
+
+/// The request validator must attach the shared budget before Store copies input.
+fn missing_create_budget(ctx: &HttpFilterContext<'_>) -> bool {
+    is_responses_create(&ctx.request.method, ctx.request.uri.path())
+        && ctx.extensions.get::<super::super::AgenticBudgetPolicy>().is_some()
+        && ctx
+            .extensions
+            .get::<ResponsesState>()
+            .is_none_or(|state| state.simple_budget.is_none())
+}
+
 /// Check whether rehydrate needs the store before the request phase.
 fn request_needs_rehydrate_store(ctx: &HttpFilterContext<'_>) -> bool {
     ctx.request.method == http::Method::POST
@@ -747,7 +1074,7 @@ fn request_needs_rehydrate_store(ctx: &HttpFilterContext<'_>) -> bool {
 
 /// Return whether the request references a conversation.
 fn has_conversation(ctx: &HttpFilterContext<'_>) -> bool {
-    ctx.get_metadata("openai_responses_request.has_conversation") == Some("true")
+    ctx.filter_metadata.get("openai_responses_request.has_conversation") == Some("true")
 }
 
 /// Return whether the request method is not persistable.
@@ -759,9 +1086,18 @@ fn is_non_post_request(ctx: &HttpFilterContext<'_>) -> bool {
     skip
 }
 
+/// Whether the managed request processor ran for this request.
+///
+/// The managed processor generates `responses.response_id`; the standalone
+/// classifier does not set this key. Presence distinguishes gateway-managed
+/// from provider-owned pipelines at persist time.
+fn is_gateway_managed_pipeline(ctx: &HttpFilterContext<'_>) -> bool {
+    ctx.filter_metadata.contains_key("responses.response_id")
+}
+
 /// Return whether the request is not a Responses API request.
 fn is_non_responses_format(ctx: &HttpFilterContext<'_>) -> bool {
-    let format = ctx.get_metadata("openai_responses_request.format");
+    let format = ctx.filter_metadata.get("openai_responses_request.format");
     let skip = !is_responses_format(ctx);
     if skip {
         trace!(format = ?format, "skipping non-responses format");
@@ -771,12 +1107,12 @@ fn is_non_responses_format(ctx: &HttpFilterContext<'_>) -> bool {
 
 /// Return whether the request is classified as a Responses API request.
 fn is_responses_format(ctx: &HttpFilterContext<'_>) -> bool {
-    ctx.get_metadata("openai_responses_request.format") == Some("openai_responses")
+    ctx.filter_metadata.get("openai_responses_request.format") == Some("openai_responses")
 }
 
 /// Return whether the request explicitly disabled persistence.
 fn is_store_disabled(ctx: &HttpFilterContext<'_>) -> bool {
-    let skip = ctx.get_metadata("openai_responses_request.store") == Some("false");
+    let skip = ctx.filter_metadata.get("openai_responses_request.store") == Some("false");
     if skip {
         trace!("skipping persistence (store=false)");
     }
@@ -785,7 +1121,7 @@ fn is_store_disabled(ctx: &HttpFilterContext<'_>) -> bool {
 
 /// Return whether the request uses streaming responses.
 fn is_streaming_request(ctx: &HttpFilterContext<'_>) -> bool {
-    ctx.get_metadata("openai_responses_request.stream") == Some("true")
+    ctx.filter_metadata.get("openai_responses_request.stream") == Some("true")
 }
 
 /// Return whether this is a streaming replay retrieval
@@ -820,18 +1156,20 @@ fn streaming_terminal_emitted(ctx: &HttpFilterContext<'_>) -> bool {
 
 /// Return whether the request references a previous response.
 fn has_previous_response_id(ctx: &HttpFilterContext<'_>) -> bool {
-    ctx.get_metadata("openai_responses_request.has_previous_response_id") == Some("true")
+    ctx.filter_metadata
+        .get("openai_responses_request.has_previous_response_id")
+        == Some("true")
 }
 
 /// Check whether persistence was skipped during the response phase.
 fn should_skip_persist(ctx: &HttpFilterContext<'_>) -> bool {
-    should_skip(ctx) || ctx.get_metadata("responses.skip_persist") == Some("true")
+    should_skip(ctx) || ctx.filter_metadata.get("responses.skip_persist") == Some("true")
 }
 
 /// Return whether stream parsing or lifecycle completion failed.
 fn stream_has_errors(ctx: &HttpFilterContext<'_>) -> bool {
-    ctx.get_metadata("responses.stream_parse_error") == Some("true")
-        || ctx.get_metadata("responses.stream_incomplete") == Some("true")
+    ctx.filter_metadata.get("responses.stream_parse_error") == Some("true")
+        || ctx.filter_metadata.get("responses.stream_incomplete") == Some("true")
         || ctx
             .extensions
             .get::<ResponseStoreRequestState>()
@@ -856,7 +1194,7 @@ fn response_is_persistable(ctx: &mut HttpFilterContext<'_>) -> bool {
 
     if !resp.status.is_success() {
         trace!(status = %resp.status, "skipping persistence for non-2xx response");
-        ctx.set_metadata("responses.skip_persist", "true");
+        ctx.record_ai_metadata("responses.skip_persist", "true");
         return false;
     }
 
@@ -868,21 +1206,14 @@ fn response_is_persistable(ctx: &mut HttpFilterContext<'_>) -> bool {
     let is_persistable_content = is_json_content_type(content_type) || is_event_stream_content_type(content_type);
     if !is_persistable_content {
         trace!("skipping persistence for non-persistable content type");
-        ctx.set_metadata("responses.skip_persist", "true");
+        ctx.record_ai_metadata("responses.skip_persist", "true");
         return false;
     }
 
     true
 }
 
-/// Persist a response record synchronously via [`block_in_place`].
-///
-/// Uses the current Tokio runtime handle to drive the async
-/// `persist` call without yielding back to Pingora's
-/// synchronous `response_body_filter`. This guarantees the record
-/// is durable before the response reaches the client, preventing
-/// races where a subsequent `DELETE /v1/responses/{id}` arrives
-/// before the upsert completes.
+/// Persist the response before the hook releases the completed body.
 ///
 /// Any server-owned pending approval requests the proxy emitted on this turn are
 /// recorded in the **same transaction** as the response, so a follow-up
@@ -893,9 +1224,7 @@ fn response_is_persistable(ctx: &mut HttpFilterContext<'_>) -> bool {
 /// pending approval. `persist_response_with_pending_approvals` is insert-if-absent
 /// for the approvals, so re-persisting the same response never resets an
 /// already-consumed approval.
-///
-/// [`block_in_place`]: tokio::task::block_in_place
-fn persist_response_blocking(
+async fn persist_response(
     store: &OwnerScopedResponseStore,
     record: &ResponseRecord,
     pending_approvals: &[PendingApprovalRecord],
@@ -907,27 +1236,22 @@ fn persist_response_blocking(
         "persisting response"
     );
 
-    let handle = tokio::runtime::Handle::current();
-    tokio::task::block_in_place(|| {
-        handle.block_on(async {
-            store
-                .persist_response_with_pending_approvals(record, pending_approvals)
-                .await
-        })
-    })
-    .map_err(|e| -> FilterError { Box::new(e) })
+    store
+        .persist_response_with_pending_approvals(record, pending_approvals)
+        .await
+        .map_err(|e| -> FilterError { Box::new(e) })
 }
 
-/// Flush the captured replay event log synchronously, right after the response
-/// record is durable and before the terminal frame is released.
+/// Flush the captured replay log after the response record is durable
+/// and before releasing the terminal frame.
 ///
-/// Mirrors [`persist_response_blocking`]'s durability guarantee (#937): an
+/// Mirrors [`persist_response`]'s durability guarantee (#937): an
 /// append failure propagates so the client never observes a terminal frame for a
 /// response whose replay log did not persist. When capture went over budget or
 /// the decoder was poisoned, the partial log is dropped entirely — the response
 /// stays retrievable as JSON but is not replayable, which the terminal-event
 /// gate on the GET replay path enforces.
-fn flush_event_log_blocking(
+async fn flush_event_log(
     store: &OwnerScopedResponseStore,
     record: &ResponseRecord,
     events: Vec<CapturedEvent>,
@@ -961,8 +1285,9 @@ fn flush_event_log_blocking(
         .collect();
 
     debug!(id = %record.id, events = records.len(), "persisting replay event log");
-    let handle = tokio::runtime::Handle::current();
-    tokio::task::block_in_place(|| handle.block_on(async { store.append_events(&record.id, &records).await }))
+    store
+        .append_events(&record.id, &records)
+        .await
         .map_err(|e| -> FilterError { Box::new(e) })
 }
 
@@ -975,15 +1300,11 @@ fn is_terminal_event_type(event_type: &str) -> bool {
     )
 }
 
-/// Snapshot the proxy-issued pending approvals from request-scoped state.
-///
-/// Cloned because the record is written on the blocking store hook after `ctx`
-/// is re-borrowed to build the response record; the buffer is small (one entry
-/// per approval the proxy issued this turn).
-fn pending_approvals_from_ctx(ctx: &HttpFilterContext<'_>) -> Vec<PendingApprovalRecord> {
+/// Borrow the approvals after building the record so persistence needs no copy.
+fn pending_approvals_from_ctx<'a>(ctx: &'a HttpFilterContext<'_>) -> &'a [PendingApprovalRecord] {
     ctx.extensions
         .get::<ResponsesState>()
-        .map(|state| state.pending_approvals.clone())
+        .map(|state| state.pending_approvals.as_slice())
         .unwrap_or_default()
 }
 
@@ -998,11 +1319,11 @@ impl HttpFilter for ResponseStoreFilter {
     }
 
     fn request_body_access(&self) -> BodyAccess {
-        BodyAccess::ReadOnly
+        BodyAccess::ReadOnly(praxis_filter::BodyRequirement::Optional)
     }
 
     fn bound_upstream_request_body_access(&self) -> BodyAccess {
-        BodyAccess::ReadOnly
+        BodyAccess::ReadOnly(praxis_filter::BodyRequirement::Optional)
     }
 
     fn request_body_mode(&self) -> BodyMode {
@@ -1012,7 +1333,7 @@ impl HttpFilter for ResponseStoreFilter {
     }
 
     fn response_body_access(&self) -> BodyAccess {
-        BodyAccess::ReadOnly
+        BodyAccess::ReadOnly(praxis_filter::BodyRequirement::Optional)
     }
 
     /// Streaming by default. Non-streaming Responses requests select a
@@ -1033,9 +1354,14 @@ impl HttpFilter for ResponseStoreFilter {
             return self.handle_get_request(ctx).await;
         }
 
+        if let Some(action) = self.try_handle_cancel(ctx).await? {
+            return Ok(action);
+        }
+
         if is_responses_format(ctx) && !is_streaming_request(ctx) {
+            let max_bytes = response_buffer_limit(ctx);
             ctx.set_response_body_mode(BodyMode::StreamBuffer {
-                max_bytes: Some(MAX_JSON_BODY_BYTES),
+                max_bytes: Some(max_bytes),
             });
         }
 
@@ -1072,20 +1398,35 @@ impl HttpFilter for ResponseStoreFilter {
         if !end_of_stream || ctx.request.method != http::Method::POST {
             return Ok(FilterAction::Continue);
         }
+        if missing_create_budget(ctx) {
+            return Ok(FilterAction::Reject(responses_error_rejection(
+                500,
+                "server_error",
+                "agentic retained-payload policy was not attached before Store input capture",
+            )));
+        }
         if let Err(action) = capture_persistence_owner(ctx) {
             return Ok(action);
         }
-        if !should_skip(ctx)
-            && let Some(input) = extract_request_input(body)
-        {
-            capture_request_input(ctx, input);
+        if !should_skip(ctx) {
+            // Reuse the input already decoded into ResponsesState (#1618) instead
+            // of re-parsing the whole request body. A standalone store passthrough
+            // without a managed/translation filter has no state, so fall back to
+            // parsing the body for input in that case.
+            let input = match ctx.extensions.get::<ResponsesState>() {
+                Some(state) => input_echo_value(state),
+                None => extract_request_input(body),
+            };
+            if let Some(input) = input {
+                capture_request_input(ctx, input);
+            }
         }
         if should_init_store_for_request(ctx) {
             if !store_available(ctx) {
                 return Ok(FilterAction::Reject(reject_store_error()));
             }
             // Publish the exchange-scoped persistence-armed marker so a
-            // downstream approval pause (mcp_dispatch) can tell that THIS
+            // downstream approval pause (mcp_connector) can tell that THIS
             // response will be persisted, not merely that a store is provisioned
             // somewhere in the pipeline.
             arm_persistence_if_persisting(ctx);
@@ -1120,7 +1461,7 @@ impl HttpFilter for ResponseStoreFilter {
         Ok(FilterAction::Continue)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,
@@ -1139,20 +1480,19 @@ impl HttpFilter for ResponseStoreFilter {
             if !end_of_stream {
                 // Deferred and locally encoded terminals can both reach this
                 // pre-IRR filter before EOS. Once either marker is set,
-                // `response_object` is canonical: persist synchronously BEFORE
-                // releasing the chunk.
+                // `response_object` is canonical. Await persistence before releasing the chunk.
                 if streaming_terminal_emitted(ctx)
                     && ctx.extensions.get::<StreamingResponsePersistenceAttempted>().is_none()
                 {
                     // `persist_from_streaming_state` returns `Continue` once the
                     // record is durable (or persistence is legitimately skipped,
-                    // e.g. no store configured); we still release the frame
+                    // e.g. an incomplete stream). We still release the frame
                     // ourselves in that case. Anything else is a fail-closed
                     // decision — a `Reject` when the immutable owner/request
                     // state is missing (#1197), or an `Err` on a persistence
                     // failure — and must be propagated so the client never
                     // observes `response.completed` for an unpersisted record.
-                    match Self::persist_from_streaming_state(ctx)? {
+                    match Self::persist_from_streaming_state(ctx).await? {
                         FilterAction::Continue => {},
                         action => return Ok(action),
                     }
@@ -1166,14 +1506,14 @@ impl HttpFilter for ResponseStoreFilter {
             if ctx.extensions.get::<StreamingResponsePersistenceAttempted>().is_some() {
                 return Ok(FilterAction::Continue);
             }
-            return Self::persist_from_streaming_state(ctx);
+            return Self::persist_from_streaming_state(ctx).await;
         }
 
         if !end_of_stream {
             return Ok(FilterAction::Continue);
         }
 
-        Self::persist_from_buffered_body(ctx, body)
+        Self::persist_from_buffered_body(ctx, body).await
     }
 }
 
@@ -1227,7 +1567,7 @@ impl ResponseStoreFilter {
     ///
     /// With `stream=true` this serves an incremental SSE replay of the stored
     /// event log ([`serve_replay`]); otherwise it returns the stored response
-    /// object as JSON, unchanged.
+    /// object as JSON, minus gateway-private continuation metadata.
     async fn handle_get_response(&self, ctx: &HttpFilterContext<'_>, id: &str) -> FilterAction {
         let parsed = match parse_get_response_query(ctx.request.uri.query()) {
             Ok(parsed) => parsed,
@@ -1253,11 +1593,14 @@ impl ResponseStoreFilter {
         }
     }
 
-    /// Serve the stored response object as JSON, unchanged.
+    /// Serve the stored response object as JSON, minus gateway-private
+    /// continuation metadata.
     async fn serve_stored_json(store: &OwnerScopedResponseStore, id: &str) -> FilterAction {
         debug!(response_id = id, "retrieving stored response");
         match store.get_response(id).await {
-            Ok(Some(record)) => {
+            Ok(Some(mut record)) => {
+                strip_stored_citation_files(&mut record.response_object);
+                strip_stored_provenance(&mut record.response_object);
                 let body = serde_json::to_vec(&record.response_object).unwrap_or_default();
                 FilterAction::Reject(
                     Rejection::status(200)
@@ -1336,6 +1679,11 @@ fn build_input_items_response(
 ) -> FilterAction {
     match list_input_items(record, params, includes) {
         Ok(page) => build_input_items_ok(id, &page),
+        Err(StoreError::NotFound) => {
+            let after_cursor = params.cursor.as_deref().unwrap_or_default();
+            debug!(response_id = id, after_cursor, "input_items after cursor not found");
+            FilterAction::Reject(reject_item_not_found(after_cursor))
+        },
         Err(StoreError::InvalidInput(msg)) => {
             debug!(response_id = id, error = %msg, "invalid input_items pagination parameter");
             FilterAction::Reject(reject_invalid_input(&msg))
@@ -1575,6 +1923,15 @@ fn reject_not_found(id: &str) -> Rejection {
         404,
         "invalid_request_error",
         &format!("No response found with id '{id}'."),
+    )
+}
+
+/// Build a 404 when `after` names an item that is not on this response.
+fn reject_item_not_found(item_id: &str) -> Rejection {
+    responses_error_rejection(
+        404,
+        "invalid_request_error",
+        &format!("No item found with id '{item_id}'."),
     )
 }
 

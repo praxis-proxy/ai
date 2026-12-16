@@ -6,7 +6,9 @@ description: >-
   must grant `id-token: write` for AWS OIDC.
 inputs:
   aws-region:
-    description: AWS region hosting the runner (e.g. us-east-2).
+    description: >-
+      AWS region the runner launched in, from start-ec2-runner's
+      `ec2-instance-region` output.
     required: true
   aws-role-arn:
     description: IAM role ARN assumed via GitHub OIDC to terminate the instance.
@@ -30,14 +32,14 @@ runs:
   using: composite
   steps:
     - name: Configure AWS credentials
-      uses: aws-actions/configure-aws-credentials@5579c002bb4778aa43395ef1df492868a9a1c83f # v4.0.2
+      uses: aws-actions/configure-aws-credentials@e3dd6a429d7300a6a4c196c26e071d42e0343502 # v4.0.2
       with:
         role-to-assume: ${{ inputs.aws-role-arn }}
         aws-region: ${{ inputs.aws-region }}
         role-session-name: ${{ inputs.role-session-name }}
 
     - name: Stop EC2 runner
-      uses: machulav/ec2-github-runner@a8c20fc0876503410b2b966c124abc2311984ce2 # v2.3.9
+      uses: machulav/ec2-github-runner@343a1b2ae682e681c3cec9a235d882da17ff04ef # v2.6.1
       with:
         mode: stop
         github-token: ${{ inputs.github-token }}

@@ -44,6 +44,15 @@ pub struct ResponseRecord {
     pub messages: serde_json::Value,
 }
 
+/// A Store record admitted against the caller's retained-payload allowance.
+#[derive(Clone, Debug)]
+pub struct BudgetedRecord<T> {
+    /// Decoded record.
+    pub record: T,
+    /// Byte-and-structure allowance measured before JSON tree construction.
+    pub charge_bytes: usize,
+}
+
 // -----------------------------------------------------------------------------
 // ConversationRecord
 // -----------------------------------------------------------------------------
@@ -74,6 +83,19 @@ pub struct ConversationRecord {
     /// stale arrays; a `legacy_messages` prefix remains authoritative alongside
     /// ordered item rows. Use the history read boundary for replay.
     pub messages: serde_json::Value,
+}
+
+/// Public conversation fields captured under the item mutation's parent lock.
+///
+/// Excludes message history so returning a deletion result never buffers items.
+#[derive(Debug)]
+pub struct ConversationSnapshot {
+    /// Conversation identifier.
+    pub conversation_id: String,
+    /// Original creation timestamp.
+    pub created_at: i64,
+    /// Metadata observed while the mutation holds the parent lock.
+    pub metadata: serde_json::Value,
 }
 
 // -----------------------------------------------------------------------------
@@ -186,6 +208,32 @@ pub struct ResponseEventRecord {
 }
 
 // -----------------------------------------------------------------------------
+// ResponseCasOutcome
+// -----------------------------------------------------------------------------
+
+/// Result of a conditional response-object write.
+///
+/// Returned by [`compare_and_swap_response_object`]. The three variants let a
+/// caller tell a lost race apart from an absent record without a second read,
+/// which is what lets a cancellation handler answer "already finished" with a
+/// conflict and "no such response" with a not-found.
+///
+/// [`compare_and_swap_response_object`]: crate::ResponseStore::compare_and_swap_response_object
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResponseCasOutcome {
+    /// The stored object matched the expected value and was replaced.
+    Applied,
+
+    /// The record exists in this owner scope but no longer holds the expected
+    /// object, so a concurrent writer won the race and nothing was written.
+    Mismatch,
+
+    /// No record with this id exists in this owner scope. Indistinguishable
+    /// from a record owned by a different principal, by design.
+    NotFound,
+}
+
+// -----------------------------------------------------------------------------
 // EventLogStatus
 // -----------------------------------------------------------------------------
 
@@ -219,6 +267,52 @@ pub enum EventLogStatus {
 }
 
 // -----------------------------------------------------------------------------
+// SweepStats
+// -----------------------------------------------------------------------------
+
+/// Statistics from a single `sweep_expired` call.
+///
+/// Each field counts the number of rows deleted from one table.
+/// Tables are swept independently; backends may process them in any
+/// order or in parallel within the batch limit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SweepStats {
+    /// Responses deleted.
+    pub responses: u64,
+
+    /// Conversations deleted.
+    pub conversations: u64,
+
+    /// Conversation items deleted.
+    pub items: u64,
+
+    /// Pending approvals deleted.
+    pub pending_approvals: u64,
+
+    /// Response events deleted.
+    pub events: u64,
+}
+
+impl SweepStats {
+    /// Returns the maximum count across all tables.
+    ///
+    /// Callers loop until `max_table() < batch_size` to ensure
+    /// all tables are exhausted.
+    pub fn max_table(&self) -> u64 {
+        self.responses
+            .max(self.conversations)
+            .max(self.items)
+            .max(self.pending_approvals)
+            .max(self.events)
+    }
+
+    /// Returns the total number of rows deleted across all tables.
+    pub fn total(&self) -> u64 {
+        self.responses + self.conversations + self.items + self.pending_approvals + self.events
+    }
+}
+
+// -----------------------------------------------------------------------------
 // StoreError
 // -----------------------------------------------------------------------------
 
@@ -243,6 +337,9 @@ pub enum StoreError {
 
     /// Store not initialized or unavailable.
     Unavailable(String),
+
+    /// A bounded read would materialize more payload than its caller permits.
+    PayloadTooLarge,
 }
 
 impl fmt::Display for StoreError {
@@ -253,6 +350,7 @@ impl fmt::Display for StoreError {
             Self::InvalidInput(msg) => write!(f, "invalid input: {msg}"),
             Self::Serialization(msg) => write!(f, "serialization error: {msg}"),
             Self::Unavailable(msg) => write!(f, "store unavailable: {msg}"),
+            Self::PayloadTooLarge => write!(f, "stored payload exceeds request limit"),
         }
     }
 }

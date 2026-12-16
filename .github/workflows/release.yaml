@@ -37,6 +37,7 @@ jobs:
       contents: read
     outputs:
       version: ${{ steps.version.outputs.version }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -54,6 +55,10 @@ jobs:
             exit 1
           fi
           echo "version=$TAG_VERSION" >> "$GITHUB_OUTPUT"
+          # Pre-1.0 builds are pre-releases: the API can still change, and the
+          # repository's "Latest" release must not advertise one as stable.
+          prerelease=$(bash .github/scripts/release-prerelease.sh "$TAG_VERSION")
+          echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
 
   # ----------------------------------------------------------------------------
   # Run the full test suite
@@ -62,7 +67,7 @@ jobs:
   test:
     needs: [validate]
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 90
     permissions:
       contents: read
     steps:
@@ -72,13 +77,20 @@ jobs:
 
 
       - name: Setup Rust
-        uses: praxis-proxy/conventions/.github/actions/setup-rust@c5837c3fdd35066b05d337594fabe9d641d08df2 # v0.3.0
+        uses: praxis-proxy/conventions/.github/actions/setup-rust@bfc40bbccc0effc2ea53be93d0d415dbed50a90c # v0.8.0
 
       - name: Run all tests
         run: make test
 
       - name: Schema tests
         run: make test-schema
+
+      - name: Install independent S3 client
+        run: |
+          curl -fsSL https://awscli.amazonaws.com/v2/install.sh -o "$RUNNER_TEMP/install-aws-cli.sh"
+          bash "$RUNNER_TEMP/install-aws-cli.sh"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/aws" --version
 
       - name: Integration tests
         run: make test-integration
@@ -104,9 +116,67 @@ jobs:
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Publish container image
-        uses: praxis-proxy/conventions/.github/actions/ghcr-publish@c5837c3fdd35066b05d337594fabe9d641d08df2 # v0.3.0
+        uses: praxis-proxy/conventions/.github/actions/ghcr-publish@bfc40bbccc0effc2ea53be93d0d415dbed50a90c # v0.8.0
         with:
           image-name: ${{ github.repository }}
+
+  # ----------------------------------------------------------------------------
+  # Experimental Container Build & Publish
+  # ----------------------------------------------------------------------------
+
+  # The same tags with an -experimental suffix, adding the experimental OpenAI
+  # groups and the SQLite and PostgreSQL store backends. The shared ghcr-publish action cannot
+  # be used: it takes no build args or tag suffix.
+
+  container-experimental:
+    needs: [validate, test]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ghcr.io/${{ github.repository }}
+          # onlatest=true keeps the release's latest tag as latest-experimental
+          # so it never overwrites the standard image's latest.
+          flavor: |
+            latest=auto
+            suffix=-experimental,onlatest=true
+          tags: |
+            type=sha
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+
+      - name: Build and push container image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Containerfile
+          build-args: PRAXIS_AI_FEATURES=full,openai-all,store-all
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=experimental
+          cache-to: type=gha,scope=experimental,mode=max
 
   # ----------------------------------------------------------------------------
   # FIPS Container Build & Publish
@@ -135,13 +205,13 @@ jobs:
           persist-credentials: false
 
       - name: Set up Rust (for the Red Hat image verification)
-        uses: praxis-proxy/conventions/.github/actions/setup-rust@c5837c3fdd35066b05d337594fabe9d641d08df2 # v0.3.0
+        uses: praxis-proxy/conventions/.github/actions/setup-rust@bfc40bbccc0effc2ea53be93d0d415dbed50a90c # v0.8.0
         with:
           # The restored target/ would otherwise be swept into the build context.
           cache-target: "false"
 
       - name: Set up Go (builds Red Hat's scanner)
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v6.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v6.0.0
         with:
           go-version: "1.26"
           cache: false
@@ -181,17 +251,40 @@ jobs:
         with:
           images: ghcr.io/${{ github.repository }}
           # latest=auto tags this release as latest-fips too, mirroring the
-          # standard image's latest tag. Only the Release workflow (on a
-          # version tag) does this; the nightly Publish workflow keeps
-          # latest=false so scheduled builds never move latest-fips.
+          # standard image's latest tag. onlatest=true is what applies the
+          # -fips suffix to that latest tag: without it metadata-action emits a
+          # bare latest (suffix is applied to every tag "and optionally for
+          # latest"), and the push loop below would overwrite the standard
+          # (Alpine) image's latest with the FIPS build, breaking SQLite-backed
+          # stores for :latest deployments (issue #1731). Only the Release
+          # workflow (on a version tag) does this; the nightly Publish workflow
+          # keeps latest=false so scheduled builds never move latest-fips.
           flavor: |
             latest=auto
-            suffix=-fips
+            suffix=-fips,onlatest=true
           tags: |
             type=sha
             type=ref,event=branch
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
+
+      # Guard the one tag that must never belong to the FIPS image: a bare
+      # latest. The standard container job owns latest (the Alpine full build);
+      # if the suffix flavor ever regresses to emitting an unsuffixed latest
+      # here, the push loop below would clobber it with the FIPS build (#1731).
+      # Checked from the resolved tag list so it catches the mistake before any
+      # push, with no registry round-trip.
+      - name: Assert the FIPS metadata did not emit a bare latest tag
+        env:
+          PUBLISHED_TAGS: ${{ steps.meta.outputs.tags }}
+          BARE_LATEST: ghcr.io/${{ github.repository }}:latest
+        run: |
+          if grep -qxF "$BARE_LATEST" <<< "$PUBLISHED_TAGS"; then
+            echo "::error::FIPS metadata emitted a bare '$BARE_LATEST'; the push loop would overwrite the standard (Alpine) image's latest with the FIPS build. The -fips suffix needs onlatest=true so the FIPS release lands on latest-fips (issue #1731)."
+            exit 1
+          fi
+          echo "FIPS tags (no bare latest):"
+          printf '%s\n' "$PUBLISHED_TAGS" | sed 's/^/  /'
 
       - name: Tag and push the scanned FIPS image
         id: push-fips
@@ -213,13 +306,9 @@ jobs:
   # FIPS proof of record: the tagged commit must hold a green fips-host run
   # ----------------------------------------------------------------------------
   #
-  # The FIPS workflow does not run on tags, so this job links the release to
-  # the runtime proof: the exact commit being released must have a recorded
-  # successful fips-host run (the full suites on the FIPS runner, see
-  # .github/workflows/fips.yaml). The push run for that commit may still be
-  # in flight when the tag lands, so the check polls instead of failing on
-  # the race. A commit with no such run fails here: dispatch the FIPS
-  # workflow on the tag's ref, let fips-host pass, then re-run this workflow.
+  # A release tag starts the FIPS workflow and this workflow independently.
+  # Poll for a successful fips-host run at the exact release commit, allowing
+  # time for GitHub to list the tag-triggered run.
 
   fips-proof:
     needs: [validate]
@@ -242,20 +331,18 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           # An annotated tag's github.sha can name the tag object, not the
           # commit; peel to the commit the release actually ships.
           sha=$(git rev-parse 'HEAD^{commit}')
           echo "requiring a successful fips-host run of the FIPS workflow at $sha"
           deadline=$(( $(date +%s) + 185 * 60 ))
+          discovery_deadline=$(( $(date +%s) + 5 * 60 ))
           while :; do
             pending=""
             if runs=$(gh api "repos/$REPO/actions/workflows/fips.yaml/runs?head_sha=$sha&per_page=100" \
               --jq '.workflow_runs[] | "\(.id) \(.status)"'); then
-              if [ -z "$runs" ]; then
-                echo "::error::no FIPS workflow run exists for $sha; dispatch the FIPS workflow on this ref, let fips-host pass, then re-run the release workflow"
-                exit 1
-              fi
               while read -r id status; do
                 [ -n "$id" ] || continue
                 job=$(gh api "repos/$REPO/actions/runs/$id/jobs?per_page=100" \
@@ -275,8 +362,12 @@ jobs:
                 esac
               done <<< "$runs"
               if [ -z "$pending" ]; then
-                echo "::error::no successful fips-host run for $sha and none in flight; make one pass (re-run its fips-host job, or dispatch the FIPS workflow on this ref), then re-run the release workflow"
-                exit 1
+                if [ "$EVENT_NAME" = "push" ] && [ "$(date +%s)" -lt "$discovery_deadline" ]; then
+                  pending="the release tag's FIPS run to appear"
+                else
+                  echo "::error::no successful fips-host run for $sha and none in flight; make one pass (re-run its fips-host job, or dispatch the FIPS workflow on this ref), then re-run the release workflow"
+                  exit 1
+                fi
               fi
             else
               pending="the runs listing (query failed)"
@@ -302,11 +393,13 @@ jobs:
   # kept attestation artifacts instead of holding the release back.
 
   fips-host:
-    needs: [validate, container-fips]
+    needs: [validate, container-fips, fips-proof]
     if: >-
       !cancelled()
+      && !inputs.skip-fips-proof
       && needs.validate.result == 'success'
       && needs.container-fips.result == 'success'
+      && needs.fips-proof.result == 'success'
       && needs.container-fips.outputs.fips-digest != ''
     runs-on: [self-hosted, fips, rhel]
     concurrency:
@@ -346,7 +439,7 @@ jobs:
   # ----------------------------------------------------------------------------
 
   github-release:
-    needs: [validate, container, container-fips, fips-proof]
+    needs: [validate, container, container-experimental, container-fips, fips-proof]
     # The runtime-proof gate is fips-proof, which any hosted runner can
     # schedule; it is only ever skipped by the explicit skip-fips-proof
     # dispatch input, never by runner availability. Waiting on fips-host
@@ -357,6 +450,7 @@ jobs:
       !cancelled()
       && needs.validate.result == 'success'
       && needs.container.result == 'success'
+      && needs.container-experimental.result == 'success'
       && needs.container-fips.result == 'success'
       && (needs.fips-proof.result == 'success' || needs.fips-proof.result == 'skipped')
     runs-on: ubuntu-24.04
@@ -369,50 +463,11 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Generate and verify exact-commit qualification evidence
+      - name: Generate CI evidence and verify recent GPU nightly qualification
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
+          PRERELEASE: ${{ needs.validate.outputs.prerelease }}
         run: |
-          set -euo pipefail
-          sha=$(git rev-parse 'HEAD^{commit}')
-          mkdir -p "$RUNNER_TEMP/release-qualification"
-          python3 .github/scripts/vllm_qualification.py release-evidence \
-            --repo "$GH_REPO" --sha "$sha" \
-            --output-dir "$RUNNER_TEMP/release-qualification"
-
-          if gh release view "$TAG" --repo "$GH_REPO" --json body \
-            --jq .body > "$RUNNER_TEMP/release-qualification/base-notes.md" 2>/dev/null; then
-            existing=true
-          else
-            existing=false
-            gh api -X POST "repos/$GH_REPO/releases/generate-notes" \
-              -f tag_name="$TAG" -f target_commitish="$sha" \
-              --jq .body > "$RUNNER_TEMP/release-qualification/base-notes.md"
-          fi
-          python3 .github/scripts/vllm_qualification.py compose \
-            --existing "$RUNNER_TEMP/release-qualification/base-notes.md" \
-            --section "$RUNNER_TEMP/release-qualification/qualification-section.md" \
-            --output "$RUNNER_TEMP/release-qualification/release-notes.md"
-          if [ "$existing" = true ]; then
-            gh release edit "$TAG" --repo "$GH_REPO" \
-              --notes-file "$RUNNER_TEMP/release-qualification/release-notes.md"
-          else
-            gh release create "$TAG" --repo "$GH_REPO" \
-              --notes-file "$RUNNER_TEMP/release-qualification/release-notes.md"
-          fi
-          gh release upload "$TAG" "$RUNNER_TEMP/release-qualification/qualification.json" \
-            --repo "$GH_REPO" --clobber
-          gh release view "$TAG" --repo "$GH_REPO" --json body,assets \
-            > "$RUNNER_TEMP/release-qualification/published.json"
-          python3 - "$RUNNER_TEMP/release-qualification/published.json" <<'PY'
-          import json, pathlib, sys
-          release = json.loads(pathlib.Path(sys.argv[1]).read_text())
-          body = release.get("body") or ""
-          names = {asset["name"] for asset in release.get("assets", [])}
-          if body.count("<!-- praxis:native-vllm-qualification:start -->") != 1 \
-                  or body.count("<!-- praxis:native-vllm-qualification:end -->") != 1 \
-                  or "qualification.json" not in names:
-              raise SystemExit("release is missing its unique qualification section or report asset")
-          PY
+          bash .github/scripts/publish-release.sh

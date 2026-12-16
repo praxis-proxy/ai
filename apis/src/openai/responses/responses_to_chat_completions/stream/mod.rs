@@ -41,13 +41,16 @@ use self::{
     framing::{Framing, FramingError},
     reasoning::ReasoningState,
 };
-use crate::openai::translation::{
-    chat_completions::{
-        ResponseContext, chat_response_to_response_resource, context_has_web_search,
-        function_call_output_item_from_parts, in_progress_response_resource, message_output_item, output_text_item,
-        refusal_item, web_search_call_output_item_from_parts,
+use crate::openai::{
+    responses::state::ResponsesState,
+    translation::{
+        chat_completions::{
+            ResponseContext, chat_response_to_response_resource, function_call_output_item_from_parts,
+            in_progress_response_resource_with_service_tier, message_item_id, message_output_item, output_text_item,
+            refusal_item, tools_have_web_search, web_search_call_output_item_from_parts,
+        },
+        reasoning::{ReasoningOptions, reasoning_item_id},
     },
-    reasoning::{ReasoningOptions, reasoning_item_id},
 };
 
 /// Resource limits governing one streaming translation.
@@ -115,6 +118,8 @@ struct EmitState {
     sequence_number: u64,
     /// Count of events emitted so far.
     events_emitted: usize,
+    /// Add padding to generated delta events.
+    include_obfuscation: bool,
 }
 
 /// Errors produced while translating a stream.
@@ -122,6 +127,8 @@ struct EmitState {
 enum ConvertError {
     /// Serializing a Responses event failed; surfaces as a [`FilterError`].
     Serialize(serde_json::Error),
+    /// The random source failed while generating stream padding.
+    ObfuscationRandomness,
     /// A Chat chunk was not valid JSON.
     MalformedJson,
     /// Accumulated stream state could not form a valid terminal response.
@@ -216,7 +223,11 @@ impl From<FramingError> for ConvertError {
 struct MessageState {
     /// Responses output index for this message item.
     output_index: usize,
-    /// Stable message item id (`msg_{response_id}`).
+    /// Stable message item id.
+    ///
+    /// Prefer `msg_{response_id}_{chat_completion_id}` so IRR rounds stay
+    /// distinct; fall back to `msg_{response_id}` when the Chat completion
+    /// omits an id.
     item_id: String,
     /// Whether `response.output_item.added` was emitted.
     item_added: bool,
@@ -325,6 +336,15 @@ impl ToolCallState {
     }
 }
 
+/// Client input echo for lifecycle resources, reconstructed at most once per
+/// stream (`input` was moved out of `request_body` at init, #1618).
+enum EchoedInput {
+    /// Not reconstructed yet.
+    Pending,
+    /// Reconstructed; `None` when the request carried no `input`.
+    Ready(Option<Value>),
+}
+
 /// Incremental Chat Completions to Responses SSE converter.
 pub(super) struct StreamConverter {
     /// Stable Responses resource id.
@@ -367,15 +387,31 @@ pub(super) struct StreamConverter {
     tool_calls: Vec<ToolCallState>,
     /// Total accumulated semantic bytes.
     accumulated_bytes: usize,
+    /// Portion of the shared request ledger held for live converter state.
+    pub(super) budget_retained_charge: usize,
+    /// Emitted bytes remain charged until the next callback reaches downstream.
+    pub(super) budget_output_handoff_charge: usize,
+    /// Portion of the up-front snapshot reserve allotted to emitted SSE bytes.
+    pub(super) budget_output_allowance: usize,
     /// Count of decoded SSE frames processed.
     frames_processed: usize,
     /// Late reasoning position from a successful terminal, consumed once by the
     /// filter to preserve this completion's association in stored replay.
     replay_reasoning_index: Option<usize>,
+    /// Client input echoed onto lifecycle resources, reconstructed once from the
+    /// state snapshot (`input` was moved out of `request_body` at init, #1618) and
+    /// reused across callbacks so heartbeats never rebuild it.
+    echoed_input: EchoedInput,
 }
 
 impl StreamConverter {
+    /// Set the effective client preference before emitting any events.
+    pub(super) fn set_include_obfuscation(&mut self, enabled: bool) {
+        self.emit.include_obfuscation = enabled;
+    }
+
     /// Create a converter for a streaming response.
+    #[expect(clippy::too_many_lines, reason = "initializes every converter field")]
     pub(super) fn new(
         response_id: String,
         created_at: u64,
@@ -391,6 +427,7 @@ impl StreamConverter {
             emit: EmitState {
                 sequence_number: 0,
                 events_emitted: 0,
+                include_obfuscation: true,
             },
             lifecycle_started: false,
             initial_metadata_checked: false,
@@ -406,8 +443,22 @@ impl StreamConverter {
             message: None,
             tool_calls: Vec::new(),
             accumulated_bytes: 0,
+            budget_retained_charge: 0,
+            budget_output_handoff_charge: 0,
+            budget_output_allowance: 0,
             frames_processed: 0,
             replay_reasoning_index: None,
+            echoed_input: EchoedInput::Pending,
+        }
+    }
+
+    /// Reconstruct the client input echo once per stream from the state snapshot.
+    ///
+    /// `input` was moved out of `request_body` at init (#1618); lifecycle resources
+    /// echo it back. Caching here keeps heartbeat callbacks from rebuilding it.
+    pub(super) fn ensure_echoed_input(&mut self, state: &ResponsesState) {
+        if matches!(self.echoed_input, EchoedInput::Pending) {
+            self.echoed_input = EchoedInput::Ready(crate::openai::responses::request_input::input_echo_value(state));
         }
     }
 
@@ -415,6 +466,52 @@ impl StreamConverter {
     /// output items all belong to this same completion, even if tool calls follow.
     pub(super) fn take_replay_reasoning_index(&mut self) -> Option<usize> {
         self.replay_reasoning_index.take()
+    }
+
+    /// Conservative live charge after the transient source-chunk reserve can
+    /// be released. The raw frame can outlive this callback; decoded text,
+    /// arguments, logprobs, and metadata can appear in later terminal output.
+    pub(super) fn budget_live_charge(&self) -> Option<usize> {
+        let value_bytes = self
+            .service_tier
+            .iter()
+            .chain(self.usage.iter())
+            .try_fold(0_usize, |bytes, value| {
+                bytes.checked_add(serialized_json_len(value).ok()?)
+            })?;
+        let identity_bytes = self
+            .chat_id
+            .iter()
+            .chain(self.model.iter())
+            .chain(self.finish_reason.iter())
+            .try_fold(0_usize, |bytes, value| bytes.checked_add(value.len()))?;
+        self.framing
+            .retained_capacity_bytes()
+            .checked_mul(8)?
+            .checked_add(self.accumulated_bytes.checked_mul(16)?)?
+            .checked_add(value_bytes.checked_mul(16)?)?
+            .checked_add(identity_bytes.checked_mul(16)?)?
+            .checked_add(self.tool_calls.len().checked_mul(1_024)?)?
+            .checked_add(usize::from(self.message.is_some()).checked_mul(1_024)?)
+    }
+
+    /// A tiny callback can complete a much larger buffered frame, copying it
+    /// into SSE data, decoded semantic state, and translated output at once.
+    pub(super) fn budget_framing_growth_charge(&self) -> Option<usize> {
+        self.framing.buffered_bytes().checked_mul(32)
+    }
+
+    /// A completed frame can close the entire response, repeating retained
+    /// text, logprobs, and arguments in item-done and terminal SSE snapshots.
+    /// Reserve this projection before parsing the frame, then release whatever
+    /// was not retained at the end of the callback.
+    pub(super) fn budget_closeout_growth_charge(&self) -> Option<usize> {
+        if matches!(self.phase, Phase::EmittedTerminal | Phase::Failed) {
+            return Some(0);
+        }
+        self.accumulated_bytes
+            .checked_mul(24)?
+            .checked_add(self.tool_calls.len().checked_mul(2_048)?)
     }
 
     /// Feed one response body chunk, returning any completed Responses SSE bytes.
@@ -456,13 +553,6 @@ impl StreamConverter {
             Phase::Open | Phase::ProviderDone => {},
         }
         self.check_timeout(inputs.now)?;
-        // Emit the opening lifecycle events on the first non-empty callback, even
-        // when it carries only part of the first SSE frame; otherwise a
-        // fragmented first frame would delay `response.created` until the frame
-        // completes.
-        if !chunk.is_empty() {
-            self.ensure_lifecycle(inputs, out)?;
-        }
         // The frame cap is enforced during decoding (see `Framing::push`), so an
         // oversized callback stops at the ceiling instead of materializing every
         // frame first. Count the frames this callback actually decoded so the cap
@@ -561,7 +651,6 @@ impl StreamConverter {
         if is_done_sentinel(frame) {
             return self.handle_done(inputs, out);
         }
-        self.ensure_lifecycle(inputs, out)?;
         let chunk: ChatChunk<'_> = serde_json::from_slice(&frame.data).map_err(|error| {
             tracing::trace!(%error, "malformed chat completion chunk");
             ConvertError::MalformedJson
@@ -569,6 +658,9 @@ impl StreamConverter {
         Self::validate_chunk(&chunk)?;
         self.require_initial_metadata(&chunk)?;
         self.capture_metadata(&chunk)?;
+        if self.service_tier.is_some() || Self::chunk_requires_lifecycle(&chunk) {
+            self.ensure_lifecycle(inputs, out)?;
+        }
         if let Some(usage) = &chunk.usage {
             self.usage = Some(usage.clone());
         }
@@ -657,6 +749,27 @@ impl StreamConverter {
             }
         }
         Ok(())
+    }
+
+    /// Whether a chunk must resolve the pending opening lifecycle.
+    ///
+    /// A provider may introduce `service_tier` after a metadata-only opening
+    /// chunk. Waiting across those chunks lets the lifecycle use the provider
+    /// tier without buffering output. The first output-bearing chunk resolves
+    /// the lifecycle with the captured tier or the existing request/default
+    /// fallback, preserving immediate output translation.
+    fn chunk_requires_lifecycle(chunk: &ChatChunk<'_>) -> bool {
+        chunk.choices.iter().any(|choice| {
+            choice.finish_reason.is_some()
+                || choice.delta.as_ref().is_some_and(|delta| {
+                    delta.reasoning.is_some()
+                        || delta.reasoning_content.is_some()
+                        || delta.content.as_deref().is_some_and(|content| !content.is_empty())
+                        || delta.refusal.as_deref().is_some_and(|refusal| !refusal.is_empty())
+                        || !delta.tool_calls.is_empty()
+                        || delta.function_call.is_some()
+                })
+        })
     }
 
     /// Translate one choice's delta and finish reason.
@@ -774,8 +887,8 @@ impl StreamConverter {
         }
         self.lifecycle_started = true;
         let context = self.response_context(inputs, None);
-        let resource =
-            in_progress_response_resource(&context).map_err(|_error| ConvertError::InvalidTerminalResource)?;
+        let resource = in_progress_response_resource_with_service_tier(&context, self.service_tier.as_ref())
+            .map_err(|_error| ConvertError::InvalidTerminalResource)?;
         if serialized_json_len(&resource)? > self.limits.max_body_bytes {
             return Err(ConvertError::ByteLimit);
         }
@@ -896,11 +1009,12 @@ impl StreamConverter {
             return Ok(());
         }
         let output_index = self.alloc_output_index();
-        // Matches the finite translation `msg_{response_id}` item-id convention.
-        let item_id = format!("msg_{}", self.response_id);
+        // Matches the finite translation: include the Chat completion id so each
+        // agentic/IRR round under one logical response_id gets a distinct message item.
+        let item_id = message_item_id(&self.response_id, self.chat_id.as_deref());
         self.message = Some(MessageState::new(output_index, item_id));
         let context = self.response_context(inputs, None);
-        let item = message_output_item(&context, "in_progress", Vec::new());
+        let item = message_output_item(&context, "in_progress", Vec::new(), self.chat_id.as_deref());
         emit_event(
             &mut self.emit,
             &self.limits,
@@ -1020,13 +1134,13 @@ impl StreamConverter {
             }
             self.charge_bytes(name.len())?;
             self.tool_calls[position].name.push_str(name);
+            self.tool_calls[position].is_web_search =
+                self.tool_calls[position].name == "web_search" && tools_have_web_search(inputs.tools);
         }
+        let is_web_search = self.tool_calls[position].is_web_search;
         if let Some(arguments) = function.arguments.as_deref()
             && !arguments.is_empty()
         {
-            let context = self.response_context(inputs, None);
-            let is_web_search = self.tool_calls[position].name == "web_search" && context_has_web_search(&context);
-            self.tool_calls[position].is_web_search = is_web_search;
             if is_web_search {
                 // The private Chat function's arguments are not a public
                 // Responses function call. Accumulate them until the query is
@@ -1308,13 +1422,18 @@ impl StreamConverter {
             )?;
         }
         let content_items = self.build_message_content_items();
-        let context = self.response_context(inputs, None);
         let output_index = self.message.as_ref().expect("present").output_index;
+        // Build the item (which borrows the echoed input via the context) before
+        // mutating `self.emit`, so the context's `&self` borrow is released first.
+        let item = {
+            let context = self.response_context(inputs, None);
+            message_output_item(&context, status, content_items, self.chat_id.as_deref())
+        };
         emit_event(
             &mut self.emit,
             &self.limits,
             true,
-            events::output_item_done(output_index, &message_output_item(&context, status, content_items)),
+            events::output_item_done(output_index, &item),
             out,
         )?;
         self.message.as_mut().expect("present").closed = true;
@@ -1357,10 +1476,13 @@ impl StreamConverter {
                 let name = self.tool_calls[position].name.clone();
                 let arguments = self.tool_calls[position].arguments.clone();
                 let item = if self.tool_calls[position].is_web_search {
-                    web_search_call_output_item_from_parts(&call_id, &arguments, "in_progress").map_err(|error| {
-                        tracing::trace!(%error, "web-search call could not form a canonical output item");
-                        ConvertError::InvalidTerminalResource
-                    })?
+                    let mut item =
+                        web_search_call_output_item_from_parts(&call_id, &arguments, status).map_err(|error| {
+                            tracing::trace!(%error, "web-search call could not form a canonical output item");
+                            ConvertError::InvalidTerminalResource
+                        })?;
+                    item["status"] = json!("in_progress");
+                    item
                 } else {
                     function_call_output_item_from_parts(&call_id, &name, "", "in_progress")
                 };
@@ -1410,9 +1532,11 @@ impl StreamConverter {
     /// Emit the terminal `response.completed` or `response.incomplete` event.
     fn emit_terminal(&mut self, inputs: &SnapshotInputs<'_>, out: &mut Vec<u8>) -> Result<(), ConvertError> {
         let finish = self.finish_reason.clone().unwrap_or_default();
-        let context = self.response_context(inputs, Some(inputs.now));
         let mut synthetic = self.synthetic_completion(&finish);
+        // Finish mutating `self` (reasoning move) before taking the context's `&self`
+        // borrow, which the echoed input now ties to `self` (#1618).
         self.move_reasoning_to_completion(&mut synthetic)?;
+        let context = self.response_context(inputs, Some(inputs.now));
         let mut resource = chat_response_to_response_resource(&synthetic, &context).map_err(|error| {
             tracing::trace!(%error, "accumulated stream state could not form a valid terminal response");
             ConvertError::InvalidTerminalResource
@@ -1520,18 +1644,24 @@ impl StreamConverter {
         // nothing and marks the lifecycle started, so the reserved
         // `response.failed` terminal can still close the stream below.
         match self.ensure_lifecycle(inputs, out) {
-            Ok(()) | Err(ConvertError::FrameSizeLimit | ConvertError::EventLimit) => {},
+            Ok(()) | Err(ConvertError::FrameSizeLimit | ConvertError::EventLimit | ConvertError::ByteLimit) => {},
             Err(other) => return Err(other),
         }
         // A failed response has no completion moment, so no completed_at timestamp.
-        let context = self.response_context(inputs, None);
         // The synthetic completion only supplies the request-echoed envelope
         // (id, model, usage); mark_failed drops its output because the failed
         // terminal never streamed completion events for the accumulated items.
         let synthetic = self.synthetic_completion("stop");
-        let mut resource = chat_response_to_response_resource(&synthetic, &context)
-            .or_else(|_| in_progress_response_resource(&context))
-            .unwrap_or_else(|_| minimal_failed_resource(&context, message));
+        // Build every resource that borrows the context — which now ties the echoed
+        // input to `&self` (#1618) — before mutating `self.emit` below.
+        let (mut resource, minimal) = {
+            let context = self.response_context(inputs, None);
+            let resource = chat_response_to_response_resource(&synthetic, &context)
+                .or_else(|_| in_progress_response_resource_with_service_tier(&context, self.service_tier.as_ref()))
+                .unwrap_or_else(|_| minimal_failed_resource(&context, message));
+            let minimal = minimal_failed_resource(&context, message);
+            (resource, minimal)
+        };
         mark_failed(&mut resource, message);
         // The partial snapshot can be arbitrarily large — this failure may itself
         // be the byte-limit trip, and the snapshot echoes request-controlled
@@ -1540,7 +1670,7 @@ impl StreamConverter {
         // constant-bounded failed resource that echoes no request data, so the
         // terminal never re-serializes the oversized content the ceiling bounds.
         if serialized_json_len(&resource)? > self.limits.max_body_bytes {
-            resource = minimal_failed_resource(&context, message);
+            resource = minimal.clone();
         }
         // Emit the failed terminal. Even after the byte-ceiling fallback the frame
         // can exceed the (tighter) per-frame ceiling — the response-size ceiling
@@ -1557,7 +1687,6 @@ impl StreamConverter {
         ) {
             Ok(()) => {},
             Err(ConvertError::FrameSizeLimit) => {
-                let minimal = minimal_failed_resource(&context, message);
                 emit_event(
                     &mut self.emit,
                     &self.limits,
@@ -1757,7 +1886,7 @@ impl StreamConverter {
     }
 
     /// Build a response context borrowing the request body.
-    fn response_context<'a>(&self, inputs: &SnapshotInputs<'a>, completed_at: Option<u64>) -> ResponseContext<'a> {
+    fn response_context<'a>(&'a self, inputs: &SnapshotInputs<'a>, completed_at: Option<u64>) -> ResponseContext<'a> {
         let mut context =
             ResponseContext::from_responses_request(inputs.request_body, self.response_id.clone(), self.created_at)
                 .with_reasoning_options(self.reasoning_options);
@@ -1767,6 +1896,12 @@ impl StreamConverter {
         context.tools = inputs.tools;
         if let Some(original_tool_choice) = inputs.original_tool_choice {
             context.tool_choice = Some(original_tool_choice);
+        }
+        // `input` was moved out of `request_body` at init (#1618); echo the copy the
+        // converter reconstructed once (falls back to the request body in tests that
+        // do not strip it).
+        if let EchoedInput::Ready(Some(input)) = &self.echoed_input {
+            context.input = Some(input);
         }
         match completed_at {
             Some(timestamp) => context.with_completed_at(timestamp),
@@ -1843,11 +1978,11 @@ fn emit_event(
         return Err(ConvertError::EventLimit);
     }
     let start = out.len();
-    if let Err(error) = events::encode(event, emit.sequence_number, out) {
+    if let Err(error) = events::encode(event, emit.sequence_number, emit.include_obfuscation, out) {
         // Drop any partially written frame so a failed encode leaves `out`
         // byte-for-byte as it was before this call.
         out.truncate(start);
-        return Err(ConvertError::Serialize(error));
+        return Err(error);
     }
     if out.len().saturating_sub(start) > limits.max_emitted_sse_frame_bytes {
         // The complete encoded frame exceeds the emitted-frame ceiling. Roll it
@@ -1873,7 +2008,7 @@ fn is_done_sentinel(frame: &framing::Frame) -> bool {
 /// cost nothing.
 fn logprobs_byte_cost(logprobs: &Value) -> usize {
     match logprobs {
-        Value::Array(items) if !items.is_empty() => serde_json::to_vec(logprobs).map_or(0, |bytes| bytes.len()),
+        Value::Array(items) if !items.is_empty() => crate::json_body::serialized_len(logprobs).unwrap_or(0),
         _ => 0,
     }
 }
@@ -1902,6 +2037,7 @@ fn minimal_failed_resource(context: &ResponseContext<'_>, message: &str) -> Valu
     json!({
         "id": context.response_id,
         "object": "response",
+        "access_programs": Value::Null,
         "created_at": context.created_at,
         "completed_at": Value::Null,
         "status": "failed",
@@ -1960,20 +2096,7 @@ fn mark_failed(resource: &mut Value, message: &str) {
 /// ceiling; counting into a sink avoids buffering a second full copy alongside
 /// the one `emit_event` serializes.
 fn serialized_json_len(value: &Value) -> Result<usize, ConvertError> {
-    struct Counter(usize);
-    impl std::io::Write for Counter {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0 = self.0.saturating_add(buf.len());
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut counter = Counter(0);
-    serde_json::to_writer(&mut counter, value).map_err(ConvertError::Serialize)?;
-    Ok(counter.0)
+    crate::json_body::serialized_len(value).map_err(ConvertError::Serialize)
 }
 
 /// Return whether `reason` is a finish reason the converter can translate.
@@ -2012,19 +2135,38 @@ fn failure_message(error: &ConvertError) -> &'static str {
         | ConvertError::ToolCallMissingIndex
         | ConvertError::UnsupportedToolCallType => "upstream sent an invalid tool-call stream",
         ConvertError::LegacyFunctionCall => "upstream used unsupported legacy function calling",
-        ConvertError::BufferOverflow => "upstream stream exceeded the SSE buffer limit",
-        ConvertError::EventLimit => "upstream stream exceeded the event limit",
-        ConvertError::FrameSizeLimit => "upstream stream exceeded the per-event size limit",
-        ConvertError::FrameLimit => "upstream stream exceeded the frame limit",
-        ConvertError::ByteLimit => "upstream stream exceeded the response size limit",
-        ConvertError::ReasoningLimit => "upstream reasoning exceeded the size limit",
+        ConvertError::BufferOverflow => {
+            "upstream stream exceeded the SSE buffer limit. Ask your platform administrator to check the backend event sizes and increase the translation buffer limit if needed."
+        },
+        ConvertError::EventLimit => {
+            "upstream stream exceeded the event limit. Try lowering `max_output_tokens`, or ask your platform administrator to increase the streaming event limit."
+        },
+        ConvertError::FrameSizeLimit => {
+            "upstream stream exceeded the per-event size limit. Ask your platform administrator to increase the translation event size limit."
+        },
+        ConvertError::FrameLimit => {
+            "upstream stream exceeded the frame limit. Try lowering `max_output_tokens`, or ask your platform administrator to increase the streaming frame limit."
+        },
+        ConvertError::ByteLimit => {
+            "upstream stream exceeded the response size limit. Try lowering `max_output_tokens`, or ask your platform administrator to increase the translation response budget."
+        },
+        ConvertError::ReasoningLimit => {
+            "upstream reasoning exceeded the size limit. Reduce `reasoning.effort` if your model supports it, or ask your platform administrator to increase the reasoning size limit."
+        },
         ConvertError::MalformedReasoning => "upstream returned malformed reasoning content",
-        ConvertError::ToolArgumentLimit => "upstream tool-call arguments exceeded the size limit",
-        ConvertError::ToolCountLimit => "upstream stream exceeded the tool-call limit",
-        ConvertError::Timeout => "upstream stream exceeded the time limit",
+        ConvertError::ToolArgumentLimit => {
+            "upstream tool-call arguments exceeded the size limit. Request smaller tool arguments in `input`, or ask your platform administrator to increase the tool argument size limit."
+        },
+        ConvertError::ToolCountLimit => {
+            "upstream stream exceeded the tool-call limit. Request fewer tool calls in `input`, or ask your platform administrator to increase the streaming tool-call limit."
+        },
+        ConvertError::Timeout => {
+            "upstream stream exceeded the time limit. Try lowering `max_output_tokens`, or ask your platform administrator to increase the streaming timeout."
+        },
         ConvertError::MissingFinishReason => "upstream stream ended without a finish reason",
         ConvertError::UnknownFinishReason => "upstream stream used an unrecognized finish reason",
         ConvertError::IncompleteFrame => "upstream stream ended with an incomplete frame",
+        ConvertError::ObfuscationRandomness => "could not generate stream padding",
         ConvertError::Serialize(_) => "internal serialization error",
     }
 }

@@ -6,11 +6,10 @@
 //! Operation identity is consumed from the typed `AiOperationMatch` that the
 //! `ai_operation` classifier publishes from the request head, so the body is
 //! never inspected to decide whether this filter applies and the identity is not
-//! re-derived here. `ai_operation` is ordered ahead of this filter in every chain
-//! and declares a read-only body hook, so its match is available even under the
-//! buffered body pre-read this filter triggers — the AI-only workaround for
-//! praxis-proxy/praxis#1142, whose limit is noted on [`matched_responses_operation`].
-//! A matched request is then deserialized once, and that one parsed value produces
+//! re-derived here. `ai_operation` classifies in core's request-head phase
+//! (praxis-proxy/praxis#1142), which runs once before any filter's buffered body
+//! pre-read, so its match is available even under the pre-read this filter
+//! triggers. A matched request is then deserialized once, and that one parsed value produces
 //! every downstream fact: the classification metadata, the promoted routing
 //! headers and filter results, the proxy-owned identifiers, and [`ResponsesState`].
 //!
@@ -21,9 +20,9 @@
 //!   policy, so provider-owned traffic the router may still bind to a direct upstream keeps its fields intact. It
 //!   caches its one parse in request extensions for a later managed pass to reuse; on a chain with no managed owner
 //!   that cache is released, unconsumed, when the request ends.
-//! - The managed owner (`initialize_state: true`, the default) additionally rejects `background=true` and non-null
-//!   `prompt` — which Praxis does not implement on gateway-managed paths — and builds [`ResponsesState`]. When a
-//!   pre-routing pass cached its parse, the managed pass reuses it rather than deserializing the body a second time.
+//! - The managed owner (`initialize_state: true`, the default) rejects `code_interpreter`, `background=true`, and
+//!   non-null `prompt` — which Praxis does not implement on gateway-managed paths — and builds [`ResponsesState`]. When
+//!   a pre-routing pass cached its parse, the managed pass reuses it rather than deserializing the body a second time.
 //!
 //! Classification metadata is published under this filter's `openai_responses_request`
 //! namespace, which downstream filters read. Filter results are published under
@@ -48,7 +47,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use praxis_filter::{
     BoundUpstreamBodyOutcome, FilterAction, FilterError, HttpFilter, HttpFilterContext,
-    body::{BodyAccess, BodyMode, MAX_JSON_BODY_BYTES},
+    body::{BodyAccess, BodyMode},
     parse_filter_config,
 };
 use tracing::{debug, trace};
@@ -56,13 +55,16 @@ use tracing::{debug, trace};
 use super::{
     bound_body_outcome,
     config::{ResponsesClassificationConfig, ResponsesRequestConfig, build_config},
-    error::responses_error_rejection_with_code,
+    error::{responses_error_rejection, responses_error_rejection_with_code, responses_error_rejection_with_param},
     extract_conversation_id,
     routes::{self as responses_routes, ResponsesOperation},
     state::ResponsesState,
 };
 use crate::{
+    RecordAiMetadata as _,
     classifier::{AiRequestFormat, ClassifiedRequest, classify_object, empty_result},
+    json_body::MAX_JSON_BODY_BYTES,
+    model_field::{self, DUPLICATE_MODEL_MESSAGE, ParseError},
     operation::RequestBody,
     operation_classifier::AiOperationMatch,
 };
@@ -70,27 +72,47 @@ use crate::{
 /// Filter name as configured in a pipeline.
 const FILTER_NAME: &str = "openai_responses_request";
 
+/// Request member naming vLLM's caller-supplied history extension.
+const PREVIOUS_INPUT_MESSAGES: &str = "previous_input_messages";
+
 /// Processes a Responses request body once and initializes state.
+///
+/// Enable Cargo feature `openai-responses` to compile and register this
+/// experimental filter. Default and `full` builds exclude it.
 ///
 /// The operation is recognized from the request head, and the registry decides
 /// which operations carry a body worth parsing: create, compact, and input
 /// token counts. Bodyless operations — fetch, delete, cancel, list input items,
 /// and the `WebSocket` handshake — are released untouched, as is Conversations
-/// API traffic. `on_invalid` governs only bodies that fail to parse.
+/// API traffic. `on_invalid` governs only bodies that fail to parse. A body
+/// that repeats its top-level `model` is refused with a 400 on every entry,
+/// before any routing fact is published, because no single model exists for
+/// routing to act on.
 ///
-/// Rejects `background=true` and non-null `prompt` with a 400, the
-/// managed-path policy this filter now owns. A non-null `prompt` is the
+/// On managed paths, rejects `code_interpreter`, `background=true`, and non-null
+/// `prompt` with a 400 because the gateway does not implement them. The
+/// pre-routing fact publisher leaves these fields intact for direct upstreams.
+/// A non-null `prompt` is the
 /// deprecated OpenAI reusable prompt object (`{ id, version, variables }`);
 /// OpenAI retires reusable prompts and `v1/prompts` on 2026-11-30, so clients
 /// should move its content into `input` rather than rely on the gateway to
 /// resolve the saved object. Prefer `input` over top-level `instructions`,
 /// which managed-path content-policy extraction does not screen.
 ///
+/// On managed Responses creates, omit `previous_input_messages` or set it to
+/// `null` or `[]`, including on the first turn and with `store: false`. Any
+/// other value returns HTTP 400. To supply earlier messages yourself, include
+/// them in `input`. To resume stored history, use either `previous_response_id`
+/// or `conversation`. Provider-owned routes forward `previous_input_messages`
+/// unchanged.
+///
 /// Promotes `openai_responses_request.*` metadata, publishes filter results
 /// under `openai_responses_request`, and generates
 /// `responses.response_id` (`resp_` + 32 hex chars, CSPRNG),
 /// `responses.conversation_id`, `responses.store`, `responses.background`, and
 /// `responses.stream`.
+/// Structured image/audio input is published as `modality` metadata and a
+/// branch result; it is never promoted to an HTTP header.
 pub struct OpenaiResponsesRequestFilter {
     /// Classification, promotion, and state configuration.
     config: ResponsesRequestConfig,
@@ -115,20 +137,34 @@ impl OpenaiResponsesRequestFilter {
     /// Runs on the managed owner, either directly from its own parse or from the
     /// parse a pre-routing pass cached. Provider-owned fields that gateway-managed
     /// create requests cannot honor are rejected before any state is built.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "field-rejection, budget preflight, and state construction form one managed-create path"
+    )]
     fn finish_managed_request(&self, ctx: &mut HttpFilterContext<'_>, cached: CachedRequestParse) -> FilterAction {
         let CachedRequestParse {
             parsed,
             classified,
             operation,
-            // The raw body only backs the staleness check at consume; the owner has
-            // already confirmed the parse matches the body in flight.
-            raw: _,
+            // The parse matches the body in flight (confirmed at consume), so these
+            // raw bytes are the authoritative size for the retained-payload budget.
+            raw,
         } = cached;
 
         if let Some(action) = reject_unsupported_managed_fields(&classified, &parsed) {
             return action;
         }
+        if operation == ResponsesOperation::CreateResponse
+            && let Some(action) = reject_unsupported_responses_tools(&parsed)
+        {
+            return action;
+        }
         if let Some(action) = reject_conflicting_history_selectors(&parsed) {
+            return action;
+        }
+        if operation == ResponsesOperation::CreateResponse
+            && let Some(action) = reject_caller_supplied_history(&parsed)
+        {
             return action;
         }
 
@@ -136,6 +172,18 @@ impl OpenaiResponsesRequestFilter {
             trace!(reason, "leaving Responses state uninitialized");
             return FilterAction::Release;
         }
+
+        // A budgeted create carries its retained-payload accounting into state; any
+        // other request, and any chain without the policy, carries none.
+        let budget =
+            if operation == ResponsesOperation::CreateResponse && classified.format == AiRequestFormat::Responses {
+                match super::plain_agentic_budget(ctx, &parsed, &raw) {
+                    Ok(budget) => budget,
+                    Err(action) => return action,
+                }
+            } else {
+                None
+            };
 
         let response_id = format!("resp_{}", ctx.id_generator.generate(ctx.time_source));
         let conversation_id = resolve_conversation_id(ctx, &parsed);
@@ -146,7 +194,7 @@ impl OpenaiResponsesRequestFilter {
         // reads this immutable owner when appending the completed turn.
         #[cfg(feature = "openai-conversations")]
         crate::openai::conversations::capture_validated_append_owner(ctx);
-        insert_responses_state(ctx, parsed, &response_id);
+        insert_responses_state(ctx, parsed, &response_id, budget);
 
         debug!(
             response_id = %response_id,
@@ -174,7 +222,15 @@ impl OpenaiResponsesRequestFilter {
         // A body that cannot be classified follows `on_invalid` instead.
         let (parsed, classified) = match parse_and_classify_create_body(body) {
             Ok(pair) => pair,
-            Err(format) => return handle_unclassifiable(ctx, format, &self.config.shared),
+            Err(Unclassifiable::Format(format)) => return handle_unclassifiable(ctx, format, &self.config.shared),
+            Err(Unclassifiable::DuplicateModel) => {
+                debug!("refusing Responses request with a repeated top-level model");
+                return Ok(FilterAction::Reject(responses_error_rejection(
+                    400,
+                    "invalid_request_error",
+                    DUPLICATE_MODEL_MESSAGE,
+                )));
+            },
         };
 
         // Routing facts are published for every entry, in whichever phase it
@@ -221,7 +277,7 @@ impl HttpFilter for OpenaiResponsesRequestFilter {
     /// to classify and cache, the managed owner to classify when no pre-routing
     /// pass ran.
     fn request_body_access(&self) -> BodyAccess {
-        BodyAccess::ReadOnly
+        BodyAccess::ReadOnly(praxis_filter::BodyRequirement::Optional)
     }
 
     /// The managed owner also offers the bound-upstream phase, so a chain can
@@ -243,7 +299,7 @@ impl HttpFilter for OpenaiResponsesRequestFilter {
     /// never needed to be.
     fn bound_upstream_request_body_access(&self) -> BodyAccess {
         if self.config.initialize_state {
-            BodyAccess::ReadOnly
+            BodyAccess::ReadOnly(praxis_filter::BodyRequirement::Optional)
         } else {
             BodyAccess::None
         }
@@ -266,7 +322,7 @@ impl HttpFilter for OpenaiResponsesRequestFilter {
     /// accumulation, breaking streamed-response persistence.
     fn response_body_access(&self) -> BodyAccess {
         if self.config.initialize_state {
-            BodyAccess::ReadOnly
+            BodyAccess::ReadOnly(praxis_filter::BodyRequirement::Optional)
         } else {
             BodyAccess::None
         }
@@ -284,6 +340,10 @@ impl HttpFilter for OpenaiResponsesRequestFilter {
         Ok(FilterAction::Continue)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "classification and budget admission share one body pass"
+    )]
     async fn on_request_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
@@ -292,6 +352,24 @@ impl HttpFilter for OpenaiResponsesRequestFilter {
     ) -> Result<FilterAction, FilterError> {
         if !end_of_stream {
             return Ok(FilterAction::Continue);
+        }
+
+        // Compact owns its parse and retained-payload ledger, so the managed
+        // owner must not mint a second unmetered request state for it. Its parse
+        // also refuses a repeated top-level model, so releasing before the
+        // duplicate check below cannot bypass that rule. Only the state-building
+        // instance short-circuits here; the facts-only classifier
+        // (`initialize_state: false`) must still classify compact so it promotes
+        // the routing format header the binding router needs.
+        if self.config.initialize_state
+            && ctx.extensions.get::<super::AgenticBudgetPolicy>().is_some()
+            && ctx.request.method == http::Method::POST
+            && ctx.request.uri.path().trim_end_matches('/') == "/v1/responses/compact"
+        {
+            return Ok(
+                super::initial_agentic_budget_rejection(ctx, body.as_deref().unwrap_or_default())
+                    .unwrap_or(FilterAction::Release),
+            );
         }
 
         let Some(matched) = matched_responses_operation(ctx) else {
@@ -318,6 +396,12 @@ impl HttpFilter for OpenaiResponsesRequestFilter {
                 "bodyless Responses operation, publishing operation identity only"
             );
             return publish_bodyless_operation(ctx, &self.config.shared);
+        }
+
+        // Preflight the raw body against the request-wide retained budget before
+        // the first parser allocates, on both the cache-reuse and fresh paths.
+        if let Some(action) = super::initial_agentic_budget_rejection(ctx, body.as_deref().unwrap_or_default()) {
+            return Ok(action);
         }
 
         // A managed owner reuses the parse a pre-routing pass cached, so a managed
@@ -374,7 +458,7 @@ impl HttpFilter for OpenaiResponsesRequestFilter {
     /// or streamed agentic round — unlike a response-header hook, which precedes
     /// streamed body execution. Draining here gives every warm session its final
     /// opportunity for reuse before bounded graceful shutdown.
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         #[cfg_attr(
             not(feature = "openai-mcp-tools"),
@@ -574,9 +658,7 @@ fn handle_unclassifiable(
 /// still read from the body, since routing and state depend on them; only the
 /// protocol identity is fixed by the matched operation.
 fn classify_matched_operation(obj: &serde_json::Map<String, serde_json::Value>) -> ClassifiedRequest {
-    let mut classified = classify_object(obj);
-    classified.format = AiRequestFormat::Responses;
-    classified
+    classify_object(obj, AiRequestFormat::Responses)
 }
 
 /// The Responses operation the request head resolves to, with its declared
@@ -585,20 +667,17 @@ fn classify_matched_operation(obj: &serde_json::Map<String, serde_json::Value>) 
 /// Consumed from the typed [`AiOperationMatch`] that `ai_operation` publishes
 /// from the request head, so operation identity, protocol, and body shape all
 /// come from the one head classification rather than a second route lookup here.
-/// `ai_operation` is ordered ahead of this filter in every chain and declares a
-/// read-only body hook, so its match is in `ctx.extensions` even under the
-/// buffered body pre-read this filter's `BodyMode::StreamBuffer` triggers — core
-/// runs that pre-read in pipeline order, so the earlier filter publishes first.
+/// `ai_operation` classifies in core's request-head phase, which runs once
+/// before any filter's buffered body pre-read, so its match is in
+/// `ctx.extensions` even under the pre-read this filter's `BodyMode::StreamBuffer`
+/// triggers.
 ///
 /// Only a match whose protocol is Responses is returned; another protocol's
 /// match (Chat Completions, Anthropic, Conversations), or no match at all, yields
-/// `None` and the request is released untouched. The requirement that
-/// `ai_operation` precede this filter is the AI-only workaround for
-/// praxis-proxy/praxis#1142: core exposes no request-head phase before the
-/// buffered pre-read, so a separate head classifier ordered first supplies the
-/// identity. The limit is stated with that issue: core can still reject an
-/// oversized body with a 413 before the first body hook runs, so this does not
-/// give #1142's guarantee of classification ahead of all pre-read work.
+/// `None` and the request is released untouched. The request-head phase
+/// (praxis-proxy/praxis#1142) is guaranteed ahead of every pre-read step, so the
+/// identity is published before this filter's pre-read — and before an oversized
+/// body could be rejected with a 413.
 ///
 /// Every matched Responses operation is returned, body-bearing or not: the
 /// endpoint is authoritative that the request is Responses even when there is no
@@ -638,6 +717,14 @@ fn publish_bodyless_operation(
     Ok(FilterAction::Release)
 }
 
+/// Why a create body produced no classification.
+enum Unclassifiable {
+    /// The body is not a JSON object; `on_invalid` decides with this format.
+    Format(AiRequestFormat),
+    /// The object repeats its top-level `model`; always refused.
+    DuplicateModel,
+}
+
 /// Parse a create body once and extract its routing facts.
 ///
 /// Returns the parsed value alongside its classification so the caller holds
@@ -647,20 +734,19 @@ fn publish_bodyless_operation(
 ///
 /// # Errors
 ///
-/// Returns the format to publish when the body cannot be classified.
+/// Returns why the body cannot be classified: the format to publish, or a
+/// repeated top-level `model`.
 fn parse_and_classify_create_body(
     body: &Option<Bytes>,
-) -> Result<(serde_json::Value, ClassifiedRequest), AiRequestFormat> {
+) -> Result<(serde_json::Value, ClassifiedRequest), Unclassifiable> {
     let bytes: &[u8] = body.as_deref().unwrap_or(&[]);
-    let parsed = serde_json::from_slice::<serde_json::Value>(bytes).map_err(|_ignored| {
-        if bytes.is_empty() {
-            AiRequestFormat::NonJson
-        } else {
-            AiRequestFormat::InvalidJson
-        }
+    let object = model_field::parse_object(bytes).map_err(|error| match error {
+        ParseError::DuplicateModel => Unclassifiable::DuplicateModel,
+        ParseError::Json(_) if bytes.is_empty() => Unclassifiable::Format(AiRequestFormat::NonJson),
+        ParseError::Json(_) | ParseError::NotObject => Unclassifiable::Format(AiRequestFormat::InvalidJson),
     })?;
-    let classified = classify_matched_operation(parsed.as_object().ok_or(AiRequestFormat::InvalidJson)?);
-    Ok((parsed, classified))
+    let classified = classify_matched_operation(&object);
+    Ok((serde_json::Value::Object(object), classified))
 }
 
 /// Reject requests that select both supported sources of conversation history.
@@ -673,6 +759,55 @@ fn reject_conflicting_history_selectors(body: &serde_json::Value) -> Option<Filt
             "invalid_request_error",
             "mutually_exclusive_parameters",
             "Mutually exclusive parameters. Ensure you are only providing one of: 'previous_response_id' or 'conversation'.",
+        ))
+    })
+}
+
+/// Reject a non-empty vLLM `previous_input_messages` extension on managed paths.
+///
+/// Praxis owns the history sent to inference on managed routes: it rehydrates
+/// stored turns into `input`. On its Harmony rendering path (gpt-oss models),
+/// vLLM places `previous_input_messages` in front of that history. vLLM rejects
+/// the field alongside `previous_response_id`, but Praxis strips that selector
+/// before forwarding, so the guard never fires and the model could see messages
+/// Praxis never persisted. Praxis cannot tell which rendering path a backend
+/// uses, so it rejects the field on every managed route. Absent, `null`, and
+/// `[]` carry no history and are accepted; any other value is rejected before
+/// inference. The pre-routing fact publisher never reaches this check, so
+/// provider-owned passthrough keeps the field intact.
+fn reject_caller_supplied_history(body: &serde_json::Value) -> Option<FilterAction> {
+    let supplied = body
+        .get(PREVIOUS_INPUT_MESSAGES)
+        .is_some_and(|value| !value.is_null() && value.as_array().is_none_or(|items| !items.is_empty()));
+    supplied.then(|| {
+        FilterAction::Reject(responses_error_rejection_with_param(
+            400,
+            "invalid_request_error",
+            "unsupported_parameter",
+            Some(PREVIOUS_INPUT_MESSAGES),
+            "previous_input_messages is not supported on gateway-managed routes; \
+             include earlier messages in input, or resume stored history with \
+             previous_response_id or conversation.",
+        ))
+    })
+}
+
+/// Reject Responses hosted tools the gateway cannot execute on managed paths.
+fn reject_unsupported_responses_tools(body: &serde_json::Value) -> Option<FilterAction> {
+    let has_code_interpreter = body
+        .get("tools")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|tools| {
+            tools
+                .iter()
+                .any(|tool| tool.get("type").and_then(serde_json::Value::as_str) == Some("code_interpreter"))
+        });
+
+    has_code_interpreter.then(|| {
+        FilterAction::Reject(responses_error_rejection(
+            400,
+            "invalid_request_error",
+            "The code_interpreter tool is not supported by this gateway.",
         ))
     })
 }
@@ -700,23 +835,29 @@ fn enrich_context(
     response_id: &str,
     conversation_id: &str,
 ) {
-    ctx.set_metadata("responses.response_id", response_id);
-    ctx.set_metadata("responses.conversation_id", conversation_id);
+    ctx.record_ai_metadata("responses.response_id", response_id);
+    ctx.record_ai_metadata("responses.conversation_id", conversation_id);
 
     let store = classified.store.unwrap_or(true);
     let background = classified.background.unwrap_or(false);
     let stream = classified.stream.unwrap_or(false);
 
-    ctx.set_metadata("responses.store", if store { "true" } else { "false" });
-    ctx.set_metadata("responses.background", if background { "true" } else { "false" });
-    ctx.set_metadata("responses.stream", if stream { "true" } else { "false" });
+    ctx.record_ai_metadata("responses.store", if store { "true" } else { "false" });
+    ctx.record_ai_metadata("responses.background", if background { "true" } else { "false" });
+    ctx.record_ai_metadata("responses.stream", if stream { "true" } else { "false" });
 
     trace!(store, background, stream, "request facts published");
 }
 
 /// Initialize canonical request state, including metadata that must survive IRR steps.
-fn insert_responses_state(ctx: &mut HttpFilterContext<'_>, parsed: serde_json::Value, response_id: &str) {
-    let mut state = ResponsesState::from_request_body(parsed);
+fn insert_responses_state(
+    ctx: &mut HttpFilterContext<'_>,
+    parsed: serde_json::Value,
+    response_id: &str,
+    budget: Option<super::agentic_loop::budget::SimpleBudget>,
+) {
+    let mut state = ResponsesState::from_managed_request_body(parsed);
     state.response_id = Some(response_id.to_owned());
+    state.simple_budget = budget;
     ctx.extensions.insert(state);
 }

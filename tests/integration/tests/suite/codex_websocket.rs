@@ -11,10 +11,10 @@
 //!   codex_websocket::pinned_codex_uses_responses_websocket_through_full_flow -- --exact
 //! ```
 //!
-//! The executable must report the version in [`CODEX_VERSION`]. To update the
-//! pin, update that constant, the fixture filename and metadata, the checksum
-//! manifest, and every version, archive, cache path/key, and version assertion
-//! in `.github/workflows/integration.yaml`. Recapture and sanitize the fixture
+//! The executable must report the version in [`CODEX_PINNED_VERSION`], which
+//! `tests/integration/fixtures/codex-cli/pin.toml` single-sources together
+//! with the checksum fixture and the CI `CODEX_VERSION` env (see
+//! `codex_pin`); also update the replay fixture metadata. Recapture and sanitize the fixture
 //! when the client's wire protocol changes, then run this test with the new
 //! verified binary before committing the coordinated update.
 
@@ -22,17 +22,17 @@ use std::{collections::HashMap, ffi::OsStr, process::Stdio, time::Duration};
 
 use praxis_test_utils::{
     CapturedWsMessage, TempSqlite, WsBackendEvent, WsServerAction, capture_child_output,
-    configure_isolated_process_group, example_config_path, free_port, patch_yaml, start_proxy,
+    configure_isolated_process_group, example_config_path, free_port, resolve_example_config_paths, start_proxy,
     start_scripted_websocket_backend_turns,
 };
 use serde::Deserialize;
+
+use super::harness::{CODEX_PINNED_VERSION, child_path};
 
 // -----------------------------------------------------------------------------
 // Constants
 // -----------------------------------------------------------------------------
 
-/// Required output from the pinned executable.
-const CODEX_VERSION: &str = "codex-cli 0.144.1";
 /// Fixed prompt shared by the fixture and child process.
 const PROMPT: &str = "Reply with exactly PONG. Do not call tools.";
 /// Synthetic credential that must reach the test backend.
@@ -55,8 +55,8 @@ async fn pinned_codex_uses_responses_websocket_through_full_flow() {
         "the fixture schema version should match the harness"
     );
     assert_eq!(
-        fixture.metadata.codex_cli_version, "0.144.1",
-        "the fixture should identify the pinned Codex version"
+        fixture.metadata.codex_cli_version, CODEX_PINNED_VERSION,
+        "the fixture should identify the pinned Codex version; a bump must recapture it"
     );
     assert_eq!(
         fixture.client.kind, "text",
@@ -105,7 +105,7 @@ async fn pinned_codex_uses_responses_websocket_through_full_flow() {
             // supplying a static normalized test identity.
             .replace("header: x-auth-tenant", "static: codex-test-tenant")
             .replace("header: x-auth-user", "static: codex-test-user")
-            .replace("${WEB_SEARCH_API_KEY}", "test-key"),
+            .replace("env_var: WEB_SEARCH_API_KEY", "value: test-key"),
         proxy_port,
         &HashMap::from([("127.0.0.1:3001", backend.port())]),
     );
@@ -211,7 +211,7 @@ async fn assert_pinned_codex_version(codex_bin: &OsStr) {
     assert!(output.status.success(), "codex --version should succeed");
     assert_eq!(
         String::from_utf8_lossy(&output.stdout).trim(),
-        CODEX_VERSION,
+        format!("codex-cli {CODEX_PINNED_VERSION}"),
         "acceptance fixture and executable pin must match"
     );
 }
@@ -248,7 +248,7 @@ env_key = "PRAXIS_TEST_API_KEY"
         .env_clear()
         .env("CODEX_HOME", codex_home.path())
         .env("HOME", codex_home.path())
-        .env("PATH", "/usr/bin:/bin:/usr/local/bin")
+        .env("PATH", child_path(codex_bin))
         .env("PRAXIS_TEST_API_KEY", TEST_API_KEY)
         .env("RUST_LOG", "error")
         .stdin(Stdio::null())
@@ -275,7 +275,7 @@ env_key = "PRAXIS_TEST_API_KEY"
 /// Load and deserialize the committed deterministic fixture.
 fn load_fixture() -> CodexWsFixture {
     let path = format!(
-        "{}/fixtures/openai/responses/websocket-codex-0.144.1.json",
+        "{}/fixtures/openai/responses/websocket-codex-{CODEX_PINNED_VERSION}.json",
         env!("CARGO_MANIFEST_DIR")
     );
     let bytes = std::fs::read(path).expect("Codex WebSocket fixture should exist");
@@ -362,4 +362,10 @@ fn assert_codex_jsonl(stdout: &str) {
         "Codex should complete an agent message whose exact text is PONG"
     );
     assert!(saw_completed_turn, "Codex should report a completed turn");
+}
+
+/// [`praxis_test_utils::patch_yaml`] with the example's repository-relative
+/// `config_path` entries (the `policy` document) made absolute.
+fn patch_yaml(yaml: &str, listener_port: u16, port_map: &HashMap<&str, u16>) -> String {
+    praxis_test_utils::patch_yaml(&resolve_example_config_paths(yaml), listener_port, port_map)
 }

@@ -3,6 +3,7 @@ name: Anthropic Messages vLLM Vision
 # A separate model is required: the Qwen3-8B used by the Claude Code nightly
 # accepts text only. This job proves image requests from the official Anthropic
 # SDK reach a real vision model through both Praxis production example routes.
+# It also runs OpenResponses image acceptance through Responses-to-Chat translation.
 #
 # The model-baked image comes from GHCR, published by vllm-gpu-container.yaml.
 # Rebuilding it here nightly would recreate a byte-identical image -- the model
@@ -35,13 +36,17 @@ env:
 jobs:
   gpu-start-runner:
     name: Start vision GPU runner
+    # The runner registers with the org's PRAXIS_RUNNER_PAT inside the org's
+    # AWS account (vars.AWS_ROLE_ARN); no other repository owner can hold
+    # either, so skip instead of failing at configure-aws-credentials.
     if: >-
-      github.event_name != 'pull_request' ||
+      github.repository_owner == 'praxis-proxy' &&
+      (github.event_name != 'pull_request' ||
       ((github.event.label.name == 'vllm-full-suite' ||
         (github.event.action == 'synchronize' &&
          contains(github.event.pull_request.labels.*.name, 'vllm-full-suite'))) &&
        github.event.pull_request.head.repo.full_name == github.repository &&
-       github.event.pull_request.user.login != 'dependabot[bot]')
+       github.event.pull_request.user.login != 'dependabot[bot]'))
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -50,6 +55,7 @@ jobs:
     outputs:
       label: ${{ steps.start.outputs.label }}
       ec2-instance-id: ${{ steps.start.outputs.ec2-instance-id }}
+      ec2-instance-region: ${{ steps.start.outputs.ec2-instance-region }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -58,16 +64,13 @@ jobs:
         id: start
         uses: ./.github/actions/start-ec2-runner
         with:
-          aws-region: ${{ vars.AWS_REGION || 'us-east-2' }}
+          launch-config: ${{ vars.AWS_GPU_LAUNCH_CONFIG }}
           aws-role-arn: ${{ vars.AWS_ROLE_ARN }}
-          ami-id: ${{ vars.AWS_GPU_AMI_ID }}
-          subnet-id: ${{ vars.AWS_SUBNET_ID || vars.US_EAST_2A_SUBNET_ID }}
-          security-group-id: ${{ vars.AWS_SECURITY_GROUP_ID || vars.US_EAST_2_SG_ID }}
           instance-type: ${{ inputs.gpu_instance_type || 'g5.xlarge' }}
           github-token: ${{ secrets.PRAXIS_RUNNER_PAT }}
 
   anthropic-sdk-vision:
-    name: Anthropic SDK image requests through Praxis to vLLM
+    name: Anthropic SDK and OpenResponses image requests through Praxis to vLLM
     needs: [gpu-start-runner]
     runs-on: ${{ needs.gpu-start-runner.outputs.label }}
     timeout-minutes: 75
@@ -106,7 +109,7 @@ jobs:
 
       - name: Log in to GHCR (docker)
         if: env.CONTAINER_RUNTIME == 'docker'
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -145,10 +148,10 @@ jobs:
           hugging-face-token: ${{ secrets.HUGGING_FACE_HUB_TOKEN }}
 
       - name: Setup Rust
-        uses: praxis-proxy/conventions/.github/actions/setup-rust@c5837c3fdd35066b05d337594fabe9d641d08df2 # v0.3.0
+        uses: praxis-proxy/conventions/.github/actions/setup-rust@bfc40bbccc0effc2ea53be93d0d415dbed50a90c # v0.8.0
 
       - name: Install uv
-        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: "3.12"
           enable-cache: true
@@ -180,7 +183,10 @@ jobs:
           api-key: ${{ env.VLLM_API_KEY }}
 
       - name: Build Praxis
-        run: cargo build -p praxis-ai-proxy
+        run: cargo build -p praxis-ai-proxy --no-default-features --features standard,openai-all,store-sqlite
+
+      - name: Install pinned OpenResponses runner
+        uses: ./.github/actions/setup-openresponses-bun
 
       - name: Wait for vLLM readiness
         uses: ./.github/actions/wait-vllm
@@ -208,6 +214,13 @@ jobs:
           PRAXIS_TEST_REQUIRE_LIVE: "1"
         run: uv run tests/integration/sdk/anthropic/test_anthropic_messages_vllm.py -s -k image
 
+      - name: Run OpenResponses image acceptance through Praxis translation
+        env:
+          PRAXIS_TEST_VLLM_BASE_URL: http://127.0.0.1:8000
+          PRAXIS_TEST_VLLM_MODEL: ${{ steps.spec.outputs.served-model-name }}
+          PRAXIS_TEST_REQUIRE_LIVE: "1"
+        run: uv run tests/integration/sdk/openai/test_responses_acceptance_gateway.py -s -k live_image
+
       - name: vLLM logs on failure
         if: failure()
         run: |
@@ -221,7 +234,13 @@ jobs:
   gpu-stop-runner:
     name: Stop vision GPU runner
     needs: [gpu-start-runner, anthropic-sdk-vision]
-    if: always() && needs.gpu-start-runner.result != 'skipped'
+    # A failed launch with no runner identifiers has nothing to stop.
+    # Keep partial outputs visible as cleanup errors.
+    if: >-
+      always() &&
+      (needs.gpu-start-runner.result == 'success' ||
+       needs.gpu-start-runner.outputs.ec2-instance-id != '' ||
+       needs.gpu-start-runner.outputs.label != '')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -234,7 +253,7 @@ jobs:
       - name: Stop EC2 GPU runner
         uses: ./.github/actions/stop-ec2-runner
         with:
-          aws-region: ${{ vars.AWS_REGION || 'us-east-2' }}
+          aws-region: ${{ needs.gpu-start-runner.outputs.ec2-instance-region }}
           aws-role-arn: ${{ vars.AWS_ROLE_ARN }}
           github-token: ${{ secrets.PRAXIS_RUNNER_PAT }}
           label: ${{ needs.gpu-start-runner.outputs.label }}

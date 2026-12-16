@@ -4,6 +4,7 @@
 use bytes::Bytes;
 
 use super::*;
+use crate::RecordAiMetadata as _;
 
 // -----------------------------------------------------------------------------
 // Config Parsing — Valid
@@ -295,7 +296,7 @@ fn body_access_is_read_write() {
     let filter = make_filter(ALIAS_CONFIG);
     assert_eq!(
         filter.request_body_access(),
-        BodyAccess::ReadWrite,
+        BodyAccess::ReadWrite(praxis_filter::BodyRequirement::Optional),
         "model rewrite must use ReadWrite body access"
     );
 }
@@ -464,8 +465,7 @@ async fn trailing_slash_treated_as_create() {
     );
     assert_eq!(
         ctx.filter_metadata
-            .get("openai_responses_model_rewrite.effective_model")
-            .map(String::as_str),
+            .get("openai_responses_model_rewrite.effective_model"),
         Some("llama-3.3-70b"),
         "model should be rewritten for trailing-slash create"
     );
@@ -510,9 +510,7 @@ async fn chat_completions_alias_rewrites_model() {
         "chat completions messages should be preserved"
     );
     assert_eq!(
-        ctx.filter_metadata
-            .get("openai_responses_model_rewrite.original_model")
-            .map(String::as_str),
+        ctx.filter_metadata.get("openai_responses_model_rewrite.original_model"),
         Some("codex-mini-latest"),
         "original model should be promoted to metadata"
     );
@@ -651,6 +649,59 @@ async fn non_object_json_reject_returns_400() {
     );
 }
 
+#[tokio::test]
+async fn repeated_top_level_model_is_rejected_under_every_on_invalid() {
+    for (config, path) in [
+        (ALIAS_CONFIG, "/v1/responses"),
+        (REJECT_CONFIG, "/v1/responses"),
+        (DEFAULT_CONFIG, "/v1/chat/completions"),
+    ] {
+        for raw in [
+            r#"{"model":"codex-mini-latest","input":"hi","model":"gpt-4o"}"#,
+            r#"{"model":"codex-mini-latest","model":"codex-mini-latest"}"#,
+        ] {
+            let filter = make_filter(config);
+            let req: &'static praxis_filter::Request =
+                Box::leak(Box::new(crate::test_utils::make_request(http::Method::POST, path)));
+            let mut ctx = crate::test_utils::make_filter_context(req);
+            let original = Bytes::from_static(raw.as_bytes());
+            let mut body = Some(original.clone());
+
+            let action = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap();
+
+            let FilterAction::Reject(rejection) = action else {
+                panic!("{path}: repeated model must be refused: {raw}");
+            };
+            assert_eq!(rejection.status, 400, "{path}: client error");
+            assert_eq!(body, Some(original), "{path}: a refused body is not rewritten");
+            assert!(
+                ctx.filter_metadata.is_empty(),
+                "{path}: no rewrite fact is promoted: {:?}",
+                ctx.filter_metadata
+            );
+            assert!(
+                ctx.extra_request_headers.is_empty(),
+                "{path}: no routing header is promoted"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn nested_model_keys_do_not_block_the_rewrite() {
+    let (_, body) = run_filter_with_body(
+        ALIAS_CONFIG,
+        r#"{"model":"codex-mini-latest","input":[{"role":"user","content":"hi","model":"codex-mini-latest"}]}"#,
+    )
+    .await;
+    let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(value["model"], "llama-3.3-70b", "top-level model is rewritten");
+    assert_eq!(
+        value["input"][0]["model"], "codex-mini-latest",
+        "nested model is untouched"
+    );
+}
+
 // -----------------------------------------------------------------------------
 // Body Processing — Mutation
 // -----------------------------------------------------------------------------
@@ -667,25 +718,81 @@ async fn known_alias_rewrites_model() {
     );
     assert_eq!(
         ctx.filter_metadata
-            .get("openai_responses_model_rewrite.effective_model")
-            .map(String::as_str),
+            .get("openai_responses_model_rewrite.effective_model"),
         Some("llama-3.3-70b"),
         "effective model metadata"
     );
     assert_eq!(
-        ctx.filter_metadata
-            .get("openai_responses_model_rewrite.original_model")
-            .map(String::as_str),
+        ctx.filter_metadata.get("openai_responses_model_rewrite.original_model"),
         Some("codex-mini-latest"),
         "original model metadata"
     );
     assert_eq!(
-        ctx.filter_metadata
-            .get("openai_responses_model_rewrite.rewritten")
-            .map(String::as_str),
+        ctx.filter_metadata.get("openai_responses_model_rewrite.rewritten"),
         Some("true"),
         "rewritten flag"
     );
+}
+
+#[cfg(feature = "openai-responses")]
+#[tokio::test]
+async fn budgeted_responses_alias_rewrites_model() {
+    let filter = make_filter(ALIAS_CONFIG);
+    let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
+    let mut ctx = crate::test_utils::make_filter_context(&req);
+    ctx.extensions
+        .insert(AgenticBudgetPolicy::from_config(&serde_yaml::Value::Null).unwrap());
+    let mut body = Some(Bytes::from(r#"{"model":"codex-mini-latest","input":"test"}"#));
+
+    let action = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap();
+    assert!(matches!(action, FilterAction::Continue));
+    let parsed: serde_json::Value = serde_json::from_slice(body.as_ref().unwrap()).unwrap();
+    assert_eq!(parsed["model"], "llama-3.3-70b");
+}
+
+#[cfg(feature = "openai-responses")]
+#[tokio::test]
+async fn budgeted_responses_alias_rejects_expansion_before_rewrite() {
+    let target = "x".repeat(1_024);
+    let config = format!("model_aliases:\n  short: {target}\n");
+    let filter = make_filter(&config);
+    let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
+    let mut ctx = crate::test_utils::make_filter_context(&req);
+    let policy = AgenticBudgetPolicy::from_config(&serde_yaml::from_str("max_retained_bytes: 4096").unwrap()).unwrap();
+    ctx.extensions.insert(policy);
+    let original = Bytes::from(r#"{"model":"short","input":"test"}"#);
+    let mut body = Some(original.clone());
+
+    let action = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap();
+    let FilterAction::Reject(rejection) = action else {
+        panic!("model expansion must be rejected before rewriting the body");
+    };
+    assert_eq!(rejection.status, 413);
+    assert_eq!(body, Some(original));
+}
+
+#[cfg(feature = "openai-responses")]
+#[tokio::test]
+async fn budgeted_responses_rewrite_checks_prior_round_usage() {
+    let filter = make_filter(ALIAS_CONFIG);
+    let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
+    let mut ctx = crate::test_utils::make_filter_context(&req);
+    let policy = AgenticBudgetPolicy::from_config(&serde_yaml::from_str("max_retained_bytes: 4096").unwrap()).unwrap();
+    ctx.extensions.insert(policy);
+    let mut state = super::super::state::ResponsesState::default();
+    let mut budget = SimpleBudget::new(4_096, 100).unwrap();
+    assert!(budget.admit_output(&[b' '; 20]));
+    state.simple_budget = Some(budget);
+    ctx.extensions.insert(state);
+    let original = Bytes::from(r#"{"model":"codex-mini-latest","input":"test"}"#);
+    let mut body = Some(original.clone());
+
+    let action = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap();
+    let FilterAction::Reject(rejection) = action else {
+        panic!("a previous round must reduce the remaining rewrite budget");
+    };
+    assert_eq!(rejection.status, 413);
+    assert_eq!(body, Some(original));
 }
 
 #[tokio::test]
@@ -703,16 +810,12 @@ async fn wildcard_alias_rewrites_model() {
         "wildcard alias should rewrite matching model"
     );
     assert_eq!(
-        ctx.filter_metadata
-            .get("openai_responses_model_rewrite.original_model")
-            .map(String::as_str),
+        ctx.filter_metadata.get("openai_responses_model_rewrite.original_model"),
         Some("codex-mini-2026-06-24"),
         "original model metadata should preserve wildcard-matched client model"
     );
     assert_eq!(
-        ctx.filter_metadata
-            .get("openai_responses_model_rewrite.rewritten")
-            .map(String::as_str),
+        ctx.filter_metadata.get("openai_responses_model_rewrite.rewritten"),
         Some("true"),
         "wildcard rewrite should set rewritten flag"
     );
@@ -731,8 +834,7 @@ async fn exact_alias_beats_wildcard_alias() {
     );
     assert_eq!(
         ctx.filter_metadata
-            .get("openai_responses_model_rewrite.effective_model")
-            .map(String::as_str),
+            .get("openai_responses_model_rewrite.effective_model"),
         Some("llama-exact"),
         "effective model metadata should use exact alias target"
     );
@@ -796,8 +898,7 @@ async fn missing_model_injects_default() {
     );
     assert_eq!(
         ctx.filter_metadata
-            .get("openai_responses_model_rewrite.default_injected")
-            .map(String::as_str),
+            .get("openai_responses_model_rewrite.default_injected"),
         Some("true"),
         "default_injected flag"
     );
@@ -820,8 +921,7 @@ async fn null_model_injects_default() {
     );
     assert_eq!(
         ctx.filter_metadata
-            .get("openai_responses_model_rewrite.default_injected")
-            .map(String::as_str),
+            .get("openai_responses_model_rewrite.default_injected"),
         Some("true"),
         "default_injected flag"
     );
@@ -839,8 +939,7 @@ async fn unknown_model_passes_unchanged() {
     );
     assert_eq!(
         ctx.filter_metadata
-            .get("openai_responses_model_rewrite.effective_model")
-            .map(String::as_str),
+            .get("openai_responses_model_rewrite.effective_model"),
         Some("unknown-model"),
         "effective model should equal original"
     );
@@ -1082,8 +1181,7 @@ headers:
     );
     assert_eq!(
         ctx.filter_metadata
-            .get("openai_responses_model_rewrite.effective_model")
-            .map(String::as_str),
+            .get("openai_responses_model_rewrite.effective_model"),
         Some("old"),
         "metadata still written even with null headers"
     );
@@ -1172,8 +1270,8 @@ async fn on_request_repopulates_filter_results_from_metadata() {
     )));
     let mut ctx = crate::test_utils::make_filter_context(req);
 
-    ctx.set_metadata("openai_responses_model_rewrite.effective_model", "llama-3.3-70b");
-    ctx.set_metadata("openai_responses_model_rewrite.rewritten", "true");
+    ctx.record_ai_metadata("openai_responses_model_rewrite.effective_model", "llama-3.3-70b");
+    ctx.record_ai_metadata("openai_responses_model_rewrite.rewritten", "true");
 
     ctx.filter_results.clear();
     assert!(

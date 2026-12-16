@@ -47,9 +47,7 @@ pub(crate) mod file_search_dispatch;
 #[cfg(feature = "openai-responses")]
 pub(crate) mod history;
 #[cfg(feature = "openai-mcp-tools")]
-pub(crate) mod mcp_classify;
-#[cfg(feature = "openai-mcp-tools")]
-pub(crate) mod mcp_dispatch;
+pub(crate) mod mcp_connector;
 #[cfg(feature = "openai-mcp-tools")]
 pub(crate) mod mcp_tool_resolve;
 pub(crate) mod model_rewrite;
@@ -57,6 +55,8 @@ pub(crate) mod model_rewrite;
 /// Responses backend and restores the typed items on the response (#1131).
 #[cfg(feature = "openai-responses")]
 pub(crate) mod openai_client_tool_compat;
+#[cfg(any(all(test, feature = "store-sqlite"), feature = "bench-responses-state"))]
+pub mod rehydrate_benchmark;
 #[cfg(feature = "openai-responses")]
 pub(crate) mod responses_proxy;
 #[cfg(feature = "openai-responses")]
@@ -78,7 +78,94 @@ pub(crate) mod tool_parse;
 pub(crate) mod usage;
 
 #[cfg(feature = "openai-responses")]
+pub use agentic_loop::AgenticBudgetPolicy;
+#[cfg(feature = "openai-agentic-loop")]
 pub use agentic_loop::AgenticLoopFilter;
+#[cfg(feature = "bench-responses-state")]
+#[doc(hidden)]
+pub use rehydrate_benchmark as initialization_benchmark;
+
+/// Preflight a budgeted Responses body before the first JSON parser allocates.
+/// The same listener policy applies to every reachable loop instance.
+#[cfg(feature = "openai-responses")]
+pub(crate) fn initial_agentic_budget_rejection(ctx: &HttpFilterContext<'_>, bytes: &[u8]) -> Option<FilterAction> {
+    let policy = ctx.extensions.get::<AgenticBudgetPolicy>()?;
+    if !(is_responses_create(&ctx.request.method, ctx.request.uri.path())
+        || (ctx.request.method == http::Method::POST
+            && ctx.request.uri.path().trim_end_matches('/') == "/v1/responses/compact"))
+    {
+        return None;
+    }
+    let admitted =
+        agentic_loop::budget::input_charge(bytes).is_some_and(|charge| charge <= policy.max_retained_bytes());
+    (!admitted).then(|| {
+        FilterAction::Reject(error::responses_error_rejection(
+            413,
+            "invalid_request_error",
+            "Request body exceeds a processing limit set by the platform administrator.",
+        ))
+    })
+}
+
+/// Initialize request-wide accounting for a classified Responses create.
+#[cfg(feature = "openai-responses")]
+pub(crate) fn plain_agentic_budget(
+    ctx: &HttpFilterContext<'_>,
+    parsed: &serde_json::Value,
+    bytes: &[u8],
+) -> Result<Option<agentic_loop::budget::SimpleBudget>, FilterAction> {
+    let Some(policy) = ctx.extensions.get::<AgenticBudgetPolicy>() else {
+        return Ok(None);
+    };
+    let Some(object) = parsed.as_object() else {
+        return Err(FilterAction::Reject(error::responses_error_rejection(
+            400,
+            "invalid_request_error",
+            "a budgeted Responses request must be a JSON object",
+        )));
+    };
+    let charge = agentic_loop::budget::input_charge(bytes).unwrap_or(usize::MAX);
+    let will_store = object.get("store") != Some(&serde_json::Value::Bool(false));
+    let budget = agentic_loop::budget::SimpleBudget::new_with_store(policy.max_retained_bytes(), charge, will_store);
+    budget.map(Some).ok_or_else(|| {
+        FilterAction::Reject(error::responses_error_rejection(
+            413,
+            "invalid_request_error",
+            "Request body exceeds a processing limit set by the platform administrator.",
+        ))
+    })
+}
+
+/// Recognize current input whose normalized message items are plain text with no
+/// file references, so the file resolver can skip a second JSON projection.
+///
+/// Reads the normalized items (`ResponsesState::input`) rather than the raw body:
+/// since #1618 `input` no longer lives in `request_body`. A string shorthand
+/// normalizes to a single text message, so it is covered by the message check.
+#[cfg(feature = "openai-file-resolve-filter")]
+#[expect(
+    single_use_lifetimes,
+    reason = "anonymous lifetimes in impl Trait arguments are unstable"
+)]
+fn text_only_messages<'a>(mut items: impl Iterator<Item = &'a serde_json::Value>) -> bool {
+    items.all(|item| {
+        let Some(message) = item.as_object() else {
+            return false;
+        };
+        if message.get("type").is_some_and(|kind| kind != "message") {
+            return false;
+        }
+        match message.get("content") {
+            Some(serde_json::Value::String(_)) => true,
+            Some(serde_json::Value::Array(parts)) => parts.iter().all(|part| {
+                part.get("type").and_then(serde_json::Value::as_str) == Some("input_text")
+                    && part.get("text").is_some_and(serde_json::Value::is_string)
+            }),
+            _ => false,
+        }
+    })
+}
+
 #[cfg(feature = "openai-responses")]
 pub use doc_extract::DocExtractFilter;
 #[cfg(feature = "openai-file-resolve-filter")]
@@ -86,9 +173,7 @@ pub use file_resolve::FileResolveFilter;
 #[cfg(feature = "openai-responses")]
 pub use file_search_dispatch::FileSearchDispatchFilter;
 #[cfg(feature = "openai-mcp-tools")]
-pub use mcp_dispatch::McpDispatchFilter;
-#[cfg(feature = "openai-mcp-tools")]
-pub use mcp_tool_resolve::McpToolResolveFilter;
+pub use mcp_connector::McpConnectorFilter;
 pub use model_rewrite::ModelRewriteFilter;
 #[cfg(feature = "openai-responses")]
 pub use openai_client_tool_compat::ClientToolCompatFilter;
@@ -113,8 +198,6 @@ mod tests;
 
 #[cfg(feature = "openai-responses")]
 use std::borrow::Cow;
-#[cfg(feature = "openai-responses")]
-use std::io;
 
 use praxis_filter::{BoundUpstreamBodyOutcome, FilterAction, FilterError};
 #[cfg(feature = "openai-responses")]
@@ -128,8 +211,10 @@ use tracing::trace;
 #[cfg(feature = "openai-responses")]
 use self::config::ResponsesClassificationConfig;
 #[cfg(feature = "openai-responses")]
+use crate::RecordAiMetadata as _;
+#[cfg(feature = "openai-responses")]
 use crate::{
-    classifier::{AiRequestFormat, ClassifiedRequest},
+    classifier::{AiRequestFormat, ClassifiedRequest, is_responses_create},
     promotion::is_promotable_value,
 };
 
@@ -158,9 +243,9 @@ pub(crate) fn bound_body_outcome(action: FilterAction) -> Result<BoundUpstreamBo
 const AGENTIC_STREAM_GUARD_KEY: &str = "responses.agentic_stream_guard";
 
 /// Arm the agentic streaming safety check for the current IRR round.
-#[cfg(feature = "openai-responses")]
+#[cfg(feature = "openai-agentic-loop")]
 pub(crate) fn arm_agentic_stream_guard(ctx: &mut HttpFilterContext<'_>) {
-    ctx.set_metadata(AGENTIC_STREAM_GUARD_KEY, "true");
+    ctx.record_ai_metadata(AGENTIC_STREAM_GUARD_KEY, "true");
 }
 
 /// Enforce the agentic streaming safety check after transport selection.
@@ -172,13 +257,13 @@ pub(crate) fn arm_agentic_stream_guard(ctx: &mut HttpFilterContext<'_>) {
 /// backend dispatch while allowing the adapter to run after upstream selection.
 #[cfg(feature = "openai-responses")]
 pub(crate) fn enforce_agentic_stream_guard(ctx: &mut HttpFilterContext<'_>) -> Option<Rejection> {
-    if ctx.get_metadata(AGENTIC_STREAM_GUARD_KEY) != Some("true") {
+    if ctx.filter_metadata.get(AGENTIC_STREAM_GUARD_KEY) != Some("true") {
         return None;
     }
 
-    ctx.set_metadata(AGENTIC_STREAM_GUARD_KEY, "false");
-    let stream_events_armed = ctx.get_metadata("responses.logical_stream") == Some("true");
-    ctx.set_metadata("responses.logical_stream", "false");
+    ctx.record_ai_metadata(AGENTIC_STREAM_GUARD_KEY, "false");
+    let stream_events_armed = ctx.filter_metadata.get("responses.logical_stream") == Some("true");
+    ctx.record_ai_metadata("responses.logical_stream", "false");
 
     (ctx.subrequest_response_mode() == SubRequestResponseMode::Streaming && !stream_events_armed).then(|| {
         error::responses_error_rejection(
@@ -197,17 +282,12 @@ pub(crate) fn bounded_json_size<T: serde::Serialize + ?Sized>(
     value: &T,
     max_bytes: usize,
 ) -> Result<Option<usize>, serde_json::Error> {
-    let mut counter = BoundedJsonCounter {
-        bytes: 0,
-        exceeded: false,
-        max_bytes,
-    };
-    let result = serde_json::to_writer(&mut counter, value);
-    if counter.exceeded {
-        return Ok(None);
+    use praxis_filter::json_size::{JsonSizeError, serialized_len_capped};
+    match serialized_len_capped(value, max_bytes) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(JsonSizeError::LimitExceeded | JsonSizeError::LengthOverflow) => Ok(None),
+        Err(error) => Err(crate::json_body::json_size_error(error)),
     }
-    result?;
-    Ok(Some(counter.bytes))
 }
 
 /// Read newly produced local tool results as request-rail messages.
@@ -304,37 +384,6 @@ pub fn record_local_tool_guardrail_failure(
     };
     state.dispatch_failure = Some(state::DispatchFailure { status, code, message });
     true
-}
-
-/// JSON writer that counts bytes and stops at a fixed ceiling.
-#[cfg(feature = "openai-responses")]
-struct BoundedJsonCounter {
-    /// Bytes accepted so far.
-    bytes: usize,
-    /// Whether a write crossed the configured ceiling.
-    exceeded: bool,
-    /// Maximum accepted bytes.
-    max_bytes: usize,
-}
-
-#[cfg(feature = "openai-responses")]
-impl io::Write for BoundedJsonCounter {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let Some(next_bytes) = self.bytes.checked_add(buf.len()) else {
-            self.exceeded = true;
-            return Err(io::Error::other("JSON byte count overflow"));
-        };
-        if next_bytes > self.max_bytes {
-            self.exceeded = true;
-            return Err(io::Error::other("JSON byte limit exceeded"));
-        }
-        self.bytes = next_bytes;
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
 }
 
 // -----------------------------------------------------------------------------
@@ -459,12 +508,12 @@ fn compute_mode(classified: &ClassifiedRequest) -> Option<&'static str> {
 /// Write durable metadata that persists across all Pingora lifecycle phases.
 #[cfg(feature = "openai-responses")]
 fn write_metadata(ctx: &mut HttpFilterContext<'_>, classified: &ClassifiedRequest, mode: Option<&str>) {
-    ctx.set_metadata("openai_responses_request.format", classified.format.as_str());
+    ctx.record_ai_metadata("openai_responses_request.format", classified.format.as_str());
     write_optional_metadata(ctx, classified);
     write_boolean_metadata(ctx, classified);
 
     if let Some(m) = mode {
-        ctx.set_metadata("openai_responses_request.mode", m);
+        ctx.record_ai_metadata("openai_responses_request.mode", m);
     }
 }
 
@@ -474,29 +523,34 @@ fn write_optional_metadata(ctx: &mut HttpFilterContext<'_>, classified: &Classif
     if let Some(model) = &classified.model
         && is_promotable_value(model)
     {
-        ctx.set_metadata("openai_responses_request.model", model.clone());
+        ctx.record_ai_metadata("openai_responses_request.model", model.clone());
     }
 
     if let Some(stream) = classified.stream {
-        ctx.set_metadata("openai_responses_request.stream", if stream { "true" } else { "false" });
+        ctx.record_ai_metadata("openai_responses_request.stream", if stream { "true" } else { "false" });
     }
 
     if let Some(store) = classified.store {
-        ctx.set_metadata("openai_responses_request.store", if store { "true" } else { "false" });
+        ctx.record_ai_metadata("openai_responses_request.store", if store { "true" } else { "false" });
     }
 
     if let Some(background) = classified.background {
-        ctx.set_metadata(
+        ctx.record_ai_metadata(
             "openai_responses_request.background",
             if background { "true" } else { "false" },
         );
     }
 
     if let Some(max_output_tokens) = classified.max_output_tokens {
-        ctx.set_metadata(
+        ctx.record_ai_metadata(
             "openai_responses_request.max_output_tokens",
             max_output_tokens.to_string(),
         );
+    }
+    if let Some(modality) = classified.modality {
+        ctx.record_ai_metadata(crate::classifier::MODALITY_METADATA_KEY, modality.as_str());
+    } else {
+        drop(ctx.filter_metadata.remove(crate::classifier::MODALITY_METADATA_KEY));
     }
 }
 
@@ -504,16 +558,16 @@ fn write_optional_metadata(ctx: &mut HttpFilterContext<'_>, classified: &Classif
 #[cfg(feature = "openai-responses")]
 fn write_boolean_metadata(ctx: &mut HttpFilterContext<'_>, classified: &ClassifiedRequest) {
     if classified.has_previous_response_id {
-        ctx.set_metadata("openai_responses_request.has_previous_response_id", "true");
+        ctx.record_ai_metadata("openai_responses_request.has_previous_response_id", "true");
     }
     if classified.has_conversation {
-        ctx.set_metadata("openai_responses_request.has_conversation", "true");
+        ctx.record_ai_metadata("openai_responses_request.has_conversation", "true");
     }
     if classified.has_tools {
-        ctx.set_metadata("openai_responses_request.has_tools", "true");
+        ctx.record_ai_metadata("openai_responses_request.has_tools", "true");
     }
     if classified.has_prompt_id {
-        ctx.set_metadata("openai_responses_request.has_prompt_id", "true");
+        ctx.record_ai_metadata("openai_responses_request.has_prompt_id", "true");
     }
 }
 
@@ -606,6 +660,9 @@ fn promote_optional_results(
     if let Some(max_output_tokens) = classified.max_output_tokens {
         results.set("max_output_tokens", max_output_tokens.to_string())?;
     }
+    if let Some(modality) = classified.modality {
+        results.set("modality", modality.as_str())?;
+    }
 
     Ok(())
 }
@@ -632,17 +689,48 @@ fn promote_boolean_results(
     Ok(())
 }
 
+/// Whether a stored item replays verbatim as canonical `OpenResponses` input.
+///
+/// Hosted-tool output items (for example `web_search_call`) remain available in
+/// persisted history, but `OpenResponses` backends do not accept them in a
+/// subsequent request, so they are excluded.
+///
+/// Client-owned typed tool items (`custom_tool_call`/`custom_tool_call_output`)
+/// are preserved even though a function-only `OpenResponses` backend does not
+/// accept them raw: when a client-tool-compatibility adapter is configured it
+/// lowers them to `function_call`/`function_call_output` before they reach the
+/// backend, and dropping them during replay would silently lose prior client-tool
+/// execution context on stored continuations (#1764). Only items the configured
+/// adapter can lower are kept.
+///
+/// This is the single source of truth for both replay paths: the rehydrate
+/// shared fast path ([`rehydrate::replay_messages_from_stored`]) and the owning
+/// [`canonical_openresponses_replay_item`]. Keeping both behind this predicate
+/// prevents the two lists from drifting out of sync.
+#[cfg(feature = "store")]
+pub(crate) fn is_canonical_openresponses_replay_type(item: &serde_json::Value) -> bool {
+    matches!(
+        item.get("type").and_then(serde_json::Value::as_str),
+        Some(
+            "item_reference"
+                | "reasoning"
+                | "compaction"
+                | "message"
+                | "function_call"
+                | "function_call_output"
+                | "custom_tool_call"
+                | "custom_tool_call_output"
+        )
+    )
+}
+
 /// Return an item that can be sent back as canonical `OpenResponses` input.
 ///
-/// Hosted-tool output items remain available in persisted history, but
-/// `OpenResponses` backends do not accept them in a subsequent request. Old
-/// stored rows without the defaulted `type` field are normalized.
+/// Items whose type is [`is_canonical_openresponses_replay_type`] replay
+/// verbatim; old stored rows without the defaulted `type` field are normalized.
 #[cfg(feature = "store")]
 pub(crate) fn canonical_openresponses_replay_item(item: &serde_json::Value) -> Option<serde_json::Value> {
-    if matches!(
-        item.get("type").and_then(serde_json::Value::as_str),
-        Some("item_reference" | "reasoning" | "compaction" | "message" | "function_call" | "function_call_output")
-    ) {
+    if is_canonical_openresponses_replay_type(item) {
         return Some(item.clone());
     }
     let object = item.as_object()?;
@@ -680,12 +768,12 @@ fn defaulted_openresponses_item_type(object: &serde_json::Map<String, serde_json
 // -----------------------------------------------------------------------------
 
 /// Only a successfully terminated stream may authorize external side effects.
-#[cfg(feature = "openai-responses")]
+#[cfg(all(feature = "openai-responses", any(test, feature = "openai-agentic-loop")))]
 pub(crate) fn streamed_round_is_dispatchable(ctx: &HttpFilterContext<'_>, state: &state::ResponsesState) -> bool {
     state.request_body.get("stream").and_then(serde_json::Value::as_bool) != Some(true)
-        || (ctx.get_metadata("responses.stream_completion") == Some("terminal")
+        || (ctx.filter_metadata.get("responses.stream_completion") == Some("terminal")
             && state.response_object.get("status").and_then(serde_json::Value::as_str) == Some("completed")
-            && ctx.get_metadata("responses.stream_parse_error") != Some("true"))
+            && ctx.filter_metadata.get("responses.stream_parse_error") != Some("true"))
 }
 
 /// Arm the two-layer continuation stop (§7.3): `action="done"` ends
@@ -714,10 +802,10 @@ pub(crate) fn fs_arm_stream_stop(ctx: &mut HttpFilterContext<'_>) {
 /// on a pre-existing error, so a stale `action="loop"` cannot survive (#313 P1).
 #[cfg(feature = "openai-responses")]
 pub(crate) fn fs_end_stream_with_error_ctx(ctx: &mut HttpFilterContext<'_>, code: &str, message: &str) {
-    if ctx.get_metadata("responses.stream_error_code").is_none() {
-        ctx.set_metadata("responses.stream_error_code", code);
-        ctx.set_metadata("responses.stream_error_message", message);
-        ctx.set_metadata("responses.skip_persist", "true");
+    if ctx.filter_metadata.get("responses.stream_error_code").is_none() {
+        ctx.record_ai_metadata("responses.stream_error_code", code);
+        ctx.record_ai_metadata("responses.stream_error_message", message);
+        ctx.record_ai_metadata("responses.skip_persist", "true");
     }
     fs_arm_stream_stop(ctx);
 }
@@ -770,6 +858,9 @@ pub(crate) fn user_message_item(text: &str) -> serde_json::Value {
 pub(crate) mod rehydrate;
 #[cfg(feature = "openai-responses")]
 pub(crate) mod request;
+
+#[cfg(feature = "openai-responses")]
+pub(crate) mod request_input;
 #[cfg(feature = "openai-responses")]
 #[cfg(feature = "openai-responses")]
 pub(crate) mod web_search_dispatch;

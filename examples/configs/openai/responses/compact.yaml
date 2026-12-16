@@ -44,6 +44,13 @@ listeners:
     address: "127.0.0.1:8080"
     filter_chains: [compact-pipeline]
 
+clusters:
+  - name: "inference-backend"
+    endpoints:
+      - "127.0.0.1:11434"
+  - name: files-api
+    endpoints: ["127.0.0.1:9999"]
+
 filter_chains:
   - name: compact-pipeline
     filters:
@@ -78,12 +85,8 @@ filter_chains:
       - filter: openai_responses_rehydrate
 
       - filter: openai_file_resolve
-        files_api_url: "http://127.0.0.1:9999"
+        cluster: files-api
         allow_pre_security_callout: true
-        # file_id callouts run through this outbound filter chain via the
-        # filtered subrequest executor. SSRF protection for files_api_url
-        # derives from the pipeline's allow_private_upstreams; client
-        # file_url downloads never traverse this chain.
         outbound_chain:
           name: files-api-outbound
           filters:
@@ -102,11 +105,9 @@ filter_chains:
         on_unsupported: continue
 
       - filter: openai_responses_compact
-        # This direct summarization callout is anonymous; no downstream or
-        # cluster authentication headers are forwarded.
+        # The summarizer receives no caller credentials.
         allow_pre_security_callout: true
-        inference_url: "http://localhost:11434/v1/chat/completions"
-        allow_private_inference_url: true
+        cluster: inference-backend
         default_model: llama3.2:1b
         timeout_ms: 60000
 
@@ -122,10 +123,7 @@ filter_chains:
 
       - filter: load_balancer
         clusters:
-          - name: "inference-backend"
-            endpoints:
-              - "127.0.0.1:11434"
+          - name: inference-backend
 
 insecure_options:
   allow_private_endpoints: true # example proxies to local backends
-  allow_private_upstreams: true # file_id callouts reach the loopback Files API

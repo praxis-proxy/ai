@@ -71,15 +71,14 @@ use std::{borrow::Cow, sync::Arc};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use praxis_core::config::ChainRef;
 use praxis_filter::{
-    BodyAccess, BodyMode, BoundUpstreamBodyOutcome, FilterAction, FilterError, FilterPipeline, HttpFilter,
-    HttpFilterContext, Rejection, body::MAX_JSON_BODY_BYTES, parse_filter_config,
+    BodyAccess, BodyMode, BoundUpstreamBodyOutcome, ChainBindingContext, ClusterRef, FilterAction, FilterError,
+    FilterPipeline, HttpFilter, HttpFilterContext, Rejection, SubrequestRuntime, parse_filter_config,
 };
 use tracing::{debug, trace, warn};
 
 use self::{
-    config::{FileResolveConfig, FileUrlMode, validate_config},
+    config::{FileResolveConfig, FileUrlMode, reject_removed_fields, validate_config},
     resolve::{
         FilesApiClient, FilesApiClientOptions, ResolutionBudget, ResolveError, body_has_file_id_reference,
         items_have_file_id_reference, resolve_input_with_budget, resolve_items,
@@ -87,16 +86,17 @@ use self::{
     resolve_url::{FileUrlResolver, NormalizedOrigin},
 };
 use super::{
-    body_limits::reject_rewritten_body_too_large, bound_body_outcome, content_parts::content_parts,
-    history::MessageHistory, responses_proxy::serialized_outbound_body_len, state::ResponsesState,
+    AgenticBudgetPolicy, agentic_loop::budget::output_charge, body_limits::reject_rewritten_body_too_large,
+    bound_body_outcome, content_parts::content_parts, error::responses_error_rejection, history::MessageHistory,
+    responses_proxy::serialized_outbound_body_len, state::ResponsesState,
 };
 use crate::{
     callout_headers::effective_body_callout_headers,
-    callout_identity::{CalloutContextMissing, CalloutIdentity, credential_authority, stage_callout_identity},
+    callout_identity::{CalloutContextMissing, CalloutIdentity, stage_callout_identity},
     callout_policy::{MISSING_CALLOUT_CONTEXT, OnMissing},
     classifier::is_responses_create,
-    json_body::serialize_json_body,
-    openai::api_client::{ApiClient, ApiClientConfig, DownstreamRuntime, OutboundExecution},
+    json_body::{BoundedJsonBody, MAX_JSON_BODY_BYTES, serialize_json_body_within},
+    openai::api_client::{ApiBase, ApiClient, ApiClientConfig, OutboundExecution},
     subrequest::SubRequestClient,
 };
 
@@ -114,11 +114,17 @@ use crate::{
 /// its subresources to the configured Files API with the standard
 /// `router` and `load_balancer` filters.
 ///
+/// The top-level Files API cluster supplies endpoint policy and TLS for
+/// metadata and content requests. The caller-scoped credential, when
+/// configured, is injected only on attempts to that cluster. It replaces
+/// any `Authorization` value written by the outbound chain, including
+/// `credential_injection`. This precedence applies only to resolver callouts.
+///
 /// # YAML
 ///
 /// ```yaml
 /// filter: openai_file_resolve
-/// files_api_url: "http://files-api:8321"
+/// cluster: files-api
 /// allow_pre_security_callout: true
 /// outbound_chain:
 ///   name: files-api-outbound
@@ -138,7 +144,7 @@ use crate::{
 ///
 /// ```yaml
 /// filter: openai_file_resolve
-/// files_api_url: "http://files-api:8321"
+/// cluster: files-api
 /// allow_pre_security_callout: true
 /// outbound_chain:
 ///   name: files-api-outbound
@@ -161,7 +167,7 @@ use crate::{
 ///
 /// ```yaml
 /// filter: openai_file_resolve
-/// files_api_url: "http://ogx:8321"
+/// cluster: files-api
 /// allow_pre_security_callout: true
 /// outbound_chain:
 ///   name: ogx-outbound
@@ -181,108 +187,42 @@ pub struct FileResolveFilter {
     config: FileResolveConfig,
     /// URL resolver for `file_url` references.
     url_resolver: Option<FileUrlResolver>,
-    /// Outbound filter chain applied to configured Files API
-    /// (`file_id`) callouts. Bound at registration through
-    /// [`ChainBindingContext::bind_chain`]; `None` on the
-    /// direct-construction paths that lack a binding context.
-    ///
-    /// [`ChainBindingContext::bind_chain`]: praxis_filter::ChainBindingContext::bind_chain
-    outbound: Option<Arc<FilterPipeline>>,
-    /// Optional caller-scoped credential slot required by `file_id` callouts.
-    user_credential_slot: Option<String>,
-    /// Exact Files API authority for deferred caller credentials.
-    credential_authority: String,
+    /// Outbound chain used for Files API callouts.
+    outbound: Arc<FilterPipeline>,
+    /// Files API destination resolved at pipeline construction.
+    cluster: ClusterRef,
 }
 
 impl FileResolveFilter {
-    /// Create a filter from parsed YAML config.
-    ///
-    /// Uses an isolated [`SubRequestClient`] with a default pool
-    /// size of 4. Production registration uses [`Self::from_config_with_outbound`]
-    /// with the selected client and a bound outbound chain.
+    /// Bind the configured Files API cluster and outbound chain.
     ///
     /// # Errors
     ///
-    /// Returns [`FilterError`] if the YAML config is invalid or the
-    /// callout client cannot be constructed.
-    ///
-    /// [`SubRequestClient`]: praxis_core::subrequest::SubRequestClient
-    pub fn from_config(config: &serde_yaml::Value) -> Result<Box<dyn HttpFilter>, FilterError> {
-        let client = crate::subrequest::isolated_client(4);
-        Self::build(config, &client, None)
-    }
-
-    /// Create a filter with a pre-bound outbound filter chain.
-    ///
-    /// Used by the chain-binding registration path, which resolves the
-    /// `outbound_chain` reference through [`ChainBindingContext::bind_chain`]
-    /// (failing the build when the chain cannot be constructed) and passes
-    /// the resulting pipeline here.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`FilterError`] if the YAML config is invalid or the
-    /// callout client cannot be constructed.
-    ///
-    /// [`ChainBindingContext::bind_chain`]: praxis_filter::ChainBindingContext::bind_chain
-    pub fn from_config_with_outbound(
+    /// Returns an error if the configuration, cluster or outbound chain is invalid.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "bind and construct the configured resolver in one place"
+    )]
+    pub fn from_config_with_binding(
         config: &serde_yaml::Value,
-        client: &SubRequestClient,
-        outbound: Arc<FilterPipeline>,
-    ) -> Result<Box<dyn HttpFilter>, FilterError> {
-        Self::build(config, client, Some(outbound))
-    }
-
-    /// Extract the configured `outbound_chain` reference from raw filter
-    /// YAML.
-    ///
-    /// The chain-binding registration path calls this to resolve and bind
-    /// the chain (via [`ChainBindingContext::bind_chain`]) before
-    /// constructing the filter, keeping the private config type inside this
-    /// module. `outbound_chain` is optional; when omitted the config layer
-    /// substitutes an empty inline chain (pure passthrough), so this always
-    /// yields a bindable reference and never signals "missing".
-    ///
-    /// # Errors
-    ///
-    /// Returns [`FilterError`] if the YAML config cannot be parsed.
-    ///
-    /// [`ChainBindingContext::bind_chain`]: praxis_filter::ChainBindingContext::bind_chain
-    pub fn outbound_chain_ref(config: &serde_yaml::Value) -> Result<ChainRef, FilterError> {
-        let cfg: FileResolveConfig = parse_filter_config("openai_file_resolve", config)?;
-        Ok(cfg.outbound_chain)
-    }
-
-    /// Shared constructor body for the public constructors.
-    #[expect(clippy::too_many_lines, reason = "filter construction boilerplate")]
-    fn build(
-        config: &serde_yaml::Value,
+        binding: &ChainBindingContext<'_>,
         subrequest_client: &SubRequestClient,
-        outbound: Option<Arc<FilterPipeline>>,
     ) -> Result<Box<dyn HttpFilter>, FilterError> {
-        let cfg: FileResolveConfig = parse_filter_config("openai_file_resolve", config)?;
-        let validated = validate_config(cfg)?;
-        if validated.user_credential.is_some() && outbound.is_none() {
-            return Err(
-                "openai_file_resolve: user_credential requires the registered outbound-chain construction path".into(),
-            );
-        }
-        let credential_authority = credential_authority("openai_file_resolve", &validated.files_api_url)?;
-        let user_credential_slot = validated.user_credential.clone();
+        reject_removed_fields(config)?;
+        let config: FileResolveConfig = parse_filter_config("openai_file_resolve", config)?;
+        let validated = validate_config(config)?;
+        let cluster = binding
+            .cluster(&validated.cluster)
+            .map_err(|error| format!("openai_file_resolve: cluster '{}': {error}", validated.cluster))?;
+        let outbound = Arc::new(binding.bind_chain(&validated.outbound_chain)?);
         let forward_header_names = prepare_forward_header_names(&validated.forward_headers)?;
 
         let api_client = ApiClient::new(ApiClientConfig {
-            api_base_url: validated.files_api_url.clone(),
+            api_base: ApiBase::ClusterPath(validated.path.clone()),
             client: subrequest_client.clone(),
             timeout: std::time::Duration::from_millis(validated.timeout_ms),
             max_response_bytes: 1_048_576,
             forward_header_names,
-            // Configured Files API (`file_id`) callouts derive their SSRF
-            // protection from the bound outbound pipeline
-            // (`allow_private_upstreams`), not from this policy. It only
-            // governs the chain-less fallback in `from_config*`, so it stays
-            // conservative; `file_url` downloads use the hardened resolver.
-            address_policy: crate::callout_target::AddressPolicy::PublicOnly,
         });
 
         let client = FilesApiClient::new(
@@ -313,8 +253,7 @@ impl FileResolveFilter {
             config: validated,
             url_resolver,
             outbound,
-            user_credential_slot,
-            credential_authority,
+            cluster,
         }))
     }
 }
@@ -336,11 +275,11 @@ impl HttpFilter for FileResolveFilter {
     }
 
     fn request_body_access(&self) -> BodyAccess {
-        BodyAccess::ReadWrite
+        BodyAccess::ReadWrite(praxis_filter::BodyRequirement::Optional)
     }
 
     fn bound_upstream_request_body_access(&self) -> BodyAccess {
-        BodyAccess::ReadWrite
+        BodyAccess::ReadWrite(praxis_filter::BodyRequirement::Optional)
     }
 
     fn request_body_mode(&self) -> BodyMode {
@@ -356,6 +295,10 @@ impl HttpFilter for FileResolveFilter {
         Ok(FilterAction::Continue)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "budget preflight and file resolution share one body hook"
+    )]
     async fn on_request_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
@@ -371,7 +314,7 @@ impl HttpFilter for FileResolveFilter {
             return Ok(FilterAction::Release);
         }
 
-        if ctx.get_metadata("openai_responses_request.format") != Some("openai_responses") {
+        if ctx.filter_metadata.get("openai_responses_request.format") != Some("openai_responses") {
             trace!("skipping non-responses request");
             return Ok(FilterAction::Release);
         }
@@ -380,6 +323,21 @@ impl HttpFilter for FileResolveFilter {
             trace!("no body, releasing");
             return Ok(FilterAction::Release);
         };
+
+        if ctx.extensions.get::<AgenticBudgetPolicy>().is_some() {
+            if budgeted_plain_input_without_references(ctx) {
+                return Ok(FilterAction::Continue);
+            }
+            let charge = output_charge(raw);
+            let admitted = ctx
+                .extensions
+                .get_mut::<ResponsesState>()
+                .and_then(|state| state.simple_budget.as_mut())
+                .is_some_and(|budget| charge.is_some_and(|charge| budget.reserve_additional_input(charge)));
+            if !admitted {
+                return Ok(reject_retained_file_budget());
+            }
+        }
 
         let parsed: serde_json::Value = match serde_json::from_slice(raw) {
             Ok(v) => v,
@@ -402,30 +360,58 @@ impl HttpFilter for FileResolveFilter {
     }
 
     fn visit_nested_pipelines(&mut self, visitor: &mut dyn FnMut(&mut FilterPipeline)) {
-        // Reach the bound outbound pipeline so the runtime can propagate
-        // `allow_private_upstreams` and other nested-pipeline configuration
-        // into the Files API callout chain.
-        if let Some(outbound) = self.outbound.as_mut() {
-            if let Some(pipeline) = Arc::get_mut(outbound) {
-                visitor(pipeline);
-            } else {
-                debug_assert!(false, "outbound pipeline must be uniquely owned during configuration");
-            }
+        if let Some(pipeline) = Arc::get_mut(&mut self.outbound) {
+            visitor(pipeline);
+        } else {
+            debug_assert!(false, "outbound pipeline must be uniquely owned during configuration");
         }
     }
 
     fn referenced_files(&self) -> Vec<std::path::PathBuf> {
-        match self.outbound.as_ref() {
-            Some(outbound) => outbound.referenced_files(),
-            None => Vec::new(),
-        }
+        self.outbound.referenced_files()
     }
 
     fn apply_insecure_options(&self, options: &praxis_core::config::InsecureOptions) {
-        if let Some(outbound) = self.outbound.as_ref() {
-            outbound.apply_insecure_options(options);
-        }
+        self.outbound.apply_insecure_options(options);
     }
+}
+
+/// A text input and file-free retained history need no second parse or rewrite.
+fn budgeted_plain_input_without_references(ctx: &HttpFilterContext<'_>) -> bool {
+    ctx.extensions.get::<ResponsesState>().is_some_and(|state| {
+        state.simple_budget.is_some()
+            && super::text_only_messages(state.input.iter())
+            && state.messages.iter().all(|item| !history_needs_file_resolution(item))
+            && state
+                .persisted_messages
+                .iter()
+                .all(|item| !history_needs_file_resolution(item))
+    })
+}
+
+/// Detect file-bearing history without allocating another JSON projection.
+fn history_needs_file_resolution(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Array(items) => items.iter().any(history_needs_file_resolution),
+        serde_json::Value::Object(fields) => {
+            matches!(
+                fields.get("type").and_then(serde_json::Value::as_str),
+                Some("input_file")
+            ) || (fields.get("type").and_then(serde_json::Value::as_str) == Some("input_image")
+                && (fields.contains_key("file_id") || fields.contains_key("file_url")))
+                || fields.values().any(history_needs_file_resolution)
+        },
+        _ => false,
+    }
+}
+
+/// Reject before parsing or dispatch when file ownership would exceed the request budget.
+fn reject_retained_file_budget() -> FilterAction {
+    FilterAction::Reject(responses_error_rejection(
+        413,
+        "invalid_request_error",
+        "File resolution exceeds a processing limit set by the platform administrator.",
+    ))
 }
 
 /// Run resolution and rewrite the body if any references were resolved.
@@ -453,7 +439,7 @@ async fn resolve_and_rewrite(
                 .any(|item| items_have_file_id_reference(std::slice::from_ref(item)))
         });
     let identity = if needs_files_api {
-        match stage_callout_identity(ctx, filter.user_credential_slot.as_deref()) {
+        match stage_callout_identity(ctx, filter.config.user_credential.as_deref()) {
             Ok(identity) => Some(identity),
             Err(CalloutContextMissing::Credential { slot }) => {
                 return Ok(reject_missing_callout_context(&slot));
@@ -464,20 +450,27 @@ async fn resolve_and_rewrite(
     };
     let mut budget = filter
         .client
-        .resolution_budget(identity.and_then(|identity| build_outbound_execution(filter, ctx, identity)));
+        .resolution_budget(identity.map(|identity| build_outbound_execution(filter, ctx, identity)));
+    budget.set_simple_budget(
+        ctx.extensions
+            .get::<ResponsesState>()
+            .and_then(|state| state.simple_budget),
+    );
     // Body pre-read mutations have not reached `ctx.request` yet. Materialize
     // their effective view once so every Files API call observes trusted
     // removals and projections while `ctx` is subsequently mutated.
     let request_headers = effective_body_callout_headers(ctx, Cow::Borrowed(&ctx.request.headers)).into_owned();
     let count = match resolve_current_input(filter, &request_headers, &mut parsed, &mut budget).await {
         Ok(count) => count,
+        Err(ResolveError::RetainedBudget) => return Ok(reject_retained_file_budget()),
         Err(e) => return Ok(reject_resolve_error(&e)),
     };
     if count == 0 {
         trace!("no file_id references found");
         if let Err(e) = update_state(filter, ctx, &request_headers, None, &mut budget).await {
-            return Ok(reject_resolve_error(&e));
+            return Ok(reject_file_resolution_error(&e));
         }
+        sync_simple_budget(ctx, &budget);
         if let Some(rejection) = reject_oversized_state_body(ctx, max_bytes)? {
             return Ok(rejection);
         }
@@ -489,8 +482,9 @@ async fn resolve_and_rewrite(
         return Ok(rejection);
     }
     if let Err(e) = update_state(filter, ctx, &request_headers, Some(parsed), &mut budget).await {
-        return Ok(reject_resolve_error(&e));
+        return Ok(reject_file_resolution_error(&e));
     }
+    sync_simple_budget(ctx, &budget);
     if let Some(rejection) = reject_oversized_state_body(ctx, max_bytes)? {
         return Ok(rejection);
     }
@@ -498,30 +492,34 @@ async fn resolve_and_rewrite(
     Ok(FilterAction::Continue)
 }
 
-/// Snapshot the downstream request context and build the outbound
-/// execution for configured Files API (`file_id`) callouts.
-///
-/// Returns `None` when no outbound chain is bound (the chain-less
-/// `from_config*` construction paths), leaving `file_id` resolution on the
-/// direct client transport.
+/// Publish file owner reservations before downstream filters resume.
+fn sync_simple_budget(ctx: &mut HttpFilterContext<'_>, budget: &ResolutionBudget) {
+    if let Some(state) = ctx.extensions.get_mut::<ResponsesState>() {
+        state.simple_budget = budget.simple_budget();
+    }
+}
+
+/// Budget exhaustion is terminal even when missing file policy is permissive.
+fn reject_file_resolution_error(error: &ResolveError) -> FilterAction {
+    if matches!(error, ResolveError::RetainedBudget) {
+        reject_retained_file_budget()
+    } else {
+        reject_resolve_error(error)
+    }
+}
+
+/// Snapshot the downstream request context for the Files API callouts.
 fn build_outbound_execution(
     filter: &FileResolveFilter,
     ctx: &HttpFilterContext<'_>,
     identity: CalloutIdentity,
-) -> Option<OutboundExecution> {
-    let pipeline = filter.outbound.clone()?;
-    let runtime = DownstreamRuntime {
-        client_addr: ctx.client_addr,
-        downstream_tls: ctx.downstream_tls,
-        peer_identity: ctx.peer_identity.clone(),
-        request_start: ctx.request_start,
-    };
-    Some(
-        filter
-            .client
-            .outbound_execution(pipeline, runtime)
-            .with_callout_identity(identity, filter.credential_authority.clone()),
-    )
+) -> OutboundExecution {
+    OutboundExecution {
+        pipeline: Arc::clone(&filter.outbound),
+        cluster: filter.cluster.clone(),
+        runtime: SubrequestRuntime::from_context(ctx),
+        identity,
+    }
 }
 
 /// Reject a missing managed credential before any configured Files API request.
@@ -529,11 +527,7 @@ fn build_outbound_execution(
 /// agentic and ordinary Responses pipelines without relying on a later loop owner.
 fn reject_missing_callout_context(slot: &str) -> FilterAction {
     let message = format!("file resolution requires the '{slot}' per-user credential, which was not provided");
-    FilterAction::Reject(super::error::responses_error_rejection(
-        401,
-        MISSING_CALLOUT_CONTEXT,
-        &message,
-    ))
+    FilterAction::Reject(responses_error_rejection(401, MISSING_CALLOUT_CONTEXT, &message))
 }
 
 /// Enforce the resolver's body limit against the exact request shape
@@ -603,21 +597,22 @@ fn rewrite_body(
     max_rewritten_body_bytes: usize,
     filter_name: &'static str,
 ) -> Result<Option<FilterAction>, FilterError> {
-    let rewritten = serialize_json_body(parsed)
-        .map_err(|e| -> FilterError { format!("{filter_name}: failed to serialize body: {e}").into() })?;
-    if rewritten.len() > max_rewritten_body_bytes {
-        warn!(
-            actual = rewritten.len(),
-            limit = max_rewritten_body_bytes,
-            "rewritten request body exceeds configured limit"
-        );
-        return Ok(Some(reject_rewritten_body_too_large(
-            rewritten.len(),
-            max_rewritten_body_bytes,
-        )));
+    match serialize_json_body_within(parsed, max_rewritten_body_bytes)
+        .map_err(|e| -> FilterError { format!("{filter_name}: failed to serialize body: {e}").into() })?
+    {
+        BoundedJsonBody::Fits(rewritten) => {
+            rewritten.commit(body, filter_name, "input");
+            Ok(None)
+        },
+        BoundedJsonBody::TooLarge { actual } => {
+            warn!(
+                actual,
+                limit = max_rewritten_body_bytes,
+                "rewritten request body exceeds configured limit"
+            );
+            Ok(Some(reject_rewritten_body_too_large(actual, max_rewritten_body_bytes)))
+        },
     }
-    rewritten.commit(body, filter_name, "input");
-    Ok(None)
 }
 
 /// Sync resolved content back into [`ResponsesState`] so that
@@ -645,22 +640,24 @@ async fn sync_state_with_budget(
         return Ok(());
     };
 
-    state.request_body = resolved_body;
-
     let input_len = state.input.len();
-    let ResponsesState {
-        request_body,
-        messages,
-        persisted_messages,
-        ..
-    } = state;
-
-    let Some(resolved_input) = request_body.get("input").and_then(serde_json::Value::as_array) else {
-        return Ok(());
+    // Resolve the history tails from the locally owned resolved body before it is
+    // stored as request parameters; the resolved input is not retained in
+    // `request_body` (the params-only invariant, #1618).
+    let resolved_input = match resolved_body.get("input") {
+        Some(serde_json::Value::Array(items)) => Some(items.as_slice()),
+        Some(item @ serde_json::Value::Object(_)) => Some(std::slice::from_ref(item)),
+        _ => None,
     };
+    if let Some(resolved_input) = resolved_input {
+        sync_message_history(&mut state.messages, input_len, Some(resolved_input), resolver, budget).await?;
+        if let Some(persisted_messages) = state.persisted_messages_mut() {
+            sync_persisted_history(persisted_messages, input_len, Some(resolved_input), resolver, budget).await?;
+        }
+    }
 
-    sync_message_history(messages, input_len, Some(resolved_input), resolver, budget).await?;
-    sync_persisted_history(persisted_messages, input_len, Some(resolved_input), resolver, budget).await
+    state.set_request_params(resolved_body);
+    Ok(())
 }
 
 /// Test helper that creates an isolated request resolution budget.
@@ -699,7 +696,10 @@ async fn resolve_state_history(
 
     let input_len = state.input.len();
     sync_message_history(&mut state.messages, input_len, None, resolver, budget).await?;
-    sync_persisted_history(&mut state.persisted_messages, input_len, None, resolver, budget).await
+    if let Some(persisted_messages) = state.persisted_messages_mut() {
+        sync_persisted_history(persisted_messages, input_len, None, resolver, budget).await?;
+    }
+    Ok(())
 }
 
 /// Shared dependencies for resolving one state history vector.
@@ -811,6 +811,7 @@ fn resolve_error_response(err: &ResolveError) -> (u16, String) {
         ResolveError::InvalidFileId { file_id, detail } => invalid_id_error_response(file_id, detail),
         ResolveError::TooManyReferences { limit } => too_many_error_response(*limit),
         ResolveError::TooLarge { reference, limit } => too_large_error_response(reference, *limit),
+        ResolveError::RetainedBudget => (413, "file resolution exceeded retained payload budget".to_owned()),
         ResolveError::FileUrlBlocked { label } => file_url_blocked_response(label),
         ResolveError::FileUrlFailed { label, detail } => file_url_failed_response(label, detail),
     }
@@ -849,13 +850,13 @@ fn too_large_error_response(reference: &str, limit: usize) -> (u16, String) {
 /// Report a file URL blocked by SSRF policy to the caller.
 fn file_url_blocked_response(label: &str) -> (u16, String) {
     warn!(url = %label, "file URL blocked by security policy");
-    (403, format!("file URL '{label}' blocked by security policy"))
+    (403, "file URL blocked by security policy".to_owned())
 }
 
 /// Report a file URL fetch failure to the caller.
 fn file_url_failed_response(label: &str, detail: &str) -> (u16, String) {
     warn!(url = %label, detail, "file URL fetch failed");
-    (502, format!("failed to fetch file URL '{label}': request failed"))
+    (502, "failed to fetch file URL: request failed".to_owned())
 }
 
 /// Build a rejection response from a resolution error.

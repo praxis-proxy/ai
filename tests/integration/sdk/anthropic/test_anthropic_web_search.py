@@ -2,7 +2,7 @@
 # /// script
 # requires-python = ">=3.11"
 # dependencies = [
-#     "anthropic>=0.40",
+#     "anthropic==1.17.0",
 #     "pytest>=8.0",
 # ]
 # ///
@@ -44,13 +44,20 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
-from anthropic import Anthropic, AuthenticationError
+from anthropic import Anthropic, AuthenticationError, BadRequestError
 
 CONFIG_PATH = "examples/configs/anthropic/full-flow-agentic.yaml"
 SCOPED_CONFIG_PATH = "examples/configs/anthropic/web-search-scoped-credentials.yaml"
 TOOL_USE_ID = "toolu_web_search_01"
 FINAL_TEXT = "Potato is a starchy tuber native to the Americas."
 LARGE_ASSISTANT_TEXT = "Searching first. " + "x" * (256 * 1024)
+# Hard safety ceiling on one search query; the example config keeps the default.
+MAX_QUERY_BYTES = 8192
+# Prompt marker -> model-generated WebSearch query the proxy must refuse locally.
+INVALID_QUERIES = {
+    "blank query": "   ",
+    "oversized query": "q" * (MAX_QUERY_BYTES + 1),
+}
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -197,7 +204,9 @@ def _answer_round_sse() -> bytes:
 
 
 def _search_round_json(
-    large_assistant_content: bool = False, sequence_tool_block: bool = False
+    large_assistant_content: bool = False,
+    sequence_tool_block: bool = False,
+    query: str = "potato",
 ) -> bytes:
     content = []
     if large_assistant_content:
@@ -210,7 +219,7 @@ def _search_round_json(
                 "type": "tool_use",
                 "id": TOOL_USE_ID,
                 "name": "WebSearch",
-                "input": {"query": "potato"},
+                "input": {"query": query},
             }
         )
     return json.dumps(
@@ -315,10 +324,23 @@ class _ModelHandler(BaseHTTPRequestHandler):
                 and "sequence-shaped tool block" in message["content"]
                 for message in request.get("messages", [])
             )
+            prompts = [
+                message["content"]
+                for message in request.get("messages", [])
+                if isinstance(message.get("content"), str)
+            ]
+            query = next(
+                (
+                    invalid
+                    for marker, invalid in INVALID_QUERIES.items()
+                    if any(marker in prompt for prompt in prompts)
+                ),
+                "potato",
+            )
             body = (
                 _answer_round_json()
                 if answering
-                else _search_round_json(large_assistant_content, sequence_tool_block)
+                else _search_round_json(large_assistant_content, sequence_tool_block, query)
             )
             content_type = "application/json"
 
@@ -401,8 +423,8 @@ def _write_config(proxy_port: int, model_port: int, search_port: int) -> str:
     config = replaced
 
     replaced = config.replace(
-        "api_key: ${WEB_SEARCH_API_KEY}",
-        f"api_key: test-key\n                base_url: http://127.0.0.1:{search_port}",
+        "env_var: WEB_SEARCH_API_KEY",
+        f"value: test-key\n                base_url: http://127.0.0.1:{search_port}",
     )
     assert replaced != config, "example drift: provider api_key not found"
     config = replaced
@@ -493,8 +515,8 @@ def scoped_credential_client(web_search_stack, request):
         ("127.0.0.1:8080", f"127.0.0.1:{proxy_port}"),
         ('endpoints: ["127.0.0.1:8000"]', f'endpoints: ["127.0.0.1:{model_port}"]'),
         (
-            "api_key: ${WEB_SEARCH_API_KEY}",
-            f"api_key: test-key\n                base_url: http://127.0.0.1:{search_port}",
+            "env_var: WEB_SEARCH_API_KEY",
+            f"value: test-key\n                base_url: http://127.0.0.1:{search_port}",
         ),
         (
             "allow_private_endpoints: true",
@@ -568,13 +590,34 @@ def _messages_kwargs() -> dict:
 class TestAnthropicWebSearch:
     """The one example config serves buffered and streaming web search."""
 
-    def test_buffered_web_search_loop(self, anthropic_client, web_search_stack):
+    @pytest.mark.parametrize(
+        ("tool_choice", "expected_reentry"),
+        [
+            (None, None),
+            (
+                {
+                    "type": "tool",
+                    "name": "WebSearch",
+                    "disable_parallel_tool_use": True,
+                },
+                {"type": "auto", "disable_parallel_tool_use": True},
+            ),
+        ],
+        ids=["omitted", "parallel-restricted"],
+    )
+    def test_buffered_web_search_loop(
+        self, anthropic_client, web_search_stack, tool_choice, expected_reentry
+    ):
         model = web_search_stack["model"]
         search = web_search_stack["search"]
         model.requests.clear()
         search.requests.clear()
 
-        response = anthropic_client.messages.create(**_messages_kwargs())
+        kwargs = _messages_kwargs()
+        if tool_choice is not None:
+            kwargs["tool_choice"] = tool_choice
+
+        response = anthropic_client.messages.create(**kwargs)
 
         # The client receives one final JSON answer; the managed WebSearch
         # tool-use block is resolved server-side and never surfaced.
@@ -588,6 +631,10 @@ class TestAnthropicWebSearch:
         assert len(model.requests) == 2, "buffered loop re-enters the model"
         assert len(search.requests) == 1, "buffered loop dispatches one search"
         assert model.requests[0].get("stream") is not True
+        if expected_reentry is None:
+            assert "tool_choice" not in model.requests[1]
+        else:
+            assert model.requests[1]["tool_choice"] == expected_reentry
         # Issue #1389: Tavily is header-authenticated. The configured key travels
         # in the Authorization bearer header injected at the pinned provider, and
         # never in the request body the outbound chain can read.
@@ -647,7 +694,24 @@ class TestAnthropicWebSearch:
             ["tool_use", "WebSearch", TOOL_USE_ID, ["potato"]]
         ]
 
-    def test_streaming_web_search_loop(self, anthropic_client, web_search_stack):
+    @pytest.mark.parametrize(
+        ("tool_choice", "expected_reentry"),
+        [
+            (None, None),
+            (
+                {
+                    "type": "tool",
+                    "name": "WebSearch",
+                    "disable_parallel_tool_use": True,
+                },
+                {"type": "auto", "disable_parallel_tool_use": True},
+            ),
+        ],
+        ids=["omitted", "parallel-restricted"],
+    )
+    def test_streaming_web_search_loop(
+        self, anthropic_client, web_search_stack, tool_choice, expected_reentry
+    ):
         model = web_search_stack["model"]
         search = web_search_stack["search"]
         model.requests.clear()
@@ -656,7 +720,10 @@ class TestAnthropicWebSearch:
         event_types: list[str] = []
         collected = ""
         block_types: list[str] = []
-        with anthropic_client.messages.stream(**_messages_kwargs()) as stream:
+        kwargs = _messages_kwargs()
+        if tool_choice is not None:
+            kwargs["tool_choice"] = tool_choice
+        with anthropic_client.messages.stream(**kwargs) as stream:
             for event in stream:
                 event_types.append(event.type)
                 if event.type == "content_block_start":
@@ -690,6 +757,45 @@ class TestAnthropicWebSearch:
         assert len(model.requests) == 2, "streaming loop re-enters the model"
         assert len(search.requests) == 1, "streaming loop dispatches one search"
         assert model.requests[0].get("stream") is True, "the first model round must request streaming transport"
+        if expected_reentry is None:
+            assert "tool_choice" not in model.requests[1]
+        else:
+            assert model.requests[1]["tool_choice"] == expected_reentry
+
+
+    @pytest.mark.parametrize(
+        ("marker", "expected_message"),
+        [
+            ("blank query", "non-empty id and input.query"),
+            ("oversized query", f"input.query must not exceed {MAX_QUERY_BYTES} bytes"),
+        ],
+    )
+    def test_buffered_invalid_query_rejected_before_search(
+        self, anthropic_client, web_search_stack, marker, expected_message
+    ):
+        model = web_search_stack["model"]
+        search = web_search_stack["search"]
+        model.requests.clear()
+        search.requests.clear()
+        kwargs = _messages_kwargs()
+        kwargs["messages"][0]["content"] = f"Use web search with a {marker}."
+
+        with pytest.raises(BadRequestError) as exc_info:
+            anthropic_client.messages.create(**kwargs)
+
+        error = exc_info.value
+        assert error.status_code == 400, f"a {marker} must be rejected with 400; got {error.status_code}"
+        assert error.body["type"] == "error", f"error envelope type must be error: {error.body}"
+        assert error.body["error"]["type"] == "invalid_request_error", (
+            f"a {marker} must surface as invalid_request_error: {error.body}"
+        )
+        assert expected_message in error.body["error"]["message"], (
+            f"the error must explain why the {marker} was refused: {error.body}"
+        )
+        assert len(model.requests) == 1, (
+            f"a {marker} must stop the loop after the first model round: {len(model.requests)} rounds"
+        )
+        assert search.requests == [], f"a {marker} must never reach the search provider: {search.requests}"
 
 
 class TestAnthropicWebSearchCredential:

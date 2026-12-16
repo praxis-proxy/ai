@@ -165,9 +165,9 @@ fn text_path_emits_canonical_sequence() {
         assert_eq!(payload["sequence_number"], index as u64, "sequence number at {index}");
     }
 
-    // Stable message item id follows the finite convention.
+    // Stable message item id follows the finite convention (response + chat id).
     let added = &events[2].1;
-    assert_eq!(added["item"]["id"], "msg_resp_test");
+    assert_eq!(added["item"]["id"], "msg_resp_test_chatcmpl_1");
     assert_eq!(added["output_index"], 0);
 
     // Accumulated text and logprobs.
@@ -184,6 +184,83 @@ fn text_path_emits_canonical_sequence() {
         "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}
     });
     assert_eq!(events[9].1["response"], finite_resource(&full));
+}
+
+#[test]
+fn streaming_translation_follows_six_case_usage_contract() {
+    let cases = [
+        ("absent usage", None, 0, 0, 0),
+        ("input only", Some(json!({"prompt_tokens": 10})), 10, 0, 10),
+        ("output only", Some(json!({"completion_tokens": 8})), 0, 8, 8),
+        (
+            "components without total",
+            Some(json!({"prompt_tokens": 10, "completion_tokens": 8})),
+            10,
+            8,
+            18,
+        ),
+        (
+            "explicit conflicting total",
+            Some(json!({"prompt_tokens": 10, "completion_tokens": 8, "total_tokens": 99})),
+            10,
+            8,
+            99,
+        ),
+        (
+            "cache and reasoning breakdowns",
+            Some(json!({
+                "prompt_tokens": 100,
+                "completion_tokens": 20,
+                "prompt_tokens_details": {"cached_tokens": 70, "cache_write_tokens": 10},
+                "completion_tokens_details": {"reasoning_tokens": 6}
+            })),
+            100,
+            20,
+            120,
+        ),
+    ];
+
+    for (label, usage, input, output, total) in cases {
+        let content_chunk = json!({
+            "id": "chatcmpl_usage_matrix",
+            "object": "chat.completion.chunk",
+            "model": "gpt-4.1-mini",
+            "choices": [{"index": 0, "delta": {"content": "ok"}}]
+        })
+        .to_string();
+        let finish_chunk = json!({
+            "id": "chatcmpl_usage_matrix",
+            "object": "chat.completion.chunk",
+            "model": "gpt-4.1-mini",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]
+        })
+        .to_string();
+        let usage_chunk = usage.map(|usage| {
+            json!({
+                "id": "chatcmpl_usage_matrix",
+                "object": "chat.completion.chunk",
+                "model": "gpt-4.1-mini",
+                "choices": [],
+                "usage": usage
+            })
+            .to_string()
+        });
+        let mut chunks = vec![content_chunk.as_str(), finish_chunk.as_str()];
+        if let Some(usage_chunk) = usage_chunk.as_deref() {
+            chunks.push(usage_chunk);
+        }
+
+        let events = run_stream(&chunks, wide_limits());
+        let resource = &events.last().expect("stream should emit a terminal event").1["response"];
+        assert_eq!(resource["usage"]["input_tokens"], input, "{label}");
+        assert_eq!(resource["usage"]["output_tokens"], output, "{label}");
+        assert_eq!(resource["usage"]["total_tokens"], total, "{label}");
+        if label == "cache and reasoning breakdowns" {
+            assert_eq!(resource["usage"]["input_tokens_details"]["cached_tokens"], 70);
+            assert_eq!(resource["usage"]["input_tokens_details"]["cache_write_tokens"], 10);
+            assert_eq!(resource["usage"]["output_tokens_details"]["reasoning_tokens"], 6);
+        }
+    }
 }
 
 #[test]
@@ -248,8 +325,13 @@ fn arbitrary_byte_splits_produce_identical_events() {
     }
     finish(&mut conv, &body, &mut raw);
 
-    let split = parse_events(&raw);
-    let whole = run_stream(&chunks, wide_limits());
+    let mut split = parse_events(&raw);
+    let mut whole = run_stream(&chunks, wide_limits());
+    for (_, payload) in split.iter_mut().chain(&mut whole) {
+        if let Some(padding) = payload.get_mut("obfuscation") {
+            *padding = json!(padding.as_str().unwrap().len());
+        }
+    }
     assert_eq!(split, whole);
 }
 
@@ -492,7 +574,7 @@ fn hosted_web_search_stream_emits_only_canonical_items() {
     assert_eq!(added["item"]["status"], "in_progress");
     assert_eq!(
         added["item"]["action"],
-        json!({"type": "search", "query": "Praxis Proxy"})
+        json!({"type": "search", "queries": ["Praxis Proxy"]})
     );
 
     let done = &events[3].1;
@@ -504,6 +586,36 @@ fn hosted_web_search_stream_emits_only_canonical_items() {
         events.last().unwrap().1["response"]["output"][0],
         done["item"],
         "the terminal item must match the canonical item announced incrementally",
+    );
+}
+
+#[test]
+fn hosted_web_search_stream_emits_one_multi_query_call() {
+    let body = json!({
+        "model": "gpt-4o",
+        "input": "search for two Praxis Proxy releases",
+        "stream": true,
+        "tools": [{"type": "web_search"}]
+    });
+    let events = run_stream_with_body(
+        &[
+            r#"{"id":"c1","object":"chat.completion.chunk","model":"gpt-4o","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_search_multi","type":"function","function":{"name":"web_search","arguments":"{\"queries\":[\"first release\",\"second release\"]}"}}]}}]}"#,
+            r#"{"id":"c1","object":"chat.completion.chunk","model":"gpt-4o","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+        ],
+        &body,
+        wide_limits(),
+    );
+
+    let search_items = events
+        .iter()
+        .filter(|(name, _)| name == "response.output_item.done")
+        .map(|(_, payload)| &payload["item"])
+        .filter(|item| item["type"] == "web_search_call")
+        .collect::<Vec<_>>();
+    assert_eq!(search_items.len(), 1, "{events:?}");
+    assert_eq!(
+        search_items[0]["action"],
+        json!({"type": "search", "queries": ["first release", "second release"]})
     );
 }
 
@@ -616,6 +728,88 @@ fn incomplete_hosted_web_search_uses_a_valid_item_status() {
     assert_eq!(terminal.0, "response.incomplete");
     assert_eq!(terminal.1["response"]["status"], "incomplete");
     assert_eq!(terminal.1["response"]["output"][0]["status"], "failed");
+}
+
+#[test]
+fn interrupted_hosted_web_search_closes_without_parsing_partial_arguments() {
+    for tool_type in ["web_search", "web_search_preview"] {
+        let body = json!({"model": "m", "input": "Search", "stream": true, "tools": [{"type": tool_type}]});
+        for (reason, detail) in [("length", "max_output_tokens"), ("content_filter", "content_filter")] {
+            for arguments in ["", "{\"queries\":[\"par", "{\"queries\":[\"complete\"]}"] {
+                let mut conv = converter(wide_limits());
+                let mut raw = Vec::new();
+                let start = json!({"id": "c1", "object": "chat.completion.chunk", "model": "m", "choices": [{"index": 0, "delta": {
+                    "role": "assistant", "content": "Before search",
+                    "tool_calls": [{"index": 0, "id": "call_search", "type": "function",
+                        "function": {"name": "web_search", "arguments": arguments}}]
+                }}]})
+                .to_string();
+                let wire = format!("data: {start}\n\n");
+                for chunk in wire.as_bytes().chunks(7) {
+                    push(&mut conv, &body, chunk, &mut raw);
+                }
+                let before = parse_events(&raw);
+                assert!(before.iter().any(|(name, _)| name == "response.output_text.delta"));
+                assert!(!before.iter().any(|(name, _)| name == "response.output_item.done"));
+                let terminal = json!({"id": "c1", "object": "chat.completion.chunk", "model": "m", "choices": [{"index": 0, "delta": {}, "finish_reason": reason}]}).to_string();
+                push(&mut conv, &body, &provider_stream(&[&terminal]), &mut raw);
+                finish(&mut conv, &body, &mut raw);
+                let events = parse_events(&raw);
+                assert_eq!(events.last().unwrap().0, "response.incomplete");
+                let response = &events.last().unwrap().1["response"];
+                assert_eq!(response["incomplete_details"], json!({"reason": detail}));
+                let done: Vec<&Value> = events
+                    .iter()
+                    .filter(|(name, _)| name == "response.output_item.done")
+                    .map(|(_, data)| &data["item"])
+                    .collect();
+                assert_eq!(done, response["output"].as_array().unwrap().iter().collect::<Vec<_>>());
+                assert_eq!(
+                    done[1],
+                    &json!({"id": "call_search", "type": "web_search_call", "status": "failed"})
+                );
+                let added = events
+                    .iter()
+                    .find(|(name, data)| name == "response.output_item.added" && data["output_index"] == 1)
+                    .unwrap();
+                assert_eq!(
+                    added.1["item"],
+                    json!({"id": "call_search", "type": "web_search_call", "status": "in_progress"})
+                );
+                assert_eq!(
+                    events.iter().filter(|(name, _)| name == "response.incomplete").count(),
+                    1
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn fragmented_function_name_can_outgrow_hosted_search_name() {
+    let body = json!({"model": "m", "input": "hi", "stream": true, "tools": [
+        {"type": "web_search"},
+        {"type": "function", "name": "web_search_custom", "parameters": {"type": "object"}}
+    ]});
+    let events = run_stream_with_body(
+        &[
+            r#"{"id":"c1","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_custom","type":"function","function":{"name":"web_search"}}]}}]}"#,
+            r#"{"id":"c1","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"_custom"}}]}}]}"#,
+            r#"{"id":"c1","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{}"}}]}}]}"#,
+            r#"{"id":"c1","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+        ],
+        &body,
+        wide_limits(),
+    );
+    let item = &events.last().unwrap().1["response"]["output"][0];
+    assert_eq!(item["type"], "function_call");
+    assert_eq!(item["name"], "web_search_custom");
+    assert_eq!(item["arguments"], "{}");
+    assert!(
+        events
+            .iter()
+            .any(|(name, data)| { name == "response.function_call_arguments.delta" && data["delta"] == "{}" })
+    );
 }
 
 #[test]
@@ -785,7 +979,7 @@ fn malformed_tool_after_partial_output_fails_with_empty_snapshot() {
         }
     }
     assert_eq!(
-        announced.get("msg_resp_test"),
+        announced.get("msg_resp_test_c1"),
         Some(&0),
         "the message claims output index 0 because the unidentified tool call never emits an item",
     );
@@ -897,7 +1091,11 @@ fn tool_first_then_text_keeps_output_index_consistent() {
         }
     }
     assert_eq!(announced.get("fc_call_1"), Some(&0), "tool call streamed at index 0");
-    assert_eq!(announced.get("msg_resp_test"), Some(&1), "message streamed at index 1");
+    assert_eq!(
+        announced.get("msg_resp_test_c1"),
+        Some(&1),
+        "message streamed at index 1"
+    );
 
     let output = events.last().unwrap().1["response"]["output"]
         .as_array()
@@ -1225,23 +1423,78 @@ fn finish_only_function_call_fails_closed() {
 }
 
 #[test]
-fn fragmented_first_frame_emits_lifecycle_immediately() {
-    // The opening lifecycle events must be emitted on the first non-empty
-    // callback, even when that callback carries only part of the first SSE frame.
+fn fragmented_first_frame_waits_for_provider_metadata() {
+    // Opening snapshots borrow provider metadata, so a fragmented first frame
+    // must not emit lifecycle events until that frame is complete and parsed.
     let body = request_body();
     let mut conv = converter(wide_limits());
     let mut raw = Vec::new();
-    // A partial frame: no terminating blank line yet, so no frame parses.
+    // No terminating blank line yet, so no frame parses and no event is emitted.
     push(
         &mut conv,
         &body,
-        b"data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-4.1-mini\",\"choices\":[{\"index\":0,",
+        b"data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-4.1-mini\",\"service_tier\":\"scale\",\"choices\":[{\"index\":0,",
         &mut raw,
     );
+    assert!(
+        raw.is_empty(),
+        "lifecycle must wait for the first complete provider frame"
+    );
+    push(&mut conv, &body, b"\"delta\":{\"role\":\"assistant\"}}]}\n\n", &mut raw);
     assert_eq!(
         types(&parse_events(&raw)),
         vec!["response.created", "response.in_progress"],
-        "lifecycle must be emitted on the first non-empty callback",
+        "lifecycle must be emitted after the first complete provider frame",
+    );
+}
+
+#[test]
+fn late_provider_service_tier_updates_opening_snapshot() {
+    let body = json!({
+        "model": "gpt-4.1-mini",
+        "input": "hi",
+        "service_tier": "auto",
+        "stream": true,
+    });
+    let mut conv = converter(wide_limits());
+    let mut raw = Vec::new();
+    push(
+        &mut conv,
+        &body,
+        b"data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-4.1-mini\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"}}]}\n\n",
+        &mut raw,
+    );
+    assert!(
+        raw.is_empty(),
+        "a metadata-only chunk without service_tier must not lock in the request fallback"
+    );
+    push(
+        &mut conv,
+        &body,
+        b"data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-4.1-mini\",\"service_tier\":\"scale\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n",
+        &mut raw,
+    );
+    push(
+        &mut conv,
+        &body,
+        b"data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-4.1-mini\",\"service_tier\":\"scale\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        &mut raw,
+    );
+    push(&mut conv, &body, b"data: [DONE]\n\n", &mut raw);
+    finish(&mut conv, &body, &mut raw);
+
+    let events = parse_events(&raw);
+    let snapshots = events
+        .iter()
+        .filter(|(name, _)| name == "response.created" || name == "response.in_progress")
+        .map(|(_, payload)| payload["response"]["service_tier"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(snapshots, vec![json!("scale"), json!("scale")]);
+    assert_eq!(events.last().unwrap().1["response"]["service_tier"], "scale");
+    assert_eq!(
+        types(&events)[..3],
+        ["response.created", "response.in_progress", "response.output_item.added"],
+        "lifecycle must remain before output events"
     );
 }
 
@@ -1330,6 +1583,28 @@ fn empty_callback_after_terminal_is_tolerated() {
 }
 
 #[test]
+fn delta_padding_counts_toward_the_emitted_frame_limit() {
+    let event = || events::function_call_arguments_delta("call_1", 0, "{}");
+    let mut emit = converter(wide_limits()).emit;
+    let mut unpadded = Vec::new();
+    events::encode(event(), 0, false, &mut unpadded).unwrap();
+    let limits = StreamLimits {
+        max_emitted_sse_frame_bytes: unpadded.len(),
+        ..wide_limits()
+    };
+    let mut out = Vec::new();
+    assert!(matches!(
+        emit_event(&mut emit, &limits, true, event(), &mut out),
+        Err(ConvertError::FrameSizeLimit)
+    ));
+    assert!(out.is_empty());
+    assert_eq!(emit.sequence_number, 0);
+    emit.include_obfuscation = false;
+    emit_event(&mut emit, &limits, true, event(), &mut out).unwrap();
+    assert_eq!(out, unpadded);
+}
+
+#[test]
 fn frame_limit_emits_failed() {
     // Frames with an empty `choices` array decode cleanly but emit no events and
     // charge no semantic bytes, so they slip past the event and byte ceilings.
@@ -1354,6 +1629,12 @@ fn frame_limit_emits_failed() {
         events.last().unwrap().0,
         "response.failed",
         "an unbounded run of no-op frames must trip the frame limit and fail closed",
+    );
+    assert!(
+        events.last().unwrap().1["response"]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("ask your platform administrator to increase the streaming frame limit")
     );
 }
 
@@ -1667,6 +1948,31 @@ fn failed_terminal_does_not_echo_unbounded_request_fields() {
 }
 
 #[test]
+fn bad_first_frame_still_emits_failed_after_oversized_lifecycle() {
+    // A malformed first frame reaches failure handling before the deferred
+    // lifecycle has been emitted. The request-controlled lifecycle snapshot can
+    // exceed the body ceiling, but that rollback must still leave room for the
+    // bounded `response.failed` terminal rather than silently dropping it.
+    let limits = StreamLimits {
+        max_body_bytes: 1000,
+        ..wide_limits()
+    };
+    let body = json!({
+        "model": "gpt-4.1-mini",
+        "input": "hi",
+        "stream": true,
+        "metadata": {"note": "m".repeat(4000)},
+    });
+    let events = run_stream_with_body(&[r#"{"malformed""#], &body, limits);
+
+    assert_eq!(
+        types(&events),
+        ["response.failed"],
+        "an early malformed frame must still terminate with a bounded failure event",
+    );
+}
+
+#[test]
 fn failed_terminal_fallback_is_schema_complete() {
     // The constant-bounded failure fallback must still be a valid Response
     // object: it has to carry every schema-required field, not just id/status/
@@ -1937,6 +2243,32 @@ fn changed_service_tier_emits_failed() {
 }
 
 #[test]
+fn opening_snapshot_uses_provider_service_tier() {
+    let body = json!({
+        "model": "gpt-4.1-mini",
+        "input": "hi",
+        "service_tier": "auto",
+        "stream": true,
+    });
+    let events = run_stream_with_body(
+        &[
+            r#"{"id":"c1","object":"chat.completion.chunk","model":"gpt-4.1-mini","service_tier":"scale","choices":[{"index":0,"delta":{"content":"hi"}}]}"#,
+            r#"{"id":"c1","object":"chat.completion.chunk","model":"gpt-4.1-mini","service_tier":"scale","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
+        ],
+        &body,
+        wide_limits(),
+    );
+
+    let snapshots = events
+        .iter()
+        .filter(|(name, _)| name == "response.created" || name == "response.in_progress")
+        .map(|(_, payload)| payload["response"]["service_tier"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(snapshots, vec![json!("scale"), json!("scale")]);
+    assert_eq!(events.last().unwrap().1["response"]["service_tier"], "scale");
+}
+
+#[test]
 fn closeout_budget_is_atomic_across_items() {
     // A message and a tool call are both open when the finish reason arrives, so
     // the closeout emits several `*.done` events plus the terminal. Without a
@@ -2166,11 +2498,12 @@ fn lifecycle_frame_overflow_rolls_back_the_pair() {
         original_tool_choice: None,
         now: NOW,
     };
+    let first_frame = b"data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-4.1-mini\",\"service_tier\":\"scale\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"}}]}\n\n";
     let mut probe = converter(wide_limits());
     let probe_raw = probe
-        .push(b"data: partial", &inputs)
+        .push(first_frame, &inputs)
         .unwrap()
-        .expect("the first non-empty callback must emit the lifecycle pair");
+        .expect("the first complete frame must emit the lifecycle pair");
     let frame_lengths: Vec<usize> = std::str::from_utf8(&probe_raw)
         .unwrap()
         .split("\n\n")
@@ -2193,7 +2526,7 @@ fn lifecycle_frame_overflow_rolls_back_the_pair() {
     };
     let mut conv = converter(limits);
     let raw = conv
-        .push(b"data: partial", &inputs)
+        .push(first_frame, &inputs)
         .unwrap()
         .expect("the oversized lifecycle must be replaced by response.failed");
     let events = parse_events(&raw);
@@ -3071,7 +3404,6 @@ fn reasoning_stream_with_no_raw_reasoning_only_emits_the_answer() {
     assert!(!events.iter().any(|(name, _)| name.contains("reasoning")));
 }
 
-
 #[test]
 fn late_reasoning_replay_position_is_published_once_only_after_success() {
     for finish_reason in ["stop", "tool_calls", "length", "content_filter"] {
@@ -3120,4 +3452,90 @@ fn late_reasoning_replay_position_is_published_once_only_after_success() {
     );
     assert_eq!(parse_events(&raw).last().unwrap().0, "response.failed");
     assert_eq!(conv.take_replay_reasoning_index(), None);
+}
+
+#[test]
+fn streaming_heartbeats_do_not_rebuild_input_echo() {
+    // #1618: `input` moved out of `request_body`; the converter reconstructs the
+    // echo once (`ensure_echoed_input`) rather than on every SSE callback. Many
+    // heartbeat comments must therefore not reallocate the large input echo.
+    let big_input: Vec<_> = (0..400)
+        .map(|i| json!({"role": "user", "content": format!("message {i} with some filler text to add bytes")}))
+        .collect();
+    let state = ResponsesState::from_request_body(json!({"model": "m", "input": big_input}));
+    let input_bytes = serde_json::to_vec(&state.input).unwrap().len();
+    assert!(input_bytes > 20_000, "test needs a large input to be meaningful");
+
+    let mut conv = converter(wide_limits());
+    conv.ensure_echoed_input(&state); // one-time reconstruction, outside the measured region
+    let params_body = state.request_body.clone(); // input-stripped params, as production sees
+
+    let info = allocation_counter::measure(|| {
+        let mut raw = Vec::new();
+        for _ in 0..200 {
+            push(&mut conv, &params_body, b": ping\n\n", &mut raw);
+        }
+        std::hint::black_box(&raw);
+    });
+
+    assert!(
+        info.bytes_total < input_bytes as u64,
+        "200 heartbeat callbacks must not rebuild the {input_bytes}-byte input echo (allocated {} bytes)",
+        info.bytes_total
+    );
+}
+
+#[test]
+fn streaming_echoes_input_reconstructed_from_state() {
+    // #1618: input moved out of request_body; streaming lifecycle resources echo it
+    // from the converter's state-reconstructed copy, not from request_body.
+    let input = json!([{"role": "user", "content": [{"type": "input_text", "text": "hi there"}]}]);
+    let state = ResponsesState::from_request_body(json!({"model": "m", "input": input, "stream": true}));
+    assert!(
+        state.request_body.get("input").is_none(),
+        "precondition: #1618 strips input from request_body"
+    );
+    let params_body = state.request_body.clone();
+
+    let mut conv = converter(wide_limits());
+    conv.ensure_echoed_input(&state);
+    let mut raw = Vec::new();
+    push(
+        &mut conv,
+        &params_body,
+        &provider_stream(&[
+            r#"{"id":"chatcmpl_1","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#,
+            r#"{"id":"chatcmpl_1","object":"chat.completion.chunk","model":"m","choices":[],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#,
+        ]),
+        &mut raw,
+    );
+    finish(&mut conv, &params_body, &mut raw);
+
+    let events = parse_events(&raw);
+    let mut checked = 0;
+    for (name, payload) in &events {
+        if name == "response.created" || name == "response.completed" {
+            assert_eq!(
+                payload["response"]["input"], input,
+                "{name} must echo the input reconstructed from state"
+            );
+            checked += 1;
+        }
+    }
+    assert_eq!(
+        checked, 2,
+        "both response.created and response.completed must be present and checked"
+    );
+}
+
+#[test]
+fn logprobs_accounting_counts_escaped_unicode_without_allocating_output() {
+    let value = json!([{"token": "é 東京\n\t\"\\\u{0000}".repeat(65_536), "logprob": -0.1}]);
+    let expected = serde_json::to_vec(&value).unwrap().len();
+    let allocations = allocation_counter::measure(|| {
+        assert_eq!(logprobs_byte_cost(&value), expected);
+    });
+    assert_eq!(allocations.bytes_total, 0, "{allocations:?}");
+    assert_eq!(logprobs_byte_cost(&json!([])), 0);
+    assert_eq!(logprobs_byte_cost(&Value::Null), 0);
 }

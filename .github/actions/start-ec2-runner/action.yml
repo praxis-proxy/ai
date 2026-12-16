@@ -1,26 +1,21 @@
 name: Start EC2 GPU runner
 description: >-
   Provision an ephemeral EC2 GPU runner via AWS OIDC and
-  machulav/ec2-github-runner, validating the AMI, subnet, and security group
-  with an EC2 run-instances dry-run first. Pair with the stop-ec2-runner action,
-  which tears the instance down unconditionally. The calling job must grant
-  `id-token: write` (for AWS OIDC) and consume the `label` output as its
-  dependent job's `runs-on`.
+  machulav/ec2-github-runner. The action dry-runs every launch config entry
+  first, then launches in the first entry with capacity. Pair with the
+  stop-ec2-runner action and pass it the `ec2-instance-region` output. The
+  calling job must grant `id-token: write` (for AWS OIDC) and check out the
+  repository, and its dependent job consumes the `label` output as `runs-on`.
 inputs:
-  aws-region:
-    description: AWS region hosting the runner (e.g. us-east-2).
+  launch-config:
+    description: >-
+      Ordered JSON list of {"region", "subnetId", "imageId", "securityGroupId"}
+      objects, normally `vars.AWS_GPU_LAUNCH_CONFIG`. List order is launch
+      order. Entries whose availability zone does not offer the instance type
+      are skipped with a warning.
     required: true
   aws-role-arn:
     description: IAM role ARN assumed via GitHub OIDC to launch the instance.
-    required: true
-  ami-id:
-    description: GPU AMI id to boot (CUDA + container runtime + GH runner agent).
-    required: true
-  subnet-id:
-    description: VPC subnet id the instance is launched into.
-    required: true
-  security-group-id:
-    description: Security group id attached to the instance.
     required: true
   instance-type:
     description: EC2 instance type.
@@ -42,51 +37,37 @@ outputs:
   ec2-instance-id:
     description: EC2 instance id, required by stop-ec2-runner to terminate it.
     value: ${{ steps.start-ec2-runner.outputs.ec2-instance-id }}
+  ec2-instance-region:
+    description: AWS region the instance launched in, required by stop-ec2-runner.
+    value: ${{ steps.start-ec2-runner.outputs.region }}
 runs:
   using: composite
   steps:
-    - name: Configure AWS credentials
-      uses: aws-actions/configure-aws-credentials@5579c002bb4778aa43395ef1df492868a9a1c83f # v4.0.2
-      with:
-        role-to-assume: ${{ inputs.aws-role-arn }}
-        aws-region: ${{ inputs.aws-region }}
-        role-session-name: ${{ inputs.role-session-name }}
-
-    - name: Validate EC2 runner configuration
+    - name: Validate EC2 launch config
+      id: config
       shell: bash
       env:
-        AWS_REGION: ${{ inputs.aws-region }}
-        AWS_GPU_AMI_ID: ${{ inputs.ami-id }}
-        AWS_SUBNET_ID: ${{ inputs.subnet-id }}
-        AWS_SECURITY_GROUP_ID: ${{ inputs.security-group-id }}
+        LAUNCH_CONFIG: ${{ inputs.launch-config }}
+      run: python3 "$GITHUB_WORKSPACE/.github/scripts/ec2_launch_config.py" validate
+
+    - name: Configure AWS credentials
+      uses: aws-actions/configure-aws-credentials@e3dd6a429d7300a6a4c196c26e071d42e0343502 # v4.0.2
+      with:
+        role-to-assume: ${{ inputs.aws-role-arn }}
+        aws-region: ${{ steps.config.outputs.region }}
+        role-session-name: ${{ inputs.role-session-name }}
+
+    # Fail fast with a clear message when an AMI, subnet, or security group is
+    # wrong, instead of booting an instance that never registers as a runner.
+    - name: Dry-run EC2 launch config
+      id: dry-run
+      shell: bash
+      env:
+        LAUNCH_CONFIG: ${{ inputs.launch-config }}
         INSTANCE_TYPE: ${{ inputs.instance-type }}
-      run: |
-        set -euo pipefail
-
-        for name in AWS_GPU_AMI_ID AWS_SUBNET_ID AWS_SECURITY_GROUP_ID; do
-          if [[ -z "${!name}" ]]; then
-            echo "Required repository variable for $name is not configured" >&2
-            exit 1
-          fi
-        done
-
-        # Fail fast with a clear message when the AMI/subnet/SG are wrong,
-        # instead of booting an instance that never registers as a runner.
-        if validation="$(aws ec2 run-instances \
-          --region "$AWS_REGION" \
-          --image-id "$AWS_GPU_AMI_ID" \
-          --instance-type "$INSTANCE_TYPE" \
-          --subnet-id "$AWS_SUBNET_ID" \
-          --security-group-ids "$AWS_SECURITY_GROUP_ID" \
-          --dry-run 2>&1)"; then
-          echo "EC2 dry-run unexpectedly succeeded without returning DryRunOperation" >&2
-          exit 1
-        elif [[ "$validation" != *DryRunOperation* ]]; then
-          echo "$validation" >&2
-          exit 1
-        fi
-
-        echo "Validated AMI, subnet, and security group for $INSTANCE_TYPE in $AWS_REGION"
+      run: >-
+        python3 "$GITHUB_WORKSPACE/.github/scripts/ec2_launch_config.py"
+        dry-run --instance-type "$INSTANCE_TYPE"
 
     - name: Start EC2 runner
       id: start-ec2-runner
@@ -94,7 +75,5 @@ runs:
       with:
         mode: start
         github-token: ${{ inputs.github-token }}
-        ec2-image-id: ${{ inputs.ami-id }}
         ec2-instance-type: ${{ inputs.instance-type }}
-        subnet-id: ${{ inputs.subnet-id }}
-        security-group-id: ${{ inputs.security-group-id }}
+        availability-zones-config: ${{ steps.dry-run.outputs.config }}

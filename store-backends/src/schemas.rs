@@ -129,58 +129,76 @@ pub(crate) fn generate_ddl(tables: &TableNames, dialect: SqlDialect) -> Result<V
     let (r, c) = validate_table_names(tables)?;
     let bytes_type = dialect.bytes_type();
 
+    // Validate the optional items table and derive the internal table names once,
+    // so the generated-index-name collision check sees the complete table set.
+    let items = tables
+        .items
+        .as_deref()
+        .map(|items| validate_items_table(items, r, c))
+        .transpose()?;
+    let e = events_table(r);
+    let a = pending_approvals_table(r);
+    let v = schema_version_table(r);
+
     let mut stmts = vec![
         responses_ddl(r, bytes_type),
+        // created_at indexes are additive and idempotent (IF NOT EXISTS), so they apply
+        // to existing v5 DBs on next startup without requiring a schema version bump.
+        // These non-unique indexes support TTL sweep_expired filtering without full scans.
+        format!("CREATE INDEX IF NOT EXISTS idx_{r}_created_at ON {r}(created_at)"),
         conversations_ddl(c),
+        format!("CREATE INDEX IF NOT EXISTS idx_{c}_created_at ON {c}(created_at)"),
         format!("CREATE INDEX IF NOT EXISTS idx_{c}_tenant_id ON {c}(tenant_id)"),
     ];
 
-    if let Some(items) = &tables.items {
-        let i = validate_items_table(items, r, c)?;
+    if let Some(i) = items {
         append_items_ddl(&mut stmts, i);
     }
 
     // The durable SSE event log table is created before the pending-approvals
     // table so the version table stays last and pending-approvals stays
     // second-to-last (both asserted by tests and relied on by callers).
-    let e = events_table(r);
     if e.eq_ignore_ascii_case(c) {
         return Err(StoreError::Database(format!(
             "derived events table name collides with conversation table: {e}"
         )));
     }
-    if let Some(items) = &tables.items
-        && e.eq_ignore_ascii_case(items)
+    if let Some(i) = items
+        && e.eq_ignore_ascii_case(i)
     {
         return Err(StoreError::Database(format!(
             "derived events table name collides with items table: {e}"
         )));
     }
     stmts.push(events_ddl(&e, bytes_type));
+    stmts.push(format!(
+        "CREATE INDEX IF NOT EXISTS idx_{e}_created_at ON {e}(created_at)"
+    ));
 
-    let a = pending_approvals_table(r);
     if a.eq_ignore_ascii_case(c) {
         return Err(StoreError::Database(format!(
             "derived pending-approvals table name collides with conversation table: {a}"
         )));
     }
-    if let Some(items) = &tables.items
-        && a.eq_ignore_ascii_case(items)
+    if let Some(i) = items
+        && a.eq_ignore_ascii_case(i)
     {
         return Err(StoreError::Database(format!(
             "derived pending-approvals table name collides with items table: {a}"
         )));
     }
     stmts.push(pending_approvals_ddl(&a));
+    stmts.push(format!(
+        "CREATE INDEX IF NOT EXISTS idx_{a}_created_at ON {a}(created_at)"
+    ));
 
-    let v = schema_version_table(r);
     if v.eq_ignore_ascii_case(c) {
         return Err(StoreError::Database(format!(
             "derived schema version table name collides with conversation table: {v}"
         )));
     }
-    if let Some(items) = &tables.items
-        && v.eq_ignore_ascii_case(items)
+    if let Some(i) = items
+        && v.eq_ignore_ascii_case(i)
     {
         return Err(StoreError::Database(format!(
             "derived schema version table name collides with items table: {v}"
@@ -190,7 +208,93 @@ pub(crate) fn generate_ddl(tables: &TableNames, dialect: SqlDialect) -> Result<V
         "CREATE TABLE IF NOT EXISTS {v} (version BIGINT NOT NULL PRIMARY KEY)"
     ));
 
+    // Table-vs-table collisions are reported above with their own messages; this
+    // runs last so it only catches what those miss: a configured table named
+    // exactly like a generated index name. Without it the table-name checks pass
+    // and `CREATE INDEX` later fails at startup with "there is already an index
+    // named ...". Fail fast with the exact collision instead.
+    validate_index_name_collisions(r, c, items)?;
+
     Ok(stmts)
+}
+
+/// Reject a configured or derived table name that collides with any index name
+/// [`generate_ddl`] emits.
+///
+/// Indexes are created with fixed, table-derived names (e.g.
+/// `idx_<responses>_created_at`). If an operator names a table exactly like one of
+/// those index names, the later `CREATE INDEX` fails at startup with a cryptic
+/// "there is already an index named ..." error -- even with TTL disabled, since
+/// the indexes are always generated. Catching it here lets config validation
+/// report the exact collision. Comparison is case-insensitive to match the
+/// table-name checks and both backends' identifier folding.
+///
+/// # Errors
+///
+/// Returns [`StoreError::Database`] naming the generated index and the table it
+/// collides with, or two generated index names that collide with each other.
+#[expect(
+    clippy::too_many_lines,
+    reason = "enumerating every generated index and table name and cross-checking them is one collision pass"
+)]
+fn validate_index_name_collisions(r: &str, c: &str, items: Option<&str>) -> Result<(), StoreError> {
+    // Derived table names are pure functions of the responses table name.
+    let events = events_table(r);
+    let pending_approvals = pending_approvals_table(r);
+    let schema_version = schema_version_table(r);
+
+    // (generated index name, human description of its origin)
+    let mut indexes = vec![
+        (format!("idx_{r}_created_at"), "responses created_at index"),
+        (format!("idx_{c}_created_at"), "conversations created_at index"),
+        (format!("idx_{c}_tenant_id"), "conversations tenant_id index"),
+        (format!("idx_{events}_created_at"), "events created_at index"),
+        (
+            format!("idx_{pending_approvals}_created_at"),
+            "pending-approvals created_at index",
+        ),
+    ];
+    if let Some(i) = items {
+        indexes.push((format!("idx_{i}_created_at"), "items created_at index"));
+        indexes.push((format!("idx_{i}_conversation"), "items conversation index"));
+        indexes.push((format!("idx_{i}_position"), "items position index"));
+    }
+
+    // (configured or derived table name, human description)
+    let mut tables = vec![
+        (r, "responses table"),
+        (c, "conversations table"),
+        (events.as_str(), "events table"),
+        (pending_approvals.as_str(), "pending-approvals table"),
+        (schema_version.as_str(), "schema version table"),
+    ];
+    if let Some(i) = items {
+        tables.push((i, "items table"));
+    }
+
+    for (index_name, index_desc) in &indexes {
+        for &(table_name, table_desc) in &tables {
+            if index_name.eq_ignore_ascii_case(table_name) {
+                return Err(StoreError::Database(format!(
+                    "generated {index_desc} name '{index_name}' collides with the {table_desc} '{table_name}'; \
+                     rename the offending table"
+                )));
+            }
+        }
+    }
+
+    for (outer, (name, desc)) in indexes.iter().enumerate() {
+        for (other_name, other_desc) in indexes.iter().skip(outer + 1) {
+            if name.eq_ignore_ascii_case(other_name) {
+                return Err(StoreError::Database(format!(
+                    "generated {desc} name '{name}' collides with the generated {other_desc} name '{other_name}'; \
+                     rename the offending table"
+                )));
+            }
+        }
+    }
+
+    Ok(())
 }
 
 /// Add a repair pointer when legacy duplicate positions prevent index creation.
@@ -201,7 +305,7 @@ pub(crate) fn ddl_error(statement: &str, error: &sqlx::Error) -> StoreError {
             .as_database_error()
             .is_some_and(sqlx::error::DatabaseError::is_unique_violation)
     {
-        "; see docs/store/legacy-item-position-repair.md for pre-index data repair"
+        "; see docs/operations/store/legacy-item-position-repair.md for pre-index data repair"
     } else {
         ""
     };
@@ -338,11 +442,14 @@ fn append_items_ddl(stmts: &mut Vec<String>, i: &str) {
         )"
     ));
     stmts.push(format!(
+        "CREATE INDEX IF NOT EXISTS idx_{i}_created_at ON {i}(created_at)"
+    ));
+    stmts.push(format!(
         "CREATE INDEX IF NOT EXISTS idx_{i}_conversation \
          ON {i}(conversation_id, position, item_id)"
     ));
     // Pre-index databases with duplicate positions need the operator-run repair in
-    // docs/store/legacy-item-position-repair.md before this DDL can succeed.
+    // docs/operations/store/legacy-item-position-repair.md before this DDL can succeed.
     stmts.push(format!(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_{i}_position \
          ON {i}(tenant_id, owner_issuer, owner_subject, conversation_id, position)"
@@ -489,7 +596,7 @@ fn validate_items_table<'a>(items: &'a str, responses: &str, conversations: &str
 
 /// Reject a `PostgreSQL` identifier that would be truncated.
 #[cfg(feature = "_postgres")]
-fn validate_postgres_identifier_len(kind: &str, name: &str, max_len: usize) -> Result<(), StoreError> {
+pub(crate) fn validate_postgres_identifier_len(kind: &str, name: &str, max_len: usize) -> Result<(), StoreError> {
     if name.len() > max_len {
         return Err(StoreError::Database(format!(
             "{kind} exceeds PostgreSQL identifier limit of {max_len} bytes: {name}"
@@ -513,7 +620,7 @@ fn validate_postgres_identifier_len(kind: &str, name: &str, max_len: usize) -> R
 /// This is `PostgreSQL`-only. `SQLite` compares table names case-insensitively,
 /// so a mixed-case name resolves to the same table on both paths there.
 #[cfg(feature = "_postgres")]
-fn validate_postgres_identifier_case(kind: &str, name: &str) -> Result<(), StoreError> {
+pub(crate) fn validate_postgres_identifier_case(kind: &str, name: &str) -> Result<(), StoreError> {
     if name.bytes().any(|b| b.is_ascii_uppercase()) {
         return Err(StoreError::Database(format!(
             "{kind} must be lowercase for PostgreSQL, which folds unquoted identifiers: {name}"
@@ -1058,6 +1165,21 @@ mod tests {
 
     use super::*;
 
+    /// Names a DDL batch creates, in sorted order.
+    fn created_names(ddl: &[String]) -> Vec<String> {
+        let mut names: Vec<String> = ddl
+            .iter()
+            .flat_map(|statement| {
+                statement.split(';').filter_map(|part| {
+                    let (_, rest) = part.split_once("IF NOT EXISTS ")?;
+                    Some(rest.split([' ', '(']).next()?.to_owned())
+                })
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
     #[test]
     fn valid_table_name() {
         validate_identifier("openai_responses").expect("valid name should pass");
@@ -1161,7 +1283,8 @@ mod tests {
         .err()
         .expect("new unique index must reject duplicate legacy positions");
         assert!(
-            err.to_string().contains("docs/store/legacy-item-position-repair.md"),
+            err.to_string()
+                .contains("docs/operations/store/legacy-item-position-repair.md"),
             "startup must provide the repair path: {err}"
         );
         let pool = sqlx::SqlitePool::connect(&url)
@@ -1199,7 +1322,8 @@ mod tests {
             .expect_err("duplicate positions should prevent index creation");
         let err = ddl_error(index, &cause);
         assert!(
-            err.to_string().contains("docs/store/legacy-item-position-repair.md"),
+            err.to_string()
+                .contains("docs/operations/store/legacy-item-position-repair.md"),
             "startup error should identify the operator-run repair: {err}"
         );
 
@@ -1229,6 +1353,25 @@ mod tests {
     }
 
     #[test]
+    fn schema_objects_match_generated_ddl() {
+        for items in [None, Some("test_items")] {
+            let tables = TableNames {
+                responses: "test_responses".to_owned(),
+                conversations: "test_conversations".to_owned(),
+                items: items.map(str::to_owned),
+            };
+            let ddl = generate_ddl(&tables, SqlDialect::Sqlite).expect("valid names");
+            let mut inventory: Vec<String> =
+                praxis_ai_store::responses_schema_objects("test_responses", "test_conversations", items)
+                    .into_iter()
+                    .map(|object| object.name)
+                    .collect();
+            inventory.sort();
+            assert_eq!(inventory, created_names(&ddl), "items: {items:?}");
+        }
+    }
+
+    #[test]
     fn generate_ddl_produces_valid_statements() {
         let tables = TableNames {
             responses: "test_responses".to_owned(),
@@ -1238,13 +1381,34 @@ mod tests {
         let ddl = generate_ddl(&tables, SqlDialect::Sqlite).expect("valid names should produce DDL");
         assert_eq!(
             ddl.len(),
-            6,
-            "should produce 6 DDL statements (responses, conversations, tenant_id index, events, pending_approvals, \
-             version)"
+            10,
+            "should produce 10 DDL statements (responses, responses created_at index, conversations, \
+             conversations created_at index, tenant_id index, events, events created_at index, \
+             pending_approvals, pending_approvals created_at index, version)"
         );
         assert!(
             ddl[0].contains("test_responses"),
             "first statement should reference responses table"
+        );
+        assert!(
+            ddl[1].contains("idx_test_responses_created_at"),
+            "second statement should create responses created_at index: {}",
+            ddl[1]
+        );
+        assert!(
+            ddl[3].contains("idx_test_conversations_created_at"),
+            "fourth statement should create conversations created_at index: {}",
+            ddl[3]
+        );
+        assert!(
+            ddl[6].contains("idx_test_responses_events_created_at"),
+            "seventh statement should create events created_at index: {}",
+            ddl[6]
+        );
+        assert!(
+            ddl[8].contains("idx_test_responses_pending_approvals_created_at"),
+            "ninth statement should create pending_approvals created_at index: {}",
+            ddl[8]
         );
     }
 
@@ -1281,8 +1445,8 @@ mod tests {
         assert!(ddl[0].contains("messages        BLOB NOT NULL"), "{}", ddl[0]);
         assert!(!ddl[0].contains("BYTEA"), "SQLite must not use BYTEA: {}", ddl[0]);
         // Conversations and items stay TEXT.
-        assert!(ddl[1].contains("messages        TEXT NOT NULL"), "{}", ddl[1]);
-        assert!(ddl[3].contains("item_data         TEXT NOT NULL"), "{}", ddl[3]);
+        assert!(ddl[2].contains("messages        TEXT NOT NULL"), "{}", ddl[2]);
+        assert!(ddl[5].contains("item_data         TEXT NOT NULL"), "{}", ddl[5]);
     }
 
     #[test]
@@ -1302,8 +1466,8 @@ mod tests {
         assert!(ddl[0].contains("messages        BYTEA NOT NULL"), "{}", ddl[0]);
         assert!(!ddl[0].contains("BLOB"), "Postgres must not use BLOB: {}", ddl[0]);
         // Conversations and items stay TEXT.
-        assert!(ddl[1].contains("messages        TEXT NOT NULL"), "{}", ddl[1]);
-        assert!(ddl[3].contains("item_data         TEXT NOT NULL"), "{}", ddl[3]);
+        assert!(ddl[2].contains("messages        TEXT NOT NULL"), "{}", ddl[2]);
+        assert!(ddl[5].contains("item_data         TEXT NOT NULL"), "{}", ddl[5]);
     }
 
     #[test]
@@ -1802,12 +1966,12 @@ mod tests {
             items: None,
         };
         let ddl = generate_ddl(&tables, SqlDialect::Sqlite).expect("valid names should produce DDL");
-        // The pending-approvals table is created just before the version
-        // table, which must remain last.
-        let approvals_ddl = &ddl[ddl.len() - 2];
+        // The pending-approvals table is created before its created_at index,
+        // which is before the version table (which must remain last).
+        let approvals_ddl = &ddl[ddl.len() - 3];
         assert!(
             approvals_ddl.contains("test_responses_pending_approvals"),
-            "second-to-last DDL should create the pending-approvals table: {approvals_ddl}"
+            "third-to-last DDL should create the pending-approvals table: {approvals_ddl}"
         );
         // Response IDs are globally owner-immutable, so response_id scopes the
         // approval and the owner columns inherit the issuing response owner.
@@ -1868,12 +2032,12 @@ mod tests {
             items: None,
         };
         let ddl = generate_ddl(&tables, SqlDialect::Sqlite).expect("valid names should produce DDL");
-        // The events table is created just before the pending-approvals table,
-        // which is itself just before the version table.
-        let events_ddl = &ddl[ddl.len() - 3];
+        // The events table is created before its created_at index, which is
+        // before the pending-approvals table and its index, all before the version table.
+        let events_ddl = &ddl[ddl.len() - 5];
         assert!(
             events_ddl.contains("test_responses_events"),
-            "third-to-last DDL should create the events table: {events_ddl}"
+            "fifth-to-last DDL should create the events table: {events_ddl}"
         );
         for expected in [
             "response_id     TEXT NOT NULL",
@@ -1898,7 +2062,7 @@ mod tests {
             items: None,
         };
         let ddl = generate_ddl(&tables, SqlDialect::Postgres).expect("valid names should produce DDL");
-        let events_ddl = &ddl[ddl.len() - 3];
+        let events_ddl = &ddl[ddl.len() - 5];
         assert!(
             events_ddl.contains("payload         BYTEA NOT NULL"),
             "Postgres events payload should be BYTEA: {events_ddl}"
@@ -2007,30 +2171,70 @@ mod tests {
         let ddl = generate_ddl(&tables, SqlDialect::Sqlite).expect("valid names with items should produce DDL");
         assert_eq!(
             ddl.len(),
-            9,
-            "should produce 9 DDL statements (responses, conversations, tenant_id index, items, items indexes, \
-             events, pending_approvals, version)"
+            14,
+            "should produce 14 DDL statements (responses, responses created_at index, conversations, \
+             conversations created_at index, tenant_id index, items, items created_at index, items indexes, \
+             events, events created_at index, pending_approvals, pending_approvals created_at index, version)"
         );
         assert!(
-            ddl[3].contains("test_items"),
-            "fourth statement should create items table: {}",
-            ddl[3]
-        );
-        assert!(
-            ddl[4].contains("idx_test_items_conversation"),
-            "fifth statement should create items index: {}",
-            ddl[4]
-        );
-        assert!(
-            ddl[3].contains("PRIMARY KEY (tenant_id, owner_issuer, owner_subject, item_id)"),
-            "item identity must be owner-scoped: {}",
-            ddl[3]
-        );
-        assert!(
-            ddl[5].contains("(tenant_id, owner_issuer, owner_subject, conversation_id, position)"),
-            "item positions must be unique only within an owner's conversation: {}",
+            ddl[5].contains("test_items"),
+            "sixth statement should create items table: {}",
             ddl[5]
         );
+        assert!(
+            ddl[6].contains("idx_test_items_created_at"),
+            "seventh statement should create items created_at index: {}",
+            ddl[6]
+        );
+        assert!(
+            ddl[7].contains("idx_test_items_conversation"),
+            "eighth statement should create items conversation index: {}",
+            ddl[7]
+        );
+        assert!(
+            ddl[5].contains("PRIMARY KEY (tenant_id, owner_issuer, owner_subject, item_id)"),
+            "item identity must be owner-scoped: {}",
+            ddl[5]
+        );
+        assert!(
+            ddl[8].contains("(tenant_id, owner_issuer, owner_subject, conversation_id, position)"),
+            "item positions must be unique only within an owner's conversation: {}",
+            ddl[8]
+        );
+    }
+
+    #[test]
+    fn generate_ddl_rejects_items_colliding_with_generated_index_name() {
+        // The items table is named exactly like the conversations created_at index
+        // (`idx_<conversations>_created_at`). Table-vs-table checks pass, but
+        // `CREATE INDEX` would fail at startup, so validation must reject it here.
+        let tables = TableNames {
+            responses: "responses".to_owned(),
+            conversations: "conversations".to_owned(),
+            items: Some("idx_conversations_created_at".to_owned()),
+        };
+        let err = generate_ddl(&tables, SqlDialect::Sqlite).unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("idx_conversations_created_at"),
+            "error should name the colliding index/table: {message}"
+        );
+        assert!(
+            message.contains("collides with") && message.contains("items table"),
+            "error should describe the collision and name the offending table: {message}"
+        );
+    }
+
+    #[test]
+    fn generate_ddl_accepts_table_set_that_avoids_generated_index_names() {
+        // A normal table set whose names do not shadow any generated index name
+        // must still produce valid DDL.
+        let tables = TableNames {
+            responses: "responses".to_owned(),
+            conversations: "conversations".to_owned(),
+            items: Some("items".to_owned()),
+        };
+        generate_ddl(&tables, SqlDialect::Sqlite).expect("a normal table set must still generate valid DDL");
     }
 
     #[test]

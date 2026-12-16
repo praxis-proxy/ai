@@ -7,6 +7,8 @@ use std::{collections::BTreeMap, ffi::OsString, path::PathBuf, process::Command}
 
 use clap::Parser;
 
+/// Anthropic Messages registry drift check against the pinned specification.
+mod anthropic_messages_registry;
 /// Conformance areas included in this task.
 mod area;
 /// Chat Completions registry drift check against the pinned specification.
@@ -30,8 +32,6 @@ mod reference;
 mod registry_check;
 /// Responses registry drift check against the pinned specification.
 mod responses_registry;
-/// Semantic YAML tree used for full-spec projection.
-mod semantic_yaml;
 /// `OpenAPI` spec loading and operation extraction.
 mod spec;
 mod vector_stores_registry;
@@ -45,7 +45,7 @@ use area::{ApiArea, CONFORMANCE_AREAS, OPENAI_REFERENCE_MANIFEST, OPENAI_REFEREN
 use coverage::calculate_coverage;
 pub(crate) use item_contracts::{Args as ItemContractsArgs, run as run_item_contracts};
 use item_contracts::{ITEM_CONTRACTS_ARTIFACT, generate_item_contracts, verify_item_contracts};
-use json_report::write_json_report;
+use json_report::{write_json_report, write_state_badges};
 use model::{
     CoverageReport, ReferenceSourceReport, RuntimeVerificationArea, RuntimeVerificationCheck, RuntimeVerificationStatus,
 };
@@ -102,6 +102,10 @@ pub(crate) struct Args {
     #[arg(long, value_name = "PATH")]
     output_json: Option<PathBuf>,
 
+    /// Write repository-local SVG badges for Responses state verification.
+    #[arg(long, value_name = "DIRECTORY")]
+    output_badges_dir: Option<PathBuf>,
+
     /// Exit non-zero when covered operation percentage is below this value.
     #[arg(long, value_name = "PERCENT", value_parser = parse_percent)]
     fail_under: Option<f64>,
@@ -115,6 +119,17 @@ pub(crate) struct Args {
 // -----------------------------------------------------------------------------
 // Entry Point
 // -----------------------------------------------------------------------------
+
+/// Run the Anthropic Messages registry drift check and report the outcome.
+pub(crate) fn run_anthropic_messages_registry_check() {
+    match anthropic_messages_registry::check() {
+        Ok(summary) => println!("{summary}"),
+        Err(failures) => {
+            eprintln!("{failures}");
+            std::process::exit(1);
+        },
+    }
+}
 
 /// Run the Responses registry drift check and report the outcome.
 pub(crate) fn run_responses_registry_check() {
@@ -176,6 +191,14 @@ pub(crate) fn run(args: &Args) {
             std::process::exit(1);
         });
         println!("wrote JSON report: {}", path.display());
+    }
+
+    if let Some(directory) = &args.output_badges_dir {
+        write_state_badges(&result, directory).unwrap_or_else(|e| {
+            eprintln!("openai-conformance failed: {e}");
+            std::process::exit(1);
+        });
+        println!("wrote Responses state badges: {}", directory.display());
     }
 
     if result
@@ -256,10 +279,10 @@ fn run_inner(args: &Args) -> Result<CoverageReport, String> {
         args.include_beta,
     );
 
-    let owned_operations = report.owned_operations();
+    let contract_operations = report.contract_operations();
     report.oasdiff = Some(run_scoped_oasdiff(
         args.implementation_spec.as_deref(),
-        &owned_operations,
+        &contract_operations,
         &areas,
         &reference_projections,
     )?);

@@ -3,8 +3,12 @@
 
 //! Proxy startup and configuration test utilities for integration tests.
 
+#[cfg(feature = "openai-responses")]
+use std::collections::HashMap;
 use std::{
     fmt,
+    io::ErrorKind,
+    net::TcpListener,
     path::PathBuf,
     sync::{Arc, mpsc},
     thread::JoinHandle,
@@ -14,7 +18,7 @@ use std::{
 use arc_swap::ArcSwap;
 use pingora_core::server::{RunArgs, ShutdownSignal, ShutdownSignalWatch};
 use praxis_core::{
-    config::{Config, ExpandedFilterChains, Listener},
+    config::{BodyLimitsConfig, Config, ExpandedFilterChains, Listener},
     server::RuntimeOptions,
 };
 use praxis_filter::{FilterFactory, FilterPipeline, FilterRegistry, HttpFilter};
@@ -118,16 +122,22 @@ fn resolve_praxis_ai_bin_path() -> PathBuf {
 ///
 /// [`FilterPipeline`]: praxis_filter::FilterPipeline
 /// [`FilterEntry`]: praxis_core::config::FilterEntry
+#[expect(
+    clippy::too_many_lines,
+    reason = "test pipeline mirrors server body caps and extension wiring"
+)]
 fn resolve_listener_pipeline(
     config: &Config,
     listener: &Listener,
     registry: &FilterRegistry,
     client: &praxis_core::subrequest::SubRequestClient,
-    store_registry: praxis_ai_apis::store::ResponseStoreRegistry,
+    #[cfg(feature = "store")] store_registry: praxis_ai_apis::store::ResponseStoreRegistry,
 ) -> Arc<FilterPipeline> {
     // Mirror the server: fold each chain's inherited `conditions:` into its
     // filters before composition so chain-level gates apply to every filter in
-    // the chain (chain gate AND filter gate).
+    // the chain (chain gate AND filter gate). `as_slices()` borrows the expanded
+    // entries for branch/outbound chain resolution; `for_listener()` concatenates
+    // the listener's referenced chains with the same inherited conditions folded in.
     let expanded_chains = ExpandedFilterChains::new(&config.filter_chains);
     let chains = expanded_chains.as_slices();
 
@@ -135,14 +145,47 @@ fn resolve_listener_pipeline(
         .for_listener(listener)
         .unwrap_or_else(|err| panic!("{err}"));
 
-    let mut pipeline =
-        FilterPipeline::build_with_chains(&mut entries, registry, &chains, &config.insecure_options).unwrap();
+    // Inject the retained-payload budget caps into the expanded listener entries
+    // and a per-listener owned copy of the expanded branch chains, so the
+    // inherited chain conditions folded in by `ExpandedFilterChains` survive the
+    // rewrite. `chains` shadows the borrowed expanded slices with the
+    // budget-adjusted owned copies for this listener's build.
+    #[cfg(feature = "openai-responses")]
+    let mut owned_chains: HashMap<String, Vec<praxis_core::config::FilterEntry>> = chains
+        .iter()
+        .map(|(name, filters)| ((*name).to_owned(), filters.to_vec()))
+        .collect();
+    #[cfg(feature = "openai-responses")]
+    let budget_policy = praxis_ai::prepare_agentic_budget_entries(&mut entries, &mut owned_chains)
+        .unwrap_or_else(|error| panic!("invalid agentic budget pipeline: {error}"));
+    #[cfg(feature = "openai-responses")]
+    let chains: HashMap<&str, &[_]> = owned_chains
+        .iter()
+        .map(|(name, filters)| (name.as_str(), filters.as_slice()))
+        .collect();
+
+    #[cfg(feature = "complexity-policy")]
+    praxis_ai::validate_complexity_policy_pipeline(&entries, &chains, &listener.name)
+        .unwrap_or_else(|error| panic!("invalid complexity policy pipeline: {error}"));
+    let mut pipeline = FilterPipeline::build_with_chains(
+        &mut entries,
+        registry,
+        &chains,
+        &config.insecure_options,
+        &config.clusters,
+    )
+    .unwrap();
+    #[cfg(feature = "openai-responses")]
+    let request_body_limit = praxis_ai::agentic_request_body_cap(config.body_limits.max_request_bytes, budget_policy);
+    #[cfg(not(feature = "openai-responses"))]
+    let request_body_limit = config.body_limits.max_request_bytes;
+    let limits = BodyLimitsConfig {
+        max_buffer_bytes: config.body_limits.max_buffer_bytes,
+        max_request_bytes: request_body_limit,
+        max_response_bytes: config.body_limits.max_response_bytes,
+    };
     pipeline
-        .apply_body_limits(
-            config.body_limits.max_request_bytes,
-            config.body_limits.max_response_bytes,
-            config.insecure_options.allow_unbounded_body,
-        )
+        .configure_body_limits(&limits, config.insecure_options.allow_unbounded_body)
         .unwrap();
     pipeline.set_allow_private_upstreams(config.insecure_options.allow_private_upstreams);
     pipeline.set_subrequest_client(client.clone());
@@ -150,9 +193,14 @@ fn resolve_listener_pipeline(
     // pipeline and its nested callout chains (e.g. `openai_file_resolve`'s
     // outbound chain) so their runtime SSRF checks read the configured value.
     pipeline.set_allow_private_upstreams(config.insecure_options.allow_private_upstreams);
-    praxis_ai::install_pipeline_extensions(&mut pipeline);
+    praxis_ai::install_pipeline_extensions(&mut pipeline, &praxis_ai::InFlightRegistry::new());
+    #[cfg(feature = "openai-responses")]
+    if let Some(policy) = budget_policy {
+        pipeline.add_pipeline_extension(Box::new(policy));
+    }
     // Share the registry the store provisioner populates, so store-filter
     // requests through the harness resolve a provisioned backend.
+    #[cfg(feature = "store")]
     pipeline.add_pipeline_extension(Box::new(store_registry));
     pipeline.set_allow_private_upstreams(config.insecure_options.allow_private_upstreams);
     pipeline.apply_insecure_options(&config.insecure_options);
@@ -181,6 +229,7 @@ pub fn build_pipeline(config: &Config) -> FilterPipeline {
         listener,
         &registry,
         &client,
+        #[cfg(feature = "store")]
         praxis_ai_apis::store::ResponseStoreRegistry::new(),
     ))
     .unwrap_or_else(|_| panic!("pipeline Arc should have single owner"))
@@ -204,8 +253,8 @@ impl ShutdownSignalWatch for NotifyShutdownWatch {
     }
 }
 
-/// Maximum time to wait for the proxy server thread to join on
-/// [`ProxyGuard`] shutdown before giving up.
+/// Maximum time to wait for the proxy server thread to join, and its
+/// listener to close, on [`ProxyGuard`] shutdown before giving up.
 ///
 /// [`ProxyGuard`]: ProxyGuard
 const JOIN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -239,6 +288,13 @@ impl HarnessStoreReadiness {
     /// Block until every configured store is provisioned, or the deadline
     /// elapses. Polls the shared readiness value to observe the provisioner
     /// without a timing assumption. A no-op when no store is configured.
+    #[cfg_attr(
+        not(feature = "_store-backend"),
+        expect(
+            clippy::unused_self,
+            reason = "the feature-off waiter preserves the same readiness interface"
+        )
+    )]
     fn wait(&self) {
         #[cfg(feature = "_store-backend")]
         if let Some(handle) = &self.handle {
@@ -264,6 +320,9 @@ pub enum ProxyShutdownError {
     /// The producer thread panicked.
     #[error("proxy server thread panicked during shutdown")]
     ThreadPanicked,
+    /// The producer exited but its listen address stayed bound.
+    #[error("proxy listener still bound after the server thread exited")]
+    ListenerStillBound,
 }
 
 /// RAII guard that shuts down a Pingora proxy server when
@@ -300,8 +359,9 @@ impl ProxyGuard {
         self.store_readiness.wait();
     }
 
-    /// Signal the proxy to stop and wait for its producer thread
-    /// to exit within a bounded deadline.
+    /// Signal the proxy to stop and wait, within a bounded deadline,
+    /// for its producer thread to exit and its listen address to be
+    /// free again.
     ///
     /// A timeout retains the thread handle so a later call or the
     /// guard's drop fallback can make another bounded join attempt.
@@ -309,7 +369,8 @@ impl ProxyGuard {
     /// # Errors
     ///
     /// Returns an error if the producer does not finish before the
-    /// deadline, disconnects its completion channel, or panics.
+    /// deadline, disconnects its completion channel, or panics, or if
+    /// its listener is still bound when the deadline passes.
     pub fn shutdown(&mut self) -> Result<(), ProxyShutdownError> {
         let deadline = Instant::now() + self.join_timeout;
         self.notify.notify_one();
@@ -334,7 +395,8 @@ impl ProxyGuard {
         Ok(())
     }
 
-    /// Polls for thread completion within the shared deadline, then joins it.
+    /// Polls for thread completion and listener release within the shared
+    /// deadline, then joins the thread.
     fn join_producer(&mut self, deadline: Instant) -> Result<(), ProxyShutdownError> {
         while self.handle.as_ref().is_some_and(|handle| !handle.is_finished()) {
             let remaining = remaining_until(deadline);
@@ -347,6 +409,9 @@ impl ProxyGuard {
             }
             std::thread::sleep(JOIN_POLL_INTERVAL.min(remaining));
         }
+        if self.handle.is_some() {
+            self.await_listener_release(deadline)?;
+        }
 
         let Some(handle) = self.handle.take() else {
             return Ok(());
@@ -356,6 +421,25 @@ impl ProxyGuard {
         }
         if self.completion_disconnected {
             return Err(ProxyShutdownError::CompletionDisconnected);
+        }
+        Ok(())
+    }
+
+    /// Polls until the proxy's listen address can be bound again.
+    ///
+    /// The producer exiting does not mean its listener is closed: on a fast
+    /// shutdown Pingora stops the service runtimes without waiting for their
+    /// worker threads, and those drop the accept loops, and with them the
+    /// listening socket, after the producer has already returned. Only
+    /// `AddrInUse` counts as still bound, so an address this probe cannot bind
+    /// for other reasons never holds up shutdown.
+    fn await_listener_release(&self, deadline: Instant) -> Result<(), ProxyShutdownError> {
+        while TcpListener::bind(&self.addr).is_err_and(|error| error.kind() == ErrorKind::AddrInUse) {
+            let remaining = remaining_until(deadline);
+            if remaining.is_zero() {
+                return Err(ProxyShutdownError::ListenerStillBound);
+            }
+            std::thread::sleep(JOIN_POLL_INTERVAL.min(remaining));
         }
         Ok(())
     }
@@ -411,18 +495,21 @@ impl Drop for ProxyGuard {
 /// and the optional admin endpoint.
 ///
 /// [`Server`]: pingora_core::server::Server
-#[cfg_attr(
-    feature = "_store-backend",
-    expect(
-        clippy::too_many_lines,
-        reason = "listener wiring plus store provisioning mirror boot_server"
-    )
+#[expect(
+    clippy::too_many_lines,
+    reason = "listener wiring and optional store provisioning mirror boot_server"
 )]
 fn build_pingora_server(
     config: &Config,
     registry: &FilterRegistry,
     client: &praxis_core::subrequest::SubRequestClient,
 ) -> (pingora_core::server::Server, HarnessStoreReadiness) {
+    use praxis_protocol::http::pingora::health;
+
+    // Mirror production's split admin API and health/metrics listeners. Install
+    // the recorder before building pipelines so startup instrumentation is kept.
+    let prometheus_recorder = (config.admin.address.is_some() || config.admin.metrics_address.is_some())
+        .then(health::install_prometheus_admin_recorder);
     let mut server = praxis_core::server::build_http_server(config.shutdown_timeout_secs, &RuntimeOptions::default());
 
     // Provision the response store on this server's runtime, mirroring boot_server:
@@ -432,9 +519,8 @@ fn build_pingora_server(
     #[cfg(feature = "_store-backend")]
     let (store_registries, store_service, _store_reload, store_readiness) =
         praxis_ai::store_provision::build_store_wiring(config).expect("harness store config should be valid");
-    #[cfg(not(feature = "_store-backend"))]
-    let store_registries: std::collections::HashMap<String, praxis_ai_apis::store::ResponseStoreRegistry> =
-        std::collections::HashMap::new();
+    #[cfg(all(feature = "store", not(feature = "_store-backend")))]
+    let store_registries: HashMap<String, praxis_ai_apis::store::ResponseStoreRegistry> = HashMap::new();
 
     #[cfg(feature = "_store-backend")]
     let readiness = HarnessStoreReadiness {
@@ -445,12 +531,14 @@ fn build_pingora_server(
 
     let mut cert_shutdowns = Vec::new();
     for listener in &config.listeners {
+        #[cfg(feature = "store")]
         let store_registry = store_registries.get(&listener.name).cloned().unwrap_or_default();
         let pipeline = Arc::new(ArcSwap::from(resolve_listener_pipeline(
             config,
             listener,
             registry,
             client,
+            #[cfg(feature = "store")]
             store_registry,
         )));
         load_http_handler(&mut server, listener, pipeline, &mut cert_shutdowns).unwrap();
@@ -458,11 +546,30 @@ fn build_pingora_server(
     drop(cert_shutdowns);
 
     if let Some(admin_addr) = &config.admin.address {
-        praxis_protocol::http::pingora::health::add_health_endpoint_to_pingora_server(
+        health::add_admin_api_to_pingora_server(
             &mut server,
             admin_addr,
+            health::AdminEndpointOptions {
+                verbose: config.admin.verbose,
+                ..Default::default()
+            },
+        );
+    }
+
+    if let Some(recorder) = prometheus_recorder {
+        health::add_prometheus_upkeep_to_pingora_server(&mut server, recorder);
+        // Mirror boot_server: seed after the recorder is installed so zero
+        // attempt series appear before any NeMo traffic.
+        praxis_ai::seed_guardrail_callout_metrics();
+    }
+
+    if let Some(metrics_addr) = &config.admin.metrics_address {
+        health::add_health_endpoint_to_pingora_server_with_pipelines(
+            &mut server,
+            metrics_addr,
             None,
             config.admin.verbose,
+            None,
         );
     }
 
@@ -572,6 +679,8 @@ pub fn start_proxy_with_registry(config: &Config, registry: &FilterRegistry) -> 
 
 /// Start a full proxy server (HTTP + TCP protocols) in a background thread.
 pub fn start_full_proxy(config: Config) {
+    let mut config = config;
+    crate::allow_root_on_config(&mut config);
     std::thread::spawn(move || {
         praxis_ai::run_server(config, None);
     });
@@ -610,14 +719,20 @@ impl ReloadableProxyGuard {
 
     /// Rewrite the config file with new YAML content.
     ///
+    /// Injects `allow_root` when the harness is root so a reload cannot put
+    /// an unpatched config back on disk under UID 0.
+    ///
     /// # Panics
     ///
     /// Panics if the file cannot be written.
     pub fn write_config(&self, yaml: &str) {
-        std::fs::write(&self.config_path, yaml).expect("failed to write config file");
+        let yaml = crate::allow_root_for_test_harness(yaml);
+        std::fs::write(&self.config_path, yaml.as_ref()).expect("failed to write config file");
     }
 
-    /// Rewrite config and wait for the debounce window.
+    /// Rewrite config and allow a fixed settling interval for the watcher.
+    /// This does not acknowledge a generation swap; callers must wait for their
+    /// expected observable behavior when reload completion matters.
     pub fn reload(&self, yaml: &str) {
         self.write_config(yaml);
         std::thread::sleep(RELOAD_SETTLE);
@@ -625,15 +740,15 @@ impl ReloadableProxyGuard {
 }
 
 /// Time to wait after writing a config file for the watcher
-/// to debounce (500ms) and apply the reload.
+/// to debounce (500ms) and start applying the reload; not a completion signal.
 const RELOAD_SETTLE: Duration = Duration::from_millis(1500);
 
 /// Start a proxy with hot reload enabled by writing config
 /// to a temp file and passing the path to the server.
 ///
 /// Returns a guard with the listen address and config path.
-/// Use [`ReloadableProxyGuard::reload`] to mutate the config
-/// and wait for the change to take effect.
+/// Use [`ReloadableProxyGuard::write_config`] to mutate the config, then wait
+/// for the expected observable behavior. `reload` only adds a fixed settling delay.
 ///
 /// # Panics
 ///
@@ -642,7 +757,8 @@ const RELOAD_SETTLE: Duration = Duration::from_millis(1500);
 ///
 /// [`ReloadableProxyGuard::reload`]: ReloadableProxyGuard::reload
 pub fn start_reloadable_proxy(yaml: &str) -> ReloadableProxyGuard {
-    let config = Config::from_yaml(yaml).expect("test config should parse");
+    let yaml = crate::allow_root_for_test_harness(yaml);
+    let config = Config::from_yaml(yaml.as_ref()).expect("test config should parse");
     let addr = config
         .listeners
         .first()
@@ -798,7 +914,75 @@ mod tests {
     use tokio::sync::Notify;
 
     use super::{ProxyGuard, ProxyShutdownError, simple_proxy_yaml, start_proxy};
-    use crate::free_port_guard;
+    use crate::{free_port_guard, http_get};
+
+    #[test]
+    fn max_buffer_bytes_rejects_oversized_buffered_requests() {
+        let proxy_port = free_port_guard().release();
+        let backend = crate::Backend::fixed("ok").start_with_shutdown();
+        let mut config =
+            Config::from_yaml(&simple_proxy_yaml(proxy_port, backend.port())).expect("test config should parse");
+        config.body_limits.max_buffer_bytes = 64.try_into().expect("buffer cap should be valid");
+        config.body_limits.max_request_bytes = None;
+        config.insecure_options.allow_unbounded_body = true;
+        config.filter_chains[0].filters.insert(
+            0,
+            serde_yaml::from_str("filter: json_body\nrequest_remove: [/secret]")
+                .expect("buffering filter should parse"),
+        );
+        let _proxy = start_proxy(&config);
+        let address = format!("127.0.0.1:{proxy_port}");
+        assert_eq!(crate::http_post(&address, "/", r#"{"secret":"small"}"#).0, 200);
+        let oversized = format!(r#"{{"secret":"{}"}}"#, "x".repeat(128));
+        assert_eq!(
+            crate::http_post(&address, "/", &oversized).0,
+            413,
+            "the buffering cap must reject oversized bodies without a transfer ceiling"
+        );
+    }
+
+    #[test]
+    fn metrics_listener_records_counters_without_admin_api() {
+        let proxy_port = free_port_guard().release();
+        let backend_port = free_port_guard().release();
+        let metrics_address = format!("127.0.0.1:{}", free_port_guard().release());
+        let mut config =
+            Config::from_yaml(&simple_proxy_yaml(proxy_port, backend_port)).expect("test proxy config should parse");
+        config.admin.metrics_address = Some(metrics_address.clone());
+        let _proxy = start_proxy(&config);
+
+        metrics::counter!("praxis_test_harness_metrics_total", "listener" => "metrics_only").increment(1);
+        let (status, body) = http_get(&metrics_address, "/metrics", None);
+        assert_eq!(status, 200, "metrics-only config must expose /metrics: {body}");
+        assert!(
+            body.contains("praxis_test_harness_metrics_total{listener=\"metrics_only\"} 1"),
+            "the harness must install a recorder before counters are emitted: {body}"
+        );
+        assert_eq!(http_get(&metrics_address, "/healthy", None).0, 200);
+        assert_eq!(http_get(&metrics_address, "/ready", None).0, 200);
+    }
+
+    #[test]
+    fn admin_and_metrics_listeners_serve_separate_routes() {
+        let proxy_port = free_port_guard().release();
+        let backend_port = free_port_guard().release();
+        let admin_address = format!("127.0.0.1:{}", free_port_guard().release());
+        let metrics_address = format!("127.0.0.1:{}", free_port_guard().release());
+        let mut config =
+            Config::from_yaml(&simple_proxy_yaml(proxy_port, backend_port)).expect("test proxy config should parse");
+        config.admin.address = Some(admin_address.clone());
+        config.admin.metrics_address = Some(metrics_address.clone());
+        let _proxy = start_proxy(&config);
+
+        for path in ["/metrics", "/healthy", "/ready"] {
+            assert_eq!(
+                http_get(&admin_address, path, None).0,
+                404,
+                "{path} belongs on the metrics listener"
+            );
+            assert_eq!(http_get(&metrics_address, path, None).0, 200);
+        }
+    }
 
     #[test]
     fn explicit_shutdown_joins_real_proxy_and_releases_listener() {
@@ -888,6 +1072,30 @@ mod tests {
         let error = proxy.shutdown().expect_err("producer panic must be an error");
 
         assert_eq!(error, ProxyShutdownError::ThreadPanicked);
+    }
+
+    #[test]
+    fn explicit_shutdown_reports_a_lingering_listener_then_retries() {
+        let lingering = TcpListener::bind("127.0.0.1:0").expect("lingering listener should bind");
+        let addr = lingering
+            .local_addr()
+            .expect("lingering listener should have an address");
+        let (completion_tx, completion_rx) = mpsc::sync_channel(1);
+        let handle = std::thread::spawn(move || {
+            let _sent = completion_tx.send(());
+        });
+        let mut proxy = test_proxy_guard(handle, completion_rx, Duration::from_millis(100));
+        proxy.addr = addr.to_string();
+
+        let error = proxy
+            .shutdown()
+            .expect_err("a still-bound listener must not report success");
+        assert_eq!(error, ProxyShutdownError::ListenerStillBound);
+
+        drop(lingering);
+        proxy
+            .shutdown()
+            .expect("a retry should succeed once the listener is released");
     }
 
     fn test_proxy_guard(handle: JoinHandle<()>, completion: mpsc::Receiver<()>, join_timeout: Duration) -> ProxyGuard {

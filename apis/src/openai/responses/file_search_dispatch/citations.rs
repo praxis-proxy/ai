@@ -3,13 +3,94 @@
 
 //! Final-response citation extraction and OpenAI annotation rewriting.
 
-use std::{collections::HashMap, fmt};
+#[cfg(feature = "store")]
+use std::collections::HashSet;
+use std::{collections::HashMap, fmt, mem::size_of};
 
 use serde_json::Value;
 
+#[cfg(feature = "store")]
+use super::model_context::is_valid_filename;
 use super::model_context::{MAX_FILE_ID_BYTES, MAX_FILENAME_BYTES, is_valid_file_id};
+#[cfg(feature = "store")]
+use crate::openai::responses::state::MAX_CITATION_FILES;
 
-/// Maximum marker candidates processed in one output-text part.
+/// Private `response_object` key carrying the gateway-derived citation map
+/// across stored continuations (#2036).
+///
+/// The buffered store path records the decoded upstream body, so the store
+/// filter strips any upstream-supplied copy of this key before writing the
+/// gateway's own map; request input never reaches `response_object`. Store
+/// retrieval strips the key before a stored response is returned.
+///
+/// The map holds at most [`MAX_CITATION_FILES`] entries, each a file ID of at
+/// most [`MAX_FILE_ID_BYTES`] and a filename of at most [`MAX_FILENAME_BYTES`],
+/// so a stored record grows by at most about 1.6 MiB beyond the bridge context
+/// bounded by `MAX_TOTAL_MODEL_CONTEXT_BYTES`.
+#[cfg(feature = "store")]
+pub(crate) const STORED_CITATION_FILES_KEY: &str = "_praxis_file_search_citation_files";
+
+/// Record the request's citation map in a response about to be stored.
+///
+/// The map merges citations restored from `previous_response_id` with files
+/// this exchange retrieved, so each stored link carries the chain. When the
+/// merged map exceeds [`MAX_CITATION_FILES`], this exchange's entries are kept
+/// first and restored entries fill the remainder in file-ID order. Entries are
+/// emitted in file-ID order to keep stored bytes deterministic.
+#[cfg(feature = "store")]
+pub(crate) fn persist_citation_files(
+    response_object: &mut Value,
+    citation_files: &HashMap<String, String>,
+    restored_file_ids: &HashSet<String>,
+) {
+    let Some(object) = response_object.as_object_mut() else {
+        return;
+    };
+    if citation_files.is_empty() {
+        object.remove(STORED_CITATION_FILES_KEY);
+        return;
+    }
+    let mut entries: Vec<(&String, &String)> = citation_files.iter().collect();
+    entries.sort_unstable_by_key(|(file_id, _)| (restored_file_ids.contains(*file_id), *file_id));
+    entries.truncate(MAX_CITATION_FILES);
+    entries.sort_unstable_by_key(|(file_id, _)| *file_id);
+    let map = entries
+        .into_iter()
+        .map(|(file_id, filename)| (file_id.clone(), Value::String(filename.clone())))
+        .collect();
+    object.insert(STORED_CITATION_FILES_KEY.to_owned(), Value::Object(map));
+}
+
+/// Restore the citation map a stored response recorded, keeping only entries
+/// that pass the same file-ID and filename checks as freshly retrieved files.
+#[cfg(feature = "store")]
+pub(crate) fn restore_citation_files(response_object: &Value) -> HashMap<String, String> {
+    let Some(stored) = response_object
+        .get(STORED_CITATION_FILES_KEY)
+        .and_then(Value::as_object)
+    else {
+        return HashMap::new();
+    };
+    stored
+        .iter()
+        .filter_map(|(file_id, filename)| {
+            let filename = filename.as_str()?;
+            (file_id.len() <= MAX_FILE_ID_BYTES && is_valid_file_id(file_id) && is_valid_filename(filename))
+                .then(|| (file_id.clone(), filename.to_owned()))
+        })
+        .take(MAX_CITATION_FILES)
+        .collect()
+}
+
+/// Remove the private citation map before a stored response reaches a client.
+#[cfg(feature = "store")]
+pub(crate) fn strip_stored_citation_files(response_object: &mut Value) {
+    if let Some(object) = response_object.as_object_mut() {
+        object.remove(STORED_CITATION_FILES_KEY);
+    }
+}
+
+/// Maximum marker candidates processed across one response.
 const MAX_CITATION_MARKERS: usize = 4_096;
 
 /// Maximum existing plus generated annotations processed in one response.
@@ -55,6 +136,124 @@ struct CitationExtraction {
     removals: Vec<RemovedRange>,
 }
 
+/// Bound both old and replacement buffers at a vector growth boundary.
+fn vec_growth_peak_bytes<T>(len: usize) -> Option<usize> {
+    if len == 0 {
+        return Some(0);
+    }
+    len.checked_mul(3)?.max(4).checked_mul(size_of::<T>())
+}
+
+/// Preflight all citation rewrite allocations while output is still borrowed.
+/// The returned charge covers the replacement text, generated JSON values,
+/// annotation vectors, and offset ranges while the original output is live.
+#[expect(
+    clippy::too_many_lines,
+    reason = "allocation-free mirror of the bounded citation scanner"
+)]
+pub(crate) fn annotation_staging_bytes(
+    output: &[Value],
+    citation_files: &HashMap<String, String>,
+) -> Result<usize, CitationRewriteError> {
+    if citation_files.is_empty() {
+        return Ok(0);
+    }
+    let overflow = || CitationRewriteError {
+        budget: "payload byte",
+        limit: usize::MAX,
+    };
+    let mut markers_remaining = MAX_CITATION_MARKERS;
+    let mut annotations_remaining = MAX_CITATION_ANNOTATIONS;
+    let mut staging = 0_usize;
+    for item in output {
+        if item.get("type").and_then(Value::as_str) != Some("message")
+            || item.get("role").and_then(Value::as_str) != Some("assistant")
+        {
+            continue;
+        }
+        let Some(content) = item.get("content").and_then(Value::as_array) else {
+            continue;
+        };
+        for part in content {
+            let Some(text) = part
+                .get("text")
+                .and_then(Value::as_str)
+                .filter(|text| text.contains("<|file-"))
+            else {
+                continue;
+            };
+            // `extract_citations_bounded` allocates this buffer even when all
+            // marker candidates prove malformed.
+            staging = staging.checked_add(text.len()).ok_or_else(overflow)?;
+            let mut remaining = text;
+            let mut modified = false;
+            let mut removed_count = 0_usize;
+            let mut generated_count = 0_usize;
+            while let Some(marker_start) = remaining.find("<|file-") {
+                markers_remaining = markers_remaining.checked_sub(1).ok_or(CitationRewriteError {
+                    budget: "marker",
+                    limit: MAX_CITATION_MARKERS,
+                })?;
+                let candidate = remaining.get(marker_start..).unwrap_or_default();
+                let Some((file_id, after_marker)) = split_marker(candidate) else {
+                    remaining = candidate.get("<|file-".len()..).unwrap_or_default();
+                    continue;
+                };
+                if !is_valid_file_id(file_id) {
+                    remaining = candidate.get("<|file-".len()..).unwrap_or_default();
+                    continue;
+                }
+                modified = true;
+                removed_count = removed_count.checked_add(1).ok_or_else(overflow)?;
+                if let Some(filename) = citation_files.get(file_id)
+                    && filename.len() <= MAX_FILENAME_BYTES
+                {
+                    generated_count = generated_count.checked_add(1).ok_or_else(overflow)?;
+                    annotations_remaining = annotations_remaining.checked_sub(1).ok_or(CitationRewriteError {
+                        budget: "annotation",
+                        limit: MAX_CITATION_ANNOTATIONS,
+                    })?;
+                    // A serde_json map, keys, strings, and vector slot are all
+                    // retained for the generated annotation.
+                    let annotation_bytes = file_id
+                        .len()
+                        .checked_add(filename.len())
+                        .and_then(|bytes| bytes.checked_add(512))
+                        .ok_or_else(overflow)?;
+                    staging = staging.checked_add(annotation_bytes).ok_or_else(overflow)?;
+                }
+                remaining = after_marker;
+            }
+            if modified {
+                let existing = part.get("annotations").and_then(Value::as_array).map_or(0, Vec::len);
+                annotations_remaining = annotations_remaining
+                    .checked_sub(existing)
+                    .ok_or(CitationRewriteError {
+                        budget: "annotation",
+                        limit: MAX_CITATION_ANNOTATIONS,
+                    })?;
+                let merge_count = existing.checked_add(generated_count).ok_or_else(overflow)?;
+                let scratch = (if existing > 0 {
+                    vec_growth_peak_bytes::<RemovedRange>(removed_count)
+                } else {
+                    Some(0)
+                })
+                .and_then(|bytes| bytes.checked_add(vec_growth_peak_bytes::<Value>(generated_count)?))
+                .and_then(|bytes| {
+                    if generated_count == 0 {
+                        Some(bytes)
+                    } else {
+                        bytes.checked_add(vec_growth_peak_bytes::<Value>(merge_count)?)
+                    }
+                })
+                .ok_or_else(overflow)?;
+                staging = staging.checked_add(scratch).ok_or_else(overflow)?;
+            }
+        }
+    }
+    Ok(staging)
+}
+
 /// Response-wide allocation and work budget for citation rewriting.
 struct CitationBudget {
     /// Existing and generated annotations still allowed.
@@ -97,7 +296,7 @@ impl CitationBudget {
 /// valid unknown markers are removed without producing an annotation.
 #[cfg(test)]
 fn extract_citations(text: &str, citation_files: &HashMap<String, String>) -> (String, Vec<Value>) {
-    match extract_citations_bounded(text, citation_files, &mut CitationBudget::default()) {
+    match extract_citations_bounded(text, citation_files, &mut CitationBudget::default(), false) {
         Ok(extraction) => (extraction.cleaned, extraction.annotations),
         Err(_error) => (text.to_owned(), Vec::new()),
     }
@@ -109,6 +308,7 @@ fn extract_citations_bounded(
     text: &str,
     citation_files: &HashMap<String, String>,
     budget: &mut CitationBudget,
+    collect_removals: bool,
 ) -> Result<CitationExtraction, CitationRewriteError> {
     let mut cleaned = String::with_capacity(text.len());
     let mut annotations = Vec::new();
@@ -167,10 +367,12 @@ fn extract_citations_bounded(
         } else {
             marker_start
         };
-        removals.push(RemovedRange {
-            start: removal_start,
-            end: marker_start.saturating_add(marker_chars),
-        });
+        if collect_removals {
+            removals.push(RemovedRange {
+                start: removal_start,
+                end: marker_start.saturating_add(marker_chars),
+            });
+        }
         record_valid_marker(file_id, citation_files, cleaned_chars, &mut annotations, budget)?;
         original_chars = original_chars.saturating_add(prefix_chars).saturating_add(marker_chars);
         remaining = after_marker;
@@ -218,6 +420,7 @@ fn record_valid_marker(
 /// Replace citation markers in every assistant output-text part.
 ///
 /// Returns whether the response was modified.
+#[cfg(any(test, feature = "openai-agentic-loop"))]
 pub(crate) fn annotate_response(
     response: &mut Value,
     citation_files: &HashMap<String, String>,
@@ -291,7 +494,11 @@ fn annotate_text_part(
     if !text.contains("<|file-") {
         return Ok(false);
     }
-    let extraction = extract_citations_bounded(text, citation_files, budget)?;
+    let collect_removals = part
+        .get("annotations")
+        .and_then(Value::as_array)
+        .is_some_and(|annotations| !annotations.is_empty());
+    let extraction = extract_citations_bounded(text, citation_files, budget, collect_removals)?;
     if extraction.cleaned == text {
         return Ok(false);
     }
@@ -378,6 +585,25 @@ fn split_marker(candidate: &str) -> Option<(&str, &str)> {
     Some((file_id, candidate.get(marker_end..)?))
 }
 
+/// Stage citations for the combined staging-peak fixture, returning owned
+/// artifacts. `legacy` selects the former path that also collects removal
+/// offset ranges; the optimized path skips them when no annotation remaps.
+#[cfg(test)]
+#[expect(
+    clippy::expect_used,
+    reason = "combined-peak fixture stages test-controlled citation text"
+)]
+pub(super) fn stage_citations_owned(
+    text: &str,
+    citation_files: &HashMap<String, String>,
+    legacy: bool,
+) -> (String, Vec<Value>, usize) {
+    let extraction = extract_citations_bounded(text, citation_files, &mut CitationBudget::default(), legacy)
+        .expect("combined-peak fixture citation staging must succeed");
+    let removal_count = extraction.removals.len();
+    (extraction.cleaned, extraction.annotations, removal_count)
+}
+
 #[cfg(test)]
 #[expect(clippy::allow_attributes, reason = "blanket test suppressions")]
 #[allow(clippy::indexing_slicing, clippy::unwrap_used, reason = "tests")]
@@ -385,6 +611,119 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[cfg(feature = "store")]
+    #[test]
+    fn stored_citation_files_round_trip_and_strip() {
+        let files = HashMap::from([
+            ("file-b".to_owned(), "b.txt".to_owned()),
+            ("file-a".to_owned(), "a.txt".to_owned()),
+        ]);
+        let mut response = json!({"id": "resp_1", "output": []});
+        persist_citation_files(&mut response, &files, &HashSet::new());
+        assert_eq!(
+            response[STORED_CITATION_FILES_KEY],
+            json!({"file-a": "a.txt", "file-b": "b.txt"}),
+            "entries are stored in deterministic file-ID order"
+        );
+        assert_eq!(restore_citation_files(&response), files);
+
+        strip_stored_citation_files(&mut response);
+        assert_eq!(response, json!({"id": "resp_1", "output": []}));
+        assert!(restore_citation_files(&response).is_empty());
+    }
+
+    #[cfg(feature = "store")]
+    #[test]
+    fn empty_citation_files_clear_a_stale_stored_map() {
+        let mut response = json!({STORED_CITATION_FILES_KEY: {"file-a": "a.txt"}});
+        persist_citation_files(&mut response, &HashMap::new(), &HashSet::new());
+        assert_eq!(response, json!({}));
+    }
+
+    #[cfg(feature = "store")]
+    #[test]
+    fn restored_citation_files_drop_invalid_entries() {
+        let long_name = "n".repeat(MAX_FILENAME_BYTES + 1);
+        let response = json!({STORED_CITATION_FILES_KEY: {
+            "file-ok": "ok.txt",
+            "not-a-file": "x.txt",
+            "file-bad id": "x.txt",
+            "file-long": long_name,
+            "file-control": "bad\nname",
+            "file-number": 7,
+        }});
+        assert_eq!(
+            restore_citation_files(&response),
+            HashMap::from([("file-ok".to_owned(), "ok.txt".to_owned())])
+        );
+        assert!(restore_citation_files(&json!({STORED_CITATION_FILES_KEY: []})).is_empty());
+    }
+
+    #[cfg(feature = "store")]
+    #[test]
+    fn restored_citation_files_are_bounded() {
+        let map: serde_json::Map<String, Value> = (0..MAX_CITATION_FILES + 10)
+            .map(|index| (format!("file-{index}"), json!("f.txt")))
+            .collect();
+        let response = json!({STORED_CITATION_FILES_KEY: map});
+        assert_eq!(restore_citation_files(&response).len(), MAX_CITATION_FILES);
+    }
+
+    #[cfg(feature = "store")]
+    #[test]
+    fn persisted_citation_files_keep_fresh_entries_at_the_cap() {
+        let restored: HashSet<String> = (0..MAX_CITATION_FILES)
+            .map(|index| format!("file-a{index:04}"))
+            .collect();
+        let mut files: HashMap<String, String> = restored
+            .iter()
+            .map(|file_id| (file_id.clone(), "old.txt".to_owned()))
+            .collect();
+        files.insert("file-z-fresh".to_owned(), "fresh.txt".to_owned());
+        let mut response = json!({"id": "resp_1"});
+        persist_citation_files(&mut response, &files, &restored);
+
+        let stored = response[STORED_CITATION_FILES_KEY].as_object().unwrap();
+        assert_eq!(stored.len(), MAX_CITATION_FILES, "the stored map stays bounded");
+        assert_eq!(
+            stored["file-z-fresh"], "fresh.txt",
+            "this exchange's entry survives a full restored map"
+        );
+        assert!(
+            !stored.contains_key("file-a1023"),
+            "restored entries fill the remainder in file-ID order"
+        );
+        let keys: Vec<&String> = stored.keys().collect();
+        assert!(keys.is_sorted(), "stored entries stay in file-ID order");
+    }
+
+    #[test]
+    #[expect(clippy::print_stderr, reason = "record fixed-baseline allocation evidence")]
+    fn citation_heavy_rewrite_skips_unused_offset_ranges() {
+        let text = "source <|file-a|>\n".repeat(MAX_CITATION_ANNOTATIONS);
+        let files = HashMap::from([("file-a".to_owned(), "a.txt".to_owned())]);
+        let optimized = || extract_citations_bounded(&text, &files, &mut CitationBudget::default(), false).unwrap();
+        let baseline = || extract_citations_bounded(&text, &files, &mut CitationBudget::default(), true).unwrap();
+        let current = optimized();
+        let previous = baseline();
+        assert_eq!(current.cleaned, previous.cleaned);
+        assert_eq!(current.annotations, previous.annotations);
+        assert!(current.removals.is_empty());
+        assert_eq!(previous.removals.len(), MAX_CITATION_ANNOTATIONS);
+
+        let current_allocations = allocation_counter::measure(|| {
+            std::hint::black_box(optimized());
+        });
+        let previous_allocations = allocation_counter::measure(|| {
+            std::hint::black_box(baseline());
+        });
+        eprintln!(
+            "hosted citation rewrite allocations: optimized={current_allocations:?}, baseline={previous_allocations:?}"
+        );
+        assert!(current_allocations.count_total < previous_allocations.count_total);
+        assert!(current_allocations.bytes_max < previous_allocations.bytes_max);
+    }
 
     #[test]
     fn extracts_provider_compatible_citations() {

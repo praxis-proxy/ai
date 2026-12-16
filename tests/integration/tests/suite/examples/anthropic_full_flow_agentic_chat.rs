@@ -260,8 +260,8 @@ fn load_config_full(
     // can assert the credential travels in the `Authorization` header (issue
     // #1389), never in the request body the outbound chain can read.
     let yaml = yaml.replace(
-        "api_key: ${WEB_SEARCH_API_KEY}",
-        &format!("api_key: test-key\n                base_url: http://127.0.0.1:{search_port}"),
+        "env_var: WEB_SEARCH_API_KEY",
+        &format!("value: test-key\n                base_url: http://127.0.0.1:{search_port}"),
     );
     // `credential_injection` and other secret-bearing filters resolve at
     // pipeline-build time; repoint the backend Bearer to a Cargo-provided var so
@@ -442,13 +442,6 @@ fn web_search_loop_translates_chat_completions_round_trip() {
 fn streaming_non2xx_round_yields_single_anthropic_error() {
     // Regression: a streaming request whose first model round returns a non-2xx
     // JSON error must reach the client as exactly one Anthropic error object.
-    //
-    // The buffered translator ratchets the response body mode to `StreamBuffer`,
-    // but this streaming-composed IRR pipeline ignores that per-request ratchet
-    // and delivers the error round as raw `Stream` chunks. Before the fix the raw
-    // upstream error streamed through and a second, empty-input transform was
-    // appended -- two concatenated JSON objects, invalid for the client. The
-    // translator now accumulates the error round and transforms it once.
     let model = StatefulCapturingBackend::new(vec![(
         429,
         json!({"error": {"message": "rate limited", "type": "rate_limit_error", "code": "rate_limit_exceeded"}})
@@ -567,11 +560,13 @@ fn buffered_expanding_translation_is_rejected_over_web_search_limit() {
     // Complementary bypass: the Chat Completions -> Anthropic translation EXPANDS a
     // successful response (the Anthropic envelope is larger than the Chat one). The
     // loop must reject when the translated body it buffers exceeds max_body_bytes,
-    // even though the raw upstream round did not. Pin the web-search limit to the
-    // exact raw Chat length so the raw round passes and only the larger translated
-    // body can trip the ceiling -- checking raw size alone would wrongly return 200.
+    // even though the raw upstream round did not. Keep the limit above the initial
+    // Anthropic request as well, because the request-side ceiling is intentionally
+    // enforced before translation. The translated response remains larger than
+    // this limit, so checking raw size alone would wrongly return 200.
     let answer = chat_answer_round("Potato is a starchy tuber native to the Americas.");
     let raw_len = answer.len();
+    let initial_request_len = client_request().len();
     let model = StatefulCapturingBackend::new(vec![(200, answer)]).start_with_shutdown();
     let search = TavilyStub::start(&tavily_results());
     let proxy_port = free_port();
@@ -579,7 +574,7 @@ fn buffered_expanding_translation_is_rejected_over_web_search_limit() {
         proxy_port,
         model.port(),
         search.port(),
-        raw_len,
+        raw_len.max(initial_request_len),
     ));
 
     let raw = http_send(proxy.addr(), &json_post("/v1/messages", &client_request()));
@@ -778,8 +773,8 @@ fn streaming_oversized_error_fails_closed_with_json() {
     assert!(
         response["error"]["message"]
             .as_str()
-            .is_some_and(|message| message.contains("max_body_bytes")),
-        "the JSON error names the exceeded ceiling: {body}"
+            .is_some_and(|message| message.contains("size limit set by the platform administrator")),
+        "the JSON error attributes the exceeded ceiling to the platform administrator: {body}"
     );
     assert!(
         !body.contains("rate_limit_error"),

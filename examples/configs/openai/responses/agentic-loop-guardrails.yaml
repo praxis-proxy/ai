@@ -1,4 +1,5 @@
 # Responses Agentic Loop with NeMo Tool-Result Guardrails
+# Requires `--features openai-agentic-loop,openai-mcp-tools` (experimental and off by default).
 #
 # Screens each newly produced local tool result before it can enter the next
 # inference request. The guardrail belongs inside the IRR step, after every
@@ -29,10 +30,7 @@ filter_chains:
       - filter: ai_operation
 
       # Pure fact publisher: classifies the body and promotes format/model/stream
-      # for the guardrail and agentic filters downstream. No managed owner
-      # (initialize_state: true) runs in this focused example, so the parse it
-      # caches is never reused — it is a request-scoped entry released, unused,
-      # when the request ends.
+      # for the guardrail and agentic filters downstream.
       - filter: openai_responses_request
         initialize_state: false
         on_invalid: reject
@@ -41,12 +39,24 @@ filter_chains:
           model: x-praxis-ai-model
           stream: x-praxis-ai-stream
 
+      # Managed owner: validates parameters, generates response IDs, and mints
+      # the request-scoped ResponsesState that carries the agentic
+      # retained-payload budget. openai_agentic_loop installs that budget policy,
+      # so a managed owner must run here to attach the budget before MCP
+      # discovery and the loop; without it those filters fail closed.
+      - filter: openai_responses_request
+        on_invalid: reject
+        headers:
+          format: ~
+          model: ~
+          stream: ~
+          mode: ~
+
       - filter: openai_tool_parse
 
       # Resolves request-supplied MCP server_url tools before the first model
       # round. Production deployments should prefer configured connector_id
       # destinations and appropriate outbound policy.
-      - filter: openai_mcp_tool_resolve
 
       - filter: iterative_request_router
         initial_step: inference
@@ -63,11 +73,20 @@ filter_chains:
               - filter: openai_stream_events
 
               # Executes MCP assignments from the preceding model response.
-              - filter: openai_mcp_dispatch
+              - filter: openai_mcp_connector
+                # Accept MCP tools that name their own `server_url`.
+                require_connector: false
                 max_calls_per_round: 32
                 max_parallel_calls: 8
                 max_result_bytes: 1048576
                 max_total_result_bytes: 8388608
+                # Request-named servers run this chain; it must hold `policy`.
+                outbound_chain:
+                  name: mcp-egress
+                  filters:
+                    - filter: policy
+                      config_path: examples/configs/openai/responses/mcp-egress.ppe.yaml
+                      body_access: read_only
 
               # Must remain after all local dispatchers and before the loop
               # owner. request:false makes the first IRR round inert: general

@@ -12,6 +12,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+use openssl::rand::rand_bytes;
 use serde_json::{Map, Value, json};
 use tracing::warn;
 
@@ -21,6 +22,9 @@ use tracing::warn;
 
 /// Maximum candidate choices allowed in a single stream.
 pub(crate) const MAX_STREAM_CANDIDATES: u64 = 64;
+
+/// Maximum byte length of an upstream `responseId` retained in a client response.
+const MAX_RESPONSE_ID_BYTES: usize = 256;
 
 /// Maximum tool-call slots allowed per candidate in a single stream.
 pub(crate) const MAX_STREAM_TOOL_CALL_SLOTS: usize = 128;
@@ -140,19 +144,39 @@ impl StreamTranslateState {
         }
     }
 
-    /// Set the OpenAI completion id once: Vertex `responseId` when the first
-    /// frame has one, otherwise the shared fallback. Later frames cannot
-    /// change it (a late `responseId` must not rewrite earlier chunk ids).
-    fn ensure_completion_id(&mut self, response_id: Option<&str>) {
+    /// Set the OpenAI completion id once when an emitted chunk first needs it:
+    /// use Vertex `responseId` when present, otherwise generate a fallback.
+    /// Later frames cannot change it (a late `responseId` must not rewrite
+    /// earlier chunk ids).
+    fn ensure_completion_id(&mut self, response_id: Option<&str>) -> Result<(), String> {
         if self.completion_id.is_none() {
-            self.completion_id = Some(
-                response_id
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map_or_else(|| super::FALLBACK_RESPONSE_ID.to_owned(), str::to_owned),
-            );
+            self.completion_id = Some(response_id_or_minted_fallback(response_id)?);
         }
+        Ok(())
     }
+}
+
+/// Preserve a bounded, usable Vertex response ID, or mint an OpenAI-shaped fallback.
+///
+/// A blank or oversized identifier is not useful to clients, so it follows the
+/// same path as an omitted one. The generated ID is opaque and unique across
+/// requests; stream state keeps it stable across all chunks for one response.
+fn response_id_or_minted_fallback(response_id: Option<&str>) -> Result<String, String> {
+    response_id
+        .map(str::trim)
+        .filter(|id| !id.is_empty() && id.len() <= MAX_RESPONSE_ID_BYTES)
+        .map_or_else(mint_fallback_completion_id, |id| Ok(id.to_owned()))
+}
+
+/// Mint an OpenAI-shaped completion ID from 128 bits of OpenSSL randomness.
+fn mint_fallback_completion_id() -> Result<String, String> {
+    let mut random = [0_u8; 16];
+    rand_bytes(&mut random).map_err(|error| format!("failed to generate fallback completion id: {error}"))?;
+    Ok(format!(
+        "{}{:032x}",
+        super::FALLBACK_RESPONSE_ID_PREFIX,
+        u128::from_be_bytes(random)
+    ))
 }
 
 // -----------------------------------------------------------------------------
@@ -174,10 +198,7 @@ pub(crate) fn transform_response(body: &[u8], model: &str) -> Result<Vec<u8>, St
 
     let obj = value.as_object();
 
-    let id = obj
-        .and_then(|o| o.get("responseId"))
-        .and_then(Value::as_str)
-        .unwrap_or(super::FALLBACK_RESPONSE_ID);
+    let id = response_id_or_minted_fallback(obj.and_then(|o| o.get("responseId")).and_then(Value::as_str))?;
 
     let candidates = obj.and_then(|o| o.get("candidates")).and_then(Value::as_array);
 
@@ -188,18 +209,21 @@ pub(crate) fn transform_response(body: &[u8], model: &str) -> Result<Vec<u8>, St
 
     let choices = convert_candidates(candidates)?;
 
-    let usage = obj
-        .and_then(|o| o.get("usageMetadata"))
-        .map_or_else(|| json!({}), convert_usage);
-
-    let response = json!({
+    let mut response = json!({
         "id": id,
         "object": "chat.completion",
         "created": created_timestamp(),
         "model": model,
         "choices": choices,
-        "usage": usage,
     });
+
+    if let Some(usage) = obj
+        .and_then(|o| o.get("usageMetadata"))
+        .filter(|usage| usage.is_object())
+        && let Some(response) = response.as_object_mut()
+    {
+        response.insert("usage".to_owned(), convert_usage(usage));
+    }
 
     serde_json::to_vec(&response).map_err(|e| format!("serialization failed: {e}"))
 }
@@ -223,12 +247,10 @@ fn convert_candidate(candidate: &Value, default_index: usize) -> Result<Value, S
         .get("index")
         .and_then(Value::as_u64)
         .unwrap_or(default_index as u64);
-
     let parts = candidate
         .get("content")
         .and_then(|c| c.get("parts"))
         .and_then(Value::as_array);
-
     let (content, tool_calls) = extract_content_and_tool_calls(parts)?;
     let has_tool_calls = !tool_calls.is_empty();
 
@@ -236,18 +258,13 @@ fn convert_candidate(candidate: &Value, default_index: usize) -> Result<Value, S
     validate_finish_reason(raw_finish_reason)?;
     let finish_reason = convert_finish_reason(raw_finish_reason, has_tool_calls);
 
-    let mut message = Map::new();
-    message.insert("role".to_owned(), Value::String("assistant".to_owned()));
-    message.insert("content".to_owned(), content);
-
-    if has_tool_calls {
-        message.insert("tool_calls".to_owned(), Value::Array(tool_calls));
-    }
+    let message = convert_message(content, tool_calls);
 
     let mut choice = json!({
         "index": index,
         "message": message,
         "finish_reason": finish_reason,
+        "logprobs": null,
     });
 
     if let Some(logprobs) = candidate.get("logprobsResult").and_then(convert_logprobs_result)
@@ -257,6 +274,19 @@ fn convert_candidate(candidate: &Value, default_index: usize) -> Result<Value, S
     }
 
     Ok(choice)
+}
+
+/// Build the schema-complete assistant message for one finite choice.
+fn convert_message(content: Value, tool_calls: Vec<Value>) -> Value {
+    let mut message = Map::from_iter([
+        ("role".to_owned(), Value::String("assistant".to_owned())),
+        ("content".to_owned(), content),
+        ("refusal".to_owned(), Value::Null),
+    ]);
+    if !tool_calls.is_empty() {
+        message.insert("tool_calls".to_owned(), Value::Array(tool_calls));
+    }
+    Value::Object(message)
 }
 
 // -----------------------------------------------------------------------------
@@ -497,19 +527,41 @@ fn validate_finish_reason(reason: Option<&str>) -> Result<(), String> {
 // -----------------------------------------------------------------------------
 
 /// Convert Gemini `usageMetadata` to OpenAI `usage`.
+///
+/// `cachedContentTokenCount` is a subset of `promptTokenCount`, matching
+/// OpenAI's `prompt_tokens_details.cached_tokens` inclusion in
+/// `prompt_tokens`, so it maps without adjusting the prompt total. The
+/// details object is emitted only when Vertex reports a cached count.
+///
+/// `thoughtsTokenCount` is separate from `candidatesTokenCount`, while
+/// OpenAI counts `completion_tokens_details.reasoning_tokens` inside
+/// `completion_tokens`, so thoughts are added to the completion total.
+/// The details object is emitted only when Vertex reports a thought
+/// count. `totalTokenCount` already includes thoughts and is kept as-is.
 fn convert_usage(usage: &Value) -> Value {
     let prompt = usage.get("promptTokenCount").and_then(Value::as_u64).unwrap_or(0);
-    let completion = usage.get("candidatesTokenCount").and_then(Value::as_u64).unwrap_or(0);
+    let candidates = usage.get("candidatesTokenCount").and_then(Value::as_u64).unwrap_or(0);
+    let thoughts = usage.get("thoughtsTokenCount").and_then(Value::as_u64);
+    let completion = candidates.saturating_add(thoughts.unwrap_or(0));
     let total = usage
         .get("totalTokenCount")
         .and_then(Value::as_u64)
-        .unwrap_or(prompt + completion);
+        .unwrap_or_else(|| prompt.saturating_add(completion));
 
-    json!({
-        "prompt_tokens": prompt,
-        "completion_tokens": completion,
-        "total_tokens": total,
-    })
+    let mut converted = Map::with_capacity(5);
+    converted.insert("prompt_tokens".to_owned(), Value::from(prompt));
+    converted.insert("completion_tokens".to_owned(), Value::from(completion));
+    converted.insert("total_tokens".to_owned(), Value::from(total));
+    if let Some(cached) = usage.get("cachedContentTokenCount").and_then(Value::as_u64) {
+        converted.insert("prompt_tokens_details".to_owned(), json!({"cached_tokens": cached}));
+    }
+    if let Some(reasoning) = thoughts {
+        converted.insert(
+            "completion_tokens_details".to_owned(),
+            json!({"reasoning_tokens": reasoning}),
+        );
+    }
+    Value::Object(converted)
 }
 
 // -----------------------------------------------------------------------------
@@ -530,36 +582,38 @@ fn convert_logprobs_result(logprobs_result: &Value) -> Option<Value> {
     if chosen.is_empty() {
         return None;
     }
-
     let top = logprobs_result.get("topCandidates").and_then(Value::as_array);
-
     let content: Vec<Value> = chosen
         .iter()
         .enumerate()
-        .map(|(i, chosen_token)| {
-            let token = chosen_token.get("token").and_then(Value::as_str).unwrap_or("");
-            let logprob = chosen_token
-                .get("logProbability")
-                .and_then(Value::as_f64)
-                .unwrap_or(0.0);
-
-            let top_logprobs: Vec<Value> = top
-                .and_then(|t| t.get(i))
-                .and_then(|tc| tc.get("candidates"))
-                .and_then(Value::as_array)
-                .map(|candidates| candidates.iter().map(convert_logprob_entry).collect())
-                .unwrap_or_default();
-
-            json!({
-                "token": token,
-                "logprob": logprob,
-                "bytes": token_utf8_bytes(token),
-                "top_logprobs": top_logprobs,
-            })
-        })
+        .map(|(i, chosen_token)| convert_chosen_logprob(chosen_token, top.and_then(|entries| entries.get(i))))
         .collect();
 
-    Some(json!({ "content": content }))
+    Some(json!({
+        "content": content,
+        "refusal": null,
+    }))
+}
+
+/// Merge one chosen Gemini token with the alternatives at the same step.
+fn convert_chosen_logprob(chosen_token: &Value, top: Option<&Value>) -> Value {
+    let token = chosen_token.get("token").and_then(Value::as_str).unwrap_or("");
+    let logprob = chosen_token
+        .get("logProbability")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let top_logprobs: Vec<Value> = top
+        .and_then(|entry| entry.get("candidates"))
+        .and_then(Value::as_array)
+        .map(|candidates| candidates.iter().map(convert_logprob_entry).collect())
+        .unwrap_or_default();
+
+    json!({
+        "token": token,
+        "logprob": logprob,
+        "bytes": token_utf8_bytes(token),
+        "top_logprobs": top_logprobs,
+    })
 }
 
 /// Convert a single Gemini token candidate to an OpenAI `top_logprobs` entry.
@@ -606,7 +660,6 @@ pub(crate) fn transform_stream_chunk(
     let value: Value = serde_json::from_slice(data).map_err(|e| format!("invalid JSON: {e}"))?;
     let obj = value.as_object();
 
-    state.ensure_completion_id(obj.and_then(|o| o.get("responseId")).and_then(Value::as_str));
     state.capture_usage(obj);
 
     // Detect upstream errors and content blocks that arrive as valid JSON
@@ -625,6 +678,7 @@ pub(crate) fn transform_stream_chunk(
         return Ok(None);
     }
 
+    state.ensure_completion_id(obj.and_then(|o| o.get("responseId")).and_then(Value::as_str))?;
     serialize_stream_chunk(choices, model, state)
 }
 
@@ -634,8 +688,12 @@ fn serialize_stream_chunk(
     model: &str,
     state: &StreamTranslateState,
 ) -> Result<Option<Vec<u8>>, String> {
+    let completion_id = state
+        .completion_id
+        .as_deref()
+        .ok_or("stream completion id was not initialized")?;
     let mut chunk = json!({
-        "id": state.completion_id.as_deref().unwrap_or(super::FALLBACK_RESPONSE_ID),
+        "id": completion_id,
         "object": "chat.completion.chunk",
         "created": state.created,
         "model": model,
@@ -676,9 +734,15 @@ pub(crate) fn take_stream_usage_chunk(state: &mut StreamTranslateState, model: &
     if !state.include_usage {
         return None;
     }
+    state.usage.as_ref()?;
+    if let Err(error) = state.ensure_completion_id(None) {
+        warn!(%error, "failed to generate completion id for trailing usage chunk");
+        return None;
+    }
     let usage = state.usage.take()?;
+    let completion_id = state.completion_id.as_deref()?;
     let chunk = json!({
-        "id": state.completion_id.as_deref().unwrap_or(super::FALLBACK_RESPONSE_ID),
+        "id": completion_id,
         "object": "chat.completion.chunk",
         "created": state.created,
         "model": model,
@@ -755,12 +819,14 @@ fn build_stream_choice(
     }
     let is_first_delta = state.started_candidates.insert(candidate_index);
     let slots = state.slots_by_candidate.entry(candidate_index).or_default();
-    let (content, tool_calls) = extract_stream_content_and_tool_calls(parts, slots)?;
+    let (content, mut tool_calls) = extract_stream_content_and_tool_calls(parts, slots)?;
     let has_tool_calls = !tool_calls.is_empty() || !slots.is_empty();
+    let translated_finish_reason = finish_reason.map(|reason| convert_finish_reason(Some(reason), has_tool_calls));
+    if translated_finish_reason == Some("tool_calls") {
+        finalize_stream_tool_call_arguments(slots, &mut tool_calls)?;
+    }
     let delta = build_stream_delta(is_first_delta, content, tool_calls);
-    let finish = finish_reason.map_or(Value::Null, |_| {
-        Value::String(convert_finish_reason(finish_reason, has_tool_calls).to_owned())
-    });
+    let finish = translated_finish_reason.map_or(Value::Null, |reason| Value::String(reason.to_owned()));
 
     let logprobs = candidate
         .get("logprobsResult")
@@ -923,6 +989,42 @@ fn stream_tool_call_delta(
         return Ok(None);
     }
     Ok(Some(assemble_stream_tool_call(index, slot, first, function, thought)))
+}
+
+/// Finish executable tool calls whose optional arguments never arrived.
+///
+/// Gemini can finish a valid no-parameter call without sending `args`. OpenAI
+/// clients concatenate argument deltas, so an empty JSON object must be sent
+/// before the `tool_calls` finish reason. Existing deltas are updated in place;
+/// slots from earlier frames receive a continuation delta on the terminal
+/// frame. Non-executable finish reasons deliberately do not call this helper.
+fn finalize_stream_tool_call_arguments(slots: &mut [ToolCallSlot], tool_calls: &mut Vec<Value>) -> Result<(), String> {
+    for (index, slot) in slots.iter_mut().enumerate() {
+        if slot.emitted_args.is_some() {
+            continue;
+        }
+
+        let index_value = json!(index);
+        if let Some(delta) = tool_calls
+            .iter_mut()
+            .rfind(|call| call.get("index") == Some(&index_value))
+        {
+            let delta = delta
+                .as_object_mut()
+                .ok_or_else(|| "internal Vertex tool-call delta must be an object".to_owned())?;
+            let function = delta.entry("function").or_insert_with(|| Value::Object(Map::new()));
+            let function = function
+                .as_object_mut()
+                .ok_or_else(|| "internal Vertex tool-call function delta must be an object".to_owned())?;
+            function.insert("arguments".to_owned(), Value::String("{}".to_owned()));
+        } else {
+            let mut function = Map::new();
+            function.insert("arguments".to_owned(), Value::String("{}".to_owned()));
+            tool_calls.push(assemble_stream_tool_call(index, slot, false, function, None));
+        }
+        slot.emitted_args = Some("{}".to_owned());
+    }
+    Ok(())
 }
 
 /// Build one OpenAI streaming `tool_calls[]` object from slot fields.
@@ -1099,11 +1201,101 @@ mod tests {
         assert_eq!(parsed["model"], "gemini-1.5-pro");
         assert_eq!(parsed["choices"][0]["message"]["role"], "assistant");
         assert_eq!(parsed["choices"][0]["message"]["content"], "Hello!");
+        assert!(parsed["choices"][0]["message"]["refusal"].is_null());
         assert_eq!(parsed["choices"][0]["finish_reason"], "stop");
         assert_eq!(parsed["choices"][0]["index"], 0);
+        assert!(parsed["choices"][0]["logprobs"].is_null());
         assert_eq!(parsed["usage"]["prompt_tokens"], 5);
         assert_eq!(parsed["usage"]["completion_tokens"], 2);
         assert_eq!(parsed["usage"]["total_tokens"], 7);
+        assert!(
+            parsed["usage"].get("prompt_tokens_details").is_none(),
+            "no cached count means no prompt_tokens_details"
+        );
+        assert!(
+            parsed["usage"].get("completion_tokens_details").is_none(),
+            "no thought count means no completion_tokens_details"
+        );
+    }
+
+    #[test]
+    fn cached_content_token_count_maps_to_cached_tokens() {
+        let body = br#"{
+            "candidates": [{"content": {"parts": [{"text": "Hi"}]}, "finishReason": "STOP"}],
+            "usageMetadata": {"promptTokenCount": 100, "cachedContentTokenCount": 80, "candidatesTokenCount": 5, "totalTokenCount": 105}
+        }"#;
+        let output = transform_response(body, "gemini-1.5-pro").unwrap();
+        let parsed: Value = serde_json::from_slice(&output).unwrap();
+
+        assert_eq!(
+            parsed["usage"]["prompt_tokens"], 100,
+            "cached tokens stay inside prompt_tokens"
+        );
+        assert_eq!(parsed["usage"]["completion_tokens"], 5);
+        assert_eq!(parsed["usage"]["total_tokens"], 105);
+        assert_eq!(parsed["usage"]["prompt_tokens_details"], json!({"cached_tokens": 80}));
+    }
+
+    #[test]
+    fn zero_cached_content_token_count_is_preserved() {
+        let body = br#"{
+            "candidates": [{"content": {"parts": [{"text": "Hi"}]}, "finishReason": "STOP"}],
+            "usageMetadata": {"promptTokenCount": 4, "cachedContentTokenCount": 0, "candidatesTokenCount": 1, "totalTokenCount": 5}
+        }"#;
+        let output = transform_response(body, "gemini-1.5-pro").unwrap();
+        let parsed: Value = serde_json::from_slice(&output).unwrap();
+
+        assert_eq!(parsed["usage"]["prompt_tokens_details"], json!({"cached_tokens": 0}));
+    }
+
+    #[test]
+    fn thoughts_token_count_counts_inside_completion_tokens() {
+        let body = br#"{
+            "candidates": [{"content": {"parts": [{"text": "Hi"}]}, "finishReason": "STOP"}],
+            "usageMetadata": {"promptTokenCount": 50, "candidatesTokenCount": 80, "thoughtsTokenCount": 200, "totalTokenCount": 330}
+        }"#;
+        let output = transform_response(body, "gemini-2.5-flash").unwrap();
+        let parsed: Value = serde_json::from_slice(&output).unwrap();
+
+        assert_eq!(parsed["usage"]["prompt_tokens"], 50);
+        assert_eq!(
+            parsed["usage"]["completion_tokens"], 280,
+            "thought tokens count inside completion_tokens"
+        );
+        assert_eq!(parsed["usage"]["total_tokens"], 330, "provider total is retained");
+        assert_eq!(
+            parsed["usage"]["completion_tokens_details"],
+            json!({"reasoning_tokens": 200})
+        );
+    }
+
+    #[test]
+    fn missing_total_falls_back_to_prompt_plus_completion_with_thoughts() {
+        let body = br#"{
+            "candidates": [{"content": {"parts": [{"text": "Hi"}]}, "finishReason": "STOP"}],
+            "usageMetadata": {"promptTokenCount": 50, "candidatesTokenCount": 80, "thoughtsTokenCount": 200}
+        }"#;
+        let output = transform_response(body, "gemini-2.5-flash").unwrap();
+        let parsed: Value = serde_json::from_slice(&output).unwrap();
+
+        assert_eq!(parsed["usage"]["completion_tokens"], 280);
+        assert_eq!(parsed["usage"]["total_tokens"], 330);
+    }
+
+    #[test]
+    fn zero_thoughts_token_count_is_preserved() {
+        let body = br#"{
+            "candidates": [{"content": {"parts": [{"text": "Hi"}]}, "finishReason": "STOP"}],
+            "usageMetadata": {"promptTokenCount": 4, "candidatesTokenCount": 1, "thoughtsTokenCount": 0, "totalTokenCount": 5}
+        }"#;
+        let output = transform_response(body, "gemini-2.5-flash").unwrap();
+        let parsed: Value = serde_json::from_slice(&output).unwrap();
+
+        assert_eq!(parsed["usage"]["completion_tokens"], 1);
+        assert_eq!(
+            parsed["usage"]["completion_tokens_details"],
+            json!({"reasoning_tokens": 0})
+        );
     }
 
     #[test]
@@ -1143,12 +1335,50 @@ mod tests {
     }
 
     #[test]
-    fn missing_response_id_uses_fallback() {
-        let body = br#"{"candidates": [{"content": {"parts": [{"text": "Hi"}]}, "finishReason": "STOP"}]}"#;
+    fn response_id_trims_whitespace() {
+        let body = br#"{
+            "responseId": "  resp-padded  ",
+            "candidates": [{"content": {"parts": [{"text": "Hi"}]}, "finishReason": "STOP"}]
+        }"#;
         let output = transform_response(body, "gemini-1.5-pro").unwrap();
         let parsed: Value = serde_json::from_slice(&output).unwrap();
 
-        assert_eq!(parsed["id"], "chatcmpl-vertex");
+        assert_eq!(parsed["id"], "resp-padded");
+    }
+
+    #[test]
+    fn oversized_response_id_mints_fallback() {
+        let accepted = "a".repeat(MAX_RESPONSE_ID_BYTES);
+        let fallback = "a".repeat(MAX_RESPONSE_ID_BYTES + 1);
+
+        assert_eq!(response_id_or_minted_fallback(Some(&accepted)).unwrap(), accepted);
+        assert!(
+            response_id_or_minted_fallback(Some(&fallback))
+                .unwrap()
+                .starts_with("chatcmpl-vertex-")
+        );
+    }
+
+    #[test]
+    fn missing_response_id_mints_unique_fallback_per_response() {
+        let body = br#"{"candidates": [{"content": {"parts": [{"text": "Hi"}]}, "finishReason": "STOP"}]}"#;
+        let first: Value = serde_json::from_slice(&transform_response(body, "gemini-1.5-pro").unwrap()).unwrap();
+        let second: Value = serde_json::from_slice(&transform_response(body, "gemini-1.5-pro").unwrap()).unwrap();
+
+        let first_id = first["id"].as_str().unwrap();
+        let second_id = second["id"].as_str().unwrap();
+        assert!(first_id.starts_with("chatcmpl-vertex-"));
+        assert!(second_id.starts_with("chatcmpl-vertex-"));
+        assert_ne!(first_id, second_id);
+    }
+
+    #[test]
+    fn blank_response_id_mints_fallback() {
+        let body =
+            br#"{"responseId":"   ","candidates":[{"content":{"parts":[{"text":"Hi"}]},"finishReason":"STOP"}]}"#;
+        let parsed: Value = serde_json::from_slice(&transform_response(body, "gemini-1.5-pro").unwrap()).unwrap();
+
+        assert!(parsed["id"].as_str().unwrap().starts_with("chatcmpl-vertex-"));
     }
 
     #[test]
@@ -1506,12 +1736,21 @@ mod tests {
     }
 
     #[test]
-    fn missing_usage_returns_empty_object() {
+    fn missing_usage_is_omitted() {
         let body = br#"{"candidates": [{"content": {"parts": [{"text": "Hi"}]}, "finishReason": "STOP"}]}"#;
         let output = transform_response(body, "gemini-1.5-pro").unwrap();
         let parsed: Value = serde_json::from_slice(&output).unwrap();
 
-        assert!(parsed["usage"].is_object());
+        assert!(parsed.get("usage").is_none());
+    }
+
+    #[test]
+    fn null_usage_is_omitted() {
+        let body = br#"{"candidates": [{"content": {"parts": [{"text": "Hi"}]}, "finishReason": "STOP"}], "usageMetadata": null}"#;
+        let output = transform_response(body, "gemini-1.5-pro").unwrap();
+        let parsed: Value = serde_json::from_slice(&output).unwrap();
+
+        assert!(parsed.get("usage").is_none());
     }
 
     #[test]
@@ -1542,15 +1781,16 @@ mod tests {
         assert_eq!(lp["bytes"], json!([72, 105]));
         assert_eq!(lp["top_logprobs"].as_array().unwrap().len(), 2);
         assert_eq!(lp["top_logprobs"][1]["token"], "Hello");
+        assert!(parsed["choices"][0]["logprobs"]["refusal"].is_null());
     }
 
     #[test]
-    fn logprobs_absent_when_not_requested() {
+    fn logprobs_is_null_when_not_requested() {
         let body = br#"{"candidates": [{"content": {"parts": [{"text": "Hi"}]}, "finishReason": "STOP"}]}"#;
         let output = transform_response(body, "gemini-1.5-pro").unwrap();
         let parsed: Value = serde_json::from_slice(&output).unwrap();
 
-        assert!(parsed["choices"][0].get("logprobs").is_none());
+        assert!(parsed["choices"][0]["logprobs"].is_null());
     }
 
     #[test]
@@ -1602,7 +1842,7 @@ mod tests {
 
         assert_eq!(parsed["object"], "chat.completion.chunk");
         assert_eq!(parsed["created"], 1_700_000_000);
-        assert_eq!(parsed["id"], "chatcmpl-vertex");
+        assert!(parsed["id"].as_str().unwrap().starts_with("chatcmpl-vertex-"));
         assert_eq!(parsed["choices"][0]["delta"]["role"], "assistant");
         assert_eq!(parsed["choices"][0]["delta"]["content"], "Hi");
         assert!(parsed["choices"][0]["finish_reason"].is_null());
@@ -1708,6 +1948,98 @@ mod tests {
         assert_ne!(id, "search");
         assert!(!id.contains("resp-s"));
         assert_eq!(tc["function"]["arguments"], "{}");
+    }
+
+    #[test]
+    fn stream_no_argument_function_call_is_finalized_on_same_frame() {
+        let mut state = new_stream_state(1_700_000_000);
+        let parsed = translate_stream(
+            &mut state,
+            br#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"get_time"}}]},"finishReason":"STOP"}]}"#,
+        );
+
+        let choice = &parsed["choices"][0];
+        assert_eq!(choice["finish_reason"], "tool_calls");
+        assert_eq!(choice["delta"]["tool_calls"][0]["function"]["name"], "get_time");
+        assert_eq!(choice["delta"]["tool_calls"][0]["function"]["arguments"], "{}");
+    }
+
+    #[test]
+    fn stream_no_argument_function_call_follows_late_name_fragment() {
+        let mut state = new_stream_state(1_700_000_000);
+        let parsed = translate_stream(
+            &mut state,
+            br#"{"candidates":[{"content":{"parts":[{"functionCall":{"id":"fc-time"}},{"functionCall":{"id":"fc-time","name":"get_time"}}]},"finishReason":"STOP"}]}"#,
+        );
+
+        let choice = &parsed["choices"][0];
+        let tool_calls = choice["delta"]["tool_calls"].as_array().unwrap();
+        assert_eq!(choice["finish_reason"], "tool_calls");
+        assert_eq!(tool_calls.len(), 2);
+        assert!(tool_calls[0].get("function").is_none());
+        assert_eq!(tool_calls[1]["function"]["name"], "get_time");
+        assert_eq!(tool_calls[1]["function"]["arguments"], "{}");
+    }
+
+    #[test]
+    fn stream_no_argument_function_call_is_finalized_on_later_terminal_frame() {
+        let mut state = new_stream_state(1_700_000_000);
+        let first = translate_stream(
+            &mut state,
+            br#"{"candidates":[{"content":{"parts":[{"functionCall":{"id":"fc-time","name":"get_time"}}]}}]}"#,
+        );
+        assert!(
+            first["choices"][0]["delta"]["tool_calls"][0]["function"]
+                .get("arguments")
+                .is_none()
+        );
+
+        let terminal = translate_stream(
+            &mut state,
+            br#"{"candidates":[{"content":{"parts":[]},"finishReason":"STOP"}]}"#,
+        );
+        let choice = &terminal["choices"][0];
+        let call = &choice["delta"]["tool_calls"][0];
+        assert_eq!(choice["finish_reason"], "tool_calls");
+        assert_eq!(call["index"], 0);
+        assert!(
+            call.get("id").is_none(),
+            "continuation must not repeat the tool-call id"
+        );
+        assert_eq!(call["function"]["arguments"], "{}");
+    }
+
+    #[test]
+    fn stream_delayed_arguments_are_preserved_on_terminal_frame() {
+        let mut state = new_stream_state(1_700_000_000);
+        drop(translate_stream(
+            &mut state,
+            br#"{"candidates":[{"content":{"parts":[{"functionCall":{"id":"fc-search","name":"search"}}]}}]}"#,
+        ));
+
+        let terminal = translate_stream(
+            &mut state,
+            br#"{"candidates":[{"content":{"parts":[{"functionCall":{"id":"fc-search","args":{"q":"praxis"}}}]},"finishReason":"STOP"}]}"#,
+        );
+        let choice = &terminal["choices"][0];
+        assert_eq!(choice["finish_reason"], "tool_calls");
+        assert_eq!(
+            choice["delta"]["tool_calls"][0]["function"]["arguments"],
+            r#"{"q":"praxis"}"#
+        );
+    }
+
+    #[test]
+    fn stream_truncated_function_call_does_not_get_empty_arguments() {
+        let mut state = new_stream_state(1_700_000_000);
+        let parsed = translate_stream(
+            &mut state,
+            br#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"search"}}]},"finishReason":"MAX_TOKENS"}]}"#,
+        );
+
+        let choice = &parsed["choices"][0];
+        assert_eq!(choice["finish_reason"], "length");
+        assert!(choice["delta"]["tool_calls"][0]["function"].get("arguments").is_none());
     }
 
     #[test]
@@ -1834,9 +2166,36 @@ mod tests {
             br#"{"responseId":"resp-late","candidates":[{"content":{"parts":[{"text":"!"}]}}]}"#,
         );
 
-        assert_eq!(first["id"], "chatcmpl-vertex");
-        assert_eq!(second["id"], "chatcmpl-vertex");
+        assert!(first["id"].as_str().unwrap().starts_with("chatcmpl-vertex-"));
+        assert_eq!(first["id"], second["id"]);
         assert_ne!(second["id"], "resp-late");
+    }
+
+    #[test]
+    fn stream_completion_id_trims_upstream_response_id() {
+        let mut state = new_stream_state(1);
+        let parsed = translate_stream(
+            &mut state,
+            br#"{"responseId":"  resp-padded  ","candidates":[{"content":{"parts":[{"text":"Hi"}]}}]}"#,
+        );
+
+        assert_eq!(parsed["id"], "resp-padded");
+    }
+
+    #[test]
+    fn missing_response_id_mints_unique_fallback_per_stream() {
+        let data = br#"{"candidates":[{"content":{"parts":[{"text":"Hi"}]}}]}"#;
+        let mut first_state = new_stream_state(1);
+        let mut second_state = new_stream_state(1);
+
+        let first = translate_stream(&mut first_state, data);
+        let second = translate_stream(&mut second_state, data);
+        let first_id = first["id"].as_str().unwrap();
+        let second_id = second["id"].as_str().unwrap();
+
+        assert!(first_id.starts_with("chatcmpl-vertex-"));
+        assert!(second_id.starts_with("chatcmpl-vertex-"));
+        assert_ne!(first_id, second_id);
     }
 
     #[test]
@@ -1995,7 +2354,56 @@ mod tests {
         assert_eq!(usage["usage"]["prompt_tokens"], 3);
         assert_eq!(usage["usage"]["completion_tokens"], 1);
         assert_eq!(usage["usage"]["total_tokens"], 4);
+        assert!(usage["usage"].get("prompt_tokens_details").is_none());
+        assert!(usage["usage"].get("completion_tokens_details").is_none());
         assert_eq!(usage["id"], parsed["id"]);
+    }
+
+    #[test]
+    fn stream_trailing_usage_counts_thoughts_from_latest_frame() {
+        let mut state = new_stream_state(1);
+        state.set_include_usage(true);
+        translate_stream(
+            &mut state,
+            br#"{"candidates":[{"content":{"parts":[{"text":"Hel"}]}}],"usageMetadata":{"promptTokenCount":50,"thoughtsTokenCount":200}}"#,
+        );
+        translate_stream(
+            &mut state,
+            br#"{"candidates":[{"content":{"parts":[{"text":"lo"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":50,"candidatesTokenCount":80,"thoughtsTokenCount":200,"totalTokenCount":330}}"#,
+        );
+
+        let usage: Value =
+            serde_json::from_slice(&take_stream_usage_chunk(&mut state, "gemini-2.5-flash").unwrap()).unwrap();
+        assert_eq!(usage["choices"], json!([]));
+        assert_eq!(usage["usage"]["prompt_tokens"], 50);
+        assert_eq!(usage["usage"]["completion_tokens"], 280);
+        assert_eq!(usage["usage"]["total_tokens"], 330);
+        assert_eq!(
+            usage["usage"]["completion_tokens_details"],
+            json!({"reasoning_tokens": 200})
+        );
+    }
+
+    #[test]
+    fn stream_trailing_usage_carries_cached_tokens_from_latest_frame() {
+        let mut state = new_stream_state(1);
+        state.set_include_usage(true);
+        translate_stream(
+            &mut state,
+            br#"{"candidates":[{"content":{"parts":[{"text":"Hel"}]}}],"usageMetadata":{"promptTokenCount":100,"cachedContentTokenCount":80}}"#,
+        );
+        translate_stream(
+            &mut state,
+            br#"{"candidates":[{"content":{"parts":[{"text":"lo"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":100,"cachedContentTokenCount":80,"candidatesTokenCount":2,"totalTokenCount":102}}"#,
+        );
+
+        let usage: Value =
+            serde_json::from_slice(&take_stream_usage_chunk(&mut state, "gemini-1.5-pro").unwrap()).unwrap();
+        assert_eq!(usage["choices"], json!([]));
+        assert_eq!(usage["usage"]["prompt_tokens"], 100);
+        assert_eq!(usage["usage"]["completion_tokens"], 2);
+        assert_eq!(usage["usage"]["total_tokens"], 102);
+        assert_eq!(usage["usage"]["prompt_tokens_details"], json!({"cached_tokens": 80}));
     }
 
     #[test]
@@ -2200,6 +2608,34 @@ mod tests {
         let usage: Value =
             serde_json::from_slice(&take_stream_usage_chunk(&mut state, "gemini-2.0-flash").unwrap()).unwrap();
         assert_eq!(usage["choices"], json!([]));
+        assert_eq!(usage["usage"]["total_tokens"], 15);
+        assert!(usage["id"].as_str().unwrap().starts_with("chatcmpl-vertex-"));
+    }
+
+    #[test]
+    fn stream_metadata_first_preserves_later_response_id() {
+        let mut state = new_stream_state(1);
+        state.set_include_usage(true);
+        assert!(
+            transform_stream_chunk(
+                br#"{"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5,"totalTokenCount":15}}"#,
+                "gemini-2.0-flash",
+                &mut state,
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(state.completion_id.is_none());
+
+        let content = translate_stream(
+            &mut state,
+            br#"{"responseId":"resp-after-metadata","candidates":[{"content":{"parts":[{"text":"Hi"}]},"finishReason":"STOP"}]}"#,
+        );
+        assert_eq!(content["id"], "resp-after-metadata");
+
+        let usage: Value =
+            serde_json::from_slice(&take_stream_usage_chunk(&mut state, "gemini-2.0-flash").unwrap()).unwrap();
+        assert_eq!(usage["id"], "resp-after-metadata");
         assert_eq!(usage["usage"]["total_tokens"], 15);
     }
 

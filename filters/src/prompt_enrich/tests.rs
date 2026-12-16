@@ -8,6 +8,29 @@ use praxis_filter::{BodyAccess, BodyMode, FilterAction};
 
 use super::PromptEnrichFilter;
 
+#[tokio::test]
+async fn explicit_body_limit_rejects_before_parsing_invalid_json() {
+    let yaml = serde_yaml::from_str("max_body_bytes: 32\nprepend: [{role: system, content: hello}]").unwrap();
+    let filter = PromptEnrichFilter::from_config(&yaml).unwrap();
+    assert!(matches!(
+        filter.request_body_mode(),
+        BodyMode::StreamBuffer { max_bytes: None }
+    ));
+    let request = crate::test_utils::make_request(http::Method::POST, "/v1/messages");
+    let mut ctx = crate::test_utils::make_filter_context(&request);
+    for size in [32, 33] {
+        let mut body = Some(Bytes::from(vec![b'x'; size]));
+        let action = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap();
+        if size == 32 {
+            assert!(matches!(action, FilterAction::Continue));
+        } else {
+            assert!(matches!(action, FilterAction::Reject(r) if r.status == 413));
+        }
+        assert_eq!(body.as_ref().unwrap().as_ref(), vec![b'x'; size]);
+    }
+}
+
+
 // -----------------------------------------------------------------------------
 // Config Tests
 // -----------------------------------------------------------------------------
@@ -323,6 +346,23 @@ async fn invalid_json_continue_leaves_body_unchanged() {
 }
 
 #[tokio::test]
+#[cfg(feature = "openai-responses")]
+async fn budgeted_responses_preserves_configured_missing_messages_rejection() {
+    let filter = make_filter_with_on_invalid(Some(&[("system", "configured instruction")]), None, "reject");
+    let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
+    let mut ctx = crate::test_utils::make_filter_context(&req);
+    ctx.extensions
+        .insert(praxis_ai_apis::openai::AgenticBudgetPolicy::from_config(&serde_yaml::Value::Null).unwrap());
+    let raw = br#"{"model":"gpt-4.1","input":"Hello","store":false}"#;
+    let mut body = Some(Bytes::from_static(raw));
+
+    let action = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap();
+
+    assert!(matches!(action, FilterAction::Reject(rejection) if rejection.status == 400));
+    assert_eq!(body.as_deref(), Some(raw.as_slice()));
+}
+
+#[tokio::test]
 async fn invalid_json_rejects() {
     let filter = make_filter_with_on_invalid(Some(&[("system", "Hello.")]), None, "reject");
 
@@ -434,6 +474,67 @@ async fn body_none_returns_continue() {
 }
 
 #[tokio::test]
+#[cfg(feature = "openai-responses")]
+async fn budgeted_responses_without_messages_keeps_existing_continue_behavior() {
+    let filter = make_filter(Some(&[("system", "Be helpful.")]), None);
+    let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
+    let mut ctx = crate::test_utils::make_filter_context(&req);
+    let config: serde_yaml::Value = serde_yaml::from_str("max_retained_bytes: 65536").unwrap();
+    ctx.extensions
+        .insert(praxis_ai_apis::openai::AgenticBudgetPolicy::from_config(&config).unwrap());
+    let original = Bytes::from_static(br#"{"model":"gpt-4.1","input":"Hello","store":false}"#);
+    let mut body = Some(original.clone());
+
+    let action = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap();
+
+    assert!(matches!(action, FilterAction::Continue));
+    assert_eq!(body, Some(original));
+}
+
+#[tokio::test]
+#[cfg(feature = "openai-responses")]
+async fn budgeted_responses_enrichment_copies_messages_within_the_configured_limit() {
+    let filter = make_filter(Some(&[("system", "Be helpful.")]), None);
+    let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
+    let original = Bytes::from_static(br#"{"model":"gpt-4.1","input":"Hello","messages":[]}"#);
+
+    let mut ctx = crate::test_utils::make_filter_context(&req);
+    let config: serde_yaml::Value = serde_yaml::from_str("max_retained_bytes: 65536").unwrap();
+    ctx.extensions
+        .insert(praxis_ai_apis::openai::AgenticBudgetPolicy::from_config(&config).unwrap());
+    let mut body = Some(original);
+    let action = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap();
+    assert!(matches!(action, FilterAction::Continue));
+    let parsed: serde_json::Value = serde_json::from_slice(body.as_ref().unwrap()).unwrap();
+    assert_eq!(parsed["messages"][0]["content"], "Be helpful.");
+}
+
+#[tokio::test]
+#[cfg(feature = "openai-responses")]
+async fn budgeted_responses_enrichment_rejects_when_configured_limit_is_exhausted() {
+    let filter = make_filter(Some(&[("system", "Be helpful.")]), None);
+    let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
+    let config: serde_yaml::Value = serde_yaml::from_str("max_retained_bytes: 4096").unwrap();
+    let mut ctx = crate::test_utils::make_filter_context(&req);
+    ctx.extensions
+        .insert(praxis_ai_apis::openai::AgenticBudgetPolicy::from_config(&config).unwrap());
+    let original = Bytes::from_static(br#"{"model":"gpt-4.1","input":"Hello","messages":[]}"#);
+    let mut body = Some(original.clone());
+    let action = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap();
+    let rejection = match action {
+        FilterAction::Reject(rejection) => rejection,
+        other => panic!("exhausted enrichment budget must reject, got {other:?}"),
+    };
+    assert_eq!(rejection.status, 413);
+    let response_body = rejection.body.expect("rejection body");
+    let error: serde_json::Value = serde_json::from_slice(&response_body).unwrap();
+    let message = error["error"]["message"].as_str().unwrap();
+    assert!(message.contains("limit set by the platform administrator"), "{message}");
+    assert!(!message.contains("openai_agentic_loop.max_retained_bytes"), "{message}");
+    assert_eq!(body, Some(original), "no configured message was copied");
+}
+
+#[tokio::test]
 async fn does_not_set_content_length_header() {
     let filter = make_filter(Some(&[("system", "Injected system prompt.")]), None);
     let (_body, ctx) = run_filter(filter.as_ref(), r#"{"messages":[{"role":"user","content":"Hi"}]}"#).await;
@@ -461,13 +562,13 @@ fn body_access_is_read_write() {
     let filter = make_filter(Some(&[("system", "Hello.")]), None);
     assert_eq!(
         filter.request_body_access(),
-        BodyAccess::ReadWrite,
+        BodyAccess::ReadWrite(praxis_filter::BodyRequirement::Optional),
         "body access should be ReadWrite"
     );
 }
 
 #[test]
-fn body_mode_is_stream_buffer_with_configured_limit() {
+fn body_mode_inherits_pipeline_even_with_processing_limit() {
     let yaml: serde_yaml::Value = serde_yaml::from_str(
         r#"
 max_body_bytes: 2097152
@@ -479,13 +580,8 @@ prepend:
     .unwrap();
     let filter = PromptEnrichFilter::from_config(&yaml).unwrap();
     assert!(
-        matches!(
-            filter.request_body_mode(),
-            BodyMode::StreamBuffer {
-                max_bytes: Some(2_097_152)
-            }
-        ),
-        "body mode should be StreamBuffer with configured limit"
+        matches!(filter.request_body_mode(), BodyMode::StreamBuffer { max_bytes: None }),
+        "buffering inherits the pipeline; the configured limit is enforced before parsing"
     );
 }
 

@@ -9,8 +9,8 @@ use async_trait::async_trait;
 use crate::{
     owner::StateOwner,
     types::{
-        ConversationItemRecord, ConversationRecord, EventLogStatus, PendingApprovalRecord, ResponseEventRecord,
-        ResponseRecord, StoreError,
+        BudgetedRecord, ConversationItemRecord, ConversationRecord, ConversationSnapshot, EventLogStatus,
+        PendingApprovalRecord, ResponseCasOutcome, ResponseEventRecord, ResponseRecord, StoreError, SweepStats,
     },
 };
 
@@ -44,6 +44,44 @@ pub trait ResponseStore: Send + Sync {
     /// Returns [`StoreError`] if the database operation fails.
     async fn upsert_response(&self, record: &ResponseRecord) -> Result<(), StoreError>;
 
+    /// Replace a response's stored object only while it still matches
+    /// `expected_response_object`.
+    ///
+    /// The conditional write is what makes storage, rather than a read then
+    /// write in the caller, the authority for a response's lifecycle. Two
+    /// workers racing to claim the same queued response both compare against
+    /// the queued object, so exactly one observes [`ResponseCasOutcome::Applied`];
+    /// and a worker finishing a response that was cancelled underneath it
+    /// compares against an object that no longer exists, so it cannot overwrite
+    /// the cancellation.
+    ///
+    /// Comparison is on the whole object, decoded, so it is unaffected by the
+    /// payload codec in force when the record was written. A backend that
+    /// stores an encoded payload must therefore read, compare and update
+    /// inside one transaction rather than predicating on stored bytes: rows
+    /// written before a `compression.algorithm` change still decode (the codec
+    /// is detected per row), so a byte comparison against a freshly encoded
+    /// value would never match again and would strand the record. Callers that
+    /// care only about a status field still pass the full object they last
+    /// read.
+    ///
+    /// Scoped to the exact owner: a record owned by another principal reports
+    /// [`ResponseCasOutcome::NotFound`], indistinguishable from a missing one.
+    ///
+    /// [`compare_and_swap_conversation_messages`]: ConversationItemStore::compare_and_swap_conversation_messages
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if serialization or the database operation fails.
+    /// On error nothing is written.
+    async fn compare_and_swap_response_object(
+        &self,
+        owner: &StateOwner,
+        id: &str,
+        expected_response_object: &serde_json::Value,
+        response_object: &serde_json::Value,
+    ) -> Result<ResponseCasOutcome, StoreError>;
+
     /// Retrieve a response by ID, scoped to an exact owner.
     ///
     /// Returns `None` if the response does not exist or belongs
@@ -53,6 +91,44 @@ pub trait ResponseStore: Send + Sync {
     ///
     /// Returns [`StoreError`] if the database operation fails.
     async fn get_response(&self, owner: &StateOwner, id: &str) -> Result<Option<ResponseRecord>, StoreError>;
+
+    /// Fetch a response only when its encoded and decoded JSON columns fit
+    /// `max_bytes`. Implementations must avoid loading oversized columns into
+    /// the caller process; unsupported backends fail closed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::PayloadTooLarge`] for an oversized record, or
+    /// [`StoreError::Unavailable`] when the backend has no bounded read.
+    async fn get_response_bounded(
+        &self,
+        _owner: &StateOwner,
+        _id: &str,
+        _max_bytes: usize,
+    ) -> Result<Option<ResponseRecord>, StoreError> {
+        Err(StoreError::Unavailable(
+            "backend does not implement bounded response reads".to_owned(),
+        ))
+    }
+
+    /// Fetch a response admitted against a retained-payload allowance.
+    /// Implementations must inspect JSON structure before constructing Value
+    /// trees and return the exact charge that was admitted.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::PayloadTooLarge`] if the measured record exceeds
+    /// `max_charge_bytes`, or [`StoreError::Unavailable`] if unsupported.
+    async fn get_response_budgeted(
+        &self,
+        _owner: &StateOwner,
+        _id: &str,
+        _max_charge_bytes: usize,
+    ) -> Result<Option<BudgetedRecord<ResponseRecord>>, StoreError> {
+        Err(StoreError::Unavailable(
+            "backend does not implement budgeted response reads".to_owned(),
+        ))
+    }
 
     /// Delete a response by ID, scoped to an exact owner.
     ///
@@ -72,6 +148,30 @@ pub trait ResponseStore: Send + Sync {
     /// Returns [`StoreError`] if the database operation fails.
     async fn delete_response(&self, owner: &StateOwner, id: &str) -> Result<bool, StoreError>;
 
+    /// Delete expired records across all tables.
+    ///
+    /// Removes up to `batch_size` rows **per table** where `created_at < cutoff_secs`.
+    /// Each table is swept independently in its own transaction. The sweep is
+    /// un-scoped across owners and tenants: it removes all expired rows visible
+    /// to the backend regardless of ownership.
+    ///
+    /// Returns [`SweepStats`] describing how many rows were deleted from each table.
+    /// The caller should loop until `stats.max_table() < batch_size` to ensure all
+    /// tables are exhausted.
+    ///
+    /// The default implementation is a no-op that returns zero stats, allowing
+    /// unrelated `ResponseStore` implementations (test fakes) to compile without
+    /// overriding this method. Production backends (SQLite, `PostgreSQL`, in-memory)
+    /// override it with real sweep logic.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if any database operation fails.
+    async fn sweep_expired(&self, cutoff_secs: i64, batch_size: u32) -> Result<SweepStats, StoreError> {
+        let _ = (cutoff_secs, batch_size);
+        Ok(SweepStats::default())
+    }
+
     /// Retrieve conversation messages by conversation ID and owner.
     ///
     /// Returns `None` if the conversation does not exist or belongs
@@ -85,6 +185,43 @@ pub trait ResponseStore: Send + Sync {
         owner: &StateOwner,
         conversation_id: &str,
     ) -> Result<Option<ConversationRecord>, StoreError>;
+
+    /// Fetch a conversation only when its JSON columns fit `max_bytes`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::PayloadTooLarge`] for an oversized record, or
+    /// [`StoreError::Unavailable`] when the backend has no bounded read.
+    async fn get_conversation_bounded(
+        &self,
+        _owner: &StateOwner,
+        _conversation_id: &str,
+        _max_bytes: usize,
+    ) -> Result<Option<ConversationRecord>, StoreError> {
+        Err(StoreError::Unavailable(
+            "backend does not implement bounded conversation reads".to_owned(),
+        ))
+    }
+
+    /// Fetch a reconstructed conversation admitted against a retained-payload
+    /// allowance. Implementations inspect every source JSON payload before
+    /// constructing Value trees and return the charge measured for the returned
+    /// record.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::PayloadTooLarge`] if the measured history exceeds
+    /// `max_charge_bytes`, or [`StoreError::Unavailable`] if unsupported.
+    async fn get_conversation_budgeted(
+        &self,
+        _owner: &StateOwner,
+        _conversation_id: &str,
+        _max_charge_bytes: usize,
+    ) -> Result<Option<BudgetedRecord<ConversationRecord>>, StoreError> {
+        Err(StoreError::Unavailable(
+            "backend does not implement budgeted conversation reads".to_owned(),
+        ))
+    }
 
     /// Record server-owned pending MCP approvals emitted by the proxy.
     ///
@@ -155,6 +292,20 @@ pub trait ResponseStore: Send + Sync {
         Ok(())
     }
 
+    /// Insert a response and its approvals atomically only when its ID is
+    /// unused. A later budget failure may roll back this exchange's row, so
+    /// replacing a prior response is unsafe. Backends without an atomic
+    /// implementation fail closed.
+    async fn persist_response_with_pending_approvals_if_absent(
+        &self,
+        _record: &ResponseRecord,
+        _pending_approvals: &[PendingApprovalRecord],
+    ) -> Result<bool, StoreError> {
+        Err(StoreError::Unavailable(
+            "backend does not implement atomic insert-if-absent persistence".to_owned(),
+        ))
+    }
+
     /// Fetch the server-owned pending approvals matching `approval_ids` that
     /// were issued by `response_id`.
     ///
@@ -185,6 +336,21 @@ pub trait ResponseStore: Send + Sync {
         response_id: &str,
         approval_ids: &[&str],
     ) -> Result<Vec<PendingApprovalRecord>, StoreError>;
+
+    /// Return matching approval payload bytes without materializing the rows.
+    /// Unknown backends fail aggregate admission closed.
+    ///
+    /// # Errors
+    ///
+    /// Returns a store error when the backend cannot measure the payload.
+    async fn pending_approval_payload_bytes(
+        &self,
+        _owner: &StateOwner,
+        _response_id: &str,
+        _approval_ids: &[&str],
+    ) -> Result<usize, StoreError> {
+        Ok(usize::MAX)
+    }
 
     /// Atomically claim single-use consumption of a batch of pending approvals
     /// issued by `response_id`.
@@ -306,6 +472,23 @@ pub trait ConversationItemStore: Send + Sync {
     /// Returns [`StoreError`] if the database operation fails or the upsert
     /// would replace a preserved legacy prefix.
     async fn upsert_conversation(&self, record: &ConversationRecord) -> Result<(), StoreError>;
+
+    /// Insert a new conversation and its initial items in one commit.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error without writing rows on collision or persistence failure.
+    /// Backends must opt in rather than falling back to partially committed writes.
+    async fn create_conversation_with_items(
+        &self,
+        _record: &ConversationRecord,
+        _items: &[ConversationItemRecord],
+    ) -> Result<(), StoreError> {
+        Err(StoreError::Unavailable(
+            "backend does not implement atomic conversation creation".to_owned(),
+        ))
+    }
+
 
     /// Update only the legacy message cache for a conversation.
     ///
@@ -551,6 +734,50 @@ pub trait ConversationItemStore: Send + Sync {
         items: &[ConversationItemRecord],
     ) -> Result<(), StoreError>;
 
+    /// Append items under a bounded retained-payload allowance. Backends charge
+    /// the new items and bound any legacy-prefix read/copy required by this
+    /// append. Existing item rows are not reread or charged a second time; the
+    /// cache is invalidated incrementally.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::PayloadTooLarge`] when this append's work would
+    /// exceed the allowance, or [`StoreError::Unavailable`] when the backend
+    /// has no bounded append.
+    async fn create_items_and_sync_messages_bounded(
+        &self,
+        _owner: &StateOwner,
+        _conversation_id: &str,
+        _items: &[ConversationItemRecord],
+        _max_append_charge_bytes: usize,
+    ) -> Result<(), StoreError> {
+        Err(StoreError::Unavailable(
+            "backend does not implement bounded conversation appends".to_owned(),
+        ))
+    }
+
+    /// Delete an item and return public conversation fields from the same lock.
+    ///
+    /// The snapshot is captured after acquiring the parent lock and before
+    /// committing the deletion and cache invalidation. No fallible read follows
+    /// commit. Returns `None` when the item is absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] for a missing or foreign-owned parent.
+    /// Any failure preserves the item. Backends without this atomic boundary
+    /// fail closed with [`StoreError::Unavailable`].
+    async fn delete_item_and_get_conversation(
+        &self,
+        _owner: &StateOwner,
+        _conversation_id: &str,
+        _item_id: &str,
+    ) -> Result<Option<ConversationSnapshot>, StoreError> {
+        Err(StoreError::Unavailable(
+            "backend does not implement atomic item deletion snapshots".to_owned(),
+        ))
+    }
+
     /// Atomically delete an item and invalidate the retired message cache.
     ///
     /// The parent-row check and cache invalidation share the item transaction.
@@ -586,3 +813,124 @@ pub trait ConversationItemStore: Send + Sync {
 pub trait PersistedStateBackend: ResponseStore + ConversationItemStore {}
 
 impl<T: ResponseStore + ConversationItemStore> PersistedStateBackend for T {}
+
+#[cfg(test)]
+#[expect(clippy::expect_used, reason = "test setup uses explicit failure messages")]
+mod tests {
+    use super::{ResponseStore, StateOwner, StoreError};
+    use crate::types::{
+        ConversationRecord, EventLogStatus, PendingApprovalRecord, ResponseEventRecord, ResponseRecord,
+    };
+
+    /// A backend that implements no bounded conversation read, so it exercises the
+    /// `ResponseStore::get_conversation_bounded` default.
+    struct NoBoundedReads;
+
+    #[async_trait::async_trait]
+    impl ResponseStore for NoBoundedReads {
+        async fn upsert_response(&self, _record: &ResponseRecord) -> Result<(), StoreError> {
+            Ok(())
+        }
+
+        async fn get_response(&self, _owner: &StateOwner, _id: &str) -> Result<Option<ResponseRecord>, StoreError> {
+            Ok(None)
+        }
+
+        async fn compare_and_swap_response_object(
+            &self,
+            _owner: &StateOwner,
+            _id: &str,
+            _expected_response_object: &serde_json::Value,
+            _response_object: &serde_json::Value,
+        ) -> Result<crate::types::ResponseCasOutcome, StoreError> {
+            // This double exercises the bounded-read defaults only; reporting
+            // "no such record" keeps an unexpected call visible.
+            Ok(crate::types::ResponseCasOutcome::NotFound)
+        }
+
+        async fn delete_response(&self, _owner: &StateOwner, _id: &str) -> Result<bool, StoreError> {
+            Ok(false)
+        }
+
+        async fn get_conversation(
+            &self,
+            _owner: &StateOwner,
+            _conversation_id: &str,
+        ) -> Result<Option<ConversationRecord>, StoreError> {
+            Ok(None)
+        }
+
+        async fn record_pending_approvals(
+            &self,
+            _owner: &StateOwner,
+            _response_id: &str,
+            _records: &[PendingApprovalRecord],
+            _created_at: i64,
+        ) -> Result<(), StoreError> {
+            Ok(())
+        }
+
+        async fn get_pending_approvals(
+            &self,
+            _owner: &StateOwner,
+            _response_id: &str,
+            _approval_ids: &[&str],
+        ) -> Result<Vec<PendingApprovalRecord>, StoreError> {
+            Ok(Vec::new())
+        }
+
+        async fn consume_approvals(
+            &self,
+            _owner: &StateOwner,
+            _response_id: &str,
+            _approval_ids: &[&str],
+            _consumed_at: i64,
+        ) -> Result<Option<usize>, StoreError> {
+            Ok(None)
+        }
+
+        async fn append_events(
+            &self,
+            _owner: &StateOwner,
+            _response_id: &str,
+            _events: &[ResponseEventRecord],
+        ) -> Result<(), StoreError> {
+            Ok(())
+        }
+
+        async fn list_events_after(
+            &self,
+            _owner: &StateOwner,
+            _response_id: &str,
+            _after: Option<u64>,
+            _limit: u32,
+        ) -> Result<Vec<ResponseEventRecord>, StoreError> {
+            Ok(Vec::new())
+        }
+
+        async fn event_log_status(
+            &self,
+            _owner: &StateOwner,
+            _response_id: &str,
+        ) -> Result<EventLogStatus, StoreError> {
+            Ok(EventLogStatus::default())
+        }
+    }
+
+    #[tokio::test]
+    async fn default_bounded_conversation_read_is_unavailable() {
+        // A backend that does not override `get_conversation_bounded` must surface
+        // `Unavailable` rather than silently returning an incomplete history, so a
+        // caller like `rehydrate` fails loudly instead of dropping items.
+        let backend = NoBoundedReads;
+        let owner = StateOwner::from_trusted_parts("t", "i", "s").expect("owner");
+        let err = backend
+            .get_conversation_bounded(&owner, "conv", 1_024)
+            .await
+            .expect_err("a backend without a bounded read must surface an error");
+        assert!(
+            matches!(err, StoreError::Unavailable(_)),
+            "the default bounded read must be Unavailable, got {err:?}"
+        );
+    }
+}

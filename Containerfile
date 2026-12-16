@@ -4,16 +4,11 @@
 # Stage 1: Build
 # ------------------------------------------------------------------------------
 
-FROM rust:1.98-alpine3.24 AS builder
+FROM rust:1.100-alpine3.24 AS builder
 
-# Cargo features for the published binary. `full` keeps every non-experimental
-# filter; the proxy crate defaults to `full` while the library crates default
-# to the smaller `standard` feature set.
-# `store-sqlite` is added on top of `full` (which selects only the PostgreSQL
-# backend) so the image can also serve the SQLite-backed example configs without
-# a local rebuild. SQLx compiles SQLite into the binary through
-# `libsqlite3-sys/bundled`, so this adds no runtime package to stage 2.
-ARG PRAXIS_AI_FEATURES=full,store-sqlite
+# Published binaries exclude experimental Responses, agentic loops and stores.
+# Opt in with --build-arg PRAXIS_AI_FEATURES=full,openai-all,store-sqlite.
+ARG PRAXIS_AI_FEATURES=full
 
 # praxis-ai performs all of its cryptography in the system OpenSSL and links it
 # dynamically, so the musl target must not produce a static executable (the
@@ -30,9 +25,9 @@ WORKDIR /src
 # Cache Build
 # ------------------------------------------------------------------------------
 
-# Cache dependency builds: copy only manifests first, then
-# create stub source files so `cargo build` resolves and
-# compiles all dependencies without the real source code.
+# Cache dependency builds: copy manifests and required build inputs first,
+# then create stub source files so `cargo build` resolves and compiles
+# dependencies before the application source is copied.
 
 # Workspace manifests
 COPY Cargo.toml Cargo.lock ./
@@ -40,6 +35,10 @@ COPY store/Cargo.toml ./store/Cargo.toml
 COPY store-lifecycle/Cargo.toml ./store-lifecycle/Cargo.toml
 COPY store-backends/Cargo.toml ./store-backends/Cargo.toml
 COPY apis/Cargo.toml ./apis/Cargo.toml
+# Cargo requires the sources for the explicit bench and test targets in
+# apis/Cargo.toml when loading the workspace, even with S3 disabled.
+COPY apis/benches ./apis/benches
+COPY apis/tests/s3_file_store.rs ./apis/tests/s3_file_store.rs
 COPY filters/Cargo.toml ./filters/Cargo.toml
 COPY server/Cargo.toml ./server/Cargo.toml
 COPY server/build_support/Cargo.toml ./server/build_support/Cargo.toml
@@ -114,7 +113,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # Stage 2: Runtime
 # ------------------------------------------------------------------------------
 
-FROM alpine:3.24
+FROM alpine:3.25
 
 LABEL org.opencontainers.image.source="https://github.com/praxis-proxy/ai" \
     org.opencontainers.image.description="Praxis AI proxy server" \
@@ -147,6 +146,9 @@ COPY --chown=root:root --chmod=0444 integrations/llmd/ext-proc/NOTICE \
 
 COPY --from=builder --chown=root:root --chmod=0555 \
     /usr/local/bin/praxis-ai /usr/local/bin/praxis-ai
+
+# Alias so tooling that invokes `praxis` can run this image.
+RUN ln -s praxis-ai /usr/local/bin/praxis
 
 USER praxis:praxis
 

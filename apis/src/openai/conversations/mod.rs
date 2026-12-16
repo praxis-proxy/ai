@@ -8,7 +8,7 @@
 //! trait. Requests never reach upstream.
 
 #[cfg(feature = "openai-conversations")]
-mod config;
+pub(crate) mod config;
 #[cfg(feature = "openai-conversations")]
 pub(crate) mod contracts;
 #[cfg(feature = "openai-conversations")]
@@ -19,6 +19,8 @@ mod handlers;
 pub(crate) mod item_schema;
 #[cfg(feature = "openai-conversations")]
 pub mod openapi;
+#[cfg(feature = "openai-conversations")]
+mod rate_limit;
 pub(crate) mod routes;
 #[cfg(feature = "openai-conversations")]
 mod validate;

@@ -15,11 +15,16 @@ pub mod aws;
 pub mod azure;
 #[cfg(feature = "http-callout-filter")]
 pub mod callout;
+#[cfg(feature = "model-catalog-filter")]
+pub mod catalog;
 #[cfg(feature = "gcp-adc-filter")]
 pub mod gcp;
 pub mod guardrails;
+mod identity;
 mod identity_guard;
 pub mod inference;
+pub mod inflight;
+mod llm_metrics;
 pub mod metering;
 #[cfg(feature = "opentelemetry")]
 mod opentelemetry;
@@ -29,6 +34,8 @@ pub mod routing;
 #[cfg(feature = "store")]
 mod store_readiness;
 mod time_to_first_token;
+#[cfg(feature = "token-quota-filter")]
+mod token_quota;
 #[cfg(feature = "token-rate-limit-filter")]
 mod token_rate_limit;
 mod token_usage;
@@ -40,11 +47,19 @@ pub use aws::Sigv4SignFilter;
 pub use azure::AzureAdFilter;
 #[cfg(feature = "http-callout-filter")]
 pub use callout::HttpCalloutFilter;
+#[cfg(feature = "model-catalog-filter")]
+pub use catalog::ModelCatalogFilter;
 #[cfg(feature = "gcp-adc-filter")]
 pub use gcp::GcpAdcFilter;
-pub use guardrails::AiGuardrailsFilter;
+pub use guardrails::{AiGuardrailsFilter, seed_guardrail_callout_metrics};
 pub use identity_guard::IdentityHeaderGuardFilter;
-pub use inference::{LlmisvcModelProviderResolverFilter, ModelToHeaderFilter};
+pub use inference::{
+    LlmisvcModelProviderResolverFilter, ModelSelectionFilter, ModelToHeaderFilter, ModelToProviderFilter,
+    SemanticModelSelector,
+};
+pub use inflight::InFlightRegistry;
+#[cfg(feature = "inflight-tracker-filter")]
+pub use inflight::InFlightTrackerFilter;
 pub use metering::ExternalMeteringFilter;
 pub use prompt_enrich::PromptEnrichFilter;
 pub use register::{build_ai_registry, install_pipeline_extensions, register_ai_filters};
@@ -56,7 +71,7 @@ pub use time_to_first_token::TimeToFirstTokenFilter;
 pub use token_rate_limit::TokenRateLimitFilter;
 #[cfg(feature = "token-ceiling-filter")]
 pub use token_usage::TokenCeilingFilter;
-pub use token_usage::{StreamUsageInjectFilter, TokenCountFilter, TokenUsageHeadersFilter};
+pub use token_usage::{StreamUsageInjectFilter, TokenCountFilter, TokenUsageHeadersFilter, TokenUsageMetricsFilter};
 
 /// Build an isolated client after installing the process-wide crypto provider.
 ///
@@ -84,6 +99,23 @@ pub(crate) mod test_utils {
 
     /// Deterministic ID generator for tests (seed=0).
     static TEST_ID_GENERATOR: LazyLock<IdGenerator> = LazyLock::new(|| IdGenerator::with_seed(0));
+
+    /// Record the response hook's metrics on whichever thread polls it.
+    pub(crate) async fn record_response_metrics(
+        filter: &dyn praxis_filter::HttpFilter,
+        ctx: &mut HttpFilterContext<'_>,
+        mut body: Option<bytes::Bytes>,
+        end_of_stream: bool,
+    ) -> metrics_util::debugging::Snapshotter {
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let mut hook = filter.on_response_body(ctx, &mut body, end_of_stream);
+        // The recorder is thread-local. Restore it before each suspension.
+        let action = std::future::poll_fn(|cx| metrics::with_local_recorder(&recorder, || hook.as_mut().poll(cx)))
+            .await
+            .expect("response hook should succeed");
+        drop(action);
+        recorder.snapshotter()
+    }
 
     /// Build a minimal request for filter unit tests.
     pub(crate) fn make_request(method: Method, path: &str) -> Request {
@@ -115,9 +147,12 @@ pub(crate) mod test_utils {
             branch_iterations: std::collections::HashMap::new(),
             grpc_completion: None,
             client_addr: None,
+            client_socket_addr: None,
+            local_socket_addr: None,
             cluster: None,
             current_filter_id: None,
             downstream_tls: false,
+            endpoint_lease: None,
             hedge_policy: None,
             extensions: RequestExtensions::default(),
             executed_filter_indices: Vec::new(),
@@ -125,7 +160,8 @@ pub(crate) mod test_utils {
             extra_request_headers: Vec::new(),
             request_headers_to_remove: Vec::new(),
             request_headers_to_set: Vec::new(),
-            filter_metadata: std::collections::HashMap::new(),
+            request_header_mutations: Vec::new(),
+            filter_metadata: praxis_filter::FilterMetadata::default(),
             pre_read_mutations: Vec::new(),
             prior_pre_read_mutations: Vec::new(),
             structured_metadata: std::collections::HashMap::new(),
@@ -141,6 +177,7 @@ pub(crate) mod test_utils {
             request_body_bytes: 0,
             request_body_mode: praxis_filter::BodyMode::Stream,
             request_start: std::time::Instant::now(),
+            response_delivery_complete: None,
             response_body_bytes: 0,
             response_body_mode: praxis_filter::BodyMode::Stream,
             response_header: None,
@@ -150,8 +187,7 @@ pub(crate) mod test_utils {
             attempted_endpoints: Vec::new(),
             retry_policy: None,
             route_retry_policy: None,
-            cluster_retry_state: None,
-            cluster_retry_state_released: false,
+            cluster_admission: None,
             endpoint_reselector: None,
             pinned_endpoint_address: None,
             rewritten_path: None,

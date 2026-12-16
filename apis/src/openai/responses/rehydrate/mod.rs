@@ -6,8 +6,13 @@
 //! `"completed"`, and populating [`ResponsesState`] with the
 //! full conversation history (stored turns + current input).
 //!
-//! The request body is **not** modified; downstream filters
-//! read from `ResponsesState.messages` instead.
+//! The request body is only modified when a stored
+//! `configuration_update` carries a reasoning default the
+//! request omitted: that default is merged into the live body
+//! so later filters observe (and may edit or remove) the
+//! effective setting. Everything else stays untouched;
+//! downstream filters read from [`ResponsesState`].messages
+//! instead.
 //!
 //! ## Response-side `previous_response_id` restore
 //!
@@ -35,27 +40,38 @@ use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use praxis_filter::{
     BoundUpstreamBodyOutcome, FilterAction, FilterError, HttpFilter, HttpFilterContext,
-    body::{BodyAccess, BodyMode, MAX_JSON_BODY_BYTES},
+    body::{BodyAccess, BodyMode},
     parse_filter_config,
 };
 use serde::Deserialize;
 use serde_json::Value;
 use tracing::{debug, trace, warn};
 
-#[cfg(feature = "openai-mcp-tools")]
-use super::mcp_dispatch::{OWNER_FINGERPRINT, owner_fingerprint};
 use super::{
-    DEFAULT_STORE_NAME, append_stored_input_items, bound_body_outcome, canonical_openresponses_replay_item,
+    AgenticBudgetPolicy, DEFAULT_STORE_NAME, append_stored_input_items, bound_body_outcome,
+    canonical_openresponses_replay_item,
     error::responses_error_rejection,
     extract_conversation_id,
+    file_search_dispatch::citations::restore_citation_files,
     history::MessageHistory,
+    is_canonical_openresponses_replay_type,
     state::{LOCAL_COMPACTION_MARKER, ResponsesState, strip_local_compaction_marker},
 };
+#[cfg(feature = "openai-mcp-tools")]
+use crate::mcp_core::fingerprint::{OWNER_FINGERPRINT, owner_fingerprint};
 use crate::{
-    is_event_stream_content_type,
+    RecordAiMetadata as _, is_event_stream_content_type,
+    json_body::{MAX_JSON_BODY_BYTES, replace_json_body},
     state_owner::{StateOwner, require_state_owner},
-    store::{ResponseRecord, ResponseStoreRegistry},
+    store::{ConversationRecord, ResponseRecord, ResponseStoreRegistry, StoreError},
 };
+
+/// Return whether the current operation is a budgeted Responses create.
+fn budgeted_create(ctx: &HttpFilterContext<'_>) -> bool {
+    ctx.extensions.get::<AgenticBudgetPolicy>().is_some()
+        && ctx.request.method == http::Method::POST
+        && ctx.request.uri.path().trim_end_matches('/') == "/v1/responses"
+}
 
 // -----------------------------------------------------------------------------
 // Constants
@@ -79,8 +95,13 @@ const PREV_USAGE_TOTAL_KEY: &str = "responses.previous_usage_total_tokens";
 /// populating `ResponsesState` with the full conversation
 /// history (stored turns + current input).
 ///
-/// The request body is **not** modified; downstream filters
-/// read from `ResponsesState.messages` instead.
+/// The request body is only modified when a stored
+/// `configuration_update` carries a reasoning default the
+/// request omitted: that default is merged into the live body
+/// so later filters observe (and may edit or remove) the
+/// effective setting. Everything else stays untouched;
+/// downstream filters read from `ResponsesState.messages`
+/// instead.
 ///
 /// # YAML
 ///
@@ -120,15 +141,65 @@ impl RehydrateFilter {
     async fn rehydrate(
         &self,
         ctx: &mut HttpFilterContext<'_>,
-        body: &Option<Bytes>,
+        body: &mut Option<Bytes>,
     ) -> Result<FilterAction, FilterError> {
         let Some(bytes) = body.as_ref() else {
             return Ok(FilterAction::Release);
         };
+        // Reuse the state the managed owner already built from this body (#1618):
+        // its single parse and input materialization are authoritative, so
+        // rehydration merges stored history into it rather than re-parsing the
+        // body and rebuilding a second state. The selectors it validated remain in
+        // `request_body` (only `input` was stripped), so they are re-read there.
+        //
+        // If history was already restored (e.g. this filter sits inside an
+        // `iterative_request_router` step whose buffered request-body hook re-runs
+        // each iteration over the same carried-forward state), skip: merging the
+        // stored replay into an already-rehydrated state in place would duplicate
+        // the backend input and persisted history.
+        match ctx
+            .extensions
+            .get::<ResponsesState>()
+            .map(|state| state.history_rehydrated)
+        {
+            Some(true) => return Ok(FilterAction::Release),
+            Some(false) => return self.rehydrate_reusing_state(ctx, body).await,
+            None => {},
+        }
         match parse_body_and_extract_id(bytes) {
-            Ok((body, Some(id))) => self.rehydrate_from_response(ctx, body, id).await,
-            Ok((body, None)) => self.rehydrate_from_conversation(ctx, body).await,
+            Ok((parsed_body, Some(id))) => {
+                self.rehydrate_from_response(ctx, body, StateSource::Parsed(parsed_body), id)
+                    .await
+            },
+            Ok((parsed_body, None)) => {
+                self.rehydrate_from_conversation(ctx, body, StateSource::Parsed(parsed_body))
+                    .await
+            },
             Err(action) => Ok(action),
+        }
+    }
+
+    /// Rehydrate by reusing the existing [`ResponsesState`] instead of re-parsing
+    /// the request body (#1618). Selectors are re-read from the retained
+    /// parameters, preserving the same validation as [`parse_body_and_extract_id`].
+    async fn rehydrate_reusing_state(
+        &self,
+        ctx: &mut HttpFilterContext<'_>,
+        body: &mut Option<Bytes>,
+    ) -> Result<FilterAction, FilterError> {
+        let prev_id = {
+            let Some(state) = ctx.extensions.get::<ResponsesState>() else {
+                return Ok(reject_server_error("request pipeline state is unavailable"));
+            };
+            match state.request_body.get("previous_response_id") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(id)) => Some(id.clone()),
+                Some(_) => return Ok(reject_invalid("previous_response_id must be a string")),
+            }
+        };
+        match prev_id {
+            Some(id) => self.rehydrate_from_response(ctx, body, StateSource::Reuse, id).await,
+            None => self.rehydrate_from_conversation(ctx, body, StateSource::Reuse).await,
         }
     }
 
@@ -136,28 +207,39 @@ impl RehydrateFilter {
     async fn rehydrate_from_response(
         &self,
         ctx: &mut HttpFilterContext<'_>,
-        parsed_body: Value,
+        body: &mut Option<Bytes>,
+        source: StateSource,
         prev_id: String,
     ) -> Result<FilterAction, FilterError> {
         let owner = match require_state_owner(ctx) {
             Ok(owner) => owner.clone(),
             Err(action) => return Ok(action),
         };
-        let record = match fetch_and_validate_previous(ctx, &owner, &prev_id).await {
+        let (record, charge_bytes) = match fetch_and_validate_previous(ctx, &owner, &prev_id).await {
             Ok(r) => r,
             Err(action) => return Ok(action),
         };
+        if let Err(action) = reserve_restored_bytes(ctx, charge_bytes) {
+            return Ok(action);
+        }
         let previous_tools = collect_mcp_tool_listings(&record);
         #[cfg(feature = "openai-mcp-tools")]
         let mut previous_tools = previous_tools;
         #[cfg(feature = "openai-mcp-tools")]
         bind_previous_tools_to_owner(&mut previous_tools, &owner);
         let previous_usage = record.response_object.get("usage").filter(|u| !u.is_null()).cloned();
+        // A follow-up may cite a passage an earlier turn retrieved without
+        // searching again, so restore the gateway-recorded file names (#2036).
+        let citation_files = restore_citation_files(&record.response_object);
         let stored = stored_messages_for_response(record);
-        let state = build_state(parsed_body, stored, previous_tools, previous_usage);
+        let mut state = match resolve_rehydrated_state(ctx, body, source, stored, previous_tools, previous_usage) {
+            Ok(state) => state,
+            Err(action) => return Ok(action),
+        };
+        state.restore_citation_files(citation_files);
         install_rehydrated_state(ctx, state);
         debug!(previous_response_id = %prev_id, "previous response validated, state populated");
-        ctx.set_metadata("responses.previous_response_id", prev_id);
+        ctx.record_ai_metadata("responses.previous_response_id", prev_id);
         Ok(FilterAction::Release)
     }
 
@@ -166,9 +248,10 @@ impl RehydrateFilter {
     async fn rehydrate_from_conversation(
         &self,
         ctx: &mut HttpFilterContext<'_>,
-        parsed_body: Value,
+        body: &mut Option<Bytes>,
+        source: StateSource,
     ) -> Result<FilterAction, FilterError> {
-        let conv_id = match resolve_conversation_id(&parsed_body) {
+        let conv_id = match source.conversation_id(ctx) {
             Ok(id) => id,
             Err(action) => return Ok(action),
         };
@@ -176,11 +259,18 @@ impl RehydrateFilter {
             Ok(owner) => owner.clone(),
             Err(action) => return Ok(action),
         };
-        let stored = match fetch_conversation(ctx, &owner, &conv_id).await {
-            Ok(history) => history,
+        let (record, charge_bytes) = match fetch_conversation(ctx, &owner, &conv_id).await {
+            Ok(record) => record,
             Err(action) => return Ok(action),
         };
-        let state = build_state(parsed_body, stored, vec![], None);
+        if let Err(action) = reserve_restored_bytes(ctx, charge_bytes) {
+            return Ok(action);
+        }
+        let stored = stored_messages_for_conversation(record);
+        let state = match resolve_rehydrated_state(ctx, body, source, stored, vec![], None) {
+            Ok(state) => state,
+            Err(action) => return Ok(action),
+        };
         install_rehydrated_state(ctx, state);
         debug!(conversation_id = %conv_id, "conversation rehydrated, state populated");
         Ok(FilterAction::Release)
@@ -194,11 +284,13 @@ impl HttpFilter for RehydrateFilter {
     }
 
     fn request_body_access(&self) -> BodyAccess {
-        BodyAccess::ReadOnly
+        // ReadWrite so a stored `configuration_update` reasoning default
+        // can be published into the live request body.
+        BodyAccess::ReadWrite(praxis_filter::BodyRequirement::Optional)
     }
 
     fn bound_upstream_request_body_access(&self) -> BodyAccess {
-        BodyAccess::ReadOnly
+        BodyAccess::ReadWrite(praxis_filter::BodyRequirement::Optional)
     }
 
     /// `StreamBuffer` so the protocol layer assembles the complete
@@ -212,7 +304,7 @@ impl HttpFilter for RehydrateFilter {
     /// `ReadWrite` so the response phase can restore the caller's
     /// `previous_response_id` into the response body.
     fn response_body_access(&self) -> BodyAccess {
-        BodyAccess::ReadWrite
+        BodyAccess::ReadWrite(praxis_filter::BodyRequirement::Optional)
     }
 
     /// Streaming by default. A finite JSON response that requires the
@@ -240,11 +332,19 @@ impl HttpFilter for RehydrateFilter {
             return Ok(FilterAction::Continue);
         }
 
+        // Explicit compact owns its own bounded Store read and accounting.
+        // Rehydrating here would decode the same record without that bound.
+        if ctx.extensions.get::<AgenticBudgetPolicy>().is_some()
+            && ctx.request.uri.path().trim_end_matches('/') == "/v1/responses/compact"
+        {
+            return Ok(FilterAction::Release);
+        }
+
         if is_responses_cancel_path(ctx.request.uri.path()) {
             return Ok(FilterAction::Release);
         }
 
-        if ctx.get_metadata("openai_responses_request.format") != Some("openai_responses") {
+        if ctx.filter_metadata.get("openai_responses_request.format") != Some("openai_responses") {
             return Ok(FilterAction::Release);
         }
 
@@ -275,7 +375,7 @@ impl HttpFilter for RehydrateFilter {
         Ok(FilterAction::Continue)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,
@@ -1140,15 +1240,64 @@ fn stored_messages_for_response(mut record: ResponseRecord) -> Vec<Value> {
     }
 }
 
+/// Stored messages from a conversation record.
+fn stored_messages_for_conversation(record: ConversationRecord) -> Vec<Value> {
+    match record.messages {
+        Value::Array(arr) => arr,
+        _ => vec![],
+    }
+}
+
+/// Return the current retained-payload allowance before Store decodes a row.
+/// A backend without budgeted reads fails closed through its default method.
+fn restore_read_limit(ctx: &HttpFilterContext<'_>) -> Result<Option<usize>, FilterAction> {
+    if !budgeted_create(ctx) {
+        return Ok(None);
+    }
+    let budget = ctx
+        .extensions
+        .get::<ResponsesState>()
+        .and_then(|state| state.simple_budget)
+        .ok_or_else(|| reject_server_error("retained-payload budget state is missing"))?;
+    Ok(Some(budget.remaining_bytes().unwrap_or(0)))
+}
+
+/// Reserve Store's measured history allowance before deriving replay projections.
+fn reserve_restored_bytes(ctx: &mut HttpFilterContext<'_>, charge_bytes: Option<usize>) -> Result<(), FilterAction> {
+    if !budgeted_create(ctx) {
+        return Ok(());
+    }
+    let charge = charge_bytes.ok_or_else(reject_restored_payload_too_large)?;
+    let budget = ctx
+        .extensions
+        .get_mut::<ResponsesState>()
+        .and_then(|state| state.simple_budget.as_mut())
+        .ok_or_else(|| reject_server_error("retained-payload budget state is missing"))?;
+    if budget.reserve_additional_input(charge) {
+        Ok(())
+    } else {
+        Err(reject_restored_payload_too_large())
+    }
+}
+
+/// Return a client error when stored history cannot fit the request budget.
+fn reject_restored_payload_too_large() -> FilterAction {
+    FilterAction::Reject(responses_error_rejection(
+        413,
+        "invalid_request_error",
+        "Stored history exceeds a processing limit set by the platform administrator.",
+    ))
+}
+
 /// Fetch the previous response and validate its status in one step.
 async fn fetch_and_validate_previous(
     ctx: &HttpFilterContext<'_>,
     owner: &StateOwner,
     prev_id: &str,
-) -> Result<ResponseRecord, FilterAction> {
-    let record = fetch_previous_response(ctx, owner, prev_id).await?;
+) -> Result<(ResponseRecord, Option<usize>), FilterAction> {
+    let (record, charge_bytes) = fetch_previous_response(ctx, owner, prev_id).await?;
     validate_response_status(&record)?;
-    Ok(record)
+    Ok((record, charge_bytes))
 }
 
 /// Resolve the conversation ID from the request body, returning a
@@ -1175,11 +1324,15 @@ fn resolve_conversation_id(body: &Value) -> Result<String, FilterAction> {
 }
 
 /// Fetch a conversation record from the store.
+#[expect(
+    clippy::too_many_lines,
+    reason = "budgeted and unbudgeted reads plus error mapping stay in one function"
+)]
 async fn fetch_conversation(
     ctx: &HttpFilterContext<'_>,
     owner: &StateOwner,
     conv_id: &str,
-) -> Result<Vec<Value>, FilterAction> {
+) -> Result<(ConversationRecord, Option<usize>), FilterAction> {
     let registry = ctx.extensions.get::<ResponseStoreRegistry>().ok_or_else(|| {
         warn!("rehydrate: response store registry not available");
         reject_server_error("response store is not available")
@@ -1190,7 +1343,23 @@ async fn fetch_conversation(
         reject_server_error("response store is not available")
     })?;
 
-    let record = store.conversation_history(conv_id).await.map_err(|e| {
+    let read_limit = restore_read_limit(ctx)?;
+    // Item rows are reconstructed from one snapshot. Budgeted reads inspect
+    // each raw JSON value before building the corresponding Value tree.
+    let result = match read_limit {
+        Some(limit) => store
+            .get_conversation_budgeted(conv_id, limit)
+            .await
+            .map(|record| record.map(|record| (record.record, Some(record.charge_bytes)))),
+        None => store
+            .get_conversation_bounded(conv_id, usize::MAX)
+            .await
+            .map(|record| record.map(|record| (record, None))),
+    };
+    let record = result.map_err(|e| {
+        if matches!(&e, StoreError::PayloadTooLarge) {
+            return reject_restored_payload_too_large();
+        }
         warn!(error = %e, "rehydrate: failed to fetch conversation");
         reject_server_error("failed to fetch conversation")
     })?;
@@ -1201,8 +1370,113 @@ async fn fetch_conversation(
     })
 }
 
-/// Build [`ResponsesState`] by prepending stored messages before the current input.
-fn build_state(
+/// Where the rehydrated [`ResponsesState`] comes from.
+///
+/// A managed owner upstream already decoded the request into a `ResponsesState`;
+/// rehydration reuses it ([`StateSource::Reuse`]) rather than re-parsing. When no
+/// such state exists (a standalone rehydrate chain), the body is parsed once here
+/// ([`StateSource::Parsed`]).
+enum StateSource {
+    /// The request body parsed by this filter, used when no state exists yet.
+    Parsed(Value),
+    /// Reuse the [`ResponsesState`] a managed owner already built from this body.
+    Reuse,
+}
+
+impl StateSource {
+    /// Resolve the `conversation` selector from whichever body backs this source.
+    fn conversation_id(&self, ctx: &HttpFilterContext<'_>) -> Result<String, FilterAction> {
+        match self {
+            StateSource::Parsed(body) => resolve_conversation_id(body),
+            StateSource::Reuse => {
+                let Some(state) = ctx.extensions.get::<ResponsesState>() else {
+                    return Err(reject_server_error("request pipeline state is unavailable"));
+                };
+                resolve_conversation_id(&state.request_body)
+            },
+        }
+    }
+}
+
+/// Build the rehydrated state, reusing the managed owner's decoded state when it
+/// exists and otherwise building one from the parsed body (#1618).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "thread the live request body alongside context and stored response data"
+)]
+fn resolve_rehydrated_state(
+    ctx: &mut HttpFilterContext<'_>,
+    body: &mut Option<Bytes>,
+    source: StateSource,
+    stored: Vec<Value>,
+    previous_tools: Vec<Value>,
+    previous_usage: Option<Value>,
+) -> Result<ResponsesState, FilterAction> {
+    match source {
+        StateSource::Parsed(parsed_body) => Ok(merge_configuration_and_build_state(
+            body,
+            parsed_body,
+            stored,
+            previous_tools,
+            previous_usage,
+        )),
+        StateSource::Reuse => {
+            // Merge stored history into the managed owner's decoded state
+            // instead of re-parsing and rebuilding it (#1618).
+            let Some(mut existing) = ctx.extensions.remove::<ResponsesState>() else {
+                return Err(reject_server_error("request pipeline state is unavailable"));
+            };
+            if apply_stored_configuration(&mut existing.request_body, &stored) {
+                publish_current_request(body, &existing);
+            }
+            Ok(rehydrate_existing_state(
+                existing,
+                stored,
+                previous_tools,
+                previous_usage,
+            ))
+        },
+    }
+}
+
+/// Publish merged configuration without retaining another decoded input copy.
+fn publish_current_request(body: &mut Option<Bytes>, state: &ResponsesState) {
+    match serde_json::to_vec(&super::request_input::CurrentRequestBody::new(state)) {
+        Ok(bytes) => *body = Some(Bytes::from(bytes)),
+        Err(error) => {
+            warn!(error = %error, "rehydrate: failed to publish merged configuration to request body");
+        },
+    }
+}
+
+/// Merge stored history into the managed owner's already-decoded state (#1618).
+///
+/// Mirrors [`build_state`]'s post-decode steps: the owner already materialized the
+/// current input, so only the stored history, tools, and usage are layered on.
+pub(super) fn rehydrate_existing_state(
+    mut state: ResponsesState,
+    stored: Vec<Value>,
+    previous_tools: Vec<Value>,
+    previous_usage: Option<Value>,
+) -> ResponsesState {
+    apply_stored_configuration(&mut state.request_body, &stored);
+    let stored = MessageHistory::from(stored);
+    let replay = replay_messages_from_stored(&stored);
+    state.history_rehydrated = true;
+    state.messages.prepend_shared(replay);
+    state.sync_current_input_start();
+    state
+        .provider_compaction_ids
+        .extend(ResponsesState::provider_compaction_ids_from_messages(&stored));
+    state.prepend_persisted_messages(stored);
+    state.previous_tools = previous_tools;
+    state.previous_usage = previous_usage;
+    state
+}
+
+/// Build [`ResponsesState`] from a freshly parsed body, prepending stored messages
+/// before the current input. Used when no managed owner built state upstream.
+pub(super) fn build_state(
     parsed_body: Value,
     stored: Vec<Value>,
     previous_tools: Vec<Value>,
@@ -1210,16 +1484,72 @@ fn build_state(
 ) -> ResponsesState {
     let stored = MessageHistory::from(stored);
     let replay = replay_messages_from_stored(&stored);
-    let mut state = ResponsesState::from_request_body(parsed_body);
+    let mut state = ResponsesState::from_managed_request_body(parsed_body);
     state.history_rehydrated = true;
     state.messages.prepend_shared(replay);
+    state.sync_current_input_start();
     state
         .provider_compaction_ids
         .extend(ResponsesState::provider_compaction_ids_from_messages(&stored));
-    state.persisted_messages.prepend_shared(stored);
+    state.prepend_persisted_messages(stored);
     state.previous_tools = previous_tools;
     state.previous_usage = previous_usage;
     state
+}
+
+/// Merge the stored conversation's configuration defaults into the live
+/// request body, then build the rehydrated state from the merged body.
+///
+/// The merge is published to the live body so later filters observe the
+/// effective reasoning setting and may edit or remove it; the selected-
+/// upstream rebuild then preserves whatever the live body carries instead
+/// of re-applying the stored default over later edits.
+fn merge_configuration_and_build_state(
+    body: &mut Option<Bytes>,
+    mut parsed_body: Value,
+    stored: Vec<Value>,
+    previous_tools: Vec<Value>,
+    previous_usage: Option<Value>,
+) -> ResponsesState {
+    if apply_stored_configuration(&mut parsed_body, &stored)
+        && let Err(error) = replace_json_body(body, &parsed_body, "openai_responses_rehydrate", "reasoning")
+    {
+        warn!(error = %error, "rehydrate: failed to publish merged configuration to request body");
+    }
+    build_state(parsed_body, stored, previous_tools, previous_usage)
+}
+
+/// Configuration items are persisted, not replayed as model input. The latest
+/// update replaces earlier defaults; explicit per-request effort takes priority.
+///
+/// Returns whether a stored effort default was merged into the body.
+fn apply_stored_configuration(body: &mut Value, stored: &[Value]) -> bool {
+    let effort = stored
+        .iter()
+        .rev()
+        .find(|item| item.get("type").and_then(Value::as_str) == Some("configuration_update"))
+        .and_then(|item| item.get("reasoning"))
+        .and_then(|reasoning| reasoning.get("effort"))
+        .cloned();
+    let Some(effort) = effort else {
+        return false;
+    };
+    let Some(body) = body.as_object_mut() else {
+        return false;
+    };
+    let reasoning = body
+        .entry("reasoning")
+        .or_insert_with(|| Value::Object(serde_json::Map::default()));
+    let Some(reasoning) = reasoning.as_object_mut() else {
+        return false;
+    };
+    match reasoning.entry("effort") {
+        serde_json::map::Entry::Vacant(slot) => {
+            slot.insert(effort);
+            true
+        },
+        serde_json::map::Entry::Occupied(_) => false,
+    }
 }
 
 /// Return stored history, reconstructing from public fields for
@@ -1250,23 +1580,16 @@ fn append_stored_output_items(messages: &mut Vec<Value>, output: Value) {
 }
 
 /// Return stored items that should be replayed as backend request input.
-fn replay_messages_from_stored(stored: &MessageHistory) -> MessageHistory {
+pub(super) fn replay_messages_from_stored(stored: &MessageHistory) -> MessageHistory {
     let mut replay = MessageHistory::default();
     for item in stored.shared_items() {
         let is_locally_marked = item.get(LOCAL_COMPACTION_MARKER).and_then(Value::as_bool) == Some(true);
-        if !is_locally_marked
-            && matches!(
-                item.get("type").and_then(Value::as_str),
-                Some(
-                    "item_reference"
-                        | "reasoning"
-                        | "compaction"
-                        | "message"
-                        | "function_call"
-                        | "function_call_output"
-                )
-            )
-        {
+        // Shared fast path: a canonical replay type is sent back verbatim, so share
+        // the Arc instead of cloning. The predicate is shared with the owning
+        // `canonical_openresponses_replay_item` so the two cannot drift; it keeps
+        // client-owned `custom_tool_call*` items that a configured
+        // client-tool-compatibility adapter lowers downstream (#1764).
+        if !is_locally_marked && is_canonical_openresponses_replay_type(item) {
             replay.push_shared(std::sync::Arc::clone(item));
         } else if let Some(normalized) = canonical_openresponses_replay_item(item) {
             // Legacy normalization and marker removal change the replay value,
@@ -1301,11 +1624,15 @@ fn parse_body_and_extract_id(bytes: &[u8]) -> Result<(Value, Option<String>), Fi
 // -----------------------------------------------------------------------------
 
 /// Fetch the previous response record from the store.
+#[expect(
+    clippy::too_many_lines,
+    reason = "budgeted and unbudgeted reads plus error mapping stay in one function"
+)]
 async fn fetch_previous_response(
     ctx: &HttpFilterContext<'_>,
     owner: &StateOwner,
     prev_id: &str,
-) -> Result<ResponseRecord, FilterAction> {
+) -> Result<(ResponseRecord, Option<usize>), FilterAction> {
     let registry = ctx.extensions.get::<ResponseStoreRegistry>().ok_or_else(|| {
         warn!("rehydrate: response store registry not available");
         reject_server_error("response store is not available")
@@ -1316,7 +1643,21 @@ async fn fetch_previous_response(
         reject_server_error("response store is not available")
     })?;
 
-    let record = store.get_response(prev_id).await.map_err(|e| {
+    let read_limit = restore_read_limit(ctx)?;
+    let result = match read_limit {
+        Some(limit) => store
+            .get_response_budgeted(prev_id, limit)
+            .await
+            .map(|record| record.map(|record| (record.record, Some(record.charge_bytes)))),
+        None => store
+            .get_response(prev_id)
+            .await
+            .map(|record| record.map(|record| (record, None))),
+    };
+    let record = result.map_err(|e| {
+        if matches!(&e, StoreError::PayloadTooLarge) {
+            return reject_restored_payload_too_large();
+        }
         warn!(error = %e, "rehydrate: failed to fetch previous response");
         reject_server_error("failed to fetch previous response")
     })?;
@@ -1428,7 +1769,7 @@ fn mcp_tool_names(tools: &[Value]) -> Vec<String> {
 /// markers not derivable from the body alone must be carried across the
 /// replacement. Currently that is the store filter's
 /// [`ResponsesState::store_persist_armed`] flag, which `openai_responses_store`
-/// sets before rehydrate runs. Dropping it here would make `mcp_dispatch`
+/// sets before rehydrate runs. Dropping it here would make `mcp_connector`
 /// falsely reject a continuation-turn `mcp_approval_request` as unresumable,
 /// even though the store is configured and will persist the response.
 ///
@@ -1436,12 +1777,11 @@ fn mcp_tool_names(tools: &[Value]) -> Vec<String> {
 /// metadata (assigned upstream), since the reconstructed state cannot derive it
 /// from the request body.
 fn install_rehydrated_state(ctx: &mut HttpFilterContext<'_>, mut state: ResponsesState) {
-    let store_persist_armed = ctx
-        .extensions
-        .get::<ResponsesState>()
-        .is_some_and(|prev| prev.store_persist_armed);
-    state.store_persist_armed = store_persist_armed;
-    state.response_id = ctx.get_metadata("responses.response_id").map(ToOwned::to_owned);
+    if let Some(previous) = ctx.extensions.get::<ResponsesState>() {
+        state.store_persist_armed = previous.store_persist_armed;
+        state.simple_budget = previous.simple_budget;
+    }
+    state.response_id = ctx.filter_metadata.get("responses.response_id").map(ToOwned::to_owned);
     write_previous_usage_metadata(ctx, state.previous_usage.as_ref());
     ctx.extensions.insert(state);
 }
@@ -1457,15 +1797,15 @@ fn write_previous_usage_metadata(ctx: &mut HttpFilterContext<'_>, usage: Option<
     };
 
     if let Some(input) = usage.get("input_tokens").and_then(Value::as_u64) {
-        ctx.set_metadata(PREV_USAGE_INPUT_KEY, input.to_string());
+        ctx.record_ai_metadata(PREV_USAGE_INPUT_KEY, input.to_string());
     }
 
     if let Some(output) = usage.get("output_tokens").and_then(Value::as_u64) {
-        ctx.set_metadata(PREV_USAGE_OUTPUT_KEY, output.to_string());
+        ctx.record_ai_metadata(PREV_USAGE_OUTPUT_KEY, output.to_string());
     }
 
     if let Some(total) = usage.get("total_tokens").and_then(Value::as_u64) {
-        ctx.set_metadata(PREV_USAGE_TOTAL_KEY, total.to_string());
+        ctx.record_ai_metadata(PREV_USAGE_TOTAL_KEY, total.to_string());
     }
 
     trace!("extracted previous response usage");

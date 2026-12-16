@@ -33,10 +33,10 @@
 //!   reserve/reconcile split this filter needs.
 //!
 //! Both sit behind the same pluggable [`backend`] trait, so either
-//! algorithm runs in-process (default) or against a shared Valkey
-//! backend (`backend: {kind: valkey}`) for state shared across gateway
+//! algorithm runs in-process (`backend: {kind: memory}`) or against a shared Redis/Valkey
+//! backend (`backend: {kind: redis}` or `{kind: valkey}`) for state shared across gateway
 //! instances/replicas -- see `praxis-proxy/grid#83` for the fuller
-//! Valkey-backend spec this milestone is a narrower slice of.
+//! shared-backend spec this milestone is a narrower slice of.
 //!
 //! Per-rule algorithm choice, rather than one fixed algorithm for the
 //! whole filter, mirrors the `GuardrailsFilter`'s own `rules: Vec<RuleConfig>`
@@ -98,7 +98,12 @@
     clippy::too_many_lines,
     reason = "tests"
 )]
-mod tests;
+pub(crate) mod tests;
+
+#[cfg(test)]
+#[expect(clippy::allow_attributes, reason = "blanket test suppressions")]
+#[allow(clippy::unwrap_used, clippy::panic, clippy::too_many_lines, reason = "tests")]
+mod hierarchy_tests;
 
 mod backend;
 mod config;
@@ -118,6 +123,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use http::header::HeaderName;
 use metrics::{counter, gauge};
+use praxis_ai_apis::RecordAiMetadata as _;
 use praxis_filter::{
     AuthenticatedIdentity, BodyAccess, BodyMode, FilterAction, FilterError, HttpFilter, HttpFilterContext, Rejection,
     TrustedHeaderMutation, parse_filter_config,
@@ -129,9 +135,10 @@ use self::{
         InMemoryTokenRateLimitBackend, ReconcileRequest, ReserveRequest, TokenRateLimitStateBackend,
     },
     config::{
-        ActionType, BackendConfig, BackendKind, DEFAULT_RESERVATION_TIMEOUT, EnforcementMode, EstimationConfig,
-        EstimationStrategy, HierarchyIdentitySource, HierarchyLevel, HierarchyLevelConfig, HierarchySubjectSource,
-        MatchConfig, OverQuotaConfig, RuleAlgorithm, RuleConfig, TierConfig, TokenRateLimitConfig,
+        ActionType, BackendConfig, BackendKind, BackendOnFailure, DEFAULT_RESERVATION_TIMEOUT, EnforcementMode,
+        EstimationConfig, EstimationStrategy, HierarchyIdentitySource, HierarchyLevel, HierarchyLevelConfig,
+        HierarchySubjectSource, MatchConfig, OverQuotaConfig, RuleAlgorithm, RuleConfig, TierConfig,
+        TokenRateLimitConfig,
     },
     keys::{CompiledKeySpec, KeyDecision, KeyInputs, compile_key_spec},
     ledger::{Budget, DenialReason, Ledger, LedgerConfig},
@@ -140,26 +147,14 @@ use self::{
         ValkeyConnection, ValkeySlidingWindowBackend, ValkeySlidingWindowConfig, ValkeyTokenBucketBackend,
         ValkeyTokenBucketConfig,
     },
-    weights::{TokenWeights, UsageCounts, parse_u64_meta, weighted_cost},
+    weights::{TokenWeights, UsageCounts, weighted_cost},
 };
+#[cfg(feature = "token-quota-filter")]
+use crate::token_quota::TokenQuotaResultStatus;
 
 // -----------------------------------------------------------------------------
 // Constants
 // -----------------------------------------------------------------------------
-
-/// Metadata key stashing this request's reservation ID, read back during
-/// response-phase reconciliation.
-const META_RESERVATION_ID: &str = "token_rate_limit.reservation_id";
-
-/// Metadata key stashing the resolved bucket key, read back in
-/// reconciliation so it operates on the same budget `on_request` reserved
-/// from.
-const META_BUCKET_KEY: &str = "token_rate_limit.bucket_key";
-
-/// Metadata key stashing the index of the [`CompiledRule`] that admitted
-/// this request, so reconciliation settles against the same rule's
-/// backend/estimate even when other rules exist.
-const META_RULE_INDEX: &str = "token_rate_limit.rule_index";
 
 /// Metadata key exposing this request's computed estimate for the rest of
 /// the exchange. Settlement does not read it: every backend settles
@@ -204,26 +199,6 @@ const DEFAULT_USED_QUOTA_HEADER: &str = "X-Token-Quota-Used";
 /// here instead of wrapping or reporting backend-dependent precision loss.
 const MAX_REPORTED_REMAINING: u64 = 9_007_199_254_740_991;
 
-/// Metadata: org-level hierarchy reservation ID.
-const META_HIERARCHY_ORG_RESERVATION_ID: &str = "trl.hierarchy.org.reservation_id";
-/// Metadata: org-level hierarchy bucket key.
-const META_HIERARCHY_ORG_BUCKET_KEY: &str = "trl.hierarchy.org.bucket_key";
-/// Metadata: team-level hierarchy reservation ID.
-const META_HIERARCHY_TEAM_RESERVATION_ID: &str = "trl.hierarchy.team.reservation_id";
-/// Metadata: team-level hierarchy bucket key.
-const META_HIERARCHY_TEAM_BUCKET_KEY: &str = "trl.hierarchy.team.bucket_key";
-/// Metadata: user-level hierarchy reservation ID.
-const META_HIERARCHY_USER_RESERVATION_ID: &str = "trl.hierarchy.user.reservation_id";
-/// Metadata: user-level hierarchy bucket key.
-const META_HIERARCHY_USER_BUCKET_KEY: &str = "trl.hierarchy.user.bucket_key";
-
-/// Ordered metadata key pairs for hierarchy levels (org, team, user).
-const HIERARCHY_META_KEYS: [(&str, &str); 3] = [
-    (META_HIERARCHY_ORG_RESERVATION_ID, META_HIERARCHY_ORG_BUCKET_KEY),
-    (META_HIERARCHY_TEAM_RESERVATION_ID, META_HIERARCHY_TEAM_BUCKET_KEY),
-    (META_HIERARCHY_USER_RESERVATION_ID, META_HIERARCHY_USER_BUCKET_KEY),
-];
-
 /// Maximum request body bytes buffered for body-dependent estimation
 /// strategies. 2 MiB -- generous enough for the largest realistic
 /// inference request body, small enough not to materially affect
@@ -246,47 +221,46 @@ const HEADER_RATELIMIT_RESET: &str = "X-RateLimit-Reset-Tokens";
 
 /// Resolved, ready-to-use form of the filter-level `backend:` config:
 /// either every rule uses in-process state, or every rule shares one
-/// already-open Valkey connection (see [`ValkeyConnection`]'s doc comment
-/// for why this is built once and `Clone`d, not once per rule).
+/// lazily connected Redis/Valkey transport (see [`ValkeyConnection`]'s doc
+/// comment for why this is built once and `Clone`d, not once per rule).
 enum BackendResource {
-    /// Every rule gets its own in-process ledger (the default).
+    /// Every rule gets its own explicitly selected in-process ledger.
     Memory,
-    /// Every rule shares this one Valkey connection, differentiated by
+    /// Every rule shares this one Redis/Valkey connection, differentiated by
     /// `namespace`/rule-name key hashing. Boxed: `ValkeyConnection` embeds
     /// a `redis::Client`/`ConnectionInfo`, large enough that an unboxed
     /// field here would size the whole enum (including the zero-data
     /// `Memory` variant) up to match it.
-    Valkey {
-        /// Filter-shared connection, `Clone`d into each Valkey-backed
-        /// rule's own backend.
-        valkey: Box<ValkeyConnection>,
+    Shared {
+        /// Filter-shared Redis/Valkey connection, `Clone`d into each
+        /// network-backed rule's own backend.
+        connection: Box<ValkeyConnection>,
         /// Key namespace prefix, see [`BackendConfig::namespace`].
         namespace: String,
     },
 }
 
-/// Resolve the filter's `backend:` block into a [`BackendResource`],
-/// opening the Valkey connection once up front if configured.
+/// Resolve the filter's `backend:` block into a [`BackendResource`], creating
+/// one shared transport whose network connection/discovery remains lazy.
 ///
 /// # Errors
 ///
-/// Returns [`FilterError`] if `backend.kind: valkey` is set without a
-/// `url`, or the URL fails to parse/expand.
+/// Returns [`FilterError`] if a network backend has neither `url` nor
+/// `sentinel`, or a topology value fails to parse/expand.
 fn build_backend_resource(backend: &BackendConfig) -> Result<BackendResource, FilterError> {
     match backend.kind {
         BackendKind::Memory => Ok(BackendResource::Memory),
-        BackendKind::Valkey => {
-            let url = backend
-                .url
-                .as_deref()
-                .ok_or("token_rate_limit: backend.url is required for backend.kind: valkey")?;
-            let url = expand_backend_url(url)?;
+        BackendKind::Redis | BackendKind::Valkey => {
+            let backend_name = match backend.kind {
+                BackendKind::Redis | BackendKind::Valkey => "shared_kv",
+                BackendKind::Memory => unreachable!("network backend name requested for memory"),
+            };
             let namespace = backend
                 .namespace
                 .clone()
                 .unwrap_or_else(|| "praxis:token_rate_limit".to_owned());
-            let valkey = Box::new(ValkeyConnection::new(url)?);
-            Ok(BackendResource::Valkey { valkey, namespace })
+            let connection = Box::new(ValkeyConnection::from_backend_config(backend, backend_name)?);
+            Ok(BackendResource::Shared { connection, namespace })
         },
     }
 }
@@ -322,12 +296,12 @@ fn build_sliding_window_backend(
             .map_err(|error| format!("token_rate_limit: rule '{rule_name}': {error}"))?;
             Ok(Arc::new(InMemoryTokenRateLimitBackend::new(ledger)))
         },
-        BackendResource::Valkey { valkey, namespace } => build_sw_valkey_backend(
+        BackendResource::Shared { connection, namespace } => build_sw_valkey_backend(
             rule_name,
             budgets,
             reservation_timeout_ms,
             max_keys,
-            valkey,
+            connection,
             namespace.as_str(),
             accounting,
         ),
@@ -409,9 +383,9 @@ fn build_token_bucket_backend(
             .map_err(|error| format!("token_rate_limit: rule '{rule_name}': {error}"))?;
             Ok(Arc::new(InMemoryTokenBucketBackend::new(ledger)))
         },
-        BackendResource::Valkey { valkey, namespace } => {
+        BackendResource::Shared { connection, namespace } => {
             Ok(Arc::new(ValkeyTokenBucketBackend::new(ValkeyTokenBucketConfig {
-                valkey: (**valkey).clone(),
+                valkey: (**connection).clone(),
                 namespace: namespace.clone(),
                 rule: rule_name.to_owned(),
                 capacity,
@@ -734,18 +708,27 @@ fn hierarchy_metric_rule(level_name: &str) -> &'static str {
 ///
 /// Returns `Ok(stashed)` on success — a list of `(reservation_id, key)`
 /// per level — or `Err(action)` with the 429 rejection.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "hierarchy admission carries policy, keys, estimate, and request context"
+)]
 async fn admit_hierarchy(
     hierarchy: &[CompiledHierarchyLevel],
     keys: &[String],
     estimate: u64,
     now_ms: u64,
     ctx: &mut HttpFilterContext<'_>,
-) -> Result<Vec<(u64, String)>, FilterAction> {
+    on_failure: BackendOnFailure,
+) -> Result<Option<Vec<(u64, String)>>, FilterAction> {
     let mut stashed: Vec<(u64, String)> = Vec::with_capacity(hierarchy.len());
 
     for (level, key) in hierarchy.iter().zip(keys.iter()) {
-        match reserve_hierarchy_level(ctx, level, key, estimate, now_ms).await {
-            Ok(reserved) => stashed.push(reserved),
+        match reserve_hierarchy_level(ctx, level, key, estimate, now_ms, on_failure).await {
+            Ok(Some(reserved)) => stashed.push(reserved),
+            Ok(None) => {
+                rollback_hierarchy_sync(hierarchy, &stashed, now_ms);
+                return Ok(None);
+            },
             Err(action) => {
                 rollback_hierarchy_sync(hierarchy, &stashed, now_ms);
                 return Err(action);
@@ -753,17 +736,23 @@ async fn admit_hierarchy(
         }
     }
 
-    Ok(stashed)
+    Ok(Some(stashed))
 }
 
 /// Reserve one hierarchy level. The caller refunds earlier levels on `Err`.
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "one hierarchy level owns reserve result classification and fail-open telemetry"
+)]
 async fn reserve_hierarchy_level(
     ctx: &mut HttpFilterContext<'_>,
     level: &CompiledHierarchyLevel,
     key: &str,
     estimate: u64,
     now_ms: u64,
-) -> Result<(u64, String), FilterAction> {
+    on_failure: BackendOnFailure,
+) -> Result<Option<(u64, String)>, FilterAction> {
     let outcome = level
         .backend
         .reserve(ReserveRequest {
@@ -775,12 +764,27 @@ async fn reserve_hierarchy_level(
     match outcome {
         Ok(BackendReserve::Admitted { reservation_id, .. }) => {
             record_state_metrics(level.metric_rule, level.backend.as_ref());
-            Ok((reservation_id, key.to_owned()))
+            Ok(Some((reservation_id, key.to_owned())))
         },
         Ok(BackendReserve::Denied {
             retry_after_ms, reason, ..
         }) => Err(hierarchy_denied_action(ctx, level, estimate, retry_after_ms, reason)),
-        Err(error) => Err(hierarchy_backend_error(ctx, level, estimate, &error)),
+        Err(error) => {
+            if let BackendOnFailure::Open = on_failure
+                && let Some(outcome) = fail_open_outcome(&error)
+            {
+                record_hierarchy_fail_open(level, estimate, outcome, &error);
+                record_named_admission_span(
+                    ctx,
+                    level.metric_rule,
+                    level.backend.algorithm_name(),
+                    estimate,
+                    outcome,
+                );
+                return Ok(None);
+            }
+            Err(hierarchy_backend_error(ctx, level, estimate, &error))
+        },
     }
 }
 
@@ -880,17 +884,11 @@ fn rollback_hierarchy_sync(hierarchy: &[CompiledHierarchyLevel], stashed: &[(u64
 /// Reconcile all admitted hierarchy levels with the same actual usage.
 fn reconcile_hierarchy(
     hierarchy: &[CompiledHierarchyLevel],
-    ctx: &HttpFilterContext<'_>,
+    held: Vec<(u64, String)>,
     actual: Option<u64>,
     now_ms: u64,
 ) {
-    for (level, &(meta_rid, meta_key)) in hierarchy.iter().zip(HIERARCHY_META_KEYS.iter()) {
-        let Some(reservation_id) = parse_u64_meta(ctx, meta_rid) else {
-            continue;
-        };
-        let Some(key) = ctx.get_metadata(meta_key).map(str::to_owned) else {
-            continue;
-        };
+    for (level, (reservation_id, key)) in hierarchy.iter().zip(held) {
         let request = ReconcileRequest {
             key,
             reservation_id,
@@ -903,15 +901,6 @@ fn reconcile_hierarchy(
             record_backend_error_metric(level.metric_rule, level.backend.backend_name(), &e);
             tracing::error!(%e, level = level.name, "token_rate_limit: hierarchy reconciliation enqueue failed");
         }
-    }
-}
-
-/// Stash hierarchy reservation metadata into the filter context for
-/// later reconciliation.
-fn stash_hierarchy_metadata(ctx: &mut HttpFilterContext<'_>, stashed: &[(u64, String)]) {
-    for ((reservation_id, key), &(meta_rid, meta_key)) in stashed.iter().zip(HIERARCHY_META_KEYS.iter()) {
-        ctx.set_metadata(meta_rid, reservation_id.to_string());
-        ctx.set_metadata(meta_key, key.clone());
     }
 }
 
@@ -1042,6 +1031,15 @@ struct AccountingPolicy {
     weights: TokenWeights,
     /// Stable digest of the filter-wide budget-key policy.
     key_fingerprint: String,
+}
+
+/// Source of the final response-phase reconciliation charge.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReconciliationSource {
+    /// Preserve the legacy filter/rule token-weight calculation.
+    LegacyWeights,
+    /// Consume the shared PPE token-quota result.
+    SharedQuota,
 }
 
 /// Extract `max_tokens` (preferred) or `max_completion_tokens` from a
@@ -2052,16 +2050,18 @@ fn compile_rule(
 /// #   header: x-tenant-id
 /// #   missing: fallback
 /// max_keys: 100000                   # optional: per-rule cap on distinct budget keys
-/// backend:                           # optional: defaults to in-process state, shared by every rule
-///   kind: valkey                      # memory (default) | valkey
-///   url: "${TOKEN_RATE_LIMIT_VALKEY_URL}"
-///   namespace: praxis:token_rate_limit
+/// backend:                           # required; one explicit backend shared by every rule
+///   kind: valkey                      # memory | redis | valkey
+///   url: "${TOKEN_RATE_LIMIT_VALKEY_URL}" # redis/valkey only
+///   namespace: praxis:token_rate_limit    # redis/valkey only
 /// default_weights:                   # optional: omitted types default to 1.0
 ///   input: 1.0
 ///   output: 1.0
 ///   cached_input: 0.1                # prompt-cache hits (token.cache_read)
 ///   cache_write: 1.25                # prompt-cache writes (token.cache_write)
 ///   reasoning: 0.9                   # thinking tokens (token.reasoning)
+/// # use_token_quota: true            # alternatively consume PPE quota output;
+///                                    # mutually exclusive with all weights
 /// rules:
 ///   - name: team-alpha                 # human-readable, unique per filter instance
 ///     match:                           # optional: omit for a catch-all rule
@@ -2112,6 +2112,12 @@ pub struct TokenRateLimitFilter {
 
     /// Optional compiled hierarchy levels (org, team, user).
     hierarchy: Option<Vec<CompiledHierarchyLevel>>,
+
+    /// Authoritative source for the response-phase reconciliation charge.
+    reconciliation_source: ReconciliationSource,
+
+    /// Expected shared-backend failure behavior for admission.
+    on_failure: BackendOnFailure,
 }
 
 impl TokenRateLimitFilter {
@@ -2137,6 +2143,16 @@ impl TokenRateLimitFilter {
                 return Err(format!("token_rate_limit: duplicate rule name '{}'", rule.name).into());
             }
         }
+        if cfg.use_token_quota
+            && (!cfg.default_weights.is_empty() || cfg.rules.iter().any(|rule| !rule.weights.is_empty()))
+        {
+            return Err(
+                "token_rate_limit: use_token_quota cannot be combined with default_weights or per-rule weights".into(),
+            );
+        }
+        if cfg.use_token_quota && !cfg!(feature = "token-quota-filter") {
+            return Err("token_rate_limit: use_token_quota requires the token-quota-filter feature".into());
+        }
 
         let backend = build_backend_resource(&cfg.backend)?;
         let filter_defaults = TokenWeights::UNITY.overlay(&cfg.default_weights, "default_weights")?;
@@ -2149,7 +2165,10 @@ impl TokenRateLimitFilter {
             validate_rule_estimates_fit_hierarchy(&cfg.rules, levels)?;
         }
         let key_spec = compile_key_spec(cfg.key)?;
-        let key_fingerprint = key_spec.config_fingerprint();
+        let mut key_fingerprint = key_spec.config_fingerprint();
+        if cfg.use_token_quota {
+            key_fingerprint.push_str(":quota");
+        }
         let rules = cfg
             .rules
             .into_iter()
@@ -2169,8 +2188,14 @@ impl TokenRateLimitFilter {
             needs_body,
             key_spec,
             epoch: Instant::now(),
-            valkey_clock: matches!(backend, BackendResource::Valkey { .. }),
+            valkey_clock: matches!(backend, BackendResource::Shared { .. }),
             hierarchy,
+            reconciliation_source: if cfg.use_token_quota {
+                ReconciliationSource::SharedQuota
+            } else {
+                ReconciliationSource::LegacyWeights
+            },
+            on_failure: cfg.backend.on_failure,
         }))
     }
 
@@ -2195,6 +2220,19 @@ impl TokenRateLimitFilter {
     /// by `headers`, alongside its index for reconciliation.
     fn matching_rule(&self, headers: &http::HeaderMap) -> Option<(usize, &CompiledRule)> {
         self.rules.iter().enumerate().find(|(_, rule)| rule.matches(headers))
+    }
+
+    /// Resolve the final per-request quota charge from the configured source.
+    fn actual_cost(&self, ctx: &HttpFilterContext<'_>, rule: &CompiledRule) -> Option<u64> {
+        if self.reconciliation_source == ReconciliationSource::SharedQuota {
+            #[cfg(feature = "token-quota-filter")]
+            {
+                return crate::token_quota::decision(ctx).and_then(shared_quota_cost);
+            }
+            #[cfg(not(feature = "token-quota-filter"))]
+            return None;
+        }
+        weighted_cost(UsageCounts::from_context(ctx), rule.weights)
     }
 
     /// Resolve an opaque backend bucket key from request state.
@@ -2254,16 +2292,18 @@ impl TokenRateLimitFilter {
 
     /// Reserve org, then team, then user when hierarchy is configured.
     ///
-    /// `Ok(())` means those reservations are stashed, or hierarchy is absent.
+    /// `Ok(true)` means those reservations are stashed or hierarchy is
+    /// absent. `Ok(false)` means explicit fail-open bypass after any earlier
+    /// hierarchy holds were released.
     /// `Err` is the rejection to return immediately.
     async fn reserve_hierarchy(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         estimate: u64,
         now_ms: u64,
-    ) -> Result<(), FilterAction> {
+    ) -> Result<bool, FilterAction> {
         let Some(hierarchy) = &self.hierarchy else {
-            return Ok(());
+            return Ok(true);
         };
         let keys = match resolve_hierarchy_keys(hierarchy, ctx) {
             Ok(keys) => keys,
@@ -2275,11 +2315,14 @@ impl TokenRateLimitFilter {
             tracing::info!("token_rate_limit: hierarchy estimate is zero, returning 400");
             return Err(FilterAction::Reject(Rejection::status(400)));
         }
-        match admit_hierarchy(hierarchy, &keys, estimate, now_ms, ctx).await {
-            Ok(stashed) => {
-                stash_hierarchy_metadata(ctx, &stashed);
-                Ok(())
+        match admit_hierarchy(hierarchy, &keys, estimate, now_ms, ctx, self.on_failure).await {
+            Ok(Some(held)) => {
+                if let Some(holds) = ExchangeHolds::of(ctx) {
+                    holds.hierarchy = held;
+                }
+                Ok(true)
             },
+            Ok(None) => Ok(false),
             Err(action) => Err(action),
         }
     }
@@ -2289,9 +2332,11 @@ impl TokenRateLimitFilter {
         let Some(hierarchy) = &self.hierarchy else {
             return;
         };
-        let stashed = Self::collect_hierarchy_stash(ctx);
-        rollback_hierarchy_sync(hierarchy, &stashed, now_ms);
-        Self::clear_hierarchy_metadata(ctx);
+        let held = ctx
+            .get_filter_state_mut::<ExchangeHolds>()
+            .map(|holds| std::mem::take(&mut holds.hierarchy))
+            .unwrap_or_default();
+        rollback_hierarchy_sync(hierarchy, &held, now_ms);
     }
 
     /// Drop hierarchy holds on a rule denial. A soft forward keeps them and
@@ -2314,11 +2359,18 @@ impl TokenRateLimitFilter {
         if self.hierarchy.is_none() {
             return;
         }
+        if ctx
+            .get_filter_state::<ExchangeHolds>()
+            .is_some_and(|holds| holds.fail_open.is_some())
+        {
+            self.release_hierarchy(ctx, now_ms);
+            return;
+        }
         match action {
             FilterAction::Reject(_) => self.release_hierarchy(ctx, now_ms),
             FilterAction::Continue => {
-                if ctx.get_metadata(META_RULE_INDEX).is_none() {
-                    ctx.set_metadata(META_RULE_INDEX, rule_index.to_string());
+                if let Some(holds) = ExchangeHolds::of(ctx) {
+                    holds.rule_index.get_or_insert(rule_index);
                 }
                 if let Some(hierarchy) = &self.hierarchy {
                     for level in hierarchy {
@@ -2369,6 +2421,7 @@ impl TokenRateLimitFilter {
                 request_estimate: estimate,
             },
             outcome,
+            self.on_failure,
         )
     }
 
@@ -2388,33 +2441,16 @@ impl TokenRateLimitFilter {
         now_ms: u64,
         body_probe: Option<&BodyProbe>,
     ) -> FilterAction {
-        if let Err(action) = self.reserve_hierarchy(ctx, estimate, now_ms).await {
-            return action;
+        match self.reserve_hierarchy(ctx, estimate, now_ms).await {
+            Err(action) => return action,
+            Ok(false) => return FilterAction::Continue,
+            Ok(true) => {},
         }
         let action = self
             .reserve_matched_rule(ctx, rule_index, rule, estimate, now_ms, body_probe)
             .await;
         self.finish_hierarchy_after_rule(ctx, rule_index, estimate, now_ms, &action);
         action
-    }
-
-    /// Collect stashed hierarchy reservation metadata from the context.
-    fn collect_hierarchy_stash(ctx: &HttpFilterContext<'_>) -> Vec<(u64, String)> {
-        let mut stashed = Vec::new();
-        for &(meta_rid, meta_key) in &HIERARCHY_META_KEYS {
-            if let (Some(rid), Some(key)) = (parse_u64_meta(ctx, meta_rid), ctx.get_metadata(meta_key)) {
-                stashed.push((rid, key.to_owned()));
-            }
-        }
-        stashed
-    }
-
-    /// Clear hierarchy metadata from the filter context.
-    fn clear_hierarchy_metadata(ctx: &mut HttpFilterContext<'_>) {
-        for &(meta_rid, meta_key) in &HIERARCHY_META_KEYS {
-            ctx.filter_metadata.remove(meta_rid);
-            ctx.filter_metadata.remove(meta_key);
-        }
     }
 
     /// Reclaim idle/orphaned in-process state for one rule and publish
@@ -2444,7 +2480,7 @@ impl TokenRateLimitFilter {
         }
     }
 
-    /// Record metrics/metadata for an admitted reservation.
+    /// Record metrics and holds for an admitted reservation.
     fn record_admission(
         ctx: &mut HttpFilterContext<'_>,
         rule_index: usize,
@@ -2457,9 +2493,10 @@ impl TokenRateLimitFilter {
         record_accounting_admission(rule, "admitted", admitted.estimate, "reserved");
         // Spoofable inject / over_quota names are stripped once at match time
         // in `on_request` / `on_request_body` before estimation can return early.
-        ctx.set_metadata(META_RESERVATION_ID, admitted.reservation_id.to_string());
-        ctx.set_metadata(META_BUCKET_KEY, admitted.key);
-        ctx.set_metadata(META_RULE_INDEX, rule_index.to_string());
+        if let Some(holds) = ExchangeHolds::of(ctx) {
+            holds.reservation = Some((admitted.reservation_id, admitted.key));
+            holds.rule_index = Some(rule_index);
+        }
     }
 
     /// Build the 429 rejection for a denied reservation, including the
@@ -2483,12 +2520,17 @@ impl TokenRateLimitFilter {
     /// record admission metadata/metrics, evaluate graduated tiers and
     /// inject headers (S1), hard-reject / soft-annotate
     /// on denial, or fail closed (503) on a backend error.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "admission outcome needs rule, pending request, backend result, and policy"
+    )]
     fn handle_reserve_outcome(
         ctx: &mut HttpFilterContext<'_>,
         rule_index: usize,
         rule: &CompiledRule,
         pending: PendingReservation,
         outcome: Result<BackendReserve, BackendError>,
+        on_failure: BackendOnFailure,
     ) -> FilterAction {
         match outcome {
             Ok(BackendReserve::Admitted {
@@ -2511,7 +2553,7 @@ impl TokenRateLimitFilter {
                     remaining,
                 },
             ),
-            Err(error) => Self::handle_reserve_backend_error(ctx, rule, pending.request_estimate, &error),
+            Err(error) => Self::handle_reserve_backend_error(ctx, rule, pending.request_estimate, &error, on_failure),
         }
     }
 
@@ -2540,7 +2582,7 @@ impl TokenRateLimitFilter {
                 estimate,
             },
         );
-        ctx.set_metadata(META_ESTIMATE, request_estimate.to_string());
+        ctx.record_ai_metadata(META_ESTIMATE, request_estimate.to_string());
         Self::evaluate_tiers(ctx, rule, usage_after);
         record_admission_span(ctx, rule, request_estimate, "admitted");
         FilterAction::Continue
@@ -2552,11 +2594,32 @@ impl TokenRateLimitFilter {
         rule: &CompiledRule,
         estimate: u64,
         error: &BackendError,
+        on_failure: BackendOnFailure,
     ) -> FilterAction {
-        record_backend_error_metric(&rule.name, rule.backend.backend_name(), error);
         record_accounting_failure(rule, "reserve", error);
+        if let BackendOnFailure::Open = on_failure
+            && let Some(outcome) = fail_open_outcome(error)
+        {
+            record_fail_open_metric(rule, outcome);
+            record_fail_open_accounting(rule, estimate, outcome, error);
+            record_admission_span(ctx, rule, estimate, outcome);
+            if let Some(holds) = ExchangeHolds::of(ctx) {
+                holds.fail_open = Some(outcome);
+            }
+            tracing::warn!(
+                rule = rule.name,
+                outcome,
+                "token_rate_limit: admission backend failure, forwarding without confirmed reservation"
+            );
+            return FilterAction::Continue;
+        }
+        record_backend_error_metric(&rule.name, rule.backend.backend_name(), error);
         record_admission_span(ctx, rule, estimate, "error");
-        tracing::error!(%error, rule = rule.name, "token_rate_limit: admission backend failed, failing closed");
+        tracing::error!(
+            error = backend_error_kind(error),
+            rule = rule.name,
+            "token_rate_limit: admission backend failed, failing closed"
+        );
         FilterAction::Reject(Rejection::status(503))
     }
 
@@ -2727,17 +2790,17 @@ impl TokenRateLimitFilter {
         }
     }
 
-    /// Look up the reservation/key/rule metadata `on_request` stashed for
-    /// this exchange, if all three are present and the rule index still
-    /// resolves -- the shared precondition for [`Self::reconcile`].
-    fn reconciliation_context(&self, ctx: &HttpFilterContext<'_>) -> Option<(ReconcileRequest, &CompiledRule)> {
-        let reservation_id = parse_u64_meta(ctx, META_RESERVATION_ID)?;
-        let key = ctx.get_metadata(META_BUCKET_KEY).map(str::to_owned)?;
-        let rule = ctx
-            .get_metadata(META_RULE_INDEX)
-            .and_then(|v| v.parse::<usize>().ok())
-            .and_then(|index| self.rules.get(index))?;
-        let actual = weighted_cost(UsageCounts::from_context(ctx), rule.weights);
+    /// Build the settlement for the rule reservation `on_request` held for
+    /// this exchange, if there is one and its rule index still resolves --
+    /// the shared precondition for [`Self::reconcile`].
+    fn reconciliation_context(
+        &self,
+        ctx: &HttpFilterContext<'_>,
+        holds: ExchangeHolds,
+    ) -> Option<(ReconcileRequest, &CompiledRule)> {
+        let (reservation_id, key) = holds.reservation?;
+        let rule = holds.rule_index.and_then(|index| self.rules.get(index))?;
+        let actual = self.actual_cost(ctx, rule);
         if actual.is_none() {
             tracing::trace!("token_rate_limit: no usable token usage metadata at end of stream, charging at estimate");
         }
@@ -2750,11 +2813,37 @@ impl TokenRateLimitFilter {
         Some((request, rule))
     }
 
+    /// Record a missing shared-quota decision once for any response that has
+    /// a rule or hierarchy reservation to reconcile. Soft rule denials can
+    /// retain hierarchy reservations without retaining a rule reservation, so
+    /// this check must run before [`Self::reconciliation_context`] returns.
+    #[cfg(feature = "token-quota-filter")]
+    fn record_missing_quota_decision(&self, ctx: &HttpFilterContext<'_>, holds: &ExchangeHolds) {
+        if self.reconciliation_source != ReconciliationSource::SharedQuota
+            || crate::token_quota::decision(ctx).is_some()
+        {
+            return;
+        }
+        let has_rule_reservation = holds.reservation.is_some();
+        let has_hierarchy_reservation = !holds.hierarchy.is_empty();
+        if !has_rule_reservation && !has_hierarchy_reservation {
+            return;
+        }
+        let rule_name = holds
+            .rule_index
+            .and_then(|index| self.rules.get(index))
+            .map_or("unknown", |rule| rule.name.as_str());
+        tracing::warn!(
+            rule = rule_name,
+            "token_rate_limit: token quota policy produced no decision"
+        );
+        counter!("praxis_trl_quota_source_missing_total", "rule" => rule_name.to_owned()).increment(1);
+    }
+
     /// Reconcile a prior reservation against actual usage, if known.
     ///
-    /// No-ops if the reservation, bucket key, or originating rule index
-    /// metadata is absent -- reservation stands as final rather than
-    /// guessing.
+    /// No-ops if `holds` has no reservation or originating rule index --
+    /// reservation stands as final rather than guessing.
     ///
     /// In-process state reconciles synchronously and immediately (cheap,
     /// no I/O). A Valkey backend instead enqueues the reconciliation onto
@@ -2762,8 +2851,8 @@ impl TokenRateLimitFilter {
     /// `valkey::ValkeyTokenBucketBackend`) so the response is never held
     /// up on a network round-trip that has no bearing on whether *this*
     /// request was admitted.
-    fn reconcile(&self, ctx: &HttpFilterContext<'_>) {
-        let Some((request, rule)) = self.reconciliation_context(ctx) else {
+    fn reconcile(&self, ctx: &HttpFilterContext<'_>, holds: ExchangeHolds) {
+        let Some((request, rule)) = self.reconciliation_context(ctx, holds) else {
             return;
         };
         if let Some(actual) = request.actual {
@@ -2787,6 +2876,20 @@ impl TokenRateLimitFilter {
             tracing::error!(%error, rule = rule.name, "token_rate_limit: failed to enqueue reconciliation");
         }
     }
+}
+
+/// Accept only successfully evaluated PPE quota decisions.
+#[cfg(feature = "token-quota-filter")]
+fn shared_quota_cost(decision: crate::token_quota::TokenQuotaDecision) -> Option<u64> {
+    if decision.status != TokenQuotaResultStatus::Evaluated {
+        tracing::trace!(
+            status = decision.status.as_str(),
+            "token_rate_limit: token quota decision was not evaluated"
+        );
+    }
+    (decision.status == TokenQuotaResultStatus::Evaluated)
+        .then_some(decision.value)
+        .flatten()
 }
 
 /// Denial details from a completed `reserve()`, bundled so
@@ -2826,6 +2929,37 @@ struct AdmittedReservation {
     estimate: u64,
 }
 
+/// What this filter instance holds for the current exchange, kept in
+/// `filter_state` from admission until the response completes, when it is
+/// settled and dropped.
+#[derive(Debug, Default)]
+struct ExchangeHolds {
+    /// The admitting rule's reservation, as (reservation ID, bucket key).
+    reservation: Option<(u64, String)>,
+    /// Index into the filter's rules of the rule that admitted the request,
+    /// whose weights price actual usage for every hold. Also set without a
+    /// reservation when a request forwarded without one keeps its hierarchy
+    /// holds.
+    rule_index: Option<usize>,
+    /// Hierarchy reservations, as (reservation ID, bucket key), in level
+    /// order (org, team, user).
+    hierarchy: Vec<(u64, String)>,
+    /// Outcome of an explicit fail-open admission (`bypassed` or
+    /// `unconfirmed`), which holds no reservation.
+    fail_open: Option<&'static str>,
+}
+
+impl ExchangeHolds {
+    /// This exchange's holds, created empty on first use. `None` only
+    /// outside a pipeline, where the context has no filter ID to key state by.
+    fn of<'a>(ctx: &'a mut HttpFilterContext<'_>) -> Option<&'a mut Self> {
+        if ctx.get_filter_state::<Self>().is_none() {
+            ctx.insert_filter_state(Self::default());
+        }
+        ctx.get_filter_state_mut::<Self>()
+    }
+}
+
 /// Count an admission outcome using the issue #883 bounded label contract.
 fn record_request_metric(rule_name: &str, result: &'static str) {
     counter!(
@@ -2852,9 +2986,77 @@ fn record_reserved_metric(rule_name: &str, estimate: u64) {
 fn backend_error_kind(error: &BackendError) -> &'static str {
     match error {
         BackendError::Unavailable(_) => "unavailable",
+        BackendError::Unconfirmed(_) => "unconfirmed",
         BackendError::InvalidResponse => "invalid_response",
         BackendError::ConfigurationMismatch => "configuration_mismatch",
     }
+}
+
+/// Classify an expected backend failure without claiming that a dispatched
+/// mutation was not applied. Only connection/pool failures that occur before
+/// dispatch are bypassed; malformed or ambiguous replies remain unconfirmed.
+fn fail_open_outcome(error: &BackendError) -> Option<&'static str> {
+    match error {
+        BackendError::Unavailable(_) => Some("bypassed"),
+        BackendError::Unconfirmed(_) | BackendError::InvalidResponse => Some("unconfirmed"),
+        BackendError::ConfigurationMismatch => None,
+    }
+}
+
+/// Count an explicit fail-open admission with bounded labels.
+fn record_fail_open_metric(rule: &CompiledRule, outcome: &'static str) {
+    counter!(
+        "praxis_trl_fail_open_admissions_total",
+        "backend" => rule.backend.backend_name(),
+        "outcome" => outcome,
+        "rule" => rule.name.clone(),
+    )
+    .increment(1);
+}
+
+/// Emit a privacy-safe accounting record for a fail-open admission.
+fn record_fail_open_accounting(rule: &CompiledRule, estimate: u64, outcome: &'static str, error: &BackendError) {
+    tracing::warn!(
+        target: "praxis_ai::token_rate_limit::accounting",
+        phase = "admission",
+        rule = rule.name,
+        algorithm = rule.backend.algorithm_name(),
+        backend = rule.backend.backend_name(),
+        result = outcome,
+        outcome,
+        error = backend_error_kind(error),
+        estimate,
+        "token rate limit fail-open admission"
+    );
+}
+
+/// Emit a privacy-safe fail-open accounting record for a hierarchy level.
+fn record_hierarchy_fail_open(
+    level: &CompiledHierarchyLevel,
+    estimate: u64,
+    outcome: &'static str,
+    error: &BackendError,
+) {
+    counter!(
+        "praxis_trl_fail_open_admissions_total",
+        "backend" => level.backend.backend_name(),
+        "outcome" => outcome,
+        "rule" => level.metric_rule,
+    )
+    .increment(1);
+    tracing::warn!(
+        target: "praxis_ai::token_rate_limit::accounting",
+        phase = "hierarchy_admission",
+        rule = level.metric_rule,
+        level = level.name,
+        algorithm = level.backend.algorithm_name(),
+        backend = level.backend.backend_name(),
+        result = outcome,
+        outcome,
+        error = backend_error_kind(error),
+        estimate,
+        "token rate limit hierarchy fail-open admission"
+    );
 }
 
 /// Count one bounded backend failure.
@@ -2971,7 +3173,7 @@ fn record_accounting_failure(rule: &CompiledRule, operation: &'static str, error
         algorithm = rule.backend.algorithm_name(),
         backend = rule.backend.backend_name(),
         result = "failed",
-        error = %error,
+        error = backend_error_kind(error),
         "token rate limit accounting"
     );
 }
@@ -3049,7 +3251,7 @@ impl HttpFilter for TokenRateLimitFilter {
 
     fn request_body_access(&self) -> BodyAccess {
         if self.needs_body {
-            BodyAccess::ReadOnly
+            BodyAccess::ReadOnly(praxis_filter::BodyRequirement::Optional)
         } else {
             BodyAccess::None
         }
@@ -3066,7 +3268,7 @@ impl HttpFilter for TokenRateLimitFilter {
     }
 
     fn response_body_access(&self) -> BodyAccess {
-        BodyAccess::ReadOnly
+        BodyAccess::ReadOnly(praxis_filter::BodyRequirement::Optional)
     }
 
     fn response_body_mode(&self) -> BodyMode {
@@ -3121,26 +3323,23 @@ impl HttpFilter for TokenRateLimitFilter {
             .await)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         _body: &mut Option<Bytes>,
         end_of_stream: bool,
     ) -> Result<FilterAction, FilterError> {
         if end_of_stream {
-            if let Some(hierarchy) = &self.hierarchy {
-                let rule = ctx
-                    .get_metadata(META_RULE_INDEX)
-                    .and_then(|v| v.parse::<usize>().ok())
-                    .and_then(|index| self.rules.get(index));
-                let actual = rule.and_then(|r| weighted_cost(UsageCounts::from_context(ctx), r.weights));
-                reconcile_hierarchy(hierarchy, ctx, actual, self.now_ms());
-                Self::clear_hierarchy_metadata(ctx);
+            if let Some(mut holds) = ctx.remove_filter_state::<ExchangeHolds>() {
+                #[cfg(feature = "token-quota-filter")]
+                self.record_missing_quota_decision(ctx, &holds);
+                if let Some(hierarchy) = &self.hierarchy {
+                    let rule = holds.rule_index.and_then(|index| self.rules.get(index));
+                    let actual = rule.and_then(|rule| self.actual_cost(ctx, rule));
+                    reconcile_hierarchy(hierarchy, std::mem::take(&mut holds.hierarchy), actual, self.now_ms());
+                }
+                self.reconcile(ctx, holds);
             }
-            self.reconcile(ctx);
-            ctx.filter_metadata.remove(META_RESERVATION_ID);
-            ctx.filter_metadata.remove(META_BUCKET_KEY);
-            ctx.filter_metadata.remove(META_RULE_INDEX);
             ctx.filter_metadata.remove(META_ESTIMATE);
             #[cfg(feature = "opentelemetry")]
             ctx.extensions.remove::<crate::opentelemetry::TokenRateLimitSpan>();
@@ -3189,12 +3388,6 @@ fn expand_backend_url_with(
     lookup(name).map_err(|_error| "token_rate_limit: backend.url environment variable is not set".into())
 }
 
-/// Expand one `${ENV_VAR}` reference in a backend URL against the real
-/// process environment.
-fn expand_backend_url(url: &str) -> Result<String, FilterError> {
-    expand_backend_url_with(url, |name| std::env::var(name))
-}
-
 /// Parse a simple `<number><unit>` duration (`ms`, `s`, `m`, `h`) into
 /// milliseconds, as used by `window` and `reservation_timeout`.
 fn parse_duration_ms(value: &str) -> Result<u64, FilterError> {
@@ -3222,6 +3415,22 @@ fn parse_duration_ms(value: &str) -> Result<u64, FilterError> {
     Ok(millis)
 }
 
+/// Parse one finite backend timeout and keep all network work bounded.
+fn parse_backend_timeout(
+    value: Option<&str>,
+    name: &str,
+    default: std::time::Duration,
+) -> Result<std::time::Duration, FilterError> {
+    let Some(value) = value else {
+        return Ok(default);
+    };
+    let millis = parse_duration_ms(value).map_err(|error| format!("token_rate_limit: backend.{name}: {error}"))?;
+    if millis > 60_000 {
+        return Err(format!("token_rate_limit: backend.{name} must not exceed 60s").into());
+    }
+    Ok(std::time::Duration::from_millis(millis))
+}
+
 impl std::fmt::Debug for TokenRateLimitFilter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TokenRateLimitFilter")
@@ -3247,8 +3456,8 @@ mod backend_injection_tests {
             BackendError, BackendReserve, BackendSettlement, BackendSnapshot, ReconcileRequest, ReserveRequest,
             TokenRateLimitStateBackend,
         },
-        backend_error_kind, record_backend_error_metric, record_request_metric, record_reserved_metric,
-        record_settlement_metrics, record_state_metrics, record_unauthenticated_metric,
+        backend_error_kind, record_backend_error_metric, record_fail_open_metric, record_request_metric,
+        record_reserved_metric, record_settlement_metrics, record_state_metrics, record_unauthenticated_metric,
     };
 
     #[test]
@@ -3260,6 +3469,8 @@ mod backend_injection_tests {
             epoch: std::time::Instant::now() - std::time::Duration::from_secs(5),
             valkey_clock: false,
             hierarchy: None,
+            reconciliation_source: super::ReconciliationSource::LegacyWeights,
+            on_failure: super::config::BackendOnFailure::Closed,
         };
         assert!(
             (5_000..6_000).contains(&filter.now_ms()),
@@ -3278,6 +3489,11 @@ mod backend_injection_tests {
             backend_error_kind(&BackendError::Unavailable("backend detail".to_owned())),
             "unavailable",
             "unavailable backend errors map to the unavailable label"
+        );
+        assert_eq!(
+            backend_error_kind(&BackendError::Unconfirmed("reply was lost".to_owned())),
+            "unconfirmed",
+            "ambiguous dispatched operations map to the unconfirmed label"
         );
         assert_eq!(
             backend_error_kind(&BackendError::InvalidResponse),
@@ -3372,10 +3588,14 @@ mod backend_injection_tests {
             epoch: std::time::Instant::now(),
             valkey_clock: false,
             hierarchy: None,
+            reconciliation_source: super::ReconciliationSource::LegacyWeights,
+            on_failure: super::config::BackendOnFailure::Closed,
         };
 
         let req = crate::test_utils::make_request(http::Method::POST, "/v1/chat");
         let mut ctx = crate::test_utils::make_filter_context(&req);
+        // As in a pipeline, so the reservation held in `filter_state` reaches settlement.
+        ctx.current_filter_id = Some(0);
         drop(filter.on_request(&mut ctx).await.unwrap());
 
         #[cfg(feature = "opentelemetry")]
@@ -3386,7 +3606,7 @@ mod backend_injection_tests {
         );
 
         let mut body = None;
-        drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
 
         #[cfg(feature = "opentelemetry")]
         assert!(
@@ -3423,6 +3643,7 @@ mod backend_injection_tests {
                 rule.backend.backend_name(),
                 &BackendError::Unavailable("test".to_owned()),
             );
+            record_fail_open_metric(&rule, "bypassed");
             record_unauthenticated_metric(&rule.name);
         });
 
@@ -3474,6 +3695,10 @@ mod backend_injection_tests {
         assert_eq!(
             labels_for("praxis_trl_backend_errors_total"),
             vec![vec!["backend".to_owned(), "error".to_owned(), "rule".to_owned()]]
+        );
+        assert_eq!(
+            labels_for("praxis_trl_fail_open_admissions_total"),
+            vec![vec!["backend".to_owned(), "outcome".to_owned(), "rule".to_owned()]]
         );
     }
 }

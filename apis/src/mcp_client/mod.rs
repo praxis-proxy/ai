@@ -7,9 +7,19 @@
 //! MCP tool declarations. Designed for reuse by `mcp_tool` (#27)
 //! when `call_tool` support is added.
 
+mod listing;
+mod session;
+#[cfg_attr(
+    all(feature = "mcp", not(feature = "openai-mcp-tools")),
+    expect(dead_code, reason = "parts used only by the OpenAI Responses adapter")
+)]
 mod session_pool;
 mod sse_adapter;
 mod streaming_selector;
+#[cfg_attr(
+    not(feature = "openai-mcp-tools"),
+    expect(dead_code, reason = "parts used only by the OpenAI Responses adapter")
+)]
 mod subrequest_transport;
 #[cfg(test)]
 #[expect(clippy::allow_attributes, reason = "blanket test suppressions")]
@@ -42,14 +52,26 @@ use rmcp::{
 };
 use secrecy::{ExposeSecret as _, SecretString};
 
-pub use self::streaming_selector::McpStreamingSelectorFilter;
-use self::{session_pool::PooledSession, subrequest_transport::MAX_CONTROL_RESPONSE_BYTES};
+#[cfg(any(test, feature = "openai-mcp-tools"))]
+pub(crate) use self::subrequest_transport::validate_mcp_target;
+pub use self::{
+    listing::{DISCOVERY_FAILURES_META_KEY, MAX_PAGES, McpListingError, McpListingLimits, McpToolPage, paginate_tools},
+    session::{
+        McpInitializeError, McpListingScope, McpSessionCallout, McpSessionClient, McpSessionError, McpSessionInit,
+    },
+    subrequest_transport::{McpExchangeStage, McpStreamingRequested},
+};
+use self::{
+    session_pool::PooledSession, streaming_selector::McpStreamingSelectorFilter,
+    subrequest_transport::MAX_CONTROL_RESPONSE_BYTES,
+};
+#[cfg_attr(
+    not(feature = "mcp"),
+    expect(unused_imports, reason = "the hosted MCP adapters import the rest of the client")
+)]
 pub(crate) use self::{
     session_pool::{McpPoolKey, McpPoolNamespace, McpSessionPool},
-    subrequest_transport::{
-        McpCallout, bind_mcp_outbound_chain, build_bare_outbound_pipeline, mcp_resolution_policy,
-        transport_signal_error, validate_mcp_target,
-    },
+    subrequest_transport::{McpCallout, build_bare_outbound_pipeline, mcp_resolution_policy, transport_signal_error},
 };
 use crate::StateOwner;
 
@@ -74,7 +96,7 @@ pub(crate) struct McpConnectorContext<'a> {
 /// Cumulative byte budget for a complete `tools/list` result across all
 /// paginated pages.
 ///
-/// Each page is already wire-bounded to [`MAX_CONTROL_RESPONSE_BYTES`] before
+/// Each page is already wire-bounded to the 1 MiB control-response ceiling before
 /// deserialization, but pagination must not multiply that ceiling: without an
 /// aggregate cap a server could return up to [`MAX_PAGES`] near-ceiling pages —
 /// each carrying a single, count-cheap tool that stays under `max_tools` — and
@@ -82,7 +104,18 @@ pub(crate) struct McpConnectorContext<'a> {
 /// server, amplified across concurrently resolved servers). This bounds that
 /// union. It is deliberately generous relative to a realistic listing (128
 /// tools averaging 32 KiB) so well-behaved servers are never rejected.
-pub(super) const MAX_LISTING_RESPONSE_BYTES: usize = 4 * MAX_CONTROL_RESPONSE_BYTES;
+pub const MAX_LISTING_RESPONSE_BYTES: usize = 4 * MAX_CONTROL_RESPONSE_BYTES;
+
+/// Per-call ceilings reserved by the Responses request-wide budget before a
+/// budgeted MCP side effect. Each call installs them on the session it uses,
+/// including a pooled session's open GET stream.
+#[derive(Clone, Copy)]
+pub(crate) struct McpBudgetedCallLimits {
+    /// Maximum raw bytes in one JSON-RPC response or SSE operation.
+    pub wire_limit: usize,
+    /// Maximum lexical wire and JSON structure charge before rmcp parses it.
+    pub parse_charge_limit: usize,
+}
 
 // -----------------------------------------------------------------------------
 // McpDisplayUrl
@@ -352,7 +385,10 @@ pub(crate) async fn list_tools(
     clippy::too_many_arguments,
     reason = "trusted forwarded headers extend the existing API"
 )]
-#[expect(clippy::too_many_lines, reason = "transport setup and bounded listing are linear")]
+#[cfg_attr(
+    not(any(test, feature = "anthropic-mcp-connector")),
+    expect(dead_code, reason = "keeps the unbudgeted MCP listing entry point available")
+)]
 pub(crate) async fn list_tools_with_forwarded_headers(
     server_url: &str,
     headers: Option<&serde_json::Value>,
@@ -364,6 +400,37 @@ pub(crate) async fn list_tools_with_forwarded_headers(
     max_tools: usize,
     callout: &McpCallout,
 ) -> Result<Vec<serde_json::Value>, McpClientError> {
+    list_tools_with_forwarded_headers_budgeted(
+        server_url,
+        headers,
+        authorization,
+        forwarded_header_names,
+        forwarded_headers,
+        connector_context,
+        timeout,
+        max_tools,
+        callout,
+        None,
+    )
+    .await
+}
+
+/// Resolve an MCP listing with the request's reserved wire, parser, and
+/// cumulative decoded-listing ceilings. `None` preserves the legacy limits.
+#[expect(clippy::too_many_arguments, reason = "MCP callout parameters plus request budget")]
+#[expect(clippy::too_many_lines, reason = "transport setup and bounded listing are linear")]
+pub(crate) async fn list_tools_with_forwarded_headers_budgeted(
+    server_url: &str,
+    headers: Option<&serde_json::Value>,
+    authorization: Option<&str>,
+    forwarded_header_names: &[http::HeaderName],
+    forwarded_headers: Option<&http::HeaderMap>,
+    connector_context: Option<&McpConnectorContext<'_>>,
+    timeout: Duration,
+    max_tools: usize,
+    callout: &McpCallout,
+    budget: Option<(McpBudgetedCallLimits, usize)>,
+) -> Result<Vec<serde_json::Value>, McpClientError> {
     // No upfront SSRF classifier: the subrequest transport validates the
     // dial target during the callout via `prepare_url_target`, so this path
     // resolves DNS exactly once. `initialize` and `tools/list` are
@@ -371,14 +438,21 @@ pub(crate) async fn list_tools_with_forwarded_headers(
     // control ceiling before deserialization, so an untrusted server cannot
     // exhaust proxy memory before `max_tools` (a count-only limit) is ever
     // evaluated. Across pagination the decoded listing is additionally
-    // bounded by `MAX_LISTING_RESPONSE_BYTES` (see `paginate_tools`).
+    // bounded by `MAX_LISTING_RESPONSE_BYTES` (see `paginate_peer_tools`).
     let display_url = parse_display_url(server_url);
-    let mcp_client = subrequest_transport::McpSubrequestClient::control(
-        callout.clone(),
-        timeout,
-        mcp_resolution_policy(connector_context.is_some()),
-        connector_context.map(|context| context.owner.clone()),
-    );
+    let resolution_policy = mcp_resolution_policy(connector_context.is_some());
+    let owner = connector_context.map(|context| context.owner.clone());
+    let mcp_client = if let Some((limits, _)) = budget {
+        subrequest_transport::McpSubrequestClient::control_with_budget(
+            callout.clone(),
+            timeout,
+            resolution_policy,
+            owner,
+            limits,
+        )
+    } else {
+        subrequest_transport::McpSubrequestClient::control(callout.clone(), timeout, resolution_policy, owner)
+    };
     // Take the signal handle before the client is moved into the rmcp
     // transport, so a `ResponseTooLarge` or `SsrfBlocked` classification
     // recorded during the exchange (which rmcp otherwise discards) can be
@@ -404,9 +478,18 @@ pub(crate) async fn list_tools_with_forwarded_headers(
             })
         })?;
         let client = running.insert(client);
-        let tools = Box::pin(paginate_tools(client, max_tools, &display_url))
-            .await
-            .map_err(|err| transport_signal_error(&signal, &display_url).unwrap_or(err))?;
+        let listing_limit = budget.map_or(MAX_LISTING_RESPONSE_BYTES, |(_, limit)| {
+            limit.min(MAX_LISTING_RESPONSE_BYTES)
+        });
+        let tools = Box::pin(paginate_peer_tools(
+            client,
+            max_tools,
+            listing_limit,
+            &display_url,
+            callout.is_broker(),
+        ))
+        .await
+        .map_err(|err| transport_signal_error(&signal, &display_url).unwrap_or(err))?;
         tools_to_json(tools)
     })
     .await;
@@ -490,14 +573,16 @@ async fn open_tool_session(
     connector_context: Option<&McpConnectorContext<'_>>,
     timeout: Duration,
     max_result_bytes: usize,
+    budgeted_limits: Option<McpBudgetedCallLimits>,
     callout: &McpCallout,
     display_url: &McpDisplayUrl,
 ) -> Result<PooledSession, McpClientError> {
-    let mcp_client = subrequest_transport::McpSubrequestClient::for_tool(
+    let mcp_client = subrequest_transport::McpSubrequestClient::for_tool_with_budget(
         callout.clone(),
         timeout,
         max_result_bytes,
         mcp_resolution_policy(connector_context.is_some()),
+        budgeted_limits,
         connector_context.map(|context| context.owner.clone()),
     );
     let signal = mcp_client.signal_handle();
@@ -521,7 +606,7 @@ async fn open_tool_session(
         })
     })?;
     signal_state.finish_exchange(&signal);
-    Ok(PooledSession::new(service, signal_state, max_result_bytes))
+    Ok(PooledSession::new(service, signal_state))
 }
 
 /// Issue one `tools/call` on an already-initialized session without closing it.
@@ -575,14 +660,6 @@ async fn invoke_tool(
     clippy::too_many_arguments,
     reason = "trusted forwarded headers and optional pooling extend the existing API"
 )]
-#[expect(
-    clippy::too_many_lines,
-    reason = "reuse attempt and fresh open share one boundary with distinct cleanup on each exit"
-)]
-#[expect(
-    clippy::large_stack_frames,
-    reason = "rmcp service setup and explicit success/error cleanup remain in one async ownership boundary"
-)]
 pub(crate) async fn call_tool_with_forwarded_headers(
     pool: Option<(&McpSessionPool, &McpPoolKey)>,
     server_url: &str,
@@ -597,18 +674,103 @@ pub(crate) async fn call_tool_with_forwarded_headers(
     max_result_bytes: usize,
     callout: &McpCallout,
 ) -> Result<rmcp::model::CallToolResult, McpClientError> {
+    call_tool_with_limits(
+        pool,
+        server_url,
+        headers,
+        authorization,
+        forwarded_header_names,
+        forwarded_headers,
+        connector_context,
+        tool_name,
+        arguments,
+        timeout,
+        max_result_bytes,
+        callout,
+        None,
+    )
+    .await
+}
+
+/// Execute a budgeted call with transport limits reserved by the Responses
+/// owner. A pooled session applies this call's limits, never the ceilings of
+/// the call it was opened for.
+#[expect(clippy::too_many_arguments, reason = "mirrors the unbudgeted MCP call boundary")]
+pub(crate) async fn call_tool_with_forwarded_headers_budgeted(
+    pool: Option<(&McpSessionPool, &McpPoolKey)>,
+    server_url: &str,
+    headers: Option<&serde_json::Value>,
+    authorization: Option<&str>,
+    forwarded_header_names: &[http::HeaderName],
+    forwarded_headers: Option<&http::HeaderMap>,
+    connector_context: Option<&McpConnectorContext<'_>>,
+    tool_name: &str,
+    arguments: serde_json::Value,
+    timeout: Duration,
+    max_result_bytes: usize,
+    callout: &McpCallout,
+    limits: McpBudgetedCallLimits,
+) -> Result<rmcp::model::CallToolResult, McpClientError> {
+    call_tool_with_limits(
+        pool,
+        server_url,
+        headers,
+        authorization,
+        forwarded_header_names,
+        forwarded_headers,
+        connector_context,
+        tool_name,
+        arguments,
+        timeout,
+        max_result_bytes,
+        callout,
+        Some(limits),
+    )
+    .await
+}
+
+/// Execute the common pooled or fresh MCP session path with optional budgeted
+/// transport bounds, which each call installs on the session it uses.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared budgeted and unbudgeted MCP call boundary"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "session reuse and fresh session cleanup share one boundary"
+)]
+#[expect(
+    clippy::large_stack_frames,
+    reason = "rmcp service setup and cleanup remain in one async owner"
+)]
+async fn call_tool_with_limits(
+    pool: Option<(&McpSessionPool, &McpPoolKey)>,
+    server_url: &str,
+    headers: Option<&serde_json::Value>,
+    authorization: Option<&str>,
+    forwarded_header_names: &[http::HeaderName],
+    forwarded_headers: Option<&http::HeaderMap>,
+    connector_context: Option<&McpConnectorContext<'_>>,
+    tool_name: &str,
+    arguments: serde_json::Value,
+    timeout: Duration,
+    max_result_bytes: usize,
+    callout: &McpCallout,
+    budgeted_limits: Option<McpBudgetedCallLimits>,
+) -> Result<rmcp::model::CallToolResult, McpClientError> {
     let display_url = parse_display_url(server_url);
     let deadline = tokio::time::Instant::now() + timeout;
+    let limits = subrequest_transport::McpCallLimits::for_tool(max_result_bytes, budgeted_limits);
     // 1. Reuse a warm session for this exact identity, if one exists. A reused session only ever existed after a prior
-    //    clean success. Checkout rejects closed, expired, or limit-mismatched sessions before any request is sent;
-    //    those sessions are explicitly closed in the background so their DELETE cannot consume this call's delivery
-    //    deadline, and a miss safely falls through to a fresh open. Each attempt installs a fresh transport signal so
-    //    an idle GET-stream failure cannot poison this call.
+    //    clean success. Checkout rejects closed or expired sessions before any request is sent; those sessions are
+    //    explicitly closed in the background so their DELETE cannot consume this call's delivery deadline, and a miss
+    //    safely falls through to a fresh open. Each attempt installs a fresh transport signal so an idle GET-stream
+    //    failure cannot poison this call.
     if let Some((pool, key)) = pool {
-        let checkout = pool.checkout(key, max_result_bytes);
+        let checkout = pool.checkout(key);
         session_pool::close_sessions_in_background(checkout.rejected);
         if let Some(session) = checkout.session {
-            let signal = session.begin_call();
+            let signal = session.begin_call(limits);
             let outcome = tokio::time::timeout_at(
                 deadline,
                 invoke_tool(&session, &signal, tool_name, arguments, &display_url),
@@ -617,21 +779,20 @@ pub(crate) async fn call_tool_with_forwarded_headers(
             session.finish_call(&signal);
             return match outcome {
                 Ok(Ok(result)) => {
-                    let rejected = pool.checkin(key.clone(), session);
-                    session_pool::close_sessions_in_background(rejected);
+                    check_in_session(pool, key, session, budgeted_limits).await;
                     Ok(result)
                 },
                 // A reused session's failure is evicted, never retried: rmcp already transparently reinitializes a 404
                 // `SessionExpired` session, so any error surfaced here is genuine and of unknown delivery — retrying a
                 // timeout or 5xx could execute a non-idempotent tool twice (at-most-once for the reused path).
                 Ok(Err(err)) => {
-                    session.close_before(deadline).await;
+                    close_fresh_session(session, deadline, budgeted_limits).await;
                     Err(err)
                 },
                 Err(_elapsed) => {
                     // Read the signal (an oversized/SSRF exchange surfaced only when the deadline fired) before
                     // closing.
-                    session.close_before(deadline).await;
+                    close_fresh_session(session, deadline, budgeted_limits).await;
                     Err(classify_deadline(&signal, &display_url, timeout))
                 },
             };
@@ -652,12 +813,13 @@ pub(crate) async fn call_tool_with_forwarded_headers(
             connector_context,
             timeout,
             max_result_bytes,
+            budgeted_limits,
             callout,
             &display_url,
         )
         .await?;
         let opened = session.insert(opened);
-        let signal = opened.begin_call();
+        let signal = opened.begin_call(limits);
         call_signal = Some(Arc::clone(&signal));
         invoke_tool(opened, &signal, tool_name, arguments, &display_url).await
     })
@@ -670,18 +832,15 @@ pub(crate) async fn call_tool_with_forwarded_headers(
     match outcome {
         Ok(Ok(result)) => {
             match (pool, session.take()) {
-                (Some((pool, key)), Some(session)) => {
-                    let rejected = pool.checkin(key.clone(), session);
-                    session_pool::close_sessions_in_background(rejected);
-                },
-                (None, Some(session)) => session.close_before(deadline).await,
+                (Some((pool, key)), Some(session)) => check_in_session(pool, key, session, budgeted_limits).await,
+                (None, Some(session)) => close_fresh_session(session, deadline, budgeted_limits).await,
                 (_, None) => {},
             }
             Ok(result)
         },
         Ok(Err(err)) => {
             if let Some(session) = session.take() {
-                session.close_before(deadline).await;
+                close_fresh_session(session, deadline, budgeted_limits).await;
             }
             Err(err)
         },
@@ -690,7 +849,7 @@ pub(crate) async fn call_tool_with_forwarded_headers(
             // oversized/SSRF exchange surfaced only when the deadline fired still
             // maps to its typed error.
             if let Some(session) = session.take() {
-                session.close_before(deadline).await;
+                close_fresh_session(session, deadline, budgeted_limits).await;
             }
             Err(call_signal.map_or_else(
                 || McpClientError::Timeout {
@@ -703,49 +862,102 @@ pub(crate) async fn call_tool_with_forwarded_headers(
     }
 }
 
-/// Cap on pagination rounds to prevent infinite loops from
-/// servers returning empty pages with valid cursors.
-const MAX_PAGES: usize = 100;
+/// Return a successful call's session to the pool. The pool may turn a
+/// session away when its idle slots are full. A budgeted call's reservation
+/// covers that session's DELETE, so the call waits for the close before it
+/// returns; an unbudgeted call closes it in the background.
+async fn check_in_session(
+    pool: &McpSessionPool,
+    key: &McpPoolKey,
+    session: PooledSession,
+    budgeted_limits: Option<McpBudgetedCallLimits>,
+) {
+    let rejected = pool.checkin(key.clone(), session);
+    if budgeted_limits.is_some() {
+        futures::future::join_all(rejected.into_iter().map(PooledSession::close_budgeted)).await;
+    } else {
+        session_pool::close_sessions_in_background(rejected);
+    }
+}
 
-/// Paginate `tools/list`, bounded by [`MAX_LISTING_RESPONSE_BYTES`]
-/// (cumulative decoded size), `max_tools` (count), and [`MAX_PAGES`].
+/// A budgeted result can release its callout reservation only after rmcp's
+/// worker has stopped retaining the transport and any DELETE response. Normal
+/// unbudgeted calls keep their existing bounded close behavior.
+async fn close_fresh_session(
+    session: PooledSession,
+    deadline: tokio::time::Instant,
+    budgeted_limits: Option<McpBudgetedCallLimits>,
+) {
+    if budgeted_limits.is_some() {
+        session.close_budgeted().await;
+    } else {
+        session.close_before(deadline).await;
+    }
+}
+
+/// Paginate `tools/list` over an rmcp peer, bounded by
+/// [`MAX_LISTING_RESPONSE_BYTES`] (cumulative decoded size), `max_tools`
+/// (count), and [`MAX_PAGES`].
 ///
 /// Each page body is already capped to the control-response ceiling
 /// before deserialization, but a server can still return many
 /// near-ceiling pages; the cumulative byte budget bounds that
 /// amplification independently of the tool count.
-async fn paginate_tools(
+async fn paginate_peer_tools(
     client: &Peer<RoleClient>,
     max_tools: usize,
+    max_listing_bytes: usize,
     url: &McpDisplayUrl,
+    is_broker: bool,
 ) -> Result<Vec<rmcp::model::Tool>, McpClientError> {
-    let mut all_tools = Vec::new();
-    let mut total_bytes: usize = 0;
-    let mut cursor = None;
-    for _ in 0..MAX_PAGES {
+    let limits = McpListingLimits {
+        max_tools,
+        max_bytes: max_listing_bytes,
+    };
+    let fetch_page = |cursor| async move {
         let params = PaginatedRequestParams::default().with_cursor(cursor);
-        let page = Box::pin(client.list_tools(Some(params)))
+        Box::pin(client.list_tools(Some(params)))
             .await
-            .map_err(|_source| McpClientError::ListTools { url: url.clone() })?;
-        accumulate_listing_bytes(&mut total_bytes, &page.tools, url)?;
-        all_tools.extend(page.tools);
-        if all_tools.len() > max_tools {
-            return Err(McpClientError::TooManyTools {
+            .map(|page| peer_tool_page(page, is_broker))
+    };
+    Box::pin(paginate_tools(limits, fetch_page))
+        .await
+        .map_err(|error| match error {
+            McpListingError::Page(_source) => McpClientError::ListTools { url: url.clone() },
+            McpListingError::TooManyTools { count, max } => McpClientError::TooManyTools {
                 url: url.clone(),
-                count: all_tools.len(),
-                max: max_tools,
-            });
-        }
-        match page.next_cursor {
-            Some(next) => cursor = Some(next),
-            None => return Ok(all_tools),
+                count,
+                max,
+            },
+            McpListingError::TooLarge { bytes, max } => McpClientError::ListingTooLarge {
+                url: url.clone(),
+                bytes,
+                max,
+            },
+        })
+}
+
+/// Move the tool page into pagination and read discovery metadata from the in-process broker.
+fn peer_tool_page(page: rmcp::model::ListToolsResult, is_broker: bool) -> McpToolPage<rmcp::model::Tool> {
+    if is_broker
+        && let Some(failures) = page
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.0.get(DISCOVERY_FAILURES_META_KEY))
+            .and_then(serde_json::Value::as_array)
+    {
+        for failure in failures {
+            let server = failure.get("server").and_then(serde_json::Value::as_str);
+            let reason = failure.get("reason").and_then(serde_json::Value::as_str);
+            if let (Some(server), Some(reason)) = (server, reason) {
+                tracing::debug!(%server, %reason, "MCP broker discovery incomplete");
+            }
         }
     }
-    Err(McpClientError::TooManyTools {
-        url: url.clone(),
-        count: all_tools.len(),
-        max: max_tools,
-    })
+    McpToolPage {
+        tools: page.tools,
+        next_cursor: page.next_cursor,
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -896,7 +1108,7 @@ fn inject_authorization(
 /// Credential-safe reason attached to every SSRF rejection.
 ///
 /// The subrequest transport's [`ssrf_validate`](subrequest_transport) hook and
-/// the cache-hit [`validate_mcp_target`] check both surface this string on an
+/// the cache-hit `validate_mcp_target` check both surface this string on an
 /// SSRF rejection, so a blocked literal and a blocked DNS-resolved address read
 /// identically to the client without echoing which address matched.
 const SSRF_BLOCK_REASON: &str =
@@ -924,6 +1136,24 @@ fn connection_nominated_from_json(
         }
     }
     nominated
+}
+
+/// Raw body, SSE framing, rmcp parsing, and result conversion of one MCP
+/// reply. Measured peak is about 8x wire bytes plus 250 bytes per node.
+const MCP_RESULT_WIRE_MULTIPLIER: usize = 16;
+/// Per-node reserve for an MCP reply, about 2x the measured parse cost.
+const MCP_RESULT_NODE_RESERVE: usize = 512;
+
+/// Charge an MCP server reply before rmcp parses it.
+///
+/// Callers with a request-wide memory budget admit this charge before the
+/// transport buffers a reply, so the estimate stays independent of the
+/// inference protocol that owns the budget.
+pub(crate) fn mcp_result_charge(bytes: &[u8]) -> Option<usize> {
+    bytes
+        .len()
+        .checked_mul(MCP_RESULT_WIRE_MULTIPLIER)?
+        .checked_add(crate::json_body::json_node_count(bytes)?.checked_mul(MCP_RESULT_NODE_RESERVE)?)
 }
 
 /// Headers that must not pass through from client-supplied MCP
@@ -955,6 +1185,11 @@ fn tools_to_json(tools: Vec<rmcp::model::Tool>) -> Result<Vec<serde_json::Value>
         .collect()
 }
 
+/// Retain this error-path sink: core sizing discards progress on failure,
+/// but MCP listing charges the accepted prefix even when serialization fails.
+/// The normal successful path uses core sizing; an error is remeasured locally
+/// to preserve that caller-specific policy rather than charging zero.
+///
 /// `io::Write` sink that counts bytes written instead of retaining
 /// them, so a page's serialized size can be measured without a second
 /// heap buffer.
@@ -979,28 +1214,11 @@ impl std::io::Write for ByteCounter {
 /// page without allocating a second buffer. A serialization error
 /// (which the caller would surface elsewhere) yields the bytes counted
 /// so far, keeping the cumulative budget conservative.
-fn measure_tools_json_bytes(tools: &[rmcp::model::Tool]) -> usize {
-    let mut counter = ByteCounter::default();
-    match serde_json::to_writer(&mut counter, tools) {
-        Ok(()) | Err(_) => counter.count,
-    }
-}
-
-/// Add one page's decoded size to the running listing total and reject the
-/// whole operation once it crosses [`MAX_LISTING_RESPONSE_BYTES`], so
-/// pagination cannot multiply the per-page ceiling.
-fn accumulate_listing_bytes(
-    total_bytes: &mut usize,
-    tools: &[rmcp::model::Tool],
-    url: &McpDisplayUrl,
-) -> Result<(), McpClientError> {
-    *total_bytes = total_bytes.saturating_add(measure_tools_json_bytes(tools));
-    if *total_bytes > MAX_LISTING_RESPONSE_BYTES {
-        return Err(McpClientError::ListingTooLarge {
-            url: url.clone(),
-            bytes: *total_bytes,
-            max: MAX_LISTING_RESPONSE_BYTES,
-        });
-    }
-    Ok(())
+fn measure_tools_json_bytes<T: serde::Serialize + ?Sized>(tools: &T) -> usize {
+    praxis_filter::json_size::serialized_len(tools).unwrap_or_else(|_| {
+        let mut counter = ByteCounter::default();
+        match serde_json::to_writer(&mut counter, tools) {
+            Ok(()) | Err(_) => counter.count,
+        }
+    })
 }

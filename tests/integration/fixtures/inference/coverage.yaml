@@ -1,15 +1,33 @@
 version: 1
 scope:
+  - model_selection
   - chat_completions_to_bedrock_converse
   - messages_to_chat_completions
   - messages_native_passthrough
+  - openai_mcp_connector
   - responses_agentic_loop
   - responses_native_passthrough
   - openai_responses_to_chat_completions
   - responses_client_tool_compat
   - openai_chat_completions_to_azureai_chat_completions
   - openai_chat_completions_to_vertexai_gemini
+  - anthropic_messages_to_vertexai_anthropic
+  - openai_chat_completions_to_anthropic_messages
 features:
+  # Complexity policy reuses the model_selection wire transformation. Automatic
+  # selection is deliberately excluded from this replay harness; policy/routing
+  # composition has controlled HTTP tests, not a live classifier recording.
+  # See docs/architecture/complexity-policy.md for the classifier/pipeline acceptance boundary.
+  - id: model_selection.respect_client
+    scopes:
+      - model_selection
+    status: synthetic_only
+    reason: This replay covers stock respect-client behavior. Controlled HTTP tests exercise the complexity policy, distinct pool receipts and actual fixed token reservations with synthetic classifier outcomes. Production classifier and cancellation coverage are pending.
+    scenarios:
+      - routing/respect-client
+    providers:
+      synthetic:
+        status: synthetic_only
   - id: bedrock.converse.request.text
     scopes:
       - chat_completions_to_bedrock_converse
@@ -20,6 +38,33 @@ features:
       synthetic:
         status: synthetic_only
   - id: bedrock.converse.response.text
+    scopes:
+      - chat_completions_to_bedrock_converse
+    status: synthetic_only
+    scenarios:
+      - bedrock/basic-nonstream
+    providers:
+      synthetic:
+        status: synthetic_only
+  - id: bedrock.converse.response.reasoning
+    scopes:
+      - chat_completions_to_bedrock_converse
+    status: synthetic_only
+    scenarios:
+      - bedrock/basic-nonstream
+    providers:
+      synthetic:
+        status: synthetic_only
+  - id: bedrock.converse.response.cached_usage
+    scopes:
+      - chat_completions_to_bedrock_converse
+    status: synthetic_only
+    scenarios:
+      - bedrock/cached-usage
+    providers:
+      synthetic:
+        status: synthetic_only
+  - id: bedrock.converse.streaming.reasoning
     scopes:
       - chat_completions_to_bedrock_converse
     status: synthetic_only
@@ -55,6 +100,24 @@ features:
     status: synthetic_only
     scenarios:
       - messages/tool-input-presence
+    providers:
+      synthetic:
+        status: synthetic_only
+  - id: messages.request.tool_result_error
+    scopes:
+      - messages_to_chat_completions
+    status: synthetic_only
+    scenarios:
+      - messages/tool-result-error
+    providers:
+      synthetic:
+        status: synthetic_only
+  - id: messages.request.tool_result_content_ordering
+    scopes:
+      - messages_to_chat_completions
+    status: synthetic_only
+    scenarios:
+      - messages/tool-result-trailing-content
     providers:
       synthetic:
         status: synthetic_only
@@ -97,6 +160,25 @@ features:
     providers:
       synthetic:
         status: synthetic_only
+  - id: messages.mcp.streaming_model_tool_round
+    scopes:
+      - messages_to_chat_completions
+    status: synthetic_only
+    scenarios:
+      - messages/mcp-model-tool-stream
+    providers:
+      synthetic:
+        status: synthetic_only
+    reason: Wire replay covers the resolved model tool and its streamed arguments. The connector example reuses both sides of the fixture with a local MCP server to verify dispatch, result blocks, and continuation.
+  - id: messages.response.streaming_tool_use_stop
+    scopes:
+      - messages_to_chat_completions
+    status: synthetic_only
+    scenarios:
+      - messages/named-tool-stop-stream
+    providers:
+      synthetic:
+        status: synthetic_only
   - id: messages.streaming.usage
     scopes:
       - messages_to_chat_completions
@@ -108,6 +190,15 @@ features:
         status: live_covered
       vllm:
         status: live_covered
+  - id: messages.streaming.usage_first_chunk
+    scopes:
+      - messages_to_chat_completions
+    status: synthetic_only
+    scenarios:
+      - messages/first-chunk-usage-stream
+    providers:
+      synthetic:
+        status: synthetic_only
   - id: messages.error.upstream
     scopes:
       - messages_to_chat_completions
@@ -172,6 +263,15 @@ features:
     providers:
       synthetic:
         status: synthetic_only
+  - id: messages.request.replay_unsigned_thinking
+    scopes:
+      - messages_to_chat_completions
+    status: synthetic_only
+    scenarios:
+      - messages/replay-unsigned-thinking
+    providers:
+      synthetic:
+        status: synthetic_only
   - id: messages.native.request
     scopes:
       - messages_native_passthrough
@@ -211,7 +311,17 @@ features:
     providers:
       synthetic:
         status: synthetic_only
+  - id: messages.model_provider.request_target
+    scopes:
+      - messages_native_passthrough
+    status: synthetic_only
+    scenarios:
+      - messages/model-provider-map
+    providers:
+      synthetic:
+        status: synthetic_only
   - id: responses.native.request
+    reason: Native request ordering also has controlled local Files API and SDK evidence; independent file callouts are outside the one-exchange replay model.
     scopes:
       - responses_native_passthrough
     status: live_covered
@@ -285,6 +395,15 @@ features:
     providers:
       synthetic:
         status: synthetic_only
+  - id: responses.chat.text_format_defaults
+    scopes:
+      - openai_responses_to_chat_completions
+    status: synthetic_only
+    scenarios:
+      - responses/chat-basic-nonstream
+    providers:
+      synthetic:
+        status: synthetic_only
   - id: responses.chat.response.text
     scopes:
       - openai_responses_to_chat_completions
@@ -292,6 +411,34 @@ features:
     scenarios:
       - responses/chat-basic-nonstream
       - responses/chat-basic-stream
+    providers:
+      synthetic:
+        status: synthetic_only
+  - id: responses.chat.usage.missing_total
+    scopes:
+      - openai_responses_to_chat_completions
+    status: synthetic_only
+    scenarios:
+      - responses/chat-basic-nonstream
+      - responses/chat-basic-stream
+    providers:
+      synthetic:
+        status: synthetic_only
+  - id: responses.chat.multi_choice_rejected
+    scopes:
+      - openai_responses_to_chat_completions
+    status: synthetic_only
+    scenarios:
+      - responses/chat-multi-choice-nonstream
+    providers:
+      synthetic:
+        status: synthetic_only
+  - id: responses.chat.service_tier
+    scopes:
+      - openai_responses_to_chat_completions
+    status: synthetic_only
+    scenarios:
+      - responses/chat-service-tier-stream
     providers:
       synthetic:
         status: synthetic_only
@@ -305,6 +452,7 @@ features:
     providers:
       synthetic:
         status: synthetic_only
+    reason: Replay covers the private Chat tool shape. You.com optional result fields are covered by tests/integration/sdk/test_you_web_search.py through buffered and streaming OpenAI and Anthropic proxy loops; independent search callouts are outside the one-exchange replay model.
   - id: responses.chat.file_search
     scopes:
       - openai_responses_to_chat_completions
@@ -341,8 +489,18 @@ features:
     providers:
       synthetic:
         status: synthetic_only
+  - id: responses.agentic.committed_stream_budget_overflow
+    scopes:
+      - responses_agentic_loop
+    status: synthetic_only
+    scenarios:
+      - responses/budget-overflow-streaming
+    providers:
+      synthetic:
+        status: synthetic_only
   - id: responses.agentic.deferred_mcp_connectors
     scopes:
+      - openai_mcp_connector
       - responses_agentic_loop
     status: synthetic_only
     scenarios:
@@ -433,6 +591,15 @@ features:
     providers:
       synthetic:
         status: synthetic_only
+  - id: responses.chat.tools.cache_breakpoints
+    scopes:
+      - openai_responses_to_chat_completions
+    status: synthetic_only
+    scenarios:
+      - responses/chat-tool-cache-breakpoints
+    providers:
+      synthetic:
+        status: synthetic_only
   - id: responses.chat.null_tool_choice
     scopes:
       - openai_responses_to_chat_completions
@@ -479,6 +646,15 @@ features:
     providers:
       synthetic:
         status: synthetic_only
+  - id: responses.client_tool_compat.apply_patch_grammar
+    scopes:
+      - responses_client_tool_compat
+    status: synthetic_only
+    scenarios:
+      - responses/client-tool-compat-apply-patch-grammar
+    providers:
+      synthetic:
+        status: synthetic_only
   - id: responses.client_tool_compat.mcp_namespace_lower_restore
     scopes:
       - responses_client_tool_compat
@@ -494,6 +670,15 @@ features:
     status: synthetic_only
     scenarios:
       - responses/client-tool-compat-stream
+    providers:
+      synthetic:
+        status: synthetic_only
+  - id: responses.client_tool_compat.stream_opening_order
+    scopes:
+      - responses_client_tool_compat
+    status: synthetic_only
+    scenarios:
+      - responses/client-tool-compat-stream-shell-order
     providers:
       synthetic:
         status: synthetic_only
@@ -582,12 +767,39 @@ features:
     providers:
       synthetic:
         status: synthetic_only
+  - id: azure.chat.request.preservation
+    scopes:
+      - openai_chat_completions_to_azureai_chat_completions
+    status: synthetic_only
+    scenarios:
+      - azure/request-preservation
+    providers:
+      synthetic:
+        status: synthetic_only
   - id: azure.chat.response.annotation_stream
     scopes:
       - openai_chat_completions_to_azureai_chat_completions
     status: synthetic_only
     scenarios:
       - azure/annotation-stream
+    providers:
+      synthetic:
+        status: synthetic_only
+  - id: azure.chat.response.content_filter_metadata
+    scopes:
+      - openai_chat_completions_to_azureai_chat_completions
+    status: synthetic_only
+    scenarios:
+      - azure/annotation-stream-preserved
+    providers:
+      synthetic:
+        status: synthetic_only
+  - id: azure.chat.response.error_status_event_stream
+    scopes:
+      - openai_chat_completions_to_azureai_chat_completions
+    status: synthetic_only
+    scenarios:
+      - azure/error-status-event-stream
     providers:
       synthetic:
         status: synthetic_only
@@ -600,7 +812,35 @@ features:
     providers:
       synthetic:
         status: synthetic_only
+  - id: vertex.gemini.request.strict_json_schema
+    scopes:
+      - openai_chat_completions_to_vertexai_gemini
+    status: synthetic_only
+    # Covers default strict rejection and malformed strict input before Vertex.
+    scenarios:
+      - vertex/invalid-content
+    providers:
+      synthetic:
+        status: synthetic_only
   - id: bedrock.converse.request.invalid_content
+    scopes:
+      - chat_completions_to_bedrock_converse
+    status: synthetic_only
+    scenarios:
+      - bedrock/basic-nonstream
+    providers:
+      synthetic:
+        status: synthetic_only
+  - id: bedrock.converse.request.unsupported_message_fields
+    scopes:
+      - chat_completions_to_bedrock_converse
+    status: synthetic_only
+    scenarios:
+      - bedrock/basic-nonstream
+    providers:
+      synthetic:
+        status: synthetic_only
+  - id: bedrock.converse.request.non_function_tool_call_type
     scopes:
       - chat_completions_to_bedrock_converse
     status: synthetic_only
@@ -645,6 +885,42 @@ features:
     providers:
       synthetic:
         status: synthetic_only
+  - id: vertex.gemini.response.schema_complete
+    scopes:
+      - openai_chat_completions_to_vertexai_gemini
+    status: synthetic_only
+    scenarios:
+      - vertex/invalid-content
+    providers:
+      synthetic:
+        status: synthetic_only
+  - id: vertex.gemini.response.fallback_id
+    scopes:
+      - openai_chat_completions_to_vertexai_gemini
+    status: synthetic_only
+    scenarios:
+      - vertex/fallback-response-id
+    providers:
+      synthetic:
+        status: synthetic_only
+  - id: vertex.gemini.response.cached_usage
+    scopes:
+      - openai_chat_completions_to_vertexai_gemini
+    status: synthetic_only
+    scenarios:
+      - vertex/cached-usage
+    providers:
+      synthetic:
+        status: synthetic_only
+  - id: vertex.gemini.response.reasoning_usage
+    scopes:
+      - openai_chat_completions_to_vertexai_gemini
+    status: synthetic_only
+    scenarios:
+      - vertex/thought-usage
+    providers:
+      synthetic:
+        status: synthetic_only
   - id: vertex.gemini.streaming.candidate_limit
     scopes:
       - openai_chat_completions_to_vertexai_gemini
@@ -663,12 +939,271 @@ features:
     providers:
       synthetic:
         status: synthetic_only
+  - id: vertex.gemini.streaming.no_argument_tool_call
+    scopes:
+      - openai_chat_completions_to_vertexai_gemini
+    status: synthetic_only
+    scenarios:
+      - vertex/no-argument-tool-call
+    providers:
+      synthetic:
+        status: synthetic_only
   - id: messages.error.malformed_success_status
     scopes:
       - messages_to_chat_completions
     status: synthetic_only
     scenarios:
       - messages/malformed-success
+    providers:
+      synthetic:
+        status: synthetic_only
+  - id: vertex.anthropic.error.google_envelope
+    scopes:
+      - anthropic_messages_to_vertexai_anthropic
+    status: synthetic_only
+    scenarios:
+      - vertex/anthropic-wire-translation
+    providers:
+      synthetic:
+        status: synthetic_only
+  - id: vertex.anthropic.streaming.wire_fields
+    scopes:
+      - anthropic_messages_to_vertexai_anthropic
+    status: synthetic_only
+    scenarios:
+      - vertex/anthropic-wire-translation
+    providers:
+      synthetic:
+        status: synthetic_only
+  - id: vertex.anthropic.request.resolved_target
+    scopes:
+      - anthropic_messages_to_vertexai_anthropic
+    status: synthetic_only
+    scenarios:
+      - vertex/anthropic-wire-translation
+    providers:
+      synthetic:
+        status: synthetic_only
+  - id: external_model.anthropic.request.text
+    scopes:
+      - openai_chat_completions_to_anthropic_messages
+    status: synthetic_only
+    scenarios:
+      - openai_legacy/anthropic-json-sse-error
+    providers:
+      synthetic:
+        status: synthetic_only
+  - id: external_model.anthropic.request.sequential_tools
+    scopes:
+      - openai_chat_completions_to_anthropic_messages
+    status: synthetic_only
+    scenarios:
+      - openai_legacy/anthropic-json-sse-error
+    providers:
+      synthetic:
+        status: synthetic_only
+  - id: external_model.anthropic.response.json
+    scopes:
+      - openai_chat_completions_to_anthropic_messages
+    status: synthetic_only
+    scenarios:
+      - openai_legacy/anthropic-json-sse-error
+    providers:
+      synthetic:
+        status: synthetic_only
+  - id: external_model.anthropic.response.sse
+    scopes:
+      - openai_chat_completions_to_anthropic_messages
+    status: synthetic_only
+    scenarios:
+      - openai_legacy/anthropic-json-sse-error
+    providers:
+      synthetic:
+        status: synthetic_only
+  - id: external_model.anthropic.response.cached_usage
+    scopes:
+      - openai_chat_completions_to_anthropic_messages
+    status: synthetic_only
+    scenarios:
+      - openai_legacy/anthropic-json-sse-error
+    providers:
+      synthetic:
+        status: synthetic_only
+  - id: external_model.anthropic.response.context_window
+    scopes:
+      - openai_chat_completions_to_anthropic_messages
+    status: synthetic_only
+    scenarios:
+      - openai_legacy/anthropic-json-sse-error
+    providers:
+      synthetic:
+        status: synthetic_only
+  - id: external_model.anthropic.error
+    scopes:
+      - openai_chat_completions_to_anthropic_messages
+    status: synthetic_only
+    scenarios:
+      - openai_legacy/anthropic-json-sse-error
+    providers:
+      synthetic:
+        status: synthetic_only
+  - id: responses.native.mcp_admission_untrusted_excluded
+    scopes:
+      - openai_mcp_connector
+      - responses_native_passthrough
+    status: synthetic_only
+    scenarios:
+      - responses/mcp-tool-admission-untrusted-direct
+    providers:
+      synthetic:
+        status: synthetic_only
+  - id: external_model.anthropic.response.null_cache_usage
+    scopes:
+      - openai_chat_completions_to_anthropic_messages
+    status: synthetic_only
+    scenarios:
+      - openai_legacy/anthropic-json-sse-error
+    providers:
+      synthetic:
+        status: synthetic_only
+  - id: responses.chat.tools.orphan_output_projection
+    scopes:
+      - openai_responses_to_chat_completions
+    status: synthetic_only
+    scenarios:
+      - responses/chat-orphan-tool-output
+    providers:
+      synthetic:
+        status: synthetic_only
+  - id: external_model.anthropic.request.legacy_sampling
+    scopes:
+      - openai_chat_completions_to_anthropic_messages
+    status: synthetic_only
+    scenarios:
+      - openai_legacy/anthropic-json-sse-error
+    providers:
+      synthetic:
+        status: synthetic_only
+  # Covers sampling preservation, backend errors, and a conflicting native default.
+  - id: external_model.anthropic.request.version_sampling
+    scopes:
+      - openai_chat_completions_to_anthropic_messages
+    status: synthetic_only
+    scenarios:
+      - openai_legacy/anthropic-version-sampling
+    providers:
+      synthetic:
+        status: synthetic_only
+  - id: responses.chat.access_programs
+    scopes:
+      - openai_responses_to_chat_completions
+    status: synthetic_only
+    scenarios:
+      - responses/chat-basic-nonstream
+      - responses/chat-unrepresentable-parameters
+    providers:
+      synthetic:
+        status: synthetic_only
+  - id: responses.request.object_document_input
+    scopes:
+      - responses_native_passthrough
+    status: synthetic_only
+    scenarios:
+      - responses/object-document-input
+    providers:
+      synthetic:
+        status: synthetic_only
+  - id: responses.agentic.mcp_rewrite_preservation
+    scopes:
+    - responses_agentic_loop
+    status: synthetic_only
+    scenarios:
+    - responses/mcp-request-preservation
+    providers:
+      synthetic:
+        status: synthetic_only
+  - id: messages.request.degrade_mid_conversation_system
+    scopes:
+      - messages_to_chat_completions
+    status: synthetic_only
+    scenarios:
+      - messages/degrade-features
+    providers:
+      synthetic:
+        status: synthetic_only
+  - id: responses.native.mcp_structured_result_projection
+    scopes:
+      - responses_native_passthrough
+    status: synthetic_only
+    scenarios:
+      - responses/mcp-structured-result-projection
+    providers:
+      synthetic:
+        status: synthetic_only
+    reason: Native-boundary projection evidence only. MCP execution and both output paths are covered through the real proxy by the OpenAI SDK tests; independent MCP callouts are outside the one-exchange replay model.
+  - id: messages.request.image_input
+    scopes:
+      - messages_to_chat_completions
+    status: synthetic_only
+    scenarios:
+      - messages/image-input
+    providers:
+      synthetic:
+        status: synthetic_only
+  - id: messages.request.image_text_only_rejection
+    scopes:
+      - messages_to_chat_completions
+    status: synthetic_only
+    scenarios:
+      - messages/image-text-only
+    providers:
+      synthetic:
+        status: synthetic_only
+  - id: messages.request.tool_result_image_rejection
+    scopes:
+      - messages_to_chat_completions
+    status: synthetic_only
+    scenarios:
+      - messages/tool-result-image
+    providers:
+      synthetic:
+        status: synthetic_only
+  - id: external_model.anthropic.request.multiple_choices
+    scopes:
+      - openai_chat_completions_to_anthropic_messages
+    status: synthetic_only
+    scenarios:
+      - openai_legacy/anthropic-version-sampling
+    providers:
+      synthetic:
+        status: synthetic_only
+  - id: messages.error.upstream_midstream
+    scopes:
+      - messages_to_chat_completions
+    status: synthetic_only
+    scenarios:
+      - messages/upstream-error-midstream
+    providers:
+      synthetic:
+        status: synthetic_only
+  - id: responses.chat.web_search_interrupted
+    scopes:
+      - openai_responses_to_chat_completions
+    status: synthetic_only
+    scenarios:
+      - responses/chat-web-search-interrupted
+      - responses/chat-web-search-interrupted-stream
+    providers:
+      synthetic:
+        status: synthetic_only
+    reason: Controlled truncated arguments with a length terminal on both transports. The SDK tests also exercise the full hosted-search pipeline, content-filter interruptions, empty arguments, and no-dispatch behavior.
+  - id: responses.request.resolved_function_file_input
+    scopes:
+      - responses_native_passthrough
+    status: synthetic_only
+    reason: Replay covers extraction after file resolution. Metadata filename fallback is covered by tests/integration/tests/suite/examples/openai_doc_extract.rs and tests/integration/sdk/openai/test_openai_responses_vllm.py with local Files API servers; independent file callouts are outside the one-exchange replay model.
+    scenarios:
+      - responses/resolved-function-file-input
     providers:
       synthetic:
         status: synthetic_only

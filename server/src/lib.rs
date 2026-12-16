@@ -4,21 +4,27 @@
 //! Server bootstrap for Praxis AI.
 
 mod fd_limit;
+#[cfg(any(feature = "openai-mcp-tools", feature = "anthropic-mcp-connector-filter"))]
+mod mcp_request_named;
 pub(crate) mod pipelines;
 #[cfg(feature = "_store-backend")]
 pub mod readiness;
+#[cfg(feature = "_store-backend")]
+pub(crate) mod reaper;
 pub(crate) mod reload;
 mod server;
-#[cfg(feature = "_store-backend")]
-mod store_config;
 #[cfg(feature = "_store-backend")]
 pub mod store_provision;
 mod subrequest;
 pub(crate) mod watcher;
 pub use pipelines::resolve_pipelines;
+#[cfg(feature = "complexity-policy")]
+pub use pipelines::validate_complexity_policy_pipeline;
 #[cfg(feature = "_store-backend")]
 pub use pipelines::validate_pipelines_with_store_wiring;
-pub use praxis_ai_filters::install_pipeline_extensions;
+#[cfg(feature = "openai-responses")]
+pub use pipelines::{agentic_request_body_cap, prepare_agentic_budget_entries};
+pub use praxis_ai_filters::{InFlightRegistry, install_pipeline_extensions, seed_guardrail_callout_metrics};
 pub use praxis_core::logging::init_tracing;
 pub use server::{
     check_root_privilege, fatal, fips_blocker, install_crypto_provider, resolve_config_path, run_server,

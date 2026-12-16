@@ -1,8 +1,8 @@
 # MCP Streaming Callout Transport
-# Requires `--features openai-mcp-tools,store-sqlite` because these filters are opt-in.
+# Requires `--features openai-agentic-loop,openai-mcp-tools,store-sqlite` because these filters are opt-in.
 #
 # Demonstrates MCP tool calls over the filtered-subrequest transport with SSE
-# streaming support. The openai_mcp_dispatch filter executes MCP calls against
+# streaming support. The openai_mcp_connector filter executes MCP calls against
 # server URLs supplied in the client request, routing them through a filtered
 # outbound chain that can observe and stamp headers without selecting an
 # upstream (the MCP transport itself stages the destination).
@@ -15,21 +15,10 @@
 #   SSE streams are classified as 413 per the configured max_result_bytes.
 #
 # Outbound chain requirements:
-#   The openai_mcp_streaming_selector filter is required in any MCP outbound
-#   chain to enable SSE transport negotiation. For an INLINE outbound_chain
-#   (name + filters), the selector is auto-injected as the first entry; you do
-#   NOT add it manually. For a NAMED outbound_chain (a top-level filter_chains
-#   reference), you MUST list `- filter: openai_mcp_streaming_selector` as the
-#   first, unconditional filter or the proxy refuses to start.
-#
-# StreamBuffer validation:
-#   A response-body-buffering (StreamBuffer) filter in the MCP outbound_chain
-#   is rejected at boot, since SSE streams must be consumed incrementally and
-#   cannot be buffered.
-#
-# This example uses an INLINE outbound_chain for openai_mcp_dispatch, so the
-# selector is auto-injected. Only the request-stamping headers filter is
-# explicitly listed.
+#   Praxis binds the connector's inline or named outbound_chain and requests
+#   streamed replies per exchange. At startup it rejects a chain containing a
+#   filter that buffers the response body (StreamBuffer), since SSE streams
+#   must be consumed incrementally.
 #
 # Example request:
 #
@@ -48,7 +37,7 @@
 #     }'
 #
 # Build:
-#   cargo build -p praxis-ai-proxy --features openai-mcp-tools,store-sqlite
+#   cargo build -p praxis-ai-proxy --features openai-agentic-loop,openai-mcp-tools,store-sqlite
 
 listeners:
   - name: ai-gateway
@@ -80,8 +69,6 @@ filter_chains:
         responses_table: openai_responses
         conversations_table: openai_conversations
 
-      - filter: openai_mcp_tool_resolve
-        timeout_ms: 5000
 
       - filter: iterative_request_router
         initial_step: inference
@@ -102,23 +89,22 @@ filter_chains:
               # request.
               - filter: openai_stream_events
 
-              # Request-phase dispatcher: executes MCP calls prepared by the
-              # loop owner. The outbound_chain is INLINE (name + filters), so
-              # openai_mcp_streaming_selector is auto-injected as the first
-              # entry; we only list the request-stamping headers filter here.
+              # The connector discovers tools before inference and executes
+              # selections on re-entry. Every exchange uses this chain. The
+              # streaming selector is supplied for the inline definition.
               #
-              # This filter runs inside an iterative_request_router step, whose
-              # pipeline is built with an empty named-chain map, so only inline
-              # outbound_chain definitions are supported here (top-level
-              # filter_chains references cannot resolve).
-              #
-              # Do NOT put static credentials in this chain: MCP destinations
-              # are client-selected (server_url), so a blanket credential header
-              # would leak to attacker-chosen hosts.
-              - filter: openai_mcp_dispatch
+              # Keep blanket credentials out of this chain when server_url
+              # can select the target. Use per-target authorization instead.
+              - filter: openai_mcp_connector
+                # Accept MCP tools that name their own `server_url`.
+                require_connector: false
+                discovery_timeout_ms: 5000
                 outbound_chain:
-                  name: mcp-dispatch-outbound
+                  name: mcp-connector-outbound
                   filters:
+                    - filter: policy
+                      config_path: examples/configs/openai/responses/mcp-egress.ppe.yaml
+                      body_access: read_only
                     - filter: headers
                       request_set:
                         - name: X-MCP-Client

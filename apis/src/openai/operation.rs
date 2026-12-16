@@ -7,16 +7,62 @@
 //! `ai_operation` classifier can identify requests. The `OpenAPI` contract
 //! half lives in the `openapi` submodule and depends on `utoipa`.
 
-#[cfg(any(feature = "openai-conversations", feature = "openai-responses-openapi"))]
+#[cfg(any(
+    feature = "openai-conversations",
+    feature = "openai-files",
+    feature = "openai-responses-openapi",
+    feature = "openai-vector-stores"
+))]
 mod openapi;
 
-#[cfg(any(feature = "openai-conversations", feature = "openai-responses-openapi"))]
+/// Shared conformance test helpers.
+#[cfg(test)]
+#[cfg(any(
+    all(
+        feature = "openai-conversations",
+        feature = "_store-postgres",
+        feature = "store-sqlite"
+    ),
+    feature = "openai-files",
+    feature = "openai-vector-stores"
+))]
+#[expect(clippy::allow_attributes, reason = "blanket test suppressions")]
+#[allow(
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    clippy::too_many_lines,
+    reason = "tests"
+)]
+pub(crate) mod conformance;
+
+#[cfg(all(
+    test,
+    any(
+        feature = "openai-conversations",
+        feature = "openai-files",
+        feature = "openai-vector-stores"
+    )
+))]
+pub(crate) use openapi::collect_component_references;
+#[cfg(any(
+    feature = "openai-conversations",
+    feature = "openai-files",
+    feature = "openai-responses-openapi",
+    feature = "openai-vector-stores"
+))]
 pub(crate) use openapi::{
     MediaTypeSpec, OwnedOperationContract, RequestBodySpec, ResponseSpec, SchemaBinding, implementation_openapi,
     schema_binding,
 };
-#[cfg(feature = "openai-conversations")]
-pub(crate) use openapi::{ParameterLocation, ParameterSpec};
+#[cfg(any(
+    feature = "openai-conversations",
+    feature = "openai-files",
+    feature = "openai-vector-stores"
+))]
+pub(crate) use openapi::{ParameterLocation, ParameterSpec, path_parameter, query_parameter};
+#[cfg(any(feature = "openai-conversations", feature = "openai-vector-stores"))]
+pub(crate) use openapi::{ResponseHeaderSpec, retry_after_schema};
 
 use crate::operation::{
     ApplicationProtocol, HandlingMode, HttpMethod, OperationEntry, OperationSpec, RequestBody, Transport,
@@ -37,7 +83,12 @@ pub struct OpenAiOperationSpec {
     /// Path as it appears in the OpenAI spec, without `/v1`.
     pub spec_path: &'static str,
     /// Contract generated into the implementation `OpenAPI` document.
-    #[cfg(any(feature = "openai-conversations", feature = "openai-responses-openapi"))]
+    #[cfg(any(
+        feature = "openai-conversations",
+        feature = "openai-files",
+        feature = "openai-responses-openapi",
+        feature = "openai-vector-stores"
+    ))]
     pub(crate) owned_contract: Option<OwnedOperationContract>,
 }
 
@@ -86,16 +137,51 @@ impl OpenAiOperationSpec {
 
     /// Whether Praxis owns this operation's externally visible contract.
     ///
-    /// Contract ownership is `OpenAPI` generation policy rather than runtime
-    /// identity, so it lives on the OpenAI wrapper beside the contract it
-    /// governs rather than on the shared handling mode.
+    /// True for `Transform` and `Local` operations. It describes ownership
+    /// only: `OpenAPI` generation is gated on a declared
+    /// `owned_contract`, not on this flag. It lives on
+    /// the OpenAI wrapper rather than on the shared handling mode.
     #[must_use]
     pub const fn owns_contract(&self) -> bool {
         matches!(self.runtime.mode, HandlingMode::Transform | HandlingMode::Local)
     }
 
+    /// Whether the operation declares an `OpenAPI` contract.
+    ///
+    /// Generation and conformance comparison are gated on this, not on
+    /// [`Self::owns_contract`]: a passthrough operation may still declare the
+    /// contract it will own once local handlers land. Always `false` when no
+    /// `OpenAPI` feature is compiled.
+    #[must_use]
+    pub const fn declares_contract(&self) -> bool {
+        #[cfg(any(
+            feature = "openai-conversations",
+            feature = "openai-files",
+            feature = "openai-responses-openapi",
+            feature = "openai-vector-stores"
+        ))]
+        {
+            self.owned_contract.is_some()
+        }
+        #[cfg(not(any(
+            feature = "openai-conversations",
+            feature = "openai-files",
+            feature = "openai-responses-openapi",
+            feature = "openai-vector-stores"
+        )))]
+        {
+            let _ = self;
+            false
+        }
+    }
+
     /// Return the locally owned `OpenAPI` contract, when applicable.
-    #[cfg(any(feature = "openai-conversations", feature = "openai-responses-openapi"))]
+    #[cfg(any(
+        feature = "openai-conversations",
+        feature = "openai-files",
+        feature = "openai-responses-openapi",
+        feature = "openai-vector-stores"
+    ))]
     pub(crate) const fn owned_contract(&self) -> Option<OwnedOperationContract> {
         self.owned_contract
     }

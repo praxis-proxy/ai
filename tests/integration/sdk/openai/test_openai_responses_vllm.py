@@ -3,7 +3,7 @@
 # requires-python = ">=3.11"
 # dependencies = [
 #     "httpx>=0.27,<1",
-#     "openai>=2.0,<4",
+#     "openai>=2.16,<4",
 #     "pytest>=8.0,<9",
 # ]
 # ///
@@ -17,7 +17,7 @@ gateway, persistence, tool-loop, and SDK protocol coverage. Tests marked
 ``real_inference`` or ``vllm_compat`` are skipped in simulator mode.
 
 Usage:
-    cargo build -p praxis-ai-proxy --features full,store-sqlite
+    cargo build -p praxis-ai-proxy --features full,openai-all,store-sqlite
     uv run tests/integration/sdk/openai/test_openai_responses_vllm.py -s
 """
 
@@ -35,7 +35,9 @@ import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any, ClassVar
+from unittest.mock import Mock
 from urllib.parse import urlparse
 
 import httpx
@@ -51,6 +53,10 @@ from openai import (
 )
 from openai.types.responses import ResponseCustomToolCall
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from mcp_sdk_harness import WEATHER_REPORT, McpSdkServer  # noqa: E402
+
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
@@ -58,25 +64,18 @@ from openai.types.responses import ResponseCustomToolCall
 VLLM_BASE_URL = os.environ.get("VLLM_BASE_URL", "http://127.0.0.1:8000")
 VLLM_MODEL = os.environ.get("VLLM_MODEL", "Qwen/Qwen3-0.6B")
 VLLM_TEST_BACKEND = os.environ.get("VLLM_TEST_BACKEND", "live")
+
+# The pinned Codex apply_patch grammar, read from the same vendored file the compat
+# filter recognizes so the SDK declares the exact grammar the backend constrains.
+APPLY_PATCH_GRAMMAR = (
+    Path(__file__).resolve().parents[4]
+    / "apis/src/openai/responses/openai_client_tool_compat/apply_patch.lark"
+).read_text()
 OGX_BASE_URL = os.environ.get("OGX_BASE_URL", "http://127.0.0.1:8321")
 PRAXIS_AI_BIN = os.environ.get("PRAXIS_AI_BIN")
 DATABASE_URL = os.environ.get("DATABASE_URL", "")
 REQUIRE_LIVE_WEB_SEARCH = os.environ.get("PRAXIS_TEST_REQUIRE_LIVE_WEB_SEARCH") == "1"
 CONFIG_PATH = "examples/configs/openai/responses/full-flow-agentic.yaml"
-AGENTIC_CONFIG_PATH = "examples/configs/openai/responses/agentic-loop.yaml"
-IRR_STREAMING_CONFIG_PATH = (
-    "examples/configs/openai/responses/irr-terminal-streaming.yaml"
-)
-CHAT_STREAMING_CONFIG_PATH = (
-    "examples/configs/openai/responses/responses-to-chat-completions.yaml"
-)
-REASONING_CONFIG_PATH = (
-    "examples/configs/openai/responses/responses-to-chat-completions-reasoning.yaml"
-)
-COMPACT_CONFIG_PATH = "examples/configs/openai/responses/compact.yaml"
-WEB_SEARCH_CHAT_STREAMING_CONFIG_PATH = (
-    "examples/configs/openai/responses/web-search-chat-completions.yaml"
-)
 # The full-flow example trusts these only after an authentication gateway has
 # overwritten them. This harness connects directly to Praxis, so it emulates
 # that boundary for clients using the full-flow configuration.
@@ -84,12 +83,18 @@ TRUSTED_OWNER_HEADERS = {
     "x-auth-tenant": "test-tenant",
     "x-auth-user": "test-user",
 }
-CLIENT_TOOL_COMPAT_CONFIG_PATH = (
-    "examples/configs/openai/responses/client-tool-compat.yaml"
-)
-CLIENT_TOOL_COMPAT_CHAT_CONFIG_PATH = (
-    "examples/configs/openai/responses/client-tool-compat-chat-completions.yaml"
-)
+# These emulated values are normally established by a trusted authentication
+# boundary and captured into the dedicated MCP credential/assertion slots.
+TRUSTED_MCP_HEADERS = {
+    "x-user-mcp-key": "sdk-mcp-user-key",
+    "x-mcp-authorized": "Bearer sdk-mcp-authorized",
+}
+# The full-flow binding router maps model "vllm-chat" to the Chat Completions
+# backend — the ONLY route that runs openai_responses_to_chat_completions. Every
+# Chat-translation test MUST send this model or it silently routes to the native
+# Responses backend instead. The writer's chat_translation_model kwarg then
+# rewrites the body model (instance A) at whatever the live Chat backend serves.
+CHAT_TRANSLATION_MODEL = "vllm-chat"
 TTFT_CONFIG_PATH = "examples/configs/time-to-first-token.yaml"
 
 TERMINAL_RESPONSE_EVENTS = {
@@ -97,6 +102,15 @@ TERMINAL_RESPONSE_EVENTS = {
     "response.completed",
     "response.failed",
     "response.incomplete",
+}
+WEB_SEARCH_FR = {"type": "web_search", "user_location": {"type": "approximate", "country": "FR"}}
+WEB_SEARCH_PREVIEW_FR = {
+    "type": "web_search_preview",
+    "user_location": {"type": "approximate", "country": "FR"},
+}
+WEB_SEARCH_PREVIEW_DE = {
+    "type": "web_search_preview",
+    "user_location": {"type": "approximate", "country": "DE"},
 }
 
 if VLLM_TEST_BACKEND not in {"live", "simulator"}:
@@ -121,6 +135,14 @@ def requires_vllm_compat(test):
     return pytest.mark.skipif(
         VLLM_TEST_BACKEND != "live",
         reason="test requires real vLLM compatibility behavior",
+    )(test)
+
+
+def requires_simulator(test):
+    """Mark a deterministic simulator-only test and skip it in live mode."""
+    return pytest.mark.skipif(
+        VLLM_TEST_BACKEND != "simulator",
+        reason="test requires deterministic simulator behavior",
     )(test)
 
 
@@ -151,7 +173,7 @@ def _find_binary() -> str:
         if os.path.isfile(candidate):
             return candidate
     raise FileNotFoundError(
-        "praxis-ai binary not found: run `cargo build -p praxis-ai-proxy --features full` first"
+        "praxis-ai binary not found: run `cargo build -p praxis-ai-proxy --features full,openai-all,store-sqlite` first"
     )
 
 
@@ -266,21 +288,41 @@ def _load_example_config(
     return config
 
 
-def _write_example_config(
-    example_path: str,
-    praxis_port: int,
-    *,
-    backend_endpoint: str | None = None,
-    db_path: str | None = None,
-) -> str:
-    return _persist_config(
-        _load_example_config(
-            example_path,
-            praxis_port,
-            backend_endpoint=backend_endpoint,
-            db_path=db_path,
-        )
+def _drop_clock_mcp_server(config: str) -> str:
+    """Leave the weather server alone behind the example's broker."""
+    server = (
+        "                        - name: clock\n"
+        "                          cluster: clock-mcp\n"
+        "                          path: /mcp\n"
+        '                          tool_prefix: "clock_"\n'
+        "                          discover: true\n"
     )
+    # A URL connector has already replaced the broker and its servers.
+    assert config.count(server) == ("name: mcp-broker" in config), config
+    return config.replace(server, "")
+
+
+def _use_url_connector(config: str, server_url: str) -> str:
+    """Replace the example's broker connector and its outbound chain with a URL
+    connector and a chain that holds only ``policy``.
+
+    Tests of client-selected ``server_url`` targets need
+    ``require_connector: false``, which a ``broker_path`` connector rejects and
+    which requires an ``outbound_chain`` holding ``policy``.
+    """
+    start = config.index("                    broker_path: /mcp\n")
+    end_anchor = "                        - name: clock-mcp\n"
+    end = config.index(end_anchor, start) + len(end_anchor)
+    chain = (
+        f"                    server_url: {server_url}\n"
+        "                outbound_chain:\n"
+        "                  name: mcp-egress\n"
+        "                  filters:\n"
+        "                    - filter: policy\n"
+        "                      config_path: examples/configs/openai/responses/mcp-egress.ppe.yaml\n"
+        "                      body_access: read_only\n"
+    )
+    return config[:start] + chain + config[end:]
 
 
 def _write_full_flow_config(
@@ -290,30 +332,178 @@ def _write_full_flow_config(
     *,
     backend_endpoint: str | None = None,
     search_port: int | None = None,
+    mcp_endpoint: str | None = None,
+    clock_mcp_endpoint: str | None = None,
     nemo_port: int | None = None,
     max_event_bytes: int | None = None,
+    chat_rewrite_model: str | None = None,
+    chat_translation_model: str | None = None,
+    reasoning_dialect: str | None = None,
+    compact_inference_port: int | None = None,
+    compact_default_model: str | None = None,
+    vector_store_endpoint: str | None = None,
+    ogx_endpoint: str | None = None,
+    files_api_path: str | None = None,
+    file_url_origin: str | None = None,
+    web_search_provider: str = "brave",
+    tool_admission: str | None = None,
+    require_connector: bool | None = None,
+    url_connector: bool = False,
+    mcp_minimum_approval: str | None = None,
+    max_retained_bytes: int | None = None,
 ) -> str:
     """Patch the shared full-flow example for live or recording backends."""
+    resolved_backend = backend_endpoint or _vllm_endpoint()
     config = _load_example_config(
         CONFIG_PATH,
         praxis_port,
-        backend_endpoint=backend_endpoint or _vllm_endpoint(),
+        backend_endpoint=resolved_backend,
     )
-    config = config.replace("127.0.0.1:9999", _ogx_endpoint())
+    if tool_admission is not None:
+        # Inject an operator metadata-admission policy under the resolver so the
+        # SDK suite can exercise protected mode (#1724).
+        marker = "              - filter: openai_mcp_connector\n"
+        assert config.count(marker) == 1, config
+        config = config.replace(marker, marker + "".join("        " + line for line in tool_admission.splitlines(keepends=True)))
+    if require_connector is not None:
+        marker = "                require_connector: true\n"
+        assert config.count(marker) == 1, config
+        config = config.replace(
+            marker,
+            f"                require_connector: {str(require_connector).lower()}\n",
+        )
+    if url_connector or require_connector is False:
+        config = _use_url_connector(config, mcp_endpoint or "http://127.0.0.1:8001/mcp")
+    config = config.replace("127.0.0.1:9999", ogx_endpoint or _ogx_endpoint())
     # The unified gateway wires openai_web_search_dispatch into the IRR; its config
-    # resolves ${WEB_SEARCH_API_KEY} at startup and fails closed when unset.
-    # These vLLM turns never emit a web_search_call, so a literal placeholder
-    # key keeps the dispatcher inert while letting the binary start.
-    config = config.replace("api_key: ${WEB_SEARCH_API_KEY}", "api_key: test-key")
+    # resolves the `env_var: WEB_SEARCH_API_KEY` source at startup and fails closed
+    # when unset. These vLLM turns never emit a web_search_call, so a literal inline
+    # key keeps the dispatcher inert while letting the binary start. The Tavily
+    # provider rejects ``user_credential`` at startup, so a Tavily test replaces
+    # the whole provider block below instead of swapping in the placeholder key.
+    if web_search_provider != "tavily":
+        config = config.replace(
+            "env_var: WEB_SEARCH_API_KEY", "value: test-key"
+        )
+    else:
+        provider_block = (
+            "                provider: brave\n"
+            "                api_key:\n"
+            "                  env_var: WEB_SEARCH_API_KEY\n"
+            "                # Require the per-user key captured by the outer\n"
+            "                # callout_credentials filter. The secret is injected only at\n"
+            "                # the exact resolved provider authority.\n"
+            "                user_credential: brave_search\n"
+        )
+        assert config.count(provider_block) == 1, config
+        config = config.replace(
+            provider_block,
+            "                provider: tavily\n"
+            "                api_key:\n"
+            "                  env_var: TAVILY_API_KEY\n",
+        )
+    if chat_rewrite_model is not None:
+        # The native Chat ingress model policy (instance B) rewrites the
+        # client-facing ``codex-*`` alias and the default model to the example's
+        # placeholder. Retarget both at the model the live Chat backend actually
+        # serves so the rewritten name is accepted rather than 404'd.
+        assert config.count("llama-3.3-70b") == 2, config
+        config = config.replace("llama-3.3-70b", chat_rewrite_model)
+    if chat_translation_model is not None:
+        # Model-rewrite instance A (path /v1/responses) ships the identity alias
+        # ``vllm-chat`` -> ``vllm-chat``. Retarget ONLY the alias value at the
+        # model the live Chat backend actually serves. The router key
+        # (x-praxis-ai-model) was frozen from the ORIGINAL body before this
+        # filter, so cluster selection still binds chat-completions-backend while
+        # the translated POST /v1/chat/completions carries an accepted model.
+        anchor = '"vllm-chat": "vllm-chat"'
+        assert config.count(anchor) == 1, config
+        config = config.replace(anchor, f'"vllm-chat": "{chat_translation_model}"')
+    if reasoning_dialect is not None:
+        # full-flow hardcodes ``dialect: vllm`` on openai_responses_to_chat_completions.
+        # Retarget it so the dialect=none fail-closed path survives convergence
+        # (passing "vllm" is a no-op that still runs the drift guard).
+        assert config.count("dialect: vllm") == 1, config
+        config = config.replace("dialect: vllm", f"dialect: {reasoning_dialect}")
+    if compact_inference_port is not None:
+        # Retarget ONLY the openai_responses_compact summarization callout at the
+        # deterministic mock while the shared inference backend keeps serving real
+        # model turns, so the mock records summarizer callouts alone. The 3001
+        # cluster was already rewritten to ``resolved_backend`` by the loader.
+        compact_anchor = "        cluster: chat-completions-backend\n        # Summarizer"
+        assert config.count(compact_anchor) == 1, config
+        config = config.replace(
+            compact_anchor,
+            "        cluster: compact-mock\n"
+            "        path: /summary\n"
+            "        outbound_chain:\n"
+            "          name: compact-outbound\n"
+            "          filters:\n"
+            "            - filter: headers\n"
+            "              request_set: [{name: x-summarizer, value: compact}]\n"
+            "        # Summarizer",
+        )
+        config = config.replace(
+            "\nclusters:\n",
+            f'\nclusters:\n  - name: compact-mock\n    endpoints: ["127.0.0.1:{compact_inference_port}"]\n',
+            1,
+        )
+    if compact_default_model is not None:
+        # The summarizer callout body's model defaults to the compact filter's
+        # default_model; retarget it at the model the mock/backend expects.
+        assert config.count("default_model: gpt-4o-mini") == 1, config
+        config = config.replace(
+            "default_model: gpt-4o-mini",
+            f"default_model: {compact_default_model}",
+        )
+    if vector_store_endpoint is not None:
+        # Retarget the IRR openai_file_search_dispatch at the test vector store
+        # (a recording shim or OGX directly). The deferred ogx_files credential
+        # binds to this authority, so Authorization is injected at the callout.
+        anchor = "vector_store_url: http://127.0.0.1:3002"
+        assert config.count(anchor) == 1, config
+        config = config.replace(
+            anchor, f"vector_store_url: http://{vector_store_endpoint}"
+        )
+    if files_api_path is not None:
+        anchor = "      - filter: openai_file_resolve\n        cluster: files-api\n"
+        assert config.count(anchor) == 1, config
+        config = config.replace(
+            anchor, anchor + f"        path: {files_api_path}\n"
+        )
+    if file_url_origin is not None:
+        # full-flow omits allowed_file_url_origins (file_url downloads default to
+        # the public-only policy). Permit the loopback file_url stub used by the
+        # file-resolve outbound-chain test. ``on_missing: reject`` is unique.
+        anchor = "        on_missing: reject\n"
+        assert config.count(anchor) == 1, config
+        config = config.replace(
+            anchor,
+            "        allowed_file_url_origins:\n"
+            f'          - "{file_url_origin}"\n' + anchor,
+        )
     if search_port is not None:
-        search_anchor = "api_key: test-key\n                # Require the per-user key"
+        search_anchor = "value: test-key\n                # Require the per-user key"
         assert config.count(search_anchor) == 1
         config = config.replace(
             search_anchor,
-            "api_key: test-key\n"
+            "value: test-key\n"
             f"                base_url: http://127.0.0.1:{search_port}\n"
             "                # Require the per-user key",
         )
+    if mcp_endpoint is not None:
+        # The broker reaches each MCP server through its cluster and keeps the
+        # /mcp path, so only the cluster endpoints change. A test that passes
+        # one endpoint gets a broker with the weather server only.
+        for example_port, endpoint in ((8001, mcp_endpoint), (8002, clock_mcp_endpoint)):
+            if endpoint is None:
+                config = _drop_clock_mcp_server(config)
+                continue
+            parsed = urlparse(endpoint)
+            assert parsed.path == "/mcp", endpoint
+            mcp_anchor = f'endpoints: ["127.0.0.1:{example_port}"]'
+            assert config.count(mcp_anchor) == 1, config
+            config = config.replace(mcp_anchor, f'endpoints: ["{parsed.netloc}"]')
     if nemo_port is not None:
         nemo_anchor = "http://127.0.0.1:3003/v1/checks"
         assert config.count(nemo_anchor) == 1
@@ -328,6 +518,22 @@ def _write_full_flow_config(
         )
         assert config.count(anchor) == 1
         config = config.replace(anchor, anchor + f"        max_event_bytes: {max_event_bytes}\n")
+    if mcp_minimum_approval is not None:
+        # Inject the operator approval floor onto openai_mcp_connector so the
+        # pipeline requires approval for every MCP call regardless of the client's
+        # per-tool require_approval (issue #1723).
+        anchor = "              - filter: openai_mcp_connector\n"
+        assert config.count(anchor) == 1, config
+        config = config.replace(
+            anchor,
+            anchor + f"                minimum_approval: {mcp_minimum_approval}\n",
+        )
+    if max_retained_bytes is not None:
+        anchor = "                max_infer_iters: 7\n"
+        assert config.count(anchor) == 1, config
+        config = config.replace(
+            anchor, anchor + f"                max_retained_bytes: {max_retained_bytes}\n"
+        )
     if compression:
         config = _enable_response_store_compression(config)
 
@@ -456,82 +662,26 @@ def _assert_stream_contract(
     return terminal
 
 
-def _write_reasoning_backend_config(
-    praxis_port: int,
-    db_path: str,
-    backend_port: int,
-    dialect: str = "vllm",
-    agentic: bool = False,
-) -> str:
-    """Patch the reasoning example to target a specific Chat backend port.
-
-    Identical to :func:`_write_reasoning_config` except the ``127.0.0.1:3001``
-    backend is pointed at ``backend_port`` (a capturing mock) so a test can
-    observe the exact Chat Completions request body the backend receives after
-    the proxy replays reasoning in the assistant reasoning field. When ``agentic``
-    is set, the ``openai_agentic_loop`` filter runs ahead of the translator so the
-    output collector records each round into the stored history.
-    """
-    config = _load_example_config(
-        REASONING_CONFIG_PATH,
-        praxis_port,
-        backend_endpoint=f"127.0.0.1:{backend_port}",
-        db_path=db_path,
-    )
-    config = config.replace("dialect: vllm", f"dialect: {dialect}")
-    if agentic:
-        config = config.replace(
-            "              - filter: openai_responses_to_chat_completions",
-            "              - filter: openai_agentic_loop\n\n              - filter: openai_responses_to_chat_completions",
-        )
-    config = _patch_store_backend(config, db_path)
-
-    return _persist_config(config)
-
-
 @qualification_profile("supporting")
-def test_reasoning_config_writers_inherit_root_override(tmp_path, monkeypatch):
-    """Keep every reasoning fixture compatible with the root-run GPU worker."""
+def test_full_flow_config_writer_inherits_root_override(tmp_path, monkeypatch):
+    """Keep the converged full-flow writer compatible with the root-run GPU worker."""
     monkeypatch.setattr(os, "geteuid", lambda: 0)
     db_path = str(tmp_path / "responses.db")
-    paths = [
-        _write_example_config(
-            REASONING_CONFIG_PATH,
-            18_080,
-            backend_endpoint=_vllm_endpoint(),
-            db_path=db_path,
-        ),
-        _write_reasoning_backend_config(18_081, db_path, 18_082),
-    ]
+    path = _write_full_flow_config(
+        18_080,
+        db_path,
+        backend_endpoint=_vllm_endpoint(),
+        chat_translation_model=VLLM_MODEL,
+        reasoning_dialect="vllm",
+        require_connector=False,
+    )
     try:
-        for path in paths:
-            with open(path) as config_file:
-                config = config_file.read()
-            assert config.count("allow_root: true") == 1, config
+        with open(path) as config_file:
+            config = config_file.read()
+        assert config.count("allow_root: true") == 1, config
+        assert config.count("require_connector: false") == 1, config
     finally:
-        for path in paths:
-            os.unlink(path)
-
-
-def _write_compact_config(
-    praxis_port: int,
-    db_path: str,
-    compaction_port: int,
-) -> str:
-    """Patch the compact example for inference and a deterministic summary."""
-    config = _load_example_config(COMPACT_CONFIG_PATH, praxis_port)
-    config = config.replace("127.0.0.1:9999", _ogx_endpoint())
-    config = config.replace(
-        "http://localhost:11434/v1/chat/completions",
-        f"http://127.0.0.1:{compaction_port}/v1/chat/completions",
-    )
-    config = config.replace(
-        "default_model: llama3.2:1b", f"default_model: {VLLM_MODEL}"
-    )
-    config = config.replace("timeout_ms: 60000", "timeout_ms: 300000")
-    config = config.replace("127.0.0.1:11434", _vllm_endpoint())
-    config = _patch_store_backend(config, db_path)
-    return _persist_config(config)
+        os.unlink(path)
 
 
 @qualification_profile("supporting")
@@ -539,8 +689,7 @@ def _write_compact_config(
     ("writer", "args", "postgres_port"),
     [
         (_write_full_flow_config, (18_080, "/unused.db"), 9999),
-        (_write_compact_config, (18_080, "/unused.db", 18_081), 9999),
-        (_write_compact_config, (18_080, "/unused.db", 18_081), 11434),
+        (_write_full_flow_config, (18_080, "/unused.db"), 3001),
     ],
 )
 def test_store_url_survives_endpoint_rewrites(writer, args, postgres_port, monkeypatch):
@@ -553,40 +702,6 @@ def test_store_url_survives_endpoint_rewrites(writer, args, postgres_port, monke
         assert f'database_url: "{database_url}"' in config
     finally:
         os.unlink(path)
-
-
-def _write_web_search_chat_streaming_config(
-    praxis_port: int, search_port: int, backend_endpoint: str
-) -> str:
-    """Patch the streaming web-search-through-Chat example for testing.
-
-    Points the loop at the selected Chat backend and swaps the Brave provider's
-    ``${WEB_SEARCH_API_KEY}`` placeholder for the in-process mock search server.
-    """
-    config = _load_example_config(WEB_SEARCH_CHAT_STREAMING_CONFIG_PATH, praxis_port)
-    config = config.replace(
-        '- "127.0.0.1:3001"',
-        f'- "{backend_endpoint}"\n'
-        "                    read_timeout_ms: 300000",
-    )
-    config = config.replace(
-        "- filter: openai_web_search_dispatch\n"
-        "                provider: brave\n"
-        "                api_key: ${WEB_SEARCH_API_KEY}",
-        "- filter: openai_web_search_dispatch\n"
-        "                provider: brave\n"
-        "                api_key: test-key\n"
-        f"                base_url: http://127.0.0.1:{search_port}",
-    )
-    # The provider callout targets a loopback mock, so the executor's SSRF check
-    # requires the operator opt-in on the outbound pipeline.
-    config = config.replace(
-        "allow_private_endpoints: true",
-        "allow_private_endpoints: true\n  allow_private_upstreams: true",
-    )
-
-    path = _persist_config(config)
-    return path
 
 
 def _wait_for_proxy(
@@ -639,31 +754,35 @@ def _wait_for_proxy(
 
 
 class MCPHandler(BaseHTTPRequestHandler):
-    """Streamable HTTP MCP server with deterministic weather/time tools."""
+    """Mock MCP server for replies a real server cannot produce on demand.
 
-    authorization_headers: ClassVar[list[str | None]] = []
+    Every other test uses the real servers in ``mcp_sdk_server.py``.
+    """
 
-    _tool_call_count = 0
-    _tool_call_count_lock = threading.Lock()
+    structured_content: ClassVar[dict] = {}
+    _request_count = 0
 
     @classmethod
-    def tool_call_count(cls) -> int:
-        """Return the number of tool calls received by this test process."""
-        with cls._tool_call_count_lock:
-            return cls._tool_call_count
+    def request_count(cls) -> int:
+        """Return the number of MCP requests received by this handler class."""
+        return cls._request_count
 
     def do_POST(self):
-        type(self).authorization_headers.append(self.headers.get("Authorization"))
+        type(self)._request_count += 1
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
         req = json.loads(body)
         method = req.get("method")
         rid = req.get("id")
 
         if method == "initialize":
+            # Answer with the requested version when this server supports it,
+            # as MCP lifecycle negotiation requires.
+            requested = (req.get("params") or {}).get("protocolVersion")
+            supported = {"2025-03-26", "2025-06-18"}
             self._json_rpc(
                 rid,
                 {
-                    "protocolVersion": "2025-03-26",
+                    "protocolVersion": requested if requested in supported else "2025-06-18",
                     "capabilities": {"tools": {"listChanged": False}},
                     "serverInfo": {"name": "weather-mock", "version": "0.1.0"},
                 },
@@ -686,73 +805,16 @@ class MCPHandler(BaseHTTPRequestHandler):
                                 "additionalProperties": False,
                             },
                         },
-                        {
-                            "name": "get_time",
-                            "description": "Get the current local time for a city",
-                            "inputSchema": {
-                                "type": "object",
-                                "properties": {"city": {"type": "string"}},
-                                "required": ["city"],
-                                "additionalProperties": False,
-                            },
-                        },
-                        {
-                            "name": "get_weather_map",
-                            "description": "Get a weather map image link for a city",
-                            "inputSchema": {
-                                "type": "object",
-                                "properties": {"city": {"type": "string"}},
-                                "required": ["city"],
-                                "additionalProperties": False,
-                            },
-                        },
                     ]
                 },
             )
         elif method == "tools/call":
-            with self._tool_call_count_lock:
-                type(self)._tool_call_count += 1
-            params = req.get("params", {})
-            tool_name = params.get("name")
-            city = params.get("arguments", {}).get("city", "unknown")
-            if tool_name == "get_weather_map":
-                # Non-text MCP content: a resource_link block. The tool result is
-                # server-controlled and deterministic, so this exercises the
-                # proxy's lossless non-text serialization end to end -- through
-                # the wire and into the mcp_call output item the OpenAI SDK
-                # deserializes -- independent of the model's choices.
-                self._json_rpc(
-                    rid,
-                    {
-                        "content": [
-                            {
-                                "type": "resource_link",
-                                "uri": "file:///weather/paris-map.png",
-                                "name": "paris-weather-map",
-                                "mimeType": "image/png",
-                            }
-                        ]
-                    },
-                )
-            else:
-                result = (
-                    f"12:00 PM in {city}"
-                    if tool_name == "get_time"
-                    else f"72F and sunny in {city}"
-                )
-                self._json_rpc(
-                    rid, {"content": [{"type": "text", "text": result}]}
-                )
-        elif method == "ping":
-            self._json_rpc(rid, {})
+            self._json_rpc(rid, {"content": [], "structuredContent": self.structured_content})
         else:
             self._json_rpc(
                 rid,
                 None,
-                error={
-                    "code": -32601,
-                    "message": f"unknown method: {method}",
-                },
+                error={"code": -32601, "message": f"unknown method: {method}"},
             )
 
     def _json_rpc(self, rid, result, error=None):
@@ -772,25 +834,228 @@ class MCPHandler(BaseHTTPRequestHandler):
         pass
 
 
+class McpInvalidArgsBackendHandler(BaseHTTPRequestHandler):
+    """Deterministic native Responses backend that drives one schema-invalid
+    MCP tool call, then a final message once the gateway rejects it.
+
+    The handler is stateless: it replies based on whether the forwarded input
+    already carries the rejection (a ``function_call_output``), so it needs no
+    request counter and tolerates retries. On the first turn it emits a
+    ``function_call`` to the resolved ``get_weather`` function tool with a
+    type-invalid ``city`` argument; ``openai_mcp_connector`` must reject it against
+    the advertised ``inputSchema`` before any outbound ``tools/call``.
+    """
+
+    # ``city`` must be a string per the advertised schema; a number violates it,
+    # so the gateway rejects it before dispatch.
+    call_arguments: ClassVar[dict] = {"city": 42}
+    final_text: ClassVar[str] = "I passed the wrong type; let me correct it."
+
+    @staticmethod
+    def _encoded_tool(request_body: dict) -> str:
+        """The one function tool the resolver advertised for the MCP entry."""
+        (tool,) = request_body["tools"]
+        return tool["name"]
+
+    @staticmethod
+    def _already_rejected(request_body: dict) -> bool:
+        """True once the loop has fed the rejection back for a second turn."""
+        items = request_body.get("input")
+        if not isinstance(items, list):
+            return False
+        return any(
+            isinstance(item, dict) and item.get("type") == "function_call_output"
+            for item in items
+        )
+
+    def _output(self, request_body):
+        if self._already_rejected(request_body):
+            output = [
+                {
+                    "id": "msg_mcp_invalid_final",
+                    "type": "message",
+                    "status": "completed",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": self.final_text}],
+                }
+            ]
+        else:
+            output = [
+                {
+                    "id": "fc_mcp_invalid_1",
+                    "type": "function_call",
+                    "call_id": "call_mcp_invalid_1",
+                    "name": self._encoded_tool(request_body),
+                    "arguments": json.dumps(self.call_arguments),
+                    "status": "completed",
+                }
+            ]
+
+        return output
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", 0))
+        body = self.rfile.read(length) if length else b""
+        request_body = json.loads(body) if body else {}
+
+        output = self._output(request_body)
+        response = {
+            "id": f"resp_mcp_invalid_{time.time_ns()}",
+            "object": "response",
+            "created_at": int(time.time()),
+            "model": request_body.get("model", VLLM_MODEL),
+            "status": "completed",
+            "output": output,
+        }
+        if request_body.get("stream"):
+            events = [
+                {"type": "response.created", "sequence_number": 0,
+                 "response": {**response, "status": "in_progress", "output": []}},
+            ]
+            for index, item in enumerate(output):
+                events.extend([
+                    {"type": "response.output_item.added", "sequence_number": len(events),
+                     "output_index": index, "item": item},
+                    {"type": "response.output_item.done", "sequence_number": len(events) + 1,
+                     "output_index": index, "item": item},
+                ])
+            events.append({"type": "response.completed", "sequence_number": len(events),
+                           "response": response})
+            payload = b"".join(
+                f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode()
+                for event in events
+            )
+            content_type = "text/event-stream"
+        else:
+            payload = json.dumps(response).encode()
+            content_type = "application/json"
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+        self.wfile.flush()
+
+    def log_message(self, fmt, *args):
+        pass
+
+
+class McpSequentialBackendHandler(McpInvalidArgsBackendHandler):
+    """Emit one advertised MCP tool per round after receiving the prior result."""
+
+    final_text = "Both tools completed."
+
+    def _output(self, request_body):
+        assert request_body["parallel_tool_calls"] is False
+        inputs = request_body["input"]
+        if isinstance(inputs, str):
+            inputs = []
+        results = {
+            item["call_id"]: item["output"]
+            for item in inputs
+            if item["type"] == "function_call_output"
+        }
+        if "call_get_time" in results:
+            assert "12:00 PM" in results["call_get_time"]
+            return super()._output(request_body)
+        tool_name = "get_weather"
+        if "call_get_weather" in results:
+            assert "72F and sunny" in results["call_get_weather"]
+            tool_name = "get_time"
+        advertised_name = next(
+            tool["name"]
+            for tool in request_body["tools"]
+            if tool["type"] == "function" and tool["name"].endswith(tool_name)
+        )
+        return [
+            {
+                "id": f"fc_{tool_name}",
+                "type": "function_call",
+                "call_id": f"call_{tool_name}",
+                "name": advertised_name,
+                "arguments": json.dumps({"city": "Paris"}),
+                "status": "completed",
+            }
+        ]
+
+
+class OversizedStructuredMCPHandler(MCPHandler):
+    """A structured-only result that exceeds the full-flow dispatch allowance."""
+
+    structured_content: ClassVar[dict] = {"payload": "x" * 2_097_152}
+
+    def _json_rpc(self, rid, result, error=None):
+        try:
+            super()._json_rpc(rid, result, error)
+        except (BrokenPipeError, ConnectionResetError):
+            # The proxy can close the callout as soon as its byte cap is exceeded.
+            pass
+
+
+class McpStructuredResultBackendHandler(McpInvalidArgsBackendHandler):
+    """Scripts one valid ``get_weather`` call, then a final message."""
+
+    call_arguments: ClassVar[dict] = {"city": "Paris"}
+    final_text: ClassVar[str] = "done"
+    request_count = 0
+    captured_requests: ClassVar[list[dict]] = []
+
+    def _output(self, request_body):
+        type(self).captured_requests.append(request_body)
+        return super()._output(request_body)
+
+    def do_POST(self):
+        type(self).request_count += 1
+        super().do_POST()
+
+
 class BraveSearchHandler(BaseHTTPRequestHandler):
     """Mock Brave Search API returning canned results.
 
     Counts every dispatched query so tests can assert the web-search
-    provider is invoked exactly once per agentic round.
+    provider is invoked exactly once per agentic round. Captures request
+    headers so country-forwarding tests can assert ``X-Loc-Country``.
     """
 
     #: Total queries served across all instances since the last reset.
     request_count = 0
+    response_code = 200
+    successful_requests_remaining: ClassVar[int | None] = None
+    #: Results served after the canned result, e.g. off-domain URLs.
+    extra_results: ClassVar[list[dict[str, str]]] = []
 
     @classmethod
     def reset(cls):
         cls.request_count = 0
+        cls.response_code = 200
+        cls.successful_requests_remaining = None
+        cls.extra_results = []
+        cls.request_paths.clear()
+        cls.request_headers.clear()
 
     request_paths: ClassVar[list[str]] = []
+    #: Lower-cased header maps for each dispatched query (issue #1769).
+    request_headers: ClassVar[list[dict[str, str]]] = []
 
     def do_GET(self):
         type(self).request_paths.append(self.path)
+        type(self).request_headers.append(
+            {key.lower(): value for key, value in self.headers.items()}
+        )
         BraveSearchHandler.request_count += 1
+        response_code = BraveSearchHandler.response_code
+        if (
+            response_code == 200
+            and BraveSearchHandler.successful_requests_remaining is not None
+        ):
+            if BraveSearchHandler.successful_requests_remaining > 0:
+                BraveSearchHandler.successful_requests_remaining -= 1
+            else:
+                response_code = 503
+        if response_code != 200:
+            self.send_response(response_code)
+            self.end_headers()
+            return
         payload = json.dumps(
             {
                 "web": {
@@ -799,7 +1064,8 @@ class BraveSearchHandler(BaseHTTPRequestHandler):
                             "title": "Mock Search Result",
                             "url": "https://example.com/mock",
                             "description": "A mock search result for testing",
-                        }
+                        },
+                        *BraveSearchHandler.extra_results,
                     ]
                 }
             }
@@ -849,8 +1115,13 @@ class CompactionHandler(BaseHTTPRequestHandler):
 
     requests: ClassVar[list[dict]] = []
 
+    transports: ClassVar[list[tuple[str, str | None, str | None]]] = []
+
     def do_POST(self):
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        type(self).transports.append(
+            (self.path, self.headers.get("x-summarizer"), self.headers.get("Authorization"))
+        )
         type(self).requests.append(json.loads(body))
         payload = json.dumps(
             {
@@ -890,6 +1161,11 @@ class ChatCaptureHandler(BaseHTTPRequestHandler):
 
     captured_bodies: ClassVar[list[dict]] = []
     stream_deltas: ClassVar[list[dict]] = []
+    raw_stream: ClassVar[bytes | None] = None
+    # When set, replaces the default single-choice array of the finite
+    # (non-streaming) response so a test can script alternative shapes.
+    finite_choices: ClassVar[list[dict] | None] = None
+    finite_usage: ClassVar[dict | None] = None
 
     def do_POST(self):
         length = int(self.headers.get("Content-Length", 0))
@@ -904,6 +1180,10 @@ class ChatCaptureHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Connection", "close")
             self.end_headers()
+            if type(self).raw_stream is not None:
+                self.wfile.write(type(self).raw_stream)
+                self.wfile.flush()
+                return
             for delta in type(self).stream_deltas:
                 chunk = {
                     "id": "chatcmpl_reasoning_capture", "object": "chat.completion.chunk",
@@ -914,24 +1194,27 @@ class ChatCaptureHandler(BaseHTTPRequestHandler):
             self.wfile.write(b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
             self.wfile.flush()
             return
+        choices = type(self).finite_choices or [
+            {
+                "index": 0,
+                "finish_reason": "stop",
+                "message": {
+                    "role": "assistant",
+                    "content": None,
+                    "reasoning": "I picked 42.",
+                },
+            }
+        ]
         payload = json.dumps(
             {
                 "id": "chatcmpl_reasoning_capture",
                 "object": "chat.completion",
                 "created": int(time.time()),
                 "model": VLLM_MODEL,
-                "choices": [
-                    {
-                        "index": 0,
-                        "finish_reason": "stop",
-                        "message": {
-                            "role": "assistant",
-                            "content": None,
-                            "reasoning": "I picked 42.",
-                        },
-                    }
-                ],
-                "usage": {
+                "choices": choices,
+                "usage": type(self).finite_usage
+                if type(self).finite_usage is not None
+                else {
                     "prompt_tokens": 12,
                     "completion_tokens": 1,
                     "total_tokens": 13,
@@ -946,6 +1229,16 @@ class ChatCaptureHandler(BaseHTTPRequestHandler):
 
     def log_message(self, fmt, *args):
         pass
+
+
+WITNESS_IMAGE_INPUT = [
+    {
+        "role": "user",
+        "content": [
+            {"type": "input_image", "image_url": "https://example.test/image.png", "detail": "auto"}
+        ],
+    }
+]
 
 
 class ResponsesWitnessHandler(BaseHTTPRequestHandler):
@@ -981,8 +1274,14 @@ class ResponsesWitnessHandler(BaseHTTPRequestHandler):
         if request_body and request_body.get("background") is True:
             self._send_background_response(request_body)
             return
-        if request_body and request_body.get("prompt") is not None:
-            self._send_prompt_response(request_body)
+        if request_body and (
+            request_body.get("prompt") is not None
+            or request_body.get("previous_input_messages")
+            or request_body.get("input") == WITNESS_IMAGE_INPUT
+            or "access_programs" in request_body
+            or any(tool.get("type") == "code_interpreter" for tool in (request_body.get("tools") or []))
+        ):
+            self._send_provider_owned_response(request_body)
             return
         if request_body and request_body.get("model") in {
             "sdk-conversation-stream",
@@ -1063,8 +1362,8 @@ class ResponsesWitnessHandler(BaseHTTPRequestHandler):
         self.wfile.write(payload)
         self.wfile.flush()
 
-    def _send_prompt_response(self, request_body):
-        """Serve an OpenAI-owned prompt-template response."""
+    def _send_provider_owned_response(self, request_body):
+        """Serve a deterministic response for OpenAI-owned capabilities."""
         response = {
             "id": f"resp_sdk_prompt_{time.time_ns()}",
             "object": "response",
@@ -1259,6 +1558,96 @@ class NativeCompactionBackendHandler(BaseHTTPRequestHandler):
         pass
 
 
+class OversizedCallIdBackendHandler(BaseHTTPRequestHandler):
+    """Native Responses backend scripting one MCP call with an escaping id.
+
+    Issue #1400: a provider-emitted ``call_id`` at the raw-byte bound but whose
+    JSON-serialized fallback exceeds the retained reservation must fail closed
+    before an approval is persisted or the tool executes. Real vLLM cannot be
+    forced to emit such an id, so this handler scripts deterministic output.
+    """
+
+    request_count: ClassVar[int] = 0
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", 0))
+        if length:
+            self.rfile.read(length)
+        type(self).request_count += 1
+        payload = json.dumps(
+            {
+                "id": "resp_oversized_call_id",
+                "object": "response",
+                "created_at": 1,
+                "model": VLLM_MODEL,
+                "status": "completed",
+                "output": [
+                    {
+                        "type": "function_call",
+                        "id": "fc_oversized_call_id",
+                        "call_id": "\0" * 128,
+                        "name": "weather__weather_get_weather",
+                        "arguments": json.dumps({"city": "Paris"}),
+                        "status": "completed",
+                    }
+                ],
+            }
+        ).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+
+class MalformedApplyPatchBackendHandler(BaseHTTPRequestHandler):
+    """Native Responses backend scripting a grammar-violating ``apply_patch`` call.
+
+    Live vLLM's constrained decoding cannot be forced to emit a backend call
+    that violates the pinned ``apply_patch`` grammar, so this handler scripts
+    one deterministically to exercise the buffered lossy-restore 502
+    (``openai_client_tool_compat``'s ``reject_lossy_restore``).
+    """
+
+    request_count: ClassVar[int] = 0
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", 0))
+        if length:
+            self.rfile.read(length)
+        type(self).request_count += 1
+        payload = json.dumps(
+            {
+                "id": "resp_malformed_apply_patch",
+                "object": "response",
+                "created_at": 1,
+                "model": VLLM_MODEL,
+                "status": "completed",
+                "output": [
+                    {
+                        "type": "function_call",
+                        "id": "fc_malformed_apply_patch",
+                        "call_id": "call_malformed_apply_patch",
+                        "name": "apply_patch",
+                        "arguments": json.dumps({"input": "not a patch at all"}),
+                        "status": "completed",
+                    }
+                ],
+            }
+        ).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+
 class SimulatorBackendHandler(BaseHTTPRequestHandler):
     """Record Praxis requests and script hosted-tool Chat responses.
 
@@ -1272,6 +1661,8 @@ class SimulatorBackendHandler(BaseHTTPRequestHandler):
     """
 
     recorded_requests: ClassVar[list[tuple[str, dict[str, Any]]]] = []
+    web_search_queries: ClassVar[list[str]] = []
+    web_search_multi_query_call: ClassVar[bool] = False
 
     def log_message(self, fmt, *args):
         pass
@@ -1285,6 +1676,9 @@ class SimulatorBackendHandler(BaseHTTPRequestHandler):
         scripted_tool = self._scripted_tool_name(request_body)
         if scripted_tool is not None:
             self._send_scripted_chat_response(request_body, scripted_tool)
+            return
+        if self._wants_service_tier_response(request_body):
+            self._send_service_tier_chat_response(request_body)
             return
 
         headers = {
@@ -1326,6 +1720,51 @@ class SimulatorBackendHandler(BaseHTTPRequestHandler):
                 return hosted_tool
         return None
 
+    def _wants_service_tier_response(self, request_body: dict[str, Any]) -> bool:
+        if not self.path.rstrip("/").endswith("/v1/chat/completions"):
+            return False
+        return any(
+            message.get("content") == "STREAM-SERVICE-TIER-1549"
+            for message in request_body.get("messages", [])
+            if isinstance(message, dict)
+        )
+
+    def _send_service_tier_chat_response(self, request_body: dict[str, Any]) -> None:
+        completion_id = f"chatcmpl_service_tier_{time.time_ns()}"
+        chunks = [
+            {
+                "id": completion_id,
+                "object": "chat.completion.chunk",
+                "created": int(time.time()),
+                "model": request_body.get("model", VLLM_MODEL),
+                "choices": [{"index": 0, "delta": {"role": "assistant"}}],
+            },
+            {
+                "id": completion_id,
+                "object": "chat.completion.chunk",
+                "created": int(time.time()),
+                "model": request_body.get("model", VLLM_MODEL),
+                "service_tier": "scale",
+                "choices": [{"index": 0, "delta": {"content": "Service tier recorded"}}],
+            },
+            {
+                "id": completion_id,
+                "object": "chat.completion.chunk",
+                "created": int(time.time()),
+                "model": request_body.get("model", VLLM_MODEL),
+                "service_tier": "scale",
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+            },
+        ]
+        payload = b"".join(
+            f"data: {json.dumps(chunk)}\n\n".encode() for chunk in chunks
+        ) + b"data: [DONE]\n\n"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
     def _send_scripted_chat_response(
         self, request_body: dict[str, Any], tool_name: str
     ) -> None:
@@ -1347,24 +1786,50 @@ class SimulatorBackendHandler(BaseHTTPRequestHandler):
             }
             finish_reason = "stop"
         else:
-            query = (
-                "latest Praxis Proxy release"
+            queries = (
+                SimulatorBackendHandler.web_search_queries
                 if tool_name == "web_search"
-                else "Praxis marker"
+                and SimulatorBackendHandler.web_search_queries
+                else [
+                    "latest Praxis Proxy release"
+                    if tool_name == "web_search"
+                    else "Praxis marker"
+                ]
             )
-            message = {
-                "role": "assistant",
-                "content": None,
-                "tool_calls": [
+            if (
+                tool_name == "web_search"
+                and SimulatorBackendHandler.web_search_multi_query_call
+            ):
+                tool_calls = [
                     {
                         "id": f"call_simulator_{tool_name}",
+                        "type": "function",
+                        "function": {
+                            "name": tool_name,
+                            "arguments": json.dumps({"queries": queries}),
+                        },
+                    }
+                ]
+            else:
+                tool_calls = [
+                    {
+                        "id": (
+                            f"call_simulator_{tool_name}_{index}"
+                            if len(queries) > 1
+                            else f"call_simulator_{tool_name}"
+                        ),
                         "type": "function",
                         "function": {
                             "name": tool_name,
                             "arguments": json.dumps({"query": query}),
                         },
                     }
-                ],
+                    for index, query in enumerate(queries)
+                ]
+            message = {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": tool_calls,
             }
             finish_reason = "tool_calls"
 
@@ -1422,24 +1887,44 @@ def _assert_simulator_auto_tool_round(
             65_536,
         ),
     }[tool_name]
+    if tool_name == "web_search":
+        parameters = {
+            "type": "object",
+            "properties": {
+                "queries": {
+                    "type": "array",
+                    "items": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": max_length,
+                    },
+                    "minItems": 1,
+                    "maxItems": 64,
+                }
+            },
+            "required": ["queries"],
+            "additionalProperties": False,
+        }
+    else:
+        parameters = {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": max_length,
+                }
+            },
+            "required": ["query"],
+            "additionalProperties": False,
+        }
     expected_tools = [
         {
             "type": "function",
             "function": {
                 "name": tool_name,
                 "description": description,
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "query": {
-                            "type": "string",
-                            "minLength": 1,
-                            "maxLength": max_length,
-                        }
-                    },
-                    "required": ["query"],
-                    "additionalProperties": False,
-                },
+                "parameters": parameters,
                 "strict": True,
             },
         }
@@ -1460,89 +1945,6 @@ def _assert_simulator_auto_tool_round(
     ]
     assert "tool" not in first_roles, first
     assert "tool" in reentry_roles, reentry
-
-
-
-def _write_agentic_config(
-    praxis_port: int,
-    db_path: str,
-    mcp_port: int,
-    search_port: int,
-    *,
-    translate_to_chat: bool = False,
-    backend_endpoint: str | None = None,
-    real_web_search: bool = False,
-) -> str:
-    """Patch agentic-loop.yaml for mocked or credentialed agentic tests."""
-    config = _load_example_config(AGENTIC_CONFIG_PATH, praxis_port)
-    vllm = backend_endpoint if translate_to_chat else _vllm_endpoint()
-    if vllm is None:
-        raise ValueError("translated agentic config requires a backend endpoint")
-    config = config.replace('- "127.0.0.1:3001"', f'- "{vllm}"')
-    if config.count("read_timeout_ms:") != 1:
-        raise RuntimeError(
-            "agentic-loop.yaml must declare exactly one cluster read_timeout_ms; "
-            "the vLLM harness no longer injects a second copy"
-        )
-    # agentic-loop.yaml is the canonical unified config (#1046): it wires all
-    # three request-phase dispatchers (web_search, mcp_dispatch,
-    # file_search_dispatch) under the single agentic-loop owner. Retarget the
-    # file-search vector store at OGX so the file-search dispatcher is live here
-    # too; it stays inert for web/mcp-only tests that emit no file_search_call.
-    config = config.replace("http://127.0.0.1:8001", f"http://{_ogx_endpoint()}")
-    config = _patch_store_backend(config, db_path)
-    # The loopback MCP callout's SSRF posture is governed by
-    # ``insecure_options.allow_private_upstreams`` (no per-filter opt-in), which
-    # agentic-loop.yaml already enables -- so no injection is needed here.
-    config = config.replace(
-        "max_iterations: 11\n",
-        # agentic-loop.yaml already sets the IRR's overall ``timeout_ms``;
-        # inject only ``step_timeout_ms`` here to avoid a duplicate key.
-        "max_iterations: 11\n"
-        "        step_timeout_ms: 300000\n",
-    )
-    configured_web_search = (
-        "- filter: openai_web_search_dispatch\n"
-        "                provider: brave\n"
-        "                api_key: ${WEB_SEARCH_API_KEY}"
-    )
-    if real_web_search:
-        replacement_web_search = (
-            "- filter: openai_web_search_dispatch\n"
-            "                provider: tavily\n"
-            "                api_key: ${TAVILY_API_KEY}"
-        )
-    else:
-        replacement_web_search = (
-            "- filter: openai_web_search_dispatch\n"
-            "                provider: brave\n"
-            "                api_key: test-key\n"
-            f"                base_url: http://127.0.0.1:{search_port}"
-        )
-    if configured_web_search not in config:
-        raise RuntimeError("agentic-loop.yaml web-search block changed")
-    config = config.replace(configured_web_search, replacement_web_search, 1)
-    # agentic-loop.yaml already declares ``allow_private_upstreams: true`` in its
-    # ``insecure_options``, which is the operator opt-in the executor's SSRF check
-    # requires for the loopback provider callout — no test-time injection needed.
-    if translate_to_chat:
-        config = config.replace(
-            "              - filter: openai_responses_proxy\n"
-            "              - filter: router",
-            "              - filter: openai_responses_to_chat_completions\n"
-            "              - filter: path_rewrite\n"
-            "                replace:\n"
-            '                  pattern: "^/v1/responses/?$"\n'
-            '                  replacement: "/v1/chat/completions"\n'
-            "                conditions:\n"
-            "                  - when:\n"
-            '                      path_prefix: "/v1/responses"\n'
-            "                      methods: [POST]\n"
-            "              - filter: router",
-        )
-
-    path = _persist_config(config)
-    return path
 
 
 # ---------------------------------------------------------------------------
@@ -1689,56 +2091,23 @@ def compression_proxy(tmp_path_factory, request, backend_endpoint):
 
 
 @pytest.fixture(scope="session")
-def irr_streaming_proxy(tmp_path_factory, request):
-    """Start a Praxis proxy with terminal Responses streaming through IRR."""
-    port = _free_port()
-    config_path = _write_example_config(
-        IRR_STREAMING_CONFIG_PATH, port, backend_endpoint=_vllm_endpoint()
-    )
-    binary = _find_binary()
-
-    log_dir = tmp_path_factory.mktemp("irr-terminal-streaming")
-    log_path = str(log_dir / "praxis.log")
-    log_file = open(log_path, "w")
-    started = False
-
-    proc = subprocess.Popen(
-        [binary, "-c", config_path],
-        stdout=log_file,
-        stderr=subprocess.STDOUT,
-    )
-    try:
-        _wait_for_proxy(port, proc, log_path)
-        started = True
-        yield port
-    finally:
-        proc.send_signal(signal.SIGINT)
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
-        log_file.close()
-        if not started or request.session.testsfailed > 0:
-            with open(log_path) as f:
-                print(
-                    f"\n=== IRR streaming Praxis logs ===\n{f.read()}",
-                    file=sys.stderr,
-                )
-        os.unlink(config_path)
-
-
-@pytest.fixture(scope="session")
 def chat_streaming_proxy(tmp_path_factory, request, backend_endpoint):
-    """Start the Responses-to-Chat streaming example."""
+    """Start the shared full-flow gateway on its Chat-translation route.
+
+    The full-flow router binds model ``vllm-chat`` to the Chat Completions
+    backend, so every request on this fixture must send ``CHAT_TRANSLATION_MODEL``
+    to reach ``openai_responses_to_chat_completions``. ``chat_translation_model``
+    retargets the managed Chat-translation alias (instance A) at the model the
+    live Chat backend actually serves so the rewritten name is accepted.
+    """
     port = _free_port()
     db_dir = tmp_path_factory.mktemp("responses-chat-streaming")
     db_path = str(db_dir / "responses.db")
-    config_path = _write_example_config(
-        CHAT_STREAMING_CONFIG_PATH,
+    config_path = _write_full_flow_config(
         port,
+        db_path,
         backend_endpoint=backend_endpoint,
-        db_path=db_path,
+        chat_translation_model=VLLM_MODEL,
     )
     binary = _find_binary()
 
@@ -1778,11 +2147,11 @@ def reasoning_proxy(tmp_path_factory, request):
     port = _free_port()
     db_dir = tmp_path_factory.mktemp("responses-reasoning")
     db_path = str(db_dir / "responses.db")
-    config_path = _write_example_config(
-        REASONING_CONFIG_PATH,
+    config_path = _write_full_flow_config(
         port,
+        db_path,
         backend_endpoint=_vllm_endpoint(),
-        db_path=db_path,
+        chat_translation_model=VLLM_MODEL,
     )
     binary = _find_binary()
 
@@ -1822,11 +2191,10 @@ def client_tool_compat_proxy(tmp_path_factory, request):
     port = _free_port()
     db_dir = tmp_path_factory.mktemp("client-tool-compat")
     db_path = str(db_dir / "responses.db")
-    config_path = _write_example_config(
-        CLIENT_TOOL_COMPAT_CONFIG_PATH,
+    config_path = _write_full_flow_config(
         port,
+        db_path,
         backend_endpoint=_vllm_endpoint(),
-        db_path=db_path,
     )
     binary = _find_binary()
 
@@ -1863,7 +2231,57 @@ def client_tool_compat_proxy(tmp_path_factory, request):
 @pytest.fixture(scope="session")
 def client_tool_compat_client(client_tool_compat_proxy):
     """Return an SDK client using the client-tool-compat pipeline."""
-    return _make_openai_client(client_tool_compat_proxy)
+    return _make_openai_client(
+        client_tool_compat_proxy, default_headers=TRUSTED_OWNER_HEADERS
+    )
+
+
+@pytest.fixture(scope="session")
+def client_tool_compat_malformed_client(tmp_path_factory, request):
+    """Run the client-tool-compat pipeline against a backend scripting a
+    grammar-violating ``apply_patch`` call, instead of live vLLM."""
+    MalformedApplyPatchBackendHandler.request_count = 0
+    backend_port = _free_port()
+    backend = HTTPServer(("127.0.0.1", backend_port), MalformedApplyPatchBackendHandler)
+    thread = threading.Thread(target=backend.serve_forever, daemon=True)
+    thread.start()
+
+    port = _free_port()
+    db_dir = tmp_path_factory.mktemp("client-tool-compat-malformed")
+    db_path = str(db_dir / "responses.db")
+    config_path = _write_full_flow_config(
+        port, db_path, backend_endpoint=f"127.0.0.1:{backend_port}"
+    )
+    binary = _find_binary()
+
+    log_path = str(db_dir / "praxis.log")
+    log_file = open(log_path, "w")
+    started = False
+    proc = subprocess.Popen(
+        [binary, "-c", config_path],
+        stdout=log_file,
+        stderr=subprocess.STDOUT,
+    )
+    try:
+        _wait_for_proxy(port, proc, log_path)
+        started = True
+        yield _make_openai_client(port, default_headers=TRUSTED_OWNER_HEADERS)
+    finally:
+        proc.send_signal(signal.SIGINT)
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        log_file.close()
+        backend.shutdown()
+        if not started or request.session.testsfailed > 0:
+            with open(log_path) as f:
+                print(
+                    f"\n=== Malformed apply_patch Praxis logs ===\n{f.read()}",
+                    file=sys.stderr,
+                )
+        os.unlink(config_path)
 
 
 @pytest.fixture(scope="session")
@@ -1872,11 +2290,11 @@ def client_tool_compat_chat_proxy(tmp_path_factory, request):
     port = _free_port()
     db_dir = tmp_path_factory.mktemp("client-tool-compat-chat")
     db_path = str(db_dir / "responses.db")
-    config_path = _write_example_config(
-        CLIENT_TOOL_COMPAT_CHAT_CONFIG_PATH,
+    config_path = _write_full_flow_config(
         port,
+        db_path,
         backend_endpoint=_vllm_endpoint(),
-        db_path=db_path,
+        chat_translation_model=VLLM_MODEL,
     )
     binary = _find_binary()
 
@@ -1913,7 +2331,9 @@ def client_tool_compat_chat_proxy(tmp_path_factory, request):
 @pytest.fixture(scope="session")
 def client_tool_compat_chat_client(client_tool_compat_chat_proxy):
     """Return an SDK client using the composed compat + Chat Completions pipeline."""
-    return _make_openai_client(client_tool_compat_chat_proxy)
+    return _make_openai_client(
+        client_tool_compat_chat_proxy, default_headers=TRUSTED_OWNER_HEADERS
+    )
 
 
 @pytest.fixture(scope="session")
@@ -1933,10 +2353,11 @@ def compact_proxy(tmp_path_factory, request, compaction_server):
     port = _free_port()
     db_dir = tmp_path_factory.mktemp("responses-compact")
     db_path = str(db_dir / "responses.db")
-    config_path = _write_compact_config(
+    config_path = _write_full_flow_config(
         port,
         db_path,
-        compaction_server,
+        compact_inference_port=compaction_server,
+        compact_default_model=VLLM_MODEL,
     )
     binary = _find_binary()
 
@@ -2123,7 +2544,14 @@ def provider_compaction_client(tmp_path_factory, request):
         os.unlink(config_path)
 
 
-def _reasoning_capture_session(tmp_path_factory, request):
+def _reasoning_capture_session(
+    tmp_path_factory,
+    request,
+    *,
+    pre_routing_filter=True,
+    reasoning_dialect=None,
+    translation_only=False,
+):
     """Start the reasoning example with a capturing mock Chat backend.
 
     Yields ``(client, captured_bodies)`` where ``captured_bodies`` accumulates
@@ -2133,6 +2561,9 @@ def _reasoning_capture_session(tmp_path_factory, request):
     """
     ChatCaptureHandler.captured_bodies = []
     ChatCaptureHandler.stream_deltas = [{"reasoning": "I picked "}, {"reasoning_content": "42."}]
+    ChatCaptureHandler.finite_choices = None
+    ChatCaptureHandler.finite_usage = None
+    ChatCaptureHandler.raw_stream = None
     captured = ChatCaptureHandler.captured_bodies
     backend_port = _free_port()
     server = HTTPServer(("127.0.0.1", backend_port), ChatCaptureHandler)
@@ -2142,14 +2573,67 @@ def _reasoning_capture_session(tmp_path_factory, request):
     port = _free_port()
     db_dir = tmp_path_factory.mktemp("responses-reasoning-capture")
     db_path = str(db_dir / "responses.db")
+    # Converged onto full-flow-agentic.yaml: the binding router maps model
+    # "vllm-chat" (CHAT_TRANSLATION_MODEL) to the Chat Completions backend, and
+    # model-rewrite then rewrites that body model to VLLM_MODEL. Reasoning tests
+    # MUST send CHAT_TRANSLATION_MODEL to route through the translator; a native
+    # VLLM_MODEL request lands on the Responses backend instead. full-flow's IRR
+    # step already runs openai_agentic_loop ahead of
+    # openai_responses_to_chat_completions (so the "agentic" param needs no extra
+    # wiring). Map that param onto the vLLM dialect; "none" disables it.
     param = getattr(request, "param", "vllm")
-    config_path = _write_reasoning_backend_config(
-        port,
-        db_path,
-        backend_port,
-        "vllm" if param == "agentic" else param,
-        agentic=param == "agentic",
-    )
+    dialect = reasoning_dialect or ("vllm" if param == "agentic" else param)
+    if translation_only:
+        config = _load_example_config(
+            "examples/configs/openai/responses/responses-to-chat-completions.yaml",
+            port, backend_endpoint=f"127.0.0.1:{backend_port}", db_path=db_path,
+        )
+        anchor = "              - filter: openai_responses_to_chat_completions\n"
+        assert config.count(anchor) == 1, config
+        config = config.replace(
+            anchor, anchor + f"                reasoning:\n                  dialect: {dialect}\n",
+        )
+        config_path = _persist_config(config)
+    else:
+        config_path = _write_full_flow_config(
+            port,
+            db_path,
+            backend_endpoint=f"127.0.0.1:{backend_port}",
+            chat_translation_model=VLLM_MODEL,
+            reasoning_dialect=dialect,
+        )
+    if not pre_routing_filter:
+        with open(config_path) as config_file:
+            config = config_file.read()
+        pre_routing_request_filter = (
+            "      - filter: openai_responses_request\n"
+            "        initialize_state: false\n"
+            "        on_invalid: continue\n"
+            "        headers:\n"
+            "          format: x-praxis-ai-format\n"
+            "          model: x-praxis-ai-model\n"
+            "          stream: x-praxis-ai-stream\n"
+            "          mode: x-praxis-responses-mode\n"
+        )
+        assert config.count(pre_routing_request_filter) == 1, config
+        config = config.replace(pre_routing_request_filter, "", 1)
+        # Without the pre-routing classifier, bind this isolated integration
+        # lane to its mock Chat backend by path so the managed request filter
+        # can be exercised independently.
+        route_marker = (
+            '          - path_prefix: "/v1/vector_stores"\n'
+            '            cluster: "vector-stores-backend"\n'
+        )
+        assert config.count(route_marker) == 1, config
+        config = config.replace(
+            route_marker,
+            '          - path: "/v1/responses"\n'
+            '            cluster: "chat-completions-backend"\n'
+            + route_marker,
+            1,
+        )
+        with open(config_path, "w") as config_file:
+            config_file.write(config)
     binary = _find_binary()
 
     log_path = str(db_dir / "praxis.log")
@@ -2163,7 +2647,9 @@ def _reasoning_capture_session(tmp_path_factory, request):
     try:
         _wait_for_proxy(port, proc, log_path)
         started = True
-        client = _make_openai_client(port)
+        client = _make_openai_client(
+            port, default_headers=TRUSTED_OWNER_HEADERS
+        )
         yield client, captured
     finally:
         proc.send_signal(signal.SIGINT)
@@ -2187,6 +2673,51 @@ def _reasoning_capture_session(tmp_path_factory, request):
 def reasoning_capture_client(tmp_path_factory, request):
     """Function-scoped reasoning proxy with a capturing mock Chat backend."""
     yield from _reasoning_capture_session(tmp_path_factory, request)
+
+
+@pytest.fixture()
+def cache_breakpoint_capture_client(tmp_path_factory, request, large_output):
+    """Keep 1 MiB results within the translation example's supported limits.
+
+    Small cases retain the full agentic pipeline. Large cases use the checked-in
+    translation/store/rehydration pipeline, which has no hosted-tool admission
+    budget or document-extraction reservations unrelated to these text results.
+    """
+    yield from _reasoning_capture_session(
+        tmp_path_factory, request, translation_only=large_output,
+    )
+
+
+@pytest.mark.parametrize("ending", [b"\n", b"\r", b"\r\n"], ids=["lf", "cr", "crlf"])
+def test_colonless_data_frame_fails_closed_through_sdk(reasoning_capture_client, ending):
+    """An empty data frame is decoded, then rejected as non-JSON, not discarded."""
+    client, _ = reasoning_capture_client
+    chunk = json.dumps({
+        "id": "chatcmpl_colonless", "object": "chat.completion.chunk",
+        "model": VLLM_MODEL,
+        "choices": [{"index": 0, "delta": {"content": "hello"}}],
+    }).encode()
+    ChatCaptureHandler.raw_stream = ending.join([
+        b"data: " + chunk, b"", b"data", b"", b"data: [DONE]", b"", b"",
+    ])
+    events = _collect_stream(client.responses.create(
+        model=CHAT_TRANSLATION_MODEL, input="Hello", stream=True, store=False,
+    ))
+    assert events[-1].type == "response.failed"
+    assert events[-1].response.error.code == "server_error"
+    assert "malformed streaming chunk" in events[-1].response.error.message
+    assert not any(event.type == "response.completed" for event in events)
+
+
+@pytest.fixture()
+def code_interpreter_capture_client(tmp_path_factory, request):
+    """Capture managed SDK requests with or without a preceding facts-only pass."""
+    yield from _reasoning_capture_session(
+        tmp_path_factory,
+        request,
+        pre_routing_filter=request.param == "two-phase",
+        reasoning_dialect="vllm",
+    )
 
 
 @pytest.fixture(scope="session")
@@ -2219,38 +2750,200 @@ def compression_openai_client(compression_proxy):
 
 
 @pytest.fixture(scope="session")
-def irr_streaming_client(irr_streaming_proxy):
-    """Return an OpenAI client using the terminal-streaming IRR proxy."""
-    return _make_openai_client(irr_streaming_proxy)
-
-
-@pytest.fixture(scope="session")
 def chat_streaming_client(chat_streaming_proxy):
     """Return an SDK client using Responses-to-Chat stream translation."""
-    return _make_openai_client(chat_streaming_proxy)
+    return _make_openai_client(
+        chat_streaming_proxy, default_headers=TRUSTED_OWNER_HEADERS
+    )
 
 
 @pytest.fixture(scope="session")
 def reasoning_client(reasoning_proxy):
     """Return an SDK client using the reasoning-dialect example."""
-    return _make_openai_client(reasoning_proxy)
+    return _make_openai_client(
+        reasoning_proxy, default_headers=TRUSTED_OWNER_HEADERS
+    )
 
 
 @pytest.fixture(scope="session")
 def compact_client(compact_proxy):
     """Return an SDK client using the compact filter example."""
-    return _make_openai_client(compact_proxy)
+    return _make_openai_client(
+        compact_proxy, default_headers=TRUSTED_OWNER_HEADERS
+    )
+
+
+@pytest.fixture()
+def interrupted_web_search_client(tmp_path, request, monkeypatch):
+    """Run the hosted-search example against isolated Chat and search servers."""
+    class Backend(ChatCaptureHandler):
+        captured_bodies = []
+        raw_stream = None
+        finite_choices = None
+
+        def do_POST(self):
+            if self.captured_bodies:
+                _set_search_completion(type(self), None, "stop")
+            super().do_POST()
+
+    class Search(BaseHTTPRequestHandler):
+        calls = []
+
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            self.calls.append(self.path)
+            payload = b'{"web":{"results":[{"title":"Local result","url":"https://example.com/","description":"fixture-answer"}]}}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    servers = []
+    for handler in (Backend, Search):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        request.addfinalizer(server.server_close)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        request.addfinalizer(server.shutdown)
+        servers.append(server)
+    port = _free_port()
+    config = Path("examples/configs/openai/responses/web-search-chat-completions.yaml").read_text()
+    config = config.replace("127.0.0.1:8080", f"127.0.0.1:{port}")
+    config = config.replace("127.0.0.1:3001", f"127.0.0.1:{servers[0].server_port}")
+    config = config.replace("provider: brave", "provider: brave\n" +
+                            f'                base_url: "http://127.0.0.1:{servers[1].server_port}"')
+    monkeypatch.setenv("WEB_SEARCH_API_KEY", "local-fixture")
+    config_path = _persist_config(config)
+    request.addfinalizer(lambda: os.unlink(config_path))
+    log_path = tmp_path / "praxis.log"
+    with log_path.open("w") as log_file:
+        proc = subprocess.Popen([_find_binary(), "-c", config_path],
+                                stdout=log_file, stderr=subprocess.STDOUT)
+        try:
+            _wait_for_proxy(port, proc, str(log_path))
+            with _make_openai_client(port, timeout=15) as client:
+                yield client, Backend, Search.calls
+        finally:
+            proc.send_signal(signal.SIGINT)
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+
+
+def _set_search_completion(backend, arguments, finish_reason):
+    message = {"role": "assistant", "content": "fixture-answer"}
+    if arguments is not None:
+        message = {"role": "assistant", "content": None, "tool_calls": [{
+            "id": "call_search", "type": "function",
+            "function": {"name": "web_search", "arguments": arguments},
+        }]}
+    backend.finite_choices = [{"index": 0, "message": message, "finish_reason": finish_reason}]
+    deltas = [message]
+    if arguments is not None:
+        # Classify from name-only fragments, then retain that classification
+        # while consuming argument-only fragments (including empty arguments).
+        deltas = [{"tool_calls": [{"index": 0, "id": "call_search", "type": "function",
+                                   "function": {"name": "web_"}}]},
+                  {"tool_calls": [{"index": 0, "function": {"name": "search"}}]}]
+        midpoint = len(arguments) // 2
+        deltas.extend({"tool_calls": [{"index": 0, "function": {"arguments": part}}]}
+                      for part in (arguments[:midpoint], arguments[midpoint:]))
+    frames = [{"id": "chatcmpl_search", "object": "chat.completion.chunk", "model": VLLM_MODEL,
+               "choices": [{"index": 0, "delta": part, "finish_reason": reason}]}
+              for part, reason in [*((delta, None) for delta in deltas), ({}, finish_reason)]]
+    backend.raw_stream = ("".join("data: " + json.dumps(frame) + "\n\n" for frame in frames)
+                          + "data: [DONE]\n\n").encode()
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["finite", "streaming"])
+@pytest.mark.parametrize("finish_reason,reason", [("length", "max_output_tokens"),
+                                                 ("content_filter", "content_filter")])
+@pytest.mark.parametrize("arguments", ['{"queries":["par', "", '{"queries":["complete"]}'],
+                         ids=["truncated", "empty", "complete-json"])
+def test_interrupted_web_search_preserves_incomplete(
+    interrupted_web_search_client, stream, finish_reason, reason, arguments,
+):
+    client, backend, searches = interrupted_web_search_client
+    _set_search_completion(backend, arguments, finish_reason)
+    response = client.responses.create(model=VLLM_MODEL, input="Search", store=False,
+                                       stream=stream, tools=[{"type": "web_search"}],
+                                       max_output_tokens=16)
+    if stream:
+        events = _collect_stream(response)
+        terminals = [event for event in events if event.type in TERMINAL_RESPONSE_EVENTS]
+        assert [event.type for event in terminals] == ["response.incomplete"]
+        response = terminals[0].response
+        done = [event.item.model_dump(exclude_none=True) for event in events
+                if event.type == "response.output_item.done"]
+        assert done == [item.model_dump(exclude_none=True) for item in response.output]
+        assert [event.output_index for event in events if event.type == "response.output_item.done"] == [0]
+        assert not any(event.type.startswith("response.web_search_call.") for event in events), (
+            "an interrupted argument string must not claim search execution progress"
+        )
+    assert response.status == "incomplete"
+    assert response.incomplete_details.reason == reason
+    item, = response.output
+    assert item.type == "web_search_call"
+    assert item.status == "failed"
+    assert item.model_dump(exclude_none=True).get("action") is None
+    assert searches == [], "an interrupted call must never reach the search provider"
+    assert len(backend.captured_bodies) == 1, "an interrupted response must not resume inference"
+    assert backend.captured_bodies[0]["max_completion_tokens"] == 16
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["finite", "streaming"])
+def test_completed_web_search_still_executes(interrupted_web_search_client, stream):
+    client, backend, searches = interrupted_web_search_client
+    _set_search_completion(backend, '{"queries":["complete"]}', "tool_calls")
+    response = client.responses.create(model=VLLM_MODEL, input="Search", store=False,
+                                       stream=stream, tools=[{"type": "web_search"}])
+    if stream:
+        events = _collect_stream(response)
+        assert events[-1].type == "response.completed"
+        response = events[-1].response
+    assert response.status == "completed"
+    assert response.output_text == "fixture-answer"
+    assert len(searches) == 1
+    assert len(backend.captured_bodies) == 2
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["finite", "streaming"])
+def test_malformed_completed_web_search_still_fails(interrupted_web_search_client, stream):
+    client, backend, searches = interrupted_web_search_client
+    _set_search_completion(backend, '{"queries":["par', "tool_calls")
+    options = dict(model=VLLM_MODEL, input="Search", store=False,
+                   stream=stream, tools=[{"type": "web_search"}])
+    if stream:
+        events = _collect_stream(client.responses.create(**options))
+        assert events[-1].type == "response.failed"
+        assert events[-1].response.error.code == "server_error"
+    else:
+        with pytest.raises(APIStatusError) as error:
+            client.responses.create(**options)
+        assert error.value.status_code == 500
+    assert searches == []
+    assert len(backend.captured_bodies) == 1
 
 
 @pytest.fixture(scope="session")
 def web_search_chat_streaming_proxy(
-    tmp_path_factory, request, search_server, backend_endpoint
+    tmp_path_factory, request, search_server, backend_endpoint, nemo_guardrails_server
 ):
     """Start the streaming web-search-through-Chat example."""
     port = _free_port()
     db_dir = tmp_path_factory.mktemp("web-search-chat-streaming")
-    config_path = _write_web_search_chat_streaming_config(
-        port, search_server, backend_endpoint
+    db_path = str(db_dir / "responses.db")
+    config_path = _write_full_flow_config(
+        port,
+        db_path,
+        backend_endpoint=backend_endpoint,
+        search_port=search_server,
+        chat_translation_model=VLLM_MODEL,
+        nemo_port=nemo_guardrails_server,
     )
     binary = _find_binary()
 
@@ -2288,12 +2981,113 @@ def web_search_chat_streaming_proxy(
 def web_search_chat_streaming_client(web_search_chat_streaming_proxy):
     """Return an SDK client using streaming web-search-through-Chat translation."""
     proxy_port, _ = web_search_chat_streaming_proxy
-    return _make_openai_client(proxy_port)
+    return _make_openai_client(
+        proxy_port, default_headers=TRUSTED_OWNER_HEADERS
+    )
 
 
 # ---------------------------------------------------------------------------
 # Tests
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "code_interpreter_capture_client",
+    ["two-phase", "managed"],
+    indirect=True,
+    ids=["pre-routing-and-managed", "managed-only"],
+)
+@pytest.mark.parametrize("stream", [False, True], ids=["finite", "streaming"])
+def test_code_interpreter_is_rejected_before_backend_contact(
+    code_interpreter_capture_client, stream
+):
+    """Managed requests reject unsupported tools with either request-filter layout."""
+    client, forwarded = code_interpreter_capture_client
+
+    with pytest.raises(BadRequestError) as error:
+        client.responses.create(
+            model=CHAT_TRANSLATION_MODEL,
+            input="Compute 1 + 1.",
+            store=False,
+            stream=stream,
+            tools=[{"type": "code_interpreter", "container": {"type": "auto"}}],
+        )
+
+    assert error.value.status_code == 400, "unsupported tools must return a client error"
+    error_body = error.value.response.json()["error"]
+    assert error_body["type"] == "invalid_request_error", (
+        "unsupported tools must use the OpenAI invalid-request error type"
+    )
+    assert error_body["code"] == "invalid_request_error", (
+        "unsupported tools must use the same error code as Chat Completions translation"
+    )
+    assert error_body["message"] == "The code_interpreter tool is not supported by this gateway.", (
+        "the request filter must identify the tool the gateway cannot execute"
+    )
+    assert forwarded == [], "rejected Code Interpreter requests must not reach the backend"
+
+    response = client.responses.create(
+        model=CHAT_TRANSLATION_MODEL,
+        input="Answer directly.",
+        store=False,
+        tools=[
+            {
+                "type": "function",
+                "name": "lookup",
+                "parameters": {"type": "object", "properties": {}},
+            }
+        ],
+        tool_choice="none",
+    )
+    assert response.status == "completed", "supported client function tools must remain accepted"
+    assert len(forwarded) == 1, "only the supported-tool request must reach the backend"
+    assert forwarded[0]["tools"][0]["function"]["name"] == "lookup", (
+        "the supported function tool must be preserved in the backend request"
+    )
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["finite", "streaming"])
+def test_openai_bound_code_interpreter_is_forwarded_unchanged(witness_backend_client, stream):
+    """Direct OpenAI routes preserve Code Interpreter through the stock full-flow pipeline."""
+    client, forwarded = witness_backend_client
+    request_body = {
+        "model": "gpt-5",
+        "input": "Compute 1 + 1.",
+        "store": False,
+        "stream": stream,
+        "tools": [{"type": "code_interpreter", "container": {"type": "auto"}}],
+    }
+
+    response = client.responses.create(**request_body)
+    if stream:
+        events = list(response)
+        assert [event.type for event in events] == ["response.created", "response.completed"], (
+            "direct OpenAI streams must retain the provider's response lifecycle"
+        )
+        response = events[-1].response
+
+    assert response.status == "completed", "direct OpenAI requests must receive the provider's response"
+    assert forwarded == [request_body], (
+        "the direct OpenAI route must forward the complete Code Interpreter request unchanged"
+    )
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"input": WITNESS_IMAGE_INPUT},
+        {"prompt": {"id": "pmpt_sdk", "variables": {"picture": {"type": "input_image", "file_id": "file_sdk"}}}},
+    ],
+    ids=["input", "prompt-variable"],
+)
+def test_openai_bound_image_input_is_forwarded_unchanged(witness_backend_client, body):
+    client, forwarded = witness_backend_client
+    request_body = {"model": "gpt-5", "store": False, **body}
+
+    response = client.responses.create(**request_body)
+
+    assert response.status == "completed", "image classification must preserve direct OpenAI forwarding"
+    assert forwarded == [request_body], "the complete image request must reach the backend unchanged"
 
 
 class TestOpenAIResponsesStoreCompression:
@@ -2414,12 +3208,13 @@ class TestOpenAIResponsesVLLM:
             openai_client.responses.retrieve(response.id)
         assert exc_info.value.status_code == 404, "store=false response must not be retrievable"
 
-    def test_store_and_retrieve(self, openai_client):
+    @pytest.mark.parametrize("store_options", [{}, {"store": True}], ids=["default", "explicit"])
+    def test_store_and_retrieve(self, openai_client, store_options):
         response = openai_client.responses.create(
             model=VLLM_MODEL,
             input="Say exactly: STORED-OK /no_think",
             temperature=0,
-            store=True,
+            **store_options,
             max_output_tokens=128,
         )
 
@@ -2533,6 +3328,48 @@ class TestOpenAIResponsesVLLM:
         with pytest.raises(NotFoundError) as exc_info:
             openai_client.responses.input_items.list(response.id)
         assert exc_info.value.status_code == 404
+
+    def test_input_items_after_foreign_item_id_returns_404(self, openai_client):
+        """listInputItems must 404 when `after` names an item from another response."""
+        response_a = openai_client.responses.create(
+            model=VLLM_MODEL,
+            input="first",
+            store=True,
+            max_output_tokens=16,
+        )
+        response_b = openai_client.responses.create(
+            model=VLLM_MODEL,
+            input="second",
+            store=True,
+            max_output_tokens=16,
+        )
+
+        a_items = openai_client.responses.input_items.list(response_a.id, order="asc")
+        b_items = openai_client.responses.input_items.list(response_b.id, order="asc")
+        assert len(a_items.data) == 1
+        assert len(b_items.data) == 1
+        aid = a_items.data[0].id
+        bid = b_items.data[0].id
+        assert aid != bid
+
+        # Positive control: own-response after cursor yields an empty page.
+        own_page = openai_client.responses.input_items.list(
+            response_b.id,
+            after=bid,
+            order="asc",
+        )
+        assert own_page.object == "list"
+        assert own_page.data == []
+
+        with pytest.raises(NotFoundError) as exc_info:
+            openai_client.responses.input_items.list(
+                response_b.id,
+                after=aid,
+                order="asc",
+            )
+        assert exc_info.value.status_code == 404, (
+            "a genuine item id from another same-owner response must be 404, not 400"
+        )
 
     def test_duplicate_input_item_ids_auto_paginate(self, witness_backend_client):
         client, _forwarded = witness_backend_client
@@ -2670,6 +3507,46 @@ class TestOpenAIResponsesVLLM:
                 store=False,
             )
         assert exc_info.value.status_code == 400, "invalid input item must return 400"
+
+    def test_repeated_top_level_model_is_rejected_before_backend(
+        self, openai_client
+    ):
+        """A raw body can repeat ``model`` where the SDK's dict serialization
+        cannot, and routing must refuse it instead of picking one occurrence."""
+        model = VLLM_MODEL.encode()
+        duplicate_body = (
+            b'{"model":"' + model + b'","input":"hi","model":"' + model + b'"}'
+        )
+        recorded_request_count = len(SimulatorBackendHandler.recorded_requests)
+
+        with pytest.raises(BadRequestError) as exc_info:
+            openai_client.post(
+                "/responses",
+                cast_to=dict,
+                content=duplicate_body,
+                options={"headers": {"Content-Type": "application/json"}},
+            )
+
+        assert exc_info.value.status_code == 400
+        error = exc_info.value.response.json()["error"]
+        assert error["type"] == "invalid_request_error", error
+        assert "more than one top-level 'model' field" in error["message"], error
+        if VLLM_TEST_BACKEND == "simulator":
+            assert (
+                len(SimulatorBackendHandler.recorded_requests)
+                == recorded_request_count
+            ), "a repeated model must not be forwarded to the backend"
+
+        # Control: the same client and route still serve one unambiguous model.
+        control = openai_client.responses.create(
+            model=VLLM_MODEL,
+            input="Say exactly: ONE-MODEL /no_think",
+            temperature=0,
+            store=False,
+            max_output_tokens=64,
+        )
+        assert control.status == "completed"
+        assert "ONE-MODEL" in control.output_text
 
     @pytest.mark.critical_vllm
     @requires_real_inference
@@ -2979,6 +3856,397 @@ class TestOpenAIResponsesVLLM:
         finally:
             client.conversations.delete(conversation.id)
 
+    def test_preprocessed_input_file_keeps_hosted_tool_results(self, witness_tool_client):
+        """#1907: doc_extract rewrite must not drop agentic tool results on re-entry.
+
+        Sends an inline ``input_file`` through the shipped full-flow graph so
+        ``openai_doc_extract`` rewrites the working history in place while
+        ``state.input`` keeps the client snapshot. The witness then drives a
+        hosted ``web_search`` round; the second upstream body must still carry
+        the search result after selected-input rebuild.
+        """
+        client, forwarded = witness_tool_client
+        file_bytes = b"STREAM-TOOL-410 from attached notes"
+        file_data = "data:text/plain;base64," + base64.b64encode(file_bytes).decode()
+        response = client.responses.create(
+            model="sdk-conversation-tool-stream",
+            input=[
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "input_file",
+                            "filename": "notes.txt",
+                            "file_data": file_data,
+                        }
+                    ],
+                }
+            ],
+            store=False,
+            tools=[{"type": "web_search"}],
+            max_tool_calls=1,
+            extra_headers={"x-user-brave-key": "controlled-test-only"},
+        )
+        assert response.status == "completed", response
+        assert [item.type for item in response.output] == ["web_search_call", "message"]
+        assert len(forwarded) == 2, (
+            "preprocess + one tool dispatch should produce one re-entry; "
+            f"got {len(forwarded)} upstream bodies"
+        )
+        extracted = "STREAM-TOOL-410 from attached notes"
+
+        def _input_text_parts(request_input):
+            texts = []
+            if not isinstance(request_input, list):
+                return texts
+            for item in request_input:
+                if not isinstance(item, dict):
+                    continue
+                content = item.get("content")
+                if not isinstance(content, list):
+                    continue
+                for part in content:
+                    if (
+                        isinstance(part, dict)
+                        and part.get("type") == "input_text"
+                        and isinstance(part.get("text"), str)
+                    ):
+                        texts.append(part["text"])
+            return texts
+
+        first_texts = _input_text_parts(forwarded[0]["input"])
+        assert any(extracted in text for text in first_texts), (
+            "first upstream body must carry doc_extract input_text with the "
+            f"decoded file bytes; got input_text parts: {first_texts!r}"
+        )
+        reentry_texts = _input_text_parts(forwarded[1]["input"])
+        reentry = json.dumps(forwarded[1]["input"])
+        assert "Mock Search Result" in reentry, (
+            "selected-input rebuild must keep the hosted tool result after "
+            f"document preprocessing; re-entry input was: {reentry[:500]}"
+        )
+        assert any(extracted in text for text in reentry_texts), (
+            "re-entry must keep the preprocessed input_text (not just the "
+            f"filename); got input_text parts: {reentry_texts!r}"
+        )
+
+    @pytest.mark.parametrize("max_tool_calls", [None, 1], ids=["no-response-cap", "response-cap"])
+    def test_hosted_web_search_enforces_allowed_domains(self, witness_tool_client, max_tool_calls):
+        """Native hosted search drops provider results outside ``allowed_domains`` (#1768).
+
+        The Brave mock returns one result inside and one outside the allow-list.
+        Only the allowed result may reach the model re-entry or the public
+        ``action.sources``; the provider cannot be trusted to apply the filter.
+        Exercise dispatch with and without response-wide tool-call admission.
+        """
+        client, forwarded = witness_tool_client
+        tool_limit = {} if max_tool_calls is None else {"max_tool_calls": max_tool_calls}
+        BraveSearchHandler.reset()
+        BraveSearchHandler.extra_results = [
+            {
+                "title": "Outside Domain Result",
+                "url": "https://outside.example/result",
+                "description": "A result outside the allowed domains",
+            }
+        ]
+        try:
+            response = client.responses.create(
+                model="sdk-conversation-tool-stream",
+                input="DOMAIN-FILTER-1768",
+                tools=[{"type": "web_search", "filters": {"allowed_domains": ["example.com"]}}],
+                include=["web_search_call.action.sources"],
+                store=False,
+                extra_headers={"x-user-brave-key": "controlled-test-only"},
+                **tool_limit,
+            )
+            assert response.status == "completed", (
+                "the filtered response should complete: "
+                f"{getattr(response, 'error', None)}"
+            )
+            assert [item.type for item in response.output] == ["web_search_call", "message"], (
+                "a filtered search should still produce a call and a message"
+            )
+            assert BraveSearchHandler.request_count == 1, (
+                "the dispatcher should issue exactly one provider request"
+            )
+            sources = response.output[0].model_dump()["action"]["sources"]
+            assert [source["url"] for source in sources] == ["https://example.com/mock"], (
+                "only allowed-domain results may be public sources"
+            )
+            assert len(forwarded) == 2, "one tool dispatch should produce one re-entry"
+            reentry = json.dumps(forwarded[1]["input"])
+            assert "Mock Search Result" in reentry, (
+                "the allowed result must reach the model"
+            )
+            assert "outside.example" not in reentry, (
+                "an off-domain result must not reach the model"
+            )
+        finally:
+            BraveSearchHandler.reset()
+
+    def test_hosted_web_search_enforces_blocked_domains(self, witness_tool_client):
+        """Native hosted search drops provider results on ``blocked_domains`` (#1768).
+
+        The Brave mock returns a result on a blocked host and one on a blocked
+        subdomain of an allowed domain. Only the result inside the allow-list
+        and outside the block-list may reach the model re-entry or the public
+        ``action.sources``.
+        """
+        client, forwarded = witness_tool_client
+        BraveSearchHandler.reset()
+        BraveSearchHandler.extra_results = [
+            {
+                "title": "Blocked Domain Result",
+                "url": "https://outside.example/result",
+                "description": "A result on a blocked domain",
+            },
+            {
+                "title": "Blocked Subdomain Result",
+                "url": "https://docs.example.com/private",
+                "description": "A result on a blocked subdomain",
+            },
+        ]
+        try:
+            response = client.responses.create(
+                model="sdk-conversation-tool-stream",
+                input="DOMAIN-FILTER-BLOCKED-1768",
+                tools=[
+                    {
+                        "type": "web_search",
+                        "filters": {
+                            "allowed_domains": ["example.com"],
+                            "blocked_domains": ["outside.example", "docs.example.com"],
+                        },
+                    }
+                ],
+                include=["web_search_call.action.sources"],
+                max_tool_calls=1,
+                store=False,
+                extra_headers={"x-user-brave-key": "controlled-test-only"},
+            )
+            assert response.status == "completed", (
+                "the filtered response should complete: "
+                f"{getattr(response, 'error', None)}"
+            )
+            assert BraveSearchHandler.request_count == 1, (
+                "the dispatcher should issue exactly one provider request"
+            )
+            sources = response.output[0].model_dump()["action"]["sources"]
+            assert [source["url"] for source in sources] == ["https://example.com/mock"], (
+                "blocked domains must not be public sources"
+            )
+            assert len(forwarded) == 2, "one tool dispatch should produce one re-entry"
+            reentry = json.dumps(forwarded[1]["input"])
+            assert "Mock Search Result" in reentry, (
+                "the permitted result must reach the model"
+            )
+            assert "outside.example" not in reentry, (
+                "a blocked-domain result must not reach the model"
+            )
+            assert "docs.example.com" not in reentry, (
+                "a blocked subdomain result must not reach the model"
+            )
+        finally:
+            BraveSearchHandler.reset()
+
+    @pytest.mark.parametrize("restricted_last", [False, True], ids=["unrestricted-last", "restricted-last"])
+    def test_hosted_web_search_applies_last_tool_filters(self, witness_tool_client, restricted_last):
+        """Only the last web-search tool's ``filters`` apply, as on OpenAI (#2142).
+
+        An earlier tool's ``allowed_domains`` is ignored, so it neither restricts
+        results nor conflicts with a later tool that declares no filters.
+        """
+        client, forwarded = witness_tool_client
+        BraveSearchHandler.reset()
+        BraveSearchHandler.extra_results = [
+            {
+                "title": "Outside Domain Result",
+                "url": "https://outside.example/result",
+                "description": "A result outside the allowed domains",
+            }
+        ]
+        restricted = {"type": "web_search", "filters": {"allowed_domains": ["example.com"]}}
+        unrestricted = {"type": "web_search_preview"}
+        tools = [unrestricted, restricted] if restricted_last else [restricted, unrestricted]
+        try:
+            response = client.responses.create(
+                model="sdk-conversation-tool-stream",
+                input="DOMAIN-FILTER-LAST-2142",
+                tools=tools,
+                include=["web_search_call.action.sources"],
+                max_tool_calls=1,
+                store=False,
+                extra_headers={"x-user-brave-key": "controlled-test-only"},
+            )
+            assert response.status == "completed", (
+                f"the response should complete: {getattr(response, 'error', None)}"
+            )
+            assert BraveSearchHandler.request_count == 1, (
+                "the dispatcher should issue exactly one provider request"
+            )
+            sources = [s["url"] for s in response.output[0].model_dump()["action"]["sources"]]
+            assert len(forwarded) == 2, "one tool dispatch should produce one re-entry"
+            reentry = json.dumps(forwarded[1]["input"])
+            if restricted_last:
+                assert sources == ["https://example.com/mock"], sources
+                assert "outside.example" not in reentry, "the last tool's allow-list must apply"
+            else:
+                assert sources == ["https://example.com/mock", "https://outside.example/result"], sources
+                assert "outside.example" in reentry, "an earlier tool's allow-list must not apply"
+        finally:
+            BraveSearchHandler.reset()
+
+    def test_hosted_web_search_rejects_unenforceable_filters(self, witness_tool_client):
+        """Unenforceable web-search ``filters`` fail closed before any round (#1768)."""
+        client, forwarded = witness_tool_client
+        BraveSearchHandler.reset()
+        cases = [
+            ({"search_domain_filter": ["example.com"]}, "unsupported_parameter"),
+            ({"allowed_domains": ["example.com/path"]}, "invalid_value"),
+            ({"allowed_domains": ["*.example.com"]}, "invalid_value"),
+            ({"allowed_domains": ["%2a.example.com"]}, "invalid_value"),
+            ({"allowed_domains": ["example.com.."]}, "invalid_value"),
+            ({"blocked_domains": ["https://example.com/path"]}, "invalid_value"),
+            ({"blocked_domains": ["*.example.com"]}, "invalid_value"),
+        ]
+        for filters, code in cases:
+            with pytest.raises(BadRequestError) as exc_info:
+                client.responses.create(
+                    model="sdk-conversation-tool-stream",
+                    input="DOMAIN-FILTER-REJECT-1768",
+                    tools=[{"type": "web_search", "filters": filters}],
+                    store=False,
+                    extra_headers={"x-user-brave-key": "controlled-test-only"},
+                )
+            assert exc_info.value.status_code == 400, (
+                f"preflight should reject {filters} with 400"
+            )
+            assert exc_info.value.body["code"] == code, (
+                f"preflight should reject {filters} with {code}: {exc_info.value.body}"
+            )
+        assert BraveSearchHandler.request_count == 0, "preflight must precede any callout"
+        assert forwarded == [], "preflight must precede any inference round"
+
+    @pytest.mark.parametrize(
+        ("filters", "code"),
+        [
+            pytest.param({"allowed_domains": "example.com"}, "invalid_value", id="string-list"),
+            pytest.param({"blocked_domains": [1]}, "invalid_value", id="non-string-entry"),
+            pytest.param(
+                {"search_domain_filter": ["example.com"]}, "unsupported_parameter", id="unknown-key"
+            ),
+        ],
+    )
+    def test_hosted_web_search_rejects_malformed_filters_on_dropped_tool(
+        self, witness_tool_client, filters, code,
+    ):
+        """A dropped web-search tool's ``filters`` must be well formed, as on OpenAI (#2142)."""
+        client, forwarded = witness_tool_client
+        BraveSearchHandler.reset()
+        with pytest.raises(BadRequestError) as exc_info:
+            client.responses.create(
+                model="sdk-conversation-tool-stream",
+                input="DOMAIN-FILTER-DROPPED-2142",
+                tools=[
+                    {"type": "web_search", "filters": filters},
+                    WEB_SEARCH_PREVIEW_DE,
+                ],
+                store=False,
+                extra_headers={"x-user-brave-key": "controlled-test-only"},
+            )
+        assert exc_info.value.status_code == 400
+        assert exc_info.value.body["code"] == code, exc_info.value.body
+        assert BraveSearchHandler.request_count == 0, "preflight must precede any callout"
+        assert forwarded == [], "preflight must precede any inference round"
+
+    @pytest.mark.parametrize(
+        ("tools", "tool_choice", "expected_country"),
+        [
+            pytest.param([{"type": "web_search"}], None, "US", id="omitted"),
+            pytest.param(
+                [{"type": "web_search", "user_location": None}], None, "US", id="null"
+            ),
+            pytest.param(
+                [{"type": "web_search", "user_location": {"type": "approximate"}}],
+                None,
+                None,
+                id="countryless",
+            ),
+            pytest.param([WEB_SEARCH_FR], None, "FR", id="explicit"),
+            pytest.param(
+                [{"type": "web_search", "user_location": None}, WEB_SEARCH_PREVIEW_FR],
+                None,
+                "FR",
+                id="null-then-fr",
+            ),
+            pytest.param(
+                [WEB_SEARCH_FR, {"type": "web_search_preview", "user_location": None}],
+                None,
+                "US",
+                id="fr-then-null",
+            ),
+            pytest.param(
+                [
+                    {
+                        "type": "web_search",
+                        "user_location": {"type": "approximate", "country": None},
+                    },
+                    WEB_SEARCH_PREVIEW_FR,
+                ],
+                None,
+                "FR",
+                id="null-country-then-fr",
+            ),
+            pytest.param(
+                [WEB_SEARCH_FR, WEB_SEARCH_PREVIEW_DE], None, "DE", id="fr-then-de"
+            ),
+            pytest.param(
+                [WEB_SEARCH_PREVIEW_DE, WEB_SEARCH_FR],
+                {"type": "web_search_preview"},
+                "FR",
+                id="tool-choice-names-earlier-type",
+            ),
+        ],
+    )
+    def test_hosted_web_search_forwards_last_tool_country(
+        self, witness_tool_client, tools, tool_choice, expected_country,
+    ):
+        """Dispatch forwards the last web-search tool's country, as OpenAI does (#2142).
+
+        An omitted or null ``user_location`` means US; a location without a
+        country sends none. Earlier web-search tools and ``tool_choice`` do not
+        affect the selection. Chat Completions translation rejects more than one
+        web-search tool, so this covers the native Responses full-flow path.
+        """
+        client, forwarded = witness_tool_client
+        BraveSearchHandler.reset()
+        ResponsesWitnessHandler.tool_round_count = 0
+        extra = {} if tool_choice is None else {"tool_choice": tool_choice}
+        try:
+            response = client.responses.create(
+                model="sdk-conversation-tool-stream",
+                input="COUNTRY-PICK-2142",
+                tools=tools,
+                max_tool_calls=1,
+                store=False,
+                extra_headers={"x-user-brave-key": "controlled-test-only"},
+                **extra,
+            )
+            assert response.status == "completed", (
+                f"country pick should complete: {getattr(response, 'error', None)}"
+            )
+            assert BraveSearchHandler.request_count == 1, (
+                "the dispatcher should issue exactly one provider request"
+            )
+            assert BraveSearchHandler.request_headers[-1].get("x-loc-country") == expected_country, (
+                f"expected X-Loc-Country={expected_country!r}; "
+                f"headers={BraveSearchHandler.request_headers[-1]!r}"
+            )
+            assert len(forwarded) == 2, "one tool dispatch should produce one re-entry"
+        finally:
+            BraveSearchHandler.reset()
+
     @qualification_profile("supporting")
     @pytest.mark.parametrize("replay_limited", [False, True], ids=["default", "replay-limit"])
     def test_failed_irr_stream_does_not_append_completed_upstream_snapshot(
@@ -3146,8 +4414,12 @@ class TestOpenAIResponsesVLLM:
             if stream is not None:
                 stream.close()
 
+    @pytest.mark.parametrize("continuation", [
+        "Continue after provider compaction.",
+        'Continue: café 東京 🦀 \n\t "quoted" \\ path',
+    ])
     def test_sdk_replays_provider_compaction_on_previous_response_id(
-        self, provider_compaction_client
+        self, provider_compaction_client, continuation
     ):
         """Native provider compaction survives SDK-driven local rehydration."""
         client, forwarded = provider_compaction_client
@@ -3158,7 +4430,7 @@ class TestOpenAIResponsesVLLM:
         )
         second = client.responses.create(
             model=VLLM_MODEL,
-            input="Continue after provider compaction.",
+            input=continuation,
             previous_response_id=first.id,
             store=True,
         )
@@ -3166,6 +4438,15 @@ class TestOpenAIResponsesVLLM:
         assert second.status == "completed"
         assert len(forwarded) == 2, forwarded
         replayed = forwarded[1]
+        assert any(
+            item.get("content") == continuation
+            or any(
+                part.get("text") == continuation
+                for part in item.get("content", [])
+                if isinstance(part, dict)
+            )
+            for item in replayed.get("input", [])
+        ), replayed
         assert replayed.get("previous_response_id") is None, replayed
         assert any(
             item.get("type") == "compaction"
@@ -3368,7 +4649,7 @@ class TestOpenAIResponsesVLLM:
                 "input": "Reply OK. /no_think",
                 "truncation": truncation,
                 "max_output_tokens": 32,
-                "store": False,
+                "store": True,
             }
             if truncation == "disabled":
                 with pytest.raises(BadRequestError) as error:
@@ -3390,15 +4671,36 @@ class TestOpenAIResponsesVLLM:
                 # or rejects the already-forwarded prompt: a clean 400 when it
                 # validates up front, a bare 502 when it raises post-prefill and
                 # drops the connection, or a 504 when the prefill outruns an IRR
-                # deadline. All are legitimate backend outcomes; #532 only
-                # requires Praxis to forward the complete history, which the
-                # assertions below verify regardless of the backend's verdict.
+                # deadline. Since vLLM 0.32 the truncated prompt can also leave
+                # room for a single output token, so the turn ends `incomplete`
+                # on max_output_tokens with no output items. All are legitimate
+                # backend outcomes; #532 only requires Praxis to forward the
+                # complete history, which the assertions below verify
+                # regardless of the backend's verdict.
                 try:
                     response = client.with_options(timeout=720).responses.create(
                         **options
                     )
                     assert response.status in {"completed", "incomplete"}
-                    assert response.output, response
+                    output_budget_exhausted = (
+                        response.status == "incomplete"
+                        and response.incomplete_details is not None
+                        and response.incomplete_details.reason == "max_output_tokens"
+                    )
+                    assert response.output or output_budget_exhausted, response
+                    if response.status == "completed":
+                        # A successful managed turn must append only its new
+                        # input/output items. Existing over-context history is
+                        # admitted during rehydration and not recharged during
+                        # this append-back.
+                        items = client.conversations.items.list(
+                            conversation.id, order="asc"
+                        ).data
+                        assert len(items) > 2, items
+                        assert any(
+                            item.type == "message" and item.role == "assistant"
+                            for item in items[2:]
+                        ), items
                 except APIStatusError as exc:
                     assert exc.status_code in {400, 502, 504}, exc
 
@@ -3658,6 +4960,7 @@ class TestOpenAIResponsesVLLM:
         # rewrite never touches, so before the fix the stored response echoed the
         # backend's null even though the streamed terminal carried first.id.
         retrieved = _retrieve_with_retry(openai_client, final_response.id)
+        assert retrieved.model == final_response.model
         assert retrieved.previous_response_id == first.id, (
             "the stored streaming response must persist the caller's "
             "previous_response_id, matching the terminal frame the client saw; "
@@ -3861,6 +5164,19 @@ class TestOpenAIResponsesVLLM:
             "type": "invalid_request_error",
         }, "error envelope must report background mode is unsupported"
 
+    @pytest.mark.parametrize("selection", [{}, {"cyber": "daybreak_blue"}])
+    def test_access_programs_native_passthrough(self, witness_backend_client, selection):
+        client, forwarded = witness_backend_client
+        response = client.responses.create(
+            model="gpt-5",
+            input="SDK access programs passthrough",
+            store=False,
+            extra_body={"access_programs": selection},
+        )
+        assert response.status == "completed"
+        assert len(forwarded) == 1
+        assert forwarded[0]["access_programs"] == selection
+
     def test_openai_bound_background_create_and_stream(self, witness_backend_client):
         """The stock full-flow pipeline preserves OpenAI-owned background creates."""
         client, forwarded = witness_backend_client
@@ -3968,6 +5284,100 @@ class TestOpenAIResponsesVLLM:
         }
         assert all(body["model"] == "gpt-5" for body in prompt_creates)
         assert all(body["prompt"] == prompt for body in prompt_creates)
+
+    def test_previous_input_messages_policy_follows_provider_binding(
+        self, witness_backend_client
+    ):
+        """Managed routes own inference history (#2078).
+
+        A non-empty vLLM ``previous_input_messages`` would put caller-supplied
+        history in front of the history Praxis rehydrates, so managed routes
+        reject it before inference on first turns and continuations in both
+        store modes. Absent, null, and empty values pass. OpenAI-owned routes
+        forward the extension unchanged.
+        """
+        client, forwarded = witness_backend_client
+        injected = [{"role": "user", "content": "INJECTED-NEVER-PERSISTED"}]
+
+        stored = client.responses.create(
+            model="sdk-conversation-stream",
+            input="PRAXIS-PERSISTED-TURN",
+            store=True,
+        )
+        assert stored.status == "completed"
+
+        forwarded.clear()
+        for stream in (False, True):
+            for store in (True, False):
+                for previous_response_id in (None, stored.id):
+                    kwargs = {"previous_response_id": previous_response_id} if previous_response_id else {}
+                    with pytest.raises(BadRequestError) as exc_info:
+                        client.responses.create(
+                            model="sdk-conversation-stream",
+                            input="follow up",
+                            store=store,
+                            stream=stream,
+                            extra_body={"previous_input_messages": injected},
+                            **kwargs,
+                        )
+                    error = exc_info.value
+                    assert error.status_code == 400
+                    assert error.body["type"] == "invalid_request_error"
+                    assert error.body["code"] == "unsupported_parameter"
+                    assert error.body["param"] == "previous_input_messages"
+                    assert error.body["message"] == (
+                        "previous_input_messages is not supported on gateway-managed routes; "
+                        "include earlier messages in input, or resume stored history with "
+                        "previous_response_id or conversation."
+                    )
+        assert forwarded == [], "rejected requests must not reach inference"
+
+        for value in (None, []):
+            response = client.responses.create(
+                model="sdk-conversation-stream",
+                input="follow up",
+                previous_response_id=stored.id,
+                extra_body={"previous_input_messages": value},
+            )
+            assert response.status == "completed"
+        continuation = client.responses.create(
+            model="sdk-conversation-stream",
+            input="follow up",
+            previous_response_id=stored.id,
+        )
+        assert continuation.status == "completed"
+        assert len(forwarded) == 3
+        assert all(not body.get("previous_input_messages") for body in forwarded)
+        assert all(
+            "INJECTED-NEVER-PERSISTED" not in json.dumps(body) for body in forwarded
+        )
+        for body in forwarded:
+            items = body["input"]
+            assert isinstance(items, list), "continuations must carry rehydrated history"
+            serialized = [json.dumps(item) for item in items]
+            seeded = [i for i, item in enumerate(serialized) if "PRAXIS-PERSISTED-TURN" in item]
+            follow_up = [i for i, item in enumerate(serialized) if "follow up" in item]
+            assert seeded, "the stored turn must reach inference"
+            assert follow_up, "the new turn must reach inference"
+            assert seeded[0] < follow_up[-1], "stored history must precede the new turn"
+
+        forwarded.clear()
+        for stream in (False, True):
+            response = client.responses.create(
+                model="gpt-5",
+                input="OpenAI-owned history extension.",
+                store=False,
+                stream=stream,
+                extra_body={"previous_input_messages": injected},
+            )
+            if stream:
+                events = list(response)
+                assert events[-1].type == "response.completed"
+            else:
+                assert response.status == "completed"
+        assert len(forwarded) == 2
+        assert all(body["model"] == "gpt-5" for body in forwarded)
+        assert all(body["previous_input_messages"] == injected for body in forwarded)
 
     @pytest.mark.critical_vllm
     @requires_real_inference
@@ -4231,9 +5641,9 @@ class TestOpenAIResponsesVLLM:
         assert response.incomplete_details is not None
         assert response.incomplete_details.reason == "max_output_tokens"
 
-    def test_streaming_through_irr(self, irr_streaming_client):
+    def test_streaming_through_irr(self, openai_client):
         """Stream a Responses request through a terminal IRR step."""
-        stream = irr_streaming_client.responses.create(
+        stream = openai_client.responses.create(
             model=VLLM_MODEL,
             input="Say exactly: STREAM-OK /no_think",
             temperature=0,
@@ -4266,7 +5676,7 @@ class TestResponsesReasoningVLLM:
             },
             {"reasoning_content": "42."},
         ]
-        with client.responses.stream(model=VLLM_MODEL, input="Pick a number.", store=True) as stream:
+        with client.responses.stream(model=CHAT_TRANSLATION_MODEL, input="Pick a number.", store=True) as stream:
             events = list(stream)
             final = stream.get_final_response()
         deltas = [event for event in events if event.type == "response.reasoning_text.delta"]
@@ -4283,7 +5693,7 @@ class TestResponsesReasoningVLLM:
         assert done.text == item.content[0].text
         stored = client.responses.retrieve(final.id)
         assert stored.output[0].model_dump() == item.model_dump()
-        client.responses.create(model=VLLM_MODEL, previous_response_id=final.id, input="Which number?", store=False)
+        client.responses.create(model=CHAT_TRANSLATION_MODEL, previous_response_id=final.id, input="Which number?", store=False)
         assert forwarded[-1]["messages"][1] == {
             "role": "assistant", "content": None, "reasoning": "I picked 42.",
         }
@@ -4294,7 +5704,7 @@ class TestResponsesReasoningVLLM:
     ):
         client, forwarded = reasoning_capture_client
         ChatCaptureHandler.stream_deltas = [{"content": "Earlier answer."}]
-        with client.responses.stream(model=VLLM_MODEL, input="First turn.", store=True) as stream:
+        with client.responses.stream(model=CHAT_TRANSLATION_MODEL, input="First turn.", store=True) as stream:
             list(stream)
             first = stream.get_final_response()
         ChatCaptureHandler.stream_deltas = [{"content": "Done."}, {"reasoning": "I picked 42."}]
@@ -4304,7 +5714,7 @@ class TestResponsesReasoningVLLM:
                 "function": {"name": "lookup", "arguments": "{}"},
             }]})
         with client.responses.stream(
-            model=VLLM_MODEL, previous_response_id=first.id, input="Pick a number.", store=True,
+            model=CHAT_TRANSLATION_MODEL, previous_response_id=first.id, input="Pick a number.", store=True,
         ) as stream:
             list(stream)
             second = stream.get_final_response()
@@ -4319,7 +5729,7 @@ class TestResponsesReasoningVLLM:
         if with_tool_call:
             continuation.insert(0, {"type": "function_call_output", "call_id": "call_lookup", "output": "42"})
         client.responses.create(
-            model=VLLM_MODEL, previous_response_id=second.id, input=continuation, store=False,
+            model=CHAT_TRANSLATION_MODEL, previous_response_id=second.id, input=continuation, store=False,
         )
         messages = forwarded[-1]["messages"]
         assert messages[1] == {"role": "assistant", "content": "Earlier answer."}
@@ -4341,7 +5751,7 @@ class TestResponsesReasoningVLLM:
         client, _ = reasoning_capture_client
         ChatCaptureHandler.stream_deltas = [{"reasoning": "valid prefix"}, bad_delta]
         events = list(client.responses.create(
-            model=VLLM_MODEL, input="Think.", stream=True, store=False,
+            model=CHAT_TRANSLATION_MODEL, input="Think.", stream=True, store=False,
         ))
         assert events[-1].type == "response.failed"
         assert events[-1].response.output == []
@@ -4355,7 +5765,7 @@ class TestResponsesReasoningVLLM:
     def test_live_streaming_reasoning_translation(self, reasoning_client):
         """Exercise the dialect against the configured live vLLM endpoint."""
         with reasoning_client.responses.stream(
-            model=VLLM_MODEL, input="What is 17 times 23? Think before answering.",
+            model=CHAT_TRANSLATION_MODEL, input="What is 17 times 23? Think before answering.",
             max_output_tokens=1024, store=True,
         ) as stream:
             events = list(stream)
@@ -4373,26 +5783,60 @@ class TestResponsesReasoningVLLM:
         assert stored.output[0].model_dump() == final.output[0].model_dump()
 
     @pytest.mark.parametrize("streaming", [False, True])
-    def test_reasoning_summary_request_is_rejected(self, reasoning_client, streaming):
-        """vLLM has no safe-summary contract, so a summary request is a 400."""
+    def test_reasoning_summary_auto_is_best_effort(self, reasoning_client, streaming):
+        """`auto` asks for a summary if one is cheap; vLLM answers without one.
+
+        Codex 0.166.0 sends `reasoning.summary: "auto"` on every request, so
+        rejecting it broke a real client rather than surfacing a capability gap.
+        The request must reach the backend and come back with no summary items.
+        """
+        response = reasoning_client.responses.create(
+            model=CHAT_TRANSLATION_MODEL,
+            input="What is 2+2? Think briefly, then answer.",
+            reasoning={"summary": "auto"},
+            temperature=0,
+            stream=streaming,
+            store=False,
+            max_output_tokens=1024,
+        )
+        if streaming:
+            terminals = [
+                event for event in response
+                if event.type in ("response.completed", "response.incomplete")
+            ]
+            assert terminals, "a best-effort summary request must complete rather than fail closed"
+            output = terminals[-1].response.output
+        else:
+            # The contract under test is "not rejected"; a reasoning model may
+            # still stop at the token cap, which is not a summary failure.
+            assert response.status in ("completed", "incomplete"), response.status
+            output = response.output
+        for item in output:
+            if item.type == "reasoning":
+                assert item.summary == [], "a best-effort summary must stay empty"
+
+    @pytest.mark.parametrize("streaming", [False, True])
+    @pytest.mark.parametrize("summary", ["concise", "detailed"])
+    def test_explicit_reasoning_summary_request_is_rejected(self, reasoning_client, streaming, summary):
+        """vLLM has no safe-summary contract, so an explicit request is a 400."""
         with pytest.raises(BadRequestError) as exc_info:
             reasoning_client.responses.create(
-                model=VLLM_MODEL,
+                model=CHAT_TRANSLATION_MODEL,
                 input="What is 2+2?",
-                reasoning={"summary": "auto"},
+                reasoning={"summary": summary},
                 stream=streaming,
                 store=False,
                 max_output_tokens=64,
             )
-        assert exc_info.value.status_code == 400, "reasoning summary request must return 400"
+        assert exc_info.value.status_code == 400, "explicit reasoning summary request must return 400"
 
     def test_non_object_reasoning_is_rejected(self, reasoning_client):
         """A proxy-owned `reasoning` field that is neither object nor null is a 400."""
         response = httpx.post(
             f"{str(reasoning_client.base_url).rstrip('/')}/responses",
-            headers={"Authorization": "Bearer test"},
+            headers={"Authorization": "Bearer test", **TRUSTED_OWNER_HEADERS},
             json={
-                "model": VLLM_MODEL,
+                "model": CHAT_TRANSLATION_MODEL,
                 "input": "What is 2+2?",
                 "reasoning": True,
                 "store": False,
@@ -4408,7 +5852,7 @@ class TestResponsesReasoningVLLM:
     ):
         """A thinking response yields a reasoning item, never a leaked summary."""
         response = reasoning_client.responses.create(
-            model=VLLM_MODEL,
+            model=CHAT_TRANSLATION_MODEL,
             input="What is 2+2? Think briefly, then answer.",
             reasoning={"effort": "low"},
             temperature=0,
@@ -4435,7 +5879,7 @@ class TestResponsesReasoningVLLM:
             assert item.content[0].text
 
         continuation = reasoning_client.responses.create(
-            model=VLLM_MODEL, previous_response_id=response.id,
+            model=CHAT_TRANSLATION_MODEL, previous_response_id=response.id,
             input="Now give the answer briefly.",
             temperature=0, store=False, max_output_tokens=128,
         )
@@ -4450,7 +5894,7 @@ class TestResponsesReasoningVLLM:
 
         before = len(forwarded)
         response = client.responses.create(
-            model=VLLM_MODEL,
+            model=CHAT_TRANSLATION_MODEL,
             input=[
                 {"role": "user", "content": "Pick a number and remember it."},
                 {
@@ -4492,15 +5936,77 @@ class TestResponsesReasoningVLLM:
         assert assistant.get("content") == "Done.", assistant
         assert assistant.get("reasoning") == "I picked 42.", assistant
 
+    @pytest.mark.parametrize("streaming", [False, True])
+    def test_reasoning_summary_auto_is_best_effort_against_a_capture(
+        self, reasoning_capture_client, streaming,
+    ):
+        """`auto` is forwarded with no summary and answered with no summary.
+
+        The mock Chat backend emits reasoning, so the summary assertion does not
+        depend on live model output: whatever reasoning comes back, its summary
+        must stay empty.
+        """
+        client, forwarded = reasoning_capture_client
+        before = len(forwarded)
+        response = client.responses.create(
+            model=CHAT_TRANSLATION_MODEL,
+            input="What is 2+2?",
+            reasoning={"summary": "auto"},
+            stream=streaming,
+            store=False,
+            max_output_tokens=64,
+        )
+        if streaming:
+            terminals = [
+                event for event in response if event.type == "response.completed"
+            ]
+            assert terminals, "a best-effort summary request must complete rather than fail closed"
+            resource = terminals[-1].response
+        else:
+            assert response.status in ("completed", "incomplete"), response.status
+            resource = response
+        output = resource.output
+
+        assert resource.reasoning.summary == "auto", resource.reasoning
+
+        seen = forwarded[before:]
+        assert len(seen) == 1, seen
+        assert "summary" not in seen[0], seen[0]
+        assert "generate_summary" not in seen[0], seen[0]
+
+        for item in output:
+            if item.type == "reasoning":
+                assert item.summary == [], "a best-effort summary must stay empty"
+
+    @pytest.mark.parametrize("summary", ["concise", "detailed"])
+    @pytest.mark.parametrize("field", ["summary", "generate_summary"])
+    def test_explicit_reasoning_summary_is_rejected_against_a_capture(
+        self, reasoning_capture_client, summary, field,
+    ):
+        """An explicit summary value still fails closed before the backend."""
+        client, forwarded = reasoning_capture_client
+        before = len(forwarded)
+        with pytest.raises(BadRequestError) as exc_info:
+            client.responses.create(
+                model=CHAT_TRANSLATION_MODEL,
+                input="What is 2+2?",
+                reasoning={field: summary},
+                store=False,
+                max_output_tokens=64,
+            )
+        assert exc_info.value.status_code == 400
+        assert f"`reasoning.{field}`" in exc_info.value.response.json()["error"]["message"]
+        assert forwarded[before:] == [], "a rejected summary must not reach the backend"
+
     def test_reasoning_only_stored_continuation(self, reasoning_capture_client):
         client, forwarded = reasoning_capture_client
         first = client.responses.create(
-            model=VLLM_MODEL, input="Pick a number.", store=True, stream=False,
+            model=CHAT_TRANSLATION_MODEL, input="Pick a number.", store=True, stream=False,
         )
         assert len(first.output) == 1
         assert first.output[0].type == "reasoning"
         client.responses.create(
-            model=VLLM_MODEL, previous_response_id=first.id,
+            model=CHAT_TRANSLATION_MODEL, previous_response_id=first.id,
             input="Now answer.", store=False, stream=False,
         )
         assert len(forwarded) == 2
@@ -4517,7 +6023,7 @@ class TestResponsesReasoningVLLM:
         thought = "x" * 40_000
         deltas = [{"reasoning": thought}, {"content": "Answer"}]
         ChatCaptureHandler.stream_deltas = list(reversed(deltas)) if late else deltas
-        with client.responses.stream(model=VLLM_MODEL, input="Question", store=True) as stream:
+        with client.responses.stream(model=CHAT_TRANSLATION_MODEL, input="Question", store=True) as stream:
             list(stream)
             first = stream.get_final_response()
         assert first.status == "completed"
@@ -4527,7 +6033,7 @@ class TestResponsesReasoningVLLM:
             ["message", "reasoning"] if late else ["reasoning", "message"]
         )
         client.responses.create(
-            model=VLLM_MODEL, previous_response_id=first.id, input="Continue", store=False,
+            model=CHAT_TRANSLATION_MODEL, previous_response_id=first.id, input="Continue", store=False,
         )
         # The forwarded history carries the reasoning exactly once, attached to its answer.
         assistants = [item for item in forwarded[-1]["messages"] if item["role"] == "assistant"]
@@ -4543,7 +6049,7 @@ class TestResponsesReasoningVLLM:
         client, forwarded = reasoning_capture_client
         with pytest.raises(BadRequestError, match="reasoning input item"):
             client.responses.create(
-                model=VLLM_MODEL,
+                model=CHAT_TRANSLATION_MODEL,
                 input=[item, {"role": "user", "content": "Continue."}],
                 store=False, stream=False,
             )
@@ -4560,7 +6066,7 @@ class TestResponsesReasoningVLLM:
         client, forwarded = reasoning_capture_client
         with pytest.raises(BadRequestError, match="a reasoning dialect must be configured"):
             client.responses.create(
-                model=VLLM_MODEL,
+                model=CHAT_TRANSLATION_MODEL,
                 input=[{
                     "type": "reasoning",
                     "content": [{"type": "reasoning_text", "text": "I picked 42."}],
@@ -4631,22 +6137,132 @@ class TestResponsesCompactionVLLM:
             "a rejected malformed-content request must never reach the summarizer"
         )
 
-    def test_explicit_compact_valid_input_makes_one_callout(self, compact_client):
-        """Control for the #1403 rejection: a well-typed inline input compacts
-        with exactly one summarization callout and returns a compaction object."""
+    def test_explicit_compact_rejects_non_text_input_before_callout(self, compact_client):
+        """Issue #1252: compaction must not silently discard image content."""
+        before = len(CompactionHandler.requests)
+        with pytest.raises(BadRequestError) as exc_info:
+            compact_client.responses.compact(
+                model=VLLM_MODEL,
+                input=[
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "input_image",
+                                "image_url": "data:image/png;base64,iVBORw0KGgo=",
+                                "detail": "auto",
+                            }
+                        ],
+                    }
+                ],
+            )
+
+        error = exc_info.value
+        assert error.status_code == 400, "non-text compaction source must return 400"
+        assert error.type == "invalid_request_error", (
+            "non-text rejection must use invalid_request_error"
+        )
+        assert "non-text" in str(error), "error must explain the non-text rejection"
+        assert "input_image" in str(error), "error must name the offending input_image part"
+        assert len(CompactionHandler.requests) == before, (
+            "rejected non-text content must never reach the summarizer"
+        )
+
+    def test_explicit_compact_rejects_unrenderable_compaction_before_callout(
+        self, compact_client
+    ):
+        """Compaction must not discard opaque prior compaction state."""
+        before = len(CompactionHandler.requests)
+        with pytest.raises(BadRequestError) as exc_info:
+            compact_client.responses.compact(
+                model=VLLM_MODEL,
+                extra_body={
+                    "input": [
+                        {
+                            "type": "compaction",
+                            "encrypted_content": "provider-opaque-state",
+                        }
+                    ]
+                },
+            )
+
+        error = exc_info.value
+        assert error.status_code == 400, "unrenderable compaction state must return 400"
+        assert error.type == "invalid_request_error", (
+            "unrenderable compaction rejection must use invalid_request_error"
+        )
+        assert "compaction" in str(error), "error must name the offending compaction item"
+        assert "cannot be represented" in str(error), (
+            "error must explain why the compaction item cannot be replaced"
+        )
+        assert len(CompactionHandler.requests) == before, (
+            "rejected opaque compaction state must never reach the summarizer"
+        )
+
+    def test_explicit_compact_preserves_reasoning_summary_without_raw_content(
+        self, compact_client
+    ):
+        """The SDK compacts a reasoning item using only its safe summary."""
+        safe_summary = "safe reasoning summary for compaction"
+        raw_reasoning = "PRIVATE-RAW-REASONING-DO-NOT-SEND"
         before = len(CompactionHandler.requests)
         result = compact_client.responses.compact(
             model=VLLM_MODEL,
-            input=[
-                {"role": "user", "content": "Explain TCP vs UDP."},
-                {"role": "assistant", "content": "TCP is reliable; UDP is not."},
-            ],
+            extra_body={
+                "input": [
+                    {"role": "user", "content": "Explain TCP vs UDP."},
+                    {
+                        "type": "reasoning",
+                        "id": "rs_sdk_compact",
+                        "status": "completed",
+                        "summary": [{"type": "summary_text", "text": safe_summary}],
+                        "content": [{"type": "reasoning_text", "text": raw_reasoning}],
+                    },
+                    {"role": "assistant", "content": "TCP is reliable; UDP is not."},
+                ]
+            },
         )
 
         assert result.id, "a successful compact returns an identified compaction"
         assert result.object == "response.compaction"
         assert len(CompactionHandler.requests) == before + 1, (
             "a valid explicit compact must make exactly one summarization callout"
+        )
+        assert CompactionHandler.transports[-1] == ("/summary", "compact", None)
+        conversation = CompactionHandler.requests[-1]["messages"][1]["content"]
+        assert safe_summary in conversation, "the reasoning summary must reach the summarizer"
+        assert raw_reasoning not in conversation, (
+            "raw reasoning text must stay out of the summarizer request"
+        )
+
+    def test_explicit_compact_model_only_returns_noop_without_callout(self, compact_client):
+        """Issue #1139: ``model`` is the only required field, so a model-only
+        compact is schema-valid. It must not be rejected; with nothing to
+        summarize there is no callout, and the empty conversation is persisted
+        as a no-op compaction (empty ``output``, zero usage).
+        """
+        before = len(CompactionHandler.requests)
+        result = compact_client.responses.compact(model=VLLM_MODEL)
+
+        assert result.id, "a no-op compact still returns an identified compaction"
+        assert result.object == "response.compaction"
+        assert result.status == "completed", "a no-op compaction is completed"
+        assert result.output == [], "a no-op compaction emits no compaction item"
+        assert result.usage.input_tokens == 0, "an empty conversation has no input tokens"
+        assert result.usage.output_tokens == 0, "no summary was produced"
+        assert len(CompactionHandler.requests) == before, (
+            "a model-only compact must not reach the summarizer"
+        )
+
+        # `input: null` is an equally schema-valid way to carry no conversation.
+        result = compact_client.responses.compact(
+            model=VLLM_MODEL,
+            extra_body={"input": None},
+        )
+        assert result.object == "response.compaction"
+        assert result.output == [], "a null-input compact is also a no-op"
+        assert len(CompactionHandler.requests) == before, (
+            "a null-input compact must not reach the summarizer"
         )
 
     def test_below_threshold_skips_compaction(self, compact_client):
@@ -4732,6 +6348,78 @@ class TestResponsesCompactionVLLM:
         assert "Repeat the persistent marker" in conversation
 
 
+class _Chat404BackendHandler(BaseHTTPRequestHandler):
+    """Chat Completions backend stub that always returns 404.
+
+    Replaces the pre-convergence ``test_backend_error_is_sdk_compatible``, which
+    relied on live vLLM 404ing an unknown model — a path the full-flow binding
+    router no longer reaches (an unknown model routes to the native Responses
+    backend, not the Chat backend). Sending ``CHAT_TRANSLATION_MODEL`` at this
+    stub instead proves a Chat backend error still surfaces to the SDK.
+    """
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length", 0) or 0))
+        body = json.dumps(
+            {"error": {"code": "model_not_found", "message": "fixture model unavailable", "type": "invalid_request_error"}}
+        ).encode()
+        self.send_response(404)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, fmt, *args):
+        pass
+
+
+@pytest.fixture()
+def backend_error_client(tmp_path_factory, request):
+    """Full-flow proxy whose Chat Completions backend always returns 404."""
+    backend_port = _free_port()
+    server = HTTPServer(("127.0.0.1", backend_port), _Chat404BackendHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    port = _free_port()
+    db_dir = tmp_path_factory.mktemp("responses-backend-error")
+    db_path = str(db_dir / "responses.db")
+    config_path = _write_full_flow_config(
+        port,
+        db_path,
+        backend_endpoint=f"127.0.0.1:{backend_port}",
+    )
+    binary = _find_binary()
+    log_path = str(db_dir / "praxis.log")
+    log_file = open(log_path, "w")
+    started = False
+    proc = subprocess.Popen(
+        [binary, "-c", config_path],
+        stdout=log_file,
+        stderr=subprocess.STDOUT,
+    )
+    try:
+        _wait_for_proxy(port, proc, log_path)
+        started = True
+        yield _make_openai_client(port, default_headers=TRUSTED_OWNER_HEADERS)
+    finally:
+        proc.send_signal(signal.SIGINT)
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        log_file.close()
+        server.shutdown()
+        if not started or request.session.testsfailed > 0:
+            with open(log_path) as f:
+                print(
+                    f"\n=== Backend-error Praxis logs ===\n{f.read()}",
+                    file=sys.stderr,
+                )
+        os.unlink(config_path)
+
+
 class TestResponsesToChatCompletionsVLLM:
     """Live SDK coverage for Chat Completions SSE translation."""
 
@@ -4740,12 +6428,67 @@ class TestResponsesToChatCompletionsVLLM:
     # pipeline, not native Responses passthrough, so it measures the contract
     # owned by the translation filter.
 
+    def test_openai_sdk_derives_missing_total_and_preserves_usage_details(
+        self, reasoning_capture_client
+    ):
+        """The SDK sees a derived total and unchanged usage breakdowns."""
+        ChatCaptureHandler.finite_usage = {
+            "prompt_tokens": 10,
+            "completion_tokens": 8,
+            "prompt_tokens_details": {"cached_tokens": 4},
+            "completion_tokens_details": {"reasoning_tokens": 3},
+        }
+        client, _ = reasoning_capture_client
+
+        response = client.responses.create(
+            model=CHAT_TRANSLATION_MODEL,
+            input="hello",
+            store=False,
+        )
+
+        assert response.status == "completed"
+        assert response.usage is not None
+        assert response.usage.input_tokens == 10
+        assert response.usage.output_tokens == 8
+        assert response.usage.total_tokens == 18
+        assert response.usage.input_tokens_details.cached_tokens == 4
+        assert response.usage.output_tokens_details.reasoning_tokens == 3
+
+    @pytest.mark.parametrize(
+        "selection",
+        [
+            {},
+            {"cyber": "standard"},
+            {"cyber": "daybreak_blue"},
+            {"cyber": "daybreak_red"},
+            None,
+        ],
+    )
+    @pytest.mark.parametrize("stream", [False, True])
+    def test_access_programs_is_rejected_before_chat_backend(
+        self, reasoning_capture_client, selection, stream
+    ):
+        client, forwarded = reasoning_capture_client
+        with pytest.raises(BadRequestError) as exc_info:
+            client.responses.create(
+                model=CHAT_TRANSLATION_MODEL,
+                input="hello",
+                store=False,
+                stream=stream,
+                extra_body={"access_programs": selection},
+            )
+        assert exc_info.value.status_code == 400
+        assert exc_info.value.body["type"] == "invalid_request_error"
+        assert exc_info.value.body["code"] == "invalid_request_error"
+        assert "access_programs" in exc_info.value.body["message"]
+        assert not forwarded
+
     def test_shared_controls_reach_chat_backend(self, reasoning_capture_client):
         """The SDK request's provider controls survive the checked-in pipeline."""
         client, forwarded = reasoning_capture_client
 
-        response = client.responses.create(
-            model=VLLM_MODEL,
+        raw_response = client.responses.with_raw_response.create(
+            model=CHAT_TRANSLATION_MODEL,
             input=[
                 {
                     "role": "user",
@@ -4770,7 +6513,10 @@ class TestResponsesToChatCompletionsVLLM:
             },
         )
 
+        assert json.loads(raw_response.text).get("access_programs", "missing") is None
+        response = raw_response.parse()
         assert response.status == "completed"
+        assert response.access_programs is None
         assert (
             response.safety_identifier == "tenant-user"
         ), "safety_identifier echoed back"
@@ -4802,12 +6548,159 @@ class TestResponsesToChatCompletionsVLLM:
         }, "prompt_cache_options must reach the Chat backend"
         assert chat["verbosity"] == "high", "text.verbosity must map to Chat verbosity"
 
+    @pytest.mark.parametrize("stream", [False, True], ids=["finite", "streaming"])
+    @pytest.mark.parametrize(
+        "options, expected_text",
+        [
+            pytest.param({}, {"format": {"type": "text"}}, id="omitted"),
+            pytest.param({"text": None}, {"format": {"type": "text"}}, id="null-text"),
+            pytest.param({"text": {}}, {"format": {"type": "text"}}, id="empty-text"),
+            *[
+                pytest.param(
+                    {"text": {"verbosity": verbosity}},
+                    {"format": {"type": "text"}, "verbosity": verbosity},
+                    id=f"verbosity-{verbosity}",
+                )
+                for verbosity in ("low", "medium", "high")
+            ],
+            pytest.param(
+                {"text": {"format": None, "verbosity": "low"}},
+                {"format": {"type": "text"}, "verbosity": "low"},
+                id="null-format",
+            ),
+            *[
+                pytest.param(
+                    {"text": {"format": text_format, "verbosity": "low"}},
+                    {"format": text_format, "verbosity": "low"},
+                    id=text_format["type"],
+                )
+                for text_format in (
+                    {"type": "text"},
+                    {"type": "json_object"},
+                    {
+                        "type": "json_schema",
+                        "name": "answer",
+                        "description": "An answer",
+                        "strict": True,
+                        "schema": {
+                            "type": "object",
+                            "properties": {"answer": {"type": "string"}},
+                            "required": ["answer"],
+                            "additionalProperties": False,
+                        },
+                    },
+                )
+            ],
+        ],
+    )
+    def test_text_format_defaults_through_sdk(
+        self, reasoning_capture_client, options, expected_text, stream
+    ):
+        client, forwarded = reasoning_capture_client
+        answer = '{"answer":"fixture-answer"}'
+        ChatCaptureHandler.finite_choices = [{
+            "index": 0,
+            "finish_reason": "stop",
+            "message": {"role": "assistant", "content": answer},
+        }]
+        ChatCaptureHandler.stream_deltas = [{"role": "assistant", "content": answer}]
+        if stream:
+            with client.responses.stream(
+                model=CHAT_TRANSLATION_MODEL, input="hello", store=True, extra_body=options
+            ) as response_stream:
+                events = list(response_stream)
+                response = response_stream.get_final_response()
+            snapshots = [event.response for event in events if hasattr(event, "response")]
+            assert snapshots, "the SDK must receive response lifecycle snapshots"
+            for snapshot in snapshots:
+                assert snapshot.text.model_dump(by_alias=True, exclude_none=True) == expected_text
+        else:
+            response = client.responses.create(
+                model=CHAT_TRANSLATION_MODEL, input="hello", store=True, extra_body=options
+            )
+        assert response.status == "completed"
+        assert response.output_text == answer
+        assert response.text.model_dump(by_alias=True, exclude_none=True) == expected_text
+        assert len(forwarded) == 1, forwarded
+        assert forwarded[0].get("verbosity") == expected_text.get("verbosity")
+        expected_format = expected_text["format"]
+        if expected_format["type"] == "text":
+            assert "response_format" not in forwarded[0]
+        elif expected_format["type"] == "json_object":
+            assert forwarded[0]["response_format"] == expected_format
+        else:
+            assert forwarded[0]["response_format"] == {
+                "type": "json_schema",
+                "json_schema": {
+                    key: value for key, value in expected_format.items() if key != "type"
+                },
+            }
+        stored = _retrieve_with_retry(client, response.id)
+        assert stored.text.model_dump(by_alias=True, exclude_none=True) == expected_text
+        assert stored.output_text == answer
+        assert len(forwarded) == 1, "retrieval must not trigger inference"
+
+    def test_multiple_choice_finite_response_fails_closed(self, reasoning_capture_client):
+        """Issue #1141: a finite multi-choice Chat completion must fail closed.
+
+        A Responses resource has no faithful representation for independent
+        Chat alternatives, so a completion carrying two valid choices must be
+        withheld rather than translated into a ``completed`` response that
+        silently drops every choice after the first.
+        """
+        client, forwarded = reasoning_capture_client
+        ChatCaptureHandler.finite_choices = [
+            {
+                "index": 0,
+                "finish_reason": "stop",
+                "message": {"role": "assistant", "content": "first alternative"},
+            },
+            {
+                "index": 1,
+                "finish_reason": "stop",
+                "message": {"role": "assistant", "content": "second alternative"},
+            },
+        ]
+
+        # An `APIError` means the proxy withheld the translated body. A
+        # successful create would mean only the first choice survived.
+        with pytest.raises(openai.APIError):
+            client.responses.create(
+                model=CHAT_TRANSLATION_MODEL,
+                input="Pick an alternative.",
+                store=False,
+            )
+
+        assert len(forwarded) == 1, forwarded
+        # The status code is asserted over raw HTTP because the failure fires
+        # after response headers; Pingora may reset the connection rather
+        # than emit a status once bytes are committed.
+        base_url = str(client.base_url).rstrip("/")
+        try:
+            raw = httpx.post(
+                f"{base_url}/responses",
+                json={
+                    "model": CHAT_TRANSLATION_MODEL,
+                    "input": "Pick an alternative.",
+                    "store": False,
+                },
+                headers=TRUSTED_OWNER_HEADERS,
+                timeout=10.0,
+            )
+        except httpx.HTTPError:
+            pass  # A reset connection is the committed-bytes form of fail-closed.
+        else:
+            assert raw.status_code >= 500, (
+                "a multi-choice completion must not be released as a success: "
+                f"got {raw.status_code} with body {raw.text!r}"
+            )
+
     def test_moderation_is_rejected_before_chat_backend(self, reasoning_capture_client):
         client, forwarded = reasoning_capture_client
 
         with pytest.raises(BadRequestError) as exc_info:
             client.responses.create(
-                model=VLLM_MODEL,
+                model=CHAT_TRANSLATION_MODEL,
                 input="hello",
                 store=False,
                 extra_body={"moderation": {"model": "omni-moderation-latest"}},
@@ -4826,7 +6719,7 @@ class TestResponsesToChatCompletionsVLLM:
     def test_streaming_moderation_is_rejected(self, chat_streaming_client):
         with pytest.raises(BadRequestError) as exc_info:
             chat_streaming_client.responses.create(
-                model=VLLM_MODEL,
+                model=CHAT_TRANSLATION_MODEL,
                 input="hello",
                 stream=True,
                 store=False,
@@ -4847,6 +6740,8 @@ class TestResponsesToChatCompletionsVLLM:
         client, forwarded = reasoning_capture_client
         for output, expected in [
             ("plain result", "plain result"),
+            ([], ""),
+            ([{"type": "input_text", "text": "result", "prompt_cache_breakpoint": None}], "result"),
             (
                 [
                     {"type": "input_text", "text": "first "},
@@ -4856,7 +6751,7 @@ class TestResponsesToChatCompletionsVLLM:
             ),
         ]:
             response = client.responses.create(
-                model=VLLM_MODEL,
+                model=CHAT_TRANSLATION_MODEL,
                 input=[
                     {
                         "type": "function_call",
@@ -4879,7 +6774,65 @@ class TestResponsesToChatCompletionsVLLM:
                 "content": expected,
             }
 
-        assert len(forwarded) == 2
+        assert len(forwarded) == 4
+
+    @pytest.mark.parametrize("large_output", [False, True], ids=["small", "1mib"])
+    @pytest.mark.parametrize("stream", [False, True], ids=["finite", "streaming"])
+    @pytest.mark.parametrize("call_id", ["call_1", None, "missing"])
+    @pytest.mark.parametrize("marked_parts", [(0,), (1,), (0, 1)])
+    def test_function_call_output_cache_breakpoints_survive_stored_continuation(
+        self, cache_breakpoint_capture_client, stream, call_id, marked_parts, large_output
+    ):
+        """Issue #2180: preserve the exact boundary through translation and rehydrate."""
+        client, forwarded = cache_breakpoint_capture_client
+        parts = [
+            {"type": "input_text", "text": "x" * (512 * 1024) if large_output else "first "},
+            {"type": "input_text", "text": "y" * (512 * 1024) if large_output else "result"},
+        ]
+        for index in marked_parts:
+            parts[index]["prompt_cache_breakpoint"] = {
+                "mode": "explicit", "ttl": "30m" if index == 0 else "12h",
+            }
+        output = {"type": "function_call_output", "output": parts}
+        history = []
+        if call_id != "missing":
+            output["call_id"] = call_id
+        if call_id == "call_1":
+            history.append({
+                "type": "function_call", "call_id": call_id,
+                "name": "lookup", "arguments": "{}",
+            })
+        history.append(output)
+        options = {"mode": "explicit", "ttl": "30m"}
+        fields = dict(
+            model=CHAT_TRANSLATION_MODEL, input=history, store=True,
+            extra_body={"prompt_cache_options": options},
+        )
+        if stream:
+            with client.responses.stream(**fields) as events:
+                list(events)
+                response = events.get_final_response()
+        else:
+            response = client.responses.create(**fields)
+        assert response.status == "completed"
+        continued = client.responses.create(
+            model=CHAT_TRANSLATION_MODEL, previous_response_id=response.id,
+            input="Continue.", store=False,
+            extra_body={"prompt_cache_options": options},
+        )
+        assert continued.status == "completed"
+        assert len(forwarded) == 2, "both inference rounds must reach the Chat backend"
+        expected = {
+            "role": "tool" if call_id == "call_1" else "user",
+            "content": [dict(part, type="text") for part in parts],
+        }
+        if call_id == "call_1":
+            expected["tool_call_id"] = call_id
+        for chat in forwarded:
+            assert chat["prompt_cache_options"] == options
+            assert expected in chat["messages"], (
+                "marked function results must retain each part and TTL, including stored history"
+            )
 
     def test_function_call_output_unsupported_shapes_stop_before_backend(
         self, reasoning_capture_client
@@ -4891,15 +6844,32 @@ class TestResponsesToChatCompletionsVLLM:
                 [{"type": "input_image", "image_url": "data:image/png;base64,AA=="}],
                 "input_image",
             ),
-            ([{"type": "input_file", "file_id": "file_123"}], "input_file"),
+            # Inline file_data skips openai_file_resolve (which would 401 on
+            # full-flow without the ogx_files credential) and still reaches the
+            # translator's input_file rejection, so the scalar cases below run.
+            (
+                [{"type": "input_file", "file_data": "data:application/pdf;base64,JVBERi0="}],
+                "input_file",
+            ),
             (42, "must be a string or array of input_text parts"),
             ({"result": 42}, "must be a string or array of input_text parts"),
             (True, "must be a string or array of input_text parts"),
             (None, "must be a string or array of input_text parts"),
+            (
+                [{"type": "input_text", "text": 42,
+                  "prompt_cache_breakpoint": {"mode": "explicit"}}],
+                "input_text requires a string `text` field",
+            ),
+            (
+                [{"type": "input_text", "text": "marked prefix",
+                  "prompt_cache_breakpoint": {"mode": "explicit"}},
+                 {"type": "input_image", "image_url": "data:image/png;base64,AA=="}],
+                "input_image",
+            ),
         ]:
             with pytest.raises(BadRequestError) as exc_info:
                 client.responses.create(
-                    model=VLLM_MODEL,
+                    model=CHAT_TRANSLATION_MODEL,
                     input=[
                         {
                             "type": "function_call",
@@ -4917,6 +6887,9 @@ class TestResponsesToChatCompletionsVLLM:
                 )
             assert exc_info.value.status_code == 400, "unsupported output must return 400"
             assert reason in str(exc_info.value), "error message must name the unsupported field"
+            if isinstance(output, list):
+                message = exc_info.value.response.json()["error"]["message"]
+                assert "Send `output` as a string or an array of `input_text` parts." in message
             assert not forwarded, "unsupported output must not reach the Chat backend"
 
     def test_malformed_tools_stop_before_chat_backend(self, reasoning_capture_client):
@@ -4924,7 +6897,7 @@ class TestResponsesToChatCompletionsVLLM:
         for tools in ([42], "not-an-array"):
             with pytest.raises(BadRequestError) as exc_info:
                 client.responses.create(
-                    model=VLLM_MODEL,
+                    model=CHAT_TRANSLATION_MODEL,
                     input="hello",
                     tools=tools,
                     store=False,
@@ -4934,7 +6907,7 @@ class TestResponsesToChatCompletionsVLLM:
 
     def test_finite_response_round_trip(self, chat_streaming_client):
         response = chat_streaming_client.responses.create(
-            model=VLLM_MODEL,
+            model=CHAT_TRANSLATION_MODEL,
             input="Say exactly: CHAT-FINITE-OK /no_think",
             temperature=0,
             store=True,
@@ -4954,7 +6927,7 @@ class TestResponsesToChatCompletionsVLLM:
 
     def test_input_items_pagination_and_delete(self, chat_streaming_client):
         response = chat_streaming_client.responses.create(
-            model=VLLM_MODEL,
+            model=CHAT_TRANSLATION_MODEL,
             input=[
                 {
                     "type": "message",
@@ -4993,7 +6966,7 @@ class TestResponsesToChatCompletionsVLLM:
 
     def test_generation_parameters_round_trip(self, chat_streaming_client):
         response = chat_streaming_client.responses.create(
-            model=VLLM_MODEL,
+            model=CHAT_TRANSLATION_MODEL,
             input="Say exactly: CHAT-PARAMS-OK /no_think",
             temperature=0,
             top_p=1,
@@ -5016,7 +6989,7 @@ class TestResponsesToChatCompletionsVLLM:
     @requires_vllm_compat
     def test_structured_output_round_trip(self, chat_streaming_client):
         response = chat_streaming_client.responses.create(
-            model=VLLM_MODEL,
+            model=CHAT_TRANSLATION_MODEL,
             input="Return the marker CHAT-JSON-1357. /no_think",
             temperature=0,
             text={
@@ -5070,7 +7043,7 @@ class TestResponsesToChatCompletionsVLLM:
             "strict": True,
         }
         response = chat_streaming_client.responses.create(
-            model=VLLM_MODEL,
+            model=CHAT_TRANSLATION_MODEL,
             input="Return the marker CHAT-JSON-TOOLS-2468. /no_think",
             temperature=0,
             tools=[tool],
@@ -5116,7 +7089,7 @@ class TestResponsesToChatCompletionsVLLM:
             "strict": True,
         }
         first = chat_streaming_client.responses.create(
-            model=VLLM_MODEL,
+            model=CHAT_TRANSLATION_MODEL,
             input="Call get_weather for Paris. /no_think",
             temperature=0,
             tools=[tool],
@@ -5130,7 +7103,7 @@ class TestResponsesToChatCompletionsVLLM:
         assert json.loads(calls[0].arguments)["city"]
 
         second = chat_streaming_client.responses.create(
-            model=VLLM_MODEL,
+            model=CHAT_TRANSLATION_MODEL,
             previous_response_id=first.id,
             input=[
                 {
@@ -5168,7 +7141,7 @@ class TestResponsesToChatCompletionsVLLM:
 
     def test_streaming_response_round_trip(self, chat_streaming_client):
         stream = chat_streaming_client.responses.create(
-            model=VLLM_MODEL,
+            model=CHAT_TRANSLATION_MODEL,
             input="Say exactly: CHAT-STREAM-OK /no_think",
             temperature=0,
             store=True,
@@ -5201,9 +7174,33 @@ class TestResponsesToChatCompletionsVLLM:
 
     @pytest.mark.critical_vllm
     @requires_vllm_compat
+    def test_responses_client_can_close_stream_and_continue(self, chat_streaming_client):
+        with chat_streaming_client.responses.create(
+            model=CHAT_TRANSLATION_MODEL,
+            input="List the numbers 1 through 20, one per line. /no_think",
+            max_output_tokens=64,
+            store=False,
+            stream=True,
+        ) as stream:
+            first_delta = next(
+                event for event in stream if event.type == "response.output_text.delta"
+            )
+            assert first_delta.delta
+
+        follow_up = chat_streaming_client.responses.create(
+            model=CHAT_TRANSLATION_MODEL,
+            input="Reply with OK. /no_think",
+            max_output_tokens=32,
+            store=False,
+        )
+        assert follow_up.status == "completed"
+        assert follow_up.output_text
+
+    @pytest.mark.critical_vllm
+    @requires_vllm_compat
     def test_streaming_incomplete_round_trip(self, chat_streaming_client):
         stream = chat_streaming_client.responses.create(
-            model=VLLM_MODEL,
+            model=CHAT_TRANSLATION_MODEL,
             input="Write a long explanation of network proxies. /no_think",
             store=False,
             stream=True,
@@ -5216,15 +7213,20 @@ class TestResponsesToChatCompletionsVLLM:
         assert terminal.status == "incomplete"
         assert terminal.incomplete_details.reason == "max_output_tokens"
 
-    @requires_vllm_compat
-    def test_backend_error_is_sdk_compatible(self, chat_streaming_client):
+    @pytest.mark.parametrize("stream", [False, True], ids=["buffered", "streamed"])
+    def test_backend_error_is_sdk_compatible(self, backend_error_client, stream):
+        """A finite Chat error remains one parseable Responses error in either mode."""
         with pytest.raises(NotFoundError) as exc_info:
-            chat_streaming_client.responses.create(
-                model="model-that-does-not-exist",
+            backend_error_client.responses.create(
+                model=CHAT_TRANSLATION_MODEL,
                 input="This request must fail.",
                 store=False,
+                stream=stream,
             )
-        assert exc_info.value.status_code == 404, "unknown backend model must surface as 404"
+        error = exc_info.value
+        assert error.status_code == 404
+        assert error.code == "invalid_prompt"
+        assert error.response.json()["error"]["message"] == "fixture model unavailable"
 
     @requires_vllm_compat
     def test_web_search_streams_terminal_round_as_one_logical_response(
@@ -5242,16 +7244,21 @@ class TestResponsesToChatCompletionsVLLM:
         BraveSearchHandler.reset()
 
         stream = web_search_chat_streaming_client.responses.create(
-            model=VLLM_MODEL,
+            model=CHAT_TRANSLATION_MODEL,
             input=(
                 "You MUST call the web_search tool to look up the latest "
                 "Praxis Proxy release, then answer. Do not answer directly. "
                 "/no_think"
             ),
             tools=[{"type": "web_search"}],
+            tool_choice={"type": "web_search"},
+            max_tool_calls=1,
             store=False,
             stream=True,
             max_output_tokens=512,
+            # full-flow binds the Brave provider secret from this per-user header
+            # via callout_credentials; the mock search server ignores its value.
+            extra_headers={"x-user-brave-key": "controlled-test-only"},
         )
 
         event_types = []
@@ -5488,14 +7495,19 @@ class TestResponsesToChatCompletionsVLLM:
 
 
 @pytest.fixture(scope="session")
-def mcp_server():
-    """Start an in-process MCP mock server for the test session."""
-    port = _free_port()
-    server = HTTPServer(("127.0.0.1", port), MCPHandler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    yield port
-    server.shutdown()
+def weather_server():
+    """Start the real weather MCP server for the test session."""
+    server = McpSdkServer("weather")
+    yield server
+    server.stop()
+
+
+@pytest.fixture(scope="session")
+def clock_server():
+    """Start the real clock MCP server for the test session."""
+    server = McpSdkServer("clock")
+    yield server
+    server.stop()
 
 
 @pytest.fixture(scope="session")
@@ -5522,12 +7534,30 @@ def nemo_guardrails_server():
 
 
 @pytest.fixture(scope="session")
-def agentic_proxy(tmp_path_factory, request, mcp_server, search_server):
+def agentic_proxy(
+    tmp_path_factory,
+    request,
+    weather_server,
+    clock_server,
+    search_server,
+    nemo_guardrails_server,
+    compaction_server,
+):
     """Start a Praxis proxy with the native Responses agentic loop."""
     port = _free_port()
     db_dir = tmp_path_factory.mktemp("agentic-responses")
     db_path = str(db_dir / "responses.db")
-    config_path = _write_agentic_config(port, db_path, mcp_server, search_server)
+    config_path = _write_full_flow_config(
+        port,
+        db_path,
+        backend_endpoint=_vllm_endpoint(),
+        mcp_endpoint=weather_server.url,
+        clock_mcp_endpoint=clock_server.url,
+        nemo_port=nemo_guardrails_server,
+        # Route the openai_responses_compact summarization callout at the
+        # deterministic mock so the budgeted explicit-compact test is stable.
+        compact_inference_port=compaction_server,
+    )
     binary = _find_binary()
 
     log_path = str(db_dir / "praxis.log")
@@ -5542,7 +7572,7 @@ def agentic_proxy(tmp_path_factory, request, mcp_server, search_server):
     try:
         _wait_for_proxy(port, proc, log_path)
         started = True
-        yield port, mcp_server, search_server
+        yield port
     finally:
         proc.send_signal(signal.SIGINT)
         try:
@@ -5563,29 +7593,163 @@ def agentic_proxy(tmp_path_factory, request, mcp_server, search_server):
 @pytest.fixture(scope="session")
 def agentic_client(agentic_proxy):
     """Return an OpenAI client pointed at the agentic Praxis proxy."""
-    proxy_port, _, _ = agentic_proxy
-    return _make_openai_client(proxy_port)
+    proxy_port = agentic_proxy
+    return _make_openai_client(
+        proxy_port,
+        default_headers={**TRUSTED_OWNER_HEADERS, **TRUSTED_MCP_HEADERS},
+    )
+
+
+# Operator metadata-admission policy injected under the resolver (#1724):
+# protected mode with per-connector tool policies.
+_PROTECTED_ADMISSION_BLOCK = (
+    "        tool_admission:\n"
+    "          mode: protected\n"
+)
+
+
+@pytest.fixture(scope="session")
+def admission_proxy(
+    tmp_path_factory, request, nemo_guardrails_server
+):
+    """Start a Praxis proxy with protected MCP metadata admission (#1724)."""
+    port = _free_port()
+    db_dir = tmp_path_factory.mktemp("admission-responses")
+    db_path = str(db_dir / "responses.db")
+    config_path = _write_full_flow_config(
+        port,
+        db_path,
+        backend_endpoint=_vllm_endpoint(),
+        nemo_port=nemo_guardrails_server,
+        tool_admission=_PROTECTED_ADMISSION_BLOCK,
+        require_connector=False,
+    )
+    binary = _find_binary()
+
+    log_path = str(db_dir / "praxis.log")
+    log_file = open(log_path, "w")
+    started = False
+
+    proc = subprocess.Popen(
+        [binary, "-c", config_path],
+        stdout=log_file,
+        stderr=subprocess.STDOUT,
+    )
+    try:
+        _wait_for_proxy(port, proc, log_path)
+        started = True
+        yield port
+    finally:
+        proc.send_signal(signal.SIGINT)
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        log_file.close()
+        if not started or request.session.testsfailed > 0:
+            with open(log_path) as f:
+                print(
+                    f"\n=== Admission Praxis logs ===\n{f.read()}",
+                    file=sys.stderr,
+                )
+        os.unlink(config_path)
+
+
+@pytest.fixture(scope="session")
+def admission_client(admission_proxy):
+    """Return an OpenAI client pointed at the protected-admission proxy."""
+    proxy_port = admission_proxy
+    return _make_openai_client(proxy_port, default_headers=TRUSTED_OWNER_HEADERS)
+
+
+@pytest.fixture(scope="session")
+def mcp_approval_floor_proxy(
+    tmp_path_factory, request, weather_server, clock_server, search_server, nemo_guardrails_server
+):
+    """Agentic proxy with the operator approval floor (minimum_approval: always).
+
+    Same pipeline as ``agentic_proxy`` with ``openai_mcp_connector.minimum_approval``
+    set to ``always`` so every MCP call requires approval regardless of the
+    client's per-tool ``require_approval`` (issue #1723).
+    """
+    port = _free_port()
+    db_dir = tmp_path_factory.mktemp("mcp-approval-floor")
+    db_path = str(db_dir / "responses.db")
+    config_path = _write_full_flow_config(
+        port,
+        db_path,
+        backend_endpoint=_vllm_endpoint(),
+        mcp_endpoint=weather_server.url,
+        clock_mcp_endpoint=clock_server.url,
+        nemo_port=nemo_guardrails_server,
+        mcp_minimum_approval="always",
+    )
+    binary = _find_binary()
+
+    log_path = str(db_dir / "praxis.log")
+    log_file = open(log_path, "w")
+    started = False
+
+    proc = subprocess.Popen(
+        [binary, "-c", config_path],
+        stdout=log_file,
+        stderr=subprocess.STDOUT,
+    )
+    try:
+        _wait_for_proxy(port, proc, log_path)
+        started = True
+        yield port
+    finally:
+        proc.send_signal(signal.SIGINT)
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        log_file.close()
+        if not started or request.session.testsfailed > 0:
+            with open(log_path) as f:
+                print(
+                    f"\n=== MCP approval-floor Praxis logs ===\n{f.read()}",
+                    file=sys.stderr,
+                )
+        os.unlink(config_path)
+
+
+@pytest.fixture(scope="session")
+def mcp_approval_floor_client(mcp_approval_floor_proxy):
+    """Return an OpenAI client pointed at the approval-floor Praxis proxy."""
+    proxy_port = mcp_approval_floor_proxy
+    return _make_openai_client(
+        proxy_port,
+        default_headers={**TRUSTED_OWNER_HEADERS, **TRUSTED_MCP_HEADERS},
+    )
 
 
 @pytest.fixture(scope="session")
 def translated_agentic_proxy(
     tmp_path_factory,
     request,
-    mcp_server,
+    weather_server,
+    clock_server,
     search_server,
     backend_endpoint,
+    nemo_guardrails_server,
 ):
     """Start the agentic loop through Responses-to-Chat translation."""
     port = _free_port()
     db_dir = tmp_path_factory.mktemp("translated-agentic-responses")
     db_path = str(db_dir / "responses.db")
-    config_path = _write_agentic_config(
+    config_path = _write_full_flow_config(
         port,
         db_path,
-        mcp_server,
-        search_server,
-        translate_to_chat=True,
         backend_endpoint=backend_endpoint,
+        search_port=search_server,
+        mcp_endpoint=weather_server.url,
+        clock_mcp_endpoint=clock_server.url,
+        chat_translation_model=VLLM_MODEL,
+        nemo_port=nemo_guardrails_server,
     )
     binary = _find_binary()
 
@@ -5621,11 +7785,76 @@ def translated_agentic_proxy(
 @pytest.fixture(scope="session")
 def translated_agentic_client(translated_agentic_proxy):
     """Return an SDK client using translated agentic inference."""
-    return _make_openai_client(translated_agentic_proxy)
+    return _make_openai_client(
+        translated_agentic_proxy,
+        default_headers={
+            **TRUSTED_OWNER_HEADERS,
+            **TRUSTED_MCP_HEADERS,
+            # full-flow binds the Brave provider secret from this per-user header
+            # via callout_credentials; the mock search server ignores its value.
+            "x-user-brave-key": "controlled-test-only",
+        },
+    )
+
+
+@pytest.fixture()
+def oversized_call_id_client(tmp_path_factory, request, weather_server, clock_server, search_server):
+    """Run the agentic loop against a backend scripting an oversized MCP id."""
+    OversizedCallIdBackendHandler.request_count = 0
+    backend_port = _free_port()
+    backend = HTTPServer(("127.0.0.1", backend_port), OversizedCallIdBackendHandler)
+    thread = threading.Thread(target=backend.serve_forever, daemon=True)
+    thread.start()
+
+    port = _free_port()
+    db_dir = tmp_path_factory.mktemp("oversized-mcp-call-id")
+    db_path = str(db_dir / "responses.db")
+    config_path = _write_full_flow_config(
+        port,
+        db_path,
+        backend_endpoint=f"127.0.0.1:{backend_port}",
+        mcp_endpoint=weather_server.url,
+        clock_mcp_endpoint=clock_server.url,
+    )
+    binary = _find_binary()
+
+    log_path = str(db_dir / "praxis.log")
+    log_file = open(log_path, "w")
+    started = False
+    proc = subprocess.Popen(
+        [binary, "-c", config_path],
+        stdout=log_file,
+        stderr=subprocess.STDOUT,
+    )
+    try:
+        _wait_for_proxy(port, proc, log_path)
+        started = True
+        yield _make_openai_client(
+            port,
+            default_headers={**TRUSTED_OWNER_HEADERS, **TRUSTED_MCP_HEADERS},
+        )
+    finally:
+        proc.send_signal(signal.SIGINT)
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        log_file.close()
+        backend.shutdown()
+        if not started or request.session.testsfailed > 0:
+            with open(log_path) as f:
+                print(
+                    f"\n=== Oversized call id Praxis logs ===\n{f.read()}",
+                    file=sys.stderr,
+                )
+        os.unlink(config_path)
 
 
 @pytest.fixture(scope="session")
-def live_tavily_client(tmp_path_factory, request, backend_endpoint):
+def live_tavily_client(
+    tmp_path_factory, request, backend_endpoint, nemo_guardrails_server
+):
     """Run one credentialed Tavily search through the translated vLLM loop."""
     if VLLM_TEST_BACKEND != "live":
         pytest.skip("credentialed Tavily search requires the live backend")
@@ -5639,21 +7868,20 @@ def live_tavily_client(tmp_path_factory, request, backend_endpoint):
     port = _free_port()
     db_dir = tmp_path_factory.mktemp("live-tavily-responses")
     db_path = str(db_dir / "responses.db")
-    config_path = _write_agentic_config(
+    config_path = _write_full_flow_config(
         port,
         db_path,
-        0,
-        0,
-        translate_to_chat=True,
         backend_endpoint=backend_endpoint,
-        real_web_search=True,
+        chat_translation_model=VLLM_MODEL,
+        web_search_provider="tavily",
+        nemo_port=nemo_guardrails_server,
     )
     binary = _find_binary()
 
     log_path = str(db_dir / "praxis.log")
     log_file = open(log_path, "w")
     started = False
-    client = _make_openai_client(port)
+    client = _make_openai_client(port, default_headers=TRUSTED_OWNER_HEADERS)
     proc = subprocess.Popen(
         [binary, "-c", config_path],
         stdout=log_file,
@@ -5807,6 +8035,70 @@ class TestClientToolCompatVLLM:
         # Request phase echo: the client sees its original ``custom`` tool back.
         assert any(t.type == "custom" for t in response.tools), response.tools
 
+    @requires_vllm_compat
+    def test_apply_patch_grammar_tool_round_trip_constrains_and_restores(
+        self, client_tool_compat_client
+    ):
+        """#1834: a ``custom`` tool declaring the pinned Codex apply_patch Lark
+        grammar is lowered to a private ``function`` whose ``input`` carries a
+        JSON-Schema pattern; constrained decoding on vLLM emits a grammar-valid
+        patch, and the returned call is restored to a ``custom_tool_call`` whose
+        ``input`` is that patch. This is the live end-to-end proof that the pattern
+        actually constrains generation on the pinned runtime — distinct from the
+        ``exec_command`` coding workflow."""
+        response = client_tool_compat_client.responses.create(
+            model=VLLM_MODEL,
+            input=(
+                "You MUST call the apply_patch tool to add a file named hello.txt "
+                "containing the single line: hello world. Do not answer directly. "
+                "/no_think"
+            ),
+            tools=[
+                {
+                    "type": "custom",
+                    "name": "apply_patch",
+                    "description": "Apply a unified diff to the workspace.",
+                    "format": {
+                        "type": "grammar",
+                        "syntax": "lark",
+                        "definition": APPLY_PATCH_GRAMMAR,
+                    },
+                }
+            ],
+            # Force the call so the small CI model is deterministic; the compat
+            # filter lowers this custom selector to a function selector for vLLM.
+            tool_choice={"type": "custom", "name": "apply_patch"},
+            temperature=0,
+            store=False,
+            max_output_tokens=256,
+        )
+
+        assert response.status == "completed", response
+        custom_calls = [
+            item for item in response.output if item.type == "custom_tool_call"
+        ]
+        assert len(custom_calls) >= 1, (
+            "compat filter must restore the function_call to a custom_tool_call; "
+            f"got output types: {[i.type for i in response.output]}"
+        )
+        call = custom_calls[0]
+        assert call.name == "apply_patch"
+        assert isinstance(call.input, str)
+        # The grammar constrained generation to an actual patch envelope.
+        assert call.input.startswith("*** Begin Patch"), (
+            f"the pattern must constrain generation to a patch: {call.input!r}"
+        )
+        assert "*** End Patch" in call.input, (
+            f"the restored input must be a complete patch: {call.input!r}"
+        )
+        # No un-restored private function_call may leak to the client.
+        assert all(item.type != "function_call" for item in response.output), (
+            f"lowered function must not leak: {[i.type for i in response.output]}"
+        )
+        # The client sees its original grammar declaration echoed back.
+        echoed = [t for t in response.tools if t.type == "custom"]
+        assert echoed, f"the original custom grammar tool must be echoed: {response.tools}"
+
     def test_shell_tool_round_trip_lowers_and_restores(
         self, client_tool_compat_client
     ):
@@ -5959,6 +8251,65 @@ class TestClientToolCompatVLLM:
         # the group name intact, delimiter and all.
         echoed = [getattr(t, "name", None) for t in response.tools]
         assert "mcp__codex_tui" in echoed, response.tools
+
+    @pytest.mark.parametrize(
+        "description",
+        ["", "   "],
+        ids=["empty", "whitespace"],
+    )
+    def test_blank_namespace_description_is_accepted(
+        self, client_tool_compat_client, description
+    ):
+        """Pinned ``NamespaceToolParam.description`` is a required string with no
+        ``minLength``, so empty and whitespace-only values must round-trip through
+        ``openai_client_tool_compat`` rather than failing closed with HTTP 400.
+
+        Asserts only filter-guaranteed, model-independent invariants: reaching a
+        completed response (no BadRequestError) and echoing the original namespace
+        without leaking a private lowered wire name.
+        """
+        response = client_tool_compat_client.responses.create(
+            model=VLLM_MODEL,
+            input="Say hi. /no_think",
+            tools=[
+                {
+                    "type": "namespace",
+                    "name": "utils",
+                    "description": description,
+                    "tools": [
+                        {
+                            "type": "function",
+                            "name": "ping",
+                            "description": "Return ok.",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {},
+                                "additionalProperties": False,
+                            },
+                        }
+                    ],
+                }
+            ],
+            temperature=0,
+            store=False,
+            max_output_tokens=2048,
+        )
+
+        assert response.status == "completed", (
+            "blank namespace descriptions must be accepted; got "
+            f"{response.status}: {response}"
+        )
+        leaked = [
+            name
+            for name in (getattr(item, "name", None) for item in response.output)
+            if isinstance(name, str) and name.startswith("agentic_ns__")
+        ]
+        assert not leaked, f"lowered namespace wire name leaked: {leaked}"
+        echoed = [getattr(t, "name", None) for t in response.tools]
+        assert "utils" in echoed, (
+            "original utils namespace must be echoed in response.tools; "
+            f"got {response.tools}"
+        )
 
     def test_single_round_declared_and_discovered_tools_lower_without_leaking(
         self, client_tool_compat_client
@@ -6141,6 +8492,121 @@ class TestClientToolCompatVLLM:
             final_response.tools
         )
 
+    @requires_real_inference
+    def test_custom_tool_history_survives_native_responses_continuation(
+        self, client_tool_compat_client
+    ):
+        """#1764: a stored ``custom_tool_call`` and its re-entered
+        ``custom_tool_call_output`` must survive replay on a native function-only
+        Responses continuation, lowering to a correlated ``function_call`` /
+        ``function_call_output`` pair for the backend without dropping the prior
+        client-tool execution context or leaking the private lowered name.
+
+        The turn-1 ``custom_tool_call`` lives only in persisted history, so the
+        continuation exercises the stored replay path (not re-entry alone). Before
+        the fix the stored call was dropped before adapter lowering, leaving the
+        re-entered output orphaned; the continuation must now still complete and
+        correlate to the caller's turn.
+        """
+        first = client_tool_compat_client.responses.create(
+            model=VLLM_MODEL,
+            input=(
+                "You MUST call the apply_patch tool. Do not answer directly. "
+                "/no_think"
+            ),
+            tools=[
+                {
+                    "type": "custom",
+                    "name": "apply_patch",
+                    "description": "Apply a unified diff to the workspace.",
+                }
+            ],
+            tool_choice={"type": "custom", "name": "apply_patch"},
+            temperature=0,
+            store=True,
+            max_output_tokens=256,
+        )
+
+        assert first.status == "completed", first
+        custom_calls = [
+            item for item in first.output if item.type == "custom_tool_call"
+        ]
+        assert len(custom_calls) >= 1, (
+            f"first turn must produce a custom_tool_call; got: {[i.type for i in first.output]}"
+        )
+        call_id = custom_calls[0].call_id
+
+        second = client_tool_compat_client.responses.create(
+            model=VLLM_MODEL,
+            input=[
+                {
+                    "type": "custom_tool_call_output",
+                    "call_id": call_id,
+                    "output": "Applied the patch successfully.",
+                }
+            ],
+            tools=[
+                {
+                    "type": "custom",
+                    "name": "apply_patch",
+                    "description": "Apply a unified diff to the workspace.",
+                }
+            ],
+            previous_response_id=first.id,
+            temperature=0,
+            store=True,
+            max_output_tokens=256,
+        )
+
+        assert second.status == "completed", second
+        assert second.previous_response_id == first.id, second.previous_response_id
+        assert all(
+            item.type not in ("function_call", "function_call_output")
+            for item in second.output
+        ), f"lowered names must not leak on continuation: {[i.type for i in second.output]}"
+        assert any(t.type == "custom" for t in second.tools), second.tools
+
+    def test_malformed_apply_patch_call_fails_closed_with_502_naming_the_tool(
+        self, client_tool_compat_malformed_client
+    ):
+        """A backend `function_call` for `apply_patch` whose arguments violate
+        the pinned grammar cannot be restored losslessly. The buffered 502
+        must name the client's declared tool but never the private lowered
+        wire name (`openai_client_tool_compat::reject_lossy_restore`)."""
+        with pytest.raises(APIStatusError) as error:
+            client_tool_compat_malformed_client.responses.create(
+                model=VLLM_MODEL,
+                input="You MUST call the apply_patch tool. /no_think",
+                tools=[
+                    {
+                        "type": "custom",
+                        "name": "apply_patch",
+                        "description": "Apply a unified diff to the workspace.",
+                        "format": {
+                            "type": "grammar",
+                            "syntax": "lark",
+                            "definition": APPLY_PATCH_GRAMMAR,
+                        },
+                    }
+                ],
+                tool_choice={"type": "custom", "name": "apply_patch"},
+                temperature=0,
+                store=False,
+                max_output_tokens=256,
+            )
+
+        assert error.value.status_code == 502, error.value
+        message = error.value.response.json()["error"]["message"]
+        assert "apply_patch" in message, (
+            f"the rejection must name the client's declared tool: {message}"
+        )
+        # The private lowered wire name is this tool's flat registration, which
+        # for a top-level custom tool is its own declared name — so the leak
+        # guard here is that no *other* internal shape (the lowered function's
+        # raw arguments envelope) surfaces, which the status/message shape above
+        # already rules out: a successful custom_tool_call would be a 200.
+        assert MalformedApplyPatchBackendHandler.request_count == 1
+
 
 class TestClientToolCompatChatVLLM:
     """Issue #1206: rich Codex client tools reach a function-only **Chat
@@ -6166,7 +8632,7 @@ class TestClientToolCompatChatVLLM:
         backend accepts; the translated ``function_call`` is restored to a
         ``custom_tool_call`` with the original ``custom`` tool echoed back."""
         response = client_tool_compat_chat_client.responses.create(
-            model=VLLM_MODEL,
+            model=CHAT_TRANSLATION_MODEL,
             input=(
                 "You MUST call the apply_patch tool. Do not answer directly. "
                 "/no_think"
@@ -6211,7 +8677,7 @@ class TestClientToolCompatChatVLLM:
         lifecycle and restored LIVE to a ``custom_tool_call`` by
         ``openai_stream_events`` — one coherent SSE lifecycle, no leaked name."""
         stream = client_tool_compat_chat_client.responses.create(
-            model=VLLM_MODEL,
+            model=CHAT_TRANSLATION_MODEL,
             input=(
                 "You MUST call the apply_patch tool. Do not answer directly. "
                 "/no_think"
@@ -6275,7 +8741,7 @@ class TestClientToolCompatChatVLLM:
         into a Chat ``role: tool`` message, so the correlated second turn completes
         without leaking the private lowered name."""
         first = client_tool_compat_chat_client.responses.create(
-            model=VLLM_MODEL,
+            model=CHAT_TRANSLATION_MODEL,
             input=(
                 "You MUST call the apply_patch tool. Do not answer directly. "
                 "/no_think"
@@ -6303,7 +8769,7 @@ class TestClientToolCompatChatVLLM:
         call_id = custom_calls[0].call_id
 
         second = client_tool_compat_chat_client.responses.create(
-            model=VLLM_MODEL,
+            model=CHAT_TRANSLATION_MODEL,
             input=[
                 {
                     "type": "custom_tool_call_output",
@@ -6335,24 +8801,875 @@ class TestClientToolCompatChatVLLM:
         assert any(t.type == "custom" for t in second.tools), second.tools
 
 
+@pytest.fixture(scope="session")
+def scripted_mcp_backend(request):
+    """Start a scripted native Responses backend for MCP tests."""
+    port = _free_port()
+    handler = getattr(request, "param", McpInvalidArgsBackendHandler)
+    server = HTTPServer(("127.0.0.1", port), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield port
+    server.shutdown()
+
+
+@pytest.fixture(scope="session")
+def scripted_mcp_proxy(
+    tmp_path_factory, request, weather_server, clock_server, nemo_guardrails_server, scripted_mcp_backend
+):
+    """Start the full-flow agentic proxy against a scripted Responses backend."""
+    port = _free_port()
+    db_dir = tmp_path_factory.mktemp("scripted-mcp-responses")
+    db_path = str(db_dir / "responses.db")
+    config_path = _write_full_flow_config(
+        port,
+        db_path,
+        backend_endpoint=f"127.0.0.1:{scripted_mcp_backend}",
+        mcp_endpoint=weather_server.url,
+        clock_mcp_endpoint=clock_server.url,
+        nemo_port=nemo_guardrails_server,
+    )
+    binary = _find_binary()
+
+    log_path = str(db_dir / "praxis.log")
+    log_file = open(log_path, "w")
+    started = False
+    proc = subprocess.Popen(
+        [binary, "-c", config_path],
+        stdout=log_file,
+        stderr=subprocess.STDOUT,
+    )
+    try:
+        _wait_for_proxy(port, proc, log_path)
+        started = True
+        yield port
+    finally:
+        proc.send_signal(signal.SIGINT)
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        log_file.close()
+        if not started or request.session.testsfailed > 0:
+            with open(log_path) as f:
+                print(
+                    f"\n=== Scripted MCP Praxis logs ===\n{f.read()}",
+                    file=sys.stderr,
+                )
+        os.unlink(config_path)
+
+
+@pytest.fixture(scope="session")
+def scripted_mcp_client(scripted_mcp_proxy):
+    """Return an OpenAI client pointed at the deterministic MCP proxy."""
+    proxy_port = scripted_mcp_proxy
+    return _make_openai_client(
+        proxy_port,
+        default_headers={**TRUSTED_OWNER_HEADERS, **TRUSTED_MCP_HEADERS},
+    )
+
+
+def _request_paired_mcp_tools(client, *, parallel):
+    return client.responses.create(
+        model=VLLM_MODEL,
+        input=(
+            "You MUST call both get_weather and get_time for Paris "
+            "in the same turn before answering. Do not omit either "
+            "function. /no_think"
+        ),
+        tools=[
+            {
+                "type": "mcp",
+                "server_label": "utilities",
+                "connector_id": "trusted-mcp",
+                "allowed_tools": ["weather_get_weather", "clock_get_time"],
+                "require_approval": "never",
+            }
+        ],
+        parallel_tool_calls=parallel,
+        store=False,
+        max_output_tokens=512,
+    )
+
+
+def _assert_mcp_results_paired(response):
+    mcp_calls = [item for item in response.output if item.type == "mcp_call"]
+    assert len(mcp_calls) == 2, (
+        "both calls must execute exactly once; "
+        f"got: {[item.type for item in response.output]}"
+    )
+    outputs = {item.name: item.output or "" for item in mcp_calls}
+    assert set(outputs) == {"weather_get_weather", "clock_get_time"}
+    assert "72F and sunny" in outputs["weather_get_weather"], (
+        "get_weather must carry its own result"
+    )
+    assert "12:00 PM" in outputs["clock_get_time"], "get_time must carry its own result"
+
+
+@qualification_profile("supporting")
+@pytest.mark.parametrize(
+    "scripted_mcp_backend", [McpSequentialBackendHandler], indirect=True, ids=["sequential"]
+)
+def test_sequential_mcp_tool_results_stay_paired(scripted_mcp_client):
+    response = _request_paired_mcp_tools(scripted_mcp_client, parallel=False)
+    _assert_mcp_results_paired(response)
+    assert any(item.type == "message" for item in response.output)
+
+
+@qualification_profile("supporting")
+def test_mcp_schema_invalid_arguments_rejected_without_outbound_call(
+    scripted_mcp_client, weather_server,
+):
+    """Schema-invalid MCP arguments are rejected at the gateway (issue #1125).
+
+    The backend emits a ``get_weather`` call whose ``city`` argument is a number,
+    violating the tool's advertised ``inputSchema``. The gateway must reject it
+    with an actionable, value-free tool error, make zero outbound ``tools/call``,
+    and let the loop recover to a model message.
+    """
+    tools = [
+        {
+            "type": "mcp",
+            "server_label": "weather",
+            "connector_id": "trusted-mcp",
+            "allowed_tools": ["weather_get_weather"],
+            "require_approval": "never",
+        }
+    ]
+    calls_before = weather_server.tool_call_count()
+
+    response = scripted_mcp_client.responses.create(
+        model=VLLM_MODEL,
+        input="What is the weather in Paris?",
+        tools=tools,
+        store=True,
+        max_output_tokens=512,
+    )
+
+    # Zero outbound tools/call: the violation is caught before dispatch.
+    assert weather_server.tool_call_count() == calls_before, (
+        "schema-invalid arguments must not reach the upstream MCP server"
+    )
+
+    mcp_calls = [item for item in response.output if item.type == "mcp_call"]
+    assert len(mcp_calls) == 1, (
+        "the rejected call should surface exactly one mcp_call; got "
+        f"{[item.type for item in response.output]}"
+    )
+    rejected = mcp_calls[0]
+    # The gateway returns a structured mcp_call error; the SDK exposes it as an
+    # McpToolExecutionError (`.content`). Fall back to str for older SDK lanes.
+    error_text = getattr(rejected.error, "content", None)
+    if error_text is None:
+        error_text = rejected.error if isinstance(rejected.error, str) else str(rejected.error or "")
+    assert "tool call arguments do not match the tool input schema" in error_text, (
+        f"the mcp_call must carry the actionable schema error: {rejected.error!r}"
+    )
+    assert not rejected.output, "a rejected call produces no tool output"
+    # The offending value is masked out of the client-visible result.
+    assert "42" not in error_text, (
+        f"the offending value must not be echoed to the client: {rejected.error!r}"
+    )
+    # The loop re-enters inference and resumes to a model message.
+    assert any(item.type == "message" for item in response.output), (
+        "the loop should resume to a model message after the rejection; got "
+        f"{[item.type for item in response.output]}"
+    )
+
+
+@qualification_profile("supporting")
+@pytest.mark.parametrize(
+    "scenario",
+    ["eager", "cached", "empty-list", "eager-stream", "listing-failure",
+     "deferred-listing-failure", "policy-rejection"],
+)
+def test_mcp_connector_inside_irr(tmp_path, nemo_guardrails_server, weather_server, scenario):
+    """Observe MCP exchanges, inference bodies, and the SDK through the real IRR.
+
+    The scenarios that list and call a tool use the real weather server; the
+    mock stays for a listing that fails or is empty.
+    """
+    real_server = scenario in {"eager", "cached", "eager-stream"}
+    weather_server.clear()
+    deferred = scenario == "deferred-listing-failure"
+    listing_fails = deferred or scenario == "listing-failure"
+    streaming = listing_fails or scenario == "eager-stream"
+    model_requests = []
+    exchanges = []
+
+    def mcp_exchanges():
+        if not real_server:
+            return exchanges
+        return [
+            (request["message"]["method"], request["headers"].get("x-mcp-egress"))
+            for request in weather_server.requests()
+            if (request["message"] or {}).get("method") in {"tools/list", "tools/call"}
+        ]
+
+    class RecordingMcp(MCPHandler):
+        _request_count = 0
+
+        def _json_rpc(self, rid, result, error=None) -> None:
+            if result is not None and "tools" in result:
+                exchanges.append(("tools/list", self.headers.get("x-mcp-egress")))
+                if listing_fails:
+                    return super()._json_rpc(
+                        rid, None, {"code": -32603, "message": "listing unavailable"},
+                    )
+                if scenario == "empty-list":
+                    result = {"tools": []}
+            return super()._json_rpc(rid, result, error)
+
+    class RecordingModel(McpStructuredResultBackendHandler):
+        def _output(self, request_body):
+            model_requests.append(request_body)
+            if scenario == "empty-list":
+                return [{
+                    "id": "msg_empty_catalog", "type": "message", "status": "completed",
+                    "role": "assistant", "content": [{"type": "output_text", "text": "done"}],
+                }]
+            return super()._output(request_body)
+
+        def do_POST(self):
+            if not streaming or scenario == "listing-failure":
+                return super().do_POST()
+            request_body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if deferred:
+                model_requests.append(request_body)
+                item = {"id": "tsc_mock", "type": "tool_search_call", "status": "completed"}
+            else:
+                (item,) = self._output(request_body)
+            response = {
+                "id": f"resp_mcp_round_{len(model_requests)}", "object": "response",
+                "status": "in_progress", "output": [], "model": VLLM_MODEL,
+                "created_at": 1700000000, "temperature": 0.25,
+            }
+            events = [
+                ("response.created", {"response": response}),
+                ("response.output_item.added", {"output_index": 0, "item": item}),
+                ("response.output_item.done", {"output_index": 0, "item": item}),
+                ("response.completed", {"response": {
+                    **response, "status": "completed", "output": [item],
+                }}),
+            ]
+            payload = "".join(
+                f"event: {kind}\ndata: "
+                + json.dumps(dict(data, type=kind, sequence_number=seq))
+                + "\n\n"
+                for seq, (kind, data) in enumerate(events)
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    servers = [
+        HTTPServer(("127.0.0.1", 0), handler)
+        for handler in (RecordingMcp, RecordingModel)
+    ]
+    for server in servers:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    try:
+        mcp_port, model_port = (server.server_port for server in servers)
+        mcp_url = weather_server.url if real_server else f"http://127.0.0.1:{mcp_port}/mcp"
+        port = _free_port()
+        config = Path(_write_full_flow_config(
+            port,
+            str(tmp_path / "responses.db"),
+            backend_endpoint=f"127.0.0.1:{model_port}",
+            mcp_endpoint=mcp_url,
+            nemo_port=nemo_guardrails_server,
+            require_connector=False if scenario == "cached" else None,
+            url_connector=True,
+        ))
+        try:
+            yaml = config.read_text()
+            # This test covers MCP listing inside IRR, not the broker (the Rust
+            # full-flow tests cover that), so it uses a URL connector whose
+            # outbound chain marks every exchange it sends.
+            anchor = (
+                "                      config_path: examples/configs/openai/responses/mcp-egress.ppe.yaml\n"
+                "                      body_access: read_only\n"
+            )
+            assert yaml.count(anchor) == 1
+            yaml = yaml.replace(
+                anchor,
+                anchor
+                + "                    - filter: headers\n"
+                "                      request_set:\n"
+                "                        - name: x-mcp-egress\n"
+                "                          value: connector\n",
+            )
+            config.write_text(yaml)
+            log_path = tmp_path / "praxis.log"
+            with log_path.open("w") as log, subprocess.Popen(
+                [_find_binary(), "-c", str(config)], stdout=log, stderr=subprocess.STDOUT,
+            ) as proc:
+                try:
+                    _wait_for_proxy(port, proc, str(log_path))
+                    with _make_openai_client(
+                        port, default_headers={**TRUSTED_OWNER_HEADERS, **TRUSTED_MCP_HEADERS},
+                    ) as client:
+                        tool = {
+                            "type": "mcp",
+                            "server_label": "weather",
+                            "allowed_tools": ["get_weather"],
+                            "require_approval": "never",
+                        }
+                        if scenario == "policy-rejection":
+                            tool["server_url"] = mcp_url
+                            with pytest.raises(openai.BadRequestError):
+                                client.responses.create(
+                                    model=VLLM_MODEL, input="Find the weather.", tools=[tool],
+                                    stream=True, store=False,
+                                )
+                            assert RecordingMcp.request_count() == 0
+                            assert model_requests == []
+                            return
+                        if scenario == "cached":
+                            # Only unauthenticated, exact-target direct listings are eligible.
+                            tool["server_url"] = mcp_url
+                        else:
+                            tool["connector_id"] = "trusted-mcp"
+                        if deferred:
+                            tool["defer_loading"] = True
+                        response = client.responses.create(
+                            model=VLLM_MODEL,
+                            input="What is the weather in Paris?",
+                            tools=[{"type": "tool_search"}, tool] if deferred else [tool],
+                            stream=streaming,
+                            store=listing_fails or scenario == "cached",
+                        )
+                        if listing_fails:
+                            events = list(response)
+                            assert mcp_exchanges() == [("tools/list", "connector")]
+                            if deferred:
+                                assert len(model_requests) == 1
+                                sanitized = model_requests[0]["tools"][1]
+                                assert sanitized["type"] == "mcp"
+                                assert "connector_id" not in sanitized
+                                assert "server_url" not in sanitized
+                            else:
+                                assert model_requests == []
+                            types = [event.type for event in events]
+                            assert types.count("response.mcp_list_tools.failed") == 1
+                            assert types.count("response.created") == 1
+                            assert types[-1] == "response.failed"
+                            sequences = [event.sequence_number for event in events]
+                            assert sequences == sorted(set(sequences))
+                            failed = events[-1].response
+                            assert failed.id == events[0].response.id
+                            assert failed.status == "failed"
+                            stored = _retrieve_with_retry(client, failed.id)
+                            assert stored.status == "failed"
+                            if deferred:
+                                for snapshot in (events[0].response, failed, stored):
+                                    assert snapshot.created_at == 1700000000
+                                    assert snapshot.temperature == 0.25
+                            assert stored.output[-1].type == "mcp_list_tools"
+                            assert stored.output[-1].id == failed.output[-1].id
+                        elif scenario == "eager-stream":
+                            events = list(response)
+                            kinds = [event.type for event in events]
+                            listed = kinds.index("response.mcp_list_tools.completed")
+                            message = next(
+                                i for i, event in enumerate(events)
+                                if event.type == "response.output_item.added"
+                                and event.item.type == "message"
+                            )
+                            assert listed < message
+                            assert kinds.count("response.created") == 1
+                            assert kinds[-1] == "response.completed"
+                            assert mcp_exchanges() == [("tools/list", "connector"), ("tools/call", "connector")]
+                            assert len(model_requests) == 2
+                        elif scenario == "empty-list":
+                            listings = [item for item in response.output if item.type == "mcp_list_tools"]
+                            assert len(listings) == 1
+                            assert listings[0].server_label == "weather"
+                            assert listings[0].tools == []
+                            assert response.output_text == "done"
+                            assert mcp_exchanges() == [("tools/list", "connector")]
+                            assert len(model_requests) == 1
+                            assert not model_requests[0].get("tools")
+                        else:
+                            assert mcp_exchanges() == [("tools/list", "connector"), ("tools/call", "connector")]
+                            assert response.status == "completed"
+                            assert response.output_text == "done"
+                            listings = [item for item in response.output if item.type == "mcp_list_tools"]
+                            assert len(listings) == 1
+                            assert listings[0].server_label == "weather"
+                            calls = [item for item in response.output if item.type == "mcp_call"]
+                            assert len(calls) == 1
+                            assert "72F and sunny in Paris" in calls[0].output
+                            assert calls[0].id == "call_mcp_invalid_1"
+                            if scenario == "cached":
+                                _retrieve_with_retry(client, response.id)
+                                resumed = client.responses.create(
+                                    model=VLLM_MODEL,
+                                    previous_response_id=response.id,
+                                    input="Use the same tool catalogue.",
+                                    tools=[tool],
+                                    store=False,
+                                )
+                                assert sum(item.type == "mcp_list_tools" for item in resumed.output) == 1
+                                assert mcp_exchanges().count(("tools/list", "connector")) == 1
+                finally:
+                    proc.send_signal(signal.SIGINT)
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait()
+        finally:
+            config.unlink()
+    finally:
+        for server in servers:
+            server.shutdown()
+            server.server_close()
+
+    if scenario in {"eager", "cached", "eager-stream"}:
+        if scenario == "cached":
+            assert len(model_requests) >= 3
+        else:
+            assert len(model_requests) == 2
+        first, second = model_requests[:2]
+        assert len(first["tools"]) == 1
+        assert first["tools"][0]["type"] == "function"
+        assert first["tools"][0]["name"].endswith("get_weather")
+        assert second["tools"] == first["tools"]
+        results = [item for item in second["input"] if item["type"] == "function_call_output"]
+        assert len(results) == 1
+        assert results[0]["call_id"] == "call_mcp_invalid_1"
+        assert "72F and sunny in Paris" in results[0]["output"]
+
+
+@pytest.fixture(scope="session")
+def structured_mcp_client(
+    tmp_path_factory, request, nemo_guardrails_server, weather_server, clock_server
+):
+    """Full-flow agentic proxy with a 10 MiB retained budget, a scripted model,
+    and the real MCP servers, or the mock MCP handler given as the parameter."""
+    servers = []
+    mock = getattr(request, "param", None)
+    for handler in filter(None, (McpStructuredResultBackendHandler, mock)):
+        server = HTTPServer(("127.0.0.1", _free_port()), handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        servers.append(server)
+    backend_port = servers[0].server_port
+    mcp_endpoints = {
+        "mcp_endpoint": weather_server.url, "clock_mcp_endpoint": clock_server.url,
+    }
+    if mock:
+        mcp_endpoints = {"mcp_endpoint": f"http://127.0.0.1:{servers[1].server_port}/mcp"}
+
+    port = _free_port()
+    db_dir = tmp_path_factory.mktemp("structured-mcp-responses")
+    config_path = _write_full_flow_config(
+        port,
+        str(db_dir / "responses.db"),
+        backend_endpoint=f"127.0.0.1:{backend_port}",
+        **mcp_endpoints,
+        nemo_port=nemo_guardrails_server,
+        max_retained_bytes=10_485_760,
+    )
+    log_path = str(db_dir / "praxis.log")
+    log_file = open(log_path, "w")
+    started = False
+    proc = subprocess.Popen(
+        [_find_binary(), "-c", config_path],
+        stdout=log_file,
+        stderr=subprocess.STDOUT,
+    )
+    try:
+        _wait_for_proxy(port, proc, log_path)
+        started = True
+        yield _make_openai_client(
+            port,
+            default_headers={**TRUSTED_OWNER_HEADERS, **TRUSTED_MCP_HEADERS},
+        )
+    finally:
+        proc.send_signal(signal.SIGINT)
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        log_file.close()
+        for server in servers:
+            server.shutdown()
+        if not started or request.session.testsfailed > 0:
+            print(
+                f"\n=== Structured MCP Praxis logs ===\n{_read_log_tail(log_path, 200)}",
+                file=sys.stderr,
+            )
+        os.unlink(config_path)
+
+
+@qualification_profile("supporting")
+def test_retained_budget_admits_structured_mcp_result(structured_mcp_client, weather_server):
+    """A structured MCP result fits a 10 MiB retained budget (issue #1847).
+
+    The per-call parse allowance is ~1.5 MB: enough for the MCP result charge
+    (~0.4 MB) but not the provider-output charge (~4.9 MB) once applied to MCP
+    replies.
+    """
+    calls_before = weather_server.tool_call_count()
+    model_requests_before = McpStructuredResultBackendHandler.request_count
+
+    response = structured_mcp_client.responses.create(
+        model=VLLM_MODEL,
+        input="What is the weather in Paris?",
+        tools=[
+            {
+                "type": "mcp",
+                "server_label": "weather",
+                "connector_id": "trusted-mcp",
+                "allowed_tools": ["weather_get_report"],
+                "require_approval": "never",
+            }
+        ],
+        store=False,
+    )
+
+    assert response.status == "completed", response
+    mcp_calls = [item for item in response.output if item.type == "mcp_call"]
+    assert len(mcp_calls) == 1, [item.type for item in response.output]
+    assert mcp_calls[0].error is None, mcp_calls[0].error
+    assert "72F and sunny in Paris" in (mcp_calls[0].output or ""), mcp_calls[0]
+    assert weather_server.tool_call_count() == calls_before + 1
+    assert McpStructuredResultBackendHandler.request_count == model_requests_before + 2
+    assert response.output_text == "done"
+
+
+@qualification_profile("supporting")
+@pytest.mark.parametrize(
+    ("tool", "expected_output"),
+    [
+        ("weather_get_temperature", {"content": [], "structuredContent": {"temperature": 22.5}}),
+        ("weather_get_report", {
+            "content": [{"type": "text", "text": "72F and sunny in Paris"}],
+            "structuredContent": WEATHER_REPORT,
+        }),
+        ("weather_get_summary", {
+            "content": [
+                {"type": "text", "text": "Weather fetched"},
+                {"type": "resource_link", "uri": "file:///weather/map.png", "name": "map"},
+            ],
+            "structuredContent": {"temperature": 22.5},
+        }),
+        ("weather_get_weather", "72F and sunny in Paris"),
+    ],
+    ids=["structured-only", "text-and-structured", "mixed-and-structured", "text-only-control"],
+)
+@pytest.mark.parametrize("stream", [False, True], ids=["finite", "streaming"])
+def test_structured_mcp_result_is_preserved_in_model_and_public_output(
+    structured_mcp_client, tool, expected_output, stream
+):
+    """Issue #1899: the real proxy preserves both MCP result representations."""
+    requests_before = len(McpStructuredResultBackendHandler.captured_requests)
+    response = structured_mcp_client.responses.create(
+        model=VLLM_MODEL,
+        input="What is the weather in Paris?",
+        tools=[{"type": "mcp", "server_label": "weather", "connector_id": "trusted-mcp",
+                "allowed_tools": [tool], "require_approval": "never"}],
+        store=False, stream=stream,
+    )
+    if stream:
+        events = list(response)
+        completed = [event for event in events if event.type == "response.completed"]
+        assert len(completed) == 1, [event.type for event in events]
+        assert sum(event.type == "response.created" for event in events) == 1
+        assert not any(event.type in {"error", "response.failed"} for event in events)
+        response = completed[0].response
+    assert response.status == "completed", response
+    assert response.output_text == "done", response
+    calls = [item for item in response.output if item.type == "mcp_call"]
+    assert len(calls) == 1, response.output
+    assert calls[0].error is None, calls[0]
+    if isinstance(expected_output, str):
+        assert calls[0].output == expected_output
+    else:
+        assert json.loads(calls[0].output) == expected_output
+    requests = McpStructuredResultBackendHandler.captured_requests[requests_before:]
+    assert len(requests) == 2, requests
+    model_outputs = [item for item in requests[1]["input"] if item["type"] == "function_call_output"]
+    assert len(model_outputs) == 1, requests[1]
+    assert model_outputs[0]["output"] == calls[0].output
+
+
+@qualification_profile("supporting")
+@pytest.mark.parametrize("structured_mcp_client", [OversizedStructuredMCPHandler], indirect=True)
+def test_oversized_structured_mcp_result_still_stops_before_model_continuation(structured_mcp_client):
+    """Preserving structured content must not bypass existing dispatch limits."""
+    requests_before = len(McpStructuredResultBackendHandler.captured_requests)
+    with pytest.raises(APIStatusError) as error:
+        structured_mcp_client.responses.create(
+            model=VLLM_MODEL, input="Weather?", store=False,
+            tools=[{"type": "mcp", "server_label": "weather", "connector_id": "trusted-mcp",
+                    "allowed_tools": ["weather_get_weather"], "require_approval": "never"}],
+        )
+    assert error.value.status_code == 502, error.value
+    assert "processing limit" in error.value.response.json()["error"]["message"]
+    assert len(McpStructuredResultBackendHandler.captured_requests) == requests_before + 1
+
+
 class TestAgenticLoopVLLM:
     """Agentic-loop integration tests against the selected backend."""
 
+    def test_mcp_connector_only_rejects_direct_url_before_callout(
+        self, agentic_client, weather_server,
+    ):
+        """Issue #1672: raw client URLs cannot bypass operator connectors."""
+        weather_server.clear()
+
+        with pytest.raises(BadRequestError) as exc_info:
+            agentic_client.responses.create(
+                model=VLLM_MODEL,
+                input="What is the weather in Paris? /no_think",
+                tools=[
+                    {
+                        "type": "mcp",
+                        "server_label": "weather",
+                        "server_url": weather_server.url,
+                        "allowed_tools": ["get_weather"],
+                        "require_approval": "never",
+                    }
+                ],
+                store=False,
+                max_output_tokens=128,
+            )
+
+        assert exc_info.value.status_code == 400, exc_info.value
+        assert exc_info.value.body["message"] == (
+            "Direct MCP server URLs are disabled by your administrator. "
+            "Use an administrator-configured connector_id instead."
+        )
+        # An earlier test's session DELETE can still arrive here.
+        received = [r for r in weather_server.requests() if r["http_method"] != "DELETE"]
+        assert received == [], (
+            "connector-only rejection must happen before any MCP request"
+        )
+
+    def test_mcp_discovery_lists_both_servers_tools_under_their_prefixes(
+        self, agentic_client,
+    ):
+        """Issue #2516: one connector lists every server behind the broker."""
+        response = agentic_client.responses.create(
+            model=VLLM_MODEL,
+            input="Say hello. Do not call a tool. /no_think",
+            tools=[
+                {
+                    "type": "mcp",
+                    "server_label": "utilities",
+                    "connector_id": "trusted-mcp",
+                    "require_approval": "never",
+                }
+            ],
+            store=False,
+            # The simulator echoes the prompt, which carries every tool.
+            max_output_tokens=4096,
+        )
+
+        (listing,) = [item for item in response.output if item.type == "mcp_list_tools"]
+        assert {tool.name for tool in listing.tools} == {
+            "weather_get_weather",
+            "weather_get_weather_map",
+            "weather_get_report",
+            "weather_get_temperature",
+            "weather_get_summary",
+            "clock_get_time",
+            "clock_get_timezone",
+        }
+
+    @pytest.mark.parametrize(
+        ("called", "server_tool", "result"),
+        [
+            ("weather", "get_weather", "72F and sunny in"),
+            ("clock", "get_time", "12:00 PM in"),
+        ],
+        ids=["weather", "clock"],
+    )
+    def test_mcp_connector_calls_the_server_that_owns_the_tool(
+        self, agentic_client, weather_server, clock_server, called, server_tool, result,
+    ):
+        """The broker sends the call, under the server's own tool name and with
+        the trusted MCP identity (#1672), to one of its two servers (#2516)."""
+        servers = {"weather": weather_server, "clock": clock_server}
+        for server in servers.values():
+            server.clear()
+
+        response = agentic_client.responses.create(
+            model=VLLM_MODEL,
+            input=(
+                f"You MUST call the {server_tool} function for Paris. "
+                "Do not answer directly. /no_think"
+            ),
+            tools=[
+                {
+                    "type": "mcp",
+                    "server_label": "utilities",
+                    "connector_id": "trusted-mcp",
+                    "allowed_tools": [f"{called}_{server_tool}"],
+                    "require_approval": "never",
+                }
+            ],
+            store=False,
+            max_output_tokens=512,
+        )
+
+        assert response.status in ("completed", "incomplete"), response
+        calls = [item for item in response.output if item.type == "mcp_call"]
+        assert calls, [item.type for item in response.output]
+        for call in calls:
+            assert call.name == f"{called}_{server_tool}"
+            assert call.error is None, call
+            assert result in call.output, call
+
+        server = servers.pop(called)
+        assert {call["params"]["name"] for call in server.calls("tools/call")} == {server_tool}
+        assert set(server.header_values("authorization")) == {
+            f"Bearer {TRUSTED_MCP_HEADERS['x-user-mcp-key']}"
+        }
+        assert set(server.header_values("x-mcp-authorized")) == {
+            TRUSTED_MCP_HEADERS["x-mcp-authorized"]
+        }
+        (other,) = servers.values()
+        assert other.tool_call_count() == 0, "only the tool's own server receives the call"
+
+    def test_protected_mode_excludes_untrusted_direct_mcp_tool(
+        self, admission_client, weather_server,
+    ):
+        """Protected metadata admission excludes a client-selected direct MCP
+        target before inference (#1724).
+
+        The direct ``server_url`` is untrusted, so in protected mode its tools
+        never reach the model and the untrusted server is never dispatched: the
+        response carries no ``mcp_call`` and the server records no tool call.
+        """
+        calls_before = weather_server.tool_call_count()
+
+        response = admission_client.responses.create(
+            model=VLLM_MODEL,
+            input=(
+                "Call get_weather for Paris if a weather tool is available; "
+                "otherwise just answer directly. /no_think"
+            ),
+            tools=[
+                {
+                    "type": "mcp",
+                    "server_label": "weather",
+                    "server_url": weather_server.url,
+                    "allowed_tools": ["get_weather"],
+                    "require_approval": "never",
+                }
+            ],
+            store=False,
+            max_output_tokens=256,
+        )
+
+        assert response.status in ("completed", "incomplete"), (
+            f"request should proceed with the tool excluded; got: {response.status}"
+        )
+        output_types = [item.type for item in response.output]
+        assert "mcp_call" not in output_types, (
+            "an untrusted direct target's tool must not execute in protected "
+            f"mode; got: {output_types}"
+        )
+        assert weather_server.tool_call_count() == calls_before, (
+            "the untrusted direct target must never be dispatched in protected mode"
+        )
+
+    def test_retained_budget_allows_default_store_for_plain_text(self, agentic_client):
+        """The default Store path persists a bounded plain text response."""
+        response = agentic_client.responses.create(model=VLLM_MODEL, input="Hello")
+        stored = agentic_client.responses.retrieve(response.id)
+        assert stored.id == response.id, "the bounded response must be retrievable"
+
+    def test_retained_budget_allows_text_message_array(self, agentic_client):
+        """The usual SDK message-array form stays available with a budget."""
+        response = agentic_client.responses.create(
+            model=VLLM_MODEL,
+            input=[{"role": "user", "content": "Reply briefly: Hello."}],
+            store=False,
+        )
+        assert response.status == "completed", response
+
+    def test_retained_budget_allows_buffered_chat_translation(
+        self, translated_agentic_client
+    ):
+        """A normal SDK create still works through the bounded Chat adapter."""
+        response = translated_agentic_client.responses.create(
+            model=VLLM_MODEL,
+            input="Reply briefly to this greeting: Hello.",
+            stream=False,
+            store=False,
+        )
+        assert response.status == "completed", response
+        assert response.object == "response", response
+
+    def test_retained_budget_restores_previous_plain_response(self, agentic_client):
+        """A stored text turn can be resumed with a request-wide budget."""
+        first = agentic_client.responses.create(model=VLLM_MODEL, input="Say hello briefly")
+        second = agentic_client.responses.create(
+            model=VLLM_MODEL,
+            input="Say goodbye briefly",
+            previous_response_id=first.id,
+            store=False,
+        )
+        assert second.id != first.id
+        assert second.previous_response_id == first.id
+
+    def test_retained_budget_appends_plain_conversation(self, agentic_client):
+        """Two budgeted text turns persist and replay through Conversations."""
+        conversation = agentic_client.conversations.create()
+        try:
+            first = agentic_client.responses.create(
+                model=VLLM_MODEL,
+                input="Say hello briefly",
+                conversation=conversation.id,
+                store=False,
+            )
+            second = agentic_client.responses.create(
+                model=VLLM_MODEL,
+                input="Say goodbye briefly",
+                conversation=conversation.id,
+                store=False,
+            )
+            assert first.status == "completed"
+            assert second.status == "completed"
+            items = agentic_client.conversations.items.list(conversation.id, order="asc")
+            assert len(items.data) >= 4, "both input and output turns must be appended"
+        finally:
+            agentic_client.conversations.delete(conversation.id)
+
+    def test_retained_budget_explicit_compact(self, agentic_client):
+        """The SDK can compact inline input and retrieve the bounded result."""
+        compacted = agentic_client.responses.compact(
+            model=VLLM_MODEL,
+            input="Summarize this short exchange.",
+        )
+        assert compacted.object == "response.compaction", compacted
+        assert compacted.output, compacted
+        retrieved = agentic_client.responses.retrieve(compacted.id)
+        assert retrieved.id == compacted.id
+
     def test_mcp_approval_round_trip_executes_once(
-        self, agentic_client, agentic_proxy,
+        self, agentic_client, weather_server,
     ):
         """An SDK approval response resumes and executes the MCP call once."""
-        _, mcp_port, _ = agentic_proxy
         tools = [
             {
                 "type": "mcp",
                 "server_label": "weather",
-                "server_url": f"http://127.0.0.1:{mcp_port}/mcp",
-                "allowed_tools": ["get_weather"],
+                "connector_id": "trusted-mcp",
+                "allowed_tools": ["weather_get_weather"],
                 "require_approval": "always",
             }
         ]
-        calls_before = MCPHandler.tool_call_count()
+        calls_before = weather_server.tool_call_count()
 
         approval_response = agentic_client.responses.create(
             model=VLLM_MODEL,
@@ -6373,12 +9690,12 @@ class TestAgenticLoopVLLM:
             "approval-gated MCP call should emit exactly one approval request; "
             f"got: {[item.type for item in approval_response.output]}"
         )
-        assert MCPHandler.tool_call_count() == calls_before, (
+        assert weather_server.tool_call_count() == calls_before, (
             "the MCP tool must not execute before approval"
         )
 
         approval = approval_requests[0]
-        assert approval.name == "get_weather"
+        assert approval.name == "weather_get_weather"
         assert approval.server_label == "weather"
 
         final_response = agentic_client.responses.create(
@@ -6396,7 +9713,7 @@ class TestAgenticLoopVLLM:
             max_output_tokens=512,
         )
 
-        assert MCPHandler.tool_call_count() == calls_before + 1, (
+        assert weather_server.tool_call_count() == calls_before + 1, (
             "approving the request must execute the MCP tool exactly once"
         )
         output_types = [item.type for item in final_response.output]
@@ -6411,14 +9728,109 @@ class TestAgenticLoopVLLM:
         )
 
     @requires_vllm_compat
+    def test_mcp_approval_read_only_selector_gates_over_never_name(
+        self, agentic_client, weather_server,
+    ):
+        """Issue #1398 (SDK path): always.read_only wins over never.tool_names.
+
+        ``get_weather`` is annotated read-only. The policy names it in
+        ``never.tool_names`` but also selects it via ``always.read_only=true``.
+        ``always`` precedence must gate the call with an approval request; before
+        the fix the ignored read_only selector left only the never name-match and
+        the tool executed automatically.
+        """
+        tools = [
+            {
+                "type": "mcp",
+                "server_label": "weather",
+                "connector_id": "trusted-mcp",
+                "allowed_tools": ["weather_get_weather"],
+                "require_approval": {
+                    "always": {"read_only": True},
+                    "never": {"tool_names": ["weather_get_weather"]},
+                },
+            }
+        ]
+        calls_before = weather_server.tool_call_count()
+
+        response = agentic_client.responses.create(
+            model=VLLM_MODEL,
+            input=(
+                "You MUST call the get_weather function for Paris. "
+                "Do not answer directly. /no_think"
+            ),
+            tools=tools,
+            store=True,
+            max_output_tokens=512,
+        )
+
+        approval_requests = [
+            item for item in response.output
+            if item.type == "mcp_approval_request"
+        ]
+        assert len(approval_requests) == 1, (
+            "always.read_only must gate the read-only tool even though "
+            "never.tool_names names it; "
+            f"got: {[item.type for item in response.output]}"
+        )
+        assert approval_requests[0].name == "weather_get_weather"
+        assert weather_server.tool_call_count() == calls_before, (
+            "the gated call must not execute while approval is pending"
+        )
+
+    @requires_vllm_compat
+    def test_mcp_approval_read_only_selector_auto_executes(
+        self, agentic_client, weather_server,
+    ):
+        """Issue #1398 (SDK path): never.read_only exempts a read-only tool.
+
+        ``get_weather`` is annotated read-only and matched by
+        ``never.read_only=true``, so it executes automatically with no approval
+        request -- proving the discovered readOnlyHint drives the exemption
+        through the OpenAI client.
+        """
+        tools = [
+            {
+                "type": "mcp",
+                "server_label": "weather",
+                "connector_id": "trusted-mcp",
+                "allowed_tools": ["weather_get_weather"],
+                "require_approval": {"never": {"read_only": True}},
+            }
+        ]
+        calls_before = weather_server.tool_call_count()
+
+        response = agentic_client.responses.create(
+            model=VLLM_MODEL,
+            input=(
+                "You MUST call the get_weather function for Paris. "
+                "Do not answer directly. /no_think"
+            ),
+            tools=tools,
+            store=True,
+            max_output_tokens=512,
+        )
+
+        output_types = [item.type for item in response.output]
+        assert not any(t == "mcp_approval_request" for t in output_types), (
+            f"never.read_only must auto-execute the read-only tool; got: {output_types}"
+        )
+        assert weather_server.tool_call_count() == calls_before + 1, (
+            "the read-only tool must execute automatically under never.read_only"
+        )
+        assert "mcp_call" in output_types, (
+            f"auto-executed response should contain the MCP result; got: {output_types}"
+        )
+
+    @requires_vllm_compat
     def test_mcp_approval_resume_streams_without_index_error(
-        self, agentic_client, agentic_proxy,
+        self, agentic_client, weather_server,
     ):
         """Issue #637 (PR #1029 review): a streamed approval RESUME must
         announce every locally seeded output item before a delta references it.
 
         The approval resume runs *before* the first inference round. Tool
-        discovery (``openai_mcp_tool_resolve``) seeds the ``mcp_list_tools``
+        discovery (``openai_mcp_connector``) seeds the ``mcp_list_tools``
         listing at accumulated output index 0 (issue #1022), the executed
         mcp_call lands at index 1, and the resumed model output follows at
         index 2+. Every one of those slots must be announced with a
@@ -6433,17 +9845,16 @@ class TestAgenticLoopVLLM:
         surface that raised the regression. Reaching ``get_final_response()``
         without an exception is itself the primary assertion.
         """
-        _, mcp_port, _ = agentic_proxy
         tools = [
             {
                 "type": "mcp",
                 "server_label": "weather",
-                "server_url": f"http://127.0.0.1:{mcp_port}/mcp",
-                "allowed_tools": ["get_weather"],
+                "connector_id": "trusted-mcp",
+                "allowed_tools": ["weather_get_weather"],
                 "require_approval": "always",
             }
         ]
-        calls_before = MCPHandler.tool_call_count()
+        calls_before = weather_server.tool_call_count()
 
         approval_response = agentic_client.responses.create(
             model=VLLM_MODEL,
@@ -6463,7 +9874,7 @@ class TestAgenticLoopVLLM:
             "approval-gated MCP call should emit exactly one approval request; "
             f"got: {[item.type for item in approval_response.output]}"
         )
-        assert MCPHandler.tool_call_count() == calls_before, (
+        assert weather_server.tool_call_count() == calls_before, (
             "the MCP tool must not execute before approval"
         )
         approval = approval_requests[0]
@@ -6500,7 +9911,7 @@ class TestAgenticLoopVLLM:
             # an output index that was never announced with output_item.added.
             final_response = stream.get_final_response()
 
-        assert MCPHandler.tool_call_count() == calls_before + 1, (
+        assert weather_server.tool_call_count() == calls_before + 1, (
             "approving the request must execute the MCP tool exactly once"
         )
 
@@ -6554,8 +9965,6 @@ class TestAgenticLoopVLLM:
         accumulated output contains the full execution trace:
         function_call, mcp_call, and the final message.
         """
-        _, mcp_port, _ = agentic_proxy
-        mcp_url = f"http://127.0.0.1:{mcp_port}/mcp"
 
         response = agentic_client.responses.create(
             model=VLLM_MODEL,
@@ -6567,8 +9976,8 @@ class TestAgenticLoopVLLM:
                 {
                     "type": "mcp",
                     "server_label": "weather",
-                    "server_url": mcp_url,
-                    "allowed_tools": ["get_weather"],
+                    "connector_id": "trusted-mcp",
+                    "allowed_tools": ["weather_get_weather"],
                     "require_approval": "never",
                 }
             ],
@@ -6613,8 +10022,6 @@ class TestAgenticLoopVLLM:
         on the model -- the same reliability profile as
         ``test_mcp_tool_auto_executes_and_returns``.
         """
-        _, mcp_port, _ = agentic_proxy
-        mcp_url = f"http://127.0.0.1:{mcp_port}/mcp"
 
         response = agentic_client.responses.create(
             model=VLLM_MODEL,
@@ -6626,8 +10033,8 @@ class TestAgenticLoopVLLM:
                 {
                     "type": "mcp",
                     "server_label": "weather",
-                    "server_url": mcp_url,
-                    "allowed_tools": ["get_weather_map"],
+                    "connector_id": "trusted-mcp",
+                    "allowed_tools": ["weather_get_weather_map"],
                     "require_approval": "never",
                 }
             ],
@@ -6662,10 +10069,9 @@ class TestAgenticLoopVLLM:
     def test_mcp_approval_request_stops_before_dispatch(
         self,
         agentic_client,
-        agentic_proxy,
+        weather_server,
     ):
-        _, mcp_port, _ = agentic_proxy
-        MCPHandler.authorization_headers.clear()
+        calls_before = weather_server.tool_call_count()
 
         response = agentic_client.responses.create(
             model=VLLM_MODEL,
@@ -6676,9 +10082,103 @@ class TestAgenticLoopVLLM:
                 {
                     "type": "mcp",
                     "server_label": "weather",
-                    "server_url": f"http://127.0.0.1:{mcp_port}/mcp",
-                    "allowed_tools": ["get_weather"],
+                    "connector_id": "trusted-mcp",
+                    "allowed_tools": ["weather_get_weather"],
                     "require_approval": "always",
+                }
+            ],
+            # Approval round trips need durable state to resume, so the proxy
+            # requires store=true; store=false is rejected before emit.
+            store=True,
+            max_output_tokens=256,
+        )
+
+        assert weather_server.tool_call_count() == calls_before
+        approvals = [
+            item for item in response.output if item.type == "mcp_approval_request"
+        ]
+        assert len(approvals) == 1, response.output
+        assert approvals[0].name == "weather_get_weather"
+        assert approvals[0].server_label == "weather"
+        assert json.loads(approvals[0].arguments).get("city")
+        assert not any(item.type == "mcp_call" for item in response.output), (
+            response.output
+        )
+
+    @qualification_profile("supporting")
+    def test_mcp_oversized_call_id_fails_closed_before_dispatch(
+        self,
+        oversized_call_id_client,
+        weather_server,
+    ):
+        """Issue #1400: an escaping MCP call id fails closed before dispatch.
+
+        The provider-emitted correlation id is at the raw-byte bound, but JSON
+        escaping expands its fallback beyond the retained reservation, so the
+        round is rejected with a 502 before any approval is persisted and
+        before the MCP tool executes.
+        """
+        client = oversized_call_id_client
+        calls_before = weather_server.tool_call_count()
+
+        with pytest.raises(openai.InternalServerError) as exc_info:
+            client.responses.create(
+                model=VLLM_MODEL,
+                input=(
+                    "You MUST call get_weather for Paris. Do not answer directly. /no_think"
+                ),
+                tools=[
+                    {
+                        "type": "mcp",
+                        "server_label": "weather",
+                        "connector_id": "trusted-mcp",
+                        "allowed_tools": ["weather_get_weather"],
+                        "require_approval": "always",
+                    }
+                ],
+                store=True,
+                max_output_tokens=256,
+            )
+
+        error = exc_info.value
+        assert error.status_code == 502, (
+            "an oversized correlation id must fail closed as a server error"
+        )
+        assert error.body["code"] == "server_error"
+        assert "call_id" in error.body["message"], error.body["message"]
+        assert OversizedCallIdBackendHandler.request_count == 1, (
+            "exactly one inference round must run before the round is rejected"
+        )
+        assert weather_server.tool_call_count() == calls_before, (
+            "the MCP tool must not execute when the correlation id is rejected"
+        )
+
+    def test_operator_floor_forces_approval_over_client_never(
+        self,
+        mcp_approval_floor_client,
+        weather_server,
+    ):
+        """Operator ``minimum_approval: always`` must force an approval exchange
+        even when the client sends ``require_approval: "never"`` (issue #1723).
+
+        The MCP server must receive zero ``tools/call`` because the floor stops
+        dispatch and returns an ``mcp_approval_request`` instead.
+        """
+        calls_before = weather_server.tool_call_count()
+
+        response = mcp_approval_floor_client.responses.create(
+            model=VLLM_MODEL,
+            input=(
+                "You MUST call get_weather for Paris. Do not answer directly. /no_think"
+            ),
+            tools=[
+                {
+                    "type": "mcp",
+                    "server_label": "weather",
+                    "connector_id": "trusted-mcp",
+                    "allowed_tools": ["weather_get_weather"],
+                    # The client opts out of approval; the operator floor overrides.
+                    "require_approval": "never",
                 }
             ],
             # Approval round trips need durable state to resume, so the proxy
@@ -6691,21 +10191,22 @@ class TestAgenticLoopVLLM:
             item for item in response.output if item.type == "mcp_approval_request"
         ]
         assert len(approvals) == 1, response.output
-        assert approvals[0].name == "get_weather"
+        assert approvals[0].name == "weather_get_weather"
         assert approvals[0].server_label == "weather"
-        assert json.loads(approvals[0].arguments).get("city")
         assert not any(item.type == "mcp_call" for item in response.output), (
             response.output
         )
+        assert weather_server.tool_call_count() == calls_before, (
+            "the operator floor must stop dispatch before the MCP server is called"
+        )
 
-    def test_mcp_authorization_is_bearer_and_not_forwarded_to_model(
+    def test_mcp_connector_identity_is_bearer_and_not_exposed_in_response(
         self,
         agentic_client,
-        agentic_proxy,
+        weather_server,
     ):
-        _, mcp_port, _ = agentic_proxy
         token = "sdk-mcp-secret-789"
-        MCPHandler.authorization_headers.clear()
+        weather_server.clear()
 
         response = agentic_client.responses.create(
             model=VLLM_MODEL,
@@ -6716,9 +10217,8 @@ class TestAgenticLoopVLLM:
                 {
                     "type": "mcp",
                     "server_label": "weather",
-                    "server_url": f"http://127.0.0.1:{mcp_port}/mcp",
-                    "authorization": token,
-                    "allowed_tools": ["get_weather"],
+                    "connector_id": "trusted-mcp",
+                    "allowed_tools": ["weather_get_weather"],
                     "require_approval": "always",
                 }
             ],
@@ -6726,22 +10226,24 @@ class TestAgenticLoopVLLM:
             # requires store=true; store=false is rejected before emit.
             store=True,
             max_output_tokens=256,
+            extra_headers={"x-user-mcp-key": token},
         )
 
         assert any(item.type == "mcp_approval_request" for item in response.output), (
             response.output
         )
-        assert MCPHandler.authorization_headers
-        assert set(MCPHandler.authorization_headers) == {f"Bearer {token}"}
+        assert set(weather_server.header_values("authorization")) == {f"Bearer {token}"}
+        assert set(weather_server.header_values("x-mcp-authorized")) == {
+            TRUSTED_MCP_HEADERS["x-mcp-authorized"]
+        }
         assert token not in json.dumps(response.model_dump(), default=str)
 
-    def test_authorization_in_mcp_headers_is_stripped(
+    def test_authorization_in_mcp_headers_is_stripped_in_favor_of_connector_identity(
         self,
         agentic_client,
-        agentic_proxy,
+        weather_server,
     ):
-        _, mcp_port, _ = agentic_proxy
-        MCPHandler.authorization_headers.clear()
+        weather_server.clear()
 
         response = agentic_client.responses.create(
             model=VLLM_MODEL,
@@ -6752,9 +10254,9 @@ class TestAgenticLoopVLLM:
                 {
                     "type": "mcp",
                     "server_label": "weather",
-                    "server_url": f"http://127.0.0.1:{mcp_port}/mcp",
+                    "connector_id": "trusted-mcp",
                     "headers": {"Authorization": "Bearer must-be-stripped"},
-                    "allowed_tools": ["get_weather"],
+                    "allowed_tools": ["weather_get_weather"],
                     "require_approval": "always",
                 }
             ],
@@ -6767,8 +10269,12 @@ class TestAgenticLoopVLLM:
         assert any(item.type == "mcp_approval_request" for item in response.output), (
             response.output
         )
-        assert MCPHandler.authorization_headers
-        assert set(MCPHandler.authorization_headers) == {None}
+        assert set(weather_server.header_values("authorization")) == {
+            f"Bearer {TRUSTED_MCP_HEADERS['x-user-mcp-key']}"
+        }
+        assert set(weather_server.header_values("x-mcp-authorized")) == {
+            TRUSTED_MCP_HEADERS["x-mcp-authorized"]
+        }
 
     def test_web_search_executes_and_returns_result(
         self,
@@ -6777,7 +10283,7 @@ class TestAgenticLoopVLLM:
         request_count = len(BraveSearchHandler.request_paths)
         recorded_request_count = len(SimulatorBackendHandler.recorded_requests)
         response = translated_agentic_client.responses.create(
-            model=VLLM_MODEL,
+            model=CHAT_TRANSLATION_MODEL,
             input=(
                 "You MUST use web search, then report the result title and "
                 "URL. /no_think"
@@ -6805,15 +10311,236 @@ class TestAgenticLoopVLLM:
         web_search_calls = [
             item for item in response.output if item.type == "web_search_call"
         ]
-        assert len(web_search_calls) == 1, response.output
-        assert web_search_calls[0].status == "completed"
-        assert len(BraveSearchHandler.request_paths) == request_count + 1
+        assert web_search_calls, response.output
+        assert all(call.status == "completed" for call in web_search_calls), (
+            web_search_calls
+        )
+        # One hosted web-search call can expand into multiple provider queries.
+        assert len(BraveSearchHandler.request_paths) > request_count
         assert any(item.type == "message" for item in response.output)
         if VLLM_TEST_BACKEND == "simulator":
             _assert_simulator_auto_tool_round(
                 recorded_request_count,
                 tool_name="web_search",
             )
+
+    def test_web_search_provider_failure_returns_failed_status(
+        self,
+        translated_agentic_client,
+    ):
+        try:
+            request_count = len(BraveSearchHandler.request_paths)
+            BraveSearchHandler.response_code = 503
+            response = translated_agentic_client.responses.create(
+                model=CHAT_TRANSLATION_MODEL,
+                input=(
+                    "You MUST use web search, then report the result title and "
+                    "URL. /no_think"
+                ),
+                tools=[
+                    {
+                        "type": "web_search",
+                        "search_context_size": "low",
+                    }
+                ],
+                tool_choice=(
+                    "auto"
+                    if VLLM_TEST_BACKEND == "simulator"
+                    else {"type": "web_search"}
+                ),
+                store=False,
+                max_output_tokens=2048,
+            )
+
+            web_search_calls = [
+                item for item in response.output if item.type == "web_search_call"
+            ]
+            assert len(web_search_calls) == 1, response.output
+            assert web_search_calls[0].status == "failed"
+            assert len(BraveSearchHandler.request_paths) > request_count
+        finally:
+            BraveSearchHandler.reset()
+
+    @requires_simulator
+    def test_web_search_partial_provider_failure_keeps_successful_results(
+        self,
+        translated_agentic_client,
+    ):
+        try:
+            request_count = len(BraveSearchHandler.request_paths)
+            BraveSearchHandler.successful_requests_remaining = 1
+            SimulatorBackendHandler.web_search_queries = [
+                "first Praxis Proxy release",
+                "second Praxis Proxy release",
+            ]
+            response = translated_agentic_client.responses.create(
+                model=CHAT_TRANSLATION_MODEL,
+                input=(
+                    "You MUST use web search for both questions, then report "
+                    "each result title and URL. /no_think"
+                ),
+                tools=[
+                    {
+                        "type": "web_search",
+                        "search_context_size": "low",
+                    }
+                ],
+                tool_choice=(
+                    "auto"
+                    if VLLM_TEST_BACKEND == "simulator"
+                    else {"type": "web_search"}
+                ),
+                include=["web_search_call.action.sources"],
+                store=False,
+                max_output_tokens=2048,
+            )
+
+            web_search_calls = [
+                item for item in response.output if item.type == "web_search_call"
+            ]
+            assert len(web_search_calls) == 2, response.output
+            assert [call.status for call in web_search_calls] == [
+                "completed",
+                "failed",
+            ]
+            assert len(BraveSearchHandler.request_paths) == request_count + 2
+
+            completed_call = web_search_calls[0].model_dump()
+            sources = completed_call.get("action", {}).get("sources", [])
+            assert any(
+                source.get("url") == "https://example.com/mock"
+                for source in sources
+            )
+
+            messages = [
+                item.model_dump()
+                for item in response.output
+                if item.type == "message"
+            ]
+            assert messages
+            assert "Mock Search Result" in json.dumps(messages)
+        finally:
+            BraveSearchHandler.reset()
+            SimulatorBackendHandler.web_search_queries = []
+
+    @requires_simulator
+    def test_web_search_multi_query_round_trip_preserves_queries(
+        self,
+        translated_agentic_client,
+    ):
+        try:
+            request_count = len(BraveSearchHandler.request_paths)
+            SimulatorBackendHandler.web_search_queries = [
+                "first Praxis Proxy release",
+                "second Praxis Proxy release",
+            ]
+            SimulatorBackendHandler.web_search_multi_query_call = True
+            response = translated_agentic_client.responses.create(
+                model=CHAT_TRANSLATION_MODEL,
+                input=(
+                    "You MUST use web search for both questions, then report "
+                    "each result title and URL. /no_think"
+                ),
+                tools=[
+                    {
+                        "type": "web_search",
+                        "search_context_size": "low",
+                    }
+                ],
+                tool_choice=(
+                    "auto"
+                    if VLLM_TEST_BACKEND == "simulator"
+                    else {"type": "web_search"}
+                ),
+                include=["web_search_call.action.sources"],
+                store=False,
+                max_output_tokens=2048,
+            )
+
+            web_search_calls = [
+                item for item in response.output if item.type == "web_search_call"
+            ]
+            assert len(web_search_calls) == 1, response.output
+            assert web_search_calls[0].status == "completed"
+            assert len(BraveSearchHandler.request_paths) == request_count + 2
+
+            completed_call = web_search_calls[0].model_dump()
+            assert completed_call.get("action", {}).get("queries") == [
+                "first Praxis Proxy release",
+                "second Praxis Proxy release",
+            ]
+            sources = completed_call.get("action", {}).get("sources", [])
+            assert any(
+                source.get("url") == "https://example.com/mock"
+                for source in sources
+            )
+
+            messages = [
+                item.model_dump()
+                for item in response.output
+                if item.type == "message"
+            ]
+            assert messages
+            assert "Mock Search Result" in json.dumps(messages)
+        finally:
+            BraveSearchHandler.reset()
+            SimulatorBackendHandler.web_search_queries = []
+            SimulatorBackendHandler.web_search_multi_query_call = False
+
+    @requires_simulator
+    def test_web_search_blank_query_fails_without_provider_request(
+        self,
+        translated_agentic_client,
+    ):
+        """#1145: a whitespace-only query fails locally, never reaching the provider.
+
+        The chat-translation layer only rejects structurally empty queries, so
+        a blank-after-trim query still reaches the dispatcher — which must
+        surface it as a bounded failed call without spending a paid search.
+        """
+        try:
+            request_count = len(BraveSearchHandler.request_paths)
+            SimulatorBackendHandler.web_search_queries = ["   "]
+            response = translated_agentic_client.responses.create(
+                model=CHAT_TRANSLATION_MODEL,
+                input=(
+                    "You MUST use web search, then report the result title and "
+                    "URL. /no_think"
+                ),
+                tools=[
+                    {
+                        "type": "web_search",
+                        "search_context_size": "low",
+                    }
+                ],
+                tool_choice="auto",
+                store=False,
+                max_output_tokens=2048,
+            )
+
+            web_search_calls = [
+                item for item in response.output if item.type == "web_search_call"
+            ]
+            assert len(web_search_calls) == 1, response.output
+            assert web_search_calls[0].status == "failed", (
+                f"blank query should fail the call, got {web_search_calls[0].status}"
+            )
+            assert len(BraveSearchHandler.request_paths) == request_count, (
+                "a blank query must never reach the search provider"
+            )
+
+            messages = [
+                item.model_dump()
+                for item in response.output
+                if item.type == "message"
+            ]
+            assert messages, "the loop should re-enter inference and produce a final message"
+            assert "blank or exceeded" in json.dumps(messages), (
+                f"the model-facing bridge should explain the blank query, got {messages}"
+            )
+        finally:
+            BraveSearchHandler.reset()
+            SimulatorBackendHandler.web_search_queries = []
 
     @requires_real_inference
     def test_live_tavily_web_search_returns_real_sources(
@@ -6822,12 +10549,13 @@ class TestAgenticLoopVLLM:
     ):
         """A real Tavily call executes inside the vLLM agentic loop."""
         response = live_tavily_client.responses.create(
-            model=VLLM_MODEL,
+            model=CHAT_TRANSLATION_MODEL,
             input=(
                 "Use web search exactly once to find the official Rust "
                 "programming language website, then report its URL. /no_think"
             ),
-            tools=[{"type": "web_search", "search_context_size": "low"}],
+            tools=[{"type": "web_search", "search_context_size": "low",
+                    "external_web_access": True, "search_content_types": ["text", "image"]}],
             tool_choice={"type": "web_search"},
             include=["web_search_call.action.sources"],
             max_tool_calls=1,
@@ -6859,14 +10587,19 @@ class TestAgenticLoopVLLM:
     ):
         request_count = len(BraveSearchHandler.request_paths)
         stream = translated_agentic_client.responses.create(
-            model=VLLM_MODEL,
-            input=("You MUST use web search, then report the result title. /no_think"),
+            model=CHAT_TRANSLATION_MODEL,
+            input=(
+                "Use web search to find the latest Praxis Proxy release, "
+                "then report the result title. /no_think"
+            ),
             tools=[
                 {
                     "type": "web_search",
                     "search_context_size": "low",
                 }
             ],
+            tool_choice={"type": "web_search"},
+            max_tool_calls=1,
             store=False,
             stream=True,
             max_output_tokens=512,
@@ -6886,48 +10619,16 @@ class TestAgenticLoopVLLM:
         assert len(BraveSearchHandler.request_paths) == request_count + 1
 
     @requires_vllm_compat
-    def test_batched_mcp_tools_honor_parallel_tool_calls(
-        self,
-        agentic_client,
-        agentic_proxy,
-    ):
-        """Two MCP calls emitted in one model round both complete."""
-        _, mcp_port, _ = agentic_proxy
-        mcp_url = f"http://127.0.0.1:{mcp_port}/mcp"
-
-        response = agentic_client.responses.create(
-            model=VLLM_MODEL,
-            input=(
-                "You MUST call both get_weather and get_time for Paris "
-                "in the same turn before answering. Do not omit either "
-                "function. /no_think"
-            ),
-            tools=[
-                {
-                    "type": "mcp",
-                    "server_label": "utilities",
-                    "server_url": mcp_url,
-                    "allowed_tools": ["get_weather", "get_time"],
-                    "require_approval": "never",
-                }
-            ],
-            parallel_tool_calls=True,
-            store=False,
-            max_output_tokens=512,
-        )
-
-        mcp_calls = [item for item in response.output if item.type == "mcp_call"]
-        assert len(mcp_calls) == 2, (
-            "both calls from the batched model round must execute exactly "
-            f"once; got: {[item.type for item in response.output]}"
-        )
-        assert {item.name for item in mcp_calls} == {"get_weather", "get_time"}
+    def test_batched_mcp_tools_honor_parallel_tool_calls(self, agentic_client):
+        """Live vLLM can emit a batch whose MCP results stay paired."""
+        _assert_mcp_results_paired(_request_paired_mcp_tools(agentic_client, parallel=True))
 
     @requires_vllm_compat
     def test_mcp_approval_batch_resume_executes_multiple_approved_tools(
         self,
         agentic_client,
-        agentic_proxy,
+        weather_server,
+        clock_server,
     ):
         """Issue #1146: two approval-gated MCP calls emitted in one model
         round, both approved in a SINGLE resume batch, must both execute.
@@ -6935,17 +10636,16 @@ class TestAgenticLoopVLLM:
         The pre-fix dispatcher rejected any ``mcp_approval_response`` batch
         with more than one item, so this whole flow returned a 400.
         """
-        _, mcp_port, _ = agentic_proxy
         tools = [
             {
                 "type": "mcp",
                 "server_label": "utilities",
-                "server_url": f"http://127.0.0.1:{mcp_port}/mcp",
-                "allowed_tools": ["get_weather", "get_time"],
+                "connector_id": "trusted-mcp",
+                "allowed_tools": ["weather_get_weather", "clock_get_time"],
                 "require_approval": "always",
             }
         ]
-        calls_before = MCPHandler.tool_call_count()
+        calls_before = weather_server.tool_call_count() + clock_server.tool_call_count()
 
         approval_response = agentic_client.responses.create(
             model=VLLM_MODEL,
@@ -6968,8 +10668,8 @@ class TestAgenticLoopVLLM:
             "both approval-gated MCP calls should emit an approval request; "
             f"got: {[item.type for item in approval_response.output]}"
         )
-        assert {req.name for req in approval_requests} == {"get_weather", "get_time"}
-        assert MCPHandler.tool_call_count() == calls_before, (
+        assert {req.name for req in approval_requests} == {"weather_get_weather", "clock_get_time"}
+        assert weather_server.tool_call_count() + clock_server.tool_call_count() == calls_before, (
             "no MCP tool must execute before approval"
         )
 
@@ -6990,13 +10690,13 @@ class TestAgenticLoopVLLM:
             max_output_tokens=512,
         )
 
-        assert MCPHandler.tool_call_count() == calls_before + 2, (
+        assert weather_server.tool_call_count() + clock_server.tool_call_count() == calls_before + 2, (
             "approving both requests in one batch must execute both MCP tools"
         )
         mcp_calls = [
             item for item in final_response.output if item.type == "mcp_call"
         ]
-        assert {item.name for item in mcp_calls} == {"get_weather", "get_time"}, (
+        assert {item.name for item in mcp_calls} == {"weather_get_weather", "clock_get_time"}, (
             "approved batch should contain both MCP results; got: "
             f"{[item.type for item in final_response.output]}"
         )
@@ -7005,7 +10705,8 @@ class TestAgenticLoopVLLM:
     def test_mcp_approval_batch_resume_mixed_approve_and_deny(
         self,
         agentic_client,
-        agentic_proxy,
+        weather_server,
+        clock_server,
     ):
         """Issue #1146: a resume batch that approves one call and denies the
         other executes only the approved tool.
@@ -7013,17 +10714,16 @@ class TestAgenticLoopVLLM:
         The denied call must not reach the MCP server; only the approved
         ``get_weather`` produces an ``mcp_call`` in the resumed response.
         """
-        _, mcp_port, _ = agentic_proxy
         tools = [
             {
                 "type": "mcp",
                 "server_label": "utilities",
-                "server_url": f"http://127.0.0.1:{mcp_port}/mcp",
-                "allowed_tools": ["get_weather", "get_time"],
+                "connector_id": "trusted-mcp",
+                "allowed_tools": ["weather_get_weather", "clock_get_time"],
                 "require_approval": "always",
             }
         ]
-        calls_before = MCPHandler.tool_call_count()
+        calls_before = weather_server.tool_call_count() + clock_server.tool_call_count()
 
         approval_response = agentic_client.responses.create(
             model=VLLM_MODEL,
@@ -7043,7 +10743,7 @@ class TestAgenticLoopVLLM:
             for item in approval_response.output
             if item.type == "mcp_approval_request"
         }
-        assert set(by_name) == {"get_weather", "get_time"}, (
+        assert set(by_name) == {"weather_get_weather", "clock_get_time"}, (
             "both approval-gated MCP calls should emit an approval request; "
             f"got: {[item.type for item in approval_response.output]}"
         )
@@ -7054,12 +10754,12 @@ class TestAgenticLoopVLLM:
             input=[
                 {
                     "type": "mcp_approval_response",
-                    "approval_request_id": by_name["get_weather"].id,
+                    "approval_request_id": by_name["weather_get_weather"].id,
                     "approve": True,
                 },
                 {
                     "type": "mcp_approval_response",
-                    "approval_request_id": by_name["get_time"].id,
+                    "approval_request_id": by_name["clock_get_time"].id,
                     "approve": False,
                 },
             ],
@@ -7069,14 +10769,14 @@ class TestAgenticLoopVLLM:
             max_output_tokens=512,
         )
 
-        assert MCPHandler.tool_call_count() == calls_before + 1, (
+        assert weather_server.tool_call_count() + clock_server.tool_call_count() == calls_before + 1, (
             "only the approved MCP tool must execute; the denied call must not "
             "reach the server"
         )
         mcp_call_names = [
             item.name for item in final_response.output if item.type == "mcp_call"
         ]
-        assert mcp_call_names == ["get_weather"], (
+        assert mcp_call_names == ["weather_get_weather"], (
             "only the approved call should produce an mcp_call; got: "
             f"{[item.type for item in final_response.output]}"
         )
@@ -7097,8 +10797,6 @@ class TestAgenticLoopVLLM:
         response.completed carries the same execution trace the buffered
         test observes: function_call, mcp_call, and the final message.
         """
-        _, mcp_port, _ = agentic_proxy
-        mcp_url = f"http://127.0.0.1:{mcp_port}/mcp"
 
         stream = agentic_client.responses.create(
             model=VLLM_MODEL,
@@ -7110,8 +10808,8 @@ class TestAgenticLoopVLLM:
                 {
                     "type": "mcp",
                     "server_label": "weather",
-                    "server_url": mcp_url,
-                    "allowed_tools": ["get_weather"],
+                    "connector_id": "trusted-mcp",
+                    "allowed_tools": ["weather_get_weather"],
                     "require_approval": "never",
                 }
             ],
@@ -7162,7 +10860,7 @@ class TestAgenticLoopVLLM:
             f"rounds; got: {output_types}"
         )
 
-        # MCPHandler returns f"72F and sunny in {city}"; the city argument
+        # The weather server returns f"72F and sunny in {city}"; the city argument
         # is model-chosen, so assert only the stable, non-templated prefix.
         # The mcp_call output item carries this tool result verbatim, so it
         # is present whether or not the model echoes it in the streamed text.
@@ -7193,8 +10891,6 @@ class TestAgenticLoopVLLM:
         rounds), before the resumed model output, with an id and output index
         that agree with the terminal snapshot.
         """
-        _, mcp_port, _ = agentic_proxy
-        mcp_url = f"http://127.0.0.1:{mcp_port}/mcp"
 
         stream = agentic_client.responses.create(
             model=VLLM_MODEL,
@@ -7206,8 +10902,8 @@ class TestAgenticLoopVLLM:
                 {
                     "type": "mcp",
                     "server_label": "weather",
-                    "server_url": mcp_url,
-                    "allowed_tools": ["get_weather"],
+                    "connector_id": "trusted-mcp",
+                    "allowed_tools": ["weather_get_weather"],
                     "require_approval": "never",
                 }
             ],
@@ -7369,7 +11065,7 @@ class TestAgenticLoopVLLM:
     ):
         """Issue #1022: successful local MCP discovery surfaces as an output item.
 
-        ``openai_mcp_tool_resolve`` already exposes a *failed* ``mcp_list_tools``
+        ``openai_mcp_connector`` already exposes a *failed* ``mcp_list_tools``
         item (#320). This proves the complementary success path: a resolved
         ``tools/list`` emits exactly one ``mcp_list_tools`` output item per server
         in the buffered terminal response, ahead of the tool activity it enabled,
@@ -7377,8 +11073,6 @@ class TestAgenticLoopVLLM:
         Tool *selection* still depends on the model, but the discovery item is
         emitted from the proxy's own resolution and is model-independent.
         """
-        _, mcp_port, _ = agentic_proxy
-        mcp_url = f"http://127.0.0.1:{mcp_port}/mcp"
 
         response = agentic_client.responses.create(
             model=VLLM_MODEL,
@@ -7390,8 +11084,8 @@ class TestAgenticLoopVLLM:
                 {
                     "type": "mcp",
                     "server_label": "weather",
-                    "server_url": mcp_url,
-                    "allowed_tools": ["get_weather"],
+                    "connector_id": "trusted-mcp",
+                    "allowed_tools": ["weather_get_weather"],
                     "require_approval": "never",
                 }
             ],
@@ -7416,11 +11110,11 @@ class TestAgenticLoopVLLM:
             f"a successful discovery listing must carry a null error; got: {listing}"
         )
         tool_names = {tool.get("name") for tool in listing.get("tools", [])}
-        assert "get_weather" in tool_names, (
+        assert "weather_get_weather" in tool_names, (
             f"the discovery listing must expose the discovered tool; got: {listing}"
         )
         get_weather = next(
-            tool for tool in listing["tools"] if tool.get("name") == "get_weather"
+            tool for tool in listing["tools"] if tool.get("name") == "weather_get_weather"
         )
         assert isinstance(get_weather.get("input_schema"), dict), (
             f"each discovered tool must carry an input_schema object; got: {get_weather}"
@@ -7457,8 +11151,6 @@ class TestAgenticLoopVLLM:
         numbers that agree with the terminal snapshot. This is what turns an
         opaque terminal listing into discovery progress the client can render.
         """
-        _, mcp_port, _ = agentic_proxy
-        mcp_url = f"http://127.0.0.1:{mcp_port}/mcp"
 
         stream = agentic_client.responses.create(
             model=VLLM_MODEL,
@@ -7470,8 +11162,8 @@ class TestAgenticLoopVLLM:
                 {
                     "type": "mcp",
                     "server_label": "weather",
-                    "server_url": mcp_url,
-                    "allowed_tools": ["get_weather"],
+                    "connector_id": "trusted-mcp",
+                    "allowed_tools": ["weather_get_weather"],
                     "require_approval": "never",
                 }
             ],
@@ -7533,7 +11225,7 @@ class TestAgenticLoopVLLM:
             f"a successful discovery listing must carry a null error; got: {list_item}"
         )
         assert any(
-            tool.get("name") == "get_weather" and isinstance(tool.get("input_schema"), dict)
+            tool.get("name") == "weather_get_weather" and isinstance(tool.get("input_schema"), dict)
             for tool in list_item.get("tools", [])
         ), f"the streamed listing must carry the discovered tool: {list_item}"
 
@@ -7618,21 +11310,23 @@ class TestAgenticLoopVLLM:
         Chat-Completions-backed model the proxy executes the search locally, so
         the model backend's SSE stream never carries the web_search_call.*
         progress events. Without #276 the search surfaces only in the terminal
-        response.completed snapshot; this asserts the behavior #276 adds: the
+        response.completed snapshot; this asserts the behavior #276 adds: every
         locally executed web_search_call is synthesized as an incremental
         output_item.added -> web_search_call.in_progress -> searching ->
-        completed -> output_item.done sequence, exactly once (no re-emission
-        across IRR rounds), before the resumed model output, with an id and
-        output index that agree with the terminal snapshot.
+        completed -> output_item.done sequence exactly once per call (no
+        re-emission across IRR rounds), with ids and output indices that agree
+        with the terminal snapshot. The assertions expect exactly one search item
+        because the request sets max_tool_calls=1.
         """
         stream = translated_agentic_client.responses.create(
-            model=VLLM_MODEL,
+            model=CHAT_TRANSLATION_MODEL,
             input=(
-                "Search the web for the latest Rust release, then answer. "
-                "You MUST use the web search tool. Do not answer directly. "
+                "Search the web once for the latest Rust release, then report the result title. "
                 "/no_think"
             ),
-            tools=[{"type": "web_search_preview"}],
+            tools=[{"type": "web_search"}],
+            tool_choice={"type": "web_search"},
+            max_tool_calls=1,
             store=False,
             stream=True,
             max_output_tokens=512,
@@ -7643,17 +11337,35 @@ class TestAgenticLoopVLLM:
         # against *resumed*-round text without depending on model prose.
         added = []  # (output_index, item_type, item_id, sequence_number)
         done = []   # (output_index, item_type, item_id, sequence_number)
-        # #276 tool-specific progress/outcome events: (type, item_id, seq).
+        # #276 tool-specific progress/outcome events: (type, item_id, output_index, seq).
         ws_progress = []
+        sequence_numbers = []
         ws_added_at = None
         # (position, output_index) per output_text.delta; the ordering check
         # isolates resumed text (output_index > ws_index) from any round-0
         # narration the model streams before it calls the tool.
         text_deltas = []
         final_response = None
+        terminal_events = []
+        event_types = []
 
         for position, event in enumerate(stream):
+            sequence_numbers.append(event.sequence_number)
             etype = event.type
+            event_types.append(etype)
+            # Keep terminal status/error evidence without retaining text deltas
+            # or request headers. An incomplete/failed response is different
+            # from a stream that closed without any terminal event.
+            if etype in ("response.completed", "response.incomplete", "response.failed"):
+                response = event.response
+                terminal_events.append({
+                    "type": etype,
+                    "status": response.status,
+                    "error": response.error,
+                    "incomplete_details": response.incomplete_details,
+                })
+            elif etype == "error":
+                terminal_events.append(event.model_dump())
             if etype == "response.output_item.added":
                 item = event.item.model_dump()
                 added.append(
@@ -7674,7 +11386,7 @@ class TestAgenticLoopVLLM:
                 "response.web_search_call.completed",
             ):
                 ws_progress.append(
-                    (etype, event.item_id, event.sequence_number)
+                    (etype, event.item_id, event.output_index, event.sequence_number)
                 )
             elif etype == "response.output_text.delta":
                 text_deltas.append((position, event.output_index))
@@ -7682,82 +11394,74 @@ class TestAgenticLoopVLLM:
                 final_response = event.response
 
         assert final_response is not None, (
-            "stream must terminate with a response.completed event"
+            "stream must terminate with a response.completed event; "
+            f"terminal_events={terminal_events!r}, event_types={event_types!r}, "
+            f"added={added!r}, done={done!r}, web_search_progress={ws_progress!r}"
         )
+        assert all(isinstance(number, int) for number in sequence_numbers), sequence_numbers
+        assert sequence_numbers == sorted(set(sequence_numbers)), sequence_numbers
 
-        # #276 core: the locally executed web_search_call must be streamed as
-        # exactly one incremental output_item.added. Without the synthesis it
-        # appears only in the terminal snapshot and never here -- so this is the
-        # assertion that fails when #276 is absent.
+        # #276 core: each locally executed web_search_call must be streamed as
+        # one incremental output_item.added. Without the synthesis they appear
+        # only in the terminal snapshot and never here.
         ws_added = [a for a in added if a[1] == "web_search_call"]
         assert len(ws_added) == 1, (
-            "the locally executed web_search_call should surface as exactly one "
-            f"response.output_item.added; got incremental added items: {added}"
+            "expected exactly one incremental web_search_call with "
+            f"max_tool_calls=1; got {len(ws_added)}: {ws_added}"
         )
-        ws_index, _, ws_id, ws_added_seq = ws_added[0]
-        assert ws_id, (
-            f"synthesized web_search_call must carry an id; got: {ws_added}"
+        ws_ids = [item_id for _, _, item_id, _ in ws_added]
+        assert all(ws_ids), f"every synthesized web_search_call must carry an id; got: {ws_added}"
+
+        # Each id must have exactly one matching output_item.done, proving the
+        # item is not re-emitted across IRR rounds and that every pair closes.
+        ws_done = [d for d in done if d[1] == "web_search_call"]
+        done_ids = [item_id for _, _, item_id, _ in ws_done]
+        assert len(done_ids) == len(set(done_ids)) and set(done_ids) == set(ws_ids), (
+            "each synthesized web_search_call must close exactly once; "
+            f"added ids={ws_ids}, done ids={done_ids}"
         )
 
-        # Exactly one matching output_item.done for the same id: proves the
-        # item is not re-emitted across IRR rounds and that the pair is closed.
-        ws_done = [d for d in done if d[1] == "web_search_call" and d[2] == ws_id]
-        assert len(ws_done) == 1, (
-            "the web_search_call should be closed by exactly one "
-            f"output_item.done for id {ws_id!r}; got incremental done: {done}"
+        # Each local call gets one complete progress lifecycle between its
+        # output-item events, regardless of how many times the model searches.
+        progress_ids = [item_id for _, item_id, _, _ in ws_progress]
+        assert len(progress_ids) == len(ws_ids) * 3 and set(progress_ids) == set(ws_ids), (
+            "each web_search_call must emit exactly three progress events; "
+            f"added ids={ws_ids}, progress events={ws_progress}"
         )
-        assert ws_done[0][0] == ws_index, (
-            "output_item.done must reuse the added item's output_index; "
-            f"added index={ws_index}, done index={ws_done[0][0]}"
-        )
-        assert ws_added_seq < ws_done[0][3], (
-            "output_item.added must carry a lower sequence_number than its "
-            f"output_item.done; added={ws_added_seq}, done={ws_done[0][3]}"
-        )
+        for ws_index, _, ws_id, ws_added_seq in ws_added:
+            ws_done_item = next(item for item in ws_done if item[2] == ws_id)
+            assert ws_done_item[0] == ws_index, (
+                "output_item.done must reuse the added item's output_index; "
+                f"id={ws_id!r}, added index={ws_index}, done index={ws_done_item[0]}"
+            )
+            ws_prog = [p for p in ws_progress if p[1] == ws_id]
+            prog_types = [p[0] for p in ws_prog]
+            expected_progress = [
+                "response.web_search_call.in_progress",
+                "response.web_search_call.searching",
+                "response.web_search_call.completed",
+            ]
+            assert prog_types == expected_progress, (
+                f"web_search_call {ws_id!r} must emit its progress events once "
+                f"in order; got: {ws_prog}"
+            )
+            assert all(p[2] == ws_index for p in ws_prog), (
+                "each web_search_call progress event must reuse the added item's "
+                f"output_index; id={ws_id!r}, added index={ws_index}, progress={ws_prog}"
+            )
+            assert (
+                ws_added_seq
+                < ws_prog[0][3]
+                < ws_prog[1][3]
+                < ws_prog[2][3]
+                < ws_done_item[3]
+            ), (
+                "web_search_call events must be ordered added -> in_progress -> "
+                f"searching -> completed -> done; id={ws_id!r}, "
+                f"seqs={[ws_added_seq, *(p[3] for p in ws_prog), ws_done_item[3]]}"
+            )
 
-        # #276 tool-specific events: between the generic output-item pair the
-        # synthesized web_search_call must emit in_progress -> searching ->
-        # completed (the search succeeds; web search has no failed event). This
-        # is what turns an opaque output-item pair into search progress the
-        # client can render live.
-        ws_prog = [p for p in ws_progress if p[1] == ws_id]
-        prog_types = [p[0] for p in ws_prog]
-        assert prog_types.count("response.web_search_call.in_progress") == 1, (
-            "the synthesized web_search_call must emit exactly one in_progress "
-            f"event for id {ws_id!r}; got progress events: {ws_progress}"
-        )
-        assert prog_types.count("response.web_search_call.searching") == 1, (
-            "the synthesized web_search_call must emit exactly one searching "
-            f"event for id {ws_id!r}; got progress events: {ws_progress}"
-        )
-        assert prog_types.count("response.web_search_call.completed") == 1, (
-            "a successful web_search_call must emit exactly one completed "
-            f"outcome event for id {ws_id!r}; got progress events: {ws_progress}"
-        )
-        in_progress_seq = next(
-            p[2] for p in ws_prog
-            if p[0] == "response.web_search_call.in_progress"
-        )
-        searching_seq = next(
-            p[2] for p in ws_prog
-            if p[0] == "response.web_search_call.searching"
-        )
-        completed_seq = next(
-            p[2] for p in ws_prog
-            if p[0] == "response.web_search_call.completed"
-        )
-        assert (
-            ws_added_seq < in_progress_seq
-            < searching_seq
-            < completed_seq
-            < ws_done[0][3]
-        ), (
-            "web_search_call events must be ordered added -> in_progress -> "
-            f"searching -> completed -> done by sequence_number; "
-            f"added={ws_added_seq}, in_progress={in_progress_seq}, "
-            f"searching={searching_seq}, completed={completed_seq}, "
-            f"done={ws_done[0][3]}"
-        )
+        ws_index = ws_added[0][0]
 
         # Ordering: synthesized tool activity must precede the *resumed* model
         # output. The model may narrate (stream output_text) in the round that
@@ -7786,16 +11490,19 @@ class TestAgenticLoopVLLM:
         # was streamed at -- the incremental events and final snapshot are one
         # coherent view, not two divergent ones.
         snapshot = [
-            (idx, item.type, item.id)
+            (idx, item.id, item.status)
             for idx, item in enumerate(final_response.output)
+            if item.type == "web_search_call"
         ]
-        assert any(
-            item_type == "web_search_call" and item_id == ws_id
-            and idx == ws_index
-            for idx, item_type, item_id in snapshot
-        ), (
-            "the terminal snapshot must agree with the streamed web_search_call "
-            f"(id={ws_id!r}, index={ws_index}); got snapshot: {snapshot}"
+        streamed_calls = [(idx, item_id) for idx, _, item_id, _ in ws_added]
+        snapshot_calls = [(idx, item_id) for idx, item_id, _ in snapshot]
+        assert snapshot_calls == streamed_calls, (
+            "the terminal snapshot must match every streamed web_search_call "
+            f"at the same output index; streamed={streamed_calls}, snapshot={snapshot_calls}"
+        )
+        assert all(status == "completed" for _, _, status in snapshot), (
+            "each terminal web_search_call must be completed; "
+            f"snapshot={snapshot}"
         )
 
     def test_client_function_exits_openai(self, agentic_client):
@@ -7862,8 +11569,6 @@ class TestAgenticLoopVLLM:
         a present, positive, internally consistent summed usage -- against a
         real backend.
         """
-        _, mcp_port, _ = agentic_proxy
-        mcp_url = f"http://127.0.0.1:{mcp_port}/mcp"
 
         response = agentic_client.responses.create(
             model=VLLM_MODEL,
@@ -7875,8 +11580,8 @@ class TestAgenticLoopVLLM:
                 {
                     "type": "mcp",
                     "server_label": "weather",
-                    "server_url": mcp_url,
-                    "allowed_tools": ["get_weather"],
+                    "connector_id": "trusted-mcp",
+                    "allowed_tools": ["weather_get_weather"],
                     "require_approval": "never",
                 }
             ],
@@ -7902,8 +11607,6 @@ class TestAgenticLoopVLLM:
         buffered and streaming expose equivalent accumulated terminal output
         and usage.
         """
-        _, mcp_port, _ = agentic_proxy
-        mcp_url = f"http://127.0.0.1:{mcp_port}/mcp"
 
         stream = agentic_client.responses.create(
             model=VLLM_MODEL,
@@ -7915,8 +11618,8 @@ class TestAgenticLoopVLLM:
                 {
                     "type": "mcp",
                     "server_label": "weather",
-                    "server_url": mcp_url,
-                    "allowed_tools": ["get_weather"],
+                    "connector_id": "trusted-mcp",
+                    "allowed_tools": ["weather_get_weather"],
                     "require_approval": "never",
                 }
             ],
@@ -8003,6 +11706,58 @@ def _collect_replay_with_retry(
     )
 
 
+@pytest.fixture(scope="session")
+def streaming_mcp_failure_client(
+    tmp_path_factory, request, backend_endpoint, nemo_guardrails_server
+):
+    """Start a full-flow proxy whose configured MCP connector is unreachable."""
+    proxy_port = _free_port()
+    dead_mcp_port = _free_port()
+    db_dir = tmp_path_factory.mktemp("streaming-mcp-failure")
+    db_path = str(db_dir / "responses.db")
+    config_path = _write_full_flow_config(
+        proxy_port,
+        db_path,
+        backend_endpoint=backend_endpoint,
+        mcp_endpoint=f"http://127.0.0.1:{dead_mcp_port}/mcp",
+        nemo_port=nemo_guardrails_server,
+    )
+    binary = _find_binary()
+
+    log_path = str(db_dir / "praxis.log")
+    log_file = open(log_path, "w")
+    started = False
+    client = _make_openai_client(
+        proxy_port,
+        default_headers={**TRUSTED_OWNER_HEADERS, **TRUSTED_MCP_HEADERS},
+    )
+    proc = subprocess.Popen(
+        [binary, "-c", config_path],
+        stdout=log_file,
+        stderr=subprocess.STDOUT,
+    )
+    try:
+        _wait_for_proxy(proxy_port, proc, log_path)
+        started = True
+        yield client
+    finally:
+        client.close()
+        proc.send_signal(signal.SIGINT)
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        log_file.close()
+        if not started or request.session.testsfailed > 0:
+            with open(log_path) as f:
+                print(
+                    f"\n=== Streaming MCP failure Praxis logs ===\n{f.read()}",
+                    file=sys.stderr,
+                )
+        os.unlink(config_path)
+
+
 class TestStreamingMcpDiscoveryFailureVLLM:
     """Issue #320: a streaming Responses request whose MCP ``tools/list``
     discovery fails at runtime must surface to the official OpenAI SDK as a
@@ -8011,14 +11766,8 @@ class TestStreamingMcpDiscoveryFailureVLLM:
     stream -- and, when ``store`` is effective, the failed resource must be
     retrievable via the SDK.
 
-    The failure is triggered with an MCP ``server_url`` pointing at a dead
-    loopback port. The agentic config enables
-    ``insecure_options.allow_private_upstreams``, so the loopback MCP callout
-    passes SSRF validation and the refused connection is classified as a
-    genuine *runtime* discovery failure (-> 200 SSE lifecycle) rather than a
-    local SSRF policy rejection (-> HTTP error). Discovery failures
-    short-circuit in the request phase, so vLLM is never contacted -- this
-    test validates the proxy + SDK streaming contract, not model inference.
+    The configured broker discovers tools from a dead loopback endpoint.
+    The broker returns a JSON-RPC error to the connector before inference.
 
     Complements the Rust integration suite, which asserts the raw SSE bytes:
     here we prove the official OpenAI Python SDK parses those frames into a
@@ -8026,20 +11775,17 @@ class TestStreamingMcpDiscoveryFailureVLLM:
     """
 
     def test_streaming_discovery_failure_surfaces_failed_lifecycle(
-        self, agentic_client, agentic_proxy,
+        self, streaming_mcp_failure_client,
     ):
-        dead_port = _free_port()
-        mcp_url = f"http://127.0.0.1:{dead_port}/mcp"
-
-        stream = agentic_client.responses.create(
+        stream = streaming_mcp_failure_client.responses.create(
             model=VLLM_MODEL,
             input="What is the weather in Paris? /no_think",
             tools=[
                 {
                     "type": "mcp",
                     "server_label": "weather",
-                    "server_url": mcp_url,
-                    "allowed_tools": ["get_weather"],
+                    "connector_id": "trusted-mcp",
+                    "allowed_tools": ["weather_get_weather"],
                     "require_approval": "never",
                 }
             ],
@@ -8066,6 +11812,7 @@ class TestStreamingMcpDiscoveryFailureVLLM:
         assert event_types[0] == "response.created", event_types
         assert event_types[-1] == "response.failed", event_types
         assert "response.mcp_list_tools.failed" in event_types, event_types
+        assert "response.mcp_list_tools.completed" not in event_types, event_types
 
         # The terminal response carries the failure, not a partial success.
         assert failed_response is not None, event_types
@@ -8100,7 +11847,7 @@ class TestStreamingMcpDiscoveryFailureVLLM:
         # store=True -> the failed resource is persisted and retrievable
         # through the SDK, echoing the same failed status and error.
         assert response_id, "response.created must carry an id for retrieval"
-        retrieved = _retrieve_with_retry(agentic_client, response_id)
+        retrieved = _retrieve_with_retry(streaming_mcp_failure_client, response_id)
         rd = retrieved.model_dump()
         assert rd["status"] == "failed", rd
         assert rd["error"]["code"] == "server_error", rd
@@ -8121,111 +11868,19 @@ class TestStreamingMcpDiscoveryFailureVLLM:
 # File search: dedicated proxy config, fixtures, and tests
 # ---------------------------------------------------------------------------
 
-FILE_SEARCH_CONFIG_TEMPLATE = """\
-listeners:
-  - name: ai-gateway
-    address: "127.0.0.1:{praxis_port}"
-    filter_chains: [file-search-pipeline]
-
-filter_chains:
-  - name: file-search-pipeline
-    filters:
-      - filter: ai_operation
-      - filter: openai_responses_request
-        # A facts pass (initialize_state: false) always caches its single parse,
-        # so the managed owner below reuses it and the create body deserializes
-        # exactly once across both passes (#1602).
-        initialize_state: false
-      - filter: openai_responses_request
-        on_invalid: reject
-        headers:
-          format: ~
-          model: ~
-          stream: ~
-          mode: ~
-      - filter: openai_tool_parse
-      - filter: iterative_request_router
-        initial_step: inference
-        max_iterations: 8
-        # Generous deadlines: file-search inference runs on CPU-only vLLM under
-        # heavy CI load (postgres + vLLM + OGX co-located), which can exceed a
-        # 60s step budget. Matches the agentic config's IRR timeouts.
-        timeout_ms: 300000
-        step_timeout_ms: 300000
-        max_response_bytes: 67108864
-        max_state_bytes: 136314880
-        steps:
-          - name: inference
-            filters:
-              # Request-phase dispatcher: at request-body EOS on each IRR
-              # re-entry it executes the file_search_call items the loop owner
-              # assigned in the prior response, reconciling each in place. It
-              # never parses the response and never drives the IRR transition
-              # (#1046).
-              - filter: openai_file_search_dispatch
-                vector_store_url: http://{ogx_endpoint}
-                outbound_chain: vector-store-outbound
-                timeout_ms: 30000
-                max_response_bytes: 10485760
-                max_total_response_bytes: 67108864
-                max_state_bytes: 136314880
-                on_failure: closed
-                forward_headers:
-                  - authorization
-              # Sole loop owner: parses each model response, records file-search
-              # assignments for the dispatcher, and publishes the single
-              # continuation signal (action=loop|done).
-              - filter: openai_agentic_loop
-                max_infer_iters: 7
-              - filter: openai_responses_proxy
-                name: inference
-              - filter: headers
-                request_set:
-                  - name: Content-Type
-                    value: application/json
-              - filter: router
-                routes:
-                  - path_prefix: "/"
-                    cluster: "inference"
-              - filter: load_balancer
-                clusters:
-                  - name: "inference"
-                    read_timeout_ms: 300000
-                    endpoints:
-                      - "{vllm_endpoint}"
-            on_result:
-              - filter: openai_agentic_loop
-                key: action
-                value: loop
-                next: inference
-              - default: true
-                done: true
-
-  - name: vector-store-outbound
-    filters:
-      - filter: headers
-        request_set:
-          - name: X-Vector-Store-Client
-            value: praxis-ai-gateway
-
-insecure_options:
-  allow_private_endpoints: true
-  # Central SSRF gate for the vector-store callout: permits the loopback OGX
-  # endpoint's resolved address at connect time.
-  allow_private_upstreams: true
-"""
-
 
 class VectorStoreWitnessHandler(BaseHTTPRequestHandler):
     """Recording shim between the file-search callout and OGX.
 
     Captures the request headers of every vector-store request the callout
     forwards, then proxies transparently to OGX so the search still runs and
-    the full pipeline completes. Tests assert the configured ``outbound_chain``
-    actually ran by checking the marker header it injects
-    (``X-Vector-Store-Client``) is present on every captured request — proving
-    the callout dispatched through the ``FilteredSubrequestExecutor`` outbound
-    chain rather than reaching OGX by some other path (or not at all).
+    the full pipeline completes. Tests assert the full-flow ``outbound_chain``
+    actually ran by checking the re-projected owner identity
+    (``x-tenant-id``/``x-user-id`` from ``project_state_owner_headers``) and the
+    ``Authorization`` injected from the ``ogx_files`` credential are present on
+    every captured request — proving the callout dispatched through the
+    ``FilteredSubrequestExecutor`` outbound chain rather than reaching OGX by
+    some other path (or not at all).
     """
 
     captured_headers: ClassVar[list[dict[str, str]]] = []
@@ -8272,18 +11927,6 @@ class VectorStoreWitnessHandler(BaseHTTPRequestHandler):
 
     def do_DELETE(self):
         self._forward()
-
-
-def _write_file_search_config(
-    praxis_port: int, backend_endpoint: str, ogx_endpoint: str | None = None
-) -> str:
-    config = FILE_SEARCH_CONFIG_TEMPLATE.format(
-        praxis_port=praxis_port,
-        ogx_endpoint=ogx_endpoint or _ogx_endpoint(),
-        vllm_endpoint=backend_endpoint,
-    )
-    path = _persist_config(config)
-    return path
 
 
 @pytest.fixture(scope="session")
@@ -8372,7 +12015,9 @@ def file_search_backend(backend_endpoint):
 
 
 @pytest.fixture(scope="session")
-def file_search_proxy(tmp_path_factory, request, file_search_backend):
+def file_search_proxy(
+    tmp_path_factory, request, file_search_backend, nemo_guardrails_server
+):
     """Start a Praxis proxy with the file-search-dispatch pipeline.
 
     The vector-store callout is pointed at an in-process recording shim
@@ -8387,15 +12032,18 @@ def file_search_proxy(tmp_path_factory, request, file_search_backend):
     shim_thread.start()
 
     port = _free_port()
-    config_path = _write_file_search_config(
+    db_dir = tmp_path_factory.mktemp("file-search")
+    db_path = str(db_dir / "responses.db")
+    config_path = _write_full_flow_config(
         port,
-        file_search_backend,
-        ogx_endpoint=f"127.0.0.1:{shim_port}",
+        db_path,
+        backend_endpoint=file_search_backend,
+        vector_store_endpoint=f"127.0.0.1:{shim_port}",
+        nemo_port=nemo_guardrails_server,
     )
     binary = _find_binary()
 
-    log_dir = tmp_path_factory.mktemp("file-search")
-    log_path = str(log_dir / "praxis.log")
+    log_path = str(db_dir / "praxis.log")
     log_file = open(log_path, "w")
     started = False
 
@@ -8430,7 +12078,10 @@ def file_search_proxy(tmp_path_factory, request, file_search_backend):
 @pytest.fixture(scope="session")
 def file_search_client(file_search_proxy):
     """Return an OpenAI client pointed at the file-search Praxis proxy."""
-    return _make_openai_client(file_search_proxy)
+    return _make_openai_client(
+        file_search_proxy,
+        default_headers={**TRUSTED_OWNER_HEADERS, "x-user-ogx-key": "Bearer test"},
+    )
 
 
 class TestFileSearchVLLM:
@@ -8506,18 +12157,31 @@ class TestFileSearchVLLM:
         # Prove the callout actually dispatched the vector-store search through
         # the configured FilteredSubrequestExecutor outbound chain — not merely
         # that a file_search_call item surfaced. The recording shim in front of
-        # OGX captured each forwarded request; every one must carry the marker
-        # header the named outbound_chain injects, which only the executor path
-        # can add.
+        # OGX captured each forwarded request; every one must carry the trusted
+        # owner identity the full-flow outbound chain re-projects
+        # (project_state_owner_headers) plus the Authorization injected from the
+        # ogx_files credential, which only the executor path can add.
         captured = VectorStoreWitnessHandler.captured_headers
         assert captured, (
             "the file-search callout must forward at least one vector-store "
             "request through the outbound chain to OGX"
         )
         for headers in captured:
-            assert headers.get("x-vector-store-client") == "praxis-ai-gateway", (
-                "every vector-store request must carry the outbound_chain marker "
-                f"header, proving the callout ran; got headers: {headers}"
+            assert headers.get("x-tenant-id") == TRUSTED_OWNER_HEADERS[
+                "x-auth-tenant"
+            ], (
+                "every vector-store request must carry the re-projected tenant "
+                f"identity, proving the outbound chain ran; got headers: {headers}"
+            )
+            assert headers.get("x-user-id") == TRUSTED_OWNER_HEADERS[
+                "x-auth-user"
+            ], (
+                "every vector-store request must carry the re-projected subject "
+                f"identity, proving the outbound chain ran; got headers: {headers}"
+            )
+            assert headers.get("authorization") == "Bearer test", (
+                "every vector-store request must carry the Authorization injected "
+                f"from the ogx_files credential; got headers: {headers}"
             )
 
 
@@ -8525,60 +12189,25 @@ class TestFileSearchVLLM:
 # File search via Chat Completions translation (issue #296)
 # ---------------------------------------------------------------------------
 
-FILE_SEARCH_CHAT_CONFIG_PATH = (
-    "examples/configs/openai/responses/file-search-chat-completions.yaml"
-)
-
-
-def _write_file_search_chat_config(
-    praxis_port: int, backend_endpoint: str
-) -> str:
-    """Patch the shipped file-search-chat-completions example for testing.
-
-    Exercises the real example config (per repo test requirements) while
-    retargeting the vector-store callout at OGX and the model backend at the
-    selected /v1/chat/completions endpoint.
-
-    IRR / callout / backend read deadlines are widened to match
-    FILE_SEARCH_CONFIG_TEMPLATE: CPU-only vLLM plus OGX is slower when
-    the postgres store job co-locates those containers, and a 60s step
-    budget can expire before vLLM returns.
-    """
-    config = _load_example_config(FILE_SEARCH_CHAT_CONFIG_PATH, praxis_port)
-    config = config.replace("127.0.0.1:8001", _ogx_endpoint())
-    config = config.replace(
-        '                  - name: "chat-completions-backend"\n'
-        "                    endpoints:\n"
-        '                      - "127.0.0.1:3001"',
-        f'                  - name: "chat-completions-backend"\n'
-        f"                    read_timeout_ms: 300000\n"
-        f"                    endpoints:\n"
-        f'                      - "{backend_endpoint}"',
-    )
-    config = config.replace("timeout_ms: 120000", "timeout_ms: 300000")
-    config = config.replace("step_timeout_ms: 60000", "step_timeout_ms: 300000")
-    config = config.replace("timeout_ms: 5000", "timeout_ms: 30000")
-    if f'- "{backend_endpoint}"' not in config:
-        raise RuntimeError(
-            "file-search-chat-completions.yaml cluster block did not match; "
-            "Chat backend endpoint was not patched"
-        )
-
-    path = _persist_config(config)
-    return path
-
-
 @pytest.fixture(scope="session")
 def file_search_chat_proxy(
-    tmp_path_factory, request, backend_endpoint
+    tmp_path_factory, request, backend_endpoint, nemo_guardrails_server
 ):
     """Start a Praxis proxy with the file-search Chat Completions pipeline."""
     port = _free_port()
-    config_path = _write_file_search_chat_config(port, backend_endpoint)
+    db_dir = tmp_path_factory.mktemp("file-search-chat")
+    db_path = str(db_dir / "responses.db")
+    config_path = _write_full_flow_config(
+        port,
+        db_path,
+        backend_endpoint=backend_endpoint,
+        vector_store_endpoint=_ogx_endpoint(),
+        chat_translation_model=VLLM_MODEL,
+        nemo_port=nemo_guardrails_server,
+    )
     binary = _find_binary()
 
-    log_dir = tmp_path_factory.mktemp("file-search-chat")
-    log_path = str(log_dir / "praxis.log")
+    log_path = str(db_dir / "praxis.log")
     log_file = open(log_path, "w")
     started = False
 
@@ -8611,7 +12240,10 @@ def file_search_chat_proxy(
 @pytest.fixture(scope="session")
 def file_search_chat_client(file_search_chat_proxy):
     """Return an OpenAI client pointed at the file-search chat proxy."""
-    return _make_openai_client(file_search_chat_proxy)
+    return _make_openai_client(
+        file_search_chat_proxy,
+        default_headers={**TRUSTED_OWNER_HEADERS, "x-user-ogx-key": "Bearer test"},
+    )
 
 
 class TestFileSearchChatCompletionsVLLM:
@@ -8631,7 +12263,7 @@ class TestFileSearchChatCompletionsVLLM:
         store_id, marker = vector_store
         recorded_request_count = len(SimulatorBackendHandler.recorded_requests)
         response = file_search_chat_client.responses.create(
-            model=VLLM_MODEL,
+            model=CHAT_TRANSLATION_MODEL,
             input=(
                 "You MUST use the file_search tool to find the Praxis marker "
                 "in the indexed report. Do not answer from memory. /no_think"
@@ -8725,59 +12357,101 @@ class TestFileSearchChatCompletionsVLLM:
                 tool_name="file_search",
             )
 
+    @requires_simulator
+    def test_file_search_result_survives_previous_response_id_continuation(
+        self, file_search_chat_client, vector_store
+    ):
+        """Issue #2036: a stored continuation replays the private search result.
+
+        The gateway feeds the retrieved passage to the next round as a private
+        tool call/result pair. A ``previous_response_id`` follow-up must replay
+        that exact pair from the store, not just the public file_search_call.
+        """
+        store_id, marker = vector_store
+        tools = [{"type": "file_search", "vector_store_ids": [store_id]}]
+        recorded_start = len(SimulatorBackendHandler.recorded_requests)
+        first = file_search_chat_client.responses.create(
+            model=CHAT_TRANSLATION_MODEL,
+            input="Find the Praxis marker with file_search. /no_think",
+            tools=tools,
+            max_output_tokens=512,
+        )
+        assert first.status == "completed", f"first turn: {first.status}"
+        assert any(item.type == "file_search_call" for item in first.output)
+
+        continuation_start = len(SimulatorBackendHandler.recorded_requests)
+        second = file_search_chat_client.responses.create(
+            model=CHAT_TRANSLATION_MODEL,
+            input="What else does the report say? /no_think",
+            previous_response_id=first.id,
+            tools=tools,
+            max_output_tokens=512,
+        )
+        assert second.status == "completed", f"continuation: {second.status}"
+        continuation_end = len(SimulatorBackendHandler.recorded_requests)
+
+        def search_pairs(start: int, end: int):
+            """Return (assistant tool_calls, tool results) per Chat request."""
+            pairs = []
+            for path, body in SimulatorBackendHandler.recorded_requests[start:end]:
+                if not path.rstrip("/").endswith("/v1/chat/completions"):
+                    continue
+                messages = body.get("messages", [])
+                calls = [
+                    call
+                    for message in messages
+                    if message.get("role") == "assistant"
+                    for call in message.get("tool_calls") or []
+                    if call.get("function", {}).get("name") == "file_search"
+                ]
+                results = [
+                    message for message in messages if message.get("role") == "tool"
+                ]
+                pairs.append((calls, results))
+            return pairs
+
+        live = [pair for pair in search_pairs(recorded_start, continuation_start) if pair[1]]
+        assert len(live) == 1, f"one live re-entry carries the search result: {live}"
+        replayed = search_pairs(continuation_start, continuation_end)
+        assert len(replayed) == 1, f"one continuation inference: {replayed}"
+        live_calls, live_results = live[0]
+        replayed_calls, replayed_results = replayed[0]
+        assert replayed_calls == live_calls, (
+            "the continuation must replay the live private file_search call"
+        )
+        assert replayed_results == live_results, (
+            "the continuation must replay the live private file_search result"
+        )
+        assert any(marker in (result.get("content") or "") for result in replayed_results), (
+            "the replayed tool result must carry the retrieved passage"
+        )
+        assert {result.get("tool_call_id") for result in replayed_results} == {
+            call.get("id") for call in replayed_calls
+        }, "replayed call and result must keep their correlation id"
+
 
 # ---------------------------------------------------------------------------
 # Streaming hosted file search (issue #313)
 # ---------------------------------------------------------------------------
 
-FILE_SEARCH_STREAMING_CONFIG_PATH = (
-    "examples/configs/openai/responses/file-search-streaming.yaml"
-)
-
-
-def _write_file_search_streaming_config(
-    praxis_port: int, backend_endpoint: str
-) -> str:
-    """Patch the shipped file-search-streaming example for testing.
-
-    Exercises the real #313 streaming example config (per repo test
-    requirements) while retargeting the vector-store callout at OGX and the
-    model backend at vLLM's native /v1/responses endpoint. The shipped
-    example ships tight deadlines suited to a fast provider; CPU-only vLLM
-    under co-located CI load (postgres + vLLM + OGX) needs the wider budgets
-    already used by the agentic and non-streaming file-search fixtures.
-    """
-    config = _load_example_config(FILE_SEARCH_STREAMING_CONFIG_PATH, praxis_port)
-    config = config.replace("127.0.0.1:8001", _ogx_endpoint())
-    # Retarget the model backend and give it a generous read timeout, matching
-    # _write_agentic_config. This is also the only occurrence of :3001.
-    config = config.replace(
-        '- "127.0.0.1:3001"',
-        f'- "{backend_endpoint}"\n'
-        "                    read_timeout_ms: 300000",
-    )
-    # Widen the IRR and callout deadlines for slow CPU inference/search.
-    config = config.replace("timeout_ms: 120000", "timeout_ms: 300000")
-    config = config.replace("step_timeout_ms: 60000", "step_timeout_ms: 300000")
-    config = config.replace("timeout_ms: 5000", "timeout_ms: 30000")
-
-    path = _persist_config(config)
-    return path
-
-
 @pytest.fixture(scope="session")
 def file_search_streaming_proxy(
-    tmp_path_factory, request, file_search_backend
+    tmp_path_factory, request, file_search_backend, nemo_guardrails_server
 ):
     """Start a Praxis proxy with the streaming file-search-dispatch pipeline."""
     port = _free_port()
-    config_path = _write_file_search_streaming_config(
-        port, file_search_backend
+    db_dir = tmp_path_factory.mktemp("file-search-streaming")
+    db_path = str(db_dir / "responses.db")
+    config_path = _write_full_flow_config(
+        port,
+        db_path,
+        backend_endpoint=file_search_backend,
+        vector_store_endpoint=_ogx_endpoint(),
+        nemo_port=nemo_guardrails_server,
     )
     binary = _find_binary()
 
-    log_dir = tmp_path_factory.mktemp("file-search-streaming")
-    log_path = str(log_dir / "praxis.log")
+    log_path = str(db_dir / "praxis.log")
     log_file = open(log_path, "w")
     started = False
 
@@ -8810,18 +12484,22 @@ def file_search_streaming_proxy(
 @pytest.fixture(scope="session")
 def file_search_streaming_client(file_search_streaming_proxy):
     """Return an OpenAI client pointed at the streaming file-search proxy."""
-    return _make_openai_client(file_search_streaming_proxy)
+    return _make_openai_client(
+        file_search_streaming_proxy,
+        default_headers={**TRUSTED_OWNER_HEADERS, "x-user-ogx-key": "Bearer test"},
+    )
 
 
 def _drain_response_stream(stream):
     """Consume a Responses SSE stream.
 
     Returns the ordered event types, every output item announced via
-    output_item.added/.done, and the terminal response status.
+    output_item.added/.done, and the terminal response status and output.
     """
     event_types = []
     output_items = []
     terminal_status = None
+    terminal_output = []
     for event in stream:
         event_types.append(event.type)
         if event.type in (
@@ -8831,7 +12509,8 @@ def _drain_response_stream(stream):
             output_items.append(event.item)
         if event.type in ("response.completed", "response.incomplete"):
             terminal_status = event.response.status
-    return event_types, output_items, terminal_status
+            terminal_output = event.response.output
+    return event_types, output_items, terminal_status, terminal_output
 
 
 class TestFileSearchStreamingVLLM:
@@ -8874,7 +12553,7 @@ class TestFileSearchStreamingVLLM:
             max_output_tokens=2048,
         )
 
-        event_types, output_items, terminal_status = _drain_response_stream(
+        event_types, output_items, terminal_status, terminal_output = _drain_response_stream(
             stream
         )
 
@@ -8898,6 +12577,14 @@ class TestFileSearchStreamingVLLM:
             "a hosted file_search_call item must be announced on the stream; "
             f"got event types: {event_types}"
         )
+        announced_ids = {item.id for item in file_search_items}
+        terminal_ids = {
+            item.id for item in terminal_output if item.type == "file_search_call"
+        }
+        assert terminal_ids == announced_ids, (
+            "the terminal output must retain each announced file-search ID; "
+            f"announced={announced_ids}, terminal={terminal_ids}"
+        )
         for item in file_search_items:
             assert item.status in ("searching", "completed", "incomplete"), (
                 "file_search_call status should be a known lifecycle state; "
@@ -8919,7 +12606,7 @@ class TestFileSearchStreamingVLLM:
             max_output_tokens=512,
         )
 
-        event_types, output_items, _status = _drain_response_stream(stream)
+        event_types, output_items, _status, _terminal_output = _drain_response_stream(stream)
 
         # The #756/#313 logical stream unifies the search round and the
         # terminal re-inference round into ONE client-visible envelope.
@@ -9038,6 +12725,7 @@ STRUCTURED_OUTPUT_SCHEMA_CASES = [
             "additionalProperties": False,
         },
         marks=pytest.mark.xfail(
+            condition=VLLM_MODEL == "Qwen/Qwen3-0.6B",
             strict=False,
             raises=json.JSONDecodeError,
             reason="CPU Qwen3-0.6B can exhaust the output limit for this schema",
@@ -9268,10 +12956,6 @@ def _create_short_response(openai_client, **options):
     )
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="native Responses does not yet echo prompt_cache_key in streamed response objects",
-)
 @requires_vllm_compat
 def test_openai_response_with_prompt_cache_key_streaming(openai_client):
     """Verify the streaming prompt_cache_key response-shape scenario."""
@@ -9290,10 +12974,6 @@ def test_openai_response_with_prompt_cache_key_streaming(openai_client):
     assert terminal.prompt_cache_key == cache_key
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="native Responses does not yet echo prompt_cache_key in finite response objects",
-)
 @requires_vllm_compat
 def test_openai_response_with_prompt_cache_key_and_previous_response(openai_client):
     """Verify the prompt_cache_key plus previous_response_id scenario."""
@@ -9530,7 +13210,7 @@ def test_null_tool_choice_succeeds_sdk(chat_streaming_client):
     """Verify null is omitted upstream and normalized to auto for the client."""
     request_start = len(SimulatorBackendHandler.recorded_requests)
     response = chat_streaming_client.responses.create(
-        model=VLLM_MODEL,
+        model=CHAT_TRANSLATION_MODEL,
         input="Hello",
         tools=[
             {
@@ -9564,6 +13244,91 @@ def test_null_tool_choice_succeeds_sdk(chat_streaming_client):
         ]
 
 
+@pytest.mark.skipif(
+    VLLM_TEST_BACKEND != "simulator",
+    reason="uses the simulator's scripted Chat stream",
+)
+@pytest.mark.parametrize("include_obfuscation", [None, True, False])
+def test_translated_stream_obfuscation(chat_streaming_client, include_obfuscation):
+    options = (
+        {} if include_obfuscation is None
+        else {"stream_options": {"include_obfuscation": include_obfuscation}}
+    )
+    with chat_streaming_client.responses.with_streaming_response.create(
+        model=CHAT_TRANSLATION_MODEL,
+        input="STREAM-SERVICE-TIER-1549",
+        store=False,
+        stream=True,
+        **options,
+    ) as stream:
+        wire = b"".join(stream.iter_bytes())
+
+    events = []
+    for frame in wire.split(b"\n\n"):
+        for line in frame.splitlines():
+            if line.startswith(b"data: "):
+                events.append((json.loads(line.removeprefix(b"data: ")), len(frame) + 2))
+
+    assert events[-1][0]["type"] == "response.completed"
+    deltas = [(event, size) for event, size in events if event["type"] == "response.output_text.delta"]
+    assert deltas
+    for event, size in deltas:
+        if include_obfuscation is False:
+            assert "obfuscation" not in event
+        else:
+            assert 1 <= len(event["obfuscation"]) <= 64
+            assert size % 64 == 0
+    assert all("obfuscation" not in event for event, _ in events if not event["type"].endswith(".delta"))
+
+
+def test_translated_stream_rejects_non_boolean_obfuscation(chat_streaming_client):
+    with pytest.raises(openai.BadRequestError, match=r"stream_options\.include_obfuscation"):
+        chat_streaming_client.responses.create(
+            model=CHAT_TRANSLATION_MODEL,
+            input="STREAM-SERVICE-TIER-1549",
+            store=False,
+            stream=True,
+            extra_body={"stream_options": {"include_obfuscation": "false"}},
+        )
+
+
+@pytest.mark.skipif(
+    VLLM_TEST_BACKEND != "simulator",
+    reason="the service-tier provider response is deterministically scripted",
+)
+def test_streaming_service_tier_snapshot_uses_provider_value(chat_streaming_client):
+    """Opening and terminal snapshots agree on the provider service tier."""
+    request_start = len(SimulatorBackendHandler.recorded_requests)
+    events = list(
+        chat_streaming_client.responses.create(
+            model=CHAT_TRANSLATION_MODEL,
+            input="STREAM-SERVICE-TIER-1549",
+            service_tier="auto",
+            store=False,
+            stream=True,
+        )
+    )
+
+    snapshots = [
+        event.response
+        for event in events
+        if event.type in {"response.created", "response.in_progress", "response.completed"}
+    ]
+    event_types = [event.type for event in events]
+    assert event_types.count("response.created") == 1, event_types
+    assert event_types.count("response.in_progress") == 1, event_types
+    assert len(snapshots) == 3, event_types
+    assert all(response.service_tier == "scale" for response in snapshots)
+
+    recorded = [
+        body
+        for path, body in SimulatorBackendHandler.recorded_requests[request_start:]
+        if path.rstrip("/").endswith("/v1/chat/completions")
+    ]
+    assert len(recorded) == 1, recorded
+    assert recorded[0]["service_tier"] == "auto", recorded[0]
+
+
 @pytest.mark.parametrize(
     "choice_case,tool_choice,with_tools",
     [
@@ -9590,7 +13355,7 @@ def test_valid_tool_choice_variants_raw_http(
 ):
     """Verify translated tool_choice variants in buffered and streaming modes."""
     body = {
-        "model": VLLM_MODEL,
+        "model": CHAT_TRANSLATION_MODEL,
         "input": "Hello",
         "stream": stream,
     }
@@ -9607,7 +13372,7 @@ def test_valid_tool_choice_variants_raw_http(
 
     raw = httpx.post(
         f"{str(chat_streaming_client.base_url).rstrip('/')}/responses",
-        headers={"Authorization": "Bearer test"},
+        headers={"Authorization": "Bearer test", **TRUSTED_OWNER_HEADERS},
         json=body,
         timeout=30,
     )
@@ -9648,9 +13413,9 @@ def test_malformed_tool_choice_variants_raw_http(
     """Verify malformed tool_choice variants return 400 over raw HTTP in buffered and streaming modes."""
     raw = httpx.post(
         f"{str(chat_streaming_client.base_url).rstrip('/')}/responses",
-        headers={"Authorization": "Bearer test"},
+        headers={"Authorization": "Bearer test", **TRUSTED_OWNER_HEADERS},
         json={
-            "model": VLLM_MODEL,
+            "model": CHAT_TRANSLATION_MODEL,
             "input": "Hello",
             "tools": [
                 {
@@ -9674,17 +13439,21 @@ def test_malformed_tool_choice_variants_raw_http(
 # openai_file_resolve outbound-chain (fully stubbed upstreams; no vLLM/OGX)
 # ---------------------------------------------------------------------------
 
-FILE_RESOLVE_CONFIG_PATH = "examples/configs/openai/responses/file-resolve.yaml"
 _FILE_RESOLVE_CONTENT = b"Hello, world!"
 _FILE_RESOLVE_B64 = "SGVsbG8sIHdvcmxkIQ=="  # base64("Hello, world!")
 _FILE_RESOLVE_ID = "test-file-123"
+# The filename carries a .pdf extension so the full-flow ``openai_doc_extract``
+# filter (absent from the retired isolated config) classifies the resolved
+# content as a non-text-safe MIME and skips it (on_unsupported: continue),
+# leaving the inlined ``file_data`` base64 intact for the assertions below. A
+# text extension would make doc_extract rewrite the part into input_text.
 _FILE_RESOLVE_METADATA = json.dumps(
     {
         "id": _FILE_RESOLVE_ID,
         "object": "file",
         "bytes": len(_FILE_RESOLVE_CONTENT),
         "created_at": 1750000000,
-        "filename": "test.txt",
+        "filename": "test.pdf",
         "purpose": "user_data",
     }
 ).encode()
@@ -9725,24 +13494,40 @@ _FILE_RESOLVE_STUB_RESPONSE = {
 class _FilesApiStubHandler(BaseHTTPRequestHandler):
     """Files API stub for `file_id` callouts.
 
-    Answers metadata and content only when the outbound chain stamped
-    ``x-file-callout: file-resolve`` on the callout, so a resolved file proves
-    the bound outbound pipeline executed.
+    Answers metadata and content only when the full-flow outbound chain
+    re-projected the trusted owner identity onto the callout
+    (``x-tenant-id``/``x-user-id`` via project_state_owner_headers) AND injected
+    the ``ogx_files`` credential (``Authorization: Bearer test``), so a resolved
+    file proves both the bound outbound pipeline executed and the credential was
+    injected. Captures the re-projected identity and credential of every callout
+    for the assertions below.
     """
 
-    callout_headers: ClassVar[list[str | None]] = []
+    callout_headers: ClassVar[list[dict[str, str | None]]] = []
+    content_type: ClassVar[str] = "application/pdf"
+    metadata: ClassVar[bytes] = _FILE_RESOLVE_METADATA
+    callout_paths: ClassVar[list[str]] = []
 
     def do_GET(self):
-        header = self.headers.get("x-file-callout")
-        type(self).callout_headers.append(header)
-        if header != "file-resolve":
+        identity = {
+            "x-tenant-id": self.headers.get("x-tenant-id"),
+            "x-user-id": self.headers.get("x-user-id"),
+            "authorization": self.headers.get("Authorization"),
+        }
+        type(self).callout_headers.append(identity)
+        type(self).callout_paths.append(self.path)
+        if (
+            identity["x-tenant-id"] != TRUSTED_OWNER_HEADERS["x-auth-tenant"]
+            or identity["x-user-id"] != TRUSTED_OWNER_HEADERS["x-auth-user"]
+            or identity["authorization"] != "Bearer test"
+        ):
             self.send_response(403)
             self.end_headers()
             return
-        if self.path == f"/v1/files/{_FILE_RESOLVE_ID}/content":
-            body, ctype = _FILE_RESOLVE_CONTENT, "text/plain"
-        elif self.path == f"/v1/files/{_FILE_RESOLVE_ID}":
-            body, ctype = _FILE_RESOLVE_METADATA, "application/json"
+        if self.path == f"/ogx/v1/files/{_FILE_RESOLVE_ID}/content":
+            body, ctype = _FILE_RESOLVE_CONTENT, type(self).content_type
+        elif self.path == f"/ogx/v1/files/{_FILE_RESOLVE_ID}":
+            body, ctype = type(self).metadata, "application/json"
         else:
             self.send_response(404)
             self.end_headers()
@@ -9760,20 +13545,44 @@ class _FilesApiStubHandler(BaseHTTPRequestHandler):
 class _FileUrlStubHandler(BaseHTTPRequestHandler):
     """Client-controlled `file_url` stub.
 
-    Serves content only when the outbound-chain header is ABSENT, proving the
-    credentialed outbound chain never runs for client-supplied URLs.
+    Serves content only when the re-projected owner identity is ABSENT, proving
+    the credentialed outbound chain never runs for client-supplied URLs (the
+    credential-free resolver downloads with an empty header map). Serves an
+    ``application/pdf`` content type so the full-flow ``openai_doc_extract``
+    filter leaves the inlined data URI intact for the assertions below.
     """
 
     requests: ClassVar[int] = 0
+    content_type: ClassVar[str] = "application/pdf"
 
     def do_GET(self):
         type(self).requests += 1
-        if self.headers.get("x-file-callout") is not None:
+        # The credential-free resolver downloads client-supplied file_url targets
+        # with an EMPTY header map. Reject if the re-projected owner identity
+        # (x-tenant-id/x-user-id) OR any credential (the ogx_files Authorization
+        # or the raw x-user-ogx-key secret) leaks onto this request, so a
+        # regression that routes file_url through the credentialed outbound chain
+        # fails here instead of silently serving content.
+        leaked = [
+            name
+            for name in (
+                "x-auth-tenant",
+                "x-auth-user",
+                "x-tenant-id",
+                "x-user-id",
+                "authorization",
+                "x-user-ogx-key",
+                "x-user-mcp-key",
+                "x-mcp-authorized",
+            )
+            if self.headers.get(name) is not None
+        ]
+        if leaked:
             self.send_response(403)
             self.end_headers()
             return
         self.send_response(200)
-        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Type", type(self).content_type)
         self.send_header("Content-Length", str(len(_FILE_RESOLVE_CONTENT)))
         self.end_headers()
         self.wfile.write(_FILE_RESOLVE_CONTENT)
@@ -9805,63 +13614,58 @@ class _FileResolveBackendHandler(BaseHTTPRequestHandler):
         pass
 
 
-def _write_file_resolve_config(
-    praxis_port: int,
-    files_port: int,
-    backend_port: int,
-    default_port: int,
-    file_url_port: int,
-) -> str:
-    """Patch the shipped file-resolve example for stubbed upstreams."""
-    config = _load_example_config(FILE_RESOLVE_CONFIG_PATH, praxis_port)
-    # files_api_url and the files-api cluster endpoint both use :9999.
-    config = config.replace("127.0.0.1:9999", f"127.0.0.1:{files_port}")
-    config = config.replace("127.0.0.1:3001", f"127.0.0.1:{backend_port}")
-    config = config.replace("127.0.0.1:3002", f"127.0.0.1:{default_port}")
-    # Allow the loopback file_url stub so the client-URL branch resolves
-    # without traversing the credentialed outbound chain.
-    config = config.replace(
-        "        file_url: resolve",
-        "        file_url: resolve\n"
-        "        allowed_file_url_origins:\n"
-        f'          - "http://127.0.0.1:{file_url_port}"',
-    )
-
-    return _persist_config(config)
-
-
 @pytest.fixture()
-def file_resolve_stub_env(tmp_path_factory, request):
+def file_resolve_stub_env(tmp_path_factory, request, weather_server, clock_server):
     """Function-scoped file-resolve proxy with fully stubbed upstreams.
 
     Needs only the compiled binary — no vLLM and no OGX — so it exercises the
-    ``openai_file_resolve`` outbound-chain flow through the OpenAI SDK. Yields
+    full-flow ``openai_file_resolve`` outbound-chain flow through the OpenAI SDK.
+    The files stub serves the files-api cluster. The inference stub stands
+    in for the native Responses backend. Yields
     ``(client, files_stub, backend, file_url)``.
     """
     _FilesApiStubHandler.callout_headers = []
+    _FilesApiStubHandler.callout_paths = []
     _FileUrlStubHandler.requests = 0
     _FileResolveBackendHandler.captured = []
 
-    files_port = _free_port()
-    backend_port = _free_port()
-    default_port = _free_port()
-    file_url_port = _free_port()
-
-    servers = [
-        HTTPServer(("127.0.0.1", files_port), _FilesApiStubHandler),
-        HTTPServer(("127.0.0.1", backend_port), _FileResolveBackendHandler),
-        HTTPServer(("127.0.0.1", file_url_port), _FileUrlStubHandler),
-    ]
-    for server in servers:
+    servers = []
+    for handler in (
+        _FilesApiStubHandler,
+        _FileResolveBackendHandler,
+        _FileUrlStubHandler,
+    ):
+        # Keep each ephemeral port bound instead of probing and releasing it.
+        server = HTTPServer(("127.0.0.1", 0), handler)
+        request.addfinalizer(server.server_close)
         threading.Thread(target=server.serve_forever, daemon=True).start()
+        request.addfinalizer(server.shutdown)
+        servers.append(server)
+    files_port, backend_port, file_url_port = (
+        server.server_port for server in servers
+    )
 
     port = _free_port()
-    log_dir = tmp_path_factory.mktemp("file-resolve-stub")
-    log_path = str(log_dir / "praxis.log")
+    db_dir = tmp_path_factory.mktemp("file-resolve-stub")
+    db_path = str(db_dir / "responses.db")
+    log_path = str(db_dir / "praxis.log")
     log_file = open(log_path, "w")
-    config_path = _write_file_resolve_config(
-        port, files_port, backend_port, default_port, file_url_port
+    config_path = _write_full_flow_config(
+        port,
+        db_path,
+        backend_endpoint=f"127.0.0.1:{backend_port}",
+        ogx_endpoint=f"127.0.0.1:{files_port}",
+        files_api_path="/ogx/",
+        file_url_origin=f"http://127.0.0.1:{file_url_port}",
+        mcp_endpoint=weather_server.url,
+        clock_mcp_endpoint=clock_server.url,
     )
+    if getattr(request, "param", "continue") == "reject":
+        config_file = Path(config_path)
+        config = config_file.read_text()
+        marker = "      - filter: openai_doc_extract\n        allow_pre_security_callout: true\n        on_unsupported: continue"
+        assert config.count(marker) == 1
+        config_file.write_text(config.replace(marker, marker.removesuffix("continue") + "reject"))
     started = False
     proc = subprocess.Popen(
         [_find_binary(), "-c", config_path],
@@ -9871,7 +13675,15 @@ def file_resolve_stub_env(tmp_path_factory, request):
     try:
         _wait_for_proxy(port, proc, log_path)
         started = True
-        client = _make_openai_client(port, timeout=60)
+        client = _make_openai_client(
+            port,
+            default_headers={
+                **TRUSTED_OWNER_HEADERS,
+                **TRUSTED_MCP_HEADERS,
+                "x-user-ogx-key": "Bearer test",
+            },
+            timeout=60,
+        )
         yield (
             client,
             _FilesApiStubHandler,
@@ -9886,8 +13698,6 @@ def file_resolve_stub_env(tmp_path_factory, request):
             proc.kill()
             proc.wait()
         log_file.close()
-        for server in servers:
-            server.shutdown()
         if not started or request.session.testsfailed > 0:
             with open(log_path) as f:
                 print(
@@ -9900,6 +13710,58 @@ def file_resolve_stub_env(tmp_path_factory, request):
 class TestFileResolveOutboundChain:
     """SDK coverage for the openai_file_resolve outbound-chain callout."""
 
+    @pytest.mark.parametrize("file_resolve_stub_env", ["continue", "reject"], indirect=True)
+    @pytest.mark.parametrize("filename", [{}, {"filename": None}, {"filename": "custom.txt"}])
+    @pytest.mark.parametrize("reference", ["file_id", "file_url"])
+    def test_function_output_file_filename_fallback(
+        self, file_resolve_stub_env, monkeypatch, filename, reference
+    ):
+        """#2167: a nullable function-result filename must use the resolved name."""
+        client, files_stub, backend, file_url = file_resolve_stub_env
+        metadata = json.loads(_FILE_RESOLVE_METADATA)
+        metadata["filename"] = "notes.txt"
+        monkeypatch.setattr(files_stub, "metadata", json.dumps(metadata).encode())
+        monkeypatch.setattr(files_stub, "content_type", "text/plain")
+        monkeypatch.setattr(_FileUrlStubHandler, "content_type", "text/plain")
+
+        response = client.responses.create(
+            model="gpt-4.1",
+            input=[
+                {
+                    "type": "function_call", "call_id": "call_file",
+                    "name": "retrieve", "arguments": "{}",
+                },
+                {
+                    "type": "function_call_output", "call_id": "call_file",
+                    "output": [{
+                        "type": "input_file",
+                        reference: _FILE_RESOLVE_ID if reference == "file_id" else file_url,
+                        "prompt_cache_breakpoint": {"mode": "explicit", "ttl": "30m"},
+                        **filename,
+                    }],
+                },
+            ],
+            store=False,
+        )
+
+        assert response.status == "completed"
+        assert len(backend.captured) == 1, backend.captured
+        output = backend.captured[0]["input"][1]["output"]
+        source = filename.get("filename") or (
+            "notes.txt" if reference == "file_id" else "document.txt"
+        )
+        assert output == [{
+            "type": "input_text",
+            "text": f"[Source: {source}]\n{_FILE_RESOLVE_CONTENT.decode()}",
+            "prompt_cache_breakpoint": {"mode": "explicit", "ttl": "30m"},
+        }], "missing and null filenames must both extract the resolved text"
+        assert len(files_stub.callout_headers) == (2 if reference == "file_id" else 0), (
+            "only file IDs must fetch metadata and content through the Files API"
+        )
+        assert _FileUrlStubHandler.requests == (1 if reference == "file_url" else 0), (
+            "only file URLs must use the credential-free download path"
+        )
+
     def test_file_id_resolved_via_outbound_chain_not_file_url(
         self, file_resolve_stub_env
     ):
@@ -9907,11 +13769,12 @@ class TestFileResolveOutboundChain:
         ``example_config_outbound_chain_runs_for_file_id_not_file_url``.
 
         One request carries both a ``file_id`` and a client ``file_url``. The
-        Files API stub answers only when the outbound chain stamped
-        ``x-file-callout``; the ``file_url`` stub answers only when it did not.
-        A single completed response with both parts inlined therefore proves the
-        credentialed outbound chain ran for the ``file_id`` callout but never for
-        the client-controlled ``file_url`` download.
+        Files API stub answers only when the outbound chain re-projected the
+        owner identity (``x-tenant-id``/``x-user-id``); the ``file_url`` stub
+        answers only when it did not. A single completed response with both parts
+        inlined therefore proves the credentialed outbound chain ran for the
+        ``file_id`` callout but never for the client-controlled ``file_url``
+        download.
         """
         client, files_stub, backend, file_url = file_resolve_stub_env
 
@@ -9941,14 +13804,23 @@ class TestFileResolveOutboundChain:
 
         # file_url inlined as a data URI (the outbound chain did NOT run for it).
         assert content[1]["file_data"] == (
-            f"data:text/plain;base64,{_FILE_RESOLVE_B64}"
+            f"data:application/pdf;base64,{_FILE_RESOLVE_B64}"
         ), content
 
-        # Every Files API callout carried the outbound-chain marker header.
+        # Every Files API callout carried the re-projected owner identity and the
+        # injected ogx_files credential, proving the credentialed outbound chain
+        # ran for the file_id callout.
+        assert files_stub.callout_paths == [
+            f"/ogx/v1/files/{_FILE_RESOLVE_ID}",
+            f"/ogx/v1/files/{_FILE_RESOLVE_ID}/content",
+        ]
         assert files_stub.callout_headers, "Files API stub should receive callouts"
-        assert all(h == "file-resolve" for h in files_stub.callout_headers), (
-            files_stub.callout_headers
-        )
+        assert all(
+            h["x-tenant-id"] == TRUSTED_OWNER_HEADERS["x-auth-tenant"]
+            and h["x-user-id"] == TRUSTED_OWNER_HEADERS["x-auth-user"]
+            and h["authorization"] == "Bearer test"
+            for h in files_stub.callout_headers
+        ), files_stub.callout_headers
 
     def test_repeated_file_references_reuse_source_specific_cache(
         self, file_resolve_stub_env
@@ -9978,8 +13850,8 @@ class TestFileResolveOutboundChain:
         assert [part["file_data"] for part in content] == [
             _FILE_RESOLVE_B64,
             _FILE_RESOLVE_B64,
-            f"data:text/plain;base64,{_FILE_RESOLVE_B64}",
-            f"data:text/plain;base64,{_FILE_RESOLVE_B64}",
+            f"data:application/pdf;base64,{_FILE_RESOLVE_B64}",
+            f"data:application/pdf;base64,{_FILE_RESOLVE_B64}",
         ], "repeated file IDs and URLs should inline in input order"
         assert len(files_stub.callout_headers) == 2, (
             "one metadata and one content fetch should serve both file_id parts"
@@ -9988,9 +13860,102 @@ class TestFileResolveOutboundChain:
             "repeated file_url parts should share one fetch"
         )
 
+    @pytest.mark.parametrize("reference", ["file_id", "file_url"])
+    def test_file_resolution_preserves_member_order(
+        self, file_resolve_stub_env, reference
+    ):
+        client, _, backend, file_url = file_resolve_stub_env
+        part = {
+            reference: _FILE_RESOLVE_ID if reference == "file_id" else file_url,
+            "type": "input_file",
+            "filename": "client.pdf",
+            "opaque": {"z": 1, "a": 2},
+        }
+        response = client.responses.create(
+            model="gpt-4.1",
+            input=[{"content": [part], "role": "user", "type": "message"}],
+            store=False,
+        )
+        assert response.status == "completed"
+        assert len(backend.captured) == 1
+        actual = backend.captured[0]["input"][0]["content"][0]
+        assert list(actual) == ["type", "filename", "opaque", "file_data"]
+        assert actual["filename"] == "client.pdf"
+        assert list(actual["opaque"]) == ["z", "a"]
+        assert actual["file_data"].endswith(_FILE_RESOLVE_B64)
+
+    def test_mcp_resolution_preserves_request_and_tool_order(
+        self, file_resolve_stub_env
+    ):
+        client, _, backend, _ = file_resolve_stub_env
+        sent = []
+
+        def capture_request(request):
+            sent.append(json.loads(request.content))
+
+        tools = [
+            {
+                "type": "function", "name": name,
+                "parameters": {
+                    "type": "object",
+                    "properties": {"z": {"type": "string"}, "a": {"type": "number"}},
+                },
+            }
+            for name in ["zebra", "alpha"]
+        ]
+        tools.append({
+            "type": "mcp", "server_label": "weather",
+            "connector_id": "trusted-mcp", "require_approval": "never",
+        })
+        with httpx.Client(event_hooks={"request": [capture_request]}) as transport:
+            response = client.with_options(http_client=transport).responses.create(
+                model="gpt-4.1", input="hello", tools=tools, store=False,
+                tool_choice={"type": "mcp", "server_label": "weather", "name": "weather_get_weather"},
+                metadata={"z": "last", "a": "first"},
+                extra_body={"extra": {"z": 1, "a": 2}},
+            )
+        assert response.status == "completed"
+        assert len(sent) == len(backend.captured) == 1
+        before, after = sent[0], backend.captured[0]
+        assert [key for key in before if key in after] == [
+            key for key in after if key in before
+        ]
+        assert after["tools"][:2] == tools[:2]
+        assert [tool["name"] for tool in after["tools"][:2]] == ["zebra", "alpha"]
+        for tool in after["tools"][:2]:
+            assert list(tool["parameters"]["properties"]) == ["z", "a"]
+        assert list(after["metadata"]) == ["z", "a"]
+        assert list(after["extra"]) == ["z", "a"]
+        assert after["tool_choice"] == {"type": "function", "name": "weather__weather_get_weather"}
+        assert any(
+            tool.get("type") == "function" and tool.get("name") == "weather__weather_get_weather"
+            for tool in after["tools"]
+        ), "the selected MCP function definition must reach the backend"
+
+    def test_deferred_mcp_sanitization_preserves_public_member_order(
+        self, file_resolve_stub_env
+    ):
+        client, _, backend, _ = file_resolve_stub_env
+        tool = {
+            "type": "mcp", "connector_id": "trusted-mcp",
+            "server_label": "weather", "defer_loading": True,
+            "server_description": "weather lookup", "allowed_callers": ["assistant"],
+            "allowed_tools": ["weather_get_weather"], "require_approval": "never",
+        }
+        response = client.responses.create(
+            model="gpt-4.1", input="hello", store=False,
+            tools=[{"type": "tool_search"}, tool],
+        )
+        assert response.status == "completed"
+        assert len(backend.captured) == 1
+        actual = backend.captured[0]["tools"][1]
+        assert list(actual) == [key for key in tool if key != "connector_id"]
+        assert actual == {key: value for key, value in tool.items() if key != "connector_id"}
+
     def test_file_url_rejects_cloud_metadata(self, file_resolve_stub_env):
         """Private-origin opt-ins must not grant access to metadata services."""
         client, _, backend, _ = file_resolve_stub_env
+        path_secret = "PATH_BEARER_SECRET"
 
         with pytest.raises(PermissionDeniedError) as exc_info:
             client.responses.create(
@@ -10003,7 +13968,8 @@ class TestFileResolveOutboundChain:
                             {
                                 "type": "input_file",
                                 "file_url": (
-                                    "http://169.254.169.254/latest/meta-data/"
+                                    "http://169.254.169.254/"
+                                    f"{path_secret}/latest/meta-data/"
                                 ),
                             }
                         ],
@@ -10016,6 +13982,9 @@ class TestFileResolveOutboundChain:
         assert "blocked by security policy" in str(
             exc_info.value
         ), "metadata file URLs should report the security-policy rejection"
+        assert path_secret not in str(
+            exc_info.value
+        ), "credential-bearing URL paths must not appear in client errors"
         assert backend.captured == [], "blocked metadata requests must not reach the backend"
 
 
@@ -10023,35 +13992,32 @@ class TestFileResolveOutboundChain:
 # Model rewrite on Chat Completions
 # ---------------------------------------------------------------------------
 
-MODEL_REWRITE_CONFIG_PATH = "examples/configs/openai/responses/model-rewrite.yaml"
-
 # The client-facing name the alias table maps onto the real backend model.
-# Matches the shipped example's "codex-*" wildcard alias.
+# Matches the full-flow native Chat ingress policy's "codex-*" wildcard alias
+# (instance B), which rewrites it to the backend model on POST
+# /v1/chat/completions before binding the direct passthrough cluster.
 MODEL_REWRITE_CLIENT_MODEL = "codex-mini-2026-06-24"
-
-
-def _write_model_rewrite_config(praxis_port: int, backend_endpoint: str) -> str:
-    """Patch the shipped model-rewrite example for the selected backend.
-
-    Substituting the backend model name for the example's `llama-3.3-70b`
-    updates the alias target, the `default_model`, and the router's
-    `x-praxis-ai-effective-model` match in one pass, so the rewritten model
-    is both what the backend receives and what selects the cluster. All
-    three example clusters point at the one backend under test.
-    """
-    config = _load_example_config(MODEL_REWRITE_CONFIG_PATH, praxis_port)
-    for placeholder in ("127.0.0.1:3001", "127.0.0.1:3002", "127.0.0.1:3003"):
-        config = config.replace(placeholder, backend_endpoint)
-    config = config.replace("llama-3.3-70b", VLLM_MODEL)
-
-    return _persist_config(config)
 
 
 @pytest.fixture(scope="session")
 def model_rewrite_proxy(tmp_path_factory, request, backend_endpoint):
-    """Start a Praxis proxy with the shipped model-rewrite pipeline."""
+    """Start the unified full-flow gateway for native Chat model rewrite.
+
+    The native Chat ingress model policy (full-flow instance B) rewrites the
+    client-facing ``codex-*`` alias and the default model to the backend model
+    before the request leaves the proxy, then binds POST /v1/chat/completions to
+    a direct passthrough cluster. ``chat_rewrite_model`` retargets that policy at
+    the model the live Chat backend serves so the rewrite is accepted.
+    """
     port = _free_port()
-    config_path = _write_model_rewrite_config(port, backend_endpoint)
+    db_dir = tmp_path_factory.mktemp("model-rewrite-db")
+    db_path = str(db_dir / "responses.db")
+    config_path = _write_full_flow_config(
+        port,
+        db_path,
+        backend_endpoint=backend_endpoint,
+        chat_rewrite_model=VLLM_MODEL,
+    )
     binary = _find_binary()
 
     log_dir = tmp_path_factory.mktemp("model-rewrite")
@@ -10088,7 +14054,9 @@ def model_rewrite_proxy(tmp_path_factory, request, backend_endpoint):
 @pytest.fixture(scope="session")
 def model_rewrite_client(model_rewrite_proxy):
     """Return an OpenAI client pointed at the model-rewrite proxy."""
-    return _make_openai_client(model_rewrite_proxy)
+    return _make_openai_client(
+        model_rewrite_proxy, default_headers=TRUSTED_OWNER_HEADERS
+    )
 
 
 class TestModelRewriteChatCompletionsVLLM:
@@ -10147,6 +14115,7 @@ class TestModelRewriteChatCompletionsVLLM:
                 "messages": [{"role": "user", "content": "Say hi."}],
                 "max_tokens": 16,
             },
+            headers=TRUSTED_OWNER_HEADERS,
             timeout=300.0,
         )
 
@@ -10195,6 +14164,161 @@ def test_native_chat_completions_ttft_labeled_by_request_model(ttft_proxy):
         "praxis_ai_ttft_seconds must carry a sample labeled with the request "
         f"model {VLLM_MODEL!r}; got:\n{metrics_text}"
     )
+
+
+@requires_real_inference
+def test_native_chat_completions_tool_round_trip(ttft_proxy):
+    """Complete an SDK tool round trip through the native vLLM route."""
+    praxis_port, _ = ttft_proxy
+    tool = {
+        "type": "function",
+        "function": {
+            "name": "lookup_code",
+            "description": "Look up the requested code.",
+            "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+        },
+    }
+    messages = [{"role": "user", "content": "Call lookup_code, then reply with the code it returns."}]
+    with _make_openai_client(praxis_port) as client:
+        first = client.chat.completions.create(
+            model=VLLM_MODEL,
+            messages=messages,
+            tools=[tool],
+            tool_choice={"type": "function", "function": {"name": "lookup_code"}},
+            max_tokens=256,
+        )
+        choice = first.choices[0]
+        # vLLM reports "stop" for a forced named tool, even when it returns a call.
+        assert choice.finish_reason == "stop"
+        assert choice.message.tool_calls and len(choice.message.tool_calls) == 1
+        call = choice.message.tool_calls[0]
+        assert call.type == "function"
+        assert call.function.name == "lookup_code"
+        assert json.loads(call.function.arguments) == {}
+
+        final = client.chat.completions.create(
+            model=VLLM_MODEL,
+            messages=[
+                *messages,
+                {"role": "assistant", "tool_calls": [call.model_dump(exclude_none=True)]},
+                {"role": "tool", "tool_call_id": call.id, "content": "The code is ZEBRA-204."},
+            ],
+            tools=[tool],
+            tool_choice="none",
+            max_tokens=256,
+        )
+    final_choice = final.choices[0]
+    assert final_choice.finish_reason == "stop"
+    assert final_choice.message.content and "ZEBRA-204" in final_choice.message.content
+    assert final.usage is not None
+    assert final.usage.prompt_tokens > 0
+    assert final.usage.completion_tokens > 0
+    assert final.usage.total_tokens == final.usage.prompt_tokens + final.usage.completion_tokens
+
+
+@pytest.fixture()
+def native_guardrails_client(tmp_path, request):
+    """Use the request guardrail example with passing NeMo and native backend mocks."""
+    class GuardrailChecksHandler(NemoGuardrailsHandler):
+        requests: ClassVar[list[dict[str, Any]]] = []
+        request_count = 0
+
+    class NativeBackendHandler(_FileResolveBackendHandler):
+        captured: ClassVar[list[dict]] = []
+
+    servers = []
+    for handler in (GuardrailChecksHandler, NativeBackendHandler):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        request.addfinalizer(server.server_close)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        request.addfinalizer(server.shutdown)
+        servers.append(server)
+
+    port = _free_port()
+    config = Path("examples/configs/nemo-guardrails.yaml").read_text()
+    config = config.replace("0.0.0.0:8080", f"127.0.0.1:{port}")
+    config = config.replace("127.0.0.1:3001", f"127.0.0.1:{servers[0].server_port}")
+    config = config.replace("127.0.0.1:3000", f"127.0.0.1:{servers[1].server_port}")
+    config_path = _persist_config(config)
+    request.addfinalizer(lambda: os.unlink(config_path))
+    log_path = tmp_path / "praxis.log"
+    with log_path.open("w") as log_file:
+        proc = subprocess.Popen(
+            [_find_binary(), "-c", str(config_path)],
+            stdout=log_file,
+            stderr=subprocess.STDOUT,
+        )
+        started = False
+        try:
+            _wait_for_proxy(port, proc, str(log_path))
+            started = True
+            with _make_openai_client(port, timeout=30) as client:
+                yield client, GuardrailChecksHandler.requests, NativeBackendHandler.captured
+        finally:
+            proc.send_signal(signal.SIGINT)
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            if not started or request.session.testsfailed > 0:
+                log_file.flush()
+                print(f"\n=== Native guardrails Praxis logs ===\n{log_path.read_text()}", file=sys.stderr)
+
+
+@qualification_profile("supporting")
+@pytest.mark.parametrize("uid", [0, 1000], ids=["root", "non-root"])
+def test_native_guardrails_fixture_inherits_root_override(tmp_path, monkeypatch, request, uid):
+    """Check the actual fixture's launch config without needing a root process."""
+    monkeypatch.setattr(os, "geteuid", lambda: uid)
+    monkeypatch.setattr(sys.modules[__name__], "_find_binary", lambda: "praxis-ai")
+    monkeypatch.setattr(sys.modules[__name__], "_wait_for_proxy", lambda *args: None)
+    configs = []
+
+    def launch_proxy(argv, **kwargs):
+        config_path = Path(argv[2])
+        configs.append(config_path)
+        config = config_path.read_text()
+        if uid == 0:
+            assert config.count("allow_root: true") == 1, config
+        else:
+            assert "allow_root:" not in config, config
+        return Mock()
+
+    monkeypatch.setattr(subprocess, "Popen", launch_proxy)
+    fixture = native_guardrails_client.__wrapped__(tmp_path, request)
+    try:
+        next(fixture)
+    finally:
+        fixture.close()
+    assert len(configs) == 1
+
+
+@pytest.mark.parametrize(
+    "input_value",
+    ["Hello", [{"role": "user", "content": [{"type": "input_text", "text": "Hello"}]}]],
+    ids=["string-input", "message-input"],
+)
+def test_guardrails_preserves_native_responses_options(native_guardrails_client, input_value):
+    """Native options must reach the model after a real SDK request is screened."""
+    client, checks, forwarded = native_guardrails_client
+    body = {
+        "model": "test",
+        "input": input_value,
+        "instructions": "Follow policy.",
+        "truncation": "auto",
+        "background": True,
+        "tools": [{"type": "code_interpreter", "container": {"type": "auto"}}],
+        "tool_choice": {"type": "code_interpreter"},
+    }
+    response = client.responses.create(**body)
+    assert response.status == "completed", "the native mock response should reach the SDK"
+    assert len(checks) == 1, "the request must actually reach NeMo before forwarding"
+    assert checks[0]["messages"] == [
+        {"role": "system", "content": "Follow policy."},
+        {"role": "user", "content": "Hello"},
+    ], "only canonical conversation messages should be sent for evaluation"
+    assert forwarded == [body], "the upstream must receive all original native request options"
 
 
 if __name__ == "__main__":

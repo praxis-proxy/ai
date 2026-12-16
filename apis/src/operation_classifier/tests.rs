@@ -5,7 +5,8 @@
 
 #![expect(clippy::unwrap_used, clippy::expect_used, reason = "tests")]
 
-use praxis_filter::{BodyAccess, BodyMode, ErrorResponseFormatterHandle, Request};
+use bytes::Bytes;
+use praxis_filter::{ErrorResponseFormatterHandle, Request};
 
 use super::*;
 use crate::test_utils::{make_filter_context, make_request};
@@ -32,7 +33,7 @@ async fn assert_family(method: &str, path: &str, protocol: &'static str, operati
     let request = req(method, path);
     let mut ctx = make_filter_context(&request);
 
-    drop(filter.on_request(&mut ctx).await.unwrap());
+    drop(filter.on_request_head(&mut ctx).await.unwrap());
 
     let matched = ctx.extensions.get::<AiOperationMatch>().copied();
     assert!(matched.is_some(), "{method} {path} should classify");
@@ -54,20 +55,11 @@ fn websocket_headers() -> http::HeaderMap {
 }
 
 #[test]
-fn observes_the_body_phase_without_buffering() {
+fn opts_into_the_request_head_phase() {
     let filter = default_filter();
-    assert_eq!(
-        filter.request_body_access(),
-        BodyAccess::ReadOnly,
-        "the body hook observes the phase so it can publish before a buffered pre-read"
-    );
     assert!(
-        matches!(filter.request_body_mode(), BodyMode::Stream),
-        "read-only observation must never upgrade the pipeline to buffering"
-    );
-    assert!(
-        filter.needs_request_context(),
-        "the body hook classifies from the request head, which must survive into the body phase"
+        filter.runs_request_head(),
+        "classification publishes from the request-head phase, ahead of any buffered body pre-read"
     );
 }
 
@@ -76,7 +68,7 @@ async fn classifies_a_conversations_operation() {
     let filter = default_filter();
     let request = req("GET", "/v1/conversations/conv_123");
     let mut ctx = make_filter_context(&request);
-    drop(filter.on_request(&mut ctx).await.unwrap());
+    drop(filter.on_request_head(&mut ctx).await.unwrap());
 
     let matched = ctx.extensions.get::<AiOperationMatch>().copied().unwrap();
     assert_eq!(
@@ -88,13 +80,11 @@ async fn classifies_a_conversations_operation() {
     assert_eq!(matched.request_body, RequestBody::None);
 
     assert_eq!(
-        ctx.filter_metadata
-            .get("ai_operation.application_protocol")
-            .map(String::as_str),
+        ctx.filter_metadata.get("ai_operation.application_protocol"),
         Some("openai_conversations")
     );
     assert_eq!(
-        ctx.filter_metadata.get("ai_operation.operation_id").map(String::as_str),
+        ctx.filter_metadata.get("ai_operation.operation_id"),
         Some("getConversation")
     );
 }
@@ -127,7 +117,7 @@ fn classifies_open_ended_protocols_and_registry_body_metadata() {
             RequestBody::Json { required: true },
         ),
     ] {
-        let matched = classify(method, path, Transport::Http).unwrap();
+        let matched = classify(method, path, Transport::Http, &http::HeaderMap::new()).unwrap();
         assert_eq!(matched.application_protocol, application_protocol, "{method} {path}");
         assert_eq!(matched.request_body, request_body, "{method} {path}");
     }
@@ -136,7 +126,7 @@ fn classifies_open_ended_protocols_and_registry_body_metadata() {
 #[test]
 fn offset_backed_parameters_survive_request_lifecycle_phases() {
     let path = "/v1/conversations/conv_%E2%9C%93/items/item%2Fraw";
-    let matched = classify("GET", path, Transport::Http).unwrap();
+    let matched = classify("GET", path, Transport::Http, &http::HeaderMap::new()).unwrap();
 
     // Copy the stored value as later request/body hooks do, then recover raw
     // path segments from the still-immutable request URI without cloning it.
@@ -160,7 +150,7 @@ fn conversations_normalization_and_malformed_paths_follow_the_shared_matcher() {
         ("PATCH", "/v1/conversations/conv_1", false),
     ] {
         assert_eq!(
-            classify(method, path, Transport::Http).is_some(),
+            classify(method, path, Transport::Http, &http::HeaderMap::new()).is_some(),
             expected,
             "{method} {path}"
         );
@@ -186,7 +176,7 @@ async fn classifies_chat_completions_operations_from_the_request_head() {
         let filter = default_filter();
         let request = req(method, path);
         let mut ctx = make_filter_context(&request);
-        drop(filter.on_request(&mut ctx).await.unwrap());
+        drop(filter.on_request_head(&mut ctx).await.unwrap());
 
         let matched = ctx.extensions.get::<AiOperationMatch>().copied();
         assert!(matched.is_some(), "{method} {path} must classify");
@@ -202,12 +192,59 @@ async fn classifies_chat_completions_operations_from_the_request_head() {
 }
 
 #[tokio::test]
+async fn classifies_decisions_operations_from_the_request_head() {
+    for (method, path, operation_id) in [
+        ("POST", "/v1/decisions", "createDecision"),
+        ("POST", "/v1/decisions/", "createDecision"),
+        ("POST", "/v1/decisions?foo=1", "createDecision"),
+    ] {
+        let filter = default_filter();
+        let request = req(method, path);
+        let mut ctx = make_filter_context(&request);
+        drop(filter.on_request_head(&mut ctx).await.unwrap());
+
+        let matched = ctx.extensions.get::<AiOperationMatch>().copied();
+        assert!(matched.is_some(), "{method} {path} must classify");
+        let matched = matched.unwrap();
+        assert_eq!(
+            matched.application_protocol,
+            ApplicationProtocol::new("openai_decisions"),
+            "{method} {path}"
+        );
+        assert_eq!(matched.operation_id, operation_id, "{method} {path}");
+        assert_eq!(matched.transport, Transport::Http, "{method} {path}");
+        assert_eq!(
+            matched.request_body,
+            RequestBody::Json { required: true },
+            "{method} {path}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn decisions_heads_with_unsupported_methods_do_not_classify() {
+    for (method, path) in [
+        ("GET", "/v1/decisions"),
+        ("DELETE", "/v1/decisions"),
+        ("POST", "/v1/decisions/abc"),
+    ] {
+        let filter = default_filter();
+        let request = req(method, path);
+        let mut ctx = make_filter_context(&request);
+        drop(filter.on_request_head(&mut ctx).await.unwrap());
+
+        let matched = ctx.extensions.get::<AiOperationMatch>().copied();
+        assert!(matched.is_none(), "{method} {path} must not classify");
+    }
+}
+
+#[tokio::test]
 async fn websocket_handshake_on_chat_completions_does_not_match() {
     let filter = default_filter();
     let mut request = req("GET", "/v1/chat/completions");
     request.headers = websocket_headers();
     let mut ctx = make_filter_context(&request);
-    drop(filter.on_request(&mut ctx).await.unwrap());
+    drop(filter.on_request_head(&mut ctx).await.unwrap());
     assert!(
         ctx.extensions.get::<AiOperationMatch>().is_none(),
         "Chat Completions is HTTP-only, so a websocket handshake must not classify"
@@ -221,7 +258,7 @@ async fn websocket_handshake_on_conversations_is_not_classified() {
     request.headers = websocket_headers();
     let mut ctx = make_filter_context(&request);
 
-    drop(filter.on_request(&mut ctx).await.unwrap());
+    drop(filter.on_request_head(&mut ctx).await.unwrap());
 
     assert!(
         ctx.extensions.get::<AiOperationMatch>().is_none(),
@@ -264,12 +301,19 @@ async fn classifies_vector_stores_operations() {
 /// enter a route keyed on the classifier's output.
 #[tokio::test]
 async fn unsupported_family_methods_publish_no_match() {
-    for (method, path) in [("PUT", "/v1/files"), ("DELETE", "/v1/vector_stores")] {
+    for (method, path) in [
+        ("PUT", "/v1/files"),
+        ("DELETE", "/v1/vector_stores"),
+        // A Gemini model path without an action verb, and a Bedrock model
+        // path without an action, are outside both registries.
+        ("POST", "/v1/models/gemini-2.0-flash"),
+        ("POST", "/model/us.anthropic.claude-3-7-sonnet"),
+    ] {
         let filter = default_filter();
         let request = req(method, path);
         let mut ctx = make_filter_context(&request);
 
-        drop(filter.on_request(&mut ctx).await.unwrap());
+        drop(filter.on_request_head(&mut ctx).await.unwrap());
 
         assert!(
             ctx.extensions.get::<AiOperationMatch>().is_none(),
@@ -297,7 +341,7 @@ async fn an_openai_operation_installs_the_error_formatter() {
         let request = req(method, path);
         let mut ctx = make_filter_context(&request);
 
-        drop(filter.on_request(&mut ctx).await.unwrap());
+        drop(filter.on_request_head(&mut ctx).await.unwrap());
 
         assert!(
             ctx.extensions.get::<ErrorResponseFormatterHandle>().is_some(),
@@ -314,7 +358,7 @@ async fn an_unmatched_request_installs_no_error_formatter() {
     let request = req("POST", "/v1/unknown");
     let mut ctx = make_filter_context(&request);
 
-    drop(filter.on_request(&mut ctx).await.unwrap());
+    drop(filter.on_request_head(&mut ctx).await.unwrap());
 
     assert!(
         ctx.extensions.get::<ErrorResponseFormatterHandle>().is_none(),
@@ -327,7 +371,7 @@ async fn classifies_a_responses_operation() {
     let filter = default_filter();
     let request = req("POST", "/v1/responses");
     let mut ctx = make_filter_context(&request);
-    drop(filter.on_request(&mut ctx).await.unwrap());
+    drop(filter.on_request_head(&mut ctx).await.unwrap());
 
     let matched = ctx.extensions.get::<AiOperationMatch>().copied().unwrap();
     assert_eq!(
@@ -342,7 +386,7 @@ async fn publishes_proxy_owned_routing_headers() {
     let filter = default_filter();
     let request = req("POST", "/v1/responses");
     let mut ctx = make_filter_context(&request);
-    drop(filter.on_request(&mut ctx).await.unwrap());
+    drop(filter.on_request_head(&mut ctx).await.unwrap());
 
     let set: Vec<(String, String)> = ctx
         .request_headers_to_set
@@ -369,7 +413,7 @@ async fn client_supplied_headers_cannot_spoof_a_matched_operation() {
         .insert("x-praxis-ai-operation", "createFile".parse().unwrap());
     let mut ctx = make_filter_context(&request);
 
-    drop(filter.on_request(&mut ctx).await.unwrap());
+    drop(filter.on_request_head(&mut ctx).await.unwrap());
 
     // set (overwrite) semantics, so the forged values cannot survive alongside.
     let protocol = ctx
@@ -389,7 +433,7 @@ async fn client_supplied_headers_are_stripped_when_nothing_matches() {
         .insert("x-praxis-ai-application-protocol", "openai_responses".parse().unwrap());
     let mut ctx = make_filter_context(&request);
 
-    drop(filter.on_request(&mut ctx).await.unwrap());
+    drop(filter.on_request_head(&mut ctx).await.unwrap());
 
     assert!(ctx.extensions.get::<AiOperationMatch>().is_none());
     let removed: Vec<&str> = ctx
@@ -409,7 +453,7 @@ async fn websocket_handshake_selects_the_websocket_operation() {
     request.headers = websocket_headers();
     let mut ctx = make_filter_context(&request);
 
-    drop(filter.on_request(&mut ctx).await.unwrap());
+    drop(filter.on_request_head(&mut ctx).await.unwrap());
 
     let matched = ctx.extensions.get::<AiOperationMatch>().copied().unwrap();
     assert_eq!(matched.transport, Transport::WebSocket);
@@ -421,7 +465,7 @@ async fn plain_get_on_the_responses_collection_does_not_match() {
     let filter = default_filter();
     let request = req("GET", "/v1/responses");
     let mut ctx = make_filter_context(&request);
-    drop(filter.on_request(&mut ctx).await.unwrap());
+    drop(filter.on_request_head(&mut ctx).await.unwrap());
     assert!(
         ctx.extensions.get::<AiOperationMatch>().is_none(),
         "a GET without upgrade headers is not the websocket operation"
@@ -433,7 +477,7 @@ async fn static_endpoints_are_not_consumed_as_identifiers() {
     let filter = default_filter();
     let request = req("POST", "/v1/responses/input_tokens");
     let mut ctx = make_filter_context(&request);
-    drop(filter.on_request(&mut ctx).await.unwrap());
+    drop(filter.on_request_head(&mut ctx).await.unwrap());
 
     let matched = ctx.extensions.get::<AiOperationMatch>().copied().unwrap();
     assert_eq!(matched.operation_id, "Getinputtokencounts");
@@ -450,7 +494,7 @@ async fn unsupported_methods_publish_no_operation() {
         let filter = default_filter();
         let request = req(method, path);
         let mut ctx = make_filter_context(&request);
-        drop(filter.on_request(&mut ctx).await.unwrap());
+        drop(filter.on_request_head(&mut ctx).await.unwrap());
         assert!(
             ctx.extensions.get::<AiOperationMatch>().is_none(),
             "{method} {path} must not classify"
@@ -463,7 +507,7 @@ async fn configured_header_names_are_honored() {
     let filter = filter("\nheaders:\n  application_protocol: x-protocol\n  operation: x-operation\n");
     let request = req("POST", "/v1/responses");
     let mut ctx = make_filter_context(&request);
-    drop(filter.on_request(&mut ctx).await.unwrap());
+    drop(filter.on_request_head(&mut ctx).await.unwrap());
 
     let names: Vec<&str> = ctx
         .request_headers_to_set
@@ -479,13 +523,11 @@ async fn headers_can_be_disabled_while_metadata_still_publishes() {
     let filter = filter("\nheaders:\n  application_protocol: ~\n  operation: ~\n");
     let request = req("POST", "/v1/responses");
     let mut ctx = make_filter_context(&request);
-    drop(filter.on_request(&mut ctx).await.unwrap());
+    drop(filter.on_request_head(&mut ctx).await.unwrap());
 
     assert!(ctx.request_headers_to_set.is_empty());
     assert_eq!(
-        ctx.filter_metadata
-            .get("ai_operation.application_protocol")
-            .map(String::as_str),
+        ctx.filter_metadata.get("ai_operation.application_protocol"),
         Some("openai_responses")
     );
 }
@@ -606,7 +648,7 @@ async fn publishes_filter_results_for_branch_conditions() {
     let filter = default_filter();
     let request = req("POST", "/v1/responses");
     let mut ctx = make_filter_context(&request);
-    drop(filter.on_request(&mut ctx).await.unwrap());
+    drop(filter.on_request_head(&mut ctx).await.unwrap());
 
     let results = ctx
         .filter_results
@@ -623,7 +665,7 @@ async fn upgrade_headers_on_a_non_get_request_still_classify() {
     request.headers = websocket_headers();
     let mut ctx = make_filter_context(&request);
 
-    drop(filter.on_request(&mut ctx).await.unwrap());
+    drop(filter.on_request_head(&mut ctx).await.unwrap());
 
     let matched = ctx
         .extensions
@@ -676,7 +718,7 @@ async fn classifies_an_anthropic_messages_operation() {
     let filter = default_filter();
     let request = req("POST", "/v1/messages");
     let mut ctx = make_filter_context(&request);
-    drop(filter.on_request(&mut ctx).await.unwrap());
+    drop(filter.on_request_head(&mut ctx).await.unwrap());
 
     let matched = ctx.extensions.get::<AiOperationMatch>().copied().unwrap();
     assert_eq!(
@@ -697,7 +739,7 @@ async fn assert_classifies(cases: &[ExpectedOperation]) {
         let filter = default_filter();
         let request = req(method, path);
         let mut ctx = make_filter_context(&request);
-        drop(filter.on_request(&mut ctx).await.unwrap());
+        drop(filter.on_request_head(&mut ctx).await.unwrap());
 
         let matched = ctx
             .extensions
@@ -758,7 +800,7 @@ async fn anthropic_operations_install_the_anthropic_error_formatter() {
         let request = req(method, path);
         let mut ctx = make_filter_context(&request);
 
-        drop(filter.on_request(&mut ctx).await.unwrap());
+        drop(filter.on_request_head(&mut ctx).await.unwrap());
 
         assert!(
             ctx.extensions.get::<AiOperationMatch>().is_some(),
@@ -777,7 +819,7 @@ async fn an_anthropic_failure_body_uses_the_anthropic_envelope() {
     let filter = default_filter();
     let request = req("GET", "/v1/messages/batches/msgbatch_1");
     let mut ctx = make_filter_context(&request);
-    drop(filter.on_request(&mut ctx).await.unwrap());
+    drop(filter.on_request_head(&mut ctx).await.unwrap());
 
     let handle = ctx
         .extensions
@@ -805,7 +847,7 @@ async fn an_anthropic_batch_path_captures_its_identifier() {
     let filter = default_filter();
     let request = req("GET", "/v1/messages/batches/msgbatch_abc123/results");
     let mut ctx = make_filter_context(&request);
-    drop(filter.on_request(&mut ctx).await.unwrap());
+    drop(filter.on_request_head(&mut ctx).await.unwrap());
 
     let matched = ctx.extensions.get::<AiOperationMatch>().copied().unwrap();
     assert_eq!(matched.operation_id, "message_batches_results");
@@ -821,16 +863,14 @@ async fn publishes_anthropic_metadata_and_filter_results() {
     let filter = default_filter();
     let request = req("POST", "/v1/messages");
     let mut ctx = make_filter_context(&request);
-    drop(filter.on_request(&mut ctx).await.unwrap());
+    drop(filter.on_request_head(&mut ctx).await.unwrap());
 
     assert_eq!(
-        ctx.filter_metadata
-            .get("ai_operation.application_protocol")
-            .map(String::as_str),
+        ctx.filter_metadata.get("ai_operation.application_protocol"),
         Some("anthropic_messages")
     );
     assert_eq!(
-        ctx.filter_metadata.get("ai_operation.operation_id").map(String::as_str),
+        ctx.filter_metadata.get("ai_operation.operation_id"),
         Some("messages_post")
     );
 
@@ -843,7 +883,6 @@ async fn publishes_anthropic_metadata_and_filter_results() {
 async fn unregistered_anthropic_surfaces_publish_no_match() {
     for (method, path) in [
         ("POST", "/v1/complete"),
-        ("GET", "/v1/models"),
         ("GET", "/v1/messages"),
         ("GET", "/v1/messages/msg_123"),
         // `/v1/files` is deliberately absent: Anthropic and OpenAI share that
@@ -854,7 +893,7 @@ async fn unregistered_anthropic_surfaces_publish_no_match() {
         let filter = default_filter();
         let request = req(method, path);
         let mut ctx = make_filter_context(&request);
-        drop(filter.on_request(&mut ctx).await.unwrap());
+        drop(filter.on_request_head(&mut ctx).await.unwrap());
 
         assert!(
             ctx.extensions.get::<AiOperationMatch>().is_none(),
@@ -874,7 +913,7 @@ async fn anthropic_paths_shared_with_openai_classify_as_openai() {
     let filter = default_filter();
     let request = req("POST", "/v1/files");
     let mut ctx = make_filter_context(&request);
-    drop(filter.on_request(&mut ctx).await.unwrap());
+    drop(filter.on_request_head(&mut ctx).await.unwrap());
 
     let matched = ctx
         .extensions
@@ -884,12 +923,97 @@ async fn anthropic_paths_shared_with_openai_classify_as_openai() {
     assert_eq!(matched.application_protocol.as_str(), "openai_files");
 }
 
+/// Gemini heads classify with the model captured from the action segment.
+///
+/// Google's path convention puts the action verb in the model segment after a
+/// colon, and the query string clients add for streaming (`?alt=sse`) never
+/// changes the operation.
+#[tokio::test]
+async fn classifies_gemini_operations() {
+    for (method, path, operation_id) in [
+        ("POST", "/v1/models/gemini-2.0-flash:generateContent", "generateContent"),
+        (
+            "POST",
+            "/v1/models/gemini-2.0-flash:streamGenerateContent?alt=sse",
+            "streamGenerateContent",
+        ),
+        ("POST", "/v1/models/gemini-2.0-flash:countTokens", "countTokens"),
+        (
+            "POST",
+            "/v1beta/models/gemini-2.0-flash:generateContent",
+            "generateContent",
+        ),
+    ] {
+        assert_family(method, path, "google_gemini", operation_id).await;
+    }
+}
+
+/// The Gemini model parameter is captured with the action suffix removed, so
+/// downstream consumers route on the model alone.
+#[tokio::test]
+async fn gemini_model_parameter_excludes_the_action_suffix() {
+    let filter = default_filter();
+    let path = "/v1/models/gemini-2.0-flash:generateContent";
+    let request = req("POST", path);
+    let mut ctx = make_filter_context(&request);
+    drop(filter.on_request_head(&mut ctx).await.unwrap());
+
+    let matched = ctx
+        .extensions
+        .get::<AiOperationMatch>()
+        .copied()
+        .expect("the head should classify");
+    assert_eq!(matched.path_parameters.get(path, "model"), Some("gemini-2.0-flash"));
+}
+
+/// Bedrock runtime heads classify with the model captured from its own segment.
+#[tokio::test]
+async fn classifies_bedrock_operations() {
+    for (method, path, operation_id) in [
+        ("POST", "/model/us.anthropic.claude-3-7-sonnet/invoke", "InvokeModel"),
+        (
+            "POST",
+            "/model/us.anthropic.claude-3-7-sonnet/invoke-with-response-stream",
+            "InvokeModelWithResponseStream",
+        ),
+        ("POST", "/model/us.anthropic.claude-3-7-sonnet/converse", "Converse"),
+        (
+            "POST",
+            "/model/us.anthropic.claude-3-7-sonnet/converse-stream",
+            "ConverseStream",
+        ),
+    ] {
+        assert_family(method, path, "amazon_bedrock", operation_id).await;
+    }
+}
+
+/// The Bedrock model parameter is captured from its own path segment.
+#[tokio::test]
+async fn bedrock_model_parameter_is_its_own_segment() {
+    let filter = default_filter();
+    let path = "/model/us.anthropic.claude-3-7-sonnet/converse";
+    let request = req("POST", path);
+    let mut ctx = make_filter_context(&request);
+    drop(filter.on_request_head(&mut ctx).await.unwrap());
+
+    let matched = ctx
+        .extensions
+        .get::<AiOperationMatch>()
+        .copied()
+        .expect("the head should classify");
+    assert_eq!(
+        matched.path_parameters.get(path, "model_id"),
+        Some("us.anthropic.claude-3-7-sonnet")
+    );
+}
+
 /// The request head alone decides the operation.
 ///
 /// A Chat Completions-shaped, malformed, empty, or absent body must not change
-/// which operation `POST /v1/messages` resolves to. The body is placed in the
-/// context so the assertion is about the classifier ignoring an available
-/// payload, not merely about one being unavailable.
+/// which operation `POST /v1/messages` resolves to. A payload is staged in the
+/// context before the head hook runs so the assertion is that classification
+/// ignores an available body, not merely that none is present — the head phase
+/// normally runs before any body is buffered.
 #[tokio::test]
 async fn a_request_body_never_changes_the_classified_operation() {
     let bodies = [
@@ -909,7 +1033,7 @@ async fn a_request_body_never_changes_the_classified_operation() {
         let mut ctx = make_filter_context(&request);
         ctx.buffered_request_body = body.clone();
 
-        drop(filter.on_request(&mut ctx).await.unwrap());
+        drop(filter.on_request_head(&mut ctx).await.unwrap());
 
         let matched = ctx.extensions.get::<AiOperationMatch>().copied().unwrap();
         assert_eq!(
@@ -924,90 +1048,26 @@ async fn a_request_body_never_changes_the_classified_operation() {
     }
 }
 
-/// The body hook publishes the match for a downstream buffered pre-read.
+/// Re-running the head hook publishes the match once per invocation.
 ///
-/// Core runs a `StreamBuffer` consumer's body pre-read before the header phase,
-/// so when this filter is ordered ahead of that consumer its body hook is where
-/// the match first appears. The hook inspects only the head: the chunk passes
-/// through untouched and is never buffered.
+/// The request-head phase runs exactly once per request, so there is no
+/// completion marker. This drives the hook twice to prove a single pass
+/// publishes exactly one routing-header pair — the per-call cost the retired
+/// body-phase marker used to amortize is gone, not hidden.
 #[tokio::test]
-async fn the_body_hook_publishes_the_match_for_a_pre_read() {
-    let filter = default_filter();
-    let request = req("POST", "/v1/responses");
-    let mut ctx = make_filter_context(&request);
-    let mut body = Some(Bytes::from_static(br#"{"model":"gpt-5","input":"hi"}"#));
-
-    let action = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap();
-
-    assert!(matches!(action, FilterAction::Continue));
-    assert_eq!(
-        body.as_deref(),
-        Some(&br#"{"model":"gpt-5","input":"hi"}"#[..]),
-        "the body hook must pass the chunk through untouched"
-    );
-    let matched = ctx.extensions.get::<AiOperationMatch>().copied().unwrap();
-    assert_eq!(matched.application_protocol.as_str(), "openai_responses");
-    assert_eq!(matched.operation_id, "createResponse");
-}
-
-/// Classification runs once however the pipeline schedules the hooks.
-///
-/// The body pre-read, every streamed chunk, and the header phase resolve to a
-/// single classify-and-publish pass. Proven through the set-header side effect:
-/// each pass appends the configured routing headers, so one pass leaves exactly
-/// one pair no matter how many times the hooks run.
-#[tokio::test]
-async fn classification_runs_once_across_both_hooks_and_every_chunk() {
+async fn one_head_pass_publishes_one_routing_header_pair() {
     let filter = filter(
         "headers:\n  application_protocol: x-praxis-ai-application-protocol\n  operation: x-praxis-ai-operation\n",
     );
     let request = req("POST", "/v1/responses");
     let mut ctx = make_filter_context(&request);
 
-    let mut first = Some(Bytes::from_static(br#"{"model":"gpt-5","#));
-    drop(filter.on_request_body(&mut ctx, &mut first, false).await.unwrap());
-    let mut last = Some(Bytes::from_static(br#""input":"hi"}"#));
-    drop(filter.on_request_body(&mut ctx, &mut last, true).await.unwrap());
-    drop(filter.on_request(&mut ctx).await.unwrap());
+    drop(filter.on_request_head(&mut ctx).await.unwrap());
 
-    assert!(
-        ctx.extensions.get::<OperationClassified>().is_some(),
-        "the completion marker records the single pass"
-    );
     assert_eq!(
         ctx.request_headers_to_set.len(),
         2,
-        "the match must be published once, not once per hook or chunk"
-    );
-}
-
-/// An unmatched request classifies once too, rather than on every chunk.
-///
-/// The completion marker is set even when nothing matched, so the header strip
-/// an unmatched request performs runs a single time across the pre-read, the
-/// chunks, and the header phase.
-#[tokio::test]
-async fn an_unmatched_request_classifies_once() {
-    let filter = filter(
-        "headers:\n  application_protocol: x-praxis-ai-application-protocol\n  operation: x-praxis-ai-operation\n",
-    );
-    let request = req("GET", "/healthz");
-    let mut ctx = make_filter_context(&request);
-
-    let mut chunk = Some(Bytes::from_static(b"anything"));
-    drop(filter.on_request_body(&mut ctx, &mut chunk, false).await.unwrap());
-    drop(filter.on_request_body(&mut ctx, &mut chunk, true).await.unwrap());
-    drop(filter.on_request(&mut ctx).await.unwrap());
-
-    assert!(
-        ctx.extensions.get::<OperationClassified>().is_some(),
-        "a no-match request is still classified exactly once"
-    );
-    assert!(ctx.extensions.get::<AiOperationMatch>().is_none());
-    assert_eq!(
-        ctx.request_headers_to_remove.len(),
-        2,
-        "the strip must happen once, not once per hook or chunk"
+        "one head pass publishes exactly the protocol and operation routing headers"
     );
 }
 
@@ -1018,7 +1078,7 @@ async fn an_anthropic_match_sets_the_configured_routing_headers() {
     );
     let request = req("POST", "/v1/messages");
     let mut ctx = make_filter_context(&request);
-    drop(filter.on_request(&mut ctx).await.unwrap());
+    drop(filter.on_request_head(&mut ctx).await.unwrap());
 
     let set = ctx
         .request_headers_to_set
@@ -1030,4 +1090,134 @@ async fn an_anthropic_match_sets_the_configured_routing_headers() {
         "{set:?}"
     );
     assert!(set.contains(&("x-praxis-ai-operation", "messages_post")), "{set:?}");
+}
+
+/// Assert one registry literal is a valid static-backed header value.
+fn assert_static_routing_header(kind: &str, value: &'static str) {
+    let header = http::HeaderValue::from_static(value);
+    assert_eq!(header.as_bytes(), value.as_bytes(), "{kind}={value}");
+    assert_eq!(
+        header.as_bytes().as_ptr(),
+        value.as_ptr(),
+        "{kind}={value} must keep static backing storage"
+    );
+}
+
+/// Assert every entry in one registry publishes static-safe routing literals.
+fn assert_registry_routing_literals(entries: &[impl OperationEntry]) {
+    for entry in entries {
+        let spec = entry.spec();
+        assert_static_routing_header("application_protocol", spec.application_protocol.as_str());
+        assert_static_routing_header("operation_id", spec.operation_id);
+    }
+}
+
+/// Default routing headers reuse registry storage for the bodyless Chat Completions list.
+#[tokio::test]
+async fn default_routing_headers_share_registry_storage() {
+    let filter = default_filter();
+    let request = req("GET", "/v1/chat/completions");
+    let mut ctx = make_filter_context(&request);
+    drop(filter.on_request_head(&mut ctx).await.unwrap());
+
+    let matched = ctx.extensions.get::<AiOperationMatch>().copied().expect("match");
+    assert_eq!(matched.application_protocol.as_str(), "openai_chat_completions");
+    assert_eq!(matched.operation_id, "listChatCompletions");
+
+    let fields = [
+        (
+            "x-praxis-ai-application-protocol",
+            matched.application_protocol.as_str(),
+        ),
+        ("x-praxis-ai-operation", matched.operation_id),
+    ];
+    for (name, registry) in fields {
+        let header = ctx
+            .request_headers_to_set
+            .iter()
+            .find(|(key, _)| key.as_str() == name)
+            .map(|(_, value)| value)
+            .expect("missing routing header");
+        assert_eq!(header.as_bytes(), registry.as_bytes(), "{name} bytes");
+        assert_eq!(
+            header.as_bytes().as_ptr(),
+            registry.as_ptr(),
+            "{name} must share registry storage"
+        );
+    }
+}
+
+/// Every registered protocol and operation ID is a valid static header value.
+#[test]
+fn registered_protocol_and_operation_ids_are_valid_static_header_values() {
+    assert_registry_routing_literals(chat_completions_routes::operation_specs());
+    assert_registry_routing_literals(conversations_routes::operation_specs());
+    assert_registry_routing_literals(decisions_routes::operation_specs());
+    assert_registry_routing_literals(files_routes::operation_specs());
+    assert_registry_routing_literals(vector_stores_routes::operation_specs());
+    assert_registry_routing_literals(responses_routes::operation_specs());
+    assert_registry_routing_literals(anthropic_messages_routes::operation_specs());
+    assert_registry_routing_literals(gemini_routes::operation_specs());
+    assert_registry_routing_literals(bedrock_routes::operation_specs());
+    for registry in models::operation_specs() {
+        assert_registry_routing_literals(registry);
+    }
+}
+
+/// Both Models routes publish the client protocol and install its error formatter.
+#[tokio::test]
+async fn classifies_model_reads_using_the_client_protocol() {
+    let filter = default_filter();
+    let openai = ("openai_models", "listModels", "retrieveModel", "model");
+    let anthropic = ("anthropic_models", "models_list", "models_get", "model_id");
+    for (version, (protocol, list, retrieve, param)) in
+        [(None, openai), (Some("2023-06-01"), anthropic), (Some(""), anthropic)]
+    {
+        for (path, operation, model_id) in [
+            ("/v1/models/?limit=2", list, None),
+            ("/v1/models/model%3A1/", retrieve, Some("model%3A1")),
+        ] {
+            let mut request = req("GET", path);
+            if let Some(version) = version {
+                request
+                    .headers
+                    .insert("anthropic-version", http::HeaderValue::from_static(version));
+            }
+            let mut ctx = make_filter_context(&request);
+            drop(filter.on_request_head(&mut ctx).await.unwrap());
+            let matched = ctx.extensions.get::<AiOperationMatch>().unwrap();
+            assert_eq!(matched.application_protocol.as_str(), protocol);
+            assert_eq!(matched.operation_id, operation);
+            assert_eq!(matched.request_body, RequestBody::None);
+            assert_eq!(matched.path_parameters.get(request.uri.path(), param), model_id);
+            assert_model_error_format(&ctx, version.is_some());
+        }
+    }
+}
+
+/// Verify proxy errors use the selected client protocol's envelope.
+fn assert_model_error_format(ctx: &HttpFilterContext<'_>, anthropic: bool) {
+    let formatter = ctx.extensions.get::<ErrorResponseFormatterHandle>().unwrap();
+    let error = praxis_filter::ErrorResponseContext::new("upstream_error", "upstream unavailable", 502);
+    let response = formatter.format(&error);
+    let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+    assert!(body.pointer("/error/message").is_some_and(serde_json::Value::is_string));
+    assert_eq!(
+        body.get("type").and_then(serde_json::Value::as_str),
+        anthropic.then_some("error")
+    );
+}
+
+/// The shared paths only classify the two HTTP GET operations.
+#[test]
+fn models_do_not_match_unsupported_methods_paths_or_transports() {
+    for (method, path, transport) in [
+        ("HEAD", "/v1/models", Transport::Http),
+        ("POST", "/v1/models", Transport::Http),
+        ("DELETE", "/v1/models/model-1", Transport::Http),
+        ("GET", "/v1/models/model-1/extra", Transport::Http),
+        ("GET", "/v1/models", Transport::WebSocket),
+    ] {
+        assert!(classify(method, path, transport, &http::HeaderMap::new()).is_none());
+    }
 }

@@ -21,13 +21,57 @@ use std::{
 
 use praxis_test_utils::{
     McpMockConfig, McpToolFixture, StatefulCapturingBackend, TempSqlite, build_pipeline, example_config_path,
-    free_port, http_send, json_post, parse_body, parse_status, patch_yaml, start_mcp_mock_server_with_config,
-    start_proxy,
+    free_port, http_get, http_send, json_post, parse_body, parse_status, patch_yaml, start_body_aware_backend,
+    start_mcp_mock_server_with_config, start_proxy, start_proxy_with_registry, test_subrequest_client,
 };
 
 // -----------------------------------------------------------------------------
 // Pipeline Build
 // -----------------------------------------------------------------------------
+
+/// Make the final model message observable to response screening in this
+/// fixture: the agentic loop otherwise adds MCP output items, which the
+/// text-only guardrail extractor rejects before evaluating the final message.
+struct FinalMessageOnly;
+
+#[async_trait::async_trait]
+impl praxis_filter::HttpFilter for FinalMessageOnly {
+    fn name(&self) -> &'static str {
+        "test_final_message_only"
+    }
+
+    async fn on_request(
+        &self,
+        _ctx: &mut praxis_filter::HttpFilterContext<'_>,
+    ) -> Result<praxis_filter::FilterAction, praxis_filter::FilterError> {
+        Ok(praxis_filter::FilterAction::Continue)
+    }
+
+    fn response_body_access(&self) -> praxis_filter::BodyAccess {
+        praxis_filter::BodyAccess::ReadWrite(praxis_filter::BodyRequirement::Optional)
+    }
+
+    async fn on_response_body(
+        &self,
+        _ctx: &mut praxis_filter::HttpFilterContext<'_>,
+        body: &mut Option<bytes::Bytes>,
+        end_of_stream: bool,
+    ) -> Result<praxis_filter::FilterAction, praxis_filter::FilterError> {
+        if !end_of_stream {
+            return Ok(praxis_filter::FilterAction::Continue);
+        }
+        if let Some(bytes) = body {
+            let mut json: serde_json::Value = serde_json::from_slice(bytes)?;
+            if let Some(output) = json.get_mut("output").and_then(serde_json::Value::as_array_mut)
+                && output.iter().any(|item| item["type"] == "message")
+            {
+                output.retain(|item| item["type"] == "message");
+                *bytes = bytes::Bytes::from(serde_json::to_vec(&json)?);
+            }
+        }
+        Ok(praxis_filter::FilterAction::Continue)
+    }
+}
 
 #[test]
 fn example_config_builds_pipeline() {
@@ -48,7 +92,7 @@ fn single_pass_completes_through_irr() {
     let config = load_agentic_config(proxy_port, model.port());
     let proxy = start_proxy(&config);
 
-    let body = r#"{"model":"gpt-4.1","input":"Hello"}"#;
+    let body = r#"{"model":"gpt-4.1","input":"Hello","store":false}"#;
     let raw = http_send(proxy.addr(), &json_post("/v1/responses", body));
 
     assert_eq!(
@@ -65,6 +109,546 @@ fn single_pass_completes_through_irr() {
         model_body.get("parallel_tool_calls").is_none(),
         "an omitted parallel_tool_calls field must remain omitted"
     );
+}
+
+#[test]
+fn retained_budget_allows_model_alias_before_validation() {
+    let response = r#"{"id":"resp_model_alias","object":"response","status":"completed","output":[]}"#;
+    let model = StatefulCapturingBackend::new(vec![(200, response.to_owned())]).start_with_shutdown();
+    let config = load_agentic_config_with_model_rewrite(free_port(), model.port());
+    let proxy = start_proxy(&config);
+
+    let raw = http_send(
+        proxy.addr(),
+        &json_post(
+            "/v1/responses",
+            r#"{"model":"client-alias","input":"Hello","store":false}"#,
+        ),
+    );
+    assert_eq!(parse_status(&raw), 200, "budgeted alias request failed: {raw}");
+    let requests = model.requests();
+    assert_eq!(requests.len(), 1);
+    let outbound: serde_json::Value = serde_json::from_str(&requests[0].body).expect("provider request JSON");
+    assert_eq!(outbound["model"], "gpt-4.1");
+}
+
+#[test]
+fn retained_budget_preserves_provider_owned_fields() {
+    let response = r#"{"id":"resp_provider_fields","object":"response","status":"completed","output":[]}"#;
+    let model = StatefulCapturingBackend::new(vec![(200, response.to_owned())]).start_with_shutdown();
+    let config = load_agentic_config(free_port(), model.port());
+    let proxy = start_proxy(&config);
+    let request = serde_json::json!({
+        "model":"gpt-4.1",
+        "input":"Hello",
+        "store":false,
+        "include":["reasoning.encrypted_content"],
+        "background":false,
+        "prompt":null,
+        "context_management":[{"type":"compaction","compact_threshold":1000}]
+    });
+
+    let raw = http_send(proxy.addr(), &json_post("/v1/responses", &request.to_string()));
+    assert_eq!(parse_status(&raw), 200, "budgeted provider fields failed: {raw}");
+    let requests = model.requests();
+    assert_eq!(requests.len(), 1);
+    let outbound: serde_json::Value = serde_json::from_str(&requests[0].body).expect("provider request JSON");
+    for field in ["include", "background", "prompt", "context_management"] {
+        assert_eq!(outbound[field], request[field], "{field} must survive the proxy");
+    }
+}
+
+#[test]
+fn retained_budget_preserves_responses_with_chat_prompt_enrichment_filter() {
+    let response = r#"{"id":"resp_prompt_enrich","object":"response","status":"completed","output":[]}"#;
+    let model = StatefulCapturingBackend::new(vec![(200, response.to_owned())]).start_with_shutdown();
+    let original = std::fs::read_to_string(example_config_path("openai/responses/agentic-loop.yaml"))
+        .expect("read agentic-loop example");
+    let yaml = original.replacen(
+        "      - filter: openai_responses_request",
+        "      - filter: prompt_enrich\n        on_invalid: continue\n        prepend:\n          - role: system\n            content: Be helpful.\n\n      - filter: openai_responses_request",
+        1,
+    );
+    assert_ne!(yaml, original, "insert the chat prompt filter before Responses parsing");
+    let yaml = patch_yaml(&yaml, free_port(), &HashMap::from([("127.0.0.1:3001", model.port())]));
+    let yaml = patch_web_search_api_key(&yaml);
+    let config = praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml))
+        .expect("parse bounded agentic config");
+    let proxy = start_proxy(&config);
+
+    let raw = http_send(
+        proxy.addr(),
+        &json_post("/v1/responses", r#"{"model":"gpt-4.1","input":"Hello","store":false}"#),
+    );
+
+    assert_eq!(
+        parse_status(&raw),
+        200,
+        "chat prompt filter should leave Responses input intact: {raw}"
+    );
+    let requests = model.requests();
+    assert_eq!(requests.len(), 1);
+    let sent: serde_json::Value = serde_json::from_str(&requests[0].body).expect("provider request JSON");
+    assert_eq!(sent["input"], "Hello");
+    assert!(
+        sent.get("messages").is_none(),
+        "chat-only enrichment does not change Responses input"
+    );
+}
+
+#[test]
+fn retained_budget_preserves_text_message_array() {
+    let response = r#"{"id":"resp_text_array","object":"response","status":"completed","output":[]}"#;
+    let model = StatefulCapturingBackend::new(vec![(200, response.to_owned())]).start_with_shutdown();
+    let config = load_agentic_config(free_port(), model.port());
+    let proxy = start_proxy(&config);
+    let input = serde_json::json!([{"type":"message","role":"user","content":[{"type":"input_text","text":"Hello"}]}]);
+    let body = serde_json::json!({"model":"gpt-4.1","input":input,"store":false});
+
+    let raw = http_send(proxy.addr(), &json_post("/v1/responses", &body.to_string()));
+    assert_eq!(parse_status(&raw), 200, "text message array failed: {raw}");
+    let requests = model.requests();
+    assert_eq!(requests.len(), 1);
+    let outbound: serde_json::Value = serde_json::from_str(&requests[0].body).expect("provider request JSON");
+    assert_eq!(outbound["input"], input);
+}
+
+#[test]
+fn retained_budget_preserves_single_message_object_and_empty_input() {
+    let response = r#"{"id":"resp_input_shape","object":"response","status":"completed","output":[]}"#;
+    let model = StatefulCapturingBackend::new(vec![(200, response.to_owned()), (200, response.to_owned())])
+        .start_with_shutdown();
+    let config = load_agentic_config(free_port(), model.port());
+    let proxy = start_proxy(&config);
+    let message = serde_json::json!({"type":"message","role":"user","content":"Hello"});
+    let requests = [
+        serde_json::json!({"model":"gpt-4.1","input":message,"store":false}),
+        serde_json::json!({"model":"gpt-4.1","store":false}),
+    ];
+
+    for request in &requests {
+        let raw = http_send(proxy.addr(), &json_post("/v1/responses", &request.to_string()));
+        assert_eq!(parse_status(&raw), 200, "in-budget request shape failed: {raw}");
+    }
+
+    let sent = model.requests();
+    assert_eq!(sent.len(), 2);
+    let first: serde_json::Value = serde_json::from_str(&sent[0].body).expect("first provider request JSON");
+    let second: serde_json::Value = serde_json::from_str(&sent[1].body).expect("second provider request JSON");
+    assert_eq!(first["input"], requests[0]["input"]);
+    assert!(second.get("input").is_none(), "omitted input must remain omitted");
+}
+
+#[test]
+fn retained_budget_persists_default_store_plain_response() {
+    let response = r#"{"id":"resp_stored_plain","object":"response","created_at":1760000000,"model":"gpt-4.1","status":"completed","output":[{"type":"message","id":"msg_stored_plain","content":[{"type":"output_text","text":"Hello"}]}]}"#;
+    let model = StatefulCapturingBackend::new(vec![(200, response.to_owned())]).start_with_shutdown();
+    let db = TempSqlite::new("budgeted_plain_store");
+    let config = load_approval_config(free_port(), model.port(), db.url());
+    let proxy = start_proxy(&config);
+
+    let created = http_send(
+        proxy.addr(),
+        &json_post("/v1/responses", r#"{"model":"gpt-4.1","input":"Hi"}"#),
+    );
+    assert_eq!(
+        parse_status(&created),
+        200,
+        "default Store create must succeed: {created}"
+    );
+    let body: serde_json::Value = serde_json::from_str(&parse_body(&created)).unwrap();
+    let id = body["id"].as_str().expect("created response id");
+
+    let (status, retrieved) = http_get(proxy.addr(), &format!("/v1/responses/{id}"), None);
+    assert_eq!(status, 200, "budgeted response must be stored: {retrieved}");
+    assert_eq!(model.requests().len(), 1, "retrieve must not run inference");
+}
+
+#[test]
+fn retained_budget_restores_previous_plain_response() {
+    let first = r#"{"id":"resp_first","object":"response","created_at":1760000000,"model":"gpt-4.1","status":"completed","output":[{"type":"message","id":"msg_first","role":"assistant","content":[{"type":"output_text","text":"First answer"}]}]}"#;
+    let second = r#"{"id":"resp_second","object":"response","created_at":1760000001,"model":"gpt-4.1","status":"completed","output":[{"type":"message","id":"msg_second","role":"assistant","content":[{"type":"output_text","text":"Second answer"}]}]}"#;
+    let model =
+        StatefulCapturingBackend::new(vec![(200, first.to_owned()), (200, second.to_owned())]).start_with_shutdown();
+    let db = TempSqlite::new("budgeted_restore_previous");
+    let config = load_agentic_config_with_budget_and_store(free_port(), model.port(), 8_388_608, db.url());
+    let proxy = start_proxy(&config);
+
+    let first_raw = http_send(
+        proxy.addr(),
+        &json_post("/v1/responses", r#"{"model":"gpt-4.1","input":"First turn"}"#),
+    );
+    assert_eq!(parse_status(&first_raw), 200, "first response: {first_raw}");
+    let created: serde_json::Value = serde_json::from_str(&parse_body(&first_raw)).unwrap();
+    let first_id = created["id"].as_str().expect("created response id");
+    let next_body = serde_json::json!({
+        "model": "gpt-4.1",
+        "input": "Next turn",
+        "store": false,
+        "previous_response_id": first_id,
+    });
+    let next_raw = http_send(proxy.addr(), &json_post("/v1/responses", &next_body.to_string()));
+    assert_eq!(parse_status(&next_raw), 200, "bounded restore: {next_raw}");
+
+    let requests = model.requests();
+    assert_eq!(requests.len(), 2, "one inference per turn");
+    let second_sent: serde_json::Value = serde_json::from_str(&requests[1].body).unwrap();
+    assert!(
+        second_sent["input"].as_array().is_some_and(|items| items.len() >= 3),
+        "backend must receive previous input/output and new turn: {second_sent}"
+    );
+    assert!(
+        second_sent.get("previous_response_id").is_none(),
+        "locally rehydrated history must not also ask the backend to restore it"
+    );
+}
+
+#[test]
+fn retained_budget_explicit_compact_persists_and_restores_summary() {
+    let first = r#"{"id":"resp_before_compact","object":"response","created_at":1760000000,"model":"gpt-4.1","status":"completed","output":[{"type":"message","id":"msg_before_compact","role":"assistant","content":[{"type":"output_text","text":"Original answer"}]}]}"#;
+    let summary = r#"{"id":"chatcmpl-summary","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"Summary marker"},"finish_reason":"stop"}],"usage":{"prompt_tokens":20,"completion_tokens":3,"total_tokens":23}}"#;
+    let follow_up = r#"{"id":"resp_after_compact","object":"response","created_at":1760000001,"model":"gpt-4.1","status":"completed","output":[]}"#;
+    let model = StatefulCapturingBackend::new(vec![
+        (200, first.to_owned()),
+        (200, summary.to_owned()),
+        (200, follow_up.to_owned()),
+    ])
+    .start_with_shutdown();
+    let db = TempSqlite::new("budgeted_explicit_compact");
+    let config = load_agentic_config_with_budget_and_store(free_port(), model.port(), 8_388_608, db.url());
+    let proxy = start_proxy(&config);
+
+    let created = http_send(
+        proxy.addr(),
+        &json_post("/v1/responses", r#"{"model":"gpt-4.1","input":"First turn"}"#),
+    );
+    assert_eq!(parse_status(&created), 200, "store first turn: {created}");
+    let compacted = http_send(
+        proxy.addr(),
+        &json_post(
+            "/v1/responses/compact",
+            r#"{"model":"gpt-4.1","previous_response_id":"resp_before_compact","input":"More context"}"#,
+        ),
+    );
+    assert_eq!(parse_status(&compacted), 200, "budgeted compact: {compacted}");
+    let compacted_body: serde_json::Value = serde_json::from_str(&parse_body(&compacted)).unwrap();
+    assert_eq!(
+        compacted_body["object"], "response.compaction",
+        "explicit response shape"
+    );
+    let compact_id = compacted_body["id"].as_str().expect("compaction response id");
+    let (status, stored) = http_get(proxy.addr(), &format!("/v1/responses/{compact_id}"), None);
+    assert_eq!(status, 200, "compaction must persist: {stored}");
+
+    let next =
+        serde_json::json!({"model":"gpt-4.1","input":"Next turn","previous_response_id":compact_id,"store":false});
+    let next_raw = http_send(proxy.addr(), &json_post("/v1/responses", &next.to_string()));
+    assert_eq!(parse_status(&next_raw), 200, "restore compacted history: {next_raw}");
+    let requests = model.requests();
+    assert_eq!(requests.len(), 3, "create, compact callout, and follow-up inference");
+    let outbound: serde_json::Value = serde_json::from_str(&requests[2].body).unwrap();
+    assert!(
+        outbound["input"].to_string().contains("Summary marker"),
+        "follow-up must replay the compacted summary: {outbound}"
+    );
+}
+
+#[test]
+fn retained_budget_explicit_compact_rejects_oversized_stored_history_before_callout() {
+    let first = r#"{"id":"resp_large_for_compact","object":"response","created_at":1760000000,"model":"gpt-4.1","status":"completed","output":[{"type":"message","id":"msg_large","role":"assistant","content":[{"type":"output_text","text":"Original answer"}]}]}"#;
+    let db = TempSqlite::new("budgeted_explicit_compact_overflow");
+    let model = StatefulCapturingBackend::new(vec![(200, first.to_owned())]).start_with_shutdown();
+    let config = load_agentic_config_with_budget_and_store(free_port(), model.port(), 8_388_608, db.url());
+    let proxy = start_proxy(&config);
+    let created = http_send(
+        proxy.addr(),
+        &json_post("/v1/responses", r#"{"model":"gpt-4.1","input":"First turn"}"#),
+    );
+    assert_eq!(parse_status(&created), 200, "store first turn: {created}");
+    drop(proxy);
+    drop(model);
+
+    let callout = StatefulCapturingBackend::new(vec![(200, "{}".to_owned())]).start_with_shutdown();
+    let config = load_agentic_config_with_budget_and_store(free_port(), callout.port(), 8_192, db.url());
+    let proxy = start_proxy(&config);
+    let compacted = http_send(
+        proxy.addr(),
+        &json_post(
+            "/v1/responses/compact",
+            r#"{"model":"gpt-4.1","previous_response_id":"resp_large_for_compact"}"#,
+        ),
+    );
+    assert_eq!(
+        parse_status(&compacted),
+        413,
+        "stored history must exceed the small budget: {compacted}"
+    );
+    assert!(
+        callout.requests().is_empty(),
+        "Store overflow must stop before summarization"
+    );
+}
+
+#[test]
+fn retained_budget_appends_plain_conversation_and_restores_next_turn() {
+    let first = r#"{"id":"resp_conv_first","object":"response","created_at":1760000000,"model":"gpt-4.1","status":"completed","output":[{"type":"message","id":"msg_conv_first","role":"assistant","content":[{"type":"output_text","text":"First answer"}]}]}"#;
+    let second = r#"{"id":"resp_conv_second","object":"response","created_at":1760000001,"model":"gpt-4.1","status":"completed","output":[{"type":"message","id":"msg_conv_second","role":"assistant","content":[{"type":"output_text","text":"Second answer"}]}]}"#;
+    let model =
+        StatefulCapturingBackend::new(vec![(200, first.to_owned()), (200, second.to_owned())]).start_with_shutdown();
+    let db = TempSqlite::new("budgeted_conversation_append");
+    let config = load_agentic_config_with_budget_and_store(free_port(), model.port(), 8_388_608, db.url());
+    let proxy = start_proxy(&config);
+
+    let created = http_send(proxy.addr(), &json_post("/v1/conversations", r#"{}"#));
+    assert_eq!(parse_status(&created), 200, "conversation create: {created}");
+    let created: serde_json::Value = serde_json::from_str(&parse_body(&created)).unwrap();
+    let id = created["id"].as_str().expect("conversation ID");
+    assert!(
+        id.starts_with("conv_"),
+        "local Conversations create must return an ID: {created}"
+    );
+    for input in ["First turn", "Second turn"] {
+        let request = serde_json::json!({"model":"gpt-4.1","input":input,"store":false,"conversation":id});
+        let raw = http_send(proxy.addr(), &json_post("/v1/responses", &request.to_string()));
+        assert_eq!(parse_status(&raw), 200, "conversation turn: {raw}");
+    }
+
+    let requests = model.requests();
+    let inference: Vec<_> = requests.iter().filter(|request| !request.body.is_empty()).collect();
+    assert_eq!(
+        inference.len(),
+        2,
+        "model requests: {:?}",
+        requests.iter().map(|request| &request.body).collect::<Vec<_>>()
+    );
+    let second_sent: serde_json::Value = serde_json::from_str(&inference[1].body).unwrap();
+    assert!(
+        second_sent["input"].as_array().is_some_and(|items| items.len() >= 3),
+        "second inference must replay appended first turn: {second_sent}"
+    );
+    let (status, items) = http_get(proxy.addr(), &format!("/v1/conversations/{id}/items"), None);
+    assert_eq!(status, 200, "list appended items: {items}");
+    let listed: serde_json::Value = serde_json::from_str(&items).unwrap();
+    assert_eq!(listed["data"].as_array().map(Vec::len), Some(4));
+}
+
+#[test]
+fn budgeted_conversation_append_overflow_does_not_store_success() {
+    let response = r#"{"id":"resp_conv_append_overflow","object":"response","created_at":1760000000,"model":"gpt-4.1","status":"completed","output":[{"type":"message","id":"msg_conv_append_overflow","role":"assistant","content":[{"type":"output_text","text":"answer"}]}]}"#;
+    let model = StatefulCapturingBackend::new(vec![(200, response.to_owned())]).start_with_shutdown();
+    let db = TempSqlite::new("budgeted_append_atomicity");
+    let config = load_agentic_config_with_budget_and_store(free_port(), model.port(), 1_048_576, db.url());
+    let proxy = start_proxy(&config);
+    let created = http_send(proxy.addr(), &json_post("/v1/conversations", r#"{}"#));
+    assert_eq!(parse_status(&created), 200, "conversation create: {created}");
+    let created: serde_json::Value = serde_json::from_str(&parse_body(&created)).unwrap();
+    let conversation_id = created["id"].as_str().expect("conversation ID");
+
+    // Admission and the model output fit. The retained input copy needed for
+    // append-back alone exceeds the remaining request budget.
+    let request = serde_json::json!({
+        "model": "gpt-4.1",
+        "input": "x".repeat(2_400),
+        "store": true,
+        "conversation": conversation_id,
+    });
+    let raw = http_send(proxy.addr(), &json_post("/v1/responses", &request.to_string()));
+    assert_ne!(parse_status(&raw), 200, "append overflow cannot report success: {raw}");
+    assert_eq!(
+        model.requests().len(),
+        1,
+        "inference must have completed before append admission"
+    );
+
+    let (status, _) = http_get(proxy.addr(), "/v1/responses/resp_conv_append_overflow", None);
+    assert_eq!(status, 404, "a failed append cannot leave a successful Store record");
+    let (status, items) = http_get(
+        proxy.addr(),
+        &format!("/v1/conversations/{conversation_id}/items"),
+        None,
+    );
+    assert_eq!(status, 200, "conversation items lookup: {items}");
+    let items: serde_json::Value = serde_json::from_str(&items).unwrap();
+    assert_eq!(items["data"].as_array().map(Vec::len), Some(0));
+}
+
+#[test]
+fn budgeted_stream_conversation_append_overflow_emits_error_without_success_or_store() {
+    let response_id = "resp_stream_conv_append_overflow";
+    let events = vec![
+        sse_event(
+            "response.created",
+            serde_json::json!({
+                "response": {"id": response_id, "object": "response", "status": "in_progress", "output": []},
+                "sequence_number": 0,
+            }),
+        ),
+        sse_event(
+            "response.completed",
+            serde_json::json!({
+                "response": {
+                    "id": response_id,
+                    "object": "response",
+                    "status": "completed",
+                    "output": [{"type":"message","id":"msg_stream_conv_append_overflow","role":"assistant","content":[{"type":"output_text","text":"answer"}]}],
+                },
+                "sequence_number": 1,
+            }),
+        ),
+        "data: [DONE]\n\n".to_owned(),
+    ];
+    let (model_port, model_requests, model_thread) =
+        start_streaming_model_with_pacing(vec![events], Some(Duration::from_millis(50)));
+    let db = TempSqlite::new("budgeted_stream_append_atomicity");
+    let config = load_agentic_config_with_budget_and_store(free_port(), model_port, 1_048_576, db.url());
+    let proxy = start_proxy(&config);
+    let created = http_send(proxy.addr(), &json_post("/v1/conversations", r#"{}"#));
+    assert_eq!(parse_status(&created), 200, "conversation create: {created}");
+    let created: serde_json::Value = serde_json::from_str(&parse_body(&created)).unwrap();
+    let conversation_id = created["id"].as_str().expect("conversation ID");
+    let request = serde_json::json!({
+        "model": "gpt-4.1",
+        "input": "x".repeat(2_400),
+        "store": true,
+        "stream": true,
+        "conversation": conversation_id,
+    });
+    let raw = http_send(proxy.addr(), &json_post("/v1/responses", &request.to_string()));
+    let body = parse_body(&raw);
+    assert_eq!(
+        parse_status(&raw),
+        200,
+        "stream headers and prefix should already be committed: {raw}"
+    );
+    assert!(
+        body.contains("event: response.created"),
+        "the client should receive the streamed prefix: {body}"
+    );
+    assert_eq!(
+        body.matches("event: error").count(),
+        1,
+        "append overflow needs one terminal SSE error: {body}"
+    );
+    assert!(
+        !body.contains("event: response.completed"),
+        "success must be withheld: {body}"
+    );
+    assert!(
+        !body.contains("[DONE]"),
+        "error streams have no success sentinel: {body}"
+    );
+    let frames = parse_sse_frames(&body);
+    let error = sole_event(&frames, "error");
+    assert_eq!(error.data["code"], "invalid_request_error");
+    assert_eq!(error.data["sequence_number"], 1);
+    assert_eq!(
+        error.data["message"],
+        "Conversation append exceeds a processing limit set by the platform administrator."
+    );
+    assert_eq!(model_requests.lock().unwrap().len(), 1);
+    model_thread.join().expect("model should finish streaming");
+
+    let (status, _) = http_get(proxy.addr(), &format!("/v1/responses/{response_id}"), None);
+    assert_eq!(status, 404, "the failed stream cannot leave a Store success record");
+    let (status, items) = http_get(
+        proxy.addr(),
+        &format!("/v1/conversations/{conversation_id}/items"),
+        None,
+    );
+    assert_eq!(status, 200, "conversation items lookup: {items}");
+    let items: serde_json::Value = serde_json::from_str(&items).unwrap();
+    assert_eq!(items["data"].as_array().map(Vec::len), Some(0));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retained_budget_store_overflow_skips_persistence() {
+    let response = serde_json::json!({
+        "id": "resp_store_overflow",
+        "object": "response",
+        "created_at": 1_760_000_000,
+        "model": "gpt-4.1",
+        "status": "completed",
+        "output": [{"type":"message","content":[{"type":"output_text","text":"x".repeat(200)}]}]
+    });
+    let model = StatefulCapturingBackend::new(vec![(200, response.to_string())]).start_with_shutdown();
+    let db = TempSqlite::new("budgeted_store_overflow");
+    let config = load_agentic_config_with_budget_and_store(free_port(), model.port(), 8_192, db.url());
+    let proxy = start_proxy(&config);
+
+    let raw = http_send(
+        proxy.addr(),
+        &json_post("/v1/responses", r#"{"model":"gpt-4.1","input":"Hi"}"#),
+    );
+    assert_eq!(
+        parse_status(&raw),
+        502,
+        "over-budget Store output must fail before persistence: {raw}"
+    );
+    assert_eq!(
+        model.requests().len(),
+        1,
+        "overflow must stop after the first inference"
+    );
+
+    let pool = sqlx::SqlitePool::connect(db.url())
+        .await
+        .expect("Store database should open");
+    let persisted: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM openai_responses")
+        .fetch_one(&pool)
+        .await
+        .expect("Store table should be queryable");
+    assert_eq!(persisted, 0, "an over-budget response must not be stored");
+    pool.close().await;
+}
+
+#[test]
+fn retained_budget_rejects_oversized_initial_input_before_inference() {
+    let model = StatefulCapturingBackend::new(vec![(200, "{}".to_owned())]).start_with_shutdown();
+    let config = load_agentic_config_with_budget(free_port(), model.port(), 4_096);
+    let proxy = start_proxy(&config);
+
+    // This stays below the listener's 128-byte raw cap so the Responses
+    // admission guard, rather than core's generic transport 413, rejects it.
+    let request_body = r#"{"model":"gpt-4.1","input":"Hi","store":false,"temperature":0,"seed":1}"#;
+    let raw = http_send(proxy.addr(), &json_post("/v1/responses", request_body));
+
+    assert_eq!(parse_status(&raw), 413);
+    assert!(!parse_body(&raw).is_empty(), "empty 413 response: {raw:?}");
+    let body: serde_json::Value = serde_json::from_str(&parse_body(&raw)).unwrap();
+    assert_eq!(body["error"]["type"], "invalid_request_error");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("limit set by the platform administrator")),
+        "413 must attribute the retained-payload limit to the platform administrator: {body}"
+    );
+    assert!(model.requests().is_empty(), "rejected input must not reach inference");
+}
+
+#[test]
+fn retained_budget_rejects_oversized_buffered_output_without_dispatch() {
+    let response = serde_json::json!({
+        "id": "resp_provider",
+        "object": "response",
+        "status": "completed",
+        "output": [{
+            "type": "message",
+            "content": [{"type": "output_text", "text": "x".repeat(200)}],
+        }],
+    });
+    let model = StatefulCapturingBackend::new(vec![(200, response.to_string())]).start_with_shutdown();
+    let config = load_agentic_config_with_budget(free_port(), model.port(), 8_192);
+    let proxy = start_proxy(&config);
+
+    let raw = http_send(
+        proxy.addr(),
+        &json_post("/v1/responses", r#"{"model":"gpt-4.1","input":"Hi","store":false}"#),
+    );
+
+    assert_eq!(parse_status(&raw), 502);
+    let body: serde_json::Value = serde_json::from_str(&parse_body(&raw)).unwrap();
+    assert_eq!(body["error"]["type"], "server_error");
+    assert_eq!(model.requests().len(), 1, "overflow must stop after one inference");
 }
 
 #[test]
@@ -316,7 +900,7 @@ fn round_trip_captures_tool_and_model_requests() {
     );
     let raw = http_send(proxy.addr(), &request);
 
-    assert_eq!(parse_status(&raw), 200, "round-trip should return 200");
+    assert_eq!(parse_status(&raw), 200, "round-trip should return 200: {raw}");
     let body = parse_body(&raw);
     let response: serde_json::Value = serde_json::from_str(&body).expect("response should be valid JSON");
     assert_eq!(
@@ -345,7 +929,7 @@ fn round_trip_captures_tool_and_model_requests() {
             .all(|(name, _)| !name.eq_ignore_ascii_case("x-tenant-id")),
         "ambient identity must not cross the request-selected MCP URL boundary"
     );
-    // The example's openai_mcp_dispatch binds an inline outbound_chain whose
+    // The example's openai_mcp_connector binds an inline outbound_chain whose
     // `headers` filter stamps X-MCP-Client. tools/call is issued only by dispatch
     // (tool_resolve issues initialize/tools/list), so its presence here proves the
     // dispatch outbound_chain is bound and runs on the callout inside the IRR step.
@@ -425,6 +1009,305 @@ fn round_trip_captures_tool_and_model_requests() {
         model_body["tool_choice"], "auto",
         "openai_agentic_loop must reset tool_choice to auto on re-entry"
     );
+}
+
+// Issue #1398: the MCP approval policy's `read_only` selector must participate in
+// classification end to end — the annotation has to survive discovery
+// (`tools/list` → resolved tool map) and the agentic loop must gate a writable
+// call before dispatch while auto-executing a read-only one. These exercise the
+// real request path (model backend + mock MCP server) rather than a hand-built
+// tool map.
+
+#[test]
+fn read_only_policy_gates_writable_call_before_dispatch() {
+    // A writable tool (annotations.readOnlyHint=false) is named by
+    // `never.tool_names` AND selected by `always.read_only=false` — the exact
+    // overlap from #1398. `always` precedence must win, so the loop surfaces an
+    // mcp_approval_request and runs no tool. Before the fix the ignored
+    // read_only selector left only the never name-match and the tool executed.
+    let call_response = serde_json::json!({
+        "id": "resp_ro_gate_1",
+        "object": "response",
+        "created_at": 1000,
+        "model": "gpt-4.1",
+        "status": "completed",
+        "output": [{
+            "type": "function_call",
+            "id": "fc_ro_gate",
+            "call_id": "call_ro_delete",
+            "name": "writer__delete",
+            "arguments": r#"{"path":"/tmp/x"}"#,
+            "status": "completed"
+        }]
+    });
+    let model = StatefulCapturingBackend::new(vec![(200, serde_json::to_string(&call_response).unwrap())])
+        .start_with_shutdown();
+    let mcp = start_mcp_mock_server_with_config(McpMockConfig {
+        tools: vec![
+            McpToolFixture::new("delete")
+                .with_description("Delete a path")
+                .with_read_only(false),
+        ],
+        ..McpMockConfig::default()
+    });
+
+    let db = TempSqlite::new("issue1398_read_only_gate");
+    let proxy_port = free_port();
+    let config = load_approval_config(proxy_port, model.port(), db.url());
+    let proxy = start_proxy(&config);
+
+    let request = serde_json::json!({
+        "model": "gpt-4.1",
+        "input": "Delete the file.",
+        "tools": [{
+            "type": "mcp",
+            "server_label": "writer",
+            "server_url": format!("http://127.0.0.1:{}/mcp", mcp.port()),
+            "allowed_tools": ["delete"],
+            "require_approval": {"always": {"read_only": false}, "never": {"tool_names": ["delete"]}}
+        }]
+    });
+    let raw = http_send(
+        proxy.addr(),
+        &json_post("/v1/responses", &serde_json::to_string(&request).unwrap()),
+    );
+    assert_eq!(
+        parse_status(&raw),
+        200,
+        "approval-gated request should return 200: {raw}"
+    );
+
+    let response: serde_json::Value = serde_json::from_str(&parse_body(&raw)).expect("response should be JSON");
+    let output = response["output"].as_array().expect("output array");
+    let approvals: Vec<&serde_json::Value> = output
+        .iter()
+        .filter(|item| item["type"] == "mcp_approval_request")
+        .collect();
+    assert_eq!(
+        approvals.len(),
+        1,
+        "the writable tool must surface exactly one mcp_approval_request: {output:#?}"
+    );
+    assert_eq!(
+        approvals[0]["name"], "delete",
+        "the approval request must preserve the original tool name"
+    );
+    assert!(
+        mcp.method_count("tools/list") >= 1,
+        "discovery must call tools/list so the readOnlyHint annotation reaches classification"
+    );
+    assert_eq!(
+        mcp.method_count("tools/call"),
+        0,
+        "the writable call must be gated before dispatch, not executed automatically"
+    );
+}
+
+#[test]
+fn read_only_policy_auto_dispatches_read_only_call() {
+    // Complement to the gate test: a read-only tool (readOnlyHint=true) under
+    // `never.read_only=true` must auto-execute, proving the discovered annotation
+    // drives the exemption through the real loop (not just a hand-built map).
+    let call_response = serde_json::json!({
+        "id": "resp_ro_auto_1",
+        "object": "response",
+        "status": "completed",
+        "output": [{
+            "type": "function_call",
+            "id": "fc_ro_auto",
+            "call_id": "call_ro_list",
+            "name": "reader__list",
+            "arguments": "{}",
+            "status": "completed"
+        }]
+    });
+    let final_response = serde_json::json!({
+        "id": "resp_ro_auto_2",
+        "object": "response",
+        "status": "completed",
+        "output": [{
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "Listing done."}]
+        }]
+    });
+    let model = StatefulCapturingBackend::new(vec![
+        (200, serde_json::to_string(&call_response).unwrap()),
+        (200, serde_json::to_string(&final_response).unwrap()),
+    ])
+    .start_with_shutdown();
+    let mcp = start_mcp_mock_server_with_config(McpMockConfig {
+        tools: vec![McpToolFixture::new("list").with_read_only(true)],
+        ..McpMockConfig::default()
+    });
+
+    let proxy_port = free_port();
+    let config = load_loopback_mcp_config_without_rehydrate(proxy_port, model.port());
+    let proxy = start_proxy(&config);
+
+    let request_body = serde_json::json!({
+        "model": "gpt-4.1",
+        "input": "List files.",
+        "conversation": {"id": "conv_ro_auto"},
+        "tools": [{
+            "type": "mcp",
+            "server_label": "reader",
+            "server_url": format!("http://127.0.0.1:{}/mcp", mcp.port()),
+            "allowed_tools": ["list"],
+            "require_approval": {"never": {"read_only": true}}
+        }]
+    });
+    let request = json_post("/v1/responses", &serde_json::to_string(&request_body).unwrap()).replacen(
+        "Content-Type: application/json",
+        "x-tenant-id: tenant-a\r\nContent-Type: application/json",
+        1,
+    );
+    let raw = http_send(proxy.addr(), &request);
+    assert_eq!(
+        parse_status(&raw),
+        200,
+        "read-only auto-dispatch should return 200: {raw}"
+    );
+
+    let response: serde_json::Value = serde_json::from_str(&parse_body(&raw)).expect("response should be JSON");
+    assert_eq!(
+        response["id"], "resp_ro_auto_2",
+        "the loop must resume to the final model turn after auto-dispatching the read-only call"
+    );
+    assert_eq!(
+        mcp.method_count("tools/call"),
+        1,
+        "the read-only tool must execute automatically under never.read_only=true"
+    );
+    assert_eq!(mcp.last_tool_call_name().as_deref(), Some("list"));
+}
+
+#[test]
+fn invalid_mcp_arguments_are_rejected_without_an_outbound_call() {
+    // The model emits a tool call whose `location` is a number, violating the
+    // tool's advertised string-typed, required-field schema. The dispatcher must
+    // reject it against the `inputSchema` and dial zero outbound tools/call, then
+    // feed the actionable error back so the loop recovers (issue #1125).
+    let first_response = serde_json::json!({
+        "id": "resp_1",
+        "object": "response",
+        "status": "completed",
+        "output": [{
+            "type": "function_call",
+            "id": "fc_1",
+            "call_id": "call_abc",
+            "name": "weather__get_weather",
+            "arguments": r#"{"location":42}"#,
+            "status": "completed"
+        }]
+    });
+    let second_response = serde_json::json!({
+        "id": "resp_2",
+        "object": "response",
+        "status": "completed",
+        "output": [{
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "Sorry, I passed the wrong type. Let me retry."}]
+        }]
+    });
+
+    let model = StatefulCapturingBackend::new(vec![
+        (200, serde_json::to_string(&first_response).unwrap()),
+        (200, serde_json::to_string(&second_response).unwrap()),
+    ])
+    .start_with_shutdown();
+
+    let mcp = start_mcp_mock_server_with_config(McpMockConfig {
+        tools: vec![
+            McpToolFixture::new("get_weather")
+                .with_description("Get the weather for a location")
+                .with_input_schema(serde_json::json!({
+                    "type": "object",
+                    "properties": {"location": {"type": "string"}},
+                    "required": ["location"],
+                    "additionalProperties": false
+                })),
+        ],
+        ..McpMockConfig::default()
+    });
+
+    let proxy_port = free_port();
+    let config = load_loopback_mcp_config_without_rehydrate(proxy_port, model.port());
+    let proxy = start_proxy(&config);
+
+    let mcp_url = format!("http://127.0.0.1:{}/mcp", mcp.port());
+    let request_body = serde_json::json!({
+        "model": "gpt-4.1",
+        "input": "What is the weather in SF?",
+        "tools": [{
+            "type": "mcp",
+            "server_label": "weather",
+            "server_url": mcp_url,
+            "allowed_tools": ["get_weather"],
+            "require_approval": "never"
+        }]
+    });
+    let raw = http_send(
+        proxy.addr(),
+        &json_post("/v1/responses", &serde_json::to_string(&request_body).unwrap()),
+    );
+
+    assert_eq!(parse_status(&raw), 200, "round-trip should return 200: {raw}");
+    let response: serde_json::Value = serde_json::from_str(&parse_body(&raw)).expect("response should be valid JSON");
+    assert_eq!(
+        response["id"], "resp_2",
+        "the loop should recover to the second model response"
+    );
+
+    // Resolution still lists the tool, but the invalid call is never dialed.
+    assert!(
+        mcp.method_count("tools/list") >= 1,
+        "the resolver should still list the request-supplied MCP tools"
+    );
+    assert_eq!(
+        mcp.method_count("tools/call"),
+        0,
+        "schema-invalid arguments must produce zero outbound tools/call"
+    );
+
+    // The model's recovery turn receives the actionable schema error.
+    let model_reqs = model.requests();
+    assert_eq!(model_reqs.len(), 2, "the loop re-enters inference after the rejection");
+    let second_body: serde_json::Value =
+        serde_json::from_str(&model_reqs[1].body).expect("second model request body should be valid JSON");
+    let function_output = second_body["input"]
+        .as_array()
+        .and_then(|input| input.iter().find(|item| item["type"] == "function_call_output"))
+        .expect("second model request should carry a function_call_output");
+    let function_output_text = function_output["output"].as_str().unwrap_or_default();
+    assert!(
+        function_output_text.contains("tool call arguments do not match the tool input schema"),
+        "the model must see the actionable schema error: {function_output:#?}"
+    );
+    // The rejected value is masked out of everything the model and client see.
+    assert!(
+        !function_output_text.contains("42"),
+        "the offending value must not be echoed to the model: {function_output_text}"
+    );
+
+    // The client-visible mcp_call item reports the rejection with no output and
+    // does not echo the rejected arguments.
+    let output = response["output"]
+        .as_array()
+        .expect("response output should be an array");
+    let mcp_call = output
+        .iter()
+        .find(|item| item["type"] == "mcp_call")
+        .expect("the rejected call should surface an mcp_call item");
+    assert!(
+        mcp_call["error"]["content"]
+            .as_str()
+            .is_some_and(|error| error.contains("tool call arguments do not match the tool input schema")),
+        "the mcp_call item should carry the schema error: {mcp_call:#?}"
+    );
+    assert_eq!(mcp_call["output"], "", "a rejected call produces no tool output");
+    assert_eq!(mcp_call["arguments"], "", "a rejected call does not echo its arguments");
 }
 
 #[test]
@@ -520,6 +1403,155 @@ fn agentic_guardrail_blocks_mcp_result_before_second_inference() {
 }
 
 #[test]
+fn agentic_guardrail_rejects_modified_structured_output_after_local_tool_result() {
+    assert_agentic_redaction_after_local_tool_result(false);
+    assert_agentic_redaction_after_local_tool_result(true);
+}
+
+/// Keep pipeline construction separate from the request and response fixtures.
+#[inline(never)]
+fn combined_agentic_guardrail_config(model_port: u16, nemo_port: u16) -> Box<praxis_core::config::Config> {
+    let path = example_config_path("openai/responses/agentic-loop-guardrails.yaml");
+    let yaml = std::fs::read_to_string(path).expect("read guarded agentic-loop example");
+    let original_phase = "                  response: false\n                  tool_results: true";
+    assert_eq!(
+        yaml.matches(original_phase).count(),
+        1,
+        "the example must expose the tool-result phase"
+    );
+    let yaml = yaml.replacen(
+        original_phase,
+        "                  response: true\n                  tool_results: true",
+        1,
+    );
+    let owner = "              # Sole continuation and terminal-response owner.";
+    assert_eq!(yaml.matches(owner).count(), 1, "the example must expose the loop owner");
+    let yaml = yaml.replacen(
+        owner,
+        &format!("              - filter: test_final_message_only\n\n{owner}"),
+        1,
+    );
+    let yaml = patch_yaml(
+        &yaml,
+        free_port(),
+        &HashMap::from([("127.0.0.1:3001", model_port), ("127.0.0.1:3002", nemo_port)]),
+    );
+    Box::new(
+        praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml))
+            .expect("parse combined guardrail phases"),
+    )
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "exercises the local tool-result and structured response phases in one agentic loop"
+)]
+fn assert_agentic_redaction_after_local_tool_result(structured: bool) {
+    let first_response = serde_json::json!({
+        "id":"resp_structured_tool_1", "object":"response", "status":"completed",
+        "output":[{"type":"function_call", "id":"fc_structured_tool_1", "call_id":"call_structured_tool_1",
+            "name":"weather__get_weather", "arguments":r#"{"location":"SF"}"#, "status":"completed"}]
+    });
+    let final_response = serde_json::json!({
+        "id":"resp_structured_tool_2", "object":"response", "status":"completed",
+        "output":[{"type":"message", "role":"assistant", "content":[{"type":"output_text", "text":"secret"}]}]
+    });
+    let model = StatefulCapturingBackend::new(vec![
+        (200, first_response.to_string()),
+        (200, final_response.to_string()),
+    ])
+    .start_with_shutdown();
+    let nemo = start_body_aware_backend(|body| {
+        let payload: serde_json::Value = serde_json::from_str(body).expect("NeMo call must contain JSON");
+        let is_modified_output = payload["guardrails"]["rail_types"] == serde_json::json!(["output"])
+            && payload["messages"][0]["content"] == "secret";
+        let verdict = if is_modified_output {
+            serde_json::json!({"status":"modified", "content":"masked"})
+        } else {
+            serde_json::json!({"status":"passed", "content":"safe"})
+        };
+        (200, verdict.to_string())
+    });
+    let mcp = start_mcp_mock_server_with_config(McpMockConfig {
+        tools: vec![McpToolFixture::new("get_weather")],
+        ..McpMockConfig::default()
+    });
+
+    let config = combined_agentic_guardrail_config(model.port(), nemo.port());
+    let mut registry = praxis_ai::build_full_registry(&test_subrequest_client());
+    registry
+        .register(
+            "test_final_message_only",
+            praxis_filter::FilterFactory::Http(Arc::new(|_| Ok(Box::new(FinalMessageOnly)))),
+        )
+        .expect("register test response fixture");
+    let proxy = start_proxy_with_registry(&config, &registry);
+    let mut request = serde_json::json!({
+        "model":"gpt-4.1", "input":"What is the weather in SF?",
+        "text":{"format":{"type":"json_schema", "name":"answer", "schema":{"type":"object"}}},
+        "tools":[{"type":"mcp", "server_label":"weather", "server_url":format!("http://127.0.0.1:{}/mcp", mcp.port()),
+            "allowed_tools":["get_weather"], "require_approval":"never"}]
+    });
+    if !structured {
+        assert!(
+            request.as_object_mut().unwrap().remove("text").is_some(),
+            "the comparison case must request an ordinary text response"
+        );
+    }
+    let raw = http_send(proxy.addr(), &json_post("/v1/responses", &request.to_string()));
+    assert_eq!(
+        model.requests().len(),
+        2,
+        "a passed local tool result must permit the second inference"
+    );
+    assert_eq!(
+        mcp.method_count("tools/call"),
+        1,
+        "the local tool must execute before the final response"
+    );
+    let checks: Vec<serde_json::Value> = nemo
+        .requests()
+        .iter()
+        .map(|request| serde_json::from_str(&request.body).expect("captured NeMo check must be JSON"))
+        .collect();
+    assert!(
+        checks.iter().any(
+            |check| check["guardrails"]["rail_types"] == serde_json::json!(["input"])
+                && check["messages"][0]["content"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("mock result for get_weather"))
+        ),
+        "the early-return path must actually screen the local tool result: {checks:#?}"
+    );
+    assert!(
+        checks.iter().any(
+            |check| check["guardrails"]["rail_types"] == serde_json::json!(["output"])
+                && check["messages"][0]["content"] == "secret"
+        ),
+        "the final output must reach NeMo before deciding the rewrite: {checks:#?}; client response: {raw}"
+    );
+    let body = parse_body(&raw);
+    if structured {
+        assert!(
+            body.contains("evaluation_failed"),
+            "the changed structured output must fail closed: {raw}"
+        );
+        assert!(
+            !body.contains("secret") && !body.contains("masked"),
+            "neither original nor partial rewrite may reach the client: {raw}"
+        );
+    } else {
+        let json: serde_json::Value = serde_json::from_str(&body).expect("the unstructured response must be JSON");
+        assert_eq!(
+            json.pointer("/output/0/content/0/text")
+                .and_then(serde_json::Value::as_str),
+            Some("masked"),
+            "the same local tool-result flow must allow a safe unstructured rewrite: {raw}"
+        );
+    }
+}
+
+#[test]
 fn layered_agentic_guardrails_each_check_the_local_mcp_result() {
     let first_response = serde_json::json!({
         "id": "resp_layered_guardrails_1",
@@ -593,7 +1625,8 @@ fn layered_agentic_guardrails_each_check_the_local_mcp_result() {
             ("127.0.0.1:3003", second_nemo.port()),
         ]),
     );
-    let config = praxis_core::config::Config::from_yaml(&config).expect("two-policy config should parse");
+    let config = praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&config))
+        .expect("two-policy config should parse");
     let proxy = start_proxy(&config);
     let request = serde_json::json!({
         "model": "gpt-4.1",
@@ -1125,7 +2158,7 @@ fn mcp_calls_execute_regardless_of_max_tool_calls() {
     assert_eq!(mcp_calls.len(), 2, "both MCP calls appear in the output: {output:#?}");
     assert!(
         mcp_calls.iter().all(|item| {
-            item["error"]
+            item["error"]["content"]
                 .as_str()
                 .is_none_or(|error| !error.contains("max_tool_calls"))
         }),
@@ -2431,11 +3464,16 @@ fn streaming_mcp_failure_synthesizes_failed_progress_in_one_logical_response() {
         Some(mcp_id.as_str()),
         "terminal[2] id: {body}"
     );
+    assert_eq!(
+        output[2]["error"]["type"].as_str(),
+        Some("mcp_tool_execution_error"),
+        "terminal[2] must carry the structured MCP error type: {body}"
+    );
     assert!(
-        output[2]["error"]
+        output[2]["error"]["content"]
             .as_str()
             .is_some_and(|error| error.contains("mock failure for get_weather")),
-        "terminal[2] must carry the MCP error: {body}"
+        "terminal[2] must carry the MCP error content: {body}"
     );
     assert_eq!(output[3]["type"], "message", "terminal[3] type: {body}");
     assert_eq!(
@@ -2542,6 +3580,198 @@ const EXPECTED_OUTPUT_TYPES: [&str; 6] = [
 const FINAL_TEXT: &str = "SF is 72F and it is 3pm PST.";
 
 #[test]
+fn retained_budget_reuses_released_round_body_headroom() {
+    // Each tool round returns a large round-local provider body: a top-level
+    // `filler` field the loop parses and drops, so only the small `function_call`
+    // survives into `accumulated_output`. The round body is charged before the
+    // parse (~16 KiB -> ~1 MiB under the output multiplier), then released once the
+    // round is retained. Four such rounds complete under a budget that accumulating
+    // every round's body charge would exceed by the second round, demonstrating
+    // that released round-local headroom is reused while retained output does not
+    // reset.
+    let filler = "x".repeat(16 * 1024);
+    let tool_round = |id: &str, tool: &str, arguments: &str| {
+        serde_json::json!({
+            "id": format!("resp_{id}"),
+            "object": "response",
+            "status": "completed",
+            "output": [{
+                "type": "function_call",
+                "id": format!("fc_{id}"),
+                "call_id": id,
+                "name": format!("weather__{tool}"),
+                "arguments": arguments,
+                "status": "completed"
+            }],
+            // Round-local only: parsed and dropped, never retained in output.
+            "filler": filler,
+        })
+        .to_string()
+    };
+    let final_response = serde_json::json!({
+        "id": "resp_final",
+        "object": "response",
+        "status": "completed",
+        "output": [{
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "done"}]
+        }],
+        "filler": filler,
+    })
+    .to_string();
+
+    let model = StatefulCapturingBackend::new(vec![
+        (200, tool_round("call_1", "get_weather", r#"{"location":"SF"}"#)),
+        (200, tool_round("call_2", "get_time", r#"{"timezone":"PST"}"#)),
+        (200, tool_round("call_3", "get_weather", r#"{"location":"NY"}"#)),
+        (200, final_response),
+    ])
+    .start_with_shutdown();
+
+    let mcp = start_mcp_mock_server_with_config(McpMockConfig {
+        tools: vec![
+            McpToolFixture::new("get_weather")
+                .with_description("Get the weather for a location")
+                .with_input_schema(object_schema("location")),
+            McpToolFixture::new("get_time")
+                .with_description("Get the current time for a timezone")
+                .with_input_schema(object_schema("timezone")),
+        ],
+        ..McpMockConfig::default()
+    });
+
+    // One round's ~16 KiB body fits under this limit with the transport reserve,
+    // but four accumulated body charges (~4 MiB) would not. `store: false` keeps
+    // the comparison to the loop's own output accounting.
+    let budget = 3_145_728; // 3 MiB
+    let proxy_port = free_port();
+    let config = load_loopback_mcp_config_with_budget(proxy_port, model.port(), budget);
+    let proxy = start_proxy(&config);
+
+    let mcp_url = format!("http://127.0.0.1:{}/mcp", mcp.port());
+    let request_body = serde_json::json!({
+        "model": "gpt-4.1",
+        "input": "What is the weather and time?",
+        "store": false,
+        "tools": [{
+            "type": "mcp",
+            "server_label": "weather",
+            "server_url": mcp_url,
+            "allowed_tools": ["get_weather", "get_time"],
+            "require_approval": "never"
+        }]
+    });
+    let raw = http_send(
+        proxy.addr(),
+        &json_post("/v1/responses", &serde_json::to_string(&request_body).unwrap()),
+    );
+
+    assert_eq!(
+        parse_status(&raw),
+        200,
+        "released round-local headroom must let every modest round run: {raw}"
+    );
+    assert_eq!(
+        model.requests().len(),
+        4,
+        "all four inference rounds ran without a mid-loop retained-payload rejection"
+    );
+}
+
+#[test]
+fn retained_budget_admits_structured_mcp_result() {
+    // A ~5 KiB `structuredContent` result with ~550 JSON nodes, shaped like a
+    // Kubernetes object. Under a 10 MiB limit the per-call parse allowance is
+    // ~1.5 MB: enough for the MCP result charge (~0.4 MB) but not for the
+    // provider-output charge (~4.9 MB) applied to MCP replies previously.
+    let containers: Vec<serde_json::Value> = (0..60)
+        .map(|i| {
+            serde_json::json!({
+                "name": format!("container-{i}"),
+                "image": "quay.io/example/app:v1",
+                "ready": true,
+                "restarts": 0
+            })
+        })
+        .collect();
+    let tool_round = serde_json::json!({
+        "id": "resp_1",
+        "object": "response",
+        "status": "completed",
+        "output": [{
+            "type": "function_call",
+            "id": "fc_1",
+            "call_id": "call_1",
+            "name": "k8s__resources_get",
+            "arguments": r#"{"name":"shop"}"#,
+            "status": "completed"
+        }]
+    })
+    .to_string();
+    let final_response = serde_json::json!({
+        "id": "resp_2",
+        "object": "response",
+        "status": "completed",
+        "output": [{
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "done"}]
+        }]
+    })
+    .to_string();
+    let model = StatefulCapturingBackend::new(vec![(200, tool_round), (200, final_response)]).start_with_shutdown();
+
+    let mcp = start_mcp_mock_server_with_config(McpMockConfig {
+        tools: vec![McpToolFixture::new("resources_get").with_input_schema(object_schema("name"))],
+        sse_tool_results: true,
+        structured_content: Some(serde_json::json!({"kind": "Deployment", "containers": containers})),
+        ..McpMockConfig::default()
+    });
+
+    let proxy_port = free_port();
+    let config = load_loopback_mcp_config_with_budget(proxy_port, model.port(), 10_485_760);
+    let proxy = start_proxy(&config);
+
+    let mcp_url = format!("http://127.0.0.1:{}/mcp", mcp.port());
+    let request_body = serde_json::json!({
+        "model": "gpt-4.1",
+        "input": "Inspect the shop deployment",
+        "store": false,
+        "tools": [{
+            "type": "mcp",
+            "server_label": "k8s",
+            "server_url": mcp_url,
+            "allowed_tools": ["resources_get"],
+            "require_approval": "never"
+        }]
+    });
+    let raw = http_send(
+        proxy.addr(),
+        &json_post("/v1/responses", &serde_json::to_string(&request_body).unwrap()),
+    );
+
+    assert_eq!(
+        parse_status(&raw),
+        200,
+        "structured MCP result must fit the budget: {raw}"
+    );
+    let response: serde_json::Value = serde_json::from_str(&parse_body(&raw)).expect("response should be valid JSON");
+    let mcp_call = response["output"]
+        .as_array()
+        .and_then(|output| output.iter().find(|item| item["type"] == "mcp_call"))
+        .expect("response must include the mcp_call");
+    assert!(
+        mcp_call["error"].is_null()
+            && mcp_call["output"]
+                .as_str()
+                .is_some_and(|out| out.contains("mock result for resources_get")),
+        "structured MCP result must succeed: {mcp_call:#?}"
+    );
+    assert_eq!(model.requests().len(), 2, "both inference rounds ran");
+}
+
+#[test]
 fn two_tool_rounds_accumulate_output_and_usage() {
     // Round 1: the model asks to call the weather tool.
     let first_response = serde_json::json!({
@@ -2641,16 +3871,12 @@ fn two_tool_rounds_accumulate_output_and_usage() {
         "model backend should receive exactly three requests"
     );
 
-    // Session reuse (#1019): both dispatch rounds target the same MCP server, so
-    // they share one initialized session. The server therefore sees a single
-    // dispatch handshake covering both tools/call rounds; the only other
-    // initialize/tools/list pair comes from tool discovery
-    // (openai_mcp_tool_resolve), which runs once. Without session reuse each round
-    // would re-handshake, yielding initialize == 3.
+    // Discovery closes its session; the second round's budgeted tools/call
+    // reuses the first round's pooled session under its own limits.
     assert_eq!(
         mcp.method_count("initialize"),
         2,
-        "one discovery handshake + one reused dispatch handshake across both rounds"
+        "one discovery handshake and one dispatch handshake shared by both rounds"
     );
     assert_eq!(
         mcp.method_count("tools/list"),
@@ -4041,6 +5267,310 @@ fn all_three_dispatchers_execute_in_one_irr_continuation() {
     );
 }
 
+// -----------------------------------------------------------------------------
+// Round-Trip: File-Search Context Across Stored Continuations (#2036)
+// -----------------------------------------------------------------------------
+//
+// A gateway-executed file search feeds the next inference round a private
+// `function_call`/`function_call_output` bridge. The answer need not repeat the
+// retrieved passage, so a `previous_response_id` continuation and a later
+// reactive compaction must replay that bridge from the store.
+// https://github.com/praxis-proxy/ai/issues/2036
+
+/// Unique passage marker the follow-up answers deliberately never repeat.
+const FILE_SEARCH_MARKER: &str = "FILE-SEARCH-PASSAGE-MARKER-2036";
+
+/// Model round that reasons, then asks the gateway for a hosted file search.
+fn file_search_reasoning_round(response_id: &str) -> serde_json::Value {
+    serde_json::json!({
+        "id": response_id,
+        "object": "response",
+        "created_at": 1_760_000_000,
+        "model": "gpt-4.1",
+        "status": "completed",
+        "output": [
+            {"type": "reasoning", "id": "rs_fs_2036", "summary": [{"type": "summary_text", "text": "Search the policy."}]},
+            {"type": "file_search_call", "id": "fs_2036", "status": "searching", "queries": ["policy details"]}
+        ]
+    })
+}
+
+/// Assistant answer that intentionally omits [`FILE_SEARCH_MARKER`].
+fn file_search_answer(response_id: &str, text: &str) -> serde_json::Value {
+    serde_json::json!({
+        "id": response_id,
+        "object": "response",
+        "created_at": 1_760_000_001,
+        "model": "gpt-4.1",
+        "status": "completed",
+        "output": [{
+            "type": "message",
+            "id": format!("msg_{response_id}"),
+            "role": "assistant",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": text}]
+        }]
+    })
+}
+
+/// Return the `[reasoning, function_call, function_call_output]` file-search
+/// prefix a model request received, asserting order and correlation.
+fn file_search_prefix(input: &[serde_json::Value]) -> Vec<serde_json::Value> {
+    let start = input
+        .iter()
+        .position(|item| item["type"] == "reasoning" && item["id"] == "rs_fs_2036")
+        .unwrap_or_else(|| panic!("request must carry the search round's reasoning: {input:#?}"));
+    let prefix = input
+        .get(start..start + 3)
+        .expect("reasoning, call, and result")
+        .to_vec();
+    assert_eq!(
+        prefix.iter().map(output_item_type).collect::<Vec<_>>(),
+        ["reasoning", "function_call", "function_call_output"],
+        "file-search context must keep reasoning/call/result order: {input:#?}"
+    );
+    assert_eq!(
+        prefix[1]["call_id"], prefix[2]["call_id"],
+        "correlation id must survive"
+    );
+    assert!(
+        prefix[2]["output"]
+            .as_str()
+            .is_some_and(|output| output.contains(FILE_SEARCH_MARKER)),
+        "the private result must carry the retrieved passage: {prefix:#?}"
+    );
+    assert!(
+        input.iter().all(|item| item["type"] != "file_search_call"),
+        "a hosted file_search_call is never valid inference input: {input:#?}"
+    );
+    prefix
+}
+
+/// Answer text that cites the earlier passage without a fresh search.
+const CITING_FOLLOW_UP: &str = "Still documented <|file-42|>.";
+
+/// Private stored-response key the gateway uses for restored citations.
+const STORED_CITATION_KEY: &str = "_praxis_file_search_citation_files";
+
+/// Assert a continuation answer resolved its restored citation marker into a
+/// public `file_citation` annotation with cleaned text.
+fn assert_restored_citation(response: &serde_json::Value) {
+    let message = response["output"]
+        .as_array()
+        .and_then(|output| output.iter().find(|item| item["type"] == "message"))
+        .unwrap_or_else(|| panic!("continuation must return an assistant message: {response}"));
+    let part = &message["content"][0];
+    let text = part["text"].as_str().expect("output text");
+    assert!(
+        !text.contains("<|file-") && text.starts_with("Still documented"),
+        "the restored citation marker must be removed from the answer: {text:?}"
+    );
+    let annotations = part["annotations"].as_array().expect("annotations array");
+    assert!(
+        annotations
+            .iter()
+            .any(|annotation| annotation["type"] == "file_citation"
+                && annotation["file_id"] == "file-42"
+                && annotation["filename"] == "handbook.txt"),
+        "a continuation citing an earlier passage must carry its file_citation: {annotations:#?}"
+    );
+    assert!(
+        response.get(STORED_CITATION_KEY).is_none(),
+        "the private citation map must never reach the client: {response}"
+    );
+}
+
+#[test]
+fn file_search_context_survives_stored_continuation_and_compaction() {
+    // Pad the passage past the minimum compaction threshold so the follow-up
+    // turn's reactive compaction is driven by the retrieved context itself.
+    let passage = format!("{FILE_SEARCH_MARKER} {}", "Retained policy clause. ".repeat(600));
+    let summary = r#"{"id":"chatcmpl-fs","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"Summary."},"finish_reason":"stop"}],"usage":{"prompt_tokens":50,"completion_tokens":5,"total_tokens":55}}"#;
+    let model = StatefulCapturingBackend::new(vec![
+        (200, file_search_reasoning_round("resp_fs_round_1").to_string()),
+        (
+            200,
+            file_search_answer("resp_fs_turn_1", "The policy is documented.").to_string(),
+        ),
+        (200, file_search_answer("resp_fs_turn_2", CITING_FOLLOW_UP).to_string()),
+        (200, summary.to_owned()),
+        (
+            200,
+            file_search_answer("resp_fs_turn_3", "Compacted answer.").to_string(),
+        ),
+    ])
+    .start_with_shutdown();
+    let vector_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let vector_port = vector_listener.local_addr().unwrap().port();
+    let vector_calls = spawn_vector_store_mock_with_text(vector_listener, &passage);
+    let db = TempSqlite::new("file_search_continuation");
+    let config = load_file_search_store_config(free_port(), model.port(), vector_port, db.url());
+    let proxy = start_proxy(&config);
+
+    let first = serde_json::json!({
+        "model": "gpt-4.1",
+        "input": "What does the policy say?",
+        "tools": [{"type": "file_search", "vector_store_ids": ["vs_policy"]}]
+    });
+    let first_raw = http_send(proxy.addr(), &json_post("/v1/responses", &first.to_string()));
+    assert_eq!(parse_status(&first_raw), 200, "searched turn: {first_raw}");
+    let first_body: serde_json::Value = serde_json::from_str(&parse_body(&first_raw)).unwrap();
+    assert_eq!(vector_calls.load(Ordering::SeqCst), 1, "one vector-store callout");
+    assert!(
+        first_body["output"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["type"] == "file_search_call")
+            .all(|item| item.get("results").is_none_or(serde_json::Value::is_null)),
+        "public results stay opt-in: {first_body}"
+    );
+    assert!(
+        !first_body.to_string().contains(FILE_SEARCH_MARKER),
+        "marker is private"
+    );
+
+    let continuation = serde_json::json!({
+        "model": "gpt-4.1",
+        "input": "And what else?",
+        "previous_response_id": first_body["id"],
+        "tools": [{"type": "file_search", "vector_store_ids": ["vs_policy"]}]
+    });
+    let continuation_raw = http_send(proxy.addr(), &json_post("/v1/responses", &continuation.to_string()));
+    assert_eq!(parse_status(&continuation_raw), 200, "continuation: {continuation_raw}");
+    let continuation_body: serde_json::Value = serde_json::from_str(&parse_body(&continuation_raw)).unwrap();
+    assert_restored_citation(&continuation_body);
+    for id in [&first_body["id"], &continuation_body["id"]] {
+        let (status, stored) = http_get(proxy.addr(), &format!("/v1/responses/{}", id.as_str().unwrap()), None);
+        assert_eq!(status, 200, "stored response must be retrievable: {stored}");
+        assert!(
+            !stored.contains(STORED_CITATION_KEY),
+            "retrieval must strip the private citation map: {stored}"
+        );
+    }
+
+    // Branch compaction from the searched turn: compaction fails closed on the
+    // continuation's non-empty citation annotations, which its text-only
+    // summary cannot represent; the search turn's stored bridge is the source
+    // under test here.
+    let compacting = serde_json::json!({
+        "model": "gpt-4.1",
+        "input": "Summarize everything.",
+        "previous_response_id": first_body["id"],
+        "context_management": [{"type": "compaction", "compact_threshold": 1000}]
+    });
+    let compacting_raw = http_send(proxy.addr(), &json_post("/v1/responses", &compacting.to_string()));
+    assert_eq!(parse_status(&compacting_raw), 200, "compacting turn: {compacting_raw}");
+
+    let requests = model.requests();
+    assert_eq!(
+        requests.len(),
+        5,
+        "two search rounds, one continuation, one summarizer, one compacted inference"
+    );
+    let live_input = request_input(&requests[1].body);
+    let continuation_input = request_input(&requests[2].body);
+    assert_eq!(
+        file_search_prefix(&continuation_input),
+        file_search_prefix(&live_input),
+        "continuation must replay the exact file-search prefix the live round received"
+    );
+    assert_eq!(
+        vector_calls.load(Ordering::SeqCst),
+        1,
+        "continuation must not search again"
+    );
+    assert!(
+        requests[3].uri.ends_with("/chat/completions") && requests[3].body.contains(FILE_SEARCH_MARKER),
+        "the compaction summarizer must see the retrieved passage: {}",
+        requests[3].uri
+    );
+}
+
+#[test]
+fn streaming_file_search_context_survives_stored_continuation() {
+    let round = file_search_reasoning_round("resp_fs_stream_1");
+    let answer = file_search_answer("resp_fs_stream_2", "The policy is documented.");
+    let follow_up = file_search_answer("resp_fs_stream_3", CITING_FOLLOW_UP);
+    let as_stream = |response: &serde_json::Value| {
+        let id = response["id"].as_str().unwrap();
+        let mut events = vec![sse_event(
+            "response.created",
+            serde_json::json!({
+                "response": {"id": id, "object": "response", "status": "in_progress", "output": []},
+                "sequence_number": 0
+            }),
+        )];
+        let output = response["output"].as_array().unwrap();
+        for (index, item) in output.iter().enumerate() {
+            events.push(sse_event(
+                "response.output_item.added",
+                serde_json::json!({"response_id": id, "output_index": index, "item": item, "sequence_number": events.len()}),
+            ));
+            events.push(sse_event(
+                "response.output_item.done",
+                serde_json::json!({"response_id": id, "output_index": index, "item": item, "sequence_number": events.len()}),
+            ));
+        }
+        let mut completed = response.clone();
+        completed["usage"] = usage_json((8, 2, 10));
+        events.push(sse_event(
+            "response.completed",
+            serde_json::json!({"response": completed, "sequence_number": events.len()}),
+        ));
+        events
+    };
+    let (model_port, model_requests, model_thread) =
+        start_streaming_model(vec![as_stream(&round), as_stream(&answer), as_stream(&follow_up)]);
+    let vector_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let vector_port = vector_listener.local_addr().unwrap().port();
+    let vector_calls = spawn_vector_store_mock_with_text(vector_listener, FILE_SEARCH_MARKER);
+    let db = TempSqlite::new("file_search_stream_continuation");
+    let config = load_file_search_store_config(free_port(), model_port, vector_port, db.url());
+    let proxy = start_proxy(&config);
+
+    let first = serde_json::json!({
+        "model": "gpt-4.1",
+        "input": "What does the policy say?",
+        "stream": true,
+        "tools": [{"type": "file_search", "vector_store_ids": ["vs_policy"]}]
+    });
+    let first_raw = http_send(proxy.addr(), &json_post("/v1/responses", &first.to_string()));
+    assert_eq!(parse_status(&first_raw), 200, "streamed search turn: {first_raw}");
+    let first_id = completed_response_id(&parse_body(&first_raw));
+    assert_eq!(vector_calls.load(Ordering::SeqCst), 1, "one vector-store callout");
+
+    let continuation = serde_json::json!({
+        "model": "gpt-4.1",
+        "input": "And what else?",
+        "stream": true,
+        "previous_response_id": first_id,
+        "tools": [{"type": "file_search", "vector_store_ids": ["vs_policy"]}]
+    });
+    let continuation_raw = http_send(proxy.addr(), &json_post("/v1/responses", &continuation.to_string()));
+    assert_eq!(
+        parse_status(&continuation_raw),
+        200,
+        "streamed continuation: {continuation_raw}"
+    );
+    assert_restored_citation(&extract_completed_response(&parse_body(&continuation_raw)));
+    drop(proxy);
+    model_thread.join().expect("streaming model should finish");
+
+    let requests = model_requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 3, "two search rounds and one continuation");
+    assert_eq!(
+        file_search_prefix(&request_input(&requests[2])),
+        file_search_prefix(&request_input(&requests[1])),
+        "streamed continuation must replay the exact live file-search prefix"
+    );
+    assert_eq!(
+        vector_calls.load(Ordering::SeqCst),
+        1,
+        "continuation must not search again"
+    );
+}
+
 #[test]
 fn web_search_batch_respects_response_wide_max_tool_calls() {
     let first_response = serde_json::json!({
@@ -4162,7 +5692,7 @@ fn web_over_budget_fails_while_mcp_sibling_executes() {
     assert!(
         output.iter().any(|item| {
             item["type"] == "mcp_call"
-                && item["error"]
+                && item["error"]["content"]
                     .as_str()
                     .is_none_or(|error| !error.contains("max_tool_calls"))
         }),
@@ -4273,26 +5803,26 @@ fn web_search_provider_failure_continues_loop_with_failed_result() {
     );
 }
 
-#[test]
-fn streaming_web_search_round_trip_resumes_one_logical_response() {
+/// Script a search round that omits `output_item.done` so Praxis synthesizes the lifecycle.
+fn web_search_stream_round(response_id: &str, item_id: &str, query: &str) -> Vec<String> {
     let search_call = serde_json::json!({
         "type": "web_search_call",
-        "id": "ws_stream_1",
+        "id": item_id,
         "status": "completed",
-        "action": {"type": "search", "query": "Rust 2025 edition"}
+        "action": {"type": "search", "query": query}
     });
-    let first_response = vec![
+    vec![
         sse_event(
             "response.created",
             serde_json::json!({
-                "response": {"id": "resp_ws_stream_1", "object": "response", "status": "in_progress", "output": []},
+                "response": {"id": response_id, "object": "response", "status": "in_progress", "output": []},
                 "sequence_number": 0
             }),
         ),
         sse_event(
             "response.output_item.added",
             serde_json::json!({
-                "response_id": "resp_ws_stream_1",
+                "response_id": response_id,
                 "output_index": 0,
                 "item": search_call,
                 "sequence_number": 1
@@ -4302,7 +5832,7 @@ fn streaming_web_search_round_trip_resumes_one_logical_response() {
             "response.completed",
             serde_json::json!({
                 "response": {
-                    "id": "resp_ws_stream_1",
+                    "id": response_id,
                     "object": "response",
                     "status": "completed",
                     "output": [search_call],
@@ -4311,7 +5841,12 @@ fn streaming_web_search_round_trip_resumes_one_logical_response() {
                 "sequence_number": 2
             }),
         ),
-    ];
+    ]
+}
+
+#[test]
+fn streaming_web_search_round_trip_resumes_one_logical_response() {
+    let first_response = web_search_stream_round("resp_ws_stream_1", "ws_stream_1", "Rust 2025 edition");
     let final_message = serde_json::json!({
         "type": "message",
         "id": "msg_ws_stream_2",
@@ -4557,6 +6092,72 @@ fn streaming_web_search_round_trip_resumes_one_logical_response() {
         Some(bridge_call_id),
         "bridge function_call_output must reuse the bridge function_call call_id: {input:?}"
     );
+}
+
+#[test]
+fn streaming_web_search_emits_one_progress_lifecycle_per_round() {
+    let (model_port, _, model_thread) = start_streaming_model(vec![
+        web_search_stream_round("resp_first", "ws_first", "Rust release"),
+        web_search_stream_round("resp_second", "ws_second", "Rust release notes"),
+        vec![sse_event(
+            "response.completed",
+            serde_json::json!({
+                "response": {
+                    "id": "resp_final",
+                    "object": "response",
+                    "status": "completed",
+                    "output": []
+                },
+                "sequence_number": 0
+            }),
+        )],
+    ]);
+    let search_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let search_port = search_listener.local_addr().unwrap().port();
+    let search_calls = spawn_search_mock(search_listener);
+    let proxy_port = free_port();
+    let config = load_web_search_config(proxy_port, model_port, search_port);
+    let proxy = start_proxy(&config);
+    let request = serde_json::json!({
+        "model": "gpt-4.1",
+        "input": "Find the Rust release and release notes",
+        "stream": true,
+        "store": false,
+        "tools": [{"type": "web_search"}]
+    });
+    let raw = http_send(proxy.addr(), &json_post("/v1/responses", &request.to_string()));
+    assert_eq!(parse_status(&raw), 200, "{raw}");
+
+    let body = parse_body(&raw);
+    let frames = assert_logical_stream_conformance(&body, "resp_first");
+    let progress: Vec<_> = frames
+        .iter()
+        .filter(|frame| frame.event_type.starts_with("response.web_search_call."))
+        .map(|frame| {
+            (
+                frame.event_type.as_str(),
+                frame.data["item_id"].as_str(),
+                frame.data["output_index"].as_u64(),
+            )
+        })
+        .collect();
+    let lifecycle = [
+        "response.web_search_call.in_progress",
+        "response.web_search_call.searching",
+        "response.web_search_call.completed",
+    ];
+    let expected: Vec<_> = [(0, "ws_first"), (1, "ws_second")]
+        .into_iter()
+        .flat_map(|(index, id)| lifecycle.map(|event| (event, Some(id), Some(index))))
+        .collect();
+    assert_eq!(progress, expected, "{body}");
+
+    let output = terminal_output(&frames);
+    assert_eq!(output.len(), 2, "{body}");
+    assert_eq!(output[0]["id"], "ws_first", "{body}");
+    assert_eq!(output[1]["id"], "ws_second", "{body}");
+    assert_eq!(search_calls.load(Ordering::SeqCst), 2);
+    model_thread.join().expect("streaming model thread should finish");
 }
 
 #[test]
@@ -5397,13 +6998,18 @@ fn spawn_capturing_search_mock(listener: TcpListener) -> Arc<Mutex<Vec<String>>>
 /// can assert exactly how many vector-store callouts the file-search dispatcher
 /// issued across an agentic-loop continuation.
 fn spawn_vector_store_mock(listener: TcpListener) -> Arc<AtomicUsize> {
+    spawn_vector_store_mock_with_text(listener, "The answer is 42.")
+}
+
+/// [`spawn_vector_store_mock`] returning one chunk with caller-chosen text.
+fn spawn_vector_store_mock_with_text(listener: TcpListener, text: &str) -> Arc<AtomicUsize> {
     use std::io::{Read as _, Write as _};
     let body = serde_json::json!({
         "data": [{
             "file_id": "file-42",
             "filename": "handbook.txt",
             "score": 0.98,
-            "content": [{"type": "text", "text": "The answer is 42."}],
+            "content": [{"type": "text", "text": text}],
             "attributes": null
         }]
     })
@@ -5805,6 +7411,237 @@ fn incomplete_web_search_still_consumes_response_wide_budget() {
     }));
 }
 
+/// #1145: a model-generated query that is blank after trimming or over the
+/// dispatch byte cap never reaches the search provider. The call surfaces as
+/// a bounded failed turn — the potentially body-sized query text is never
+/// echoed into the public output or the model-facing bridge — and the loop
+/// re-enters inference so the model can react to the failure.
+#[test]
+fn invalid_web_search_query_fails_locally_without_provider_request() {
+    // The example config pins max_query_bytes to 8192, so both a blank query
+    // and one byte over that cap fail the call before any provider request.
+    let oversized = "x".repeat(8193);
+    for (case, invalid_query) in [("blank", "   "), ("oversized", oversized.as_str())] {
+        let first_response = serde_json::json!({
+            "id": format!("resp_invalid_query_{case}"),
+            "object": "response",
+            "status": "completed",
+            "output": [{
+                "type": "web_search_call",
+                "id": "ws_invalid_query",
+                "status": "completed",
+                "action": {"type": "search", "query": invalid_query}
+            }]
+        });
+        let second_response = serde_json::json!({
+            "id": format!("resp_invalid_query_{case}_2"),
+            "object": "response",
+            "status": "completed",
+            "output": [{
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "The search could not run."}]
+            }]
+        });
+        let model = StatefulCapturingBackend::new(vec![
+            (200, first_response.to_string()),
+            (200, second_response.to_string()),
+        ])
+        .start_with_shutdown();
+        let search_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let search_port = search_listener.local_addr().unwrap().port();
+        let search_count = spawn_counting_search_mock(search_listener);
+        let proxy_port = free_port();
+        let proxy = start_proxy(&load_web_search_config(proxy_port, model.port(), search_port));
+        let request = serde_json::json!({
+            "model": "gpt-4.1",
+            "input": "Search for something",
+            "tools": [{"type": "web_search_preview"}]
+        });
+
+        let raw = http_send(proxy.addr(), &json_post("/v1/responses", &request.to_string()));
+
+        assert_eq!(parse_status(&raw), 200, "{case} invalid-query response failed: {raw}");
+        assert_eq!(
+            search_count.load(Ordering::SeqCst),
+            0,
+            "a {case} query must never reach the search provider (issue #1145)"
+        );
+        let response: serde_json::Value = serde_json::from_str(&parse_body(&raw)).unwrap();
+        assert_eq!(
+            response["id"],
+            format!("resp_invalid_query_{case}_2"),
+            "the loop must re-enter inference after the {case} failed turn"
+        );
+        let failed_call = response["output"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["type"] == "web_search_call")
+            .expect("final response must carry the web_search_call");
+        assert_eq!(failed_call["id"], "ws_invalid_query");
+        assert_eq!(failed_call["status"], "failed", "the {case} call fails");
+        assert_eq!(
+            failed_call["action"],
+            serde_json::json!({"type": "search", "query": ""}),
+            "the {case} failed turn carries the bounded placeholder action, never the raw query"
+        );
+
+        // The model received the bounded failure through the backend-valid bridge.
+        let model_reqs = model.requests();
+        assert_eq!(
+            model_reqs.len(),
+            2,
+            "the {case} failed turn must re-enter inference exactly once"
+        );
+        let second_body: serde_json::Value =
+            serde_json::from_str(&model_reqs[1].body).expect("second model request should be valid JSON");
+        let input = second_body["input"]
+            .as_array()
+            .expect("second model request input should be an array");
+        let function_output = input
+            .iter()
+            .find(|item| item["type"] == "function_call_output")
+            .expect("second inference input should contain a function_call_output");
+        assert_eq!(
+            function_output["output"], "Web search could not run because the query was blank or exceeded 8192 bytes.",
+            "the bridge must explain the {case} invalid query so the model can correct it"
+        );
+    }
+}
+
+/// #1145: a streamed web_search_call whose query fails dispatch validation must
+/// never reach the client with its raw query. The model announces the call in
+/// `output_item.added` before the dispatcher validates it, so the proxy must
+/// bound that opening item too — not only the final replacement item.
+#[test]
+fn streaming_invalid_web_search_query_never_reaches_client() {
+    let oversized = "x".repeat(8193);
+    let search_call = serde_json::json!({
+        "type": "web_search_call",
+        "id": "ws_stream_invalid",
+        "status": "completed",
+        "action": {"type": "search", "query": oversized}
+    });
+    let first_response = vec![
+        sse_event(
+            "response.created",
+            serde_json::json!({
+                "response": {"id": "resp_ws_stream_invalid_1", "object": "response", "status": "in_progress", "output": []},
+                "sequence_number": 0
+            }),
+        ),
+        sse_event(
+            "response.output_item.added",
+            serde_json::json!({
+                "response_id": "resp_ws_stream_invalid_1",
+                "output_index": 0,
+                "item": search_call,
+                "sequence_number": 1
+            }),
+        ),
+        sse_event(
+            "response.output_item.done",
+            serde_json::json!({
+                "response_id": "resp_ws_stream_invalid_1",
+                "output_index": 0,
+                "item": search_call,
+                "sequence_number": 2
+            }),
+        ),
+        sse_event(
+            "response.completed",
+            serde_json::json!({
+                "response": {
+                    "id": "resp_ws_stream_invalid_1",
+                    "object": "response",
+                    "status": "completed",
+                    "output": [search_call],
+                    "usage": {"input_tokens": 8, "output_tokens": 2, "total_tokens": 10}
+                },
+                "sequence_number": 3
+            }),
+        ),
+    ];
+    let final_message = serde_json::json!({
+        "type": "message",
+        "id": "msg_ws_stream_invalid_2",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": "The search could not run."}]
+    });
+    let second_response = vec![
+        sse_event(
+            "response.created",
+            serde_json::json!({
+                "response": {"id": "resp_ws_stream_invalid_2", "object": "response", "status": "in_progress", "output": []},
+                "sequence_number": 0
+            }),
+        ),
+        sse_event(
+            "response.output_text.delta",
+            serde_json::json!({
+                "response_id": "resp_ws_stream_invalid_2",
+                "item_id": "msg_ws_stream_invalid_2",
+                "output_index": 0,
+                "content_index": 0,
+                "delta": "The search could not run.",
+                "sequence_number": 1
+            }),
+        ),
+        sse_event(
+            "response.completed",
+            serde_json::json!({
+                "response": {
+                    "id": "resp_ws_stream_invalid_2",
+                    "object": "response",
+                    "status": "completed",
+                    "output": [final_message],
+                    "usage": {"input_tokens": 15, "output_tokens": 4, "total_tokens": 19}
+                },
+                "sequence_number": 2
+            }),
+        ),
+    ];
+    let (model_port, _model_requests, model_thread) = start_streaming_model(vec![first_response, second_response]);
+    let search_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let search_port = search_listener.local_addr().unwrap().port();
+    let search_count = spawn_counting_search_mock(search_listener);
+    let proxy_port = free_port();
+    let proxy = start_proxy(&load_web_search_config(proxy_port, model_port, search_port));
+    let request = serde_json::json!({
+        "model": "gpt-4.1",
+        "input": "Search for something",
+        "stream": true,
+        "store": false,
+        "tools": [{"type": "web_search_preview"}]
+    });
+
+    let raw = http_send(proxy.addr(), &json_post("/v1/responses", &request.to_string()));
+    let body = parse_body(&raw);
+
+    assert_eq!(parse_status(&raw), 200, "streamed invalid-query response failed: {raw}");
+    model_thread.join().expect("streaming model thread should finish");
+    assert_eq!(
+        search_count.load(Ordering::SeqCst),
+        0,
+        "an oversized streamed query must never reach the search provider"
+    );
+    assert!(
+        !body.contains(&oversized),
+        "the raw oversized query must never be streamed to the client (issue #1145)"
+    );
+    let frames = assert_logical_stream_conformance(&body, "resp_ws_stream_invalid_1");
+    let added = item_frame(&frames, "response.output_item.added", "web_search_call");
+    assert_eq!(
+        added.data["item"]["action"],
+        serde_json::json!({"type": "search", "query": ""}),
+        "the opening item carries the bounded placeholder action"
+    );
+    let done = item_frame(&frames, "response.output_item.done", "web_search_call");
+    assert_eq!(done.data["item"]["status"], "failed", "the streamed call fails");
+}
+
 // -----------------------------------------------------------------------------
 // #985: logical-stream SSE conformance helpers
 //
@@ -6120,6 +7957,10 @@ type StreamingModel = (u16, Arc<Mutex<Vec<String>>>, thread::JoinHandle<()>);
 
 /// Start a two-turn model backend that emits each SSE event as a chunk.
 fn start_streaming_model(responses: Vec<Vec<String>>) -> StreamingModel {
+    start_streaming_model_with_pacing(responses, None)
+}
+
+fn start_streaming_model_with_pacing(responses: Vec<Vec<String>>, pacing: Option<Duration>) -> StreamingModel {
     let listener = TcpListener::bind("127.0.0.1:0").expect("streaming model should bind");
     let port = listener
         .local_addr()
@@ -6146,6 +7987,9 @@ fn start_streaming_model(responses: Vec<Vec<String>>) -> StreamingModel {
             for event in response {
                 write!(stream, "{:x}\r\n{event}\r\n", event.len()).expect("streaming model should write event chunk");
                 stream.flush().expect("streaming model should flush event chunk");
+                if let Some(delay) = pacing {
+                    thread::sleep(delay);
+                }
             }
             stream
                 .write_all(b"0\r\n\r\n")
@@ -6190,13 +8034,14 @@ fn load_web_search_config(proxy_port: u16, model_port: u16, search_port: u16) ->
     let yaml = std::fs::read_to_string(path).expect("read agentic-loop example");
     let yaml = patch_yaml(&yaml, proxy_port, &HashMap::from([("127.0.0.1:3001", model_port)]));
     let yaml = yaml.replace(
-        "api_key: ${WEB_SEARCH_API_KEY}",
-        &format!("api_key: test-key\n                base_url: http://127.0.0.1:{search_port}"),
+        "env_var: WEB_SEARCH_API_KEY",
+        &format!("value: test-key\n                base_url: http://127.0.0.1:{search_port}"),
     );
     // agentic-loop.yaml already declares `allow_private_upstreams: true` in its
     // `insecure_options`, which is the operator opt-in the executor's SSRF check
     // requires for the loopback provider callout — no test-time injection needed.
-    praxis_core::config::Config::from_yaml(&yaml).expect("parse web search config")
+    praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml))
+        .expect("parse web search config")
 }
 
 /// Unified dispatch config (#1046 boundary test 3): the single agentic-loop
@@ -6220,8 +8065,8 @@ fn load_unified_dispatch_config(
     );
     // Point the brave web-search provider at the local search mock.
     let yaml = yaml.replace(
-        "api_key: ${WEB_SEARCH_API_KEY}",
-        &format!("api_key: test-key\n                base_url: http://127.0.0.1:{search_port}"),
+        "env_var: WEB_SEARCH_API_KEY",
+        &format!("value: test-key\n                base_url: http://127.0.0.1:{search_port}"),
     );
     // agentic-loop.yaml already declares `allow_private_upstreams: true` in its
     // `insecure_options`, which is the operator opt-in the executor's SSRF check
@@ -6237,18 +8082,23 @@ fn load_unified_dispatch_config(
     // outbound pipeline), not a per-filter opt-in, so no `allow_loopback` field
     // is injected.
     let yaml = yaml.replacen(
-        "      - filter: openai_mcp_tool_resolve\n        connectors:\n          - id: corp_drive\n            server_url: https://drive-mcp.internal:8443/mcp\n",
+        "                connectors:\n                  - id: corp_drive\n                    server_url: https://drive-mcp.internal:8443/mcp\n",
         &format!(
-            "      - filter: openai_mcp_tool_resolve\n        forward_headers: [x-tenant-id]\n        connectors:\n          - id: trusted-mcp\n            server_url: http://127.0.0.1:{mcp_port}/mcp\n"
+            "                forward_headers: [x-tenant-id]\n                connectors:\n                  - id: trusted-mcp\n                    server_url: http://127.0.0.1:{mcp_port}/mcp\n"
         ),
         1,
     );
+    assert!(
+        !yaml.contains("drive-mcp.internal"),
+        "expected to retarget the example connector"
+    );
     let yaml = yaml.replacen(
-        "              - filter: openai_mcp_dispatch\n",
-        "              - filter: project_state_owner_headers\n                tenant_header: x-tenant-id\n                subject_header: x-user-id\n              - filter: openai_mcp_dispatch\n                forward_headers: [x-tenant-id]\n",
+        "              - filter: openai_mcp_connector\n",
+        "              - filter: project_state_owner_headers\n                tenant_header: x-tenant-id\n                subject_header: x-user-id\n              - filter: openai_mcp_connector\n",
         1,
     );
-    praxis_core::config::Config::from_yaml(&yaml).expect("parse unified dispatch config")
+    praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml))
+        .expect("parse unified dispatch config")
 }
 
 // -----------------------------------------------------------------------------
@@ -6352,7 +8202,7 @@ fn approval_benign_response() -> String {
 /// The MCP tool definition (approval always required) sent on every turn.
 ///
 /// Re-sending the tools on the follow-up turn is required so
-/// `openai_mcp_tool_resolve` repopulates the tool map for target binding.
+/// `openai_mcp_connector` repopulates the tool map for target binding.
 fn approval_tools(mcp_port: u16) -> serde_json::Value {
     serde_json::json!([{
         "type": "mcp",
@@ -7507,7 +9357,7 @@ fn approval_two_call_response() -> String {
 }
 
 /// The MCP tool definition (both tools, approval always required) re-sent on
-/// every turn so `openai_mcp_tool_resolve` repopulates the tool map on resume.
+/// every turn so `openai_mcp_connector` repopulates the tool map on resume.
 fn approval_two_tools(mcp_port: u16) -> serde_json::Value {
     serde_json::json!([{
         "type": "mcp",
@@ -7743,8 +9593,8 @@ fn approval_without_configured_store_is_rejected() {
     assert!(
         body["error"]["message"]
             .as_str()
-            .is_some_and(|message| message.contains("store")),
-        "the rejection must explain a store is required to persist the approval: {body:#?}"
+            .is_some_and(|message| message.contains("platform administrator")),
+        "the rejection must direct the operator to fix approval-store configuration: {body:#?}"
     );
 
     // No mcp_approval_request may be surfaced, and no tool may run.
@@ -7757,6 +9607,606 @@ fn approval_without_configured_store_is_rejected() {
         0,
         "no tool may execute for an approval request with no configured store"
     );
+}
+
+// -----------------------------------------------------------------------------
+// Operator Approval Floor (issue #1723)
+// -----------------------------------------------------------------------------
+//
+// An operator can set `openai_mcp_connector.minimum_approval: always` to require
+// approval for EVERY MCP call, combined monotonically with each client's per-tool
+// policy: `approval_required = operator_floor || client_requires_approval`. A
+// client `require_approval: "never"` can no longer suppress the operator
+// requirement. These tests mirror the client-driven round trips above but send
+// `"never"` tools with the floor enabled, proving — for buffered and streaming
+// Responses, direct and connector-backed tools, deferred discovery, and multiple
+// rounds — that the floor forces an approval request and zero `tools/call` before
+// approval, that a valid approval still executes the call exactly once, and that
+// a denial executes nothing.
+
+/// Like [`load_approval_config`] but enables the operator approval floor on
+/// `openai_mcp_connector` (`minimum_approval: always`).
+fn load_approval_floor_config(proxy_port: u16, model_port: u16, db_url: &str) -> praxis_core::config::Config {
+    let path = example_config_path("openai/responses/agentic-loop.yaml");
+    let yaml = std::fs::read_to_string(path).expect("read agentic-loop example");
+    let yaml = yaml.replace("sqlite://responses.db?mode=rwc", db_url);
+    let yaml = patch_yaml(&yaml, proxy_port, &HashMap::from([("127.0.0.1:3001", model_port)]));
+    let yaml = patch_web_search_api_key(&yaml);
+    let floored = yaml.replacen(
+        "              - filter: openai_mcp_connector\n",
+        "              - filter: openai_mcp_connector\n                minimum_approval: always\n",
+        1,
+    );
+    assert_ne!(
+        floored, yaml,
+        "expected to inject minimum_approval into the openai_mcp_connector block; its config may have changed"
+    );
+    praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&floored))
+        .expect("parse approval-floor config")
+}
+
+/// Like [`load_approval_floor_config`] but also rewrites the example's
+/// `corp_drive` connector to `connector_url`, so the floor can be exercised
+/// against connector-backed and deferred-discovery MCP tools whose destination is
+/// resolved internally (never client-supplied).
+fn load_approval_floor_connector_config(
+    proxy_port: u16,
+    model_port: u16,
+    db_url: &str,
+    connector_url: &str,
+) -> praxis_core::config::Config {
+    let path = example_config_path("openai/responses/agentic-loop.yaml");
+    let yaml = std::fs::read_to_string(path).expect("read agentic-loop example");
+    let yaml = yaml.replace("sqlite://responses.db?mode=rwc", db_url);
+    let yaml = patch_yaml(&yaml, proxy_port, &HashMap::from([("127.0.0.1:3001", model_port)]));
+    let yaml = patch_web_search_api_key(&yaml);
+    let yaml = yaml.replacen("https://drive-mcp.internal:8443/mcp", connector_url, 1);
+    assert!(
+        yaml.contains(&format!("server_url: {connector_url}")),
+        "expected to rewrite the corp_drive connector url"
+    );
+    let floored = yaml.replacen(
+        "              - filter: openai_mcp_connector\n",
+        "              - filter: openai_mcp_connector\n                minimum_approval: always\n",
+        1,
+    );
+    assert_ne!(
+        floored, yaml,
+        "expected to inject minimum_approval into openai_mcp_connector"
+    );
+    praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&floored))
+        .expect("parse approval-floor connector config")
+}
+
+/// The same MCP tool as [`approval_tools`] but with the client policy set to
+/// `"never"`, so only the operator floor can require approval.
+fn approval_never_tools(mcp_port: u16) -> serde_json::Value {
+    serde_json::json!([{
+        "type": "mcp",
+        "server_label": "weather",
+        "server_url": format!("http://127.0.0.1:{mcp_port}/mcp"),
+        "allowed_tools": ["get_weather"],
+        "require_approval": "never"
+    }])
+}
+
+#[test]
+fn approval_floor_overrides_client_never_buffered() {
+    let model = StatefulCapturingBackend::new(vec![(200, approval_call_response()), (200, approval_final_response())])
+        .start_with_shutdown();
+    let mcp = approval_weather_mock();
+
+    let db = TempSqlite::new("issue1723_floor_buffered");
+    let proxy_port = free_port();
+    let config = load_approval_floor_config(proxy_port, model.port(), db.url());
+    let proxy = start_proxy(&config);
+
+    // The client explicitly asks for NO approval; the operator floor forces it.
+    // `request_approval` asserts exactly one mcp_approval_request and zero
+    // tools/call while the approval is pending.
+    let tools = approval_never_tools(mcp.port());
+    let (approval_id, previous_response_id) = request_approval(proxy.addr(), &mcp, &tools);
+    assert_eq!(approval_id, "call_appr_weather", "approval id must equal the call id");
+
+    // Approving resumes the recorded call, which executes exactly once.
+    let raw = http_send(
+        proxy.addr(),
+        &json_post(
+            "/v1/responses",
+            &approval_followup(&previous_response_id, &approval_id, true, &tools),
+        ),
+    );
+    assert_eq!(parse_status(&raw), 200, "approved follow-up should return 200: {raw}");
+    let response: serde_json::Value = serde_json::from_str(&parse_body(&raw)).expect("response should be JSON");
+    assert_eq!(
+        response["id"], "resp_appr_final",
+        "an approved floored round trip must complete model→tool→model"
+    );
+    assert_eq!(
+        mcp.method_count("tools/call"),
+        1,
+        "a valid approval must execute the floored call exactly once"
+    );
+    assert_eq!(mcp.last_tool_call_name().as_deref(), Some("get_weather"));
+}
+
+#[test]
+fn approval_floor_denied_makes_zero_tool_calls() {
+    let model = StatefulCapturingBackend::new(vec![(200, approval_call_response()), (200, approval_final_response())])
+        .start_with_shutdown();
+    let mcp = approval_weather_mock();
+
+    let db = TempSqlite::new("issue1723_floor_deny");
+    let proxy_port = free_port();
+    let config = load_approval_floor_config(proxy_port, model.port(), db.url());
+    let proxy = start_proxy(&config);
+
+    let tools = approval_never_tools(mcp.port());
+    let (approval_id, previous_response_id) = request_approval(proxy.addr(), &mcp, &tools);
+
+    let raw = http_send(
+        proxy.addr(),
+        &json_post(
+            "/v1/responses",
+            &approval_followup(&previous_response_id, &approval_id, false, &tools),
+        ),
+    );
+    assert_eq!(
+        parse_status(&raw),
+        200,
+        "denied follow-up should still return 200: {raw}"
+    );
+    assert_eq!(
+        mcp.method_count("tools/call"),
+        0,
+        "a denied floored approval must never execute the tool"
+    );
+}
+
+#[test]
+fn approval_floor_overrides_client_never_streaming() {
+    let first_response = vec![
+        sse_event(
+            "response.created",
+            serde_json::json!({
+                "response": {"id": "resp_appr_1", "object": "response", "status": "in_progress", "output": []},
+                "sequence_number": 0
+            }),
+        ),
+        sse_event(
+            "response.completed",
+            serde_json::json!({
+                "response": {
+                    "id": "resp_appr_1",
+                    "object": "response",
+                    "created_at": 1000,
+                    "model": "gpt-4.1",
+                    "status": "completed",
+                    "output": [{
+                        "type": "function_call",
+                        "id": "fc_appr",
+                        "call_id": "call_appr_weather",
+                        "name": "weather__get_weather",
+                        "arguments": r#"{"location":"SF"}"#,
+                        "status": "completed"
+                    }]
+                },
+                "sequence_number": 1
+            }),
+        ),
+        "data: [DONE]\n\n".to_owned(),
+    ];
+    let (model_port, model_requests, _model_thread) = start_streaming_model(vec![first_response]);
+    let mcp = approval_weather_mock();
+
+    let db = TempSqlite::new("issue1723_floor_streaming");
+    let proxy_port = free_port();
+    let config = load_approval_floor_config(proxy_port, model_port, db.url());
+    let proxy = start_proxy(&config);
+
+    let request = serde_json::json!({
+        "model": "gpt-4.1",
+        "input": "What is the weather in SF?",
+        "stream": true,
+        "tools": approval_never_tools(mcp.port()),
+    });
+    let raw = http_send(
+        proxy.addr(),
+        &json_post("/v1/responses", &serde_json::to_string(&request).unwrap()),
+    );
+    let body = parse_body(&raw);
+
+    assert_eq!(
+        parse_status(&raw),
+        200,
+        "streamed floored approval must return normally: {raw}"
+    );
+    assert_eq!(
+        model_requests
+            .lock()
+            .expect("model request lock should not be poisoned")
+            .len(),
+        1,
+        "the floor must stop the loop before another inference call"
+    );
+    assert_eq!(
+        mcp.method_count("tools/call"),
+        0,
+        "no tool may execute while a floored approval is pending"
+    );
+    assert_eq!(body.matches("event: response.completed").count(), 1, "{body}");
+    assert_eq!(body.matches("data: [DONE]").count(), 1, "{body}");
+    assert!(
+        body.contains("mcp_approval_request"),
+        "the floor must surface an approval request even though the client said never: {body}"
+    );
+    assert!(
+        body.contains("call_appr_weather"),
+        "the gated call must remain pending: {body}"
+    );
+}
+
+/// Extract the id of the single `response.completed` object from an SSE body.
+fn completed_response_id(sse_body: &str) -> String {
+    for line in sse_body.lines() {
+        let Some(data) = line.strip_prefix("data: ") else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(data) else {
+            continue;
+        };
+        if value["response"]["status"] == "completed"
+            && let Some(id) = value["response"]["id"].as_str()
+        {
+            return id.to_owned();
+        }
+    }
+    panic!("no completed response id in SSE body: {sse_body}");
+}
+
+#[test]
+fn approval_floor_connector_backed_executes_once_on_approval() {
+    // The floor must apply to connector-backed tools whose destination is resolved
+    // internally (never client-supplied), not only to direct server_url tools.
+    let call_response = serde_json::json!({
+        "id": "resp_floor_conn_1", "object": "response", "created_at": 1000, "model": "gpt-4.1",
+        "status": "completed",
+        "output": [{
+            "type": "function_call", "id": "fc_conn", "call_id": "call_floor_conn",
+            "name": "drive__search", "arguments": r#"{"query":"reports"}"#, "status": "completed"
+        }]
+    });
+    let final_response = serde_json::json!({
+        "id": "resp_floor_conn_final", "object": "response", "created_at": 2000, "model": "gpt-4.1",
+        "status": "completed",
+        "output": [{"type": "message", "role": "assistant",
+                    "content": [{"type": "output_text", "text": "Found quarterly reports."}]}]
+    });
+    let model = StatefulCapturingBackend::new(vec![
+        (200, serde_json::to_string(&call_response).unwrap()),
+        (200, serde_json::to_string(&final_response).unwrap()),
+    ])
+    .start_with_shutdown();
+    let mcp = start_mcp_mock_server_with_config(McpMockConfig {
+        tools: vec![McpToolFixture::new("search").with_description("Search files")],
+        ..McpMockConfig::default()
+    });
+
+    let db = TempSqlite::new("issue1723_floor_connector");
+    let proxy_port = free_port();
+    let mcp_url = format!("http://127.0.0.1:{}/mcp", mcp.port());
+    let config = load_approval_floor_connector_config(proxy_port, model.port(), db.url(), &mcp_url);
+    let proxy = start_proxy(&config);
+
+    // An eager connector-backed MCP tool whose client policy is "never".
+    let tools = serde_json::json!([{
+        "type": "mcp", "server_label": "drive", "connector_id": "corp_drive",
+        "allowed_tools": ["search"], "require_approval": "never"
+    }]);
+
+    // Turn 1: the floor forces an approval for the connector tool; nothing dispatches.
+    let request = serde_json::json!({"model": "gpt-4.1", "input": "Find quarterly reports", "tools": tools});
+    let raw = http_send(
+        proxy.addr(),
+        &json_post("/v1/responses", &serde_json::to_string(&request).unwrap()),
+    );
+    assert_eq!(
+        parse_status(&raw),
+        200,
+        "connector floored approval should return 200: {raw}"
+    );
+    let response: serde_json::Value = serde_json::from_str(&parse_body(&raw)).unwrap();
+    let output = response["output"].as_array().unwrap();
+    let approvals: Vec<&serde_json::Value> = output.iter().filter(|i| i["type"] == "mcp_approval_request").collect();
+    assert_eq!(
+        approvals.len(),
+        1,
+        "the floor must surface one approval for a connector-backed tool: {output:#?}"
+    );
+    assert_eq!(approvals[0]["name"], "search");
+    assert_eq!(approvals[0]["server_label"], "drive");
+    let approval_id = approvals[0]["id"].as_str().unwrap().to_owned();
+    let previous_response_id = response["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        mcp.method_count("tools/call"),
+        0,
+        "no connector tool may execute before approval"
+    );
+
+    // Turn 2: approving runs the recorded connector call exactly once.
+    let raw = http_send(
+        proxy.addr(),
+        &json_post(
+            "/v1/responses",
+            &approval_followup(&previous_response_id, &approval_id, true, &tools),
+        ),
+    );
+    assert_eq!(
+        parse_status(&raw),
+        200,
+        "approved connector follow-up should return 200: {raw}"
+    );
+    assert_eq!(
+        mcp.method_count("tools/call"),
+        1,
+        "approval must execute the connector-backed call exactly once"
+    );
+    assert_eq!(mcp.last_tool_call_name().as_deref(), Some("search"));
+}
+
+#[test]
+fn approval_floor_requires_approval_for_deferred_connector() {
+    // A deferred connector is discovered on a later round via tool_search; the
+    // floor must still require approval for the call the model makes against it,
+    // before any tools/call runs.
+    let search_response = serde_json::json!({
+        "id": "resp_floor_def_1", "object": "response", "status": "completed",
+        "output": [{"type": "tool_search_call", "id": "tsc_1", "status": "completed"}]
+    });
+    let call_response = serde_json::json!({
+        "id": "resp_floor_def_2", "object": "response", "status": "completed",
+        "output": [{
+            "type": "function_call", "id": "fc_def", "call_id": "call_floor_def",
+            "name": "drive__search", "arguments": r#"{"query":"reports"}"#, "status": "completed"
+        }]
+    });
+    let model = StatefulCapturingBackend::new(vec![
+        (200, serde_json::to_string(&search_response).unwrap()),
+        (200, serde_json::to_string(&call_response).unwrap()),
+    ])
+    .start_with_shutdown();
+    let mcp = start_mcp_mock_server_with_config(McpMockConfig {
+        tools: vec![
+            McpToolFixture::new("search").with_description("Search files"),
+            McpToolFixture::new("delete").with_description("Delete files"),
+        ],
+        ..McpMockConfig::default()
+    });
+
+    let db = TempSqlite::new("issue1723_floor_deferred");
+    let proxy_port = free_port();
+    let mcp_url = format!("http://127.0.0.1:{}/mcp", mcp.port());
+    let config = load_approval_floor_connector_config(proxy_port, model.port(), db.url(), &mcp_url);
+    let proxy = start_proxy(&config);
+
+    let request = serde_json::json!({
+        "model": "gpt-4.1",
+        "input": "Find quarterly reports",
+        "tools": [
+            {"type": "tool_search"},
+            {"type": "mcp", "server_label": "drive", "connector_id": "corp_drive",
+             "defer_loading": true, "allowed_tools": ["search"], "require_approval": "never"}
+        ]
+    });
+    let raw = http_send(
+        proxy.addr(),
+        &json_post("/v1/responses", &serde_json::to_string(&request).unwrap()),
+    );
+    assert_eq!(
+        parse_status(&raw),
+        200,
+        "deferred connector floored approval should return 200: {raw}"
+    );
+    let response: serde_json::Value = serde_json::from_str(&parse_body(&raw)).unwrap();
+    let output = response["output"].as_array().unwrap();
+    let approvals: Vec<&serde_json::Value> = output.iter().filter(|i| i["type"] == "mcp_approval_request").collect();
+    assert_eq!(
+        approvals.len(),
+        1,
+        "the floor must surface an approval for a deferred-discovered connector tool: {output:#?}"
+    );
+    assert_eq!(approvals[0]["name"], "search");
+    assert!(
+        mcp.method_count("tools/list") >= 1,
+        "tool_search must have discovered the deferred connector"
+    );
+    assert_eq!(
+        mcp.method_count("tools/call"),
+        0,
+        "no deferred connector tool may execute while a floored approval is pending"
+    );
+    assert_eq!(
+        model.requests().len(),
+        2,
+        "search then the (floored) call; the approval stops the loop before a third inference"
+    );
+}
+
+#[test]
+fn approval_floor_floors_a_call_produced_on_a_later_round() {
+    // After one floored call is approved and executed, a *subsequent* round that
+    // produces another MCP call must also be floored — the operator floor is
+    // re-applied every round, never just the first.
+    let call_a = serde_json::json!({
+        "id": "resp_floor_mr_1", "object": "response", "created_at": 1000, "model": "gpt-4.1",
+        "status": "completed",
+        "output": [{
+            "type": "function_call", "id": "fc_a", "call_id": "call_floor_a",
+            "name": "weather__get_weather", "arguments": r#"{"location":"SF"}"#, "status": "completed"
+        }]
+    });
+    let call_b = serde_json::json!({
+        "id": "resp_floor_mr_2", "object": "response", "created_at": 2000, "model": "gpt-4.1",
+        "status": "completed",
+        "output": [{
+            "type": "function_call", "id": "fc_b", "call_id": "call_floor_b",
+            "name": "weather__get_weather", "arguments": r#"{"location":"NYC"}"#, "status": "completed"
+        }]
+    });
+    let model = StatefulCapturingBackend::new(vec![
+        (200, serde_json::to_string(&call_a).unwrap()),
+        (200, serde_json::to_string(&call_b).unwrap()),
+    ])
+    .start_with_shutdown();
+    let mcp = approval_weather_mock();
+
+    let db = TempSqlite::new("issue1723_floor_multiround");
+    let proxy_port = free_port();
+    let config = load_approval_floor_config(proxy_port, model.port(), db.url());
+    let proxy = start_proxy(&config);
+
+    let tools = approval_never_tools(mcp.port());
+
+    // Turn 1: the first call is floored.
+    let (approval_a, previous_response_id) = request_approval(proxy.addr(), &mcp, &tools);
+    assert_eq!(approval_a, "call_floor_a");
+
+    // Turn 2: approving call A executes it once, then the model's *next* round
+    // produces call B, which the floor also gates — so call B is returned as a new
+    // approval request and does not execute.
+    let raw = http_send(
+        proxy.addr(),
+        &json_post(
+            "/v1/responses",
+            &approval_followup(&previous_response_id, &approval_a, true, &tools),
+        ),
+    );
+    assert_eq!(parse_status(&raw), 200, "approved first call should return 200: {raw}");
+    let response: serde_json::Value = serde_json::from_str(&parse_body(&raw)).unwrap();
+    let output = response["output"].as_array().unwrap();
+    assert!(
+        output
+            .iter()
+            .any(|i| i["type"] == "mcp_call" && i["id"] == "call_floor_a"),
+        "the first (approved) call must have executed: {output:#?}"
+    );
+    let approvals_b: Vec<&serde_json::Value> = output
+        .iter()
+        .filter(|i| i["type"] == "mcp_approval_request" && i["id"] == "call_floor_b")
+        .collect();
+    assert_eq!(
+        approvals_b.len(),
+        1,
+        "the later-round call must be floored into its own approval request: {output:#?}"
+    );
+    assert_eq!(
+        mcp.method_count("tools/call"),
+        1,
+        "only the approved first call may execute; the floored second call must not"
+    );
+}
+
+#[test]
+fn approval_floor_streaming_executes_once_on_approval() {
+    // The streaming floor must also complete the exchange: approving the pending
+    // call resumes a streamed round that executes the tool exactly once.
+    let turn1 = vec![
+        sse_event(
+            "response.created",
+            serde_json::json!({
+                "response": {"id": "resp_floor_stream_1", "object": "response", "status": "in_progress", "output": []},
+                "sequence_number": 0
+            }),
+        ),
+        sse_event(
+            "response.completed",
+            serde_json::json!({
+                "response": {
+                    "id": "resp_floor_stream_1", "object": "response", "created_at": 1000, "model": "gpt-4.1",
+                    "status": "completed",
+                    "output": [{
+                        "type": "function_call", "id": "fc_appr", "call_id": "call_appr_weather",
+                        "name": "weather__get_weather", "arguments": r#"{"location":"SF"}"#, "status": "completed"
+                    }]
+                },
+                "sequence_number": 1
+            }),
+        ),
+        "data: [DONE]\n\n".to_owned(),
+    ];
+    let turn2 = vec![
+        sse_event(
+            "response.created",
+            serde_json::json!({
+                "response": {"id": "resp_floor_stream_2", "object": "response", "status": "in_progress", "output": []},
+                "sequence_number": 0
+            }),
+        ),
+        sse_event(
+            "response.completed",
+            serde_json::json!({
+                "response": {
+                    "id": "resp_floor_stream_2", "object": "response", "created_at": 2000, "model": "gpt-4.1",
+                    "status": "completed",
+                    "output": [{"type": "message", "role": "assistant",
+                                "content": [{"type": "output_text", "text": "The weather in SF is 72F and sunny."}]}]
+                },
+                "sequence_number": 1
+            }),
+        ),
+        "data: [DONE]\n\n".to_owned(),
+    ];
+    let (model_port, _model_requests, _model_thread) = start_streaming_model(vec![turn1, turn2]);
+    let mcp = approval_weather_mock();
+
+    let db = TempSqlite::new("issue1723_floor_stream_rt");
+    let proxy_port = free_port();
+    let config = load_approval_floor_config(proxy_port, model_port, db.url());
+    let proxy = start_proxy(&config);
+
+    let tools = approval_never_tools(mcp.port());
+
+    // Turn 1 (streamed): floor emits an approval request, nothing dispatches.
+    let request = serde_json::json!({
+        "model": "gpt-4.1", "input": "What is the weather in SF?", "stream": true, "tools": tools,
+    });
+    let raw = http_send(
+        proxy.addr(),
+        &json_post("/v1/responses", &serde_json::to_string(&request).unwrap()),
+    );
+    let body = parse_body(&raw);
+    assert_eq!(
+        parse_status(&raw),
+        200,
+        "streamed floored approval should return 200: {raw}"
+    );
+    assert!(
+        body.contains("mcp_approval_request"),
+        "turn 1 must stream an approval request: {body}"
+    );
+    assert_eq!(mcp.method_count("tools/call"), 0, "no tool may run before approval");
+    let previous_response_id = completed_response_id(&body);
+
+    // Turn 2 (streamed): approving resumes and runs the tool exactly once.
+    let followup = approval_followup(&previous_response_id, "call_appr_weather", true, &tools);
+    let followup = serde_json::to_string(&{
+        let mut v: serde_json::Value = serde_json::from_str(&followup).unwrap();
+        v["stream"] = serde_json::Value::Bool(true);
+        v
+    })
+    .unwrap();
+    let raw = http_send(proxy.addr(), &json_post("/v1/responses", &followup));
+    assert_eq!(
+        parse_status(&raw),
+        200,
+        "approved streamed follow-up should return 200: {raw}"
+    );
+    assert_eq!(
+        mcp.method_count("tools/call"),
+        1,
+        "approval must execute the streamed floored call exactly once"
+    );
+    assert_eq!(mcp.last_tool_call_name().as_deref(), Some("get_weather"));
 }
 
 // -----------------------------------------------------------------------------
@@ -7834,7 +10284,7 @@ fn extract_completed_response(body: &str) -> serde_json::Value {
 }
 
 fn patch_web_search_api_key(yaml: &str) -> String {
-    yaml.replace("api_key: ${WEB_SEARCH_API_KEY}", "api_key: test-key")
+    yaml.replace("env_var: WEB_SEARCH_API_KEY", "value: test-key")
 }
 
 fn load_agentic_config(proxy_port: u16, model_port: u16) -> praxis_core::config::Config {
@@ -7842,7 +10292,100 @@ fn load_agentic_config(proxy_port: u16, model_port: u16) -> praxis_core::config:
     let yaml = std::fs::read_to_string(path).expect("read agentic-loop example");
     let yaml = patch_yaml(&yaml, proxy_port, &HashMap::from([("127.0.0.1:3001", model_port)]));
     let yaml = patch_web_search_api_key(&yaml);
-    praxis_core::config::Config::from_yaml(&yaml).expect("parse agentic-loop config")
+    praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml))
+        .expect("parse agentic-loop config")
+}
+
+fn load_agentic_config_with_model_rewrite(proxy_port: u16, model_port: u16) -> praxis_core::config::Config {
+    let path = example_config_path("openai/responses/agentic-loop.yaml");
+    let original = std::fs::read_to_string(path).expect("read agentic-loop example");
+    // The example documents aliasing here: before the managed (state-building)
+    // `openai_responses_request`, after the facts-only classifier. The anchor
+    // matches only the managed instance (the facts-only one declares
+    // `initialize_state: false` before `on_invalid`).
+    let anchor = "      - filter: openai_responses_request\n        on_invalid: reject";
+    let yaml = original.replacen(
+        anchor,
+        &format!(
+            "      - filter: openai_responses_model_rewrite\n        model_aliases:\n          \"client-alias\": \"gpt-4.1\"\n\n{anchor}"
+        ),
+        1,
+    );
+    assert_ne!(
+        yaml, original,
+        "expected to insert model rewrite before the managed request filter"
+    );
+    let yaml = patch_yaml(&yaml, proxy_port, &HashMap::from([("127.0.0.1:3001", model_port)]));
+    let yaml = patch_web_search_api_key(&yaml);
+    praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml))
+        .expect("parse agentic-loop config with model rewrite")
+}
+
+fn load_agentic_config_with_budget(
+    proxy_port: u16,
+    model_port: u16,
+    max_retained_bytes: usize,
+) -> praxis_core::config::Config {
+    let path = example_config_path("openai/responses/agentic-loop.yaml");
+    let original = std::fs::read_to_string(path).expect("read agentic-loop example");
+    let yaml = original.replacen(
+        "max_retained_bytes: 67108864",
+        &format!("max_retained_bytes: {max_retained_bytes}"),
+        1,
+    );
+    assert_ne!(yaml, original, "expected the example's retained-payload limit");
+    let yaml = patch_yaml(&yaml, proxy_port, &HashMap::from([("127.0.0.1:3001", model_port)]));
+    let yaml = patch_web_search_api_key(&yaml);
+    praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml))
+        .expect("parse bounded agentic-loop config")
+}
+
+fn load_agentic_config_with_budget_and_store(
+    proxy_port: u16,
+    model_port: u16,
+    max_retained_bytes: usize,
+    db_url: &str,
+) -> praxis_core::config::Config {
+    let path = example_config_path("openai/responses/agentic-loop.yaml");
+    let original = std::fs::read_to_string(path).expect("read agentic-loop example");
+    let with_budget = original.replacen(
+        "max_retained_bytes: 67108864",
+        &format!("max_retained_bytes: {max_retained_bytes}"),
+        1,
+    );
+    assert_ne!(with_budget, original, "expected the example's retained-payload limit");
+    let with_store = with_budget.replace("sqlite://responses.db?mode=rwc", db_url);
+    let yaml = patch_yaml(
+        &with_store,
+        proxy_port,
+        &HashMap::from([("127.0.0.1:3001", model_port)]),
+    );
+    let yaml = patch_web_search_api_key(&yaml);
+    praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml))
+        .expect("parse bounded agentic-loop config with Store")
+}
+
+/// Agentic-loop example with a temporary Store and the model and vector-store
+/// endpoints retargeted at loopback mocks; the compaction summarizer shares
+/// the model endpoint.
+fn load_file_search_store_config(
+    proxy_port: u16,
+    model_port: u16,
+    vector_port: u16,
+    db_url: &str,
+) -> praxis_core::config::Config {
+    let path = example_config_path("openai/responses/agentic-loop.yaml");
+    let original = std::fs::read_to_string(path).expect("read agentic-loop example");
+    let with_store = original.replace("sqlite://responses.db?mode=rwc", db_url);
+    assert_ne!(with_store, original, "expected the example's SQLite URL");
+    let yaml = patch_yaml(
+        &with_store,
+        proxy_port,
+        &HashMap::from([("127.0.0.1:3001", model_port), ("127.0.0.1:8001", vector_port)]),
+    );
+    let yaml = patch_web_search_api_key(&yaml);
+    praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml))
+        .expect("parse file-search agentic-loop config with Store")
 }
 
 fn load_agentic_config_without_stream_events(proxy_port: u16, model_port: u16) -> praxis_core::config::Config {
@@ -7863,7 +10406,8 @@ fn load_agentic_config_without_stream_events(proxy_port: u16, model_port: u16) -
         patched, yaml,
         "expected to remove openai_stream_events from agentic-loop.yaml; its inference step may have changed"
     );
-    praxis_core::config::Config::from_yaml(&patched).expect("parse agentic-loop config without openai_stream_events")
+    praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&patched))
+        .expect("parse agentic-loop config without openai_stream_events")
 }
 
 fn load_agentic_rejection_config(proxy_port: u16, model_port: u16) -> praxis_core::config::Config {
@@ -7880,11 +10424,31 @@ fn load_agentic_rejection_config(proxy_port: u16, model_port: u16) -> praxis_cor
         patched, yaml,
         "expected to inject the loop action into agentic-loop-fixture.yaml; its on_result block may have changed"
     );
-    praxis_core::config::Config::from_yaml(&patched).expect("parse agentic-loop rejection config")
+    praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&patched))
+        .expect("parse agentic-loop rejection config")
 }
 
 fn load_loopback_mcp_config(proxy_port: u16, model_port: u16) -> praxis_core::config::Config {
     load_loopback_mcp_config_inner(proxy_port, model_port, false)
+}
+
+fn load_loopback_mcp_config_with_budget(
+    proxy_port: u16,
+    model_port: u16,
+    max_retained_bytes: usize,
+) -> praxis_core::config::Config {
+    let path = example_config_path("openai/responses/agentic-loop.yaml");
+    let original = std::fs::read_to_string(path).expect("read agentic-loop example");
+    let yaml = original.replacen(
+        "max_retained_bytes: 67108864",
+        &format!("max_retained_bytes: {max_retained_bytes}"),
+        1,
+    );
+    assert_ne!(yaml, original, "expected the example's retained-payload limit");
+    let yaml = patch_yaml(&yaml, proxy_port, &HashMap::from([("127.0.0.1:3001", model_port)]));
+    let yaml = patch_web_search_api_key(&yaml);
+    praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml))
+        .expect("parse bounded loopback MCP config")
 }
 
 fn load_agentic_guardrails_config(proxy_port: u16, model_port: u16, nemo_port: u16) -> praxis_core::config::Config {
@@ -7895,7 +10459,8 @@ fn load_agentic_guardrails_config(proxy_port: u16, model_port: u16, nemo_port: u
         proxy_port,
         &HashMap::from([("127.0.0.1:3001", model_port), ("127.0.0.1:3002", nemo_port)]),
     );
-    praxis_core::config::Config::from_yaml(&yaml).expect("parse guarded agentic-loop config")
+    praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml))
+        .expect("parse guarded agentic-loop config")
 }
 
 fn load_loopback_mcp_config_inner(
@@ -7909,19 +10474,15 @@ fn load_loopback_mcp_config_inner(
     let yaml = patch_web_search_api_key(&yaml);
     let yaml = if forward_headers {
         yaml.replacen(
-            "      - filter: openai_mcp_tool_resolve\n",
-            "      - filter: openai_mcp_tool_resolve\n        forward_headers: [x-tenant-id]\n",
-            1,
-        )
-        .replacen(
-            "              - filter: openai_mcp_dispatch\n",
-            "              - filter: openai_mcp_dispatch\n                forward_headers: [x-tenant-id]\n",
+            "              - filter: openai_mcp_connector\n",
+            "              - filter: openai_mcp_connector\n                forward_headers: [x-tenant-id]\n",
             1,
         )
     } else {
         yaml
     };
-    praxis_core::config::Config::from_yaml(&yaml).expect("parse loopback MCP config")
+    praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml))
+        .expect("parse loopback MCP config")
 }
 
 fn load_loopback_mcp_config_with_connector(
@@ -7944,18 +10505,19 @@ fn load_loopback_mcp_config_with_connectors(
     let yaml = patch_web_search_api_key(&yaml);
     let connector_yaml: String = connectors
         .iter()
-        .map(|(id, url)| format!("          - id: {id}\n            server_url: {url}\n"))
+        .map(|(id, url)| format!("                  - id: {id}\n                    server_url: {url}\n"))
         .collect();
     let yaml = yaml.replacen(
-        "      - filter: openai_mcp_tool_resolve\n        connectors:\n          - id: corp_drive\n            server_url: https://drive-mcp.internal:8443/mcp\n",
-        &format!("      - filter: openai_mcp_tool_resolve\n        connectors:\n{connector_yaml}"),
+        "                connectors:\n                  - id: corp_drive\n                    server_url: https://drive-mcp.internal:8443/mcp\n",
+        &format!("                connectors:\n{connector_yaml}"),
         1,
     );
     assert!(
-        connectors.iter().all(|(id, _)| yaml.contains(&format!("id: {id}"))),
+        !yaml.contains("drive-mcp.internal") && connectors.iter().all(|(id, _)| yaml.contains(&format!("id: {id}"))),
         "expected to rewrite example connector config for {connectors:?}"
     );
-    praxis_core::config::Config::from_yaml(&yaml).expect("parse loopback MCP connector config")
+    praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml))
+        .expect("parse loopback MCP connector config")
 }
 
 fn load_loopback_mcp_config_without_rehydrate(proxy_port: u16, model_port: u16) -> praxis_core::config::Config {
@@ -7963,12 +10525,24 @@ fn load_loopback_mcp_config_without_rehydrate(proxy_port: u16, model_port: u16) 
     let yaml = std::fs::read_to_string(path).expect("read agentic-loop example");
     let yaml = patch_yaml(&yaml, proxy_port, &HashMap::from([("127.0.0.1:3001", model_port)]));
     let yaml = patch_web_search_api_key(&yaml);
+    // This variant delegates conversation history to the model backend. The
+    // local Conversations filter cannot append to that backend-owned ID.
+    let yaml = yaml.replacen(
+        "      - filter: openai_conversations\n        backend: sqlite\n        database_url: \"sqlite://responses.db?mode=rwc\"\n        conversations_table: openai_conversations\n        items_table: openai_conversation_items\n\n",
+        "",
+        1,
+    );
     let yaml = yaml.replacen("      - filter: openai_responses_rehydrate\n", "", 1);
+    assert!(
+        !yaml.contains("      - filter: openai_conversations\n"),
+        "native conversation history must not append into the local store"
+    );
     assert!(
         !yaml.contains("      - filter: openai_responses_rehydrate\n"),
         "expected to remove rehydration from the agentic-loop config"
     );
-    praxis_core::config::Config::from_yaml(&yaml).expect("parse loopback MCP config without rehydration")
+    praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml))
+        .expect("parse loopback MCP config without rehydration")
 }
 
 /// Loopback MCP config backed by a real (file) SQLite store so the approval
@@ -7979,7 +10553,8 @@ fn load_approval_config(proxy_port: u16, model_port: u16, db_url: &str) -> praxi
     let yaml = yaml.replace("sqlite://responses.db?mode=rwc", db_url);
     let yaml = patch_yaml(&yaml, proxy_port, &HashMap::from([("127.0.0.1:3001", model_port)]));
     let yaml = patch_web_search_api_key(&yaml);
-    praxis_core::config::Config::from_yaml(&yaml).expect("parse approval round-trip config")
+    praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&yaml))
+        .expect("parse approval round-trip config")
 }
 
 /// Like [`load_approval_config`] but with the `openai_responses_store` backend
@@ -7997,5 +10572,6 @@ fn load_approval_config_without_store(proxy_port: u16, model_port: u16) -> praxi
         without_store, yaml,
         "expected to remove the openai_responses_store block from agentic-loop.yaml; its config may have changed"
     );
-    praxis_core::config::Config::from_yaml(&without_store).expect("parse store-less approval config")
+    praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&without_store))
+        .expect("parse store-less approval config")
 }

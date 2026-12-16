@@ -5,7 +5,6 @@
 
 use std::{borrow::Cow, fmt, marker::PhantomData};
 
-use percent_encoding::percent_decode_str;
 use praxis_ai_store::{ConversationItemRecord, ConversationRecord, StoreError};
 use praxis_filter::{FilterAction, FilterError, HttpFilterContext, Rejection};
 use serde::{
@@ -24,9 +23,12 @@ use super::{
     validate::{MetadataError, validate_metadata},
 };
 use crate::{
-    openai::include::{IncludeFields, decode_query_component_strict, parse_include, project_item},
+    openai::{
+        include::{IncludeFields, parse_include, project_item},
+        query::{decode_path_segment, decode_query_component_strict},
+    },
     service::{
-        conversations::{build_item_records, duplicate_item_id, validate_item_count},
+        conversations::{build_item_records, duplicate_item_id, normalize_legacy_mcp_error, validate_item_count},
         responses::{MAX_PAGE_LIMIT, input_items::DEFAULT_PAGE_LIMIT},
     },
     store::OwnerScopedResponseStore,
@@ -116,14 +118,7 @@ pub(super) async fn handle_create_conversation(
         messages: Value::Array(Vec::new()),
     };
 
-    if let Err(e) = store.upsert_conversation(&record).await {
-        return Ok(FilterAction::Reject(store_error_response(&e)?));
-    }
-    if !item_records.is_empty()
-        && let Err(e) = store
-            .create_items_and_sync_messages(&conversation_id, &item_records)
-            .await
-    {
+    if let Err(e) = store.create_conversation_with_items(&record, &item_records).await {
         return Ok(FilterAction::Reject(store_error_response(&e)?));
     }
     debug!(conversation_id, "conversation created");
@@ -442,9 +437,7 @@ pub(super) async fn handle_get_item(
     }
     match store.get_conversation_item(conversation_id, item_id).await {
         Ok(Some(record)) => {
-            let mut item_data = record.item_data;
-            project_item(&mut item_data, includes);
-            let item = ConversationItem::from_value(item_data);
+            let item = conversation_item_response(record.item_data, includes);
             Ok(FilterAction::Reject(json_response(200, &item)?))
         },
         Ok(None) => {
@@ -459,7 +452,6 @@ pub(super) async fn handle_get_item(
 
 /// Handle `DELETE /v1/conversations/{id}/items/{item_id}` — delete one item.
 #[expect(clippy::too_many_lines, reason = "sequential guard-clause pipeline")]
-#[expect(clippy::cognitive_complexity, reason = "tracing macros inflate complexity")]
 pub(super) async fn handle_delete_item(
     store: &OwnerScopedResponseStore,
     conversation_id: &str,
@@ -475,32 +467,17 @@ pub(super) async fn handle_delete_item(
         Err(action) => return action,
     };
     let item_id = item_id.as_ref();
-    match store.get_conversation(conversation_id).await {
-        Ok(Some(_)) => {},
-        Ok(None) => {
-            debug!(conversation_id, item_id, "conversation not found for item delete");
-            return Ok(FilterAction::Reject(not_found_response(
-                &conversation_not_found_message(conversation_id),
-            )?));
-        },
-        Err(e) => return Ok(FilterAction::Reject(store_error_response(&e)?)),
-    };
-
-    match store.delete_item_and_sync_messages(conversation_id, item_id).await {
-        Ok(true) => {
+    match store.delete_item_and_get_conversation(conversation_id, item_id).await {
+        Ok(Some(record)) => {
             debug!(conversation_id, item_id, "conversation item deleted");
-            match store.get_conversation(conversation_id).await {
-                Ok(Some(record)) => {
-                    let body = conversation_response(record);
-                    Ok(FilterAction::Reject(json_response(200, &body)?))
-                },
-                Ok(None) => Ok(FilterAction::Reject(not_found_response(
-                    &conversation_not_found_message(conversation_id),
-                )?)),
-                Err(e) => Ok(FilterAction::Reject(store_error_response(&e)?)),
-            }
+            let body = ConversationResource::new(
+                record.conversation_id,
+                record.created_at,
+                Metadata::from_value(record.metadata),
+            );
+            Ok(FilterAction::Reject(json_response(200, &body)?))
         },
-        Ok(false) => {
+        Ok(None) => {
             debug!(conversation_id, item_id, "conversation item not found for delete");
             Ok(FilterAction::Reject(not_found_response(&item_not_found_message(
                 item_id,
@@ -548,13 +525,6 @@ pub(super) fn generated_item_id(ctx: &HttpFilterContext<'_>) -> String {
     format!("item_{raw_id}")
 }
 
-/// Decode a URI path parameter the same way clients encode path segments.
-fn decode_path_segment<'a>(kind: &str, value: &'a str) -> Result<Cow<'a, str>, String> {
-    percent_decode_str(value)
-        .decode_utf8()
-        .map_err(|e| format!("{kind} path segment must be valid UTF-8: {e}"))
-}
-
 /// Decode a path parameter or return the invalid-input rejection.
 fn decoded_path_param<'a>(
     kind: &'static str,
@@ -592,12 +562,19 @@ fn conversation_items_response(
         } else if index + 1 == record_count {
             last_id = record.item_id;
         }
-        let mut item_data = record.item_data;
-        project_item(&mut item_data, includes);
-        data.push(ConversationItem::from_value(item_data));
+        data.push(conversation_item_response(record.item_data, includes));
     }
 
     ConversationItemList::new(data, has_more, first_id, last_id)
+}
+
+/// Project stored items for list and retrieve without copying their JSON.
+fn conversation_item_response(mut item: Value, includes: IncludeFields) -> ConversationItem {
+    if let Some(map) = item.as_object_mut() {
+        normalize_legacy_mcp_error(map);
+    }
+    project_item(&mut item, includes);
+    ConversationItem::from_value(item)
 }
 
 /// Parse and validate cursor-based pagination parameters from a query string.
@@ -705,15 +682,7 @@ fn json_response<T: Serialize + ?Sized>(status: u16, body: &T) -> Result<Rejecti
 
 /// Build a 400 JSON response for invalid input.
 fn invalid_input_response(message: &str) -> Result<Rejection, FilterError> {
-    json_response(
-        400,
-        &serde_json::json!({
-            "error": {
-                "message": message,
-                "type": "invalid_request_error",
-            }
-        }),
-    )
+    invalid_input_response_with(message, None, None)
 }
 
 /// Build a 400 JSON response with optional OpenAI error code and parameter.
@@ -724,14 +693,7 @@ fn invalid_input_response_with(
 ) -> Result<Rejection, FilterError> {
     json_response(
         400,
-        &serde_json::json!({
-            "error": {
-                "message": message,
-                "type": "invalid_request_error",
-                "code": code,
-                "param": param,
-            }
-        }),
+        &crate::openai::error::ErrorResponse::new(message, "invalid_request_error", code, param),
     )
 }
 
@@ -758,12 +720,7 @@ fn classify_update_error(msg: &str) -> Result<Rejection, FilterError> {
 fn not_found_response(message: &str) -> Result<Rejection, FilterError> {
     json_response(
         404,
-        &serde_json::json!({
-            "error": {
-                "message": message,
-                "type": "invalid_request_error",
-            }
-        }),
+        &crate::openai::error::ErrorResponse::new(message, "invalid_request_error", None, None),
     )
 }
 
@@ -789,28 +746,12 @@ fn existing_item_id_message(item_id: &str) -> String {
 
 /// Build a 500 JSON response from a store error.
 fn store_error_response(error: &StoreError) -> Result<Rejection, FilterError> {
-    let message = match error {
-        StoreError::InvalidInput(msg) => {
-            return json_response(
-                400,
-                &serde_json::json!({
-                    "error": {
-                        "message": msg,
-                        "type": "invalid_request_error",
-                    }
-                }),
-            );
-        },
-        _ => "Internal server error.",
-    };
+    if let StoreError::InvalidInput(message) = error {
+        return invalid_input_response(message);
+    }
     json_response(
         500,
-        &serde_json::json!({
-            "error": {
-                "message": message,
-                "type": "server_error",
-            }
-        }),
+        &crate::openai::error::ErrorResponse::new("Internal server error.", "server_error", None, None),
     )
 }
 
@@ -820,6 +761,38 @@ fn store_error_response(error: &StoreError) -> Result<Rejection, FilterError> {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing, reason = "tests")]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_mcp_errors_normalize_at_the_read_boundary() {
+        let legacy = serde_json::json!({
+            "type": "mcp_call", "id": "mcp_legacy", "status": "failed",
+            "server_label": "weather", "name": "lookup", "arguments": "{}",
+            "output": null, "error": "legacy failure",
+        });
+        let item = conversation_item_response(legacy, IncludeFields::default());
+        let output = serde_json::to_value(item).unwrap();
+        assert_eq!(
+            output["error"],
+            serde_json::json!({
+                "type": "mcp_tool_execution_error", "content": "legacy failure",
+            }),
+            "legacy errors must be tagged before serialization"
+        );
+        assert!(
+            super::super::item_schema::validate_output_item(&output).is_ok(),
+            "normalized legacy MCP output must satisfy the contract"
+        );
+
+        for error in [
+            serde_json::json!({"type": "mcp_protocol_error", "code": -1, "message": "failed"}),
+            Value::Null,
+        ] {
+            let input = serde_json::json!({"type": "mcp_call", "error": error});
+            let output =
+                serde_json::to_value(conversation_item_response(input.clone(), IncludeFields::default())).unwrap();
+            assert_eq!(output, input, "structured and null errors must not change");
+        }
+    }
 
     // -------------------------------------------------------------------------
     // store_error_response

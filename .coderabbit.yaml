@@ -24,7 +24,8 @@
 #
 # CodeRabbit supplements human review; it does not replace it. Every
 # contributor remains responsible for the code they submit, per the Code
-# Responsibility section of .github/CONTRIBUTING.md.
+# Responsibility section of
+# https://github.com/praxis-proxy/conventions/blob/main/docs/conventions.md#code-responsibility.
 
 inheritance: true
 
@@ -45,6 +46,15 @@ reviews:
     - "!tests/integration/fixtures/inference/recordings/**"
 
   path_instructions:
+    - path: "{apis,filters}/src/**"
+      instructions: |
+        Review against the protocol spec Praxis speaks (SSE, MCP, OpenAI,
+        Anthropic, etc.). Let upstream violations fail. Decline suggestions
+        for lenient parsing, synthetic terminators, or retries that only help
+        a spec-violating upstream, and cite the relevant spec section.
+        Flag gaps for permitted behavior, including SHOULD-level choices such
+        as an MCP server keeping an SSE stream open after its response.
+
     # ---------------------------------------------------------------
     # Cross-cutting apis/ conventions
     # ---------------------------------------------------------------
@@ -53,7 +63,8 @@ reviews:
         Comments answer WHY, not WHAT. Flag comments that narrate runtime
         behavior ("parse the config", "reject the request", "skip this
         filter") — that narration belongs in a tracing::debug!/trace!/info!
-        call, not a comment (see .github/CONTRIBUTING.md, Comments vs Tracing).
+        call, not a comment (see
+        https://github.com/praxis-proxy/conventions/blob/main/docs/conventions.md#comments-vs-tracing).
 
     - path: "apis/src/json_body.rs"
       instructions: |
@@ -163,11 +174,10 @@ reviews:
 
     - path: "apis/src/openai/responses/store/**"
       instructions: |
-        Keep persistence durable-before-observable: the record must be upserted
-        synchronously (block_in_place + Handle::block_on) before the completed
-        response is released to the client, so a following DELETE cannot race
-        the upsert. Flag async/fire-and-forget persistence or releasing the
-        final chunk before the upsert.
+        The response-body hook must await the upsert before releasing the
+        completed response so a following DELETE cannot race the write.
+        Flag detached writes or releasing a terminal frame before the record
+        and any captured replay events are durable.
 
         Locally owned endpoints (GET/DELETE, persistence, rehydrate) must
         reject with 500 on store-init failure and never fall through to the

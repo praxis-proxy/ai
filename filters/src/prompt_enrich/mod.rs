@@ -20,6 +20,8 @@ mod tests;
 use async_trait::async_trait;
 use bytes::Bytes;
 use praxis_ai_apis::json_body::replace_json_body;
+#[cfg(feature = "openai-responses")]
+use praxis_ai_apis::openai::AgenticBudgetPolicy;
 use praxis_filter::{
     BodyAccess, BodyMode, FilterAction, FilterError, HttpFilter, HttpFilterContext, Rejection, parse_filter_config,
 };
@@ -44,6 +46,17 @@ use self::config::{InvalidBodyBehavior, PromptEnrichConfig, message_to_value, va
 ///
 /// In chains that also use `json_body_field` or
 /// `model_to_header`, place `prompt_enrich` first.
+///
+/// Request buffering inherits the pipeline's `max_request_bytes` and
+/// `max_buffer_bytes`. Optional `max_body_bytes` is a hard processing limit:
+/// bodies larger than it return HTTP 413 before parsing, independently of
+/// other filters' buffer declarations. The limit applies to the body received
+/// by this filter, before its own rewriting or enrichment.
+///
+/// Omitting the limit removes the former implicit 10 MiB filter cap; pipeline
+/// limits still apply. Existing positive values remain valid and are now
+/// enforced even when another filter requests a larger shared buffer. Zero
+/// remains invalid; YAML `null` behaves like omission.
 ///
 /// # YAML configuration
 ///
@@ -79,8 +92,12 @@ pub struct PromptEnrichFilter {
     /// Pre-serialized messages to append after existing messages.
     append: Vec<serde_json::Value>,
 
-    /// Maximum request body size to buffer.
-    max_body_bytes: usize,
+    /// Per-request charge for copies of the configured messages during enrichment.
+    #[cfg(feature = "openai-responses")]
+    enrichment_charge: usize,
+
+    /// Optional hard request-body processing limit, independent of shared buffering.
+    max_body_bytes: Option<usize>,
 
     /// Behavior when the body cannot be enriched.
     on_invalid: InvalidBodyBehavior,
@@ -113,11 +130,15 @@ impl PromptEnrichFilter {
         let cfg: PromptEnrichConfig = parse_filter_config("prompt_enrich", config)?;
         validate_config(&cfg)?;
 
-        let prepend = cfg.prepend.iter().map(message_to_value).collect();
-        let append = cfg.append.iter().map(message_to_value).collect();
+        let prepend: Vec<_> = cfg.prepend.iter().map(message_to_value).collect();
+        let append: Vec<_> = cfg.append.iter().map(message_to_value).collect();
+        #[cfg(feature = "openai-responses")]
+        let enrichment_charge = configured_enrichment_charge(&prepend, &append);
 
         Ok(Box::new(Self {
             append,
+            #[cfg(feature = "openai-responses")]
+            enrichment_charge,
             max_body_bytes: cfg.max_body_bytes,
             on_invalid: cfg.on_invalid,
             prepend,
@@ -136,18 +157,24 @@ impl HttpFilter for PromptEnrichFilter {
     }
 
     fn request_body_access(&self) -> BodyAccess {
-        BodyAccess::ReadWrite
+        BodyAccess::ReadWrite(praxis_filter::BodyRequirement::Optional)
     }
 
     fn request_body_mode(&self) -> BodyMode {
-        BodyMode::StreamBuffer {
-            max_bytes: Some(self.max_body_bytes),
-        }
+        BodyMode::StreamBuffer { max_bytes: None }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the budgeted body preflight and enrichment share one borrowed body"
+    )]
     async fn on_request_body(
         &self,
-        _ctx: &mut HttpFilterContext<'_>,
+        #[cfg_attr(
+            not(feature = "openai-responses"),
+            expect(unused_variables, reason = "the budgeted create guard is feature-gated")
+        )]
+        ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,
         end_of_stream: bool,
     ) -> Result<FilterAction, FilterError> {
@@ -158,6 +185,17 @@ impl HttpFilter for PromptEnrichFilter {
         let Some(raw) = body.as_ref() else {
             return Ok(FilterAction::Continue);
         };
+
+        if self.max_body_bytes.is_some_and(|limit| raw.len() > limit) {
+            return Ok(FilterAction::Reject(Rejection::status(413)));
+        }
+
+        #[cfg(feature = "openai-responses")]
+        let budget_policy = budgeted_create_policy(ctx);
+        #[cfg(feature = "openai-responses")]
+        if budget_policy.is_some_and(|policy| !policy.has_body_headroom(ctx, raw, 0)) {
+            return Ok(reject_retained_enrichment_budget());
+        }
 
         let mut value: serde_json::Value = match serde_json::from_slice(raw) {
             Ok(v) => v,
@@ -171,6 +209,11 @@ impl HttpFilter for PromptEnrichFilter {
             ));
         };
 
+        #[cfg(feature = "openai-responses")]
+        if budget_policy.is_some_and(|policy| !policy.reserve_body_projection(ctx, raw, self.enrichment_charge)) {
+            return Ok(reject_retained_enrichment_budget());
+        }
+
         messages.splice(0..0, self.prepend.iter().cloned());
         messages.extend(self.append.iter().cloned());
 
@@ -179,6 +222,39 @@ impl HttpFilter for PromptEnrichFilter {
 
         Ok(FilterAction::Continue)
     }
+}
+
+/// Find the budget only for a Responses create on this listener.
+#[cfg(feature = "openai-responses")]
+fn budgeted_create_policy(ctx: &HttpFilterContext<'_>) -> Option<AgenticBudgetPolicy> {
+    (ctx.request.method == http::Method::POST && ctx.request.uri.path().trim_end_matches('/') == "/v1/responses")
+        .then(|| ctx.extensions.get::<AgenticBudgetPolicy>().copied())
+        .flatten()
+}
+
+/// Charge configured JSON at construction, before request-time cloning.
+#[cfg(feature = "openai-responses")]
+fn configured_enrichment_charge(prepend: &[serde_json::Value], append: &[serde_json::Value]) -> usize {
+    prepend
+        .iter()
+        .chain(append)
+        .try_fold(0_usize, |total, message| {
+            let bytes = serde_json::to_vec(message).ok()?;
+            total.checked_add(AgenticBudgetPolicy::input_charge(&bytes)?)
+        })
+        .unwrap_or(usize::MAX)
+}
+
+/// Reject an enrichment projection that exceeds the listener's retained budget.
+#[cfg(feature = "openai-responses")]
+fn reject_retained_enrichment_budget() -> FilterAction {
+    FilterAction::Reject(
+        Rejection::status(413)
+            .with_header("content-type", "application/json")
+            .with_body(Bytes::from_static(
+                br#"{"error":{"type":"invalid_request_error","message":"Prompt enrichment exceeds a processing limit set by the platform administrator.","param":null,"code":"invalid_request_error"}}"#,
+            )),
+    )
 }
 
 // -----------------------------------------------------------------------------

@@ -9,6 +9,7 @@
 //! [`SubRequestClient`]: praxis_core::subrequest::SubRequestClient
 
 use std::{
+    future::Future,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -23,7 +24,7 @@ use praxis_filter::{
     HttpFilterContext, IterationState, PendingCredentials, RequestExtensions, StagedUpstream, StagedUpstreamFallback,
     SubrequestRuntime,
 };
-use secrecy::{ExposeSecret as _, SecretString};
+use secrecy::ExposeSecret as _;
 use serde_json::Value;
 use tracing::{debug, warn};
 
@@ -33,12 +34,13 @@ use super::{
 };
 use crate::{
     callout_identity::CalloutIdentity,
+    credential_source::SecretHandle,
     subrequest::{SubRequest, SubRequestClient, SubResponse},
 };
 
 /// Response body cap for search callouts (1 MiB). Distinct from
 /// `max_body_bytes` which governs inbound request buffering.
-const MAX_SEARCH_RESPONSE_BYTES: usize = 1_048_576;
+pub(crate) const MAX_SEARCH_RESPONSE_BYTES: usize = 1_048_576;
 
 // -----------------------------------------------------------------------------
 // SearchResult
@@ -64,6 +66,9 @@ pub(crate) struct SearchResult {
 pub(crate) enum SearchOutcome {
     /// Search succeeded. An empty vector is a successful zero-result search.
     Results(Vec<SearchResult>),
+    /// The request-wide retained-payload allowance stopped body collection.
+    /// This must terminate the logical response, not become a provider failure.
+    RetainedLimitExceeded,
     /// Search failed — timeout, transport error, non-2xx status, oversized
     /// response, or unparseable body. Callers continue with a truthful failed
     /// tool result rather than exposing provider details to the client.
@@ -104,12 +109,7 @@ impl CalloutContext {
     /// lifetime; the clone only bumps a refcount.
     pub(crate) fn from_filter_context(ctx: &HttpFilterContext<'_>) -> Self {
         Self {
-            runtime: SubrequestRuntime::new(
-                ctx.client_addr,
-                ctx.downstream_tls,
-                ctx.peer_identity.clone(),
-                ctx.request_start,
-            ),
+            runtime: SubrequestRuntime::from_context(ctx),
             depth: current_outbound_depth(ctx),
         }
     }
@@ -153,8 +153,10 @@ pub(crate) struct SearchClient {
     timeout: Duration,
     /// Search backend provider.
     provider: SearchProvider,
-    /// API key for the search provider.
-    api_key: SecretString,
+    /// Published handle to the shared provider API key. A `None` payload (a
+    /// post-startup rotation gap) fails the callout closed rather than dialing
+    /// the provider unauthenticated.
+    api_key: SecretHandle,
     /// Default search context size.
     default_context_size: SearchContextSize,
     /// Override the provider's default API base URL.
@@ -258,26 +260,33 @@ fn is_iso_3166_alpha2(country: &str) -> bool {
 impl SearchClient {
     /// Build a search client from validated filter config.
     ///
+    /// The API key is already validated as a legal HTTP header value when its
+    /// [`SecretHandle`] is published (see `build_config`); the handle is cloned
+    /// here (a cheap `Arc` bump) so request-time staging always reads the live
+    /// token.
+    ///
     /// # Errors
     ///
-    /// Returns [`FilterError`] if the API key header value is
-    /// not valid ASCII.
+    /// Returns [`FilterError`] if the effective base URL does not yield a
+    /// bindable `host:port` authority.
     pub(crate) fn from_config(
         filter_name: &'static str,
         config: &ValidatedConfig,
         subrequest_client: SubRequestClient,
     ) -> Result<Self, FilterError> {
-        http::HeaderValue::from_str(config.api_key.expose_secret())
-            .map_err(|e| FilterError::from(format!("{filter_name}: invalid API key header value: {e}")))?;
         // Validate up front that the effective base URL yields a bindable
         // `host:port` authority: a malformed authority would otherwise only
         // surface at callout time, silently dropping the deferred credential and
         // dialing the provider unauthenticated. Every provider defers a header
         // credential bound to this authority.
-        let base = config
+        // Strip trailing slashes once at construction so `/api` and `/api/`
+        // produce the same provider endpoint when builders append `/…` paths.
+        // Matches `openai/api_client` and `file_search_dispatch` base handling.
+        let base_url = config
             .base_url
             .as_deref()
-            .unwrap_or_else(|| default_base_url(config.provider));
+            .map(|base| base.trim_end_matches('/').to_owned());
+        let base = base_url.as_deref().unwrap_or_else(|| default_base_url(config.provider));
         credential_authority(base)
             .map_err(|e| FilterError::from(format!("{filter_name}: invalid search base URL: {e}")))?;
         Ok(Self {
@@ -286,7 +295,7 @@ impl SearchClient {
             provider: config.provider,
             api_key: config.api_key.clone(),
             default_context_size: config.default_context_size,
-            base_url: config.base_url.clone(),
+            base_url,
         })
     }
 
@@ -310,6 +319,34 @@ impl SearchClient {
         country: Option<&str>,
         identity: &CalloutIdentity,
     ) -> SearchOutcome {
+        self.search_with_response_limit(
+            outbound,
+            callout,
+            query,
+            context_size,
+            country,
+            identity,
+            MAX_SEARCH_RESPONSE_BYTES,
+        )
+        .await
+    }
+
+    /// Execute a search with a body ceiling derived from the enclosing
+    /// request's retained-payload budget.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the caller supplies identity and the request-wide body ceiling"
+    )]
+    pub(crate) async fn search_with_response_limit(
+        &self,
+        outbound: &Arc<FilterPipeline>,
+        callout: CalloutContext,
+        query: &str,
+        context_size: Option<SearchContextSize>,
+        country: Option<&str>,
+        identity: &CalloutIdentity,
+        response_limit: usize,
+    ) -> SearchOutcome {
         let size = context_size.unwrap_or(self.default_context_size);
         let count = size.result_count();
         debug!(
@@ -330,7 +367,8 @@ impl SearchClient {
             SearchProvider::Tavily => self.build_tavily_request(query, size),
             SearchProvider::You => self.build_you_request(query, count, country),
         };
-        self.execute_search(outbound, callout, &url, request, identity).await
+        self.execute_search_with_limit(outbound, callout, &url, request, identity, response_limit)
+            .await
     }
 
     /// Provider name for diagnostics and client-facing rejection messages.
@@ -423,6 +461,7 @@ impl SearchClient {
         clippy::too_many_arguments,
         reason = "threads the caller's per-callout identity through the fixed staging chain"
     )]
+    #[cfg(test)]
     async fn execute_search(
         &self,
         outbound: &Arc<FilterPipeline>,
@@ -431,6 +470,27 @@ impl SearchClient {
         request: SubRequest,
         identity: &CalloutIdentity,
     ) -> SearchOutcome {
+        self.execute_search_with_limit(outbound, callout, url, request, identity, MAX_SEARCH_RESPONSE_BYTES)
+            .await
+    }
+
+    /// Execute one provider request with the selected response body limit.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "staged callout carries the request-wide body ceiling"
+    )]
+    async fn execute_search_with_limit(
+        &self,
+        outbound: &Arc<FilterPipeline>,
+        callout: CalloutContext,
+        url: &str,
+        request: SubRequest,
+        identity: &CalloutIdentity,
+        response_limit: usize,
+    ) -> SearchOutcome {
+        if response_limit == 0 {
+            return SearchOutcome::RetainedLimitExceeded;
+        }
         // A callout receives at most its configured timeout and never a fresh
         // budget beyond the enclosing IRR's absolute request deadline. This is
         // recomputed for every round, so later calls inherit only the time that
@@ -446,11 +506,11 @@ impl SearchClient {
             self.client.clone(),
             callout.runtime,
             callout.depth,
-            MAX_SEARCH_RESPONSE_BYTES,
+            response_limit.min(MAX_SEARCH_RESPONSE_BYTES),
             self.timeout,
         );
-        let result = Self::dispatch_callout(executor, outbound, prepared.request(), extensions, deadline).await;
-        self.map_callout_outcome(result)
+        let result = Self::dispatch_callout(&executor, outbound, prepared.request(), extensions, deadline).await;
+        self.map_callout_outcome(result, response_limit < MAX_SEARCH_RESPONSE_BYTES)
     }
 
     /// Resolve and stage the provider destination for a callout.
@@ -561,15 +621,26 @@ impl SearchClient {
         // divergence (a retargeted or port-shifted callout cannot carry the secret).
         let authority = credential_authority(url)?;
         // Prefer the caller's per-user secret from the configured slot; fall back to
-        // the shared provider key. Both are deferred (never placed on the in-chain
-        // request) and injected by the executor only at the resolved, pinned host.
-        let secret = identity
-            .user_credential()
-            .map_or_else(|| self.api_key.expose_secret(), |user| user.expose_secret());
+        // the shared provider key read from its live handle. Both are deferred
+        // (never placed on the in-chain request) and injected by the executor only
+        // at the resolved, pinned host. A post-startup rotation that publishes no
+        // valid shared key (a `None` payload) fails the callout closed here rather
+        // than dialing the provider unauthenticated.
+        //
         // Assemble the scheme-prefixed header value. The transient String is the
         // same allocation `DeferredCredential::new` wraps in `Zeroizing`, so the
         // secret is wiped on drop; the empty prefix leaves the raw key unchanged.
-        let value = format!("{prefix}{secret}");
+        let value = if let Some(user) = identity.user_credential() {
+            format!("{prefix}{}", user.expose_secret())
+        } else {
+            let snapshot = self.api_key.current();
+            let Some(key) = snapshot.payload.as_deref() else {
+                return Err(FilterError::from(
+                    "web_search: API key unavailable after rotation".to_owned(),
+                ));
+            };
+            format!("{prefix}{key}")
+        };
         let credential = DeferredCredential::new(&authority, header, value)?;
         let mut pending = PendingCredentials::new();
         pending.push(credential);
@@ -578,18 +649,16 @@ impl SearchClient {
 
     /// Run the prepared callout through the outbound chain executor.
     ///
-    /// Kept as a dedicated leaf so the executor's large run future is boxed in a
-    /// minimal frame: the box keeps this future's state machine small (satisfies
-    /// `large_futures`) while the surrounding locals stay off the stack that
-    /// materializes the box (satisfies `large_stack_frames`).
-    async fn dispatch_callout(
-        executor: FilteredSubrequestExecutor,
-        outbound: &Arc<FilterPipeline>,
-        request: &SubRequest,
+    /// Borrow the executor and box its future in a synchronous frame so
+    /// constructing the box needs only the callout arguments and future.
+    fn dispatch_callout<'call>(
+        executor: &'call FilteredSubrequestExecutor,
+        outbound: &'call Arc<FilterPipeline>,
+        request: &'call SubRequest,
         extensions: RequestExtensions,
         deadline: Instant,
-    ) -> Result<CalloutOutcome, FilterError> {
-        Box::pin(executor.run_classified(outbound, request, extensions, deadline)).await
+    ) -> impl Future<Output = Result<CalloutOutcome, FilterError>> + 'call {
+        Box::pin(executor.run_classified(outbound, request, extensions, deadline))
     }
 
     /// Map the executor's classified callout outcome to a [`SearchOutcome`].
@@ -601,9 +670,9 @@ impl SearchClient {
     /// loop and never surfaces a provider-response status to the client, so
     /// [`CalloutOutcome::ResponseTooLarge`] fails the callout closed — the model
     /// then continues with a truthful "search unavailable" result.
-    fn map_callout_outcome(&self, result: Result<CalloutOutcome, FilterError>) -> SearchOutcome {
+    fn map_callout_outcome(&self, result: Result<CalloutOutcome, FilterError>, request_limited: bool) -> SearchOutcome {
         match result {
-            Ok(outcome) => self.map_callout_success(outcome),
+            Ok(outcome) => self.map_callout_success(outcome, request_limited),
             Err(e) => {
                 warn!(provider = self.provider.as_str(), error = %e, "search callout failed");
                 SearchOutcome::Failed
@@ -615,7 +684,7 @@ impl SearchClient {
     /// [`SearchOutcome`], failing closed on anything but a bounded buffered
     /// response. Split from [`map_callout_outcome`](Self::map_callout_outcome)
     /// so each stays within the cognitive-complexity budget.
-    fn map_callout_success(&self, outcome: CalloutOutcome) -> SearchOutcome {
+    fn map_callout_success(&self, outcome: CalloutOutcome, request_limited: bool) -> SearchOutcome {
         match outcome {
             CalloutOutcome::Response(CalloutResponse::Buffered(response)) => self.map_search_result(&response),
             CalloutOutcome::Response(CalloutResponse::Streaming { .. }) => {
@@ -632,7 +701,11 @@ impl SearchClient {
                     limit,
                     "search callout response exceeded the size limit; treating as failed"
                 );
-                SearchOutcome::Failed
+                if request_limited {
+                    SearchOutcome::RetainedLimitExceeded
+                } else {
+                    SearchOutcome::Failed
+                }
             },
             // `CalloutOutcome` is `#[non_exhaustive]`: a future classified outcome
             // fails the callout closed rather than being read as a success.
@@ -880,24 +953,49 @@ fn parse_tavily_results(json: &Value) -> Vec<SearchResult> {
 
 /// Parse You.com Search API results.
 ///
-/// Expected shape: `{ "results": { "web": [ { "title", "url", "description" } ], "news": [...] } }`.
+/// Titles and descriptions are optional. Keep URL-bearing results and fall back
+/// to snippets when the provider has no usable description (issue #2186).
 fn parse_you_results(json: &Value) -> Vec<SearchResult> {
     ["web", "news"]
         .into_iter()
         .filter_map(|section| json.get("results")?.get(section)?.as_array())
         .flatten()
         .filter_map(|result| {
+            let url = result.get("url")?.as_str().filter(|url| !url.trim().is_empty())?;
+            let title = result
+                .get("title")
+                .and_then(Value::as_str)
+                .filter(|title| !title.trim().is_empty())
+                .unwrap_or(url);
             Some(SearchResult {
-                title: result.get("title")?.as_str()?.to_owned(),
-                url: result.get("url")?.as_str()?.to_owned(),
-                snippet: result
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned(),
+                title: title.to_owned(),
+                url: url.to_owned(),
+                snippet: you_result_snippet(result),
             })
         })
         .collect()
+}
+
+/// Prefer a usable You.com description, falling back to its nonblank excerpts.
+fn you_result_snippet(result: &Value) -> String {
+    result
+        .get("description")
+        .and_then(Value::as_str)
+        .filter(|description| !description.trim().is_empty())
+        .map_or_else(
+            || {
+                result
+                    .get("snippets")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .filter(|snippet| !snippet.trim().is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            },
+            str::to_owned,
+        )
 }
 
 // -----------------------------------------------------------------------------
@@ -922,8 +1020,15 @@ mod tests {
     use praxis_core::connectivity::Upstream;
     use secrecy::SecretString;
     use serde_json::json;
+    use zeroize::Zeroizing;
 
     use super::*;
+    use crate::web_search::config::MAX_SEARCH_QUERY_BYTES;
+
+    /// Build a fixed, non-watched API-key handle for provider tests.
+    fn test_api_key(key: &str) -> SecretHandle {
+        SecretHandle::from_snapshot_for_test(Some(Zeroizing::new(key.to_owned())))
+    }
 
     fn test_subrequest_client() -> SubRequestClient {
         // Build the TLS connector (and its one-time macOS platform-cert load) once
@@ -1036,10 +1141,11 @@ mod tests {
     fn build_you_request_defers_api_key_and_sends_body() {
         let config = ValidatedConfig {
             provider: SearchProvider::You,
-            api_key: SecretString::from("test-key".to_owned()),
+            api_key: test_api_key("test-key"),
             default_context_size: SearchContextSize::Medium,
             timeout_ms: 5000,
             max_body_bytes: 64 * 1024 * 1024,
+            max_query_bytes: MAX_SEARCH_QUERY_BYTES,
             base_url: None,
             user_credential: None,
         };
@@ -1072,10 +1178,11 @@ mod tests {
     fn test_client_for(provider: SearchProvider) -> SearchClient {
         let config = ValidatedConfig {
             provider,
-            api_key: SecretString::from("test-key".to_owned()),
+            api_key: test_api_key("test-key"),
             default_context_size: SearchContextSize::Medium,
             timeout_ms: 5000,
             max_body_bytes: 64 * 1024 * 1024,
+            max_query_bytes: MAX_SEARCH_QUERY_BYTES,
             base_url: None,
             user_credential: None,
         };
@@ -1100,10 +1207,11 @@ mod tests {
     fn brave_config_with_shared_key(shared: &str) -> ValidatedConfig {
         ValidatedConfig {
             provider: SearchProvider::Brave,
-            api_key: SecretString::from(shared.to_owned()),
+            api_key: test_api_key(shared),
             default_context_size: SearchContextSize::Medium,
             timeout_ms: 5000,
             max_body_bytes: 64 * 1024 * 1024,
+            max_query_bytes: MAX_SEARCH_QUERY_BYTES,
             base_url: None,
             user_credential: None,
         }
@@ -1183,13 +1291,76 @@ mod tests {
     }
 
     #[test]
+    fn parse_you_results_preserves_optional_titles_and_snippets() {
+        let results = parse_you_results(&json!({"results": {
+            "web": [
+                {"url": "https://example.org/untitled", "snippets": ["first excerpt", "second excerpt"]},
+                {"title": "Titled", "url": "https://example.org/empty", "description": "", "snippets": ["third excerpt"]},
+                {"title": "Control", "url": "https://example.org/control", "description": "original description", "snippets": ["unused fallback"]}
+            ],
+            "news": [{"url": "https://example.org/news", "snippets": ["news excerpt"]}]
+        }}));
+
+        assert_eq!(results.len(), 4);
+        assert_eq!(results[0].title, "https://example.org/untitled");
+        assert_eq!(results[0].url, "https://example.org/untitled");
+        assert_eq!(results[0].snippet, "first excerpt\nsecond excerpt");
+        assert_eq!(results[1].title, "Titled");
+        assert_eq!(results[1].snippet, "third excerpt");
+        assert_eq!(results[2].snippet, "original description");
+        assert_eq!(results[3].title, "https://example.org/news");
+        assert_eq!(results[3].snippet, "news excerpt");
+    }
+
+    #[test]
+    fn parse_you_results_uses_nonblank_fallbacks() {
+        for title in [Value::Null, json!(""), json!(" \t")] {
+            for description in [Value::Null, json!(""), json!(" \n")] {
+                let results = parse_you_results(&json!({"results": {"web": [{
+                    "url": "https://example.org/fallback",
+                    "title": title,
+                    "description": description,
+                    "snippets": ["", " \t", "first", "second"]
+                }]}}));
+                assert_eq!(results.len(), 1);
+                assert_eq!(results[0].title, "https://example.org/fallback");
+                assert_eq!(results[0].snippet, "first\nsecond");
+            }
+        }
+    }
+
+    #[test]
+    fn parse_you_results_keeps_urls_without_excerpt_text() {
+        for snippets in [Value::Null, json!([]), json!(["", " \t"])] {
+            let results = parse_you_results(&json!({"results": {"web": [{
+                "url": "https://example.org/url-only", "snippets": snippets
+            }]}}));
+            assert_eq!(results.len(), 1);
+            assert_eq!(results[0].snippet, "");
+        }
+        let results = parse_you_results(&json!({"results": {"web": [{"url": "https://example.org/url-only"}]}}));
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].snippet, "");
+    }
+
+    #[test]
+    fn parse_you_results_requires_a_usable_url() {
+        let results = parse_you_results(&json!({"results": {"web": [
+            {"title": "Missing", "snippets": ["no URL"]},
+            {"url": null}, {"url": 42}, {"url": ""}, {"url": " \t"}
+        ]}}));
+        assert!(results.is_empty());
+    }
+
+    #[test]
     fn search_client_from_config() {
         let config = ValidatedConfig {
             provider: SearchProvider::Brave,
-            api_key: SecretString::from("test-key".to_owned()),
+            api_key: test_api_key("test-key"),
             default_context_size: SearchContextSize::Medium,
             timeout_ms: 5000,
             max_body_bytes: 64 * 1024 * 1024,
+            max_query_bytes: MAX_SEARCH_QUERY_BYTES,
             base_url: None,
             user_credential: None,
         };
@@ -1198,24 +1369,30 @@ mod tests {
     }
 
     #[test]
-    fn invalid_api_key_diagnostic_names_owner() {
+    fn staged_credentials_fail_closed_when_shared_key_unavailable() {
+        // A post-startup rotation that publishes no valid token leaves the handle
+        // payload `None`. Staging the shared provider key must fail closed rather
+        // than dialing the provider unauthenticated. The key header value is
+        // validated when the handle is published, so `from_config` still builds.
         let config = ValidatedConfig {
             provider: SearchProvider::Brave,
-            api_key: SecretString::from("invalid\nkey".to_owned()),
+            api_key: SecretHandle::from_snapshot_for_test(None),
             default_context_size: SearchContextSize::Medium,
             timeout_ms: 5000,
             max_body_bytes: 64 * 1024 * 1024,
+            max_query_bytes: MAX_SEARCH_QUERY_BYTES,
             base_url: None,
             user_credential: None,
         };
-
-        let error = SearchClient::from_config("anthropic_web_search", &config, test_subrequest_client()).unwrap_err();
-
+        let client = SearchClient::from_config("test", &config, test_subrequest_client()).unwrap();
+        let (url, _) = client.build_brave_request("test", 5, None);
+        let error = client
+            .staged_credentials(&url, &shared_key_identity())
+            .err()
+            .expect("a None shared-key payload must fail staging closed");
         assert!(
-            error
-                .to_string()
-                .contains("anthropic_web_search: invalid API key header value"),
-            "diagnostic should name the owning filter: {error}"
+            error.to_string().contains("API key unavailable after rotation"),
+            "the fail-closed error should explain the rotation gap: {error}"
         );
     }
 
@@ -1223,10 +1400,11 @@ mod tests {
     fn base_url_overrides_brave_url() {
         let config = ValidatedConfig {
             provider: SearchProvider::Brave,
-            api_key: SecretString::from("test-key".to_owned()),
+            api_key: test_api_key("test-key"),
             default_context_size: SearchContextSize::Medium,
             timeout_ms: 5000,
             max_body_bytes: 64 * 1024 * 1024,
+            max_query_bytes: MAX_SEARCH_QUERY_BYTES,
             base_url: Some("http://localhost:9999".into()),
             user_credential: None,
         };
@@ -1242,10 +1420,11 @@ mod tests {
     fn base_url_overrides_tavily_url() {
         let config = ValidatedConfig {
             provider: SearchProvider::Tavily,
-            api_key: SecretString::from("test-key".to_owned()),
+            api_key: test_api_key("test-key"),
             default_context_size: SearchContextSize::Medium,
             timeout_ms: 5000,
             max_body_bytes: 64 * 1024 * 1024,
+            max_query_bytes: MAX_SEARCH_QUERY_BYTES,
             base_url: Some("http://localhost:9999".into()),
             user_credential: None,
         };
@@ -1261,10 +1440,11 @@ mod tests {
     fn base_url_overrides_you_url() {
         let config = ValidatedConfig {
             provider: SearchProvider::You,
-            api_key: SecretString::from("test-key".to_owned()),
+            api_key: test_api_key("test-key"),
             default_context_size: SearchContextSize::Medium,
             timeout_ms: 5000,
             max_body_bytes: 64 * 1024 * 1024,
+            max_query_bytes: MAX_SEARCH_QUERY_BYTES,
             base_url: Some("http://localhost:9999".into()),
             user_credential: None,
         };
@@ -1273,6 +1453,63 @@ mod tests {
         assert!(
             url.starts_with("http://localhost:9999/"),
             "base_url should override the default You.com URL; got: {url}"
+        );
+    }
+
+    fn client_with_base(provider: SearchProvider, base: &str) -> SearchClient {
+        let config = ValidatedConfig {
+            provider,
+            api_key: test_api_key("test-key"),
+            default_context_size: SearchContextSize::Medium,
+            timeout_ms: 5000,
+            max_body_bytes: 64 * 1024 * 1024,
+            max_query_bytes: MAX_SEARCH_QUERY_BYTES,
+            base_url: Some(base.into()),
+            user_credential: None,
+        };
+        SearchClient::from_config("test", &config, test_subrequest_client()).unwrap()
+    }
+
+    #[test]
+    fn from_config_strips_trailing_slash_on_base_url() {
+        let client = client_with_base(SearchProvider::Tavily, "http://127.0.0.1:9999/api/");
+        assert_eq!(client.effective_base_url(), "http://127.0.0.1:9999/api");
+    }
+
+    #[test]
+    fn trailing_slash_base_url_matches_bare_tavily_path() {
+        let bare = client_with_base(SearchProvider::Tavily, "http://127.0.0.1:9999/api");
+        let trailing = client_with_base(SearchProvider::Tavily, "http://127.0.0.1:9999/api/");
+        let (bare_url, _) = bare.build_tavily_request("q", SearchContextSize::Medium);
+        let (trailing_url, _) = trailing.build_tavily_request("q", SearchContextSize::Medium);
+        assert_eq!(bare_url, trailing_url);
+        assert_eq!(bare_url, "http://127.0.0.1:9999/api/search");
+    }
+
+    #[test]
+    fn trailing_slash_base_url_matches_bare_you_path() {
+        let bare = client_with_base(SearchProvider::You, "http://127.0.0.1:9999/api");
+        let trailing = client_with_base(SearchProvider::You, "http://127.0.0.1:9999/api/");
+        let (bare_url, _) = bare.build_you_request("q", 5, None);
+        let (trailing_url, _) = trailing.build_you_request("q", 5, None);
+        assert_eq!(bare_url, trailing_url);
+        assert_eq!(bare_url, "http://127.0.0.1:9999/api/v1/search");
+    }
+
+    #[test]
+    fn trailing_slash_base_url_matches_bare_brave_path() {
+        let bare = client_with_base(SearchProvider::Brave, "http://127.0.0.1:9999/api");
+        let trailing = client_with_base(SearchProvider::Brave, "http://127.0.0.1:9999/api/");
+        let (bare_url, _) = bare.build_brave_request("q", 5, None);
+        let (trailing_url, _) = trailing.build_brave_request("q", 5, None);
+        assert_eq!(bare_url, trailing_url);
+        assert!(
+            bare_url.starts_with("http://127.0.0.1:9999/api/res/v1/web/search?"),
+            "Brave path must keep a single separator after the base prefix; got {bare_url}"
+        );
+        assert!(
+            !bare_url.contains("/api//"),
+            "Brave must not double the separator after a path-prefix base; got {bare_url}"
         );
     }
 
@@ -1442,10 +1679,11 @@ mod tests {
     fn parse_failure_returns_failed() {
         let config = ValidatedConfig {
             provider: SearchProvider::Brave,
-            api_key: SecretString::from("test-key".to_owned()),
+            api_key: test_api_key("test-key"),
             default_context_size: SearchContextSize::Medium,
             timeout_ms: 5000,
             max_body_bytes: 64 * 1024 * 1024,
+            max_query_bytes: MAX_SEARCH_QUERY_BYTES,
             base_url: None,
             user_credential: None,
         };
@@ -1461,10 +1699,11 @@ mod tests {
     fn parse_empty_results_is_successful_zero_result_search() {
         let config = ValidatedConfig {
             provider: SearchProvider::Brave,
-            api_key: SecretString::from("test-key".to_owned()),
+            api_key: test_api_key("test-key"),
             default_context_size: SearchContextSize::Medium,
             timeout_ms: 5000,
             max_body_bytes: 64 * 1024 * 1024,
+            max_query_bytes: MAX_SEARCH_QUERY_BYTES,
             base_url: None,
             user_credential: None,
         };
@@ -1479,14 +1718,32 @@ mod tests {
     fn test_search_client() -> SearchClient {
         let config = ValidatedConfig {
             provider: SearchProvider::Brave,
-            api_key: SecretString::from("test-key".to_owned()),
+            api_key: test_api_key("test-key"),
             default_context_size: SearchContextSize::Medium,
             timeout_ms: 1000,
             max_body_bytes: 64 * 1024 * 1024,
+            max_query_bytes: MAX_SEARCH_QUERY_BYTES,
             base_url: None,
             user_credential: None,
         };
         SearchClient::from_config("test", &config, test_subrequest_client()).unwrap()
+    }
+
+    #[test]
+    fn request_limited_web_body_overflow_is_distinct_from_provider_failure() {
+        let client = test_search_client();
+        let oversized = || CalloutOutcome::ResponseTooLarge {
+            actual: Some(33),
+            limit: 32,
+        };
+        assert!(matches!(
+            client.map_callout_success(oversized(), false),
+            SearchOutcome::Failed
+        ));
+        assert!(matches!(
+            client.map_callout_success(oversized(), true),
+            SearchOutcome::RetainedLimitExceeded
+        ));
     }
 
     #[test]
@@ -1753,48 +2010,50 @@ mod tests {
         );
     }
 
-    /// Outbound filter that rejects every request, standing in for a security or
-    /// policy filter that denies the callout before it can reach the provider.
+    /// Outbound filter that rejects a request with the expected downstream socket addresses, standing in for a security
+    /// or policy filter that denies the callout before it can reach the provider.
     struct RejectingFilter;
 
     #[async_trait::async_trait]
     impl praxis_filter::HttpFilter for RejectingFilter {
         fn name(&self) -> &'static str {
-            "reject_all"
+            "reject_by_socket"
         }
 
         async fn on_request(
             &self,
-            _ctx: &mut HttpFilterContext<'_>,
+            ctx: &mut HttpFilterContext<'_>,
         ) -> Result<praxis_filter::FilterAction, FilterError> {
+            if ctx.client_socket_addr != Some(([192, 0, 2, 1], 51000).into())
+                || ctx.local_socket_addr != Some(([127, 0, 0, 1], 8080).into())
+            {
+                return Ok(praxis_filter::FilterAction::Continue);
+            }
             Ok(praxis_filter::FilterAction::Reject(praxis_filter::Rejection::status(
                 403,
             )))
         }
     }
 
-    /// Build a bound outbound chain whose sole filter rejects every callout, so
+    /// Build a bound outbound chain whose sole filter checks the parent sockets, so
     /// the executor short-circuits before dialing the provider.
     fn rejecting_outbound() -> Arc<FilterPipeline> {
         let mut registry = praxis_filter::FilterRegistry::with_builtins();
         registry
             .register(
-                "reject_all",
+                "reject_by_socket",
                 praxis_filter::FilterFactory::Http(Arc::new(|_config| Ok(Box::new(RejectingFilter)))),
             )
             .unwrap();
-        let mut entries: Vec<praxis_filter::FilterEntry> = serde_yaml::from_str("- filter: reject_all\n").unwrap();
+        let mut entries: Vec<praxis_filter::FilterEntry> =
+            serde_yaml::from_str("- filter: reject_by_socket\n").unwrap();
         let mut pipeline = FilterPipeline::build(&mut entries, &registry).unwrap();
         pipeline.set_allow_private_upstreams(true);
         Arc::new(pipeline)
     }
 
     #[tokio::test]
-    async fn search_reject_from_outbound_chain_returns_failed() {
-        // Positive control: `search_2xx_with_valid_json_returns_results` proves
-        // this same server and request return results through a non-rejecting
-        // chain. An outbound filter returning `FilterAction::Reject` must
-        // short-circuit that callout to a failed outcome instead.
+    async fn search_outbound_chain_can_reject_by_parent_socket_addresses() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         spawn_http_server(
@@ -1808,21 +2067,19 @@ mod tests {
 
         let client = test_search_client();
         let url = format!("http://{addr}/res/v1/web/search?q=test&count=5");
-        let request = test_get_request();
+        let outbound = rejecting_outbound();
 
-        let outcome = client
-            .execute_search(
-                &rejecting_outbound(),
-                CalloutContext::for_test(),
-                &url,
-                request,
-                &shared_key_identity(),
-            )
-            .await;
-        assert!(
-            matches!(outcome, SearchOutcome::Failed),
-            "an outbound filter rejecting the callout must map to Failed: {outcome:?}"
-        );
+        let parent = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
+        let mut ctx = crate::test_utils::make_filter_context(&parent);
+        ctx.client_socket_addr = Some(([192, 0, 2, 1], 51000).into());
+        ctx.local_socket_addr = Some(([127, 0, 0, 1], 8080).into());
+        let identity = shared_key_identity();
+        let search = |context| client.execute_search(&outbound, context, &url, test_get_request(), &identity);
+        let outcome = search(CalloutContext::from_filter_context(&ctx)).await;
+        assert!(matches!(outcome, SearchOutcome::Failed));
+
+        let addressless = search(CalloutContext::for_test()).await;
+        assert!(matches!(addressless, SearchOutcome::Results(hits) if hits.len() == 1));
     }
 
     /// Spawn a one-shot HTTP server that records the raw request bytes it
@@ -2204,7 +2461,7 @@ mod tests {
         );
         let prepared = target.bind(test_get_request());
         let _outcome =
-            SearchClient::dispatch_callout(executor, &test_outbound(), prepared.request(), extensions, deadline).await;
+            SearchClient::dispatch_callout(&executor, &test_outbound(), prepared.request(), extensions, deadline).await;
     }
 
     #[tokio::test]

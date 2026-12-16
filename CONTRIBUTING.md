@@ -4,7 +4,7 @@ Thank you for your interest in contributing! Start by
 reading the [development conventions]. Submissions that
 do not follow the conventions will be rejected.
 
-[development conventions]: .github/CONTRIBUTING.md
+[development conventions]: https://github.com/praxis-proxy/conventions/blob/main/docs/conventions.md
 
 ## Getting Started
 
@@ -16,6 +16,12 @@ do not follow the conventions will be rejected.
 Requirements are listed in the [development setup guide].
 
 [development setup guide]: docs/developing/getting-started.md#requirements
+
+`make lint-clippy` and `make fmt` refresh the lint toolchains before running,
+matching CI: stable comes from `rust-toolchain.toml`, and rustfmt uses the
+current nightly. Clippy runs through `rustup` so another `cargo` on `PATH`
+cannot select a different compiler. Refresh requires network access; a failed
+refresh stops the target rather than accepting results from an old nightly.
 
 ## Picking Up an Issue
 
@@ -42,7 +48,18 @@ go through the [proposal process].
 CI enforces reviewability on every PR:
 
 - A maximum added lines count of production code (tests, docs, examples excluded)
-- A real description of what and why - `Signed-off-by`
+- No more than three open PRs ready for review per contributor in this
+  repository. Drafts are excluded. When a PR takes its author over the limit,
+  the Praxis bot fails its limit check and skips reviewer assignment. Once
+  the count is back to three or fewer, edit or update the waiting PR to
+  refresh the check and reviewer assignment.
+- Non-empty **Why**, **What**, and **How** sections, plus a related issue.
+  Follow the shared [PR conventions], including the guidance for new filter
+  parameters.
+- Maintainer review starts only after all required CI checks pass. A maintainer
+  assignment signals that review has started; contributors should wait for CI
+  to be green before requesting or expecting that assignment.
+- A `Signed-off-by`
   trailer on every commit (`git commit -s`)
 - Cryptographically signed commits (GPG or SSH)
 - Human authorship: commits authored or signed-off by tools are rejected
@@ -50,4 +67,4 @@ CI enforces reviewability on every PR:
 
 See the [PR conventions] section for details and override labels.
 
-[PR conventions]: .github/CONTRIBUTING.md#pr-review-process
+[PR conventions]: https://github.com/praxis-proxy/conventions/blob/main/docs/conventions.md#pull-request-conventions

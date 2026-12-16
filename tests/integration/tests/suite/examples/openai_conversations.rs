@@ -71,6 +71,74 @@ async fn update_conversation_metadata() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn metadata_character_boundaries_round_trip() {
+    let proxy = start_test_proxy();
+
+    for (key_character, value_character, key_length, value_length) in [
+        ("k", "v", 64, 512),
+        ("é", "界", 64, 512),
+        ("🦀", "😀", 64, 512),
+        ("é", "界", 33, 171),
+    ] {
+        let metadata = serde_json::json!({key_character.repeat(key_length): value_character.repeat(value_length)});
+        let request = serde_json::json!({"metadata": metadata}).to_string();
+        let raw = http_send(proxy.addr(), &json_post("/v1/conversations", &request));
+        assert_eq!(parse_status(&raw), 200, "create at character limits: {raw}");
+        let body: serde_json::Value = serde_json::from_str(&parse_body(&raw)).unwrap();
+        assert_eq!(body["metadata"], metadata);
+        let conv_id = body["id"].as_str().unwrap();
+
+        let updated_metadata =
+            serde_json::json!({value_character.repeat(key_length): key_character.repeat(value_length)});
+        let request = serde_json::json!({"metadata": updated_metadata}).to_string();
+        let raw = http_send(
+            proxy.addr(),
+            &json_post(&format!("/v1/conversations/{conv_id}"), &request),
+        );
+        assert_eq!(parse_status(&raw), 200, "update at character limits: {raw}");
+        let body: serde_json::Value = serde_json::from_str(&parse_body(&raw)).unwrap();
+        assert_eq!(body["metadata"], updated_metadata);
+
+        let raw = http_send(
+            proxy.addr(),
+            &format!("GET /v1/conversations/{conv_id} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
+        );
+        assert_eq!(parse_status(&raw), 200);
+        let body: serde_json::Value = serde_json::from_str(&parse_body(&raw)).unwrap();
+        assert_eq!(body["metadata"], updated_metadata);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn metadata_over_character_limits_is_rejected() {
+    let proxy = start_test_proxy();
+    let conv_id = create_conversation(&proxy, r#"{"metadata":{"topic":"unchanged"}}"#);
+
+    for character in ["a", "é", "界", "🦀"] {
+        for metadata in [
+            serde_json::json!({character.repeat(65): "value"}),
+            serde_json::json!({"key": character.repeat(513)}),
+        ] {
+            let request = serde_json::json!({"metadata": metadata}).to_string();
+            for path in ["/v1/conversations".to_owned(), format!("/v1/conversations/{conv_id}")] {
+                let raw = http_send(proxy.addr(), &json_post(&path, &request));
+                assert_eq!(parse_status(&raw), 400, "over-limit metadata at {path}: {raw}");
+                let body: serde_json::Value = serde_json::from_str(&parse_body(&raw)).unwrap();
+                assert!(body["error"]["message"].as_str().unwrap().contains("characters"));
+            }
+
+            let raw = http_send(
+                proxy.addr(),
+                &format!("GET /v1/conversations/{conv_id} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
+            );
+            assert_eq!(parse_status(&raw), 200);
+            let body: serde_json::Value = serde_json::from_str(&parse_body(&raw)).unwrap();
+            assert_eq!(body["metadata"], serde_json::json!({"topic": "unchanged"}));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn update_conversation_without_metadata_returns_400() {
     let proxy = start_test_proxy();
     let conv_id = create_conversation(&proxy, r#"{"metadata":{"v":"1"}}"#);
@@ -242,6 +310,94 @@ async fn conversation_items_are_handled_locally() {
     assert_eq!(parse_status(&raw), 404, "deleted item should return 404");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tool_search_items_without_call_ids_round_trip_on_create_and_append() {
+    let proxy = start_test_proxy();
+    let payload = serde_json::json!({"items": [
+        {"type": "tool_search_call", "execution": "server", "arguments": {}},
+        {"type": "tool_search_output", "execution": "server", "tools": []},
+    ]})
+    .to_string();
+
+    for initial_items in [true, false] {
+        let conv_id = if initial_items {
+            create_conversation(&proxy, &payload)
+        } else {
+            let conv_id = create_conversation(&proxy, "{}");
+            let raw = http_send(
+                proxy.addr(),
+                &json_post(&format!("/v1/conversations/{conv_id}/items"), &payload),
+            );
+            assert_eq!(
+                parse_status(&raw),
+                200,
+                "appending tool-search items should succeed: {raw}"
+            );
+            let body: serde_json::Value = serde_json::from_str(&parse_body(&raw)).unwrap();
+            for item in body["data"].as_array().unwrap() {
+                assert_eq!(
+                    item.get("call_id"),
+                    Some(&serde_json::Value::Null),
+                    "the append response must include an explicit null call_id"
+                );
+            }
+            conv_id
+        };
+
+        let raw = http_send(
+            proxy.addr(),
+            &format!(
+                "GET /v1/conversations/{conv_id}/items?order=asc HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            ),
+        );
+        assert_eq!(
+            parse_status(&raw),
+            200,
+            "listing stored tool-search items should succeed"
+        );
+        let body: serde_json::Value = serde_json::from_str(&parse_body(&raw)).unwrap();
+        let items = body["data"].as_array().unwrap();
+        assert_eq!(items.len(), 2, "both tool-search item types must be stored");
+        assert_eq!(
+            items[0]["type"], "tool_search_call",
+            "the first item must remain a tool-search call"
+        );
+        assert_eq!(
+            items[1]["type"], "tool_search_output",
+            "the second item must remain tool-search output"
+        );
+
+        for item in items {
+            assert_eq!(
+                item.get("call_id"),
+                Some(&serde_json::Value::Null),
+                "stored tool-search items must include an explicit null call_id"
+            );
+            assert_eq!(
+                item["status"], "completed",
+                "the existing status default must be preserved"
+            );
+            let item_id = item["id"].as_str().unwrap();
+            let raw = http_send(
+                proxy.addr(),
+                &format!(
+                    "GET /v1/conversations/{conv_id}/items/{item_id} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+                ),
+            );
+            assert_eq!(
+                parse_status(&raw),
+                200,
+                "retrieving a stored tool-search item should succeed"
+            );
+            let retrieved: serde_json::Value = serde_json::from_str(&parse_body(&raw)).unwrap();
+            assert_eq!(
+                &retrieved, item,
+                "list and retrieve must return the same normalized item"
+            );
+        }
+    }
+}
+
 #[test]
 fn unmatched_path_passes_through() {
     let backend_guard = praxis_test_utils::Backend::fixed("ok")
@@ -293,7 +449,7 @@ fn websocket_upgrade_on_conversations_route_fails_closed() {
 
     let raw = http_send(
         proxy.addr(),
-        "GET /v1/conversations/conv_upgrade HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+        "GET /v1/conversations/conv_upgrade HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
     );
 
     assert_eq!(
@@ -466,6 +622,152 @@ fn list_items_with_invalid_query_on_nonexistent_conversation_returns_400() {
     );
     let body: serde_json::Value = serde_json::from_str(&parse_body(&raw)).unwrap();
     assert_eq!(body["error"]["type"], "invalid_request_error");
+}
+
+#[test]
+fn configured_rate_limit_returns_openai_error() {
+    let proxy_port = free_port();
+    let control_port = free_port();
+    let directory = tempfile::tempdir().unwrap();
+    let database_url = format!(
+        "sqlite://{}?mode=rwc",
+        directory.path().join("conversations.db").display()
+    );
+    let yaml = std::fs::read_to_string(example_config_path("openai/conversations/conversations.yaml")).unwrap();
+    for expected in ["sqlite://conversations.db?mode=rwc", "rate: 100", "burst: 200"] {
+        assert!(
+            yaml.contains(expected),
+            "example configuration changed: missing {expected}"
+        );
+    }
+    let patched = patch_yaml(
+        &yaml
+            .replace("sqlite://conversations.db?mode=rwc", &database_url)
+            .replace("rate: 100", "rate: 0.000001")
+            .replace("burst: 200", "burst: 1"),
+        proxy_port,
+        &HashMap::new(),
+    );
+    let mut config = praxis_core::config::Config::from_yaml(&patched).unwrap();
+    let mut control_chain = config.filter_chains[0].clone();
+    control_chain.name = "control".to_owned();
+    let conversations = control_chain
+        .filters
+        .iter_mut()
+        .find(|entry| entry.filter_type == "openai_conversations")
+        .unwrap();
+    conversations.config.as_mapping_mut().unwrap().remove("rate_limit");
+    let mut control_listener = config.listeners[0].clone();
+    control_listener.name = "control".to_owned();
+    control_listener.address = format!("127.0.0.1:{control_port}");
+    control_listener.filter_chains = vec![control_chain.name.clone()];
+    config.filter_chains.push(control_chain);
+    config.listeners.push(control_listener);
+    let proxy = start_proxy(&config);
+    let id = create_conversation(&proxy, "{}");
+    for (method, path) in [
+        ("POST", "/v1/conversations".to_owned()),
+        ("GET", format!("/v1/conversations/{id}")),
+        ("POST", format!("/v1/conversations/{id}")),
+        ("DELETE", format!("/v1/conversations/{id}")),
+        ("POST", format!("/v1/conversations/{id}/items")),
+        ("GET", format!("/v1/conversations/{id}/items")),
+        ("GET", format!("/v1/conversations/{id}/items/item_absent")),
+        ("DELETE", format!("/v1/conversations/{id}/items/item_absent")),
+    ] {
+        let request = if method == "POST" {
+            json_post(&path, "{}")
+        } else {
+            format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        };
+        let raw = http_send(proxy.addr(), &request);
+        assert_eq!(parse_status(&raw), 429, "{raw}");
+        assert!(
+            raw.to_ascii_lowercase().contains("content-type: application/json"),
+            "{method}: denial must declare JSON"
+        );
+        assert!(
+            raw.to_ascii_lowercase().contains("retry-after:"),
+            "{method}: denial must provide a retry delay"
+        );
+        let body: serde_json::Value = serde_json::from_str(&parse_body(&raw)).unwrap();
+        assert_eq!(
+            body["error"]["type"], "rate_limit_error",
+            "{method}: admission error category"
+        );
+        assert_eq!(
+            body["error"]["code"], "rate_limit_exceeded",
+            "{method}: admission error code"
+        );
+        assert!(
+            body["error"]["param"].is_null(),
+            "{method}: admission is independent of request parameters"
+        );
+    }
+    let raw = http_send(
+        &format!("127.0.0.1:{control_port}"),
+        &format!("GET /v1/conversations/{id} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
+    );
+    assert_eq!(
+        parse_status(&raw),
+        200,
+        "denied DELETE must preserve the conversation: {raw}"
+    );
+    let body: serde_json::Value = serde_json::from_str(&parse_body(&raw)).unwrap();
+    assert_eq!(
+        body["id"], id,
+        "the control listener must observe the original conversation"
+    );
+}
+
+#[test]
+fn error_envelopes_cover_declared_client_errors() {
+    let proxy = start_test_proxy();
+    let id = create_conversation(&proxy, r#"{"metadata":{"keep":"original"}}"#);
+    for (method, path, body, status) in [
+        ("POST", "/v1/conversations".to_owned(), "{", 400),
+        ("POST", format!("/v1/conversations/{id}"), "{", 400),
+        ("POST", format!("/v1/conversations/{id}/items"), "{", 400),
+        ("GET", format!("/v1/conversations/{id}/items?limit=-1"), "", 400),
+        ("DELETE", format!("/v1/conversations/{id}/items/%FF"), "", 400),
+        ("GET", "/v1/conversations/conv_absent".to_owned(), "", 404),
+        (
+            "POST",
+            "/v1/conversations/conv_absent".to_owned(),
+            r#"{"metadata":{}}"#,
+            404,
+        ),
+        ("DELETE", "/v1/conversations/conv_absent".to_owned(), "", 404),
+        (
+            "POST",
+            "/v1/conversations/conv_absent/items".to_owned(),
+            r#"{"items":[]}"#,
+            404,
+        ),
+        ("GET", "/v1/conversations/conv_absent/items".to_owned(), "", 404),
+        ("GET", format!("/v1/conversations/{id}/items/item_absent"), "", 404),
+        ("DELETE", format!("/v1/conversations/{id}/items/item_absent"), "", 404),
+    ] {
+        let request = if method == "POST" {
+            json_post(&path, body)
+        } else {
+            format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        };
+        let raw = http_send(proxy.addr(), &request);
+        assert_eq!(parse_status(&raw), status, "{path}: {raw}");
+        let body: serde_json::Value = serde_json::from_str(&parse_body(&raw)).unwrap();
+        let error = &body["error"];
+        assert_eq!(error["type"], "invalid_request_error");
+        assert!(error["message"].is_string());
+        assert!(error.get("code").is_some());
+        assert!(error.get("param").is_some());
+    }
+    let raw = http_send(
+        proxy.addr(),
+        &format!("GET /v1/conversations/{id} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
+    );
+    let body: serde_json::Value = serde_json::from_str(&parse_body(&raw)).unwrap();
+    assert_eq!(body["metadata"], serde_json::json!({"keep":"original"}));
 }
 
 // -----------------------------------------------------------------------------

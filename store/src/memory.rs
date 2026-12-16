@@ -21,11 +21,13 @@ use std::{
 use async_trait::async_trait;
 
 use crate::{
+    json_values_charge, json_values_fit,
     owner::StateOwner,
+    retained_charge,
     traits::{ConversationItemStore, ResponseStore},
     types::{
-        ConversationItemRecord, ConversationRecord, EventLogStatus, PendingApprovalRecord, ResponseEventRecord,
-        ResponseRecord, StoreError,
+        BudgetedRecord, ConversationItemRecord, ConversationRecord, ConversationSnapshot, EventLogStatus,
+        PendingApprovalRecord, ResponseCasOutcome, ResponseEventRecord, ResponseRecord, StoreError,
     },
 };
 
@@ -37,6 +39,8 @@ type OwnerKey = (StateOwner, String);
 struct StoredApproval {
     /// The persisted approval record.
     record: PendingApprovalRecord,
+    /// Epoch-seconds creation time.
+    created_at: i64,
     /// Epoch-ms consumption time; `None` while outstanding.
     consumed_at: Option<i64>,
 }
@@ -209,7 +213,13 @@ fn require_conversation_scope(
 }
 
 /// Record approvals insert-if-absent, so a re-emit never resets a consumed row.
-fn record_approvals_into(inner: &mut Inner, owner: &StateOwner, response_id: &str, records: &[PendingApprovalRecord]) {
+fn record_approvals_into(
+    inner: &mut Inner,
+    owner: &StateOwner,
+    response_id: &str,
+    records: &[PendingApprovalRecord],
+    created_at: i64,
+) {
     if !inner
         .responses
         .get(response_id)
@@ -221,6 +231,7 @@ fn record_approvals_into(inner: &mut Inner, owner: &StateOwner, response_id: &st
         let key = (owner.clone(), response_id.to_owned(), record.approval_id.clone());
         inner.approvals.entry(key).or_insert_with(|| StoredApproval {
             record: record.clone(),
+            created_at,
             consumed_at: None,
         });
     }
@@ -251,6 +262,7 @@ fn append_events_into(inner: &mut Inner, owner: &StateOwner, response_id: &str, 
 }
 
 #[async_trait]
+#[expect(clippy::too_many_lines, reason = "complete ResponseStore trait impl")]
 impl ResponseStore for InMemoryStore {
     async fn upsert_response(&self, record: &ResponseRecord) -> Result<(), StoreError> {
         let mut inner = self.lock()?;
@@ -260,6 +272,70 @@ impl ResponseStore for InMemoryStore {
     async fn get_response(&self, owner: &StateOwner, id: &str) -> Result<Option<ResponseRecord>, StoreError> {
         let inner = self.lock()?;
         Ok(inner.responses.get(id).filter(|record| &record.owner == owner).cloned())
+    }
+
+    async fn compare_and_swap_response_object(
+        &self,
+        owner: &StateOwner,
+        id: &str,
+        expected_response_object: &serde_json::Value,
+        response_object: &serde_json::Value,
+    ) -> Result<ResponseCasOutcome, StoreError> {
+        let mut inner = self.lock()?;
+        // The SQL backends decode the stored payload and compare the same way,
+        // so every backend arbitrates on the decoded value regardless of which
+        // codec wrote the row.
+        match inner.responses.get_mut(id).filter(|record| &record.owner == owner) {
+            Some(record) if &record.response_object == expected_response_object => {
+                record.response_object = response_object.clone();
+                Ok(ResponseCasOutcome::Applied)
+            },
+            Some(_) => Ok(ResponseCasOutcome::Mismatch),
+            None => Ok(ResponseCasOutcome::NotFound),
+        }
+    }
+
+    async fn get_response_bounded(
+        &self,
+        owner: &StateOwner,
+        id: &str,
+        max_bytes: usize,
+    ) -> Result<Option<ResponseRecord>, StoreError> {
+        let inner = self.lock()?;
+        let Some(record) = inner.responses.get(id).filter(|record| &record.owner == owner) else {
+            return Ok(None);
+        };
+        let Some(json_allowance) = max_bytes.checked_sub(record.model.len()) else {
+            return Err(StoreError::PayloadTooLarge);
+        };
+        if !json_values_fit(
+            &[&record.response_object, &record.input, &record.messages],
+            json_allowance,
+        ) {
+            return Err(StoreError::PayloadTooLarge);
+        }
+        Ok(Some(record.clone()))
+    }
+
+    async fn get_response_budgeted(
+        &self,
+        owner: &StateOwner,
+        id: &str,
+        max_charge_bytes: usize,
+    ) -> Result<Option<BudgetedRecord<ResponseRecord>>, StoreError> {
+        let inner = self.lock()?;
+        let Some(record) = inner.responses.get(id).filter(|record| &record.owner == owner) else {
+            return Ok(None);
+        };
+        let charge = json_values_charge(
+            [&record.response_object, &record.input, &record.messages],
+            &[&record.id, &record.model],
+            max_charge_bytes,
+        )?;
+        Ok(Some(BudgetedRecord {
+            record: record.clone(),
+            charge_bytes: charge,
+        }))
     }
 
     async fn delete_response(&self, owner: &StateOwner, id: &str) -> Result<bool, StoreError> {
@@ -291,15 +367,104 @@ impl ResponseStore for InMemoryStore {
             .cloned())
     }
 
+    async fn get_conversation_bounded(
+        &self,
+        owner: &StateOwner,
+        conversation_id: &str,
+        max_bytes: usize,
+    ) -> Result<Option<ConversationRecord>, StoreError> {
+        let inner = self.lock()?;
+        let key = (owner.clone(), conversation_id.to_owned());
+        let Some(record) = inner.conversations.get(&key) else {
+            return Ok(None);
+        };
+        // Post-#1509 the `messages` column is a lazy snapshot, so reconstruct the
+        // full history (legacy prefix + items) before enforcing the byte ceiling.
+        let items = inner.items.get(&key).map_or(&[][..], Vec::as_slice);
+        let mut history = record
+            .messages
+            .get("legacy_messages")
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if items.is_empty() && history.is_empty() {
+            history = record.messages.as_array().cloned().unwrap_or_default();
+        }
+        history.extend(ordered_messages(items));
+        let messages = serde_json::Value::Array(history);
+        if !json_values_fit(&[&record.metadata, &messages], max_bytes) {
+            return Err(StoreError::PayloadTooLarge);
+        }
+        let mut record = record.clone();
+        record.messages = messages;
+        Ok(Some(record))
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy/item reconstruction and charge accounting share one locked snapshot"
+    )]
+    async fn get_conversation_budgeted(
+        &self,
+        owner: &StateOwner,
+        conversation_id: &str,
+        max_charge_bytes: usize,
+    ) -> Result<Option<BudgetedRecord<ConversationRecord>>, StoreError> {
+        let inner = self.lock()?;
+        let key = (owner.clone(), conversation_id.to_owned());
+        let Some(record) = inner.conversations.get(&key) else {
+            return Ok(None);
+        };
+        let items = inner.items.get(&key).map_or(&[][..], Vec::as_slice);
+        let mut legacy = record
+            .messages
+            .get("legacy_messages")
+            .and_then(serde_json::Value::as_array)
+            .map_or(&[][..], Vec::as_slice);
+        if items.is_empty() && legacy.is_empty() {
+            legacy = record.messages.as_array().map_or(&[][..], Vec::as_slice);
+        }
+        let item_count = legacy
+            .len()
+            .checked_add(items.len())
+            .ok_or(StoreError::PayloadTooLarge)?;
+        let array_syntax_bytes = if item_count == 0 {
+            2
+        } else {
+            item_count.checked_add(1).ok_or(StoreError::PayloadTooLarge)?
+        };
+        let projection_overhead = retained_charge(array_syntax_bytes, 1).ok_or(StoreError::PayloadTooLarge)?;
+        let values = std::iter::once(&record.metadata)
+            .chain(legacy.iter())
+            .chain(items.iter().map(|item| &item.item_data));
+        let charge = json_values_charge(values, &[&record.conversation_id], max_charge_bytes)?
+            .checked_add(projection_overhead)
+            .filter(|charge| *charge <= max_charge_bytes)
+            .ok_or(StoreError::PayloadTooLarge)?;
+
+        let mut history = legacy.to_vec();
+        history.extend(ordered_messages(items));
+        Ok(Some(BudgetedRecord {
+            record: ConversationRecord {
+                conversation_id: record.conversation_id.clone(),
+                owner: record.owner.clone(),
+                created_at: record.created_at,
+                metadata: record.metadata.clone(),
+                messages: serde_json::Value::Array(history),
+            },
+            charge_bytes: charge,
+        }))
+    }
+
     async fn record_pending_approvals(
         &self,
         owner: &StateOwner,
         response_id: &str,
         records: &[PendingApprovalRecord],
-        _created_at: i64,
+        created_at: i64,
     ) -> Result<(), StoreError> {
         let mut inner = self.lock()?;
-        record_approvals_into(&mut inner, owner, response_id, records);
+        record_approvals_into(&mut inner, owner, response_id, records, created_at);
         Ok(())
     }
 
@@ -313,8 +478,34 @@ impl ResponseStore for InMemoryStore {
         // sequential impl locks twice and leaves that window open.
         let mut inner = self.lock()?;
         upsert_response_into(&mut inner, record)?;
-        record_approvals_into(&mut inner, &record.owner, &record.id, pending_approvals);
+        record_approvals_into(
+            &mut inner,
+            &record.owner,
+            &record.id,
+            pending_approvals,
+            record.created_at,
+        );
         Ok(())
+    }
+
+    async fn persist_response_with_pending_approvals_if_absent(
+        &self,
+        record: &ResponseRecord,
+        pending_approvals: &[PendingApprovalRecord],
+    ) -> Result<bool, StoreError> {
+        let mut inner = self.lock()?;
+        if inner.responses.contains_key(&record.id) {
+            return Ok(false);
+        }
+        upsert_response_into(&mut inner, record)?;
+        record_approvals_into(
+            &mut inner,
+            &record.owner,
+            &record.id,
+            pending_approvals,
+            record.created_at,
+        );
+        Ok(true)
     }
 
     async fn get_pending_approvals(
@@ -334,6 +525,30 @@ impl ResponseStore for InMemoryStore {
             })
             .collect();
         Ok(found)
+    }
+
+    async fn pending_approval_payload_bytes(
+        &self,
+        owner: &StateOwner,
+        response_id: &str,
+        approval_ids: &[&str],
+    ) -> Result<usize, StoreError> {
+        let inner = self.lock()?;
+        inner
+            .approvals
+            .iter()
+            .filter(|((stored_owner, stored_response, stored_id), _)| {
+                stored_owner == owner && stored_response == response_id && approval_ids.contains(&stored_id.as_str())
+            })
+            .try_fold(0_usize, |used, (_, stored)| {
+                let record = &stored.record;
+                used.checked_add(record.approval_id.len())
+                    .and_then(|bytes| bytes.checked_add(record.server_label.len()))
+                    .and_then(|bytes| bytes.checked_add(record.tool_name.len()))
+                    .and_then(|bytes| bytes.checked_add(record.arguments.len()))
+                    .and_then(|bytes| bytes.checked_add(record.target_fingerprint.len()))
+                    .ok_or_else(|| StoreError::Database("pending approval payload size overflow".to_owned()))
+            })
     }
 
     async fn consume_approvals(
@@ -413,10 +628,128 @@ impl ResponseStore for InMemoryStore {
             Ok(EventLogStatus::Incomplete { max_sequence })
         }
     }
+
+    async fn sweep_expired(&self, cutoff_secs: i64, batch_size: u32) -> Result<crate::types::SweepStats, StoreError> {
+        use crate::types::SweepStats;
+        let mut inner = self.lock()?;
+        let batch = batch_size as usize;
+
+        // Sweep responses (independent, no cascade)
+        let mut responses_removed = 0_u64;
+        inner.responses.retain(|_, record| {
+            if responses_removed < batch as u64 && record.created_at < cutoff_secs {
+                responses_removed += 1;
+                false
+            } else {
+                true
+            }
+        });
+
+        // Sweep conversations (independent, no cascade)
+        // Collect removed conversation_ids to clean uniqueness tracker
+        let mut removed_conversation_ids = Vec::new();
+        let mut conversations_removed = 0_u64;
+        inner.conversations.retain(|(_, conversation_id), record| {
+            if conversations_removed < batch as u64 && record.created_at < cutoff_secs {
+                conversations_removed += 1;
+                removed_conversation_ids.push(conversation_id.clone());
+                false
+            } else {
+                true
+            }
+        });
+        // Clean uniqueness tracker to allow reinsertion of swept conversation IDs
+        for conversation_id in removed_conversation_ids {
+            inner.conversation_ids.remove(&conversation_id);
+        }
+
+        // Sweep items (drain expired elements from vecs, drop empty vecs)
+        // Collect removed (owner, item_id) pairs to clean uniqueness tracker
+        let mut removed_item_ids = Vec::new();
+        let mut items_removed = 0_u64;
+        inner.items.retain(|_, items| {
+            items.retain(|item| {
+                if items_removed < batch as u64 && item.created_at < cutoff_secs {
+                    items_removed += 1;
+                    removed_item_ids.push((item.owner.clone(), item.item_id.clone()));
+                    false
+                } else {
+                    true
+                }
+            });
+            !items.is_empty()
+        });
+        // Clean uniqueness tracker to allow reinsertion of swept item IDs
+        for (owner, item_id) in removed_item_ids {
+            inner.item_ids.remove(&(owner, item_id));
+        }
+
+        // Sweep approvals (independent, no cascade)
+        let mut approvals_removed = 0_u64;
+        inner.approvals.retain(|_, approval| {
+            if approvals_removed < batch as u64 && approval.created_at < cutoff_secs {
+                approvals_removed += 1;
+                false
+            } else {
+                true
+            }
+        });
+
+        // Sweep events (drain expired elements from vecs, drop empty vecs)
+        let mut events_removed = 0_u64;
+        inner.events.retain(|_, events| {
+            events.retain(|event| {
+                if events_removed < batch as u64 && event.created_at < cutoff_secs {
+                    events_removed += 1;
+                    false
+                } else {
+                    true
+                }
+            });
+            !events.is_empty()
+        });
+
+        Ok(SweepStats {
+            responses: responses_removed,
+            conversations: conversations_removed,
+            items: items_removed,
+            pending_approvals: approvals_removed,
+            events: events_removed,
+        })
+    }
 }
 
 #[async_trait]
 impl ConversationItemStore for InMemoryStore {
+    async fn create_conversation_with_items(
+        &self,
+        record: &ConversationRecord,
+        items: &[ConversationItemRecord],
+    ) -> Result<(), StoreError> {
+        let mut inner = self.lock()?;
+        if inner.conversation_ids.contains_key(&record.conversation_id) {
+            return Err(StoreError::Database("conversation id collision".to_owned()));
+        }
+        if items
+            .iter()
+            .any(|item| item.owner != record.owner || item.conversation_id != record.conversation_id)
+        {
+            return Err(StoreError::InvalidInput("initial item scope mismatch".to_owned()));
+        }
+        reject_duplicate_item_ids(&inner, items)?;
+        let key = (record.owner.clone(), record.conversation_id.clone());
+        // The store retains these records after the caller's borrowed batch ends.
+        inner
+            .conversation_ids
+            .insert(record.conversation_id.clone(), record.owner.clone());
+        inner.conversations.insert(key.clone(), record.clone());
+        for item in items {
+            inner.item_ids.insert((item.owner.clone(), item.item_id.clone()));
+        }
+        inner.items.insert(key, items.to_vec());
+        Ok(())
+    }
+
     async fn upsert_conversation(&self, record: &ConversationRecord) -> Result<(), StoreError> {
         let mut inner = self.lock()?;
         if let Some(existing_owner) = inner.conversation_ids.get(&record.conversation_id)
@@ -696,6 +1029,81 @@ impl ConversationItemStore for InMemoryStore {
         conversation_id: &str,
         items: &[ConversationItemRecord],
     ) -> Result<(), StoreError> {
+        self.create_items_and_sync_messages_with_limit(owner, conversation_id, items, None)
+    }
+
+    async fn create_items_and_sync_messages_bounded(
+        &self,
+        owner: &StateOwner,
+        conversation_id: &str,
+        items: &[ConversationItemRecord],
+        max_append_charge_bytes: usize,
+    ) -> Result<(), StoreError> {
+        self.create_items_and_sync_messages_with_limit(owner, conversation_id, items, Some(max_append_charge_bytes))
+    }
+
+    async fn delete_item_and_sync_messages(
+        &self,
+        owner: &StateOwner,
+        conversation_id: &str,
+        item_id: &str,
+    ) -> Result<bool, StoreError> {
+        Ok(self
+            .delete_item_and_get_conversation(owner, conversation_id, item_id)
+            .await?
+            .is_some())
+    }
+
+    async fn delete_item_and_get_conversation(
+        &self,
+        owner: &StateOwner,
+        conversation_id: &str,
+        item_id: &str,
+    ) -> Result<Option<ConversationSnapshot>, StoreError> {
+        let mut inner = self.lock()?;
+        let key = (owner.clone(), conversation_id.to_owned());
+        let parent = inner.conversations.get(&key).ok_or(StoreError::NotFound)?;
+        // Only public fields must outlive the mutex guard; never clone history.
+        let snapshot = ConversationSnapshot {
+            conversation_id: parent.conversation_id.clone(),
+            created_at: parent.created_at,
+            metadata: parent.metadata.clone(),
+        };
+        let Some(index) = inner
+            .items
+            .get(&key)
+            .and_then(|items| items.iter().position(|item| item.item_id == item_id))
+        else {
+            return Ok(None);
+        };
+        preserve_legacy_history(&mut inner, &key)?;
+        let items = inner
+            .items
+            .get_mut(&key)
+            .ok_or_else(|| StoreError::Database("conversation items disappeared during message sync".to_owned()))?;
+        items.remove(index);
+        inner.item_ids.remove(&(owner.clone(), item_id.to_owned()));
+        Ok(Some(snapshot))
+    }
+}
+
+#[expect(
+    clippy::multiple_inherent_impl,
+    reason = "bounded cache helper sits beside its trait implementation"
+)]
+impl InMemoryStore {
+    /// Validate bounded new append work before updating items.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "preflight and the mutex-protected commit form one atomic operation"
+    )]
+    fn create_items_and_sync_messages_with_limit(
+        &self,
+        owner: &StateOwner,
+        conversation_id: &str,
+        items: &[ConversationItemRecord],
+        max_append_charge_bytes: Option<usize>,
+    ) -> Result<(), StoreError> {
         if items.is_empty() {
             return Ok(());
         }
@@ -703,6 +1111,39 @@ impl ConversationItemStore for InMemoryStore {
         let key = (owner.clone(), conversation_id.to_owned());
         require_conversation_scope(&inner, owner, conversation_id, items)?;
         reject_duplicate_item_ids(&inner, items)?;
+        if let Some(max_append_charge_bytes) = max_append_charge_bytes {
+            let mut charge = json_values_charge(std::iter::empty(), &[conversation_id], max_append_charge_bytes)?;
+            for item in items {
+                let item_charge =
+                    json_values_charge([&item.item_data], &[&item.item_id], max_append_charge_bytes - charge)?;
+                charge = charge.checked_add(item_charge).ok_or(StoreError::PayloadTooLarge)?;
+            }
+            let has_items = inner.items.get(&key).is_some_and(|existing| !existing.is_empty());
+            if !has_items
+                && inner
+                    .conversations
+                    .get(&key)
+                    .and_then(|record| record.messages.as_array())
+                    .is_some_and(|messages| !messages.is_empty())
+            {
+                let remaining = max_append_charge_bytes
+                    .checked_sub(charge)
+                    .ok_or(StoreError::PayloadTooLarge)?;
+                let cached = &inner.conversations.get(&key).ok_or(StoreError::NotFound)?.messages;
+                let cached_charge = json_values_charge([cached], &[], remaining)?;
+                charge = charge.checked_add(cached_charge).ok_or(StoreError::PayloadTooLarge)?;
+                // The first append wraps a cache-only array as an explicit legacy
+                // prefix; reserve the wrapper before moving it into the record.
+                let wrapper_charge = retained_charge(20, 2).ok_or(StoreError::PayloadTooLarge)?;
+                charge
+                    .checked_add(wrapper_charge)
+                    .filter(|total| *total <= max_append_charge_bytes)
+                    .ok_or(StoreError::PayloadTooLarge)?;
+            }
+        }
+        // Invalidate the denormalized message cache incrementally (#1509): snapshot
+        // the current projection as legacy history, then append without an eager
+        // rebuild. Reads reconstruct the cache lazily from the retired snapshot.
         preserve_legacy_history(&mut inner, &key)?;
         let mut next = inner
             .items
@@ -719,36 +1160,6 @@ impl ConversationItemStore for InMemoryStore {
             inner.items.entry(key.clone()).or_default().push(stored);
         }
         Ok(())
-    }
-
-    async fn delete_item_and_sync_messages(
-        &self,
-        owner: &StateOwner,
-        conversation_id: &str,
-        item_id: &str,
-    ) -> Result<bool, StoreError> {
-        let mut inner = self.lock()?;
-        let key = (owner.clone(), conversation_id.to_owned());
-        let Some(index) = inner
-            .items
-            .get(&key)
-            .and_then(|items| items.iter().position(|item| item.item_id == item_id))
-        else {
-            return Ok(false);
-        };
-        if !inner.conversations.contains_key(&key) {
-            return Err(StoreError::Database(format!(
-                "conversation disappeared during message sync: {conversation_id}"
-            )));
-        }
-        preserve_legacy_history(&mut inner, &key)?;
-        let items = inner
-            .items
-            .get_mut(&key)
-            .ok_or_else(|| StoreError::Database("conversation items disappeared during message sync".to_owned()))?;
-        items.remove(index);
-        inner.item_ids.remove(&(owner.clone(), item_id.to_owned()));
-        Ok(true)
     }
 }
 
@@ -802,6 +1213,62 @@ mod tests {
             .unwrap();
         assert!(store.get_response(&a, "r1").await.unwrap().is_some());
         assert!(store.get_response(&b, "r1").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn bounded_response_counts_model_before_cloning() {
+        let store = InMemoryStore::new();
+        let owner = owner("a");
+        store
+            .upsert_response(&ResponseRecord {
+                id: "r1".to_owned(),
+                owner: owner.clone(),
+                created_at: 1,
+                model: "m".repeat(16_384),
+                response_object: serde_json::json!({}),
+                input: serde_json::json!({}),
+                messages: serde_json::json!([]),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            store.get_response_bounded(&owner, "r1", 4_096).await,
+            Err(StoreError::PayloadTooLarge)
+        ));
+    }
+
+    #[tokio::test]
+    async fn bounded_conversation_append_keeps_prior_cache_on_overflow() {
+        let store = InMemoryStore::new();
+        let o = owner("a");
+        store
+            .upsert_conversation(&ConversationRecord {
+                conversation_id: "c1".to_owned(),
+                owner: o.clone(),
+                created_at: 1,
+                metadata: serde_json::json!({}),
+                messages: serde_json::json!([]),
+            })
+            .await
+            .unwrap();
+        store
+            .create_items_and_sync_messages(&o, "c1", &[item(&o, "c1", "prior", 0)])
+            .await
+            .unwrap();
+        let rejected = store
+            .create_items_and_sync_messages_bounded(&o, "c1", &[item(&o, "c1", "new", 0)], 1)
+            .await;
+        assert!(matches!(rejected, Err(StoreError::PayloadTooLarge)));
+        let listed = store.list_conversation_items(&o, "c1", None, 10, true).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed.first().map(|item| item.item_id.as_str()), Some("prior"));
+        // Post-#1509 the plain `messages` cache is lazy, so the reconstructed
+        // bounded view is what proves the prior item survived the rejected append.
+        let conversation = ResponseStore::get_conversation_bounded(&store, &o, "c1", 65_536)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(conversation.messages.as_array().unwrap().len(), 1);
     }
 
     #[tokio::test]

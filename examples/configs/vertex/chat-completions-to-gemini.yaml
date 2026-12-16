@@ -33,6 +33,7 @@ filter_chains:
       - filter: openai_chat_completions_to_vertexai_gemini
         project: my-gcp-project
         region: us-central1
+        # allow_lossy_features: [strict_json_schema] # Accept weaker schema enforcement.
         # max_body_bytes: 1048576  # default: 1 MiB
 
       - filter: router

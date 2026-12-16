@@ -4,7 +4,7 @@
 //! Compatibility adapter that lets a rich Codex-style Responses client talk to a
 //! function-only Responses backend (#1131).
 //!
-//! Some Responses backends (for example vLLM at `POST /v1/responses`) accept only
+//! Some Responses backends (for example `vLLM` at `POST /v1/responses`) accept only
 //! `type: "function"` tool declarations and only emit `function_call` output
 //! items. A Codex client, however, declares richer *client-owned* tools —
 //! freeform `custom` tools, `namespace` groupings, a local `shell`, and a
@@ -133,6 +133,7 @@
 //! the filter is a transparent passthrough, so native traffic is unchanged.
 
 mod config;
+pub(crate) mod custom_input;
 
 #[cfg(test)]
 #[expect(clippy::allow_attributes, reason = "blanket test suppressions")]
@@ -156,13 +157,21 @@ use praxis_filter::{
 use serde_json::{Map, Value, json};
 use tracing::debug;
 
-use self::config::{ClientToolCompatConfig, build_config};
+use self::{
+    config::{ClientToolCompatConfig, build_config},
+    custom_input::{CustomInputFormat, CustomInputPatternEncoding},
+};
 use super::{
+    agentic_loop::{AgenticBudgetPolicy, budget::output_charge},
     body_limits::reject_rewritten_body_too_large,
+    bounded_json_size,
     error::responses_error_rejection,
     state::{ClientToolEcho, ClientToolRestore, LoweredClientTool, ResponsesState, is_client_executed_tool_call},
 };
-use crate::json_body::{SerializedJson, serialize_json_body};
+use crate::{
+    RecordAiMetadata as _,
+    json_body::{BoundedJsonBody, SerializedJson, serialize_json_body_within},
+};
 
 // -----------------------------------------------------------------------------
 // Constants
@@ -190,6 +199,23 @@ const MAX_FUNCTION_NAME_LEN: usize = 64;
 /// Maximum number of `environment.skills` entries a local `shell` tool may
 /// declare (`LocalEnvironmentParam.skills` `maxItems: 200`).
 const MAX_LOCAL_SKILLS: usize = 200;
+
+/// New declaration, reverse-map, echo, and outbound owners created by lowering.
+const LOWERING_SOURCE_MULTIPLIER: usize = 32;
+/// Fixed structural capacity for each independently lowered tool or history item.
+const LOWERING_ITEM_RESERVE: usize = 2_048;
+/// Parsed tool schemas can have many nodes relative to their wire size.
+const LOWERING_NODE_RESERVE: usize = 8_192;
+/// Nested tool arguments can contain another JSON tree inside an outer string.
+const EMBEDDED_JSON_NODE_RESERVE: usize = 8_192;
+/// Namespace and member names can be repeated in every restored output item.
+const RESTORATION_NAME_MULTIPLIER: usize = 8;
+/// Request-phase retained-payload rejection before rich-tool lowering allocates.
+const LOWERING_BUDGET_MESSAGE: &str =
+    "Client tool request processing exceeds a limit set by the platform administrator.";
+/// Response-phase retained-payload rejection before buffered restore parses JSON.
+const RESTORATION_BUDGET_MESSAGE: &str =
+    "Client tool response processing exceeds a limit set by the platform administrator.";
 
 /// Length of the `___{hash:016x}` suffix appended to a shortened or ambiguous
 /// namespace name. The triple-underscore marker domain-separates the hashed shape
@@ -267,6 +293,10 @@ pub struct ClientToolCompatFilter {
 
     /// Maximum number of client-owned tool declarations lowered per request.
     max_client_tools: usize,
+
+    /// How the backend interprets a JSON-Schema `pattern`, deciding the encoding of
+    /// the constraint emitted on a lowered grammar tool's `input`.
+    custom_input_pattern_encoding: CustomInputPatternEncoding,
 }
 
 impl ClientToolCompatFilter {
@@ -281,6 +311,7 @@ impl ClientToolCompatFilter {
         Ok(Box::new(Self {
             max_rewritten_body_bytes: validated.max_rewritten_body_bytes,
             max_client_tools: validated.max_client_tools,
+            custom_input_pattern_encoding: validated.custom_input_pattern_encoding,
         }))
     }
 
@@ -368,7 +399,7 @@ impl ClientToolCompatFilter {
             Some(canonical) => canonical,
             None => take_request_tools(state).unwrap_or_default(),
         };
-        let mut lowering = Lowering::new(self.max_client_tools);
+        let mut lowering = Lowering::new(self.max_client_tools, self.custom_input_pattern_encoding);
         let (mut lowered_tools, lowered_any) = match lowering.lower_tools(&original_tools) {
             Ok(result) => result,
             Err(action) => {
@@ -441,22 +472,21 @@ impl ClientToolCompatFilter {
 
         if let Some(output) = response.get_mut("output").and_then(Value::as_array_mut) {
             for item in output.iter_mut() {
-                restore_output_item(item, &state.client_tool_lowering).map_err(reject_lossy_restore)?;
+                restore_output_item(item, &state.client_tool_lowering)
+                    .map_err(|failure| reject_lossy_restore(&failure))?;
             }
         }
 
         restore_snapshot_tools(&mut response, state.client_tool_echo.as_ref());
 
-        let serialized = serialize_json_body(&response).map_err(|error| {
-            FilterAction::Reject(responses_error_rejection(502, "server_error", &error.to_string()))
-        })?;
-        if serialized.len() > self.max_rewritten_body_bytes {
-            return Err(reject_rewritten_body_too_large(
-                serialized.len(),
-                self.max_rewritten_body_bytes,
-            ));
+        match serialize_json_body_within(&response, self.max_rewritten_body_bytes)
+            .map_err(|error| FilterAction::Reject(responses_error_rejection(502, "server_error", &error.to_string())))?
+        {
+            BoundedJsonBody::Fits(serialized) => Ok(Some(serialized)),
+            BoundedJsonBody::TooLarge { actual } => {
+                Err(reject_rewritten_body_too_large(actual, self.max_rewritten_body_bytes))
+            },
         }
-        Ok(Some(serialized))
     }
 
     /// Ratchet the upstream response to a bounded `StreamBuffer` and strip the
@@ -475,9 +505,15 @@ impl ClientToolCompatFilter {
     /// `restore_response` enforces, failing closed rather than buffering an
     /// unbounded un-restored body.
     fn arm_restoration(&self, ctx: &mut HttpFilterContext<'_>) {
-        ctx.set_response_body_mode(BodyMode::StreamBuffer {
-            max_bytes: Some(self.max_rewritten_body_bytes),
-        });
+        if let Some(policy) = ctx.extensions.get::<AgenticBudgetPolicy>() {
+            ctx.response_body_mode = BodyMode::StreamBuffer {
+                max_bytes: Some(self.max_rewritten_body_bytes.min(policy.max_irr_response_bytes())),
+            };
+        } else {
+            ctx.set_response_body_mode(BodyMode::StreamBuffer {
+                max_bytes: Some(self.max_rewritten_body_bytes),
+            });
+        }
         ctx.request_headers_to_remove.push(http::header::ACCEPT_ENCODING);
     }
 }
@@ -491,7 +527,7 @@ impl HttpFilter for ClientToolCompatFilter {
     fn request_body_access(&self) -> BodyAccess {
         // Lowering mutates `ResponsesState`; the outbound body is serialized by
         // `openai_responses_proxy`. The raw request bytes are not needed here.
-        BodyAccess::ReadOnly
+        BodyAccess::ReadOnly(praxis_filter::BodyRequirement::Optional)
     }
 
     fn request_body_mode(&self) -> BodyMode {
@@ -501,7 +537,7 @@ impl HttpFilter for ClientToolCompatFilter {
     }
 
     fn response_body_access(&self) -> BodyAccess {
-        BodyAccess::ReadWrite
+        BodyAccess::ReadWrite(praxis_filter::BodyRequirement::Optional)
     }
 
     fn response_body_mode(&self) -> BodyMode {
@@ -528,10 +564,20 @@ impl HttpFilter for ClientToolCompatFilter {
             return Ok(FilterAction::Continue);
         }
         let streaming = request_is_streaming(ctx);
-        let stream_restoration_armed = ctx.get_metadata("responses.client_tool_stream_restoration").is_some();
+        let stream_restoration_armed = ctx
+            .filter_metadata
+            .get("responses.client_tool_stream_restoration")
+            .is_some();
         let Some(state) = ctx.extensions.get_mut::<ResponsesState>() else {
             return Ok(FilterAction::Continue);
         };
+        if !reserve_client_tool_lowering(state) {
+            return Ok(FilterAction::Reject(responses_error_rejection(
+                413,
+                "invalid_request_error",
+                LOWERING_BUDGET_MESSAGE,
+            )));
+        }
         if let Err(action) = self.lower_request(state, streaming, stream_restoration_armed) {
             return Ok(action);
         }
@@ -546,7 +592,7 @@ impl HttpFilter for ClientToolCompatFilter {
         Ok(FilterAction::Continue)
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,
@@ -558,9 +604,18 @@ impl HttpFilter for ClientToolCompatFilter {
         let Some(bytes) = body.as_ref() else {
             return Ok(FilterAction::Continue);
         };
-        let Some(state) = ctx.extensions.get::<ResponsesState>() else {
+        let Some(state) = ctx.extensions.get_mut::<ResponsesState>() else {
             return Ok(FilterAction::Continue);
         };
+        if !reserve_client_tool_restoration(state, bytes) {
+            *body = None;
+            ctx.record_ai_metadata("responses.skip_persist", "true");
+            return Ok(FilterAction::Reject(responses_error_rejection(
+                502,
+                "server_error",
+                RESTORATION_BUDGET_MESSAGE,
+            )));
+        }
         match self.restore_response(state, bytes) {
             Ok(Some(serialized)) => {
                 serialized.commit(body, self.name(), "body");
@@ -575,6 +630,204 @@ impl HttpFilter for ClientToolCompatFilter {
 // -----------------------------------------------------------------------------
 // Request lowering
 // -----------------------------------------------------------------------------
+
+/// Reserve the declarations, typed history, reverse map, and canonical echo
+/// before lowering creates any independently owned copy. The JSON counter
+/// writes no payload and fails closed if a source exceeds the absolute cap.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the checked request-owner sum is one preflight transaction"
+)]
+fn reserve_client_tool_lowering(state: &mut ResponsesState) -> bool {
+    if state.simple_budget.is_none() {
+        return true;
+    }
+    let canonical_tools = state.client_tool_echo.as_ref().map_or_else(
+        || state.request_body.get("tools").and_then(Value::as_array),
+        |echo| Some(&echo.tools),
+    );
+    let has_rich = request_has_rich_client_tool(state);
+    // Charge exactly the history entries `lower_history_items` rewrites: a plain
+    // (non-namespaced, server-owned) `function_call`, or a container/server-owned
+    // `shell_call`/`tool_search_call` and its output, is never lowered and so
+    // creates no owned copy to reserve.
+    let lowered_call_ids = client_executed_call_ids(state.messages.iter());
+    let has_typed_history = state
+        .messages
+        .iter()
+        .any(|item| history_item_is_lowered(item, &lowered_call_ids));
+    if !has_rich && !has_typed_history {
+        return true;
+    }
+    let charge = (|| {
+        let tools = canonical_tools.map(Vec::as_slice).unwrap_or_default();
+        let mut total = 0_usize;
+        for tool in tools {
+            total = total
+                .checked_add(retained_value_charge(tool)?)?
+                .checked_add(LOWERING_ITEM_RESERVE)?
+                .checked_add(namespace_fanout_charge(tool)?)?;
+        }
+        for item in &state.messages {
+            if history_item_is_lowered(item, &lowered_call_ids) {
+                total = total
+                    .checked_add(retained_value_charge(item)?)?
+                    .checked_add(LOWERING_ITEM_RESERVE)?;
+                if item.get("type").and_then(Value::as_str) == Some("tool_search_output") {
+                    for tool in item.get("tools").and_then(Value::as_array).into_iter().flatten() {
+                        total = total.checked_add(namespace_fanout_charge(tool)?)?;
+                    }
+                }
+            }
+        }
+        if let Some(choice) = state.request_body.get("tool_choice") {
+            total = total.checked_add(retained_value_charge(choice)?)?;
+        }
+        Some(total)
+    })();
+    charge.is_some_and(|charge| {
+        state
+            .simple_budget
+            .as_mut()
+            .is_some_and(|budget| budget.reserve_additional_input(charge))
+    })
+}
+
+/// Bound copies of one already parsed source without serializing it into a buffer.
+fn retained_value_charge(value: &Value) -> Option<usize> {
+    let bytes = bounded_json_size(value, crate::json_body::MAX_JSON_BODY_BYTES)
+        .ok()
+        .flatten()?;
+    bytes
+        .checked_mul(LOWERING_SOURCE_MULTIPLIER)?
+        .checked_add(value_node_count(value)?.checked_mul(LOWERING_NODE_RESERVE)?)
+}
+
+/// Count parsed JSON nodes and map keys without allocating an intermediate tree.
+fn value_node_count(value: &Value) -> Option<usize> {
+    match value {
+        Value::Array(items) => items
+            .iter()
+            .try_fold(1_usize, |count, item| count.checked_add(value_node_count(item)?)),
+        Value::Object(fields) => fields.iter().try_fold(1_usize, |count, (_, item)| {
+            count.checked_add(1)?.checked_add(value_node_count(item)?)
+        }),
+        _ => Some(1),
+    }
+}
+
+/// A namespace header is copied into each flattened member declaration.
+fn namespace_fanout_charge(tool: &Value) -> Option<usize> {
+    if tool.get("type").and_then(Value::as_str) != Some("namespace") {
+        return Some(0);
+    }
+    let members = tool.get("tools").and_then(Value::as_array).map_or(0, Vec::len);
+    let header = bounded_json_size(
+        &(tool.get("name"), tool.get("description")),
+        crate::json_body::MAX_JSON_BODY_BYTES,
+    )
+    .ok()
+    .flatten()?;
+    header.checked_mul(members)?.checked_mul(LOWERING_SOURCE_MULTIPLIER)
+}
+
+/// Identify the history entries [`lower_history_items`] rewrites into newly owned
+/// lowered payloads, so the budget reserves exactly the copies lowering creates.
+///
+/// This is the single predicate both the lowering pass and its budget reservation
+/// consult, so a charge can never be reserved for an item that is left untouched
+/// (a plain `function_call`, or a container/server-owned `shell_call`/
+/// `tool_search_call` and its output), nor skipped for one that is lowered.
+fn history_item_is_lowered(item: &Value, lowered_call_ids: &HashSet<String>) -> bool {
+    match item.get("type").and_then(Value::as_str) {
+        Some("custom_tool_call" | "custom_tool_call_output") => true,
+        Some("shell_call" | "tool_search_call") => is_client_executed_tool_call(item),
+        Some("shell_call_output" | "tool_search_output") => output_call_was_lowered(item, lowered_call_ids),
+        Some("function_call") => item
+            .get("namespace")
+            .and_then(Value::as_str)
+            .is_some_and(|namespace| !namespace.is_empty()),
+        _ => false,
+    }
+}
+
+/// Buffering is already capped at the listener before this callback. Reserve
+/// parsing and restored output copies before parsing the complete body.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the checked response-owner sum is one preflight transaction"
+)]
+fn reserve_client_tool_restoration(state: &mut ResponsesState, bytes: &[u8]) -> bool {
+    let Some(echo) = state.client_tool_echo.as_ref() else {
+        return true;
+    };
+    if state.simple_budget.is_none() {
+        return true;
+    }
+    let charge = (|| {
+        let echo_bytes = bounded_json_size(&echo.tools, crate::json_body::MAX_JSON_BODY_BYTES)
+            .ok()
+            .flatten()?
+            .checked_add(
+                bounded_json_size(&echo.tool_choice, crate::json_body::MAX_JSON_BODY_BYTES)
+                    .ok()
+                    .flatten()?,
+            )?;
+        let longest_name = state
+            .client_tool_lowering
+            .values()
+            .try_fold(0_usize, |longest, lowered| {
+                bounded_json_size(
+                    &(&lowered.original_name, &lowered.namespace),
+                    crate::json_body::MAX_JSON_BODY_BYTES,
+                )
+                .ok()
+                .flatten()
+                .map(|name_size| longest.max(name_size))
+            })?;
+        let object_count = bytes.iter().filter(|&&byte| byte == b'{').count();
+        output_charge(bytes)?
+            .checked_add(embedded_json_syntax_count(bytes)?.checked_mul(EMBEDDED_JSON_NODE_RESERVE)?)?
+            .checked_add(
+                object_count
+                    .checked_mul(longest_name)?
+                    .checked_mul(RESTORATION_NAME_MULTIPLIER)?,
+            )?
+            .checked_add(echo_bytes.checked_mul(8)?)?
+            .checked_add(4_096)
+    })();
+    charge.is_some_and(|charge| {
+        state
+            .simple_budget
+            .as_mut()
+            .is_some_and(|budget| budget.reserve_additional_input(charge))
+    })
+}
+
+/// Count punctuation inside outer JSON strings without allocating or decoding.
+/// Escapes count too, since a `\u` sequence can hide JSON syntax in `arguments`.
+fn embedded_json_syntax_count(bytes: &[u8]) -> Option<usize> {
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut count = 0_usize;
+    for &byte in bytes {
+        if !in_string {
+            if byte == b'"' {
+                in_string = true;
+            }
+        } else if escaped {
+            escaped = false;
+        } else if byte == b'\\' {
+            count = count.checked_add(1)?;
+            escaped = true;
+        } else if byte == b'"' {
+            in_string = false;
+        } else if matches!(byte, b'{' | b'[' | b',' | b':') {
+            count = count.checked_add(1)?;
+        }
+    }
+    Some(count)
+}
 
 /// Restore an owned `tools` array back into the request body verbatim.
 fn restore_tools(state: &mut ResponsesState, tools: Vec<Value>) {
@@ -718,7 +971,7 @@ fn restore_request_tools_and_choice(state: &mut ResponsesState, tools: Vec<Value
 /// Return the client's stream preference: the classifier metadata first, falling
 /// back to the request body's `stream` flag.
 fn request_is_streaming(ctx: &HttpFilterContext<'_>) -> bool {
-    ctx.get_metadata("openai_responses_request.stream").map_or_else(
+    ctx.filter_metadata.get("openai_responses_request.stream").map_or_else(
         || {
             ctx.extensions
                 .get::<ResponsesState>()
@@ -990,8 +1243,10 @@ fn member_conflict_identity(member: &Value) -> Value {
 ///   distinguishes two listings.
 /// - a `null`/absent `allowed_callers` is accepted and lowers to omission (only a non-`null` restriction fails closed,
 ///   per [`reject_if_restricted_callers`]), so it is dropped while a non-`null` restriction is kept verbatim.
-/// - an *accepted* custom `format` (absent or `{"type":"text"}`) is only validated, never read afterwards
-///   ([`custom_extra_fields`] excludes it), so it lowers identically and is dropped; a reject-worthy `format` is kept.
+/// - a *text* custom `format` (absent or `{"type":"text"}`) is only validated, never read afterwards
+///   ([`custom_extra_fields`] excludes it), so it lowers identically and is dropped. A *grammar* `format` is kept
+///   verbatim: two listings that differ only by grammar (base vs Environment-ID `apply_patch`) lower to materially
+///   different `input` constraints, so their identities must stay distinct. A reject-worthy `format` is likewise kept.
 ///   Every other custom field (including `output_schema`) is folded into the lowered function's prose, so it stays.
 /// - the `description` is canonicalized per kind by [`normalize_identity_description`] to mirror how that kind's
 ///   lowering folds its prose (`custom` trims and drops-when-empty, `namespace` trims, `shell` ignores it,
@@ -1001,15 +1256,17 @@ fn normalize_conflict_identity_fields(map: &mut Map<String, Value>) {
     if map.get("allowed_callers").is_none_or(Value::is_null) {
         map.remove("allowed_callers");
     }
-    if map.get("type").and_then(Value::as_str) == Some("custom") && custom_format_is_accepted(map) {
+    if map.get("type").and_then(Value::as_str) == Some("custom") && custom_format_is_text(map) {
         map.remove("format");
     }
     normalize_identity_description(map);
 }
 
-/// Whether a custom tool object's `format` is one lowering accepts (absent, or an
-/// object whose `type` is `"text"`), mirroring [`reject_unsupported_custom_declaration`].
-fn custom_format_is_accepted(map: &Map<String, Value>) -> bool {
+/// Whether a custom tool object's `format` is unconstrained text (absent, or an
+/// object whose `type` is `"text"`). A grammar `format` is not text, so it is
+/// retained in the conflict identity ([`normalize_conflict_identity_fields`]) to
+/// keep materially different grammars distinct.
+fn custom_format_is_text(map: &Map<String, Value>) -> bool {
     match map.get("format") {
         None => true,
         Some(format) => format.get("type").and_then(Value::as_str) == Some("text"),
@@ -1034,8 +1291,9 @@ fn folded_description(value: Option<&Value>) -> String {
 /// - a `custom` tool/member folds a *trimmed, dropped-when-empty* description into its prose
 ///   ([`custom_model_visible_description`]), so `null`/absent/empty/whitespace collapse to omission and a
 ///   trailing-space delta collapses to the trimmed value.
-/// - a `namespace` tool *trims* its (required) description before folding it into every member ([`namespace_header`]),
-///   so a trailing-space delta collapses.
+/// - a `namespace` tool *trims* a present string description before folding it into every member
+///   ([`namespace_header`]), so a trailing-space or blank-only delta collapses. Missing / `null` / non-string values
+///   stay distinct: they reject on lower, so they must not share identity with a schema-valid empty string.
 /// - a `shell` tool *ignores* its `description` entirely (only `environment.skills` is folded, per
 ///   [`shell_model_visible_description`]), so it never distinguishes two listings.
 /// - a `tool_search` tool uses its `description` *verbatim* (or a default when empty, per
@@ -1052,10 +1310,11 @@ fn normalize_identity_description(map: &mut Map<String, Value>) {
             }
         },
         Some("namespace") => {
-            map.insert(
-                "description".to_owned(),
-                json!(folded_description(map.get("description"))),
-            );
+            // Keep reject-worthy shapes (absent / null / non-string) out of the blank-string
+            // identity so a would-reject twin cannot silently dedup behind `""`.
+            if let Some(Value::String(description)) = map.get("description") {
+                map.insert("description".to_owned(), json!(description.trim()));
+            }
         },
         Some("shell") => {
             map.remove("description");
@@ -1243,11 +1502,14 @@ struct Lowering {
     /// `tool_choice` forcing a still-deferred tool fails closed with a deferred-
     /// specific rejection instead of dangling a selector the backend cannot honor.
     withheld: HashSet<String>,
+    /// How the backend interprets a JSON-Schema `pattern`, applied when a lowered
+    /// grammar `custom` tool emits an `input` constraint.
+    custom_input_pattern_encoding: CustomInputPatternEncoding,
 }
 
 impl Lowering {
     /// Create an empty accumulator bounded by `max_client_tools`.
-    fn new(max_client_tools: usize) -> Self {
+    fn new(max_client_tools: usize, custom_input_pattern_encoding: CustomInputPatternEncoding) -> Self {
         Self {
             max_client_tools,
             occupied: HashMap::new(),
@@ -1256,6 +1518,7 @@ impl Lowering {
             withheld_any: false,
             withheld_count: 0,
             withheld: HashSet::new(),
+            custom_input_pattern_encoding,
         }
     }
 
@@ -1502,6 +1765,24 @@ impl Lowering {
         }
     }
 
+    /// Push the private `function` a `custom`/`NamespaceCustom` tool lowers to and
+    /// register its restoration recipe under the outbound `wire_name`.
+    fn finish_custom_lowering(
+        &mut self,
+        wire_name: String,
+        recipe: LoweredClientTool,
+        description: &str,
+        lowered: &mut Vec<Value>,
+    ) -> Result<(), FilterAction> {
+        lowered.push(custom_lowered_function(
+            &wire_name,
+            description,
+            recipe.format,
+            self.custom_input_pattern_encoding,
+        ));
+        self.register(wire_name, recipe)
+    }
+
     /// Lower a `custom` tool to a `function` with a single string `input`.
     ///
     /// `source` distinguishes a declared custom from one a `tool_search` discovered:
@@ -1516,19 +1797,20 @@ impl Lowering {
         let Some(name) = tool.get("name").and_then(Value::as_str).filter(|name| !name.is_empty()) else {
             return Err(reject_bad_request("custom tool requires a non-empty name"));
         };
-        reject_unsupported_custom_declaration(tool, &format!("custom tool '{name}'"))?;
+        let descriptor = format!("custom tool '{name}'");
+        let format = custom_input::resolve_custom_input_format(tool, &descriptor)?;
+        reject_if_restricted_callers(tool, &descriptor)?;
         let name = name.to_owned();
         self.claim_lowered(&name)?;
         self.reclaim_withheld(source, &name);
-        lowered.push(custom_lowered_function(&name, &custom_model_visible_description(tool)));
-        self.register(
-            name.clone(),
-            LoweredClientTool {
-                original_name: name,
-                namespace: None,
-                restore: ClientToolRestore::Custom,
-            },
-        )
+        let description = custom_model_visible_description(tool);
+        let recipe = LoweredClientTool {
+            original_name: name.clone(),
+            namespace: None,
+            restore: ClientToolRestore::Custom,
+            format,
+        };
+        self.finish_custom_lowering(name, recipe, &description, lowered)
     }
 
     /// Lower a local `shell` tool to the `shell` `function`, folding any declared
@@ -1544,6 +1826,7 @@ impl Lowering {
                 original_name: SHELL_FUNCTION_NAME.to_owned(),
                 namespace: None,
                 restore: ClientToolRestore::Shell,
+                format: CustomInputFormat::Text,
             },
         )
     }
@@ -1580,6 +1863,7 @@ impl Lowering {
                 original_name: TOOL_SEARCH_NAME.to_owned(),
                 namespace: None,
                 restore: ClientToolRestore::ToolSearch,
+                format: CustomInputFormat::Text,
             },
         )
     }
@@ -1669,6 +1953,7 @@ impl Lowering {
                 original_name: member_name.to_owned(),
                 namespace: Some(namespace.name.to_owned()),
                 restore: ClientToolRestore::Namespace,
+                format: CustomInputFormat::Text,
             },
         )
     }
@@ -1691,10 +1976,9 @@ impl Lowering {
         else {
             return Err(reject_bad_request("namespace member requires a non-empty name"));
         };
-        reject_unsupported_custom_declaration(
-            member,
-            &format!("namespace '{}' member '{member_name}'", namespace.name),
-        )?;
+        let descriptor = format!("namespace '{}' member '{member_name}'", namespace.name);
+        let format = custom_input::resolve_custom_input_format(member, &descriptor)?;
+        reject_if_restricted_callers(member, &descriptor)?;
         let flat = namespace_member_name(namespace.name, member_name);
         self.claim_lowered(&flat)?;
         self.reclaim_withheld(source, &flat);
@@ -1703,15 +1987,13 @@ impl Lowering {
             namespace.description,
             &custom_model_visible_description(member),
         );
-        lowered.push(custom_lowered_function(&flat, &description));
-        self.register(
-            flat,
-            LoweredClientTool {
-                original_name: member_name.to_owned(),
-                namespace: Some(namespace.name.to_owned()),
-                restore: ClientToolRestore::NamespaceCustom,
-            },
-        )
+        let recipe = LoweredClientTool {
+            original_name: member_name.to_owned(),
+            namespace: Some(namespace.name.to_owned()),
+            restore: ClientToolRestore::NamespaceCustom,
+            format,
+        };
+        self.finish_custom_lowering(flat, recipe, &description, lowered)
     }
 }
 
@@ -1722,30 +2004,26 @@ impl Lowering {
 struct NamespaceContext<'a> {
     /// The namespace's non-empty `name`, prefixed to each member's flat wire name.
     name: &'a str,
-    /// The namespace's required model-visible `description`, folded into each member.
+    /// The namespace's required model-visible `description` (may be empty after trim),
+    /// folded into each member.
     description: &'a str,
 }
 
 /// Validate a `namespace` declaration's required fields, returning its
 /// model-visible context and members.
 ///
-/// `NamespaceToolParam` requires a non-empty `name`, a non-empty `description`
-/// (`minLength: 1`, shown to the model), and a non-empty `tools` array
-/// (`minItems: 1`). Each is schema-invalid when missing, so a request that omits
-/// one fails closed rather than lowering members that drop the namespace's
-/// model-visible contract or silently dropping the whole declaration.
+/// `NamespaceToolParam` requires a non-empty `name` (`minLength: 1`), a string
+/// `description` (required, but with no `minLength`, so empty/whitespace are
+/// schema-valid), and a non-empty `tools` array (`minItems: 1`). Omitting
+/// `description` or giving a non-string still fails closed; a present blank
+/// string is accepted and trimmed before folding.
 fn namespace_header(tool: &Value) -> Result<(NamespaceContext<'_>, &[Value]), FilterAction> {
     let Some(name) = tool.get("name").and_then(Value::as_str).filter(|name| !name.is_empty()) else {
         return Err(reject_bad_request("namespace tool requires a non-empty name"));
     };
-    let Some(description) = tool
-        .get("description")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|description| !description.is_empty())
-    else {
+    let Some(description) = tool.get("description").and_then(Value::as_str).map(str::trim) else {
         return Err(reject_bad_request(&format!(
-            "namespace '{name}' requires a non-empty description"
+            "namespace '{name}' requires a string description"
         )));
     };
     let Some(members) = tool
@@ -1765,9 +2043,13 @@ fn namespace_header(tool: &Value) -> Result<(NamespaceContext<'_>, &[Value]), Fi
 /// A flattened member loses its `namespace` grouping on the wire, so the
 /// namespace's required description is folded into each member's description to
 /// keep the model-visible tool contract intact. An empty member body yields just
-/// the namespace context.
+/// the namespace context; a blank namespace description still records the grouping.
 fn prepend_namespace_context(namespace: &str, namespace_description: &str, body: &str) -> String {
-    let prefix = format!("Belongs to the `{namespace}` tool namespace: {namespace_description}");
+    let prefix = if namespace_description.is_empty() {
+        format!("Belongs to the `{namespace}` tool namespace.")
+    } else {
+        format!("Belongs to the `{namespace}` tool namespace: {namespace_description}")
+    };
     let body = body.trim();
     if body.is_empty() {
         prefix
@@ -1836,19 +2118,34 @@ fn default_tool_search_parameters() -> Value {
 }
 
 /// Build the private `function` a `custom` tool lowers to.
-fn custom_lowered_function(name: &str, description: &str) -> Value {
+///
+/// When `format` is a recognized grammar and `encoding` emits a pattern, the
+/// lowered `input` property carries a JSON-Schema `pattern` so the backend
+/// constrains generation to the grammar. A `text` format (or the `none` encoding)
+/// lowers to the unconstrained `input` string. The decoded input is always
+/// re-validated on restoration regardless of what the backend enforces.
+fn custom_lowered_function(
+    name: &str,
+    description: &str,
+    format: CustomInputFormat,
+    encoding: CustomInputPatternEncoding,
+) -> Value {
+    let mut input = json!({
+        "type": "string",
+        "description": "Raw custom tool input. Follow the tool description and declared format exactly."
+    });
+    if let Some(pattern) = custom_input::backend_input_pattern(format, encoding)
+        && let Some(object) = input.as_object_mut()
+    {
+        object.insert("pattern".to_owned(), json!(pattern));
+    }
     json!({
         "type": "function",
         "name": name,
         "description": description,
         "parameters": {
             "type": "object",
-            "properties": {
-                "input": {
-                    "type": "string",
-                    "description": "Raw custom tool input. Follow the tool description and declared format exactly."
-                }
-            },
+            "properties": { "input": input },
             "required": ["input"],
             "additionalProperties": false
         },
@@ -2133,16 +2430,7 @@ fn lower_history_items(messages: &mut super::history::MessageHistory) -> Result<
     for index in 0..messages.len() {
         let needs_lowering = messages
             .get(index)
-            .is_some_and(|item| match item.get("type").and_then(Value::as_str) {
-                Some("custom_tool_call" | "custom_tool_call_output") => true,
-                Some("shell_call" | "tool_search_call") => is_client_executed_tool_call(item),
-                Some("shell_call_output" | "tool_search_output") => output_call_was_lowered(item, &lowered_call_ids),
-                Some("function_call") => item
-                    .get("namespace")
-                    .and_then(Value::as_str)
-                    .is_some_and(|namespace| !namespace.is_empty()),
-                _ => false,
-            });
+            .is_some_and(|item| history_item_is_lowered(item, &lowered_call_ids));
         if needs_lowering && let Some(item) = messages.get_mut(index) {
             changed |= lower_history_item(item, &lowered_call_ids);
         }
@@ -2428,13 +2716,13 @@ pub(crate) fn restore_snapshot_tools(response: &mut Value, echo: Option<&ClientT
 }
 
 /// Restore every lowered `function_call` in an echoed response's `output` array
-/// to its canonical typed item (#1159). Fallible: `Err(item_type)` on the first
+/// to its canonical typed item (#1159). Fallible: `Err(LossyRestore)` on the first
 /// lossy item so the caller can fail the response closed. No-op when `output` is
 /// absent or not an array.
-pub(crate) fn restore_snapshot(
+pub(crate) fn restore_snapshot<'a>(
     response: &mut Value,
-    reverse: &HashMap<String, LoweredClientTool>,
-) -> Result<(), &'static str> {
+    reverse: &'a HashMap<String, LoweredClientTool>,
+) -> Result<(), LossyRestore<'a>> {
     let Some(items) = response.get_mut("output").and_then(Value::as_array_mut) else {
         return Ok(());
     };
@@ -2446,10 +2734,10 @@ pub(crate) fn restore_snapshot(
 
 /// Restore one output item, re-typing a lowered `function_call` when its name is
 /// in the reverse map.
-pub(crate) fn restore_output_item(
+pub(crate) fn restore_output_item<'a>(
     item: &mut Value,
-    reverse: &HashMap<String, LoweredClientTool>,
-) -> Result<(), &'static str> {
+    reverse: &'a HashMap<String, LoweredClientTool>,
+) -> Result<(), LossyRestore<'a>> {
     if item.get("type").and_then(Value::as_str) != Some("function_call") {
         return Ok(());
     }
@@ -2460,24 +2748,58 @@ pub(crate) fn restore_output_item(
         return Ok(());
     };
     match lowered.restore {
-        ClientToolRestore::Custom => {
-            *item = restore_custom_call(item).map_err(|()| "custom_tool_call")?;
+        ClientToolRestore::Custom | ClientToolRestore::NamespaceCustom => {
+            *item = restore_custom_like(item, lowered).map_err(|()| LossyRestore::new("custom_tool_call", lowered))?;
         },
         ClientToolRestore::Namespace => {
             restore_namespace_call(item, &lowered.original_name, lowered.namespace.as_deref());
         },
-        ClientToolRestore::NamespaceCustom => {
-            *item = restore_namespace_custom_call(item, &lowered.original_name, lowered.namespace.as_deref())
-                .map_err(|()| "custom_tool_call")?;
-        },
         ClientToolRestore::Shell => {
-            *item = restore_shell_call(item).map_err(|()| "shell_call")?;
+            *item = restore_shell_call(item).map_err(|()| LossyRestore::new("shell_call", lowered))?;
         },
         ClientToolRestore::ToolSearch => {
-            *item = restore_tool_search_call(item).map_err(|()| "tool_search_call")?;
+            *item = restore_tool_search_call(item).map_err(|()| LossyRestore::new("tool_search_call", lowered))?;
         },
     }
     Ok(())
+}
+
+/// Unwrap a lowered custom call's `{"input":...}` envelope and validate the decoded
+/// value against `format`'s grammar. `Err(())` on a malformed envelope or a decoded
+/// patch that violates the grammar — the authoritative, backend-independent guarantee
+/// that malformed backend output never becomes a completed call (`Text` always
+/// validates). Shared by the buffered and streaming restoration paths.
+pub(crate) fn decoded_input(arguments: &str, format: CustomInputFormat) -> Result<String, ()> {
+    let input = input_from_arguments_strict(arguments).map_err(|()| {
+        tracing::warn!(
+            restore_failure = "invalid_arguments_envelope",
+            "backend custom tool call could not be restored"
+        );
+    })?;
+    if !custom_input::validate_decoded_input(format, &input) {
+        tracing::warn!(
+            restore_failure = "input_does_not_match_declared_format",
+            format = ?format,
+            "backend custom tool call could not be restored"
+        );
+        return Err(());
+    }
+    Ok(input)
+}
+
+/// Restore a lowered `function_call` to a (possibly namespaced) `custom_tool_call`,
+/// selecting the restore by the recipe's kind. Shared by the buffered response pass
+/// and the streaming finalizer so both validate the decoded input identically.
+pub(crate) fn restore_custom_like(item: &Value, lowered: &LoweredClientTool) -> Result<Value, ()> {
+    match lowered.restore {
+        ClientToolRestore::NamespaceCustom => restore_namespace_custom_call(
+            item,
+            &lowered.original_name,
+            lowered.namespace.as_deref(),
+            lowered.format,
+        ),
+        _ => restore_custom_call(item, lowered.format),
+    }
 }
 
 /// Restore a lowered `function_call` to a `custom_tool_call`, failing closed when
@@ -2495,15 +2817,21 @@ pub(crate) fn restore_output_item(
 /// schema, so carrying the backend `function_call`'s status would emit a
 /// noncanonical field. "Preserve status" applies only to target item types that
 /// define it.
-pub(crate) fn restore_custom_call(item: &Value) -> Result<Value, ()> {
+pub(crate) fn restore_custom_call(item: &Value, format: CustomInputFormat) -> Result<Value, ()> {
     let id = item.get("id").and_then(Value::as_str).unwrap_or_default();
     let arguments = item.get("arguments").and_then(Value::as_str).unwrap_or_default();
-    let call_id = item
+    let Some(call_id) = item
         .get("call_id")
         .and_then(Value::as_str)
         .filter(|call_id| !call_id.trim().is_empty())
-        .ok_or(())?;
-    let input = input_from_arguments_strict(arguments)?;
+    else {
+        tracing::warn!(
+            restore_failure = "missing_call_id",
+            "backend custom tool call could not be restored"
+        );
+        return Err(());
+    };
+    let input = decoded_input(arguments, format)?;
     let mut out = json!({
         "type": "custom_tool_call",
         "id": custom_public_item_id(id),
@@ -2535,8 +2863,9 @@ pub(crate) fn restore_namespace_custom_call(
     item: &Value,
     member_name: &str,
     namespace: Option<&str>,
+    format: CustomInputFormat,
 ) -> Result<Value, ()> {
-    let mut out = restore_custom_call(item)?;
+    let mut out = restore_custom_call(item, format)?;
     if let Some(object) = out.as_object_mut() {
         object.insert("name".to_owned(), json!(member_name));
         if let Some(namespace) = namespace {
@@ -2924,28 +3253,6 @@ fn reject_unsupported_namespace_member(namespace: &str, member_type: Option<&str
     ))
 }
 
-/// Fail closed when a `custom` declaration (a top-level `custom` tool or a
-/// `custom` namespace member) uses features that cannot be preserved once lowered
-/// to a private `function`: a non-`text` constrained `format` or a restricted
-/// `allowed_callers`. `descriptor` names the offending tool for the rejection
-/// message (e.g. `custom tool 'x'` or `namespace 'n' member 'm'`).
-///
-/// `defer_loading` is intentionally not rejected here: a deferred `custom`
-/// declaration is withheld from the outbound set on the declaration path (see
-/// `lower_tools`/`lower_namespace`) and consumed — loaded and made callable — on
-/// the discovery path, exactly like a deferred `function`.
-fn reject_unsupported_custom_declaration(tool: &Value, descriptor: &str) -> Result<(), FilterAction> {
-    if let Some(format) = tool.get("format")
-        && format.get("type").and_then(Value::as_str) != Some("text")
-    {
-        return Err(reject_bad_request(&format!(
-            "{descriptor} uses an unsupported custom format; constrained decoding cannot be preserved for a \
-             function-only backend"
-        )));
-    }
-    reject_if_restricted_callers(tool, descriptor)
-}
-
 /// Fail closed when a rewritten tool declares a non-null `allowed_callers`
 /// restriction: a function-only backend cannot enforce it, so lowering it silently
 /// would let a restricted tool become freely callable by the model.
@@ -2973,11 +3280,64 @@ fn reject_streaming_missing_owner() -> FilterAction {
     ))
 }
 
+/// A lowered backend call that could not be restored to its canonical typed item.
+///
+/// Carries both the restoration target's item type and the client's own declared
+/// tool name (never the private lowered wire name, which must not reach the
+/// client even in an error message; see [`LoweredClientTool::original_name`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LossyRestore<'a> {
+    /// The canonical output item type the backend call could not be restored to.
+    pub(crate) item_type: &'static str,
+    /// The client's own declared tool name, not the private lowered wire name.
+    /// Borrowed from the reverse map's `LoweredClientTool` rather than cloned —
+    /// a namespace member's declared name has no upper bound, so this error path
+    /// copies it only once, at `bounded_display_name`'s rendering boundary.
+    pub(crate) original_name: &'a str,
+}
+
+impl<'a> LossyRestore<'a> {
+    /// Build a lossy-restore failure naming `item_type` and `lowered`'s client-declared
+    /// (never private lowered) tool name.
+    fn new(item_type: &'static str, lowered: &'a LoweredClientTool) -> Self {
+        Self {
+            item_type,
+            original_name: &lowered.original_name,
+        }
+    }
+}
+
 /// Reject a response whose lowered call cannot be restored losslessly.
-fn reject_lossy_restore(item_type: &str) -> FilterAction {
+fn reject_lossy_restore(failure: &LossyRestore<'_>) -> FilterAction {
     FilterAction::Reject(responses_error_rejection(
         502,
         "server_error",
-        &format!("backend returned a {item_type} function call that cannot be restored losslessly"),
+        &format!(
+            "backend returned a {} function call for tool '{}' that cannot be restored losslessly",
+            failure.item_type,
+            bounded_display_name(failure.original_name)
+        ),
     ))
+}
+
+/// Bound a client-declared tool name for display in a client-visible error message.
+///
+/// A top-level tool's name is already bounded by [`is_valid_function_name`]
+/// ([`MAX_FUNCTION_NAME_LEN`]), but a `namespace` member's declared name has no
+/// such limit ([`ClientToolCompatFilter::lower_namespace_custom_member`] only
+/// requires it non-empty) — only the synthesized wire name
+/// ([`namespace_member_name`]) is bounded. Truncating here, at the one place
+/// that renders a declared name into a 502, keeps that unbounded client input
+/// from reaching the response body unbounded.
+fn bounded_display_name(name: &str) -> String {
+    if name.len() <= MAX_FUNCTION_NAME_LEN {
+        return name.to_owned();
+    }
+    let mut end = MAX_FUNCTION_NAME_LEN.min(name.len());
+    while end > 0 && !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut truncated = name.get(..end).unwrap_or_default().to_owned();
+    truncated.push('…');
+    truncated
 }

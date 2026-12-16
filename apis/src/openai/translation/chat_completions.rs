@@ -3,6 +3,8 @@
 
 //! `OpenAI` Responses API translation for Chat Completions-compatible providers.
 
+use std::collections::{HashMap, HashSet, VecDeque};
+
 use serde::Deserialize;
 use serde_json::{Map, Number, Value, json};
 use thiserror::Error;
@@ -37,6 +39,8 @@ const DEFAULT_TEXT_FORMAT: &str = "text";
 
 /// Maximum query length accepted by the synthesized web-search function.
 const WEB_SEARCH_QUERY_MAX_LENGTH: usize = 4_096;
+/// Maximum queries accepted in one synthesized web-search call.
+const WEB_SEARCH_MAX_QUERIES: usize = 64;
 
 /// Maximum query length advertised by the synthesized file-search function.
 ///
@@ -222,7 +226,9 @@ pub(crate) enum TranslationError {
     #[error("{0} must be a JSON object")]
     ExpectedObject(&'static str),
     /// A Responses input value has no valid Chat Completions representation.
-    #[error("unsupported Responses input type for Chat Completions translation: {0}")]
+    #[error(
+        "unsupported Responses input type for Chat Completions translation: {0}. Send `input` as a string or array of input items."
+    )]
     UnsupportedInputType(&'static str),
     /// A Responses input item omitted a field required for faithful translation.
     #[error("Responses {item_type} input item is missing required field `{field}`")]
@@ -244,7 +250,9 @@ pub(crate) enum TranslationError {
     #[error("Responses function_call_output input item field `output` must be a string or array of input_text parts")]
     InvalidFunctionCallOutput,
     /// A function output array contains a part that cannot become tool text.
-    #[error("unsupported Responses function_call_output part for Chat Completions translation: {0}")]
+    #[error(
+        "unsupported Responses function_call_output part for Chat Completions translation: {0}. Send `output` as a string or an array of `input_text` parts."
+    )]
     UnsupportedFunctionCallOutputPart(String),
     /// A compaction item's `encrypted_content` is not valid base64 or UTF-8.
     #[error("Responses compaction input item field `encrypted_content` {0}")]
@@ -256,22 +264,30 @@ pub(crate) enum TranslationError {
     #[error("Responses input item field `type` must be a string")]
     InvalidInputItemType,
     /// A Responses input item has no Chat Completions-compatible representation.
-    #[error("unsupported Responses input item type for Chat Completions translation: {0}")]
+    #[error(
+        "unsupported Responses input item type for Chat Completions translation: {0}. Remove the unsupported item from `input` or use an endpoint that supports it."
+    )]
     UnsupportedInputItemType(String),
     /// A Responses content part has no Chat Completions-compatible representation.
-    #[error("unsupported Responses content part type for Chat Completions translation: {0}")]
+    #[error(
+        "unsupported Responses content part type for Chat Completions translation: {0}. Remove the unsupported part from `input` or use an endpoint that supports it."
+    )]
     UnsupportedContentPartType(String),
     /// A Responses content part has a supported type but unsupported fields.
     #[error("unsupported Responses content part for Chat Completions translation: {0}")]
     UnsupportedContentPart(String),
     /// A Responses tool has no Chat Completions-compatible representation.
-    #[error("unsupported Responses tool type for Chat Completions translation: {0}")]
+    #[error(
+        "unsupported Responses tool type for Chat Completions translation: {0}. Remove the unsupported entry from `tools` or use an endpoint that supports it."
+    )]
     UnsupportedToolType(String),
     /// A present tools field cannot be translated unless it is an array.
     #[error("Responses `tools` must be an array for Chat Completions translation")]
     InvalidTools,
     /// A Responses tool choice has no Chat Completions-compatible representation.
-    #[error("unsupported Responses tool_choice type for Chat Completions translation: {0}")]
+    #[error(
+        "unsupported Responses tool_choice type for Chat Completions translation: {0}. Omit `tool_choice` or select a supported tool."
+    )]
     UnsupportedToolChoiceType(String),
     /// A successful Chat Completions response is missing required translation state.
     #[error("invalid Chat Completions response: {0}")]
@@ -292,10 +308,12 @@ pub(crate) enum TranslationError {
     #[error("invalid Responses file_search tool for Chat Completions translation: {0}")]
     InvalidFileSearchTool(&'static str),
     /// A reasoning summary was requested for a dialect without a safe-summary contract.
-    #[error("reasoning.summary is not supported by the configured reasoning dialect")]
+    #[error(
+        "reasoning.summary is not supported by the configured reasoning dialect. Omit `reasoning.summary` or `reasoning.generate_summary`, or set the summary control to `auto`. For explicit summaries, ask your platform administrator for a route that supports them."
+    )]
     UnsupportedReasoningSummary,
     /// The request specified conflicting reasoning summary controls.
-    #[error("reasoning.summary and reasoning.generate_summary conflict")]
+    #[error("reasoning.summary and reasoning.generate_summary conflict. Send only `reasoning.summary`.")]
     ConflictingReasoningSummary,
     /// The provider returned more raw reasoning than the configured limit allows.
     #[error("raw reasoning content ({bytes} bytes) exceeds the configured maximum of {max_bytes} bytes")]
@@ -364,6 +382,22 @@ pub(crate) fn responses_request_to_chat_request(
     reasoning: &ReasoningOptions,
 ) -> Result<Value, TranslationError> {
     translate_responses_request(request, RequestOverrides::default(), reasoning)
+}
+
+/// Map only Responses instructions and input to canonical conversation messages.
+///
+/// Standalone guardrail checks need this content even when unrelated request
+/// options cannot be represented by a Chat Completions backend. Callers must
+/// still validate that the mapped content is supported by their evaluator.
+pub(crate) fn responses_request_to_chat_messages(
+    request: &Value,
+    reasoning: &ReasoningOptions,
+) -> Result<Vec<Value>, TranslationError> {
+    let obj = request
+        .as_object()
+        .ok_or(TranslationError::ExpectedObject("Responses request"))?;
+    validate_input_container(obj.get("input"))?;
+    build_chat_messages(obj, None, reasoning)
 }
 
 /// Convert canonical Responses state into a Chat Completions request.
@@ -485,6 +519,26 @@ fn map_request_parameters(obj: &Map<String, Value>, chat: &mut Map<String, Value
 /// reported back as the default.
 #[expect(clippy::too_many_lines, reason = "sequential validation of request parameters")]
 fn validate_representable_parameters(obj: &Map<String, Value>) -> Result<(), TranslationError> {
+    if let Some(value) = obj
+        .get("stream_options")
+        .and_then(|options| options.get("include_obfuscation"))
+        && !value.is_boolean()
+    {
+        return Err(TranslationError::UnrepresentableRequestParameter {
+            parameter: "stream_options.include_obfuscation",
+            value: json_type_name(value),
+            supported: "a boolean",
+        });
+    }
+    // Access program selection cannot be honored by the Chat backend. Keep
+    // this check at translation so native Responses passthrough is unaffected.
+    if let Some(access_programs) = obj.get("access_programs") {
+        return Err(TranslationError::UnrepresentableRequestParameter {
+            parameter: "access_programs",
+            value: json_type_name(access_programs),
+            supported: "omitting `access_programs`",
+        });
+    }
     validate_moderation_parameter(obj)?;
     if obj
         .get("tools")
@@ -652,7 +706,118 @@ fn build_chat_messages(
         append_input_messages(&mut messages, input, reasoning)?;
     }
 
+    keep_tool_answers_adjacent(&mut messages);
     Ok(messages)
+}
+
+/// Call IDs that an assistant `tool_calls` message expects tool answers for.
+///
+/// Returns `None` for messages that do not open a tool-call block. The IDs
+/// are copied into owned `String`s so planning can hold them while walking
+/// the slot list; the cost is one short allocation per expected call
+/// ID, once per translated request.
+fn expected_tool_answers(message: &Value) -> Option<Vec<String>> {
+    if message.get("role").and_then(Value::as_str) != Some("assistant") {
+        return None;
+    }
+    let calls = message.get("tool_calls")?.as_array()?;
+    let ids: Vec<String> = calls
+        .iter()
+        .filter_map(|call| call.get("id").and_then(Value::as_str))
+        .map(str::to_owned)
+        .collect();
+    (!ids.is_empty()).then_some(ids)
+}
+
+/// Keep each assistant `tool_calls` message adjacent to its tool answers.
+///
+/// Chat Completions backends reject a request where any other message sits
+/// between an assistant `tool_calls` message and the tool messages answering
+/// its call IDs: "An assistant message with `tool_calls` must be followed by
+/// tool messages responding to each `tool_call_id`." Responses input can
+/// legally produce that shape when an orphan output, a plain message, or a
+/// later `function_call` block sits between a call and its linked output, so
+/// the translated list is repaired here: each answer is pulled from anywhere
+/// after its block to directly follow it, and every other message keeps its
+/// relative order. An answer that appears nowhere after its block, or before
+/// it, cannot be repaired by reordering and passes through for the backend
+/// to reject.
+fn keep_tool_answers_adjacent(messages: &mut Vec<Value>) {
+    let mut slots: Vec<Option<Value>> = messages.drain(..).map(Some).collect();
+    let mut consumed: HashSet<usize> = HashSet::new();
+    let pulled_after = plan_answer_pulls(&slots, &mut consumed);
+    let mut order: Vec<usize> = Vec::with_capacity(slots.len());
+    for position in 0..slots.len() {
+        if !consumed.contains(&position) {
+            order.push(position);
+            if let Some(answers) = pulled_after.get(&position) {
+                order.extend(answers.iter().copied());
+            }
+        }
+    }
+    let mut repaired: Vec<Value> = Vec::with_capacity(order.len());
+    for position in order {
+        if let Some(message) = slots.get_mut(position).and_then(Option::take) {
+            repaired.push(message);
+        }
+    }
+    debug_assert_eq!(repaired.len(), slots.len(), "repair must keep every message");
+    *messages = repaired;
+}
+
+/// Positions of the tool answers each assistant block pulls after itself.
+///
+/// Each answer position is assigned to the first block that expects its call
+/// ID, so a block can collect answers that trail a later block. Answers that
+/// appear before their block, or that no block expects, are left in place.
+///
+/// Planning is a single pre-pass that groups answer positions by call ID into
+/// ascending queues, then one walk over the blocks. Blocks are visited in
+/// ascending order, so when a block takes an answer, queue entries at or
+/// before the block position are ineligible for this and every later block;
+/// they are discarded from the queue without being marked consumed and stay
+/// in place. Taking an answer removes it from its queue, which is exactly the
+/// "first unconsumed position after the block" the repair contract promises —
+/// including duplicate call IDs within one block and across blocks. The cost
+/// is linear in history length and it runs once per translated request;
+/// displacement itself is a single rebuild that moves each message exactly
+/// once.
+fn plan_answer_pulls(slots: &[Option<Value>], consumed: &mut HashSet<usize>) -> HashMap<usize, Vec<usize>> {
+    let mut answers_by_call_id: HashMap<&str, VecDeque<usize>> = HashMap::new();
+    for (position, slot) in slots.iter().enumerate() {
+        if let Some(id) = slot.as_ref().and_then(tool_answer_call_id) {
+            answers_by_call_id.entry(id).or_default().push_back(position);
+        }
+    }
+
+    let mut pulled_after: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (block, slot) in slots.iter().enumerate() {
+        let Some(needed) = slot.as_ref().and_then(expected_tool_answers) else {
+            continue;
+        };
+        for id in &needed {
+            let Some(queue) = answers_by_call_id.get_mut(id.as_str()) else {
+                continue;
+            };
+            // Discard answers at or before this block: they are ineligible
+            // here and in every later block, which only scans further ahead.
+            while queue.front().is_some_and(|&position| position <= block) {
+                queue.pop_front();
+            }
+            if let Some(position) = queue.pop_front() {
+                consumed.insert(position);
+                pulled_after.entry(block).or_default().push(position);
+            }
+        }
+    }
+    pulled_after
+}
+
+/// The call ID a Chat `tool` message answers, if any.
+fn tool_answer_call_id(message: &Value) -> Option<&str> {
+    (message.get("role").and_then(Value::as_str) == Some("tool"))
+        .then(|| message.get("tool_call_id").and_then(Value::as_str))
+        .flatten()
 }
 
 /// Append converted input messages to a Chat Completions message list.
@@ -837,56 +1002,93 @@ fn function_call_tool_call(obj: &Map<String, Value>) -> Result<Value, Translatio
     }))
 }
 
-/// Convert a `Responses` function call output item into a Chat tool message.
+/// Convert a `Responses` function call output item into a Chat message.
+///
+/// A linked output (string `call_id`) becomes a Chat tool message. An
+/// orphan output (`call_id` absent or null) has no tool call to correlate
+/// with, so its text lowers to a user message instead of failing the
+/// translated request; stored history can legitimately contain such items
+/// after the conversation contract made `call_id` optional. Any other
+/// `call_id` shape stays invalid input and fails closed.
 fn append_tool_output(messages: &mut Vec<Value>, obj: &Map<String, Value>) -> Result<(), TranslationError> {
-    let call_id = required_input_item_string(obj, "function_call_output", "call_id")?;
+    let linked_call_id = match obj.get("call_id") {
+        Some(Value::String(call_id)) => Some(call_id),
+        None | Some(Value::Null) => None,
+        Some(_) => {
+            return Err(TranslationError::InvalidInputItemStringField {
+                item_type: "function_call_output",
+                field: "call_id",
+            });
+        },
+    };
     let output = obj.get("output").ok_or(TranslationError::MissingInputItemField {
         item_type: "function_call_output",
         field: "output",
     })?;
     let content = convert_function_call_output(output)?;
 
-    messages.push(json!({
-        "role": "tool",
-        "tool_call_id": call_id,
-        "content": content
-    }));
+    let role = linked_call_id.map_or("user", |_| "tool");
+    let mut message = Map::new();
+    message.insert("role".to_owned(), Value::String(role.to_owned()));
+    if let Some(call_id) = linked_call_id {
+        // The translated message owns its ID while the source history is borrowed.
+        message.insert("tool_call_id".to_owned(), Value::String(call_id.clone()));
+    }
+    // Move the finished payload; json! would serialize it into another copy.
+    message.insert("content".to_owned(), content);
+    messages.push(Value::Object(message));
     Ok(())
 }
 
 /// Chat tool messages carry text, so only Responses text output parts can be
-/// lowered. Join their text in order, as for text-only message content.
-fn convert_function_call_output(output: &Value) -> Result<String, TranslationError> {
+/// lowered. Unmarked text stays collapsed; marked parts retain their boundaries.
+fn convert_function_call_output(output: &Value) -> Result<Value, TranslationError> {
     match output {
         // The request history is borrowed; the owned Chat request keeps this text.
-        Value::String(text) => Ok(text.clone()),
+        Value::String(_) => Ok(output.clone()),
         Value::Array(parts) => {
-            let mut content = String::new();
-            for part in parts {
-                match part.get("type").and_then(Value::as_str) {
-                    Some("input_text") => {
-                        let text = part.get("text").and_then(Value::as_str).ok_or_else(|| {
-                            TranslationError::UnsupportedFunctionCallOutputPart(
-                                "input_text requires a string `text` field".to_owned(),
-                            )
-                        })?;
-                        content.push_str(text);
-                    },
-                    Some(part_type) => {
-                        return Err(TranslationError::UnsupportedFunctionCallOutputPart(
-                            part_type.to_owned(),
-                        ));
-                    },
-                    None => {
-                        return Err(TranslationError::UnsupportedFunctionCallOutputPart(
-                            "unknown".to_owned(),
-                        ));
-                    },
+            let preserve_parts = parts.iter().any(|part| {
+                part.get("prompt_cache_breakpoint")
+                    .is_some_and(|breakpoint| !breakpoint.is_null())
+            });
+            if preserve_parts {
+                let chat_parts = parts
+                    .iter()
+                    .map(convert_function_output_text_part)
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(Value::Array(chat_parts))
+            } else {
+                let mut content = String::new();
+                for part in parts {
+                    content.push_str(function_output_text(part)?);
                 }
+                Ok(Value::String(content))
             }
-            Ok(content)
         },
         _ => Err(TranslationError::InvalidFunctionCallOutput),
+    }
+}
+
+/// Build only the owned Chat part for a marked function-result array.
+fn convert_function_output_text_part(part: &Value) -> Result<Value, TranslationError> {
+    let text = function_output_text(part)?;
+    let mut chat_part = Map::new();
+    chat_part.insert("type".to_owned(), Value::String("text".to_owned()));
+    // The source is borrowed; the translated request owns one copy of its text.
+    chat_part.insert("text".to_owned(), Value::String(text.to_owned()));
+    copy_prompt_cache_breakpoint(part, &mut chat_part);
+    Ok(Value::Object(chat_part))
+}
+
+/// Validate the text-only subset supported for Responses function results.
+fn function_output_text(part: &Value) -> Result<&str, TranslationError> {
+    match part.get("type").and_then(Value::as_str) {
+        Some("input_text") => part.get("text").and_then(Value::as_str).ok_or_else(|| {
+            TranslationError::UnsupportedFunctionCallOutputPart("input_text requires a string `text` field".to_owned())
+        }),
+        part_type => Err(TranslationError::UnsupportedFunctionCallOutputPart(
+            part_type.unwrap_or("unknown").to_owned(),
+        )),
     }
 }
 
@@ -1199,12 +1401,17 @@ fn function_tool_name(tool: &Map<String, Value>) -> Option<&str> {
 /// Validate fields understood by the existing local web-search executor.
 fn validate_web_search_tool(tool: &Map<String, Value>) -> Result<(), TranslationError> {
     for field in tool.keys() {
-        if !matches!(field.as_str(), "type" | "search_context_size" | "user_location") {
+        if !matches!(
+            field.as_str(),
+            "type" | "search_context_size" | "user_location" | "external_web_access" | "search_content_types"
+        ) {
             return Err(TranslationError::InvalidWebSearchTool(format!(
                 "field `{field}` is not supported by openai_web_search_dispatch"
             )));
         }
     }
+
+    validate_live_search_options(tool)?;
 
     if let Some(context_size) = tool.get("search_context_size")
         && !matches!(context_size.as_str(), Some("low" | "medium" | "high"))
@@ -1220,6 +1427,33 @@ fn validate_web_search_tool(tool: &Map<String, Value>) -> Result<(), Translation
         && !user_location.is_null()
     {
         validate_web_search_user_location(user_location)?;
+    }
+
+    Ok(())
+}
+
+/// Validate the live text-search options emitted by coding clients.
+fn validate_live_search_options(tool: &Map<String, Value>) -> Result<(), TranslationError> {
+    if tool
+        .get("external_web_access")
+        .is_some_and(|value| value.as_bool() != Some(true))
+    {
+        return Err(TranslationError::InvalidWebSearchTool(
+            "external_web_access must be true for live search".to_owned(),
+        ));
+    }
+    if let Some(types) = tool.get("search_content_types")
+        && !types.as_array().is_some_and(|types| {
+            !types.is_empty()
+                && types
+                    .iter()
+                    .all(|value| matches!(value.as_str(), Some("text" | "image")))
+                && types.iter().any(|value| value.as_str() == Some("text"))
+        })
+    {
+        return Err(TranslationError::InvalidWebSearchTool(
+            "search_content_types must allow text and contain only text or image".to_owned(),
+        ));
     }
 
     Ok(())
@@ -1289,7 +1523,7 @@ fn validate_web_search_user_location(user_location: &Value) -> Result<(), Transl
 }
 
 /// Build the private Chat Completions representation of hosted web search.
-fn synthesized_web_search_tool() -> Value {
+pub(crate) fn synthesized_web_search_tool() -> Value {
     json!({
         "type": "function",
         "function": {
@@ -1298,18 +1532,33 @@ fn synthesized_web_search_tool() -> Value {
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "query": {
-                        "type": "string",
-                        "minLength": 1,
-                        "maxLength": WEB_SEARCH_QUERY_MAX_LENGTH
+                    "queries": {
+                        "type": "array",
+                        "items": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": WEB_SEARCH_QUERY_MAX_LENGTH
+                        },
+                        "minItems": 1,
+                        "maxItems": WEB_SEARCH_MAX_QUERIES
                     }
                 },
-                "required": ["query"],
+                "required": ["queries"],
                 "additionalProperties": false
             },
             "strict": true
         }
     })
+}
+
+/// Build the flat Responses declaration from the shared search schema.
+pub(crate) fn synthesized_web_search_tool_responses() -> Value {
+    let mut tool = synthesized_web_search_tool();
+    let mut function = tool.get_mut("function").map(Value::take).unwrap_or_default();
+    if let Some(object) = function.as_object_mut() {
+        object.insert("type".into(), Value::String("function".into()));
+    }
+    function
 }
 
 /// Validate the vector stores that the callout will search.
@@ -1515,7 +1764,7 @@ pub(crate) fn chat_response_to_response_resource(
     let incomplete_details = incomplete_details(finish_reason);
     let output = build_output_items(obj, context, status)?;
     let usage = build_usage(obj);
-    let service_tier = service_tier_value_with_context(obj, context);
+    let service_tier = service_tier_value_with_context(obj.get("service_tier"), context);
     let parts = ResponseResourceParts {
         status,
         incomplete_details: &incomplete_details,
@@ -1528,6 +1777,11 @@ pub(crate) fn chat_response_to_response_resource(
 }
 
 /// Validate the minimum successful Chat Completions shape used by translation.
+///
+/// A Responses resource represents a single assistant turn and has no faithful
+/// representation for independent Chat alternatives, so exactly one choice is
+/// required: translating only the first of several would silently discard the
+/// rest. The streaming converter enforces the same single-choice contract.
 fn validate_chat_response<'a>(
     obj: &'a Map<String, Value>,
     reasoning_options: &ReasoningOptions,
@@ -1536,6 +1790,11 @@ fn validate_chat_response<'a>(
         .get("choices")
         .and_then(Value::as_array)
         .ok_or(TranslationError::InvalidChatResponse("choices must be an array"))?;
+    if choices.len() > 1 {
+        return Err(TranslationError::InvalidChatResponse(
+            "choices must contain exactly one choice",
+        ));
+    }
     let choice = choices
         .first()
         .and_then(Value::as_object)
@@ -1683,11 +1942,15 @@ fn is_supported_function_call(tool_call: &Value) -> bool {
 /// output list, null usage, and `in_progress` status, matching the snapshot
 /// carried by `response.created` and `response.in_progress` streaming events.
 pub(crate) fn in_progress_response_resource(context: &ResponseContext<'_>) -> Result<Value, TranslationError> {
-    let service_tier = context
-        .service_tier
-        .filter(|value| value.is_string())
-        .cloned()
-        .unwrap_or_else(|| Value::String(DEFAULT_SERVICE_TIER.to_owned()));
+    in_progress_response_resource_with_service_tier(context, context.service_tier)
+}
+
+/// Build an `in_progress` snapshot with a provider-observed service tier.
+pub(crate) fn in_progress_response_resource_with_service_tier(
+    context: &ResponseContext<'_>,
+    service_tier: Option<&Value>,
+) -> Result<Value, TranslationError> {
+    let service_tier = service_tier_value_with_context(service_tier, context);
     let parts = ResponseResourceParts {
         status: "in_progress",
         incomplete_details: &Value::Null,
@@ -1714,14 +1977,17 @@ struct ResponseResourceParts<'a> {
 }
 
 /// Build a full `Responses` resource snapshot.
+///
+/// Access programs are null because the managed Chat translator has no
+/// access-program admission policy.
 fn response_resource(
     context: &ResponseContext<'_>,
     parts: ResponseResourceParts<'_>,
 ) -> Result<Value, TranslationError> {
-    let status = parts.status;
     let mut resource = json!({
         "id": context.response_id,
         "object": "response",
+        "access_programs": Value::Null,
         "created_at": context.created_at,
         "status": parts.status,
         "error": Value::Null,
@@ -1750,7 +2016,7 @@ fn response_resource(
         "background": false,
         "service_tier": parts.service_tier
     });
-    insert_request_resource_fields(&mut resource, context, status);
+    insert_request_resource_fields(&mut resource, context, parts.status);
     Ok(resource)
 }
 
@@ -1782,7 +2048,10 @@ fn insert_request_resource_fields(resource: &mut Value, context: &ResponseContex
     }
 }
 
-/// Extract the first Chat Completions choice.
+/// Extract the single Chat Completions choice.
+///
+/// Response validation rejects any cardinality other than one before output
+/// construction runs, so the first choice is the validated only choice.
 fn first_choice(obj: &Map<String, Value>) -> Option<&Value> {
     obj.get("choices")
         .and_then(Value::as_array)
@@ -1894,7 +2163,17 @@ fn metadata_value(context: &ResponseContext<'_>) -> Value {
 
 /// Build the `text` response field.
 fn text_value(context: &ResponseContext<'_>) -> Value {
-    context.text.cloned().unwrap_or_else(default_text_config)
+    let mut text = context
+        .text
+        .filter(|text| !text.is_null())
+        .cloned()
+        .unwrap_or_else(default_text_config);
+    if let Some(config) = text.as_object_mut()
+        && config.get("format").is_none_or(Value::is_null)
+    {
+        config.insert("format".to_owned(), json!({"type": DEFAULT_TEXT_FORMAT}));
+    }
+    text
 }
 
 /// Normalize echoed request tools to the Responses response-side tool schema.
@@ -1920,8 +2199,8 @@ fn normalize_response_tools(tools: &[Value]) -> Vec<Value> {
 }
 
 /// Build provider service tier, falling back to the request context when absent.
-fn service_tier_value_with_context(obj: &Map<String, Value>, context: &ResponseContext<'_>) -> Value {
-    obj.get("service_tier")
+fn service_tier_value_with_context(service_tier: Option<&Value>, context: &ResponseContext<'_>) -> Value {
+    service_tier
         .filter(|value| value.is_string())
         .or_else(|| context.service_tier.filter(|value| value.is_string()))
         .cloned()
@@ -1941,7 +2220,10 @@ fn number_value(value: f64) -> Value {
     Number::from_f64(value).map_or(Value::Null, Value::Number)
 }
 
-/// Build all `Responses` output items from the first Chat choice.
+/// Build all `Responses` output items from the single Chat choice.
+///
+/// The caller has already validated that the response carries exactly one
+/// choice, so the first choice is the only choice.
 fn build_output_items(
     obj: &Map<String, Value>,
     context: &ResponseContext<'_>,
@@ -1963,38 +2245,32 @@ fn build_output_items(
         output.push(reasoning_item);
     }
     let logprobs = chat_logprobs_content(choice);
-    append_message_output(&mut output, message, context, status, logprobs);
+    let content_items = message_content_items(message, logprobs);
+    if !content_items.is_empty() {
+        output.push(message_output_item(context, status, content_items, chat_completion_id));
+    }
     append_tool_call_outputs(&mut output, message, context, status)?;
 
     Ok(output)
 }
 
-/// Append a message output item when the Chat response includes assistant text.
-fn append_message_output(
-    output: &mut Vec<Value>,
-    message: Option<&Value>,
-    context: &ResponseContext<'_>,
-    status: &str,
-    logprobs: &[Value],
-) {
-    let content_items = message_content_items(message, logprobs);
-
-    if content_items.is_empty() {
-        return;
+/// Build an assistant message output item id that stays unique across agentic rounds.
+pub(crate) fn message_item_id(response_id: &str, chat_completion_id: Option<&str>) -> String {
+    match chat_completion_id.filter(|id| !id.is_empty()) {
+        Some(chat_id) => format!("msg_{response_id}_{chat_id}"),
+        None => format!("msg_{response_id}"),
     }
-
-    output.push(message_output_item(context, status, content_items));
-}
-
-/// Build a stable assistant message output item id.
-pub(crate) fn message_item_id(context: &ResponseContext<'_>) -> String {
-    format!("msg_{}", context.response_id)
 }
 
 /// Build a schema-complete `Responses` assistant message item.
-pub(crate) fn message_output_item(context: &ResponseContext<'_>, status: &str, content: Vec<Value>) -> Value {
+pub(crate) fn message_output_item(
+    context: &ResponseContext<'_>,
+    status: &str,
+    content: Vec<Value>,
+    chat_completion_id: Option<&str>,
+) -> Value {
     json!({
-        "id": message_item_id(context),
+        "id": message_item_id(&context.response_id, chat_completion_id),
         "type": "message",
         "status": status,
         "role": "assistant",
@@ -2081,7 +2357,7 @@ fn append_tool_call_outputs(
     };
 
     for tool_call in tool_calls {
-        if context_has_web_search(context) && tool_call_function_name(tool_call) == Some("web_search") {
+        if tools_have_web_search(context.tools) && tool_call_function_name(tool_call) == Some("web_search") {
             output.push(web_search_call_output_item(tool_call, status)?);
         } else {
             output.push(function_call_output_item(tool_call, status));
@@ -2090,9 +2366,9 @@ fn append_tool_call_outputs(
     Ok(())
 }
 
-/// Return whether the original request declared hosted web search.
-pub(crate) fn context_has_web_search(context: &ResponseContext<'_>) -> bool {
-    context.tools.iter().any(|tool| {
+/// Return whether the borrowed tool declarations include hosted web search.
+pub(crate) fn tools_have_web_search(tools: &[Value]) -> bool {
+    tools.iter().any(|tool| {
         tool.get("type")
             .and_then(Value::as_str)
             .is_some_and(is_web_search_tool_type)
@@ -2129,21 +2405,24 @@ pub(crate) fn web_search_call_output_item_from_parts(
     if call_id.is_empty() {
         return Err(TranslationError::InvalidWebSearchCall("missing call id"));
     }
-    let query = web_search_query(arguments)?;
-    // The response can be incomplete because generation hit a token or content
-    // filter limit, but WebSearchToolCall has no `incomplete` item status.
-    // Preserve the response-level status and represent the interrupted hosted
-    // call with the schema's fail-closed `failed` status.
-    let status = if status == "incomplete" { "failed" } else { status };
+    // Token and content-filter limits can interrupt the JSON argument string.
+    // No search action was taken, so preserve the response-level interruption
+    // without requiring or inventing a complete action. Retain the existing
+    // failed item status for interrupted hosted calls.
+    if status == "incomplete" {
+        return Ok(json!({
+            "id": call_id,
+            "type": "web_search_call",
+            "status": "failed"
+        }));
+    }
+    let action = web_search_action(arguments)?;
 
     Ok(json!({
         "id": call_id,
         "type": "web_search_call",
         "status": status,
-        "action": {
-            "type": "search",
-            "query": query
-        }
+        "action": action
     }))
 }
 
@@ -2159,25 +2438,58 @@ fn web_search_call_id(tool_call: &Value) -> Result<&str, TranslationError> {
 /// Strict arguments accepted from the private web-search function.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct WebSearchFunctionArguments {
-    /// Query to pass to the hosted search executor.
+struct WebSearchQueriesFunctionArguments {
+    /// Queries to pass to the hosted search executor.
+    queries: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+/// Deprecated singular arguments retained for existing Chat backends.
+struct WebSearchQueryFunctionArguments {
+    /// Deprecated query form retained for existing Chat backends.
     query: String,
 }
 
-/// Parse and bound the query emitted by a Chat Completions model.
-fn web_search_query(arguments: &str) -> Result<String, TranslationError> {
+#[derive(Deserialize)]
+#[serde(untagged)]
+/// Arguments accepted from the private web-search function.
+enum WebSearchFunctionArguments {
+    /// Current multi-query form.
+    Queries(WebSearchQueriesFunctionArguments),
+    /// Deprecated single-query form.
+    Query(WebSearchQueryFunctionArguments),
+}
+
+/// Parse and bound the action emitted by a Chat Completions model.
+fn web_search_action(arguments: &str) -> Result<Value, TranslationError> {
     let parsed: WebSearchFunctionArguments = serde_json::from_str(arguments).map_err(|_error| {
-        TranslationError::InvalidWebSearchCall("arguments must contain only a string-valued query")
+        TranslationError::InvalidWebSearchCall("arguments must contain a string-valued query or queries array")
     })?;
-    if parsed.query.is_empty() {
+
+    let queries = match parsed {
+        WebSearchFunctionArguments::Queries(args) => args.queries,
+        WebSearchFunctionArguments::Query(args) => vec![args.query],
+    };
+
+    if queries.is_empty() {
         return Err(TranslationError::InvalidWebSearchCall(
-            "query must be a non-empty string",
+            "queries must contain at least one non-empty string",
         ));
     }
-    if parsed.query.chars().count() > WEB_SEARCH_QUERY_MAX_LENGTH {
-        return Err(TranslationError::InvalidWebSearchCall("query exceeds maximum length"));
+    if queries.len() > WEB_SEARCH_MAX_QUERIES {
+        return Err(TranslationError::InvalidWebSearchCall("queries exceed maximum count"));
     }
-    Ok(parsed.query)
+    if queries
+        .iter()
+        .any(|query| query.is_empty() || query.chars().count() > WEB_SEARCH_QUERY_MAX_LENGTH)
+    {
+        return Err(TranslationError::InvalidWebSearchCall(
+            "each query must be a non-empty string within the maximum length",
+        ));
+    }
+
+    Ok(json!({"type": "search", "queries": queries}))
 }
 
 /// Build one `Responses` function call item from a Chat Completions tool call.
@@ -2219,7 +2531,7 @@ fn build_usage(obj: &Map<String, Value>) -> Value {
 fn build_usage_from_value(usage: Option<&Value>) -> Value {
     let input_tokens = usage_tokens(usage, "prompt_tokens");
     let output_tokens = usage_tokens(usage, "completion_tokens");
-    let total_tokens = usage_tokens(usage, "total_tokens");
+    let total_tokens = usage_total_tokens(usage, input_tokens, output_tokens);
     let cached_tokens = usage
         .and_then(|usage| usage.get("prompt_tokens_details"))
         .and_then(|details| details.get("cached_tokens"))
@@ -2250,10 +2562,222 @@ fn build_usage_from_value(usage: Option<&Value>) -> Value {
     })
 }
 
+/// Preserve a provider total, or derive one without allowing overflow.
+fn usage_total_tokens(usage: Option<&Value>, input_tokens: u64, output_tokens: u64) -> u64 {
+    // Chat providers commonly omit total_tokens in streaming usage chunks.
+    // Preserve an explicit provider total, even if it disagrees with the
+    // components; only derive a total when it was not reported.
+    usage
+        .and_then(|usage| usage.get("total_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or_else(|| input_tokens.saturating_add(output_tokens))
+}
+
 /// Extract a token count from a Chat Completions usage object.
 fn usage_tokens(usage: Option<&Value>, field: &str) -> u64 {
     usage
         .and_then(|usage| usage.get(field))
         .and_then(Value::as_u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+#[expect(clippy::allow_attributes, reason = "blanket test suppressions")]
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::indexing_slicing,
+    clippy::too_many_lines,
+    reason = "tests"
+)]
+mod answer_planning_tests {
+    use std::collections::{HashMap, HashSet};
+
+    use serde_json::{Value, json};
+
+    use super::{expected_tool_answers, plan_answer_pulls};
+
+    /// Verbatim copy of the pre-#1892 quadratic planner, kept only in tests to
+    /// prove the queue-based rewrite is behavior-preserving on randomized
+    /// histories. Never ships in the binary.
+    fn plan_answer_pulls_reference(
+        slots: &[Option<Value>],
+        consumed: &mut HashSet<usize>,
+    ) -> HashMap<usize, Vec<usize>> {
+        let mut pulled_after: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (block, slot) in slots.iter().enumerate() {
+            let Some(needed) = slot.as_ref().and_then(expected_tool_answers) else {
+                continue;
+            };
+            for id in &needed {
+                let answer = slots
+                    .iter()
+                    .enumerate()
+                    .skip(block + 1)
+                    .find(|&(candidate, candidate_slot)| {
+                        !consumed.contains(&candidate)
+                            && candidate_slot.as_ref().is_some_and(|message| {
+                                message.get("role").and_then(Value::as_str) == Some("tool")
+                                    && message.get("tool_call_id").and_then(Value::as_str) == Some(id.as_str())
+                            })
+                    });
+                if let Some((position, _)) = answer {
+                    consumed.insert(position);
+                    pulled_after.entry(block).or_default().push(position);
+                }
+            }
+        }
+        pulled_after
+    }
+
+    /// Deterministic xorshift64* PRNG: failures are reproducible by seed.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    /// Randomized history over a small ID alphabet (forces duplicate call IDs),
+    /// including shapes the public request path rejects but planning must still
+    /// treat identically in both implementations: non-string `tool_call_id`
+    /// (never an answer), empty-string IDs, and drained `None` slots.
+    fn random_history(rng: &mut Rng) -> Vec<Option<Value>> {
+        const IDS: [&str; 4] = ["a", "b", "dup", ""];
+        let len = 1 + rng.below(12) as usize;
+        (0..len)
+            .map(|_| match rng.below(10) {
+                0..=2 => {
+                    let count = 1 + rng.below(3) as usize;
+                    Some(json!({
+                        "role": "assistant",
+                        "content": null,
+                        "tool_calls": (0..count)
+                            .map(|_| {
+                                let id = IDS[rng.below(IDS.len() as u64) as usize];
+                                json!({"id": id, "type": "function",
+                                       "function": {"name": "f", "arguments": "{}"}})
+                            })
+                            .collect::<Vec<_>>()
+                    }))
+                },
+                3..=6 => Some(json!({
+                    "role": "tool",
+                    "tool_call_id": IDS[rng.below(IDS.len() as u64) as usize],
+                    "content": "x"
+                })),
+                7 => Some(json!({
+                    "role": "tool",
+                    "tool_call_id": 7,
+                    "content": "non-string id must be ignored by both planners"
+                })),
+                8 => Some(json!({"role": "user", "content": "interlude"})),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn answer_planning_matches_the_reference_on_random_histories() {
+        for seed in 0..2000_u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+            let history = random_history(&mut rng);
+
+            let mut consumed_new = HashSet::new();
+            let planned = plan_answer_pulls(&history, &mut consumed_new);
+            let mut consumed_ref = HashSet::new();
+            let reference = plan_answer_pulls_reference(&history, &mut consumed_ref);
+
+            assert_eq!(planned, reference, "pull plan mismatch at seed {seed}");
+            assert_eq!(consumed_new, consumed_ref, "consumed set mismatch at seed {seed}");
+        }
+    }
+}
+
+#[cfg(test)]
+#[expect(clippy::allow_attributes, reason = "blanket test suppressions")]
+#[allow(
+    clippy::indexing_slicing,
+    clippy::too_many_lines,
+    clippy::unwrap_used,
+    reason = "tests"
+)]
+mod function_output_allocation_tests {
+    use serde_json::{Map, Value, json};
+
+    use super::{append_tool_output, convert_function_call_output};
+
+    /// Keep metadata fixed while scaling the payload, including unmarked neighbors.
+    fn marked_output(payload_bytes: usize, marked_part: usize) -> Value {
+        let mut parts: Vec<Value> = (0..4)
+            .map(|_| json!({"type": "input_text", "text": "x".repeat(payload_bytes / 4)}))
+            .collect();
+        parts[marked_part]["prompt_cache_breakpoint"] = json!({"mode": "explicit", "ttl": "30m"});
+        Value::Array(parts)
+    }
+
+    #[test]
+    fn marked_function_output_allocates_one_owned_payload() {
+        for payload_bytes in [64 * 1024, 1024 * 1024, 4 * 1024 * 1024] {
+            for marked_part in [0, 3] {
+                let output = marked_output(payload_bytes, marked_part);
+                let mut converted = Value::Null;
+                let allocations = allocation_counter::measure(|| {
+                    converted = convert_function_call_output(&output).unwrap();
+                });
+                let budget = u64::try_from(payload_bytes + 16 * 1024).unwrap();
+                assert!(
+                    allocations.bytes_total <= budget,
+                    "extra payload allocation: {allocations:?}"
+                );
+                assert!(allocations.bytes_max <= budget, "extra live payload: {allocations:?}");
+                for index in 0..4 {
+                    assert_eq!(converted[index]["type"], "text");
+                    assert_eq!(converted[index]["text"], output[index]["text"]);
+                    assert_eq!(
+                        converted[index].get("prompt_cache_breakpoint"),
+                        output[index].get("prompt_cache_breakpoint")
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn function_output_message_moves_the_owned_payload() {
+        for payload_bytes in [64 * 1024, 1024 * 1024, 4 * 1024 * 1024] {
+            for linked in [false, true] {
+                let mut item = Map::new();
+                item.insert("output".to_owned(), marked_output(payload_bytes, 0));
+                if linked {
+                    item.insert("call_id".to_owned(), json!("call_1"));
+                }
+                let mut messages = Vec::new();
+                let allocations = allocation_counter::measure(|| {
+                    append_tool_output(&mut messages, &item).unwrap();
+                });
+                let budget = u64::try_from(payload_bytes + 16 * 1024).unwrap();
+                assert!(
+                    allocations.bytes_total <= budget,
+                    "message copied the payload: {allocations:?}"
+                );
+                assert!(
+                    allocations.bytes_max <= budget,
+                    "extra live message payload: {allocations:?}"
+                );
+                assert_eq!(messages.len(), 1);
+                assert_eq!(messages[0]["role"], if linked { "tool" } else { "user" });
+                assert_eq!(messages[0]["content"][3]["text"], item["output"][3]["text"]);
+            }
+        }
+    }
 }

@@ -32,18 +32,20 @@
 )]
 mod tests;
 
-use std::{mem, sync::Arc};
+use std::{mem::size_of, sync::Arc};
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use praxis_filter::{
     BodyAccess, BodyMode, ChainBindingContext, FilterAction, FilterError, FilterPipeline, HttpFilter,
-    HttpFilterContext, IterationState, Rejection, body::MAX_JSON_BODY_BYTES, parse_filter_config,
+    HttpFilterContext, IterationState, Rejection, parse_filter_config,
 };
 use serde_json::Value;
 use tracing::{debug, warn};
 
 use super::{
+    agentic_loop::budget::SimpleBudget,
+    bounded_json_size,
     error::{responses_error_rejection, responses_error_rejection_with_code},
     state::{
         DispatchFailure, ResponsesState, consumed_builtin_tool_calls_before_current_round,
@@ -51,11 +53,18 @@ use super::{
     },
 };
 use crate::{
+    RecordAiMetadata as _,
     callout_identity::{CalloutContextMissing, CalloutIdentity, stage_callout_identity},
     callout_policy::MISSING_CALLOUT_CONTEXT,
+    json_body::MAX_JSON_BODY_BYTES,
     web_search::{
         CalloutContext, OpenAiWebSearchConfig, SEARCH_UNAVAILABLE, SearchClient, SearchContextSize, SearchOutcome,
-        SearchResult, build_config, config::MAX_CALLS_PER_ROUND, format_search_results, is_web_search_tool_type,
+        SearchQueryValidation, SearchResult, build_config,
+        config::MAX_CALLS_PER_ROUND,
+        domains::{DomainFilters, DomainList},
+        format_search_results, is_web_search_tool_type,
+        provider::MAX_SEARCH_RESPONSE_BYTES,
+        validate_search_query,
     },
 };
 
@@ -66,8 +75,46 @@ use crate::{
 /// Step-local metadata carrying the configured response fan-out cap to the owner.
 const MAX_CALLS_METADATA: &str = "responses.web_search_max_calls_per_round";
 
+/// Step-local metadata carrying the configured per-query byte bound to the
+/// stream filter, so it can bound a model-streamed item before dispatch runs.
+const MAX_QUERY_METADATA: &str = "responses.web_search_max_query_bytes";
+
+/// Country forwarded when the selected web-search tool omits `user_location` or
+/// sets it to `null`, matching the hosted OpenAI default.
+const DEFAULT_COUNTRY: &str = "US";
+
 /// Include value that gates `action.sources` in the output item.
 const INCLUDE_ACTION_SOURCES: &str = "web_search_call.action.sources";
+
+/// Maximum entries accepted in one `filters.allowed_domains` or
+/// `filters.blocked_domains` list.
+///
+/// Matches the hosted OpenAI limit per list and bounds the per-result matching
+/// work a client can request. The protocol-neutral
+/// [`crate::web_search::domains::DomainList`] itself accepts any length.
+const MAX_DOMAINS_PER_LIST: usize = 100;
+
+/// One client-declared web-search `filters` domain list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DomainField {
+    /// `filters.allowed_domains`: only these hosts and their subdomains are permitted.
+    Allowed,
+    /// `filters.blocked_domains`: these hosts and their subdomains are never permitted.
+    Blocked,
+}
+
+impl DomainField {
+    /// The JSON member name, used in client-facing messages.
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Allowed => "allowed_domains",
+            Self::Blocked => "blocked_domains",
+        }
+    }
+}
+
+/// The unparsed entries of one shape-checked `filters` domain list.
+type DomainEntries<'a> = Option<&'a [Value]>;
 
 /// Server-side hard cap on search queries dispatched in one continuation.
 ///
@@ -81,6 +128,15 @@ const MAX_WEB_SEARCH_QUERIES_PER_CONTINUATION: usize = 64;
 
 /// Model-facing result for a malformed call without `action.query`.
 const MISSING_QUERY_OUTPUT: &str = "Web search could not run because the query was missing.";
+
+/// Model-facing result for a call whose query failed dispatch validation:
+/// blank after trimming, or over the configured `max_query_bytes` bound.
+///
+/// Names the configured cap so the model can shorten its query on the next
+/// round; the ceiling itself is [`crate::web_search::config::MAX_SEARCH_QUERY_BYTES`].
+fn invalid_query_output(max_query_bytes: usize) -> String {
+    format!("Web search could not run because the query was blank or exceeded {max_query_bytes} bytes.")
+}
 
 /// Model-facing result when the response-wide tool budget is exhausted.
 const TOOL_LIMIT_OUTPUT: &str = "Web search was not executed because max_tool_calls was exhausted.";
@@ -114,12 +170,51 @@ const PARTIAL_CLIPPED_OUTPUT: &str = "Web search was performed partially before 
 /// omitted it defaults to an empty inline chain (pure passthrough), so the
 /// central protections still apply.
 ///
+/// A client's web-search `filters.allowed_domains` and `filters.blocked_domains`
+/// are enforced by the proxy on every provider result, so a result outside the
+/// allow-list (or under a blocked domain) never reaches the model or
+/// `action.sources`. Malformed or unsupported `filters` are
+/// rejected with HTTP 400 before the first inference round whenever the
+/// request's `tool_choice` leaves a web-search tool eligible; a request that
+/// forbids every hosted search with `"none"` is not validated because no search
+/// can run. `filters` is accepted on every web-search tool type this filter
+/// executes, including the `web_search_preview` variants whose pinned schema
+/// does not declare it.
+///
+/// Domain handling matches hosted OpenAI where hosted documents it: each list
+/// accepts up to 100 bare domains (no scheme), both match subdomains, and an
+/// absent, null, or empty list restricts nothing. A wildcard entry such as
+/// `*.example.org` (including percent-encoded spellings) and an entry with an
+/// empty label are rejected rather than stored literally, and while either list
+/// is active a result whose URL is not an absolute `http`/`https` URL with a
+/// verifiable host is dropped. Hosted does not document how the two lists
+/// combine; dispatch applies the allow-list and then removes blocked domains,
+/// so a host matching both is blocked.
+///
+/// When a request declares more than one web-search tool, only the last one is
+/// used, whatever its type and regardless of `tool_choice`. Its `user_location`,
+/// `filters`, and `search_context_size` apply to every search in the request;
+/// the same settings on earlier web-search tools are ignored. An earlier tool's
+/// `allowed_domains` or `blocked_domains` therefore does not restrict results
+/// when a later web-search tool declares different or no `filters`. An earlier
+/// tool's `filters` must still be well formed (an object or null holding only
+/// `allowed_domains` and `blocked_domains`, each an array of at most 100
+/// strings or null), but its domain entries and `user_location` are not
+/// checked. This matches observed hosted OpenAI behavior, which is
+/// undocumented.
+///
+/// Only `user_location.country` is forwarded to the provider. An omitted or
+/// `null` `user_location` forwards `US`, the hosted OpenAI default; a location
+/// without a `country`, such as `{"type": "approximate"}`, forwards none.
+/// Tavily accepts no location field, so it never receives a country.
+///
 /// # YAML
 ///
 /// ```yaml
 /// filter: openai_web_search_dispatch
 /// provider: brave
-/// api_key: ${WEB_SEARCH_API_KEY}
+/// api_key:
+///   env_var: WEB_SEARCH_API_KEY
 /// ```
 ///
 /// # Full YAML
@@ -127,25 +222,36 @@ const PARTIAL_CLIPPED_OUTPUT: &str = "Web search was performed partially before 
 /// ```yaml
 /// filter: openai_web_search_dispatch
 /// provider: brave
-/// api_key: ${WEB_SEARCH_API_KEY}
+/// api_key:
+///   env_var: WEB_SEARCH_API_KEY
 /// outbound_chain: web_search_outbound
 /// default_context_size: medium
 /// timeout_ms: 10000
 /// max_calls_per_round: 32
+/// max_query_bytes: 8192
 /// ```
 pub struct WebSearchDispatchFilter {
+    /// Enables function lowering at the native outbound Responses boundary.
+    native_tool_compat: bool,
     /// The search client for executing queries.
     search_client: SearchClient,
     /// Default search context size.
     default_context_size: SearchContextSize,
     /// Maximum calls accepted from one model response.
     max_calls_per_round: usize,
+    /// Maximum UTF-8 bytes accepted for one dispatched search query. Defaults
+    /// to the shared [`crate::web_search::config::MAX_SEARCH_QUERY_BYTES`] ceiling; admins may lower it.
+    max_query_bytes: usize,
     /// Prebuilt outbound filter chain each provider request executes through.
     outbound: Arc<FilterPipeline>,
     /// Configured callout-credential slot id (non-secret). When set, each provider
     /// request uses the caller's per-user secret from this slot instead of the
     /// shared `api_key`; a missing/empty slot value fails the response closed.
     user_credential_slot: Option<String>,
+    /// Retains the API key file watcher (for a `file`-sourced key) for the
+    /// filter's lifetime so rotation keeps publishing; dropping it stops the
+    /// watcher. `None` for `value`/`env_var` sources.
+    _watch_handle: Option<crate::credential_source::WatchHandle>,
 }
 
 impl WebSearchDispatchFilter {
@@ -228,14 +334,18 @@ impl WebSearchDispatchFilter {
             .into());
         }
         let max_calls_per_round = cfg.max_calls_per_round;
-        let validated = build_config("openai_web_search_dispatch", &cfg.into_shared())?;
+        let native_tool_compat = cfg.native_tool_compat;
+        let (validated, watch_handle) = build_config("openai_web_search_dispatch", &cfg.into_shared())?;
         let search_client = SearchClient::from_config("openai_web_search_dispatch", &validated, subrequest_client)?;
         Ok(Box::new(Self {
+            native_tool_compat,
             search_client,
             default_context_size: validated.default_context_size,
             max_calls_per_round,
+            max_query_bytes: validated.max_query_bytes,
             outbound,
             user_credential_slot: validated.user_credential,
+            _watch_handle: watch_handle,
         }))
     }
 
@@ -288,22 +398,37 @@ impl WebSearchDispatchFilter {
     /// Returns how many queries were dispatched.
     #[expect(
         clippy::too_many_arguments,
-        reason = "threads the batch-resolved caller identity into the provider search"
+        clippy::too_many_lines,
+        reason = "threads identity and retained response admission through one search"
     )]
     async fn execute_single_search(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         prepared: PreparedCall<'_>,
         context_size: SearchContextSize,
-        country: Option<&str>,
+        scope: SearchScope<'_>,
         identity: &CalloutIdentity,
         query_cap: usize,
     ) -> usize {
-        let PreparedCall { ids, queries, action } = prepared;
+        // `admit_call` only passes dispatchable calls through, so the
+        // incomplete branch is unreachable by construction; fail closed if
+        // that invariant is ever violated.
+        let PreparedCall::Dispatchable { ids, queries, action } = prepared else {
+            warn!("web_search_call reached dispatch without a validated query; skipping");
+            return 0;
+        };
         let mut results = Vec::new();
         let mut dispatched = 0_usize;
         let mut successful = 0_usize;
         for query in queries.iter().take(query_cap) {
+            let Some(response_limit) = web_search_response_limit(ctx, query, &results) else {
+                record_web_search_budget_failure(ctx);
+                return dispatched;
+            };
+            if response_limit < br#"{"results":[]}"#.len() {
+                record_web_search_budget_failure(ctx);
+                return dispatched;
+            }
             dispatched = dispatched.saturating_add(1);
             // Capture the originating client's attributes and current outbound depth
             // so the callout's outbound chain sees the real caller and the executor
@@ -311,24 +436,42 @@ impl WebSearchDispatchFilter {
             let callout = CalloutContext::from_filter_context(ctx);
             match self
                 .search_client
-                .search(&self.outbound, callout, query, Some(context_size), country, identity)
+                .search_with_response_limit(
+                    &self.outbound,
+                    callout,
+                    query,
+                    Some(context_size),
+                    scope.country,
+                    identity,
+                    response_limit,
+                )
                 .await
             {
-                SearchOutcome::Results(mut query_results) => results.append(&mut query_results),
+                SearchOutcome::Results(mut query_results) => {
+                    // Providers cannot be trusted to honor a domain restriction, so
+                    // enforce it here before a result reaches the model or the
+                    // public `action.sources` (issue #1768).
+                    query_results.retain(|result| scope.domain_filters.permits_url(&result.url));
+                    results.append(&mut query_results);
+                },
+                SearchOutcome::RetainedLimitExceeded => {
+                    record_web_search_budget_failure(ctx);
+                    return dispatched;
+                },
                 SearchOutcome::Failed => {
                     warn!(
                         call_id = ids.public,
                         "web search provider failed; continuing with a failed tool result"
                     );
                     let (status, notice) = status_and_notice(successful, queries.len(), query_cap);
-                    append_search_turn(ctx, &ids, status, action, &results, notice);
+                    append_search_turn(ctx, &ids, status, action, results, notice);
                     return dispatched;
                 },
             }
             successful = successful.saturating_add(1);
         }
         let (status, notice) = status_and_notice(successful, queries.len(), query_cap);
-        append_search_turn(ctx, &ids, status, action, &results, notice);
+        append_search_turn(ctx, &ids, status, action, results, notice);
         dispatched
     }
 
@@ -363,34 +506,13 @@ impl WebSearchDispatchFilter {
     /// explicitly so a location-sensitive search never runs with location
     /// semantics the caller did not actually get.
     ///
-    /// A request may declare more than one web-search tool (e.g. `web_search`
-    /// alongside `web_search_preview`), so every declared tool's `user_location` is
-    /// inspected: an unsupported field on any of them is rejected. Because dispatch
-    /// forwards a single country, tools that declare *different* countries are also
-    /// rejected — honoring only the first would silently drop the others.
+    /// Only the selected (last) web-search tool is checked; the others are
+    /// ignored, as on hosted OpenAI. See [`selected_web_search_tool`].
     fn preflight_location_support(&self, state: &ResponsesState) -> Result<(), Rejection> {
-        let mut countries: Vec<&str> = Vec::new();
-        for user_location in web_search_user_locations_from_state(state) {
+        if let Some(user_location) = selected_web_search_tool(state).and_then(|tool| tool.get("user_location")) {
             self.reject_unsupported_location_fields(user_location)?;
-            if let Some(country) = user_location
-                .get("country")
-                .and_then(Value::as_str)
-                .filter(|country| !country.is_empty())
-                && !countries.contains(&country)
-            {
-                countries.push(country);
-            }
         }
-        if countries.len() > 1 {
-            return Err(responses_error_rejection_with_code(
-                400,
-                "invalid_request_error",
-                "invalid_value",
-                "web-search tools declare conflicting user_location.country values; \
-                 dispatch forwards a single country, so declare the same country on every tool.",
-            ));
-        }
-        if let Some(country) = countries.first() {
+        if let Some(country) = web_search_country_from_state(state) {
             self.reject_unrepresentable_country(country)?;
         }
         Ok(())
@@ -474,10 +596,14 @@ impl WebSearchDispatchFilter {
     ///
     /// [`admit_call`] resolves every call the batch budgets exclude, so only
     /// admitted calls reach the provider here. A call that gets only part of
-    /// its queries is dispatched and reported incomplete with the results it
+    /// its queries is dispatched and reported as failed with the results it
     /// obtained. Returns whether any call was rejected by the response-wide
     /// ordered admission pass, which forces local completion without another
     /// model round.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one ordered pass preserves tool admission and terminal budget failure"
+    )]
     async fn execute_pending_searches(&self, ctx: &mut HttpFilterContext<'_>, batch: PendingSearchBatch<'_>) -> bool {
         // A missing per-user credential recorded a write-once security failure in
         // `resolve_batch_identity`. The agentic loop consults `security_failure.take()`
@@ -490,15 +616,22 @@ impl WebSearchDispatchFilter {
         let mut queries_dispatched = 0_usize;
         let mut tool_limit_exceeded = false;
         for prepared in batch.calls {
-            let rejected = rejected(batch.admissions, prepared.ids.index);
+            if ctx
+                .extensions
+                .get::<ResponsesState>()
+                .is_some_and(|state| state.dispatch_failure.is_some())
+            {
+                break;
+            }
+            let rejected = rejected(batch.admissions, prepared.index());
             tool_limit_exceeded |= rejected;
             let query_cap = batch.query_budget.saturating_sub(queries_dispatched);
             let over_budget = calls_dispatched >= batch.call_budget || query_cap == 0;
-            let Some(prepared) = admit_call(ctx, prepared, rejected, over_budget) else {
+            let Some(prepared) = admit_call(ctx, prepared, rejected, over_budget, self.max_query_bytes) else {
                 continue;
             };
             let dispatched = self
-                .execute_single_search(ctx, prepared, batch.context_size, batch.country, &identity, query_cap)
+                .execute_single_search(ctx, prepared, batch.context_size, batch.scope, &identity, query_cap)
                 .await;
             if dispatched > 0 {
                 calls_dispatched = calls_dispatched.saturating_add(1);
@@ -537,7 +670,7 @@ impl HttpFilter for WebSearchDispatchFilter {
     }
 
     fn request_body_access(&self) -> BodyAccess {
-        BodyAccess::ReadOnly
+        BodyAccess::ReadOnly(praxis_filter::BodyRequirement::Optional)
     }
 
     fn request_body_mode(&self) -> BodyMode {
@@ -550,7 +683,7 @@ impl HttpFilter for WebSearchDispatchFilter {
     }
 
     fn response_body_access(&self) -> BodyAccess {
-        BodyAccess::ReadOnly
+        BodyAccess::ReadOnly(praxis_filter::BodyRequirement::Optional)
     }
 
     fn response_body_mode(&self) -> BodyMode {
@@ -574,20 +707,41 @@ impl HttpFilter for WebSearchDispatchFilter {
         if !end_of_stream {
             return Ok(FilterAction::Continue);
         }
-        ctx.set_metadata(MAX_CALLS_METADATA, self.max_calls_per_round.to_string());
+        ctx.record_ai_metadata(MAX_CALLS_METADATA, self.max_calls_per_round.to_string());
+        ctx.record_ai_metadata(MAX_QUERY_METADATA, self.max_query_bytes.to_string());
 
+        if self.native_tool_compat
+            && let Some(state) = ctx.extensions.get_mut::<ResponsesState>()
+        {
+            if state
+                .tools
+                .iter()
+                .any(|tool| tool["type"] == "function" && tool["name"] == "web_search")
+                && has_hosted_web_search(state)
+            {
+                return Ok(FilterAction::Reject(responses_error_rejection(
+                    400,
+                    "invalid_request_error",
+                    "function name web_search conflicts with hosted search",
+                )));
+            }
+            ctx.extensions.insert(NativeWebSearchCompatibility);
+        }
         let Some(state) = ctx.extensions.get::<ResponsesState>() else {
             return Ok(FilterAction::Continue);
         };
 
-        // Round-0 location preflight. The canonical web-search state preserves the
-        // full `user_location`, but the dispatcher only forwards a supported ISO
-        // `country` to the provider. Reject unsupported location use explicitly
-        // rather than silently changing location-sensitive search semantics by
-        // dropping fields the provider cannot honor (issue #1548).
+        // Round-0 location and domain-filter preflight. The canonical web-search
+        // state preserves the full `user_location` and `filters`, but the dispatcher
+        // only forwards a supported ISO `country` and enforces `allowed_domains`
+        // and `blocked_domains`. Reject anything else explicitly rather than
+        // silently changing search semantics by dropping constraints dispatch
+        // cannot honor (issues #1548, #1768).
         if is_initial_request(ctx)
             && request_declares_eligible_web_search(state)
-            && let Err(rejection) = self.preflight_location_support(state)
+            && let Err(rejection) = self
+                .preflight_location_support(state)
+                .and_then(|()| preflight_domain_filters(state))
         {
             return Ok(FilterAction::Reject(rejection));
         }
@@ -605,15 +759,20 @@ impl HttpFilter for WebSearchDispatchFilter {
             return Ok(FilterAction::Reject(rejection));
         }
 
-        if state.web_search_calls.is_empty() {
+        let selected = state.selected_web_search_outputs();
+        if selected.is_empty() {
             return Ok(FilterAction::Continue);
         }
 
-        let admissions = state
-            .max_tool_calls
-            .map(|_| current_round_tool_call_admissions(state, &state.web_search_calls));
+        let admissions = state.max_tool_calls.map(|_| {
+            // The borrowed projection is needed only for synchronous admission;
+            // release it before constructing the asynchronous dispatch future.
+            let values: Vec<_> = selected.iter().map(|(_, item)| *item).collect();
+            current_round_tool_call_admissions(state, &values)
+        });
         let context_size = ctx
-            .get_metadata("tool_parse.search_context_size")
+            .filter_metadata
+            .get("tool_parse.search_context_size")
             .or_else(|| web_search_context_size_from_state(state))
             .map_or(self.default_context_size, SearchContextSize::from_str_or_default);
 
@@ -622,20 +781,55 @@ impl HttpFilter for WebSearchDispatchFilter {
         // takes a mutable borrow of state would otherwise conflict. The code is a
         // short alpha-2 string, so this owns the minimum needed across the boundary.
         let country: Option<String> = web_search_country_from_state(state).map(str::to_owned);
+        // Own the domain filters for the same reason. The round-0 preflight
+        // already rejected an unenforceable filter; should one still reach
+        // re-entry, fail closed by permitting no result rather than dropping it.
+        let domain_filters = web_search_domain_filters_from_state(state).unwrap_or(DomainFilters::DenyAll);
 
-        // Compute the remaining budget while the shared immutable borrow is
-        // still live, then move the web search calls out instead of cloning
-        // and then removing them from state.
+        // Only the ID and action fields need an async local owner while the
+        // canonical full items stay in accumulated_output.
         let call_budget = remaining_web_search_budget(state);
-        let calls: Vec<Value> = ctx
-            .extensions
-            .get_mut::<ResponsesState>()
-            .map(|state| mem::take(&mut state.web_search_calls))
-            .unwrap_or_default();
+        let projection_charge = selected.iter().try_fold(0_usize, |used, (_, item)| {
+            let id = item.get("id").and_then(Value::as_str).map_or(0, str::len);
+            let action = item
+                .get("action")
+                .map_or(Some(0), |value| bounded_json_size(value, usize::MAX).ok().flatten())?;
+            used.checked_add(id.checked_add(action)?.checked_mul(16)?.checked_add(1_024)?)
+        });
+        if state.simple_budget.is_some()
+            && projection_charge
+                .zip(state.simple_budget.and_then(SimpleBudget::remaining_bytes))
+                .is_none_or(|(charge, remaining)| charge > remaining)
+        {
+            record_web_search_budget_failure(ctx);
+            return Ok(FilterAction::Continue);
+        }
+        let calls: Vec<(usize, Value)> = selected
+            .into_iter()
+            .map(|(output_index, item)| {
+                let mut projection = serde_json::Map::new();
+                if let Some(id) = item.get("id") {
+                    projection.insert("id".to_owned(), id.clone());
+                }
+                if let Some(action) = item.get("action") {
+                    projection.insert("action".to_owned(), action.clone());
+                }
+                (output_index, Value::Object(projection))
+            })
+            .collect();
+        if let Some(state) = ctx.extensions.get_mut::<ResponsesState>() {
+            if let Some(budget) = state.simple_budget.as_mut()
+                && !budget.reserve_additional_input(projection_charge.unwrap_or(usize::MAX))
+            {
+                record_web_search_budget_failure(ctx);
+                return Ok(FilterAction::Continue);
+            }
+            state.web_search_calls.clear();
+        }
 
         // Parse each pending action once here; every dispatch branch below
         // reuses the same parse instead of re-reading the raw call.
-        let prepared = prepare_calls(&calls);
+        let prepared = prepare_calls(&calls, self.max_query_bytes);
 
         let execute_count = admissions.as_ref().map_or(prepared.len(), |values| {
             values.iter().filter(|admitted| **admitted).count()
@@ -647,19 +841,28 @@ impl HttpFilter for WebSearchDispatchFilter {
             "executing pending web search calls"
         );
 
-        let tool_limit_exceeded = self
-            .execute_pending_searches(
-                ctx,
-                PendingSearchBatch {
-                    calls: prepared,
-                    admissions: admissions.as_deref(),
-                    call_budget,
-                    query_budget: MAX_WEB_SEARCH_QUERIES_PER_CONTINUATION,
-                    context_size,
+        let tool_limit_exceeded = Box::pin(self.execute_pending_searches(
+            ctx,
+            PendingSearchBatch {
+                calls: prepared,
+                admissions: admissions.as_deref(),
+                call_budget,
+                query_budget: MAX_WEB_SEARCH_QUERIES_PER_CONTINUATION,
+                context_size,
+                scope: SearchScope {
                     country: country.as_deref(),
+                    domain_filters: &domain_filters,
                 },
-            )
-            .await;
+            },
+        ))
+        .await;
+        drop(calls);
+        if let Some(state) = ctx.extensions.get_mut::<ResponsesState>()
+            && let Some(budget) = state.simple_budget.as_mut()
+            && !budget.settle_additional_input(projection_charge.unwrap_or_default(), 0)
+        {
+            record_web_search_budget_failure(ctx);
+        }
         if tool_limit_exceeded && let Some(state) = ctx.extensions.get_mut::<ResponsesState>() {
             state.deferred_tool_limit_completion = true;
         }
@@ -668,8 +871,53 @@ impl HttpFilter for WebSearchDispatchFilter {
 }
 
 /// Return the response fan-out cap this dispatcher published for the owner.
+#[cfg(feature = "openai-agentic-loop")]
 pub(crate) fn configured_max_calls_per_round(ctx: &HttpFilterContext<'_>) -> Option<usize> {
-    ctx.get_metadata(MAX_CALLS_METADATA)?.parse().ok()
+    ctx.filter_metadata.get(MAX_CALLS_METADATA)?.parse().ok()
+}
+
+/// Replace the action of a model-streamed `web_search_call` that can never
+/// dispatch with the bounded placeholder its final item will carry.
+///
+/// The model announces a call in `output_item.added` before this dispatcher
+/// validates it, so without this a body-sized query would reach a streaming
+/// client ahead of the bounded replacement item (issue #1145). An action that
+/// carries no `query`/`queries` yet (a normal in-progress opening) is left
+/// untouched. A no-op unless this dispatcher published its query bound for the
+/// request.
+pub(crate) fn bound_streamed_search_action(ctx: &HttpFilterContext<'_>, item: &mut Value) {
+    if item.get("type").and_then(Value::as_str) != Some("web_search_call") {
+        return;
+    }
+    let Some(max_query_bytes) = ctx
+        .filter_metadata
+        .get(MAX_QUERY_METADATA)
+        .and_then(|value| value.parse::<usize>().ok())
+    else {
+        return;
+    };
+    let Some(action) = item.get("action") else {
+        return;
+    };
+    if action.get("query").is_none() && action.get("queries").is_none() {
+        return;
+    }
+    let call_id = item.get("id").and_then(Value::as_str).unwrap_or("ws_unknown");
+    if matches!(
+        parse_search_request(item, call_id, 0, 0, max_query_bytes),
+        PreparedCall::Dispatchable { .. }
+    ) {
+        return;
+    }
+    if let Some(object) = item.as_object_mut() {
+        object.insert("action".to_owned(), invalid_search_action());
+    }
+}
+
+/// Bounded placeholder action carried by a call that dispatched nothing, so a
+/// potentially body-sized query is never echoed into public output.
+fn invalid_search_action() -> Value {
+    serde_json::json!({"type": "search", "query": ""})
 }
 
 /// Whether this is the initial client request (model round 0), not an IRR re-entry.
@@ -740,7 +988,7 @@ fn tool_type_drives_web_search_continuation(tool_type: &str) -> bool {
 /// [`tool_type_drives_web_search_continuation`]); a `tool_search` only when the
 /// request declares a server-executed one (`server_tool_search`, resolved from
 /// `state.tools` because the selector carries no `execution`); and, additionally, a
-/// `function` entry that is actually a resolved MCP tool. `openai_mcp_tool_resolve`
+/// `function` entry that is actually a resolved MCP tool. `openai_mcp_connector`
 /// rewrites every MCP selector to a plain `{"type":"function","name":"<label>__<tool>"}`
 /// and overwrites `ResponsesState.tools`/`tool_choice`, erasing the `"mcp"` type;
 /// `mcp_tool_map` is the only surviving provenance. Such a function still drives an
@@ -787,7 +1035,7 @@ fn tool_search_is_client_executed(tool: &Value) -> bool {
 fn mcp_function_membership(
     mcp_tool_map: &std::collections::HashMap<(String, String), Value>,
 ) -> impl Fn(&str) -> bool + '_ {
-    let index = super::mcp_tool_resolve::McpToolIndex::new(mcp_tool_map);
+    let index = crate::mcp_core::naming::McpToolIndex::new(mcp_tool_map);
     move |name: &str| index.contains(name)
 }
 
@@ -864,9 +1112,19 @@ struct PendingSearchBatch<'a> {
     query_budget: usize,
     /// Search result size requested for this response.
     context_size: SearchContextSize,
+    /// Request-wide constraints applied to every search in the batch.
+    scope: SearchScope<'a>,
+}
+
+/// Request-wide constraints the client declared on its web-search tools.
+#[derive(Clone, Copy)]
+struct SearchScope<'a> {
     /// Supported ISO country code forwarded to the provider, when the request's
     /// `user_location` set one (issue #1548). `None` leaves location unset.
     country: Option<&'a str>,
+    /// Domain filters enforced on every provider result (issue #1768).
+    /// [`DomainFilters::Unrestricted`] permits every result.
+    domain_filters: &'a DomainFilters,
 }
 
 /// Public and bridge identifiers for one appended web-search result.
@@ -885,53 +1143,116 @@ struct SearchCallIds<'a> {
     bridge: String,
     /// Position within the current model round.
     index: usize,
+    /// Absolute position of the selected canonical public item.
+    output_index: usize,
 }
 
 impl<'a> SearchCallIds<'a> {
     /// Derive the bounded bridge ID for one provider-facing ID and round position.
-    fn new(public: &'a str, queries: &[&str], index: usize) -> Self {
+    fn new(public: &'a str, queries: &[&str], index: usize, output_index: usize) -> Self {
         Self {
             public,
             bridge: bridge_call_id(public, queries, index),
             index,
+            output_index,
         }
     }
 }
 
 /// One pending call, with its hosted action parsed once for the whole batch.
-struct PreparedCall<'a> {
-    /// Identities derived from this call's id, queries, and round position.
-    ids: SearchCallIds<'a>,
-    /// Queries in provider-supplied order; empty when the call is malformed.
-    queries: Vec<&'a str>,
-    /// Canonical client-visible search action; `Null` when the call is malformed.
-    action: Value,
+///
+/// The two states are exclusive by construction: a dispatchable call carries
+/// its validated queries and canonical action, while an incomplete call
+/// carries only the bounded reason it can never dispatch, so a reason can
+/// never be combined with queries the batch would dispatch (see
+/// `docs/developing/type-design.md`).
+enum PreparedCall<'a> {
+    /// A call with at least one validated query, ready for the provider.
+    Dispatchable {
+        /// Identities derived from this call's id, queries, and round position.
+        ids: SearchCallIds<'a>,
+        /// Queries in provider-supplied order, each trimmed and bounded by the
+        /// configured `max_query_bytes`.
+        queries: Vec<&'a str>,
+        /// Canonical client-visible search action.
+        action: Value,
+    },
+    /// A call that can never dispatch, carrying why.
+    Incomplete {
+        /// Identities derived from this call's id and round position.
+        ids: SearchCallIds<'a>,
+        /// Bounded reason the call dispatched nothing.
+        reason: IncompleteReason,
+    },
+}
+
+/// Why a pending call can never dispatch.
+enum IncompleteReason {
+    /// `action.query`/`action.queries` was missing or structurally malformed.
+    MissingQuery,
+    /// A query failed dispatch validation: blank after trimming, or over the
+    /// configured `max_query_bytes` bound.
+    InvalidQuery,
+}
+
+impl IncompleteReason {
+    /// Bounded model-facing output explaining why the call dispatched nothing.
+    ///
+    /// The invalid-query text names the configured cap so the model can
+    /// shorten its query on the next round.
+    fn output(self, max_query_bytes: usize) -> std::borrow::Cow<'static, str> {
+        match self {
+            Self::MissingQuery => std::borrow::Cow::Borrowed(MISSING_QUERY_OUTPUT),
+            Self::InvalidQuery => std::borrow::Cow::Owned(invalid_query_output(max_query_bytes)),
+        }
+    }
 }
 
 impl<'a> PreparedCall<'a> {
+    /// Position within the current model round, regardless of dispatchability.
+    fn index(&self) -> usize {
+        match self {
+            Self::Dispatchable { ids, .. } | Self::Incomplete { ids, .. } => ids.index,
+        }
+    }
+
     /// Pair a parsed action with the identities its queries and position derive.
-    fn new(call_id: &'a str, index: usize, queries: Vec<&'a str>, action: Value) -> Self {
-        Self {
-            ids: SearchCallIds::new(call_id, &queries, index),
+    fn dispatchable(call_id: &'a str, index: usize, output_index: usize, queries: Vec<&'a str>, action: Value) -> Self {
+        Self::Dispatchable {
+            ids: SearchCallIds::new(call_id, &queries, index, output_index),
             queries,
             action,
         }
     }
 
     /// Placeholder for a call carrying no usable `action.queries` or `action.query`.
-    fn malformed(call_id: &'a str, index: usize) -> Self {
-        Self::new(call_id, index, Vec::new(), Value::Null)
+    fn malformed(call_id: &'a str, index: usize, output_index: usize) -> Self {
+        Self::incomplete(call_id, index, output_index, IncompleteReason::MissingQuery)
+    }
+
+    /// Placeholder for a call whose query failed dispatch validation.
+    fn invalid(call_id: &'a str, index: usize, output_index: usize) -> Self {
+        Self::incomplete(call_id, index, output_index, IncompleteReason::InvalidQuery)
+    }
+
+    /// Placeholder for a call that dispatches nothing, surfacing `reason` as
+    /// its bounded model-facing failure.
+    fn incomplete(call_id: &'a str, index: usize, output_index: usize, reason: IncompleteReason) -> Self {
+        Self::Incomplete {
+            ids: SearchCallIds::new(call_id, &[], index, output_index),
+            reason,
+        }
     }
 }
 
 /// Parse each pending call once, preserving pending-queue order.
-fn prepare_calls(calls: &[Value]) -> Vec<PreparedCall<'_>> {
+fn prepare_calls(calls: &[(usize, Value)], max_query_bytes: usize) -> Vec<PreparedCall<'_>> {
     calls
         .iter()
         .enumerate()
-        .map(|(index, call)| {
+        .map(|(index, (output_index, call))| {
             let call_id = call.get("id").and_then(Value::as_str).unwrap_or("ws_unknown");
-            parse_search_request(call, call_id, index).unwrap_or_else(|| PreparedCall::malformed(call_id, index))
+            parse_search_request(call, call_id, index, *output_index, max_query_bytes)
         })
         .collect()
 }
@@ -947,35 +1268,40 @@ fn rejected(admissions: Option<&[bool]>, index: usize) -> bool {
 /// Decide whether one pending call may reach the provider, appending its
 /// terminal turn when it may not.
 ///
-/// A call without a usable query is surfaced as incomplete on every path, since
-/// neither rejection nor a budget has anything to dispatch. A call `rejected` by
+/// A call without a dispatchable query — missing, or invalid per the shared
+/// query policy — is surfaced as failed on every path, since neither
+/// rejection nor a budget has anything to dispatch. A call `rejected` by
 /// the response-wide ordered admission pass fails locally and forces completion
 /// without another model round. An `over_budget` call — one that can spend
 /// neither a tool-call unit nor a single provider request — is surfaced as
-/// incomplete without reaching the provider.
+/// failed without reaching the provider.
 fn admit_call<'a>(
     ctx: &mut HttpFilterContext<'_>,
     prepared: PreparedCall<'a>,
     rejected: bool,
     over_budget: bool,
+    max_query_bytes: usize,
 ) -> Option<PreparedCall<'a>> {
-    if prepared.queries.is_empty() {
-        warn!(
-            call_id = prepared.ids.public,
-            "web_search_call missing valid action.queries or action.query, skipping"
-        );
-        append_incomplete(ctx, &prepared.ids);
-        return None;
+    match prepared {
+        PreparedCall::Incomplete { ids, reason } => {
+            warn!(
+                call_id = ids.public,
+                "web_search_call has no dispatchable query (missing or invalid), skipping"
+            );
+            append_incomplete(ctx, &ids, &reason.output(max_query_bytes));
+            None
+        },
+        PreparedCall::Dispatchable { .. } if !rejected && !over_budget => Some(prepared),
+        PreparedCall::Dispatchable { ids, action, .. } => {
+            let (status, notice) = if rejected {
+                ("failed", TOOL_LIMIT_OUTPUT)
+            } else {
+                ("failed", NOT_PERFORMED_OUTPUT)
+            };
+            append_search_turn(ctx, &ids, status, action, Vec::new(), Some(notice));
+            None
+        },
     }
-    let (status, notice) = if rejected {
-        ("failed", TOOL_LIMIT_OUTPUT)
-    } else if over_budget {
-        ("incomplete", NOT_PERFORMED_OUTPUT)
-    } else {
-        return Some(prepared);
-    };
-    append_search_turn(ctx, &prepared.ids, status, prepared.action, &[], Some(notice));
-    None
 }
 
 /// Resolve one dispatched call's terminal status and its model-facing notice.
@@ -985,95 +1311,263 @@ fn status_and_notice(successful: usize, n_queries: usize, query_cap: usize) -> (
     }
 
     if successful < n_queries && successful < query_cap {
-        return ("incomplete", Some(PARTIAL_UNAVAILABLE_OUTPUT));
+        return ("failed", Some(PARTIAL_UNAVAILABLE_OUTPUT));
     }
 
     if successful == query_cap && successful < n_queries {
-        return ("incomplete", Some(PARTIAL_CLIPPED_OUTPUT));
+        return ("failed", Some(PARTIAL_CLIPPED_OUTPUT));
     }
 
     ("completed", None)
 }
 
+/// The web-search tool declaration preflight and dispatch honor: the last one
+/// in `tools`.
+///
+/// Hosted OpenAI keeps only the last web-search tool, whatever its type, and
+/// ignores the others, including their `user_location`, `filters`, and
+/// `search_context_size`. `tool_choice` does not change the selection.
+fn selected_web_search_tool(state: &ResponsesState) -> Option<&Value> {
+    web_search_tools(state).next_back()
+}
+
+/// Every web-search tool declaration in `tools`, in order.
+fn web_search_tools(state: &ResponsesState) -> impl DoubleEndedIterator<Item = &Value> {
+    state.tools.iter().filter(|tool| {
+        tool.get("type")
+            .and_then(Value::as_str)
+            .is_some_and(is_web_search_tool_type)
+    })
+}
+
 /// Recover per-request search context after IRR resets step-local metadata.
 fn web_search_context_size_from_state(state: &ResponsesState) -> Option<&str> {
-    state.tools.iter().find_map(|tool| {
-        let tool_type = tool.get("type").and_then(Value::as_str)?;
-        if is_web_search_tool_type(tool_type) {
-            tool.get("search_context_size").and_then(Value::as_str)
-        } else {
-            None
-        }
-    })
-}
-
-/// Recover the first web-search tool's `user_location` object from request state.
-///
-/// The canonical state preserves the full `user_location` the client sent; the
-/// dispatcher and preflight read it from here after IRR resets step-local
-/// metadata.
-fn web_search_user_location_from_state(state: &ResponsesState) -> Option<&Value> {
-    state.tools.iter().find_map(|tool| {
-        let tool_type = tool.get("type").and_then(Value::as_str)?;
-        if is_web_search_tool_type(tool_type) {
-            tool.get("user_location")
-        } else {
-            None
-        }
-    })
-}
-
-/// Every web-search tool's `user_location` object from request state, in
-/// declaration order.
-///
-/// A request may declare more than one web-search tool, so the round-0 preflight
-/// inspects them all rather than only the first — an unsupported field or a
-/// conflicting country on a later tool must not slip past
-/// [`web_search_user_location_from_state`]'s first-match lookup.
-fn web_search_user_locations_from_state(state: &ResponsesState) -> impl Iterator<Item = &Value> {
-    state.tools.iter().filter_map(|tool| {
-        let tool_type = tool.get("type").and_then(Value::as_str)?;
-        is_web_search_tool_type(tool_type)
-            .then(|| tool.get("user_location"))
-            .flatten()
-    })
-}
-
-/// Extract the supported ISO `country` code from the request's `user_location`.
-///
-/// Only `country` is forwarded to providers (issue #1548); the round-0 preflight
-/// already rejected any unsupported field, so a value returned here is known to
-/// be provider-supported. A null or empty `country` is a canonical "unset".
-fn web_search_country_from_state(state: &ResponsesState) -> Option<&str> {
-    web_search_user_location_from_state(state)?
-        .get("country")
+    selected_web_search_tool(state)?
+        .get("search_context_size")
         .and_then(Value::as_str)
-        .filter(|country| !country.is_empty())
+}
+
+/// The ISO `country` code to forward, from the selected web-search tool.
+///
+/// An omitted or `null` `user_location` means [`DEFAULT_COUNTRY`], as on hosted
+/// OpenAI. A location with a missing, null, or empty `country` (e.g.
+/// `{"type": "approximate"}`) forwards no country. The round-0 preflight already
+/// rejected a country the provider cannot honor.
+fn web_search_country_from_state(state: &ResponsesState) -> Option<&str> {
+    match selected_web_search_tool(state)?.get("user_location") {
+        None | Some(Value::Null) => Some(DEFAULT_COUNTRY),
+        Some(user_location) => user_location
+            .get("country")
+            .and_then(Value::as_str)
+            .filter(|country| !country.is_empty()),
+    }
+}
+
+/// Fail closed with a 400 when the initial request declares web-search `filters`
+/// dispatch cannot enforce (issue #1768).
+///
+/// As on hosted OpenAI, every web-search tool's `filters` must be well formed,
+/// but only the selected tool's domain entries are parsed.
+fn preflight_domain_filters(state: &ResponsesState) -> Result<(), Rejection> {
+    let mut tools = web_search_tools(state);
+    let Some(selected) = tools.next_back() else {
+        return Ok(());
+    };
+    for tool in tools {
+        filter_domain_lists(tool)?;
+    }
+    tool_domain_filters(selected).map(drop)
+}
+
+/// Resolve the selected web-search tool's domain filters.
+///
+/// Filters on other web-search tools are ignored, as on hosted OpenAI.
+fn web_search_domain_filters_from_state(state: &ResponsesState) -> Result<DomainFilters, Rejection> {
+    selected_web_search_tool(state).map_or(Ok(DomainFilters::Unrestricted), tool_domain_filters)
+}
+
+/// Parse one web-search tool's `filters`, rejecting members dispatch cannot enforce.
+///
+/// Rejection messages never echo client-supplied keys or values.
+fn tool_domain_filters(tool: &Value) -> Result<DomainFilters, Rejection> {
+    let (allowed, blocked) = filter_domain_lists(tool)?;
+    Ok(DomainFilters::new(
+        domain_list(allowed, DomainField::Allowed)?,
+        domain_list(blocked, DomainField::Blocked)?,
+    ))
+}
+
+/// Check the shape of one web-search tool's `filters` and return its
+/// `allowed_domains` and `blocked_domains` entries, unparsed.
+///
+/// `filters` must be an object or null with only those two members. Hosted
+/// OpenAI enforces this shape on every web-search tool, including ignored ones.
+fn filter_domain_lists(tool: &Value) -> Result<(DomainEntries<'_>, DomainEntries<'_>), Rejection> {
+    let filters = match tool.get("filters") {
+        None | Some(Value::Null) => return Ok((None, None)),
+        Some(Value::Object(filters)) => filters,
+        Some(_) => return Err(invalid_filters("web search filters must be an object or null.")),
+    };
+    if filters
+        .keys()
+        .any(|key| !matches!(key.as_str(), "allowed_domains" | "blocked_domains"))
+    {
+        return Err(responses_error_rejection_with_code(
+            400,
+            "invalid_request_error",
+            "unsupported_parameter",
+            "web search filters support only allowed_domains and blocked_domains.",
+        ));
+    }
+    Ok((
+        domain_entries(filters.get("allowed_domains"), DomainField::Allowed)?,
+        domain_entries(filters.get("blocked_domains"), DomainField::Blocked)?,
+    ))
+}
+
+/// Check one `filters` domain list is null or an array of at most
+/// [`MAX_DOMAINS_PER_LIST`] strings, the hosted cap.
+fn domain_entries(value: Option<&Value>, field: DomainField) -> Result<DomainEntries<'_>, Rejection> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(entries)) if entries.iter().all(Value::is_string) => {
+            if entries.len() > MAX_DOMAINS_PER_LIST {
+                return Err(invalid_filters(&format!(
+                    "filters.{} accepts at most {MAX_DOMAINS_PER_LIST} domains.",
+                    field.as_str()
+                )));
+            }
+            Ok(Some(entries))
+        },
+        Some(_) => Err(invalid_filters(&format!(
+            "filters.{} must be an array of strings or null.",
+            field.as_str()
+        ))),
+    }
+}
+
+/// Parse one shape-checked `filters` domain list.
+///
+/// This adapter owns the client-facing message; the shared [`DomainList`] owns
+/// host parsing and matching.
+fn domain_list(entries: DomainEntries<'_>, field: DomainField) -> Result<Option<DomainList>, Rejection> {
+    let Some(entries) = entries else {
+        return Ok(None);
+    };
+    DomainList::parse(entries.iter().filter_map(Value::as_str)).map_err(|_entry_error| {
+        invalid_filters(&format!(
+            "filters.{} entries must be bare domain names such as `example.com`.",
+            field.as_str()
+        ))
+    })
+}
+
+/// A 400 `invalid_value` rejection for an unenforceable web-search `filters` value.
+fn invalid_filters(message: &str) -> Rejection {
+    responses_error_rejection_with_code(400, "invalid_request_error", "invalid_value", message)
 }
 
 /// Parse a hosted search action while preserving legacy compatibility. A valid,
 /// non-empty `queries` array is authoritative, with (deprecated) `query` as a fallback.
-fn parse_search_request<'a>(call: &'a Value, call_id: &'a str, index: usize) -> Option<PreparedCall<'a>> {
-    let action = call.get("action")?;
+///
+/// Every query must pass the shared query policy ([`validate_search_query`])
+/// before it reaches hashing or request construction: one that is blank after
+/// trimming or exceeds the configured `max_query_bytes` (bounded above by
+/// [`crate::web_search::config::MAX_SEARCH_QUERY_BYTES`]) fails the whole call locally as a bounded
+/// incomplete turn, so no paid provider request is issued and no body-sized
+/// string is amplified into the outbound URI or JSON body (issue #1145).
+fn parse_search_request<'a>(
+    call: &'a Value,
+    call_id: &'a str,
+    index: usize,
+    output_index: usize,
+    max_query_bytes: usize,
+) -> PreparedCall<'a> {
+    let Some(action) = call.get("action") else {
+        return PreparedCall::malformed(call_id, index, output_index);
+    };
     let legacy_query = action.get("query").and_then(Value::as_str);
     match action.get("queries") {
-        Some(Value::Array(values)) if !values.is_empty() => {
-            let queries = values.iter().map(Value::as_str).collect::<Option<Vec<_>>>()?;
-            if legacy_query.is_some() {
-                warn!(
-                    call_id,
-                    "web_search_call contains deprecated action.query and action.queries; using action.queries"
-                );
-            }
-            let action = serde_json::json!({"type": "search", "queries": queries});
-            Some(PreparedCall::new(call_id, index, queries, action))
+        Some(Value::Array(values)) if !values.is_empty() => prepared_from_current_queries(
+            call_id,
+            index,
+            output_index,
+            values,
+            legacy_query.is_some(),
+            max_query_bytes,
+        ),
+        Some(Value::Array(_)) | None => match legacy_query {
+            Some(query) => match validate_search_query(query, max_query_bytes) {
+                SearchQueryValidation::Valid(query) => {
+                    let action = serde_json::json!({"type": "search", "query": query});
+                    PreparedCall::dispatchable(call_id, index, output_index, vec![query], action)
+                },
+                SearchQueryValidation::Blank | SearchQueryValidation::Oversized => {
+                    PreparedCall::invalid(call_id, index, output_index)
+                },
+            },
+            None => PreparedCall::malformed(call_id, index, output_index),
         },
-        Some(Value::Array(_)) | None => legacy_query.map(|query| {
-            let action = serde_json::json!({"type": "search", "query": query});
-            PreparedCall::new(call_id, index, vec![query], action)
-        }),
-        Some(_) => None,
+        Some(_) => PreparedCall::malformed(call_id, index, output_index),
     }
+}
+
+/// Assemble a call from the authoritative `queries` array.
+///
+/// A non-string member is a structural failure, so the call never falls back
+/// to the deprecated `query` field. Every string member must still pass
+/// [`validated_queries`] before the call becomes dispatchable.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "call identity and position plus the parsed action fields and shared query bound"
+)]
+fn prepared_from_current_queries<'a>(
+    call_id: &'a str,
+    index: usize,
+    output_index: usize,
+    values: &'a [Value],
+    has_legacy_query: bool,
+    max_query_bytes: usize,
+) -> PreparedCall<'a> {
+    let Some(queries) = values.iter().map(Value::as_str).collect::<Option<Vec<_>>>() else {
+        return PreparedCall::malformed(call_id, index, output_index);
+    };
+    if has_legacy_query {
+        warn!(
+            call_id,
+            "web_search_call contains deprecated action.query and action.queries; using action.queries"
+        );
+    }
+    let Some(queries) = validated_queries(&queries, max_query_bytes) else {
+        return PreparedCall::invalid(call_id, index, output_index);
+    };
+    let action = serde_json::json!({"type": "search", "queries": queries});
+    PreparedCall::dispatchable(call_id, index, output_index, queries, action)
+}
+
+/// Trim and validate every query of one call, or `None` when any is invalid.
+///
+/// A single invalid query fails its whole call rather than being silently
+/// dropped: the model then receives a bounded failed result naming the
+/// problem, instead of a completed call that quietly searched less than it
+/// asked for.
+fn validated_queries<'a>(raw: &[&'a str], max_query_bytes: usize) -> Option<Vec<&'a str>> {
+    let mut validated = Vec::with_capacity(raw.len());
+    for query in raw {
+        let SearchQueryValidation::Valid(trimmed) = validate_search_query(query, max_query_bytes) else {
+            // Log only the size, never the query text: an invalid query may be
+            // body-sized, and echoing it would repeat the amplification in the
+            // log pipeline.
+            warn!(
+                query_bytes = query.len(),
+                limit_bytes = max_query_bytes,
+                "web_search_call query is blank or exceeds the dispatch byte cap; failing the call"
+            );
+            return None;
+        };
+        validated.push(trimmed);
+    }
+    Some(validated)
 }
 
 /// Remaining web searches this continuation may dispatch.
@@ -1119,32 +1613,106 @@ fn append_search_turn(
     ids: &SearchCallIds<'_>,
     status: &str,
     action: Value,
-    results: &[SearchResult],
+    results: Vec<SearchResult>,
     notice: Option<&'static str>,
 ) {
     let include_sources = include_action_sources(ctx);
-    let bridge = build_tool_result_messages(&ids.bridge, &action, results, notice);
-    let output_item = build_output_item(ids.public, status, action, results, include_sources);
-    push_search_turn(ctx, output_item, bridge, ids.index);
+    let Some((peak_charge, retained_charge)) = web_search_turn_charges(ids, &action, &results, include_sources) else {
+        record_web_search_budget_failure(ctx);
+        return;
+    };
+    if let Some(state) = ctx.extensions.get_mut::<ResponsesState>()
+        && let Some(budget) = state.simple_budget.as_mut()
+        && !budget.reserve_additional_input(peak_charge)
+    {
+        record_web_search_budget_failure(ctx);
+        return;
+    }
+    let bridge = build_tool_result_messages(&ids.bridge, &action, &results, notice);
+    let output_item = build_output_item(ids.public, status, action, &results, include_sources);
+    push_search_turn(ctx, output_item, bridge, ids);
+    drop(results);
+    if let Some(state) = ctx.extensions.get_mut::<ResponsesState>()
+        && let Some(budget) = state.simple_budget.as_mut()
+        && !budget.settle_additional_input(peak_charge, retained_charge)
+    {
+        record_web_search_budget_failure(ctx);
+    }
 }
 
 /// Append a malformed search turn to [`ResponsesState`].
 ///
-/// The public item remains `incomplete`, while the backend-valid bridge carries
-/// the missing arguments and an explicit failure message. This prevents the
-/// next inference iteration and persisted replay from treating a missing query
-/// as a successful search with zero results.
-fn append_incomplete(ctx: &mut HttpFilterContext<'_>, ids: &SearchCallIds<'_>) {
+/// The public item uses the schema's fail-closed `failed` status with a
+/// bounded placeholder action, while the backend-valid bridge carries the
+/// missing arguments and `incomplete_output` — the specific reason the call
+/// dispatched nothing. This prevents the next inference iteration and
+/// persisted replay from treating a missing or invalid query as a successful
+/// search with zero results, and never echoes a potentially body-sized query
+/// into the output (issue #1145).
+fn append_incomplete(ctx: &mut HttpFilterContext<'_>, ids: &SearchCallIds<'_>, incomplete_output: &str) {
+    let Some((peak_charge, retained_charge)) = web_search_incomplete_charges(ids) else {
+        record_web_search_budget_failure(ctx);
+        return;
+    };
+    if let Some(state) = ctx.extensions.get_mut::<ResponsesState>()
+        && let Some(budget) = state.simple_budget.as_mut()
+        && !budget.reserve_additional_input(peak_charge)
+    {
+        record_web_search_budget_failure(ctx);
+        return;
+    }
     let include_sources = include_action_sources(ctx);
-    let output_item = build_output_item(
-        ids.public,
-        "incomplete",
-        serde_json::json!({"type": "search", "query": ""}),
-        &[],
-        include_sources,
-    );
-    let bridge = build_incomplete_tool_result_messages(&ids.bridge);
-    push_search_turn(ctx, output_item, bridge, ids.index);
+    let output_item = build_output_item(ids.public, "failed", invalid_search_action(), &[], include_sources);
+    let bridge = build_incomplete_tool_result_messages(&ids.bridge, incomplete_output);
+    push_search_turn(ctx, output_item, bridge, ids);
+    if let Some(state) = ctx.extensions.get_mut::<ResponsesState>()
+        && let Some(budget) = state.simple_budget.as_mut()
+        && !budget.settle_additional_input(peak_charge, retained_charge)
+    {
+        record_web_search_budget_failure(ctx);
+    }
+}
+
+/// Public and bridge IDs have separate canonical, provenance, model, and
+/// persisted owners even when the provider returned no result rows.
+fn web_search_id_charges(ids: &SearchCallIds<'_>) -> Option<(usize, usize)> {
+    let bytes = ids.public.len().checked_add(ids.bridge.len())?;
+    Some((bytes.checked_mul(8)?, bytes.checked_mul(4)?))
+}
+
+/// Small failure bridge and public placeholder, including independently owned IDs.
+fn web_search_incomplete_charges(ids: &SearchCallIds<'_>) -> Option<(usize, usize)> {
+    let (peak, retained) = web_search_id_charges(ids)?;
+    Some((peak.checked_add(8_192)?, retained.checked_add(4_096)?))
+}
+
+/// Reserve independent decoded, formatted, public, and twice-retained bridge
+/// owners before constructing them. The smaller charge survives after the
+/// decoded rows and formatter scratch have dropped.
+fn web_search_turn_charges(
+    ids: &SearchCallIds<'_>,
+    action: &Value,
+    results: &[SearchResult],
+    include_sources: bool,
+) -> Option<(usize, usize)> {
+    let rows = web_search_results_bytes(results)?;
+    let action = bounded_json_size(action, usize::MAX).ok().flatten()?;
+    let (id_peak, id_retained) = web_search_id_charges(ids)?;
+    let structural = results
+        .len()
+        .checked_mul(if include_sources { 1_024 } else { 512 })?
+        .checked_add(4_096)?;
+    let retained = rows
+        .checked_mul(if include_sources { 8 } else { 6 })?
+        .checked_add(action.checked_mul(4)?)?
+        .checked_add(id_retained)?
+        .checked_add(structural)?;
+    let peak = rows
+        .checked_mul(if include_sources { 16 } else { 12 })?
+        .checked_add(action.checked_mul(8)?)?
+        .checked_add(id_peak)?
+        .checked_add(structural.checked_mul(2)?)?;
+    Some((peak, retained))
 }
 
 /// Whether `action.sources` should be included in output items, per the
@@ -1159,16 +1727,28 @@ fn include_action_sources(ctx: &HttpFilterContext<'_>) -> bool {
 /// into state.
 ///
 /// `bridge` is the backend-valid `function_call`/`function_call_output` pair.
-/// The per-element clone is required: `messages` and `persisted_messages` are
-/// distinct owners of the bridge messages. The public `output_item` is upserted
-/// so the placeholder accumulated during the response phase is replaced in
-/// place, never duplicated.
-fn push_search_turn(ctx: &mut HttpFilterContext<'_>, output_item: Value, bridge: [Value; 2], index: usize) {
+/// When durable history is enabled, the per-element clone keeps the working and
+/// persisted histories independent. The public `output_item` is upserted so the
+/// placeholder accumulated during the response phase is replaced in place.
+fn push_search_turn(ctx: &mut HttpFilterContext<'_>, output_item: Value, bridge: [Value; 2], ids: &SearchCallIds<'_>) {
     if let Some(state) = ctx.extensions.get_mut::<ResponsesState>() {
-        let result_start = state.messages.len();
-        state.messages.extend(bridge.iter().cloned());
-        state.persisted_messages.extend(bridge);
-        state.mark_local_tool_results_from(result_start);
+        let round_start = state
+            .current_round_output_start
+            .unwrap_or(state.accumulated_output.len());
+        let selected = ids.output_index >= round_start
+            && state.accumulated_output.get(ids.output_index).is_some_and(|item| {
+                item.get("type").and_then(Value::as_str) == Some("web_search_call")
+                    && item.get("id").and_then(Value::as_str) == Some(ids.public)
+            });
+        if !selected {
+            state.dispatch_failure = Some(DispatchFailure {
+                status: 502,
+                code: "server_error",
+                message: "web-search output selection became stale before result commit".to_owned(),
+            });
+            return;
+        }
+        state.append_local_tool_results(bridge);
         // Record execution provenance keyed on the item id `stream_events` reads:
         // this replaces the model's placeholder with an executed result, so only
         // now may the search's lifecycle be synthesized. A placeholder copied into
@@ -1176,30 +1756,55 @@ fn push_search_turn(ctx: &mut HttpFilterContext<'_>, output_item: Value, bridge:
         if let Some(id) = output_item.get("id").and_then(Value::as_str) {
             state.locally_executed_output_items.insert(id.to_owned());
         }
-        let round_start = state
-            .current_round_output_start
-            .unwrap_or(state.accumulated_output.len());
-        upsert_output_item(&mut state.accumulated_output, round_start, index, output_item);
+        if let Some(slot) = state.accumulated_output.get_mut(ids.output_index) {
+            *slot = output_item;
+        }
     }
 }
 
-/// Replace one current-round `web_search_call` by model position, or append it.
-///
-/// The response phase (`agentic_loop::collect_output_items`) already
-/// accumulated each model placeholder in output order. Updating the indexed
-/// placeholder keeps duplicate and absent provider IDs distinct. When no
-/// current-round placeholder exists (isolated unit contexts), append instead.
-fn upsert_output_item(accumulated: &mut Vec<Value>, round_start: usize, index: usize, output_item: Value) {
-    if let Some(slot) = accumulated.get_mut(round_start..).and_then(|items| {
-        items
-            .iter_mut()
-            .filter(|item| item.get("type").and_then(Value::as_str) == Some("web_search_call"))
-            .nth(index)
-    }) {
-        *slot = output_item;
-        return;
+/// Owned provider rows kept locally while a multi-query call is in flight.
+fn web_search_results_bytes(results: &[SearchResult]) -> Option<usize> {
+    results.iter().try_fold(0_usize, |used, result| {
+        used.checked_add(2 * size_of::<SearchResult>())?
+            .checked_add(result.title.capacity())?
+            .checked_add(result.url.capacity())?
+            .checked_add(result.snippet.capacity())
+    })
+}
+
+/// Preflight the raw provider body and decoded JSON tree before a paid query.
+/// The JSON tree may contain many small nodes unrelated to retained rows, so
+/// its wire allowance is deliberately smaller than the remaining byte budget.
+fn web_search_response_limit(
+    ctx: &HttpFilterContext<'_>,
+    query: &str,
+    prior_results: &[SearchResult],
+) -> Option<usize> {
+    let Some(budget) = ctx
+        .extensions
+        .get::<ResponsesState>()
+        .and_then(|state| state.simple_budget)
+    else {
+        return Some(MAX_SEARCH_RESPONSE_BYTES);
+    };
+    let prior = web_search_results_bytes(prior_results)?.checked_mul(4)?;
+    let request = query.len().checked_mul(8)?.checked_add(4_096)?;
+    let available = budget.remaining_bytes()?.checked_sub(prior)?.checked_sub(request)?;
+    let body_limit = available / 128;
+    (body_limit > 0).then_some(body_limit.min(MAX_SEARCH_RESPONSE_BYTES))
+}
+
+/// Keep exhaustion distinct from an ordinary provider failure and suppress
+/// persistence of this failed logical response.
+fn record_web_search_budget_failure(ctx: &mut HttpFilterContext<'_>) {
+    if let Some(state) = ctx.extensions.get_mut::<ResponsesState>() {
+        state.dispatch_failure = Some(DispatchFailure {
+            status: 502,
+            code: "server_error",
+            message: "Web search exceeds a processing limit set by the platform administrator.".to_owned(),
+        });
     }
-    accumulated.push(output_item);
+    ctx.record_ai_metadata("responses.skip_persist", "true");
 }
 
 // -----------------------------------------------------------------------------
@@ -1283,7 +1888,7 @@ pub(crate) fn build_tool_result_messages(
             content
         },
     };
-    let arguments = search_arguments(action).to_string();
+    let arguments = search_arguments(action);
     [
         serde_json::json!({
             "type": "function_call",
@@ -1301,19 +1906,29 @@ pub(crate) fn build_tool_result_messages(
 }
 
 /// Derive the private function arguments from the client-visible action.
-fn search_arguments(action: &Value) -> Value {
-    match action.get("queries") {
-        Some(queries) => serde_json::json!({"queries": queries}),
-        None => serde_json::json!({"query": action.get("query").and_then(Value::as_str).unwrap_or_default()}),
+fn search_arguments(action: &Value) -> String {
+    #[derive(serde::Serialize)]
+    #[serde(untagged)]
+    enum Arguments<'a> {
+        Queries { queries: &'a Value },
+        Query { query: &'a str },
     }
+    match action.get("queries") {
+        Some(queries) => serde_json::to_string(&Arguments::Queries { queries }),
+        None => serde_json::to_string(&Arguments::Query {
+            query: action.get("query").and_then(Value::as_str).unwrap_or_default(),
+        }),
+    }
+    .unwrap_or_else(|_error| "{}".to_owned())
 }
 
-/// Build the backend-valid continuation for a call missing `action.query`.
+/// Build the backend-valid continuation for a call that dispatched nothing.
 ///
 /// The synthetic function call is fully generated, so its status is
-/// `completed`; the empty arguments and explicit output truthfully describe
-/// the incomplete hosted-tool execution.
-pub(crate) fn build_incomplete_tool_result_messages(call_id: &str) -> [Value; 2] {
+/// `completed`; the empty arguments and `incomplete_output` truthfully
+/// describe the incomplete hosted-tool execution and stay bounded even when
+/// the rejected query was body-sized.
+pub(crate) fn build_incomplete_tool_result_messages(call_id: &str, incomplete_output: &str) -> [Value; 2] {
     [
         serde_json::json!({
             "type": "function_call",
@@ -1325,7 +1940,7 @@ pub(crate) fn build_incomplete_tool_result_messages(call_id: &str) -> [Value; 2]
         serde_json::json!({
             "type": "function_call_output",
             "call_id": call_id,
-            "output": MISSING_QUERY_OUTPUT,
+            "output": incomplete_output,
         }),
     ]
 }
@@ -1357,3 +1972,81 @@ pub(crate) fn bridge_call_id(source_id: &str, queries: &[&str], index: usize) ->
     }
     format!("ws_{index}_{hash:016x}")
 }
+
+
+/// Expose locally executed search as a function to inference backends.
+pub(crate) fn lower_native_web_search(state: &mut ResponsesState) {
+    let Some(tools) = state.request_body.get_mut("tools").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let mut changed = false;
+    for tool in tools {
+        if tool
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(is_web_search_tool_type)
+        {
+            *tool = crate::openai::translation::chat_completions::synthesized_web_search_tool_responses();
+            changed = true;
+        }
+    }
+    if changed {
+        if state
+            .request_body
+            .get("tool_choice")
+            .and_then(|v| v.get("type"))
+            .and_then(Value::as_str)
+            .is_some_and(is_web_search_tool_type)
+            && let Some(object) = state.request_body.as_object_mut()
+        {
+            object.insert(
+                "tool_choice".into(),
+                serde_json::json!({"type":"function","name":"web_search"}),
+            );
+        }
+        state.mark_request_body_for_rebuild();
+    }
+}
+
+/// Identify the private inference function that represents hosted search.
+pub(crate) fn private_web_search_call(item: &Value) -> bool {
+    item["type"] == "function_call" && item["name"] == "web_search"
+}
+
+/// Check the canonical tool declarations retained for local dispatch.
+pub(crate) fn has_hosted_web_search(state: &ResponsesState) -> bool {
+    state.tools.iter().any(|t| {
+        t.get("type")
+            .and_then(Value::as_str)
+            .is_some_and(is_web_search_tool_type)
+    })
+}
+
+/// Restore the private inference call before the agentic owner admits it.
+#[cfg(any(feature = "openai-agentic-loop", test))]
+pub(crate) fn restore_web_search_calls(response: &mut Value) {
+    let Some(items) = response.get_mut("output").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for item in items {
+        if private_web_search_call(item) {
+            let id = item
+                .get("id")
+                .or_else(|| item.get("call_id"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let arguments = item.get("arguments").and_then(Value::as_str).unwrap_or("");
+            if let Ok(restored) = crate::openai::translation::chat_completions::web_search_call_output_item_from_parts(
+                id,
+                arguments,
+                "in_progress",
+            ) {
+                *item = restored;
+            }
+        }
+    }
+}
+
+/// Request-scoped permission to lower hosted search at the native outbound boundary.
+#[derive(Clone, Copy)]
+pub(crate) struct NativeWebSearchCompatibility;

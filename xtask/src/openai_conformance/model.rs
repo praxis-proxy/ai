@@ -105,6 +105,10 @@ pub(super) struct SupportedOperation {
 
     /// Code or test evidence for the support claim.
     pub(super) evidence: String,
+
+    /// Whether the runtime registry declares an `OpenAPI` contract for the
+    /// operation, even while it is not yet an owned mode.
+    pub(super) contract_declared: bool,
 }
 
 impl SupportedOperation {
@@ -199,11 +203,15 @@ impl CoverageReport {
         percent(self.covered.len(), self.considered.len())
     }
 
-    /// Operations whose contract is owned by Praxis.
-    pub(super) fn owned_operations(&self) -> Vec<SpecOperation> {
+    /// Operations compared against a generated contract: those with an owned
+    /// mode or a declared contract.
+    ///
+    /// Mirrors the generator gate, which emits every operation that declares a
+    /// contract regardless of mode.
+    pub(super) fn contract_operations(&self) -> Vec<SpecOperation> {
         self.covered
             .iter()
-            .filter(|covered| covered.support.mode.is_owned())
+            .filter(|covered| covered.support.mode.is_owned() || covered.support.contract_declared)
             .map(|covered| covered.operation.clone())
             .collect()
     }
@@ -558,6 +566,9 @@ pub(super) struct OperationScope {
     /// Segment-aware path prefixes belonging to the area.
     pub(super) path_prefixes: &'static [&'static str],
 
+    /// Segment-aware path prefixes inside `path_prefixes` that are out of scope.
+    pub(super) excluded_prefixes: &'static [&'static str],
+
     /// Whether global security belongs to this area's owned contract.
     pub(super) include_inherited_security: bool,
 }
@@ -569,8 +580,15 @@ impl OperationScope {
             id,
             label,
             path_prefixes,
+            excluded_prefixes: &[],
             include_inherited_security: true,
         }
+    }
+
+    /// Carve segment-aware path prefixes out of this area's projection.
+    pub(super) const fn excluding(mut self, excluded_prefixes: &'static [&'static str]) -> Self {
+        self.excluded_prefixes = excluded_prefixes;
+        self
     }
 
     /// Exclude deployment-owned global security from this area's projection.
@@ -582,9 +600,9 @@ impl OperationScope {
     /// Return whether the operation path is in this scope.
     pub(super) fn matches(self, path: &str) -> bool {
         let path = path.split_once('?').map_or(path, |(path, _query)| path);
-        self.path_prefixes
-            .iter()
-            .any(|prefix| path == *prefix || path.strip_prefix(prefix).is_some_and(|suffix| suffix.starts_with('/')))
+        let under =
+            |prefix: &&str| path == *prefix || path.strip_prefix(prefix).is_some_and(|suffix| suffix.starts_with('/'));
+        self.path_prefixes.iter().any(under) && !self.excluded_prefixes.iter().any(under)
     }
 }
 

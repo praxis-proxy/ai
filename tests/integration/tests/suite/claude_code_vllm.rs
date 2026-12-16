@@ -56,7 +56,7 @@
 //! #   claude_code_vllm::pinned_claude_code_drives_transformed_vllm_through_full_flow
 //! ```
 //!
-//! Pin discipline: [`CLAUDE_CODE_VERSION`], [`PermissionScenario`], and
+//! Pin discipline: [`CLAUDE_CODE_PINNED_VERSION`], [`PermissionScenario`], and
 //! [`LAUNCH_FLAGS`] are part of the committed pin manifest
 //! (`tests/integration/fixtures/claude-code-cli/`). They MUST be re-validated
 //! against the pinned executable when its version changes. The served model,
@@ -77,9 +77,12 @@ use praxis_test_utils::{
 };
 use serde_json::Value;
 
-use super::live_vllm::{
-    self, BACKEND_TOKEN_ENV, LISTEN_ADDRESS_ENV, VLLM_BASE_URL_ENV, VLLM_MODEL_ENV, authority_of, env_is_truthy,
-    resolve_ip_binary,
+use super::{
+    harness::CLAUDE_CODE_PINNED_VERSION,
+    live_vllm::{
+        self, BACKEND_TOKEN_ENV, LISTEN_ADDRESS_ENV, VLLM_BASE_URL_ENV, VLLM_MODEL_ENV, acceptance_filter_chain,
+        authority_of, env_is_truthy, resolve_ip_binary,
+    },
 };
 
 // -----------------------------------------------------------------------------
@@ -99,6 +102,9 @@ const NETNS_ENV: &str = "PRAXIS_TEST_CLAUDE_CODE_NETNS";
 /// variable is a hard failure instead of a skip, so CI cannot pass without
 /// actually exercising the flow.
 const REQUIRE_LIVE_ENV: &str = "PRAXIS_TEST_CLAUDE_CODE_REQUIRE_LIVE";
+/// Optional path where a run writes its capability outcomes and client setup
+/// for the CI qualification artifact.
+const EVIDENCE_ENV: &str = "PRAXIS_TEST_CLAUDE_CODE_EVIDENCE";
 
 /// Environment variable holding the real Tavily API key for the managed
 /// `anthropic_web_search` loop. Shared with the Anthropic SDK web-search suite.
@@ -111,17 +117,12 @@ const TAVILY_API_KEY_ENV: &str = "TAVILY_API_KEY";
 /// silently skipping it.
 const REQUIRE_LIVE_WEB_SEARCH_ENV: &str = "PRAXIS_TEST_REQUIRE_LIVE_WEB_SEARCH";
 
-/// Pinned Claude Code version substring expected from `claude --version`.
-///
-/// PIN: confirm the exact string against the pinned executable during the
-/// qualification run and update this constant and the manifest together.
-const CLAUDE_CODE_VERSION: &str = "2.1.278";
-
 /// Output-token ceiling passed to the pinned client for the 32K vLLM context.
 ///
-/// Claude Code otherwise requests 32K output tokens, which vLLM correctly
-/// rejects before inference when the pinned model server has a 32K total
-/// context. The coding task needs only short tool calls and a summary.
+/// Claude Code otherwise requests 32K output tokens. vLLM clamps that to the
+/// space left in a 32K total context rather than rejecting it, but an
+/// explicit small ceiling keeps each turn's output budget predictable. The
+/// coding task needs only short tool calls and a summary.
 const CLAUDE_CODE_MAX_OUTPUT_TOKENS: &str = "2048";
 
 /// Context window advertised to the pinned client for its compaction policy.
@@ -140,9 +141,11 @@ const CLAUDE_CODE_MAX_CONTEXT_TOKENS: &str = "32768";
 /// reject an oversized request. The coding task still fits because
 /// [`CLAUDE_CODE_MAX_OUTPUT_TOKENS`] bounds each turn's output.
 ///
-/// CRITICAL headroom constraint: pinned Claude Code 2.1.267 reserves 2,048
-/// output tokens and 13,000 compaction tokens, so its effective auto-compaction
-/// threshold is `window - 15048`. A single ballast Read must be comfortably
+/// CRITICAL headroom constraint: Claude Code reserves 2,048 output tokens and
+/// 13,000 compaction tokens (measured on 2.1.267; this scenario still
+/// self-compacts mid-task with these values on 2.1.278; re-validate on a bump),
+/// so its effective auto-compaction threshold is `window - 15048`. A single
+/// ballast Read must be comfortably
 /// SMALLER than that headroom, otherwise one post-compaction read immediately
 /// re-crosses the threshold and the client's rapid-refill breaker aborts the
 /// run. At 30,000 the usable headroom is ~14,952 tokens, dwarfing a single
@@ -175,19 +178,19 @@ const COMPACTION_CHILD_TIMEOUT: Duration = Duration::from_secs(300);
 /// Shorter deadline for the compaction lane on the known-limited Qwen3-8B model.
 /// Real self-compaction fires within the first couple of minutes (the lowered
 /// window forces it after the early ballast reads), so this is ample to capture
-/// the client's own `compact_boundary` event and a post-compaction request
-/// through Praxis while bounding the time wasted when the 8B model then loops
-/// re-reading ballast instead of finishing the downstream write. The unfinished
-/// write is treated as an expected (XFAIL) model limitation — see
-/// [`Workspace::assert_compaction_task_trace`].
+/// the client's own `compact_boundary` event and any post-compaction request
+/// through Praxis while bounding time spent when the 8B model stops or loops
+/// re-reading ballast instead of finishing the downstream write. Missing
+/// continuation and unfinished writes are expected (XFAIL) model limitations —
+/// see [`Workspace::assert_compaction_task_trace`].
 const COMPACTION_XFAIL_CHILD_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Model identifier (case-insensitive substring) whose self-compaction is proven
-/// but whose downstream task completion is an accepted XFAIL. Qwen3-8B reliably
-/// self-compacts through Praxis but cannot reliably finish the post-compaction
-/// marker write: it drops the high-entropy marker across its own lossy summary,
-/// or loops re-reading ballast until the deadline. The compaction + continuation
-/// proofs stay hard assertions; only task completion is downgraded on this model.
+/// but whose post-compaction continuation and task completion are not reliable.
+/// Qwen3-8B can stop after its lossy summary, omit a follow-up tool call, drop the
+/// high-entropy marker, or loop re-reading ballast until the deadline. The
+/// compaction boundary and pre-compaction marker read stay hard assertions; a
+/// post-compaction tool call is checked when emitted and required on other models.
 /// Mirrors the Codex lane's `COMPACTION_XFAIL_MODEL`. See
 /// docs/developing/gpu-nightly-suite.md.
 const COMPACTION_XFAIL_MODEL: &str = "qwen3-8b";
@@ -349,6 +352,96 @@ fn permission_scenarios_keep_auto_mode_unapproved_and_client_classified() {
 }
 
 #[test]
+fn gateway_filters_list_each_tested_route_in_execution_order() {
+    fn filters(example: &str) -> Vec<String> {
+        let path = example_config_path(example);
+        let yaml = std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("read {path}: {error}"));
+        acceptance_filter_chain(&Config::from_yaml(&yaml).unwrap_or_else(|error| panic!("parse {example}: {error}")))
+    }
+    assert_eq!(
+        filters(NATIVE_ROUTE.example),
+        [
+            "basic_auth",
+            "ai_operation",
+            "anthropic_messages_request",
+            "headers",
+            "router",
+            "credential_injection",
+            "load_balancer",
+            "anthropic_messages_protocol",
+        ]
+    );
+    assert!(
+        filters(TRANSFORMED_ROUTE.example)
+            .iter()
+            .any(|name| name == "anthropic_messages_to_chat_completions"),
+        "the translated route must record its translation filter"
+    );
+    let web_search = filters(CONFIG_WEB_SEARCH);
+    let router = web_search
+        .iter()
+        .position(|name| name == "iterative_request_router")
+        .expect("the web-search route must record its iterative router");
+    assert_eq!(
+        web_search.get(router + 1).map(String::as_str),
+        Some("anthropic_web_search"),
+        "filters inside the router step must follow the router"
+    );
+}
+
+/// The capability writer is the contract between this harness and the Python
+/// qualification capture, which is hand-fixtured in the Python tests. Pin the
+/// JSON shape here so the two sides cannot drift without a test failing.
+#[test]
+fn capability_writer_persists_the_evidence_contract() {
+    let live = LiveConfig {
+        claude_bin: OsString::from("claude"),
+        vllm_authority: "127.0.0.1:8000".to_owned(),
+        model: "qwen3-8b".to_owned(),
+        listen_address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        netns: None,
+    };
+    let filters = vec!["basic_auth".to_owned(), "iterative_request_router".to_owned()];
+    let outcomes = [
+        ("verified coding task", "passed"),
+        ("post-compaction tool call", "unverified"),
+    ];
+    let directory = tempfile::tempdir().expect("temporary evidence directory should be created");
+    let path = directory.path().join("evidence.json");
+
+    write_claude_capabilities(
+        &path,
+        &capability_evidence(
+            &live,
+            "anthropic/messages-native-vllm.yaml",
+            PermissionScenario::AcceptEdits,
+            &filters,
+            &outcomes,
+        ),
+    )
+    .expect("capability evidence should be written");
+
+    let evidence: Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).expect("capability evidence should be readable"))
+            .expect("capability evidence should be valid JSON");
+    assert_eq!(evidence["example"], "anthropic/messages-native-vllm.yaml");
+    assert_eq!(evidence["client_version"], CLAUDE_CODE_PINNED_VERSION);
+    assert_eq!(evidence["client_model"], "qwen3-8b");
+    assert_eq!(evidence["permission_mode"], PermissionScenario::AcceptEdits.cli_value());
+    assert_eq!(
+        evidence["gateway_filters"],
+        serde_json::json!(["basic_auth", "iterative_request_router"])
+    );
+    assert_eq!(
+        evidence["outcomes"],
+        serde_json::json!([
+            ["verified coding task", "passed"],
+            ["post-compaction tool call", "unverified"]
+        ])
+    );
+}
+
+#[test]
 fn planning_launch_flags_withhold_every_mutating_tool() {
     let exposed = PLANNING_LAUNCH_FLAGS
         .windows(2)
@@ -377,6 +470,27 @@ const CONFIG_TRANSFORMED: &str = "anthropic/messages-to-openai-vllm.yaml";
 /// loop. It routes the model to the Chat Completions backend and runs a
 /// server-side web search through the configured provider during the IRR loop.
 const CONFIG_WEB_SEARCH: &str = "anthropic/full-flow-agentic.yaml";
+
+/// One tested gateway route: the example config and its live-run builder.
+#[derive(Clone, Copy)]
+struct Route {
+    /// Example config path under `examples/configs/`.
+    example: &'static str,
+    /// Loads the example and patches it for the live run.
+    build: fn(&LiveConfig, u16) -> Config,
+}
+
+/// Native Anthropic Messages passthrough to vLLM.
+const NATIVE_ROUTE: Route = Route {
+    example: CONFIG_NATIVE,
+    build: native_vllm_config,
+};
+
+/// Anthropic Messages translated to vLLM Chat Completions.
+const TRANSFORMED_ROUTE: Route = Route {
+    example: CONFIG_TRANSFORMED,
+    build: transformed_vllm_config,
+};
 
 /// The client's native Anthropic `x-api-key`. Distinct from the gateway
 /// credential; the config's `headers` filter must strip it before vLLM.
@@ -656,7 +770,7 @@ async fn pinned_claude_code_drives_native_vllm_through_full_flow() {
     };
     run_full_flow(
         &live,
-        native_vllm_config,
+        NATIVE_ROUTE,
         PermissionScenario::AcceptEdits,
         Expectation::NativePassthrough,
     )
@@ -673,7 +787,7 @@ async fn pinned_claude_code_drives_transformed_vllm_through_full_flow() {
     };
     run_full_flow(
         &live,
-        transformed_vllm_config,
+        TRANSFORMED_ROUTE,
         PermissionScenario::AcceptEdits,
         Expectation::DegradedTranslation,
     )
@@ -689,7 +803,7 @@ async fn pinned_claude_code_auto_mode_drives_native_vllm_through_full_flow() {
     };
     run_full_flow(
         &live,
-        native_vllm_config,
+        NATIVE_ROUTE,
         PermissionScenario::AutoClientClassifier,
         Expectation::NativePassthrough,
     )
@@ -705,7 +819,7 @@ async fn pinned_claude_code_auto_mode_drives_transformed_vllm_through_full_flow(
     };
     run_full_flow(
         &live,
-        transformed_vllm_config,
+        TRANSFORMED_ROUTE,
         PermissionScenario::AutoClientClassifier,
         Expectation::DegradedTranslation,
     )
@@ -725,7 +839,7 @@ async fn pinned_claude_code_planning_turn_converges_without_reasoning_leakage_on
     let Some(live) = LiveConfig::from_env() else {
         return;
     };
-    run_planning_flow(&live, native_vllm_config).await;
+    run_planning_flow(&live, NATIVE_ROUTE).await;
 }
 
 /// Prove the pinned Claude Code client's built-in `WebSearch` tool is resolved
@@ -820,25 +934,25 @@ async fn pinned_claude_code_compaction_crosses_context_window_on_native_vllm() {
     let Some(live) = LiveConfig::from_env() else {
         return;
     };
-    run_compaction_flow(&live, native_vllm_config).await;
+    run_compaction_flow(&live, NATIVE_ROUTE).await;
 }
 
 /// Drives the pinned client end to end through a Praxis config built by
-/// `build_config`, asserting the task completed against the real backend.
+/// `route`, asserting the task completed against the real backend.
 ///
 /// Both acceptance paths and both permission scenarios share this flow; only
 /// the config filter chain, client permission setup, and post-run expectation
 /// differ.
 async fn run_full_flow(
     live: &LiveConfig,
-    build_config: fn(&LiveConfig, u16) -> Config,
+    route: Route,
     permission_scenario: PermissionScenario,
     expectation: Expectation,
 ) {
     assert_pinned_version(&live.claude_bin).await;
     live.require_egress_isolation_if_demanded();
 
-    let (proxy, admin_address) = start_isolated_proxy(live, build_config);
+    let (proxy, admin_address, filters) = start_isolated_proxy(live, route.build);
     let proxy_base_url = format!("http://{}", proxy.addr());
 
     let workspace = Workspace::create();
@@ -873,6 +987,13 @@ async fn run_full_flow(
             .expect("the transformed config must enable an admin listener for degradation metrics");
         assert_degradation_signaled(admin_address);
     }
+    record_claude_capabilities(
+        live,
+        route.example,
+        permission_scenario,
+        &filters,
+        &[("verified coding task", "passed")],
+    );
 }
 
 /// Prove Praxis emitted its degradation signal while translating the real Claude
@@ -924,11 +1045,11 @@ fn scrape_degraded_count(admin_address: &str, feature: &str) -> u64 {
 }
 
 /// Drives one read-only planning turn and asserts it converged cleanly.
-async fn run_planning_flow(live: &LiveConfig, build_config: fn(&LiveConfig, u16) -> Config) {
+async fn run_planning_flow(live: &LiveConfig, route: Route) {
     assert_pinned_version(&live.claude_bin).await;
     live.require_egress_isolation_if_demanded();
 
-    let (proxy, _admin_address) = start_isolated_proxy(live, build_config);
+    let (proxy, _admin_address, filters) = start_isolated_proxy(live, route.build);
     let proxy_base_url = format!("http://{}", proxy.addr());
 
     let workspace = PlanningWorkspace::create();
@@ -941,6 +1062,13 @@ async fn run_planning_flow(live: &LiveConfig, build_config: fn(&LiveConfig, u16)
     // with 1". The trace assertions name the symptom instead.
     workspace.assert_plan_without_reasoning_leakage(&String::from_utf8_lossy(&output.stdout));
     assert_child_completed(&output, "planning turn");
+    record_claude_capabilities(
+        live,
+        route.example,
+        Turn::PLANNING.permission_scenario,
+        &filters,
+        &[("converged plan without reasoning leakage", "passed")],
+    );
 }
 
 /// Drives one web-search turn and asserts the search was resolved server-side
@@ -956,7 +1084,7 @@ async fn run_web_search_flow(live: &LiveConfig, tavily_key: &str) {
 
     let relay = start_tavily_relay();
     let relay_port = relay.port();
-    let (proxy, _admin_address) = start_isolated_proxy(live, |live, proxy_port| {
+    let (proxy, _admin_address, filters) = start_isolated_proxy(live, |live, proxy_port| {
         web_search_config(live, proxy_port, relay_port, tavily_key)
     });
     let proxy_base_url = format!("http://{}", proxy.addr());
@@ -989,6 +1117,13 @@ async fn run_web_search_flow(live: &LiveConfig, tavily_key: &str) {
             // Skip only the model-dependent completion assertions; the child must
             // still have run to completion cleanly through Praxis.
             assert_child_completed(&output, "web-search turn");
+            record_claude_capabilities(
+                live,
+                CONFIG_WEB_SEARCH,
+                Turn::WEB_SEARCH.permission_scenario,
+                &filters,
+                &[("server-side web search answer", "unverified")],
+            );
             eprintln!(
                 "XFAIL (model `{model}`, documented Qwen3-8B limitation): {reason}. The real Claude \
                  Code client sends tool_choice:null and the 8B model did not complete the server-side \
@@ -1002,18 +1137,27 @@ async fn run_web_search_flow(live: &LiveConfig, tavily_key: &str) {
         Err(failure) => panic!("{reason}\nstdout:\n{stdout}", reason = failure.reason()),
     }
     assert_child_completed(&output, "web-search turn");
+    record_claude_capabilities(
+        live,
+        CONFIG_WEB_SEARCH,
+        Turn::WEB_SEARCH.permission_scenario,
+        &filters,
+        &[("server-side web search answer", "passed")],
+    );
 }
 
 /// Drives the coding task with a lowered context window and ballast reads so the
-/// client crosses its own compaction threshold mid-task, then asserts it
-/// auto-compacted and completed the task across the boundary through Praxis.
-async fn run_compaction_flow(live: &LiveConfig, build_config: fn(&LiveConfig, u16) -> Config) {
+/// client crosses its own compaction threshold mid-task. The client must
+/// self-compact and pass the pre-compaction marker read through Praxis; capable
+/// models must also continue and complete the task across the boundary. Qwen3-8B
+/// has a documented XFAIL for its unreliable continuation and completion.
+async fn run_compaction_flow(live: &LiveConfig, route: Route) {
     assert_pinned_version(&live.claude_bin).await;
     live.require_egress_isolation_if_demanded();
 
     let compaction_is_xfail = live.model.to_ascii_lowercase().contains(COMPACTION_XFAIL_MODEL);
 
-    let (proxy, _admin_address) = start_isolated_proxy(live, build_config);
+    let (proxy, _admin_address, filters) = start_isolated_proxy(live, route.build);
     let proxy_base_url = format!("http://{}", proxy.addr());
 
     let workspace = Workspace::create();
@@ -1026,40 +1170,68 @@ async fn run_compaction_flow(live: &LiveConfig, build_config: fn(&LiveConfig, u1
     let started = SystemTime::now();
     let mut turn = Turn::compaction(&prompt);
     if compaction_is_xfail {
-        // The 8B model loops past the full deadline once it cannot finish the
-        // write; the wire compaction proof lands well before this, so bound the
-        // wasted wall-clock.
+        // The 8B model may stop or loop once it cannot finish the write; the wire
+        // compaction proof lands well before this, so bound wasted wall-clock.
         turn.timeout = COMPACTION_XFAIL_CHILD_TIMEOUT;
     }
     let output = launch_claude_code(live, &proxy_base_url, workspace.project.path(), turn).await;
     let stdout = String::from_utf8_lossy(&output.stdout);
 
-    // HARD, always enforced (independent of model capability): the pinned client
-    // self-compacted on its own (`compact_boundary` event), the pre-compaction
-    // Read carried the per-run marker through Praxis, and at least one tool call
-    // followed the boundary — a post-compaction request that necessarily traversed
-    // Praxis. These are proven from the client's own stream-json trace and do not
-    // depend on the model finishing the downstream task, so they gate the XFAIL
-    // path too.
-    workspace.assert_compaction_task_trace(&stdout, compaction_is_xfail);
-
-    // XFAIL on the known-limited model: self-compaction is proven above, but
-    // Qwen3-8B cannot reliably complete the post-compaction marker write. Record
-    // the expected limitation and stop before the completion assertions rather
-    // than failing the job. A capable model falls through to the full oracle.
-    if compaction_is_xfail {
-        eprintln!(
-            "XFAIL (model `{model}`, documented Qwen3-8B limitation): verified the pinned Claude \
-             Code client self-compacted and a post-compaction request traversed Praxis, but \
-             skipping the downstream task-completion assertions. The 8B model drops the marker \
-             across its own lossy summary or loops re-reading ballast past the \
-             {timeout:?} deadline (timed_out={timed_out}, exit={exit:?}). See \
-             docs/developing/gpu-nightly-suite.md.",
-            model = live.model,
-            timeout = COMPACTION_XFAIL_CHILD_TIMEOUT,
-            timed_out = output.timed_out,
-            exit = output.status.code(),
+    // The pinned client must self-compact and the pre-compaction Read must carry
+    // the per-run marker through Praxis on every model. A capable model must also
+    // make a post-compaction tool call; Qwen3-8B is allowed to stop after its
+    // summary, which is reported as an expected model limitation.
+    let trace_outcome = workspace.assert_compaction_task_trace(&stdout, compaction_is_xfail);
+    let record = |completion| {
+        let tool_call = match trace_outcome {
+            CompactionTraceOutcome::PostCompactionToolCall => "passed",
+            CompactionTraceOutcome::NoPostCompactionToolCall => "unverified",
+        };
+        record_claude_capabilities(
+            live,
+            route.example,
+            turn.permission_scenario,
+            &filters,
+            &[
+                ("client compaction observed", "passed"),
+                ("post-compaction tool call", tool_call),
+                ("post-compaction task completion", completion),
+            ],
         );
+    };
+
+    // XFAIL on the known-limited model: self-compaction and the pre-compaction
+    // marker read are proven above. Record whether Qwen continued through Praxis;
+    // if it did, the request was checked, while an absent request remains an
+    // explicitly unproven continuation. In either case, skip the unreliable
+    // downstream completion assertions rather than failing the GPU job.
+    if compaction_is_xfail {
+        assert_qwen_compaction_xfail_child_outcome(&output, &stdout);
+        record("unverified");
+        match trace_outcome {
+            CompactionTraceOutcome::PostCompactionToolCall => eprintln!(
+                "XFAIL (model `{model}`, documented Qwen3-8B limitation): verified the pinned Claude \
+                 Code client self-compacted and a post-compaction request traversed Praxis, but \
+                 skipped the downstream task-completion assertions. The 8B model may drop the \
+                 marker across its own lossy summary or loop re-reading ballast past the \
+                 {timeout:?} deadline (timed_out={timed_out}, exit={exit:?}). See \
+                 docs/developing/gpu-nightly-suite.md.",
+                model = live.model,
+                timeout = COMPACTION_XFAIL_CHILD_TIMEOUT,
+                timed_out = output.timed_out,
+                exit = output.status.code(),
+            ),
+            CompactionTraceOutcome::NoPostCompactionToolCall => eprintln!(
+                "XFAIL (model `{model}`, documented Qwen3-8B limitation): verified the pinned Claude \
+                 Code client self-compacted and the pre-compaction marker Read traversed Praxis, \
+                 but it emitted no post-compaction tool call; continuation through Praxis was not \
+                 proven (timed_out={timed_out}, exit={exit:?}). See \
+                 docs/developing/gpu-nightly-suite.md.",
+                model = live.model,
+                timed_out = output.timed_out,
+                exit = output.status.code(),
+            ),
+        }
         return;
     }
 
@@ -1068,6 +1240,7 @@ async fn run_compaction_flow(live: &LiveConfig, build_config: fn(&LiveConfig, u1
     // marker was used correctly across the boundary.
     assert_child_completed(&output, "compaction task");
     workspace.assert_task_completed(started);
+    record("passed");
 }
 
 /// Starts Praxis for one live run, proving the client cannot bypass it.
@@ -1083,10 +1256,60 @@ async fn run_compaction_flow(live: &LiveConfig, build_config: fn(&LiveConfig, u1
 fn start_isolated_proxy(
     live: &LiveConfig,
     build_config: impl FnOnce(&LiveConfig, u16) -> Config,
-) -> (ProxyGuard, Option<String>) {
+) -> (ProxyGuard, Option<String>, Vec<String>) {
     // The admin listener (set only by the transformed config) is surfaced so
-    // the caller can scrape degradation metrics.
-    live_vllm::start_isolated_proxy(live.netns.as_deref(), |proxy_port| build_config(live, proxy_port))
+    // the caller can scrape degradation metrics. The ordered filter names are
+    // kept for the run's qualification evidence.
+    let mut filters = Vec::new();
+    let (proxy, admin_address) = live_vllm::start_isolated_proxy(live.netns.as_deref(), |proxy_port| {
+        let config = build_config(live, proxy_port);
+        filters = acceptance_filter_chain(&config);
+        config
+    });
+    (proxy, admin_address, filters)
+}
+
+/// Persist only assertions this invocation reached, with its client and gateway
+/// setup, for the CI qualification artifact. The harness adds backend provenance.
+fn record_claude_capabilities(
+    live: &LiveConfig,
+    example: &str,
+    permission_scenario: PermissionScenario,
+    filters: &[String],
+    outcomes: &[(&str, &str)],
+) {
+    let Some(path) = std::env::var_os(EVIDENCE_ENV) else {
+        return;
+    };
+    let evidence = capability_evidence(live, example, permission_scenario, filters, outcomes);
+    if let Err(error) = write_claude_capabilities(Path::new(&path), &evidence) {
+        eprintln!("Could not write Claude Code capability evidence: {error}");
+    }
+}
+
+/// Build the capability evidence. Separated from I/O so a unit test can pin
+/// the JSON contract the qualification capture and report consume.
+fn capability_evidence(
+    live: &LiveConfig,
+    example: &str,
+    permission_scenario: PermissionScenario,
+    filters: &[String],
+    outcomes: &[(&str, &str)],
+) -> Value {
+    serde_json::json!({
+        "example": example,
+        "client_version": CLAUDE_CODE_PINNED_VERSION,
+        "client_model": live.model,
+        "permission_mode": permission_scenario.cli_value(),
+        "gateway_filters": filters,
+        "outcomes": outcomes,
+    })
+}
+
+/// Persist the capability evidence at `path`. Never include filter options:
+/// they carry live credentials.
+fn write_claude_capabilities(path: &Path, evidence: &Value) -> std::io::Result<()> {
+    std::fs::write(path, evidence.to_string())
 }
 
 /// Asserts the pinned client exited on its own rather than being reaped.
@@ -1107,6 +1330,45 @@ fn assert_child_completed(output: &CapturedChildOutput, scenario: &str) {
         stdout = String::from_utf8_lossy(&output.stdout),
         stderr = String::from_utf8_lossy(&output.stderr),
     );
+}
+
+/// Rejects client or proxy failures before a Qwen compaction limitation is
+/// recorded as XFAIL. A timeout is allowed because the known model can loop after
+/// compaction; any terminal error result remains a hard failure.
+fn assert_qwen_compaction_xfail_child_outcome(output: &CapturedChildOutput, stdout: &str) {
+    let trace = ToolTrace::parse(stdout);
+    if let Err(reason) = validate_qwen_compaction_xfail_child_outcome(output.timed_out, output.status.success(), &trace)
+    {
+        panic!(
+            "Qwen compaction XFAIL requires model incompletion, not a child or terminal error: \
+             {reason} (timed_out={}, exit={:?})\nstdout:\n{}\nstderr:\n{}",
+            output.timed_out,
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+}
+
+fn validate_qwen_compaction_xfail_child_outcome(
+    timed_out: bool,
+    child_succeeded: bool,
+    trace: &ToolTrace,
+) -> Result<(), &'static str> {
+    if trace.result_is_error {
+        return Err("terminal result reported is_error=true");
+    }
+    if trace
+        .result_subtype
+        .as_deref()
+        .is_some_and(|subtype| subtype != "success")
+    {
+        return Err("terminal result subtype was not success");
+    }
+    if !timed_out && !child_succeeded {
+        return Err("Claude Code exited unsuccessfully");
+    }
+    Ok(())
 }
 
 // -----------------------------------------------------------------------------
@@ -1293,11 +1555,12 @@ fn web_search_config(live: &LiveConfig, proxy_port: u16, relay_port: u16, tavily
     );
     // The provider key is inlined (not an env var the test cannot set) and the
     // callout is pointed at the loopback relay. `base_url` must align with the
-    // 16-space-indented `api_key` key it follows, or the YAML scanner rejects it.
+    // 16-space-indented `api_key` key (two spaces less than the `value:` child
+    // that replaces `env_var:`), or the YAML scanner rejects it.
     let patched = replace_once(
         &patched,
-        "api_key: ${WEB_SEARCH_API_KEY}",
-        &format!("api_key: {tavily_key}\n                base_url: http://127.0.0.1:{relay_port}"),
+        "env_var: WEB_SEARCH_API_KEY",
+        &format!("value: {tavily_key}\n                base_url: http://127.0.0.1:{relay_port}"),
         "web-search provider key",
     );
     let patched = replace_once(
@@ -1337,8 +1600,8 @@ async fn assert_pinned_version(claude_bin: &OsStr) {
     assert!(output.status.success(), "claude --version should succeed");
     let reported = String::from_utf8_lossy(&output.stdout);
     assert!(
-        reported.contains(CLAUDE_CODE_VERSION),
-        "pinned Claude Code version {CLAUDE_CODE_VERSION} not found in `claude --version` output: {}",
+        reported.contains(CLAUDE_CODE_PINNED_VERSION),
+        "pinned Claude Code version {CLAUDE_CODE_PINNED_VERSION} not found in `claude --version` output: {}",
         reported.trim()
     );
 }
@@ -1362,6 +1625,12 @@ struct Workspace {
     expected_value: String,
     /// The nonce `verify.sh` writes into the marker only on a successful compare.
     nonce: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CompactionTraceOutcome {
+    PostCompactionToolCall,
+    NoPostCompactionToolCall,
 }
 
 impl Workspace {
@@ -1561,19 +1830,13 @@ impl Workspace {
     /// turn — and the final answer it produces from that tool's result — are
     /// requests that necessarily traversed Praxis after compaction.
     ///
-    /// The oracle has two tiers. ALWAYS hard (independent of model capability):
-    /// (a) the client self-compacted (boundary event), (b) the pre-compaction Read
-    /// carried the per-run marker through Praxis, and (c) at least one tool call
-    /// followed the boundary (continuation through Praxis). On `compaction_is_xfail`
-    /// (the Qwen3-8B lane) the assertion stops there — the model self-compacts
-    /// reliably but cannot reliably finish the write. On a capable model it also
-    /// enforces (d) the post-compaction write is CORRECT (uppercase marker into
-    /// `result/value.txt`, then a passing `./verify.sh`). The marker stays on disk
-    /// and the prompt steers a post-compaction re-read to recover it, but the oracle
-    /// does not mandate that re-read — a capable model may carry the token across its
-    /// own summary. Mirrors the Codex lane's XFAIL; see
-    /// docs/developing/gpu-nightly-suite.md.
-    fn assert_compaction_task_trace(&self, stdout: &str, compaction_is_xfail: bool) {
+    /// The client must self-compact and the pre-compaction Read must carry the
+    /// per-run marker through Praxis on every model. A post-compaction tool call
+    /// is required on capable models and checked when emitted by Qwen3-8B; its
+    /// absence is reported as an expected limitation on that lane. Capable models
+    /// must also write the uppercase marker into `result/value.txt` and pass
+    /// `./verify.sh`. See docs/developing/gpu-nightly-suite.md.
+    fn assert_compaction_task_trace(&self, stdout: &str, compaction_is_xfail: bool) -> CompactionTraceOutcome {
         let trace = ToolTrace::parse(stdout);
 
         let compaction = trace.auto_compaction().unwrap_or_else(|| {
@@ -1621,13 +1884,16 @@ impl Workspace {
         // enforced egress isolation this request could only have reached the
         // model through Praxis, so it proves a post-compaction request traversed
         // the proxy.
-        let post = trace.first_tool_use_after(compaction.seq).unwrap_or_else(|| {
+        let Some(post) = trace.first_tool_use_after(compaction.seq) else {
+            if compaction_is_xfail {
+                return CompactionTraceOutcome::NoPostCompactionToolCall;
+            }
             panic!(
                 "a tool call must follow compaction, proving a post-compaction request traversed \
                  Praxis; tool calls observed: {:?}\nstdout:\n{stdout}",
                 trace.tool_use_names(),
-            )
-        });
+            );
+        };
         assert!(
             post.seq > compaction.seq,
             "the post-compaction tool call must come after the boundary; got seq {} vs {}",
@@ -1640,7 +1906,7 @@ impl Workspace {
         // finish the downstream write, so stop before the completion oracle; the
         // caller logs the expected limitation. A capable model falls through.
         if compaction_is_xfail {
-            return;
+            return CompactionTraceOutcome::PostCompactionToolCall;
         }
 
         // The marker is used correctly after compaction: a SUCCESSFUL Edit writes
@@ -1678,6 +1944,8 @@ impl Workspace {
             trace.final_summary.is_some(),
             "Claude Code must emit a non-empty final summary after compaction\nstdout:\n{stdout}",
         );
+
+        CompactionTraceOutcome::PostCompactionToolCall
     }
 }
 
@@ -2929,6 +3197,100 @@ fn web_search_config_patches_the_example_into_a_valid_config() {
     // Building the config must not panic: replace_once asserts each anchor and
     // Config::from_yaml asserts the patched YAML parses.
     let _config = web_search_config(&live, 18080, 19090, "tvly-test-key");
+}
+
+#[test]
+fn qwen_compaction_trace_without_post_boundary_tool_is_an_expected_xfail() {
+    let workspace = Workspace::create();
+    let stdout = compaction_trace_with_pre_boundary_read(&workspace.source_token);
+
+    assert_eq!(
+        workspace.assert_compaction_task_trace(&stdout, true),
+        CompactionTraceOutcome::NoPostCompactionToolCall,
+    );
+}
+
+#[test]
+fn qwen_compaction_xfail_allows_the_documented_timeout_without_a_terminal_error() {
+    let trace =
+        ToolTrace::parse(r#"{"type":"system","subtype":"compact_boundary","compact_metadata":{"trigger":"auto"}}"#);
+
+    assert_eq!(
+        validate_qwen_compaction_xfail_child_outcome(true, false, &trace),
+        Ok(()),
+    );
+}
+
+#[test]
+fn qwen_compaction_xfail_rejects_an_unexpected_child_exit_failure() {
+    let trace = ToolTrace::parse("");
+
+    assert_eq!(
+        validate_qwen_compaction_xfail_child_outcome(false, false, &trace),
+        Err("Claude Code exited unsuccessfully"),
+    );
+}
+
+#[test]
+fn qwen_compaction_xfail_rejects_terminal_errors_even_after_timeout() {
+    for stdout in [
+        r#"{"type":"result","subtype":"error_max_turns","is_error":true}"#,
+        r#"{"type":"result","subtype":"success","is_error":true}"#,
+        r#"{"type":"result","subtype":"error_max_turns","is_error":false}"#,
+    ] {
+        let trace = ToolTrace::parse(stdout);
+        assert!(
+            validate_qwen_compaction_xfail_child_outcome(true, false, &trace).is_err(),
+            "terminal error must not be classified as the timeout XFAIL: {stdout}"
+        );
+    }
+}
+
+#[test]
+#[should_panic(expected = "a tool call must follow compaction")]
+fn capable_model_compaction_still_requires_post_boundary_tool() {
+    let workspace = Workspace::create();
+    let stdout = compaction_trace_with_pre_boundary_read(&workspace.source_token);
+
+    workspace.assert_compaction_task_trace(&stdout, false);
+}
+
+fn compaction_trace_with_pre_boundary_read(source_token: &str) -> String {
+    let read = serde_json::json!({
+        "type": "assistant",
+        "message": {"content": [{
+            "type": "tool_use",
+            "id": "r1",
+            "name": "Read",
+            "input": {"file_path": "source/value.txt"}
+        }]}
+    })
+    .to_string();
+    let read_result = serde_json::json!({
+        "type": "user",
+        "message": {"content": [{
+            "type": "tool_result",
+            "tool_use_id": "r1",
+            "content": source_token
+        }]}
+    })
+    .to_string();
+    let compaction = serde_json::json!({
+        "type": "system",
+        "subtype": "compact_boundary",
+        "compact_metadata": {"trigger": "auto", "pre_tokens": 15_000}
+    })
+    .to_string();
+    let result = serde_json::json!({
+        "type": "result",
+        "subtype": "success",
+        "is_error": false,
+        "num_turns": 2,
+        "result": "done"
+    })
+    .to_string();
+
+    [read, read_result, compaction, result].join("\n")
 }
 
 #[test]

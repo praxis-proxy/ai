@@ -119,6 +119,9 @@ fn boot_server(
     let mut server = PingoraServerRuntime::new(&config);
     let _cert_shutdowns = register_protocols(&mut server, &config, &state.pipelines);
     register_admin_endpoints(&mut server, &config, health_registry, &state.kv_stores);
+    // Seed after the Prometheus recorder is installed so zero-valued attempt
+    // series appear on `/metrics` before any NeMo traffic.
+    praxis_ai_filters::seed_guardrail_callout_metrics();
 
     // Provision response-store backends as a serving-runtime startup service.
     // The service holds Pingora's ready notifier until every initial pool is
@@ -156,6 +159,8 @@ struct ServerState {
     pipelines: Arc<ListenerPipelines>,
     /// KV store registry.
     kv_stores: praxis_core::kv::KvStoreRegistry,
+    /// In-flight per-model request tracker, preserved across reloads.
+    inflight_registry: praxis_ai_filters::InFlightRegistry,
     /// Shared sub-request client for filters and `iterative_request_router` step chains.
     subrequest_client: praxis_core::subrequest::SubRequestClient,
     /// Health check cancellation token.
@@ -189,6 +194,7 @@ fn build_server_state(
 ) -> ServerState {
     info!("building filter pipelines");
     let kv_stores = praxis_core::kv::KvStoreRegistry::new();
+    let inflight_registry = praxis_ai_filters::InFlightRegistry::new();
 
     #[cfg(feature = "_store-backend")]
     let (store_registries, store_service, store_reload, store_readiness) =
@@ -204,14 +210,21 @@ fn build_server_state(
         registry,
         health_registry,
         &kv_stores,
+        &inflight_registry,
         &subrequest_client,
         &store_registries,
     )
     .unwrap_or_else(|e| fatal(&e));
     #[cfg(not(feature = "store"))]
-    let pipelines =
-        crate::pipelines::resolve_pipelines(config, registry, health_registry, &kv_stores, &subrequest_client)
-            .unwrap_or_else(|e| fatal(&e));
+    let pipelines = crate::pipelines::resolve_pipelines(
+        config,
+        registry,
+        health_registry,
+        &kv_stores,
+        &inflight_registry,
+        &subrequest_client,
+    )
+    .unwrap_or_else(|e| fatal(&e));
 
     let health_shutdown = Arc::new(Mutex::new(CancellationToken::new()));
     spawn_health_check_tasks(config, Arc::clone(health_registry), &health_shutdown);
@@ -226,6 +239,7 @@ fn build_server_state(
     ServerState {
         pipelines: Arc::new(pipelines),
         kv_stores,
+        inflight_registry,
         subrequest_client,
         health_shutdown,
         store_reload,
@@ -279,6 +293,7 @@ fn spawn_watcher(
         health_shutdown: state.health_shutdown,
         initial_config: config,
         kv_stores: state.kv_stores,
+        inflight_registry: state.inflight_registry,
         pipelines: state.pipelines,
         registry: Arc::new(registry),
         shutdown: CancellationToken::new(),
@@ -606,12 +621,15 @@ fn spawn_health_check_tasks(
 /// are also present. Those profiles either restore `SQLx` password
 /// authentication or have not yet had their additional dependency boundaries
 /// cleared for the FIPS build.
+///
+/// `openai-conversations` is safe with `store-postgres-cert-auth`: it pulls
+/// only non-cryptographic dependencies (`jsonschema`, `utoipa`) and uses the
+/// same certificate-only `SQLx` profile the Responses store does.
 const FIPS_SAFE_STORE_PROFILE: bool = cfg!(all(
     feature = "store-postgres-cert-auth",
     not(any(
         feature = "store-postgres",
         feature = "store-sqlite",
-        feature = "openai-conversations",
         feature = "openai-compact",
         feature = "openai-mcp-tools"
     ))
@@ -661,9 +679,10 @@ pub fn fips_blocker(registry: &FilterRegistry) -> Option<String> {
 /// Call it before anything that might build a TLS configuration, including
 /// `--validate` and `--dump`. With `PRAXIS_REQUIRE_FIPS` set the process
 /// refuses to start unless FIPS mode is in effect (the provider reports
-/// FIPS-approved algorithms and the kernel flag is on), naming each missing
-/// signal. It is a check, never a switch: FIPS mode comes from the host, and
-/// praxis-ai never enables a provider on its own.
+/// FIPS-approved algorithms, the kernel flag is on, and the system crypto
+/// policy is FIPS), naming each missing signal. It is a check, never a
+/// switch: FIPS mode comes from the host, and praxis-ai never enables a
+/// provider on its own.
 pub fn install_crypto_provider() {
     praxis_tls::provider::install();
 
@@ -679,6 +698,7 @@ pub fn install_crypto_provider() {
         provider = status.name,
         provider_fips = status.provider_fips,
         kernel_fips = ?status.kernel_fips,
+        crypto_policy = ?status.crypto_policy,
         fips_required = praxis_tls::provider::required(),
         "installed rustls crypto provider"
     );

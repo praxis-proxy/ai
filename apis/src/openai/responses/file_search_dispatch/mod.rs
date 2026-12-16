@@ -14,8 +14,11 @@
 //! reconciles each call in place (status, results, citations, and a private
 //! model-context bridge for the next round). It never parses the response body
 //! and never decides whether another round runs. Search context remains private
-//! to the model round trip; completed call items and citations are assembled by
-//! the owner into the final public Responses API object.
+//! to the model: clients see it only through the opt-in
+//! `file_search_call.results` include, while stored responses retain the private
+//! bridge so `previous_response_id` continuations and compaction replay it
+//! (#2036). Completed call items and citations are assembled by the owner into
+//! the final public Responses API object.
 
 pub(crate) mod citations;
 pub(crate) mod client;
@@ -33,7 +36,7 @@ use bytes::Bytes;
 use http::HeaderMap;
 use praxis_filter::{
     BodyAccess, BodyMode, ChainBindingContext, FilterAction, FilterError, FilterPipeline, HttpFilter,
-    HttpFilterContext, IterationState, SubrequestRuntime, body::MAX_JSON_BODY_BYTES, parse_filter_config,
+    HttpFilterContext, IterationState, SubrequestRuntime, parse_filter_config,
 };
 use serde_json::Value;
 use tracing::warn;
@@ -47,15 +50,17 @@ use self::{
     model_context::{FormatLimits, FormatTemplates, MODEL_CONTEXT_TEMPLATES, format_search_results},
 };
 use crate::{
+    RecordAiMetadata as _,
     callout_headers::effective_body_callout_headers,
     callout_identity::{CalloutContextMissing, stage_callout_identity},
     callout_policy::{MISSING_CALLOUT_CONTEXT, OnFailure},
     http_hop::connection_nominates_header,
+    json_body::MAX_JSON_BODY_BYTES,
     openai::{
         responses::{
             bounded_json_size,
             error::responses_error_rejection,
-            state::{DispatchFailure, FileSearchAssignment, MAX_CITATION_FILES, ResponsesState},
+            state::{DispatchFailure, FileSearchAssignment, ResponsesState},
         },
         translation::chat_completions::{
             TranslationError, responses_file_search_tool_choice_lowering, synthesized_file_search_tool_responses,
@@ -77,9 +82,18 @@ const MAX_QUERIES_PER_CALL: usize = 64;
 /// Maximum formatted context retained across one continuation execution.
 ///
 /// This remains well below the 64 MiB proxy request ceiling after bridge
-/// metadata is added. Synthetic bridge messages are used only for the next
-/// inference round and are not persisted into rehydration history.
+/// metadata is added. Synthetic bridge messages feed the next inference round
+/// and, when the exchange is stored, share their payloads with the durable
+/// rehydration history, so this cap also bounds the context each stored
+/// response retains.
 const MAX_TOTAL_MODEL_CONTEXT_BYTES: usize = 2_097_152;
+
+/// Wire, decoder, decoded result, and formatting owners can overlap during
+/// one fan-out. Reserve a separate allowance for every simultaneously live
+/// response and leave capacity for final public and model-facing projections.
+const RETAINED_SEARCH_WIRE_FACTOR: usize = 16;
+/// Extra typed decoder and parser scratch for every concurrent response.
+const RETAINED_SEARCH_DECODER_HEADROOM: usize = 65_536;
 
 /// Dispatches the loop owner's pending file-search assignments against a vector
 /// store API compatible backend.
@@ -169,11 +183,21 @@ impl FileSearchDispatchFilter {
     /// On a size overflow it records a shared [`DispatchFailure`] the loop owner
     /// converts into the terminal wire form; the dispatcher never rejects itself.
     #[expect(clippy::too_many_lines, reason = "sequential result formatting and state commit")]
-    fn apply_batch(state: &mut ResponsesState, plan: &SearchPlan, batch: &SearchBatch) -> Result<(), DispatchFailure> {
+    fn apply_batch(
+        state: &mut ResponsesState,
+        plan: &SearchPlan,
+        batch: &SearchBatch,
+        model_limit: usize,
+    ) -> Result<usize, DispatchFailure> {
         let failed_calls: HashSet<usize> = batch.failures.iter().map(|failure| failure.call_index).collect();
         let expose_results = state.include.iter().any(|value| value == "file_search_call.results");
         let mut bridges = Vec::with_capacity(plan.calls.len());
-        let mut remaining_model_bytes = MAX_TOTAL_MODEL_CONTEXT_BYTES;
+        let mut remaining_model_bytes = model_limit;
+        let mut retained_charge = plan
+            .calls
+            .len()
+            .checked_mul(1_024)
+            .ok_or_else(file_search_budget_failure)?;
         let response_identity_hash = state
             .response_object
             .get("id")
@@ -195,7 +219,7 @@ impl FileSearchDispatchFilter {
                 truncated,
             } = BridgeBudget {
                 known_citation_files: &state.citation_files,
-                max_new_citation_files: MAX_CITATION_FILES.saturating_sub(state.citation_files.len()),
+                max_new_citation_files: state.new_citation_file_slots(),
                 remaining_model_bytes,
                 source_item,
                 output_index: call.output_index,
@@ -204,6 +228,21 @@ impl FileSearchDispatchFilter {
                 templates: &MODEL_CONTEXT_TEMPLATES,
             }
             .format(results, expose_results);
+            let public_bytes = bounded_json_size(&public_results, usize::MAX)
+                .ok()
+                .flatten()
+                .ok_or_else(file_search_budget_failure)?;
+            let citation_bytes = citation_files.iter().try_fold(0_usize, |total, (file_id, filename)| {
+                total
+                    .checked_add(file_id.len())?
+                    .checked_add(filename.len())?
+                    .checked_add(256)
+            });
+            retained_charge = retained_charge
+                .checked_add(public_bytes.checked_mul(8).ok_or_else(file_search_budget_failure)?)
+                .and_then(|total| total.checked_add(serialized_bytes.checked_mul(8)?))
+                .and_then(|total| total.checked_add(citation_bytes?.checked_mul(8)?))
+                .ok_or_else(file_search_budget_failure)?;
             remaining_model_bytes = remaining_model_bytes.saturating_sub(serialized_bytes);
 
             let complete = !call.queries.is_empty()
@@ -249,14 +288,11 @@ impl FileSearchDispatchFilter {
         // function_call_output pairs) to `messages`. The loop owner already routed
         // this round's reasoning items into `messages`; a hosted file_search_call
         // is not valid OpenResponses input (issue #808), so no output item is
-        // replayed here. Bridges are next-round-only and never persisted (see
-        // `MAX_TOTAL_MODEL_CONTEXT_BYTES`).
+        // replayed here.
         for bridge in bridges {
-            let result_start = state.messages.len();
-            state.messages.extend(bridge);
-            state.mark_local_tool_results_from(result_start);
+            state.append_local_tool_results(bridge);
         }
-        Ok(())
+        Ok(retained_charge)
     }
 
     /// Execute the bounded fan-out for a completed plan.
@@ -269,6 +305,7 @@ impl FileSearchDispatchFilter {
         plan: &SearchPlan,
         request_headers: &HeaderMap,
         transport: &CalloutTransport<'_>,
+        retained_limit: usize,
     ) -> SearchBatch {
         if let Some(message) = plan.planning_error {
             return SearchBatch::with_failures(
@@ -299,7 +336,7 @@ impl FileSearchDispatchFilter {
             SearchBatch::new(plan.calls.len())
         } else {
             self.client
-                .search(&specs, plan.calls.len(), request_headers, transport)
+                .search_with_retained_limit(&specs, plan.calls.len(), request_headers, transport, retained_limit)
                 .await
         };
         batch.failures.extend(planning_failures);
@@ -371,6 +408,16 @@ impl FileSearchDispatchFilter {
         if assignments.is_empty() {
             return Ok(FilterAction::Continue);
         }
+        if let Some(state) = ctx.extensions.get_mut::<ResponsesState>()
+            && assignments.iter().any(|assignment| assignment.resolve(state).is_none())
+        {
+            state.dispatch_failure = Some(DispatchFailure {
+                status: 502,
+                code: "server_error",
+                message: "openai_file_search_dispatch: stale file-search assignment".to_owned(),
+            });
+            return Ok(FilterAction::Continue);
+        }
         let identity = match stage_callout_identity(ctx, self.user_credential_slot.as_deref()) {
             Ok(identity) => identity,
             Err(CalloutContextMissing::Credential { slot }) => {
@@ -381,23 +428,32 @@ impl FileSearchDispatchFilter {
             return Ok(FilterAction::Continue);
         };
         let plan = build_search_plan(state, &assignments);
+        let Some(retained_limit) = file_search_body_limit(state, plan.spec_coordinates.len()) else {
+            if let Some(state) = ctx.extensions.get_mut::<ResponsesState>() {
+                state.dispatch_failure = Some(file_search_budget_failure());
+            }
+            ctx.record_ai_metadata("responses.skip_persist", "true");
+            return Ok(FilterAction::Continue);
+        };
         let hdrs = callout_request_headers(ctx);
         // Capture the downstream client attributes forwarded into every filtered
         // sub-request, then bind the request-scoped transport to the prebuilt
         // outbound chain. `run` takes `&self`, so one transport drives the whole
         // bounded fan-out.
-        let downstream = SubrequestRuntime::new(
-            ctx.client_addr,
-            ctx.downstream_tls,
-            ctx.peer_identity.clone(),
-            ctx.request_start,
-        );
+        let downstream = SubrequestRuntime::from_context(ctx);
         let transport = CalloutTransport {
             outbound: &self.outbound,
             downstream,
             identity: &identity,
         };
-        let batch = self.execute_plan(&plan, &hdrs, &transport).await;
+        let batch = self.execute_plan(&plan, &hdrs, &transport, retained_limit).await;
+        if batch.retained_limit_exceeded {
+            if let Some(state) = ctx.extensions.get_mut::<ResponsesState>() {
+                state.dispatch_failure = Some(file_search_budget_failure());
+            }
+            ctx.record_ai_metadata("responses.skip_persist", "true");
+            return Ok(FilterAction::Continue);
+        }
         if let Some(failure) = self.dispatch_failure(&batch) {
             if let Some(state) = ctx.extensions.get_mut::<ResponsesState>() {
                 state.dispatch_failure = Some(failure);
@@ -408,11 +464,37 @@ impl FileSearchDispatchFilter {
         let Some(state) = ctx.extensions.get_mut::<ResponsesState>() else {
             return Ok(FilterAction::Continue);
         };
+        let Some((peak_charge, model_limit)) = file_search_format_reservation(state, &plan, &batch) else {
+            state.dispatch_failure = Some(file_search_budget_failure());
+            ctx.record_ai_metadata("responses.skip_persist", "true");
+            return Ok(FilterAction::Continue);
+        };
+        if let Some(budget) = state.simple_budget.as_mut()
+            && !budget.reserve_additional_input(peak_charge)
+        {
+            state.dispatch_failure = Some(file_search_budget_failure());
+            ctx.record_ai_metadata("responses.skip_persist", "true");
+            return Ok(FilterAction::Continue);
+        }
         // Terminalize any assignments the per-continuation server cap dropped
         // from the plan, then reconcile the executed calls in place.
         terminalize_unplanned_pending_calls(state, &assignments, &plan);
-        if let Err(failure) = Self::apply_batch(state, &plan, &batch) {
-            state.dispatch_failure = Some(failure);
+        let retained_charge = match Self::apply_batch(state, &plan, &batch, model_limit) {
+            Ok(charge) => charge,
+            Err(failure) => {
+                state.dispatch_failure = Some(failure);
+                ctx.record_ai_metadata("responses.skip_persist", "true");
+                return Ok(FilterAction::Continue);
+            },
+        };
+        drop(batch);
+        drop(plan);
+        drop(assignments);
+        if let Some(budget) = state.simple_budget.as_mut()
+            && !budget.settle_additional_input(peak_charge, retained_charge)
+        {
+            state.dispatch_failure = Some(file_search_budget_failure());
+            ctx.record_ai_metadata("responses.skip_persist", "true");
             return Ok(FilterAction::Continue);
         }
         if !continuation_state_fits(framework_bytes, state, self.max_state_bytes, 0) {
@@ -469,7 +551,7 @@ impl HttpFilter for FileSearchDispatchFilter {
     }
 
     fn request_body_access(&self) -> BodyAccess {
-        BodyAccess::ReadOnly
+        BodyAccess::ReadOnly(praxis_filter::BodyRequirement::Optional)
     }
 
     fn request_body_mode(&self) -> BodyMode {
@@ -482,7 +564,7 @@ impl HttpFilter for FileSearchDispatchFilter {
         // The dispatcher no longer parses or rewrites response bytes — the loop
         // owner (`openai_agentic_loop`) is the sole response parser and terminal
         // owner. Reading nothing keeps this filter a pure request-phase executor.
-        BodyAccess::ReadOnly
+        BodyAccess::ReadOnly(praxis_filter::BodyRequirement::Optional)
     }
 
     fn response_body_mode(&self) -> BodyMode {
@@ -695,20 +777,15 @@ fn continuation_state_fits(
         };
         used = used.saturating_add(size);
     }
-    for values in [
-        &state.accumulated_output,
-        &state.input,
-        &state.previous_tools,
-        &state.tool_calls,
-        &state.tools,
-        &state.web_search_calls,
-    ] {
+    for values in [&state.accumulated_output, &state.previous_tools, &state.tools] {
         let Some(size) = bounded_json_size(values, max_bytes.saturating_sub(used)).ok().flatten() else {
             return false;
         };
         used = used.saturating_add(size);
     }
-    for history in [&state.messages, &state.persisted_messages] {
+    // `input` shares item payloads with `messages`, so charging all three is a
+    // conservative over-estimate — safe for a fail-closed DoS bound (#313/#1618).
+    for history in [&state.input, &state.messages, &state.persisted_messages] {
         let Some(size) = bounded_json_size(history, max_bytes.saturating_sub(used))
             .ok()
             .flatten()
@@ -716,6 +793,31 @@ fn continuation_state_fits(
             return false;
         };
         used = used.saturating_add(size);
+    }
+    #[cfg(feature = "openai-mcp-tools")]
+    {
+        let Some(size) = bounded_json_size(&state.approved_tool_calls, max_bytes.saturating_sub(used))
+            .ok()
+            .flatten()
+        else {
+            return false;
+        };
+        used = used.saturating_add(size);
+    }
+    used = used.saturating_add(
+        state
+            .tool_calls
+            .iter()
+            .chain(&state.web_search_calls)
+            .fold(0_usize, |bytes, assignment| {
+                bytes.saturating_add(assignment.item_id.len())
+            }),
+    );
+    #[cfg(any(test, feature = "openai-agentic-loop", feature = "openai-mcp-tools"))]
+    {
+        used = used.saturating_add(state.tool_search_calls.iter().fold(0_usize, |bytes, assignment| {
+            bytes.saturating_add(assignment.item_id.len())
+        }));
     }
     for value in [
         state.context_management.as_ref(),
@@ -795,7 +897,62 @@ fn continuation_state_dispatch_failure() -> DispatchFailure {
     DispatchFailure {
         status: 413,
         code: "invalid_request_error",
-        message: "openai_file_search_dispatch: continuation state exceeds max_state_bytes".to_owned(),
+        message: "File search continuation state exceeds a size limit set by the platform administrator.".to_owned(),
+    }
+}
+
+/// Bound the whole fan-out before the first provider call. Each concurrently
+/// decoded response has 64 KiB of parser and typed-result headroom beyond its
+/// wire body; the wire factor leaves room for the public and model projections.
+fn file_search_body_limit(state: &ResponsesState, spec_count: usize) -> Option<usize> {
+    let Some(budget) = state.simple_budget else {
+        return Some(usize::MAX);
+    };
+    if spec_count == 0 {
+        return Some(usize::MAX);
+    }
+    let decoder_headroom = spec_count.checked_mul(RETAINED_SEARCH_DECODER_HEADROOM)?;
+    let available = budget
+        .remaining_bytes()?
+        .checked_sub(decoder_headroom)?
+        .checked_sub(4_096)?;
+    let body_limit = available / RETAINED_SEARCH_WIRE_FACTOR;
+    (body_limit > 0).then_some(body_limit)
+}
+
+/// Admit typed rows, public result materialization, citation metadata, and
+/// overlapping model-context String/JSON/bridge owners before formatting.
+fn file_search_format_reservation(
+    state: &ResponsesState,
+    plan: &SearchPlan,
+    batch: &SearchBatch,
+) -> Option<(usize, usize)> {
+    let Some(budget) = state.simple_budget else {
+        return Some((0, MAX_TOTAL_MODEL_CONTEXT_BYTES));
+    };
+    let typed = batch.retained_bytes()?;
+    let queries = plan.calls.iter().try_fold(0_usize, |total, call| {
+        call.queries
+            .iter()
+            .try_fold(total, |total, query| total.checked_add(query.len()))
+    })?;
+    let non_model = typed
+        .checked_mul(16)?
+        .checked_add(queries.checked_mul(16)?)?
+        .checked_add(plan.calls.len().checked_mul(16_384)?)?;
+    let remaining = budget.remaining_bytes()?.checked_sub(non_model)?;
+    let model_limit = MAX_TOTAL_MODEL_CONTEXT_BYTES.min(remaining / 8);
+    let peak = non_model.checked_add(model_limit.checked_mul(8)?)?;
+    Some((peak, model_limit))
+}
+
+/// A request-wide budget failure after model inference is a terminal 502,
+/// regardless of the file-search filter's provider failure policy.
+fn file_search_budget_failure() -> DispatchFailure {
+    DispatchFailure {
+        status: 502,
+        code: "server_error",
+        message: "File search exceeds a processing limit set by the platform administrator.".to_owned(),
     }
 }
 
@@ -1016,7 +1173,7 @@ fn pending_calls_from_assignments(
     let mut calls = Vec::new();
     for assignment in assignments.iter().take(MAX_PENDING_CALLS) {
         let output_index = assignment.output_index;
-        let Some(item) = state.accumulated_output.get(output_index) else {
+        let Some(item) = assignment.resolve(state) else {
             continue;
         };
         let Some(query_values) = item.get("queries").and_then(Value::as_array) else {
@@ -1221,6 +1378,7 @@ pub(crate) fn has_file_search_tool(state: &ResponsesState) -> bool {
 /// 1. `{"query": "..."}` — single query string (most common from vLLM)
 /// 2. `{"queries": ["...", "..."]}` — explicit query array
 /// 3. Raw string fallback — entire arguments string used as one query
+#[cfg(any(test, feature = "openai-agentic-loop"))]
 fn extract_file_search_queries(arguments: &str) -> Vec<String> {
     if let Ok(parsed) = serde_json::from_str::<Value>(arguments) {
         if let Some(query) = parsed.get("query").and_then(Value::as_str)
@@ -1251,6 +1409,7 @@ fn extract_file_search_queries(arguments: &str) -> Vec<String> {
 /// `file_search_call` items so the pending-call scan recognizes them.
 ///
 /// Returns the round-local output indices it rewrote.
+#[cfg(any(test, feature = "openai-agentic-loop"))]
 pub(crate) fn translate_function_calls_to_file_search(response: &mut Value) -> Vec<usize> {
     let Some(output) = response.get_mut("output").and_then(Value::as_array_mut) else {
         return Vec::new();
@@ -1272,6 +1431,7 @@ pub(crate) fn translate_function_calls_to_file_search(response: &mut Value) -> V
 /// Rewrite one `function_call(name="file_search")` object into a canonical
 /// `file_search_call` in place, preserving a stable public id derived from the
 /// model's `call_id` when the item arrived without one (issue #955).
+#[cfg(any(test, feature = "openai-agentic-loop"))]
 fn rewrite_function_call_as_file_search(object: &mut serde_json::Map<String, Value>) {
     let queries = object
         .get("arguments")
@@ -1320,6 +1480,9 @@ fn terminalize_unplanned_pending_calls(
     for assignment in assignments {
         let output_index = assignment.output_index;
         if plan.calls.iter().any(|call| call.output_index == output_index) {
+            continue;
+        }
+        if assignment.resolve(state).is_none() {
             continue;
         }
         if let Some(object) = state
@@ -1435,6 +1598,7 @@ fn ensure_public_file_search_call_id(
 /// `response["id"]` and stamp any missing/empty id in place (issue #955). The
 /// loop owner runs this after normalization and before accumulation so both the
 /// buffered and streaming paths share one implementation.
+#[cfg(feature = "openai-agentic-loop")]
 pub(crate) fn ensure_public_output_item_ids_in_response(response: &mut Value) {
     let response_identity_hash = response
         .get("id")
@@ -1446,6 +1610,7 @@ pub(crate) fn ensure_public_output_item_ids_in_response(response: &mut Value) {
 }
 
 /// Normalize missing or malformed provider IDs for every public output item.
+#[cfg(feature = "openai-agentic-loop")]
 fn ensure_public_output_item_ids(items: &mut [Value], response_identity_hash: u64) {
     for (output_index, item) in items.iter_mut().enumerate() {
         let Some(object) = item.as_object_mut() else {

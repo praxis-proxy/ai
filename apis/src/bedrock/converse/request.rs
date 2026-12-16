@@ -24,11 +24,22 @@
 //! | `stop`                 | `inferenceConfig.stopSequences`     |
 //! | `stream`               | removed; determines endpoint        |
 //! | `stream_options`       | controls streaming usage output     |
+//!
+//! Fields outside the mapping are rejected with an error naming them rather
+//! than dropped. Per message, that allowlist is `role` and `content`, plus
+//! `tool_calls` on an assistant turn and `tool_call_id` on a tool turn; each
+//! `tool_calls[].type` must be `function`. An administrator can instead opt
+//! in to discarding unrepresentable per-message metadata (`name`, `refusal`,
+//! `annotations`, `audio`, and the deprecated `function_call`) with
+//! `allow_lossy_features: [message_metadata]`.
 
 use std::sync::LazyLock;
 
 use regex::Regex;
 use serde_json::{Map, Value};
+
+use super::config::BedrockConverseLossyFeature;
+use crate::lossy_translation::require_opt_in;
 
 /// Maximum Bedrock model ID length.
 const MAX_MODEL_ID_LEN: usize = 2048;
@@ -82,40 +93,47 @@ pub(crate) struct TransformResult {
 /// JSON, and return the translated bytes alongside the model and streaming
 /// options.
 ///
+/// `allow_lossy_features` names operator-approved losses; anything else that
+/// Bedrock Converse cannot represent is rejected.
+///
 /// Returns `Err(message)` when the request is malformed or cannot be
 /// represented by Bedrock Converse.
-pub(crate) fn transform_request(body: &[u8]) -> Result<TransformResult, String> {
-    let value: Value = serde_json::from_slice(body).map_err(|e| format!("invalid JSON: {e}"))?;
+pub(crate) fn transform_request(
+    body: &[u8],
+    allow_lossy_features: &[BedrockConverseLossyFeature],
+) -> Result<TransformResult, String> {
+    let mut obj: Map<String, Value> = match serde_json::from_slice(body).map_err(|e| format!("invalid JSON: {e}"))? {
+        Value::Object(map) => map,
+        _ => return Err("request body is not a JSON object".to_owned()),
+    };
 
-    let obj = value.as_object().ok_or("request body is not a JSON object")?;
     obj.get("messages")
         .and_then(Value::as_array)
         .ok_or("missing required array field `messages`")?;
-    let stream = optional_bool(obj, "stream")?.unwrap_or(false);
-    let include_usage = validate_request_semantics(obj, stream)?;
+    let stream = optional_bool(&obj, "stream")?.unwrap_or(false);
+    let include_usage = validate_request_semantics(&obj, stream)?;
 
-    let model = extract_model_id(obj)?;
+    let model = extract_model_id(&obj)?;
 
     let mut converse: Map<String, Value> = Map::new();
 
-    // Collect system/developer prompts into the top-level `system` array.
-    let system_parts = collect_system_parts(obj)?;
+    // Split the message array in one consuming pass: system/developer
+    // content is hoisted to the top-level `system` array and the remaining
+    // roles become Converse `messages`, moving values instead of copying.
+    let (system_parts, translated) = translate_messages(&mut obj, allow_lossy_features)?;
     if !system_parts.is_empty() {
         converse.insert("system".to_owned(), Value::Array(system_parts));
     }
-
-    // Translate the message array.
-    let messages = translate_messages(obj)?;
-    converse.insert("messages".to_owned(), Value::Array(messages));
+    converse.insert("messages".to_owned(), Value::Array(translated));
 
     // Inference parameters.
-    let inference_config = build_inference_config(obj)?;
+    let inference_config = build_inference_config(&mut obj)?;
     if !inference_config.is_empty() {
         converse.insert("inferenceConfig".to_owned(), Value::Object(inference_config));
     }
 
     // Tool configuration.
-    if let Some(tool_config) = build_tool_config(obj)? {
+    if let Some(tool_config) = build_tool_config(&mut obj)? {
         converse.insert("toolConfig".to_owned(), tool_config);
     }
 
@@ -141,7 +159,9 @@ fn validate_request_semantics(obj: &Map<String, Value>, stream: bool) -> Result<
         if is_supported_request_field(field) || value.is_null() || is_noop_request_field(field, value) {
             continue;
         }
-        return Err(format!("`{field}` is not supported by the Bedrock Converse translator"));
+        return Err(format!(
+            "`{field}` is not supported by the Bedrock Converse translator. Omit it from the request."
+        ));
     }
     drop(translate_tool_choice(obj)?);
     Ok(include_usage)
@@ -188,7 +208,7 @@ fn validate_stream_options(obj: &Map<String, Value>, stream: bool) -> Result<boo
             },
             other => {
                 return Err(format!(
-                    "`stream_options.{other}` is not supported by the Bedrock Converse translator"
+                    "`stream_options.{other}` is not supported by the Bedrock Converse translator. Remove it and keep only `include_usage` in `stream_options`."
                 ));
             },
         }
@@ -255,94 +275,134 @@ fn validate_model_id_for_path(model: &str) -> Result<(), String> {
 }
 
 // -----------------------------------------------------------------------------
-// System message extraction
-// -----------------------------------------------------------------------------
-
-/// Collect all `system` and `developer` role messages from the Chat
-/// Completions message array into Bedrock `system` content blocks.
-///
-/// Bedrock places system context in a top-level `system` array rather
-/// than inline in the `messages` array.
-fn collect_system_parts(obj: &Map<String, Value>) -> Result<Vec<Value>, String> {
-    let Some(messages) = obj.get("messages").and_then(Value::as_array) else {
-        return Ok(Vec::new());
-    };
-
-    let mut parts = Vec::new();
-    for msg in messages {
-        let Some(role) = msg.get("role").and_then(Value::as_str) else {
-            continue;
-        };
-        if role == "system" || role == "developer" {
-            let content = msg
-                .get("content")
-                .ok_or_else(|| format!("{role} message is missing `content`"))?;
-            append_system_content(&mut parts, content, role)?;
-        }
-    }
-    Ok(parts)
-}
-
-/// Append one system/developer message without dropping multipart text.
-fn append_system_content(parts: &mut Vec<Value>, content: &Value, role: &str) -> Result<(), String> {
-    match content {
-        Value::String(text) => parts.push(serde_json::json!({"text": text})),
-        Value::Array(content_parts) => {
-            for part in content_parts {
-                let part_type = part.get("type").and_then(Value::as_str).unwrap_or("");
-                if part_type != "text" {
-                    return Err(format!("unsupported {role} content part type `{part_type}`"));
-                }
-                let text = part
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| format!("{role} text content part is missing `text`"))?;
-                parts.push(serde_json::json!({"text": text}));
-            }
-        },
-        _ => return Err(format!("{role} message `content` must be a string or array")),
-    }
-    Ok(())
-}
-
-// -----------------------------------------------------------------------------
 // Message translation
 // -----------------------------------------------------------------------------
 
 /// Translate the Chat Completions `messages` array into Bedrock Converse
-/// `messages`, skipping `system` and `developer` roles (handled separately).
-fn translate_messages(obj: &Map<String, Value>) -> Result<Vec<Value>, String> {
-    let messages = obj
-        .get("messages")
-        .and_then(Value::as_array)
-        .ok_or("missing required array field `messages`")?;
+/// `messages`, hoisting `system` and `developer` roles into a top-level
+/// `system` parts array.
+///
+/// The messages are consumed in place: text payloads are moved into the
+/// translated blocks rather than copied. System/developer content is
+/// extracted first so malformed system content is reported before any
+/// other message translation error, matching the original two-pass order.
+#[expect(
+    clippy::too_many_lines,
+    reason = "two passes over one array (system hoisting, then role translation); splitting would duplicate the walking logic"
+)]
+fn translate_messages(
+    obj: &mut Map<String, Value>,
+    allow_lossy_features: &[BedrockConverseLossyFeature],
+) -> Result<(Vec<Value>, Vec<Value>), String> {
+    let Value::Array(mut messages) = obj
+        .remove("messages")
+        .ok_or("missing required array field `messages`")?
+    else {
+        return Err("missing required array field `messages`".to_owned());
+    };
+    let mut system_parts = Vec::new();
 
+    // Pass 1: hoist system/developer content, taking each payload by value.
+    for msg in &mut messages {
+        let is_system = msg.get("role").and_then(Value::as_str) == Some("system");
+        let is_developer = msg.get("role").and_then(Value::as_str) == Some("developer");
+        if !is_system && !is_developer {
+            continue;
+        }
+        let role = if is_developer { "developer" } else { "system" };
+        validate_message_fields(msg, role, allow_lossy_features)?;
+        let Some(content) = msg.get_mut("content") else {
+            return Err(format!("{role} message is missing `content`"));
+        };
+        append_system_content(&mut system_parts, std::mem::take(content), role)?;
+    }
+
+    // Pass 2: translate the remaining roles.
     let mut out = Vec::new();
-    for msg in messages {
+    for msg in &mut messages {
         let role = msg.get("role").and_then(Value::as_str).unwrap_or_default();
+        if !matches!(role, "system" | "developer") {
+            validate_message_fields(msg, role, allow_lossy_features)?;
+        }
 
         match role {
             "system" | "developer" => {
                 // Already extracted into the top-level `system` field.
             },
             "user" => {
-                let content = translate_user_content(msg)?;
-                push_or_merge_message(&mut out, "user", content);
+                let content = msg.get_mut("content").map(std::mem::take);
+                let blocks = translate_user_content(content)?;
+                push_or_merge_message(&mut out, "user", blocks);
             },
             "assistant" => {
-                let content = translate_assistant_content(msg)?;
-                push_or_merge_message(&mut out, "assistant", content);
+                let blocks = translate_assistant_content(msg)?;
+                push_or_merge_message(&mut out, "assistant", blocks);
             },
             "tool" => {
                 // Bedrock requires tool results inside a user-role message.
                 let block = translate_tool_result(msg)?;
                 push_or_merge_message(&mut out, "user", vec![block]);
             },
-            other => return Err(format!("unsupported message role `{other}`")),
+            other => {
+                return Err(format!(
+                    "unsupported message role `{other}`. Use `system`, `developer`, `user`, `assistant`, or `tool`."
+                ));
+            },
         }
     }
 
-    Ok(out)
+    Ok((system_parts, out))
+}
+
+/// Per-role allowlist of the message fields the translator reads.
+///
+/// `None` means the role is unknown; the role dispatch reports it.
+fn message_field_allowlist(role: &str) -> Option<&'static [&'static str]> {
+    match role {
+        "system" | "developer" | "user" => Some(&["role", "content"]),
+        "assistant" => Some(&["role", "content", "tool_calls"]),
+        "tool" => Some(&["role", "content", "tool_call_id"]),
+        _ => None,
+    }
+}
+
+/// Reject per-message fields that the role translation would drop, mirroring
+/// the top-level allowlist.
+///
+/// A `null` value and the empty `annotations` array carry no content, so they
+/// are accepted like the top-level no-op defaults. An administrator approves
+/// discarding the remaining unrepresentable metadata with
+/// `allow_lossy_features: [message_metadata]`.
+fn validate_message_fields(
+    msg: &Value,
+    role: &str,
+    allow_lossy_features: &[BedrockConverseLossyFeature],
+) -> Result<(), String> {
+    let Some((fields, allowlist)) = msg.as_object().zip(message_field_allowlist(role)) else {
+        return Ok(());
+    };
+    if let Some((field, _)) = fields.iter().find(|(field, value)| {
+        !allowlist.contains(&field.as_str()) && !value.is_null() && !is_noop_message_field(field, value)
+    }) {
+        require_opt_in(
+            allow_lossy_features,
+            &BedrockConverseLossyFeature::MessageMetadata,
+            &format!(
+                "`messages[].{field}` on a `{role}` message is not supported by the Bedrock Converse translator. \
+                 Omit it from the request or ask your administrator to enable lossy translation for message metadata."
+            ),
+        )?;
+    }
+    Ok(())
+}
+
+/// Return whether an unsupported per-message field carries its documented
+/// no-op default.
+fn is_noop_message_field(field: &str, value: &Value) -> bool {
+    match field {
+        "annotations" => value.as_array().is_some_and(Vec::is_empty),
+        _ => false,
+    }
 }
 
 /// Preserve Bedrock's strict role alternation by combining adjacent messages
@@ -365,30 +425,79 @@ fn push_or_merge_message(out: &mut Vec<Value>, role: &str, mut blocks: Vec<Value
 // Per-role content translators
 // -----------------------------------------------------------------------------
 
-/// Translate a `user` message's content into Bedrock content blocks.
+/// Build a `{"text": …}` content block, moving the payload string into the
+/// block instead of copying it.
+fn text_block(text: String) -> Value {
+    let mut block = Map::with_capacity(1);
+    block.insert("text".to_owned(), Value::String(text));
+    Value::Object(block)
+}
+
+/// Append one system/developer message without dropping multipart text,
+/// taking the content by value so text payloads move into `parts`.
+fn append_system_content(parts: &mut Vec<Value>, content: Value, role: &str) -> Result<(), String> {
+    match content {
+        Value::String(text) => parts.push(text_block(text)),
+        Value::Array(content_parts) => {
+            for part in content_parts {
+                let Value::Object(mut part) = part else {
+                    return Err(format!("unsupported {role} content part type. Set `type` to `text`."));
+                };
+                let part_type = match part.remove("type") {
+                    Some(Value::String(part_type)) => part_type,
+                    _ => String::new(),
+                };
+                if part_type != "text" {
+                    return Err(format!(
+                        "unsupported {role} content part type `{part_type}`. Use a `text` part."
+                    ));
+                }
+                let Some(Value::String(text)) = part.remove("text") else {
+                    return Err(format!("{role} text content part is missing `text`"));
+                };
+                parts.push(text_block(text));
+            }
+        },
+        _ => return Err(format!("{role} message `content` must be a string or array")),
+    }
+    Ok(())
+}
+
+/// Translate a `user` message's content into Bedrock content blocks,
+/// moving text payloads instead of copying them.
 ///
 /// Handles both string content and the multipart content-part array.
-fn translate_user_content(msg: &Value) -> Result<Vec<Value>, String> {
-    let content = msg.get("content");
+#[expect(
+    clippy::too_many_lines,
+    reason = "validates both supported user content shapes while building the output blocks"
+)]
+fn translate_user_content(content: Option<Value>) -> Result<Vec<Value>, String> {
     match content {
-        Some(Value::String(s)) => Ok(vec![serde_json::json!({"text": s})]),
+        Some(Value::String(s)) => Ok(vec![text_block(s)]),
         Some(Value::Array(parts)) => {
             let mut blocks = Vec::new();
             for part in parts {
-                let part_type = part.get("type").and_then(Value::as_str).unwrap_or("");
-                match part_type {
+                let Value::Object(mut part) = part else {
+                    return Err("unsupported user content part type. Set `type` to `text`.".to_owned());
+                };
+                let part_type = match part.remove("type") {
+                    Some(Value::String(part_type)) => part_type,
+                    _ => String::new(),
+                };
+                match part_type.as_str() {
                     "text" => {
-                        let text = part
-                            .get("text")
-                            .and_then(Value::as_str)
-                            .ok_or("user text content part is missing `text`")?;
-                        blocks.push(serde_json::json!({"text": text}));
+                        let Some(Value::String(text)) = part.remove("text") else {
+                            return Err("user text content part is missing `text`".to_owned());
+                        };
+                        blocks.push(text_block(text));
                     },
                     "image_url" => {
-                        return Err("`image_url` content parts are not supported by this translator".to_owned());
+                        return Err("`image_url` content parts are not supported by this translator. Remove the image or replace it with a text description. If you need image input, ask your platform administrator for an endpoint that supports it.".to_owned());
                     },
                     other => {
-                        return Err(format!("unsupported user content part type `{other}`"));
+                        return Err(format!(
+                            "unsupported user content part type `{other}`. Use a `text` part."
+                        ));
                     },
                 }
             }
@@ -402,7 +511,8 @@ fn translate_user_content(msg: &Value) -> Result<Vec<Value>, String> {
     }
 }
 
-/// Translate an `assistant` message's content into Bedrock content blocks.
+/// Translate an `assistant` message's content into Bedrock content blocks,
+/// moving text and tool-call payloads instead of copying them.
 ///
 /// An assistant message may contain:
 /// - Plain text in `content`
@@ -412,28 +522,35 @@ fn translate_user_content(msg: &Value) -> Result<Vec<Value>, String> {
     clippy::too_many_lines,
     reason = "maps both text and tool-call content blocks; splitting would obscure the logic"
 )]
-fn translate_assistant_content(msg: &Value) -> Result<Vec<Value>, String> {
+fn translate_assistant_content(msg: &mut Value) -> Result<Vec<Value>, String> {
     let mut blocks: Vec<Value> = Vec::new();
 
     // Text content (may be null when the message is tool-calls only).
-    match msg.get("content") {
+    match msg.get_mut("content").map(std::mem::take) {
         Some(Value::String(s)) => {
             if !s.is_empty() {
-                blocks.push(serde_json::json!({"text": s}));
+                blocks.push(text_block(s));
             }
         },
         Some(Value::Array(parts)) => {
             for part in parts {
-                let part_type = part.get("type").and_then(Value::as_str).unwrap_or("");
+                let Value::Object(mut part) = part else {
+                    return Err("unsupported assistant content part type. Set `type` to `text`.".to_owned());
+                };
+                let part_type = match part.remove("type") {
+                    Some(Value::String(part_type)) => part_type,
+                    _ => String::new(),
+                };
                 if part_type != "text" {
-                    return Err(format!("unsupported assistant content part type `{part_type}`"));
+                    return Err(format!(
+                        "unsupported assistant content part type `{part_type}`. Use a `text` part."
+                    ));
                 }
-                let text = part
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .ok_or("assistant text content part is missing `text`")?;
+                let Some(Value::String(text)) = part.remove("text") else {
+                    return Err("assistant text content part is missing `text`".to_owned());
+                };
                 if !text.is_empty() {
-                    blocks.push(serde_json::json!({"text": text}));
+                    blocks.push(text_block(text));
                 }
             }
         },
@@ -442,90 +559,107 @@ fn translate_assistant_content(msg: &Value) -> Result<Vec<Value>, String> {
     }
 
     // Tool calls → `toolUse` blocks.
-    if let Some(tool_calls) = msg.get("tool_calls").filter(|calls| !calls.is_null()) {
-        let tool_calls = tool_calls
-            .as_array()
-            .ok_or("assistant message `tool_calls` must be an array")?;
+    if let Some(tool_calls) = msg.get_mut("tool_calls").map(std::mem::take)
+        && !tool_calls.is_null()
+    {
+        let Value::Array(tool_calls) = tool_calls else {
+            return Err("assistant message `tool_calls` must be an array".to_owned());
+        };
         for tc in tool_calls {
-            let id = tc
-                .get("id")
-                .and_then(Value::as_str)
-                .ok_or("tool call is missing `id`")?;
-            let function = tc.get("function");
-            let name = function
-                .and_then(|f| f.get("name"))
-                .and_then(Value::as_str)
-                .ok_or("tool call is missing `function.name`")?;
+            let Value::Object(mut tc) = tc else {
+                return Err("tool call is missing `id`".to_owned());
+            };
+            if tc.remove("type").as_ref().and_then(Value::as_str) != Some("function") {
+                return Err(
+                    "`messages[].tool_calls[].type` must be `function`. Set it to `function` and remove any other tool-call types from the request."
+                        .to_owned(),
+                );
+            }
+            let Some(Value::String(id)) = tc.remove("id") else {
+                return Err("tool call is missing `id`".to_owned());
+            };
+            let Some(Value::Object(mut function)) = tc.remove("function") else {
+                return Err("tool call is missing `function.name`".to_owned());
+            };
+            let Some(Value::String(name)) = function.remove("name") else {
+                return Err("tool call is missing `function.name`".to_owned());
+            };
             // Parse the JSON-encoded arguments string into a Value so Bedrock
             // receives a nested object, not a JSON string.
-            let arguments = function
-                .and_then(|f| f.get("arguments"))
-                .and_then(Value::as_str)
-                .ok_or("tool call is missing `function.arguments`")?;
-            let input: Value = serde_json::from_str(arguments)
+            let Some(Value::String(arguments)) = function.remove("arguments") else {
+                return Err("tool call is missing `function.arguments`".to_owned());
+            };
+            let input: Value = serde_json::from_str(&arguments)
                 .map_err(|e| format!("tool call `function.arguments` is not valid JSON: {e}"))?;
 
-            blocks.push(serde_json::json!({
-                "toolUse": {
-                    "toolUseId": id,
-                    "name": name,
-                    "input": input
-                }
-            }));
+            let mut tool_use = Map::with_capacity(3);
+            tool_use.insert("toolUseId".to_owned(), Value::String(id));
+            tool_use.insert("name".to_owned(), Value::String(name));
+            tool_use.insert("input".to_owned(), input);
+            let mut block = Map::with_capacity(1);
+            block.insert("toolUse".to_owned(), Value::Object(tool_use));
+            blocks.push(Value::Object(block));
         }
     }
 
     // Bedrock requires at least one content block.
     if blocks.is_empty() {
-        blocks.push(serde_json::json!({"text": ""}));
+        blocks.push(text_block(String::new()));
     }
 
     Ok(blocks)
 }
 
-/// Translate a `tool` role message into a Bedrock `toolResult` content block.
+/// Translate a `tool` role message into a Bedrock `toolResult` content block,
+/// moving the result text instead of copying it.
 ///
-/// Returns a single `{"toolResult": {...}}` block; the caller places it into
+/// Returns a single `{"toolResult": {…}}` block; the caller places it into
 /// a `user`-role message, merging with adjacent blocks when appropriate.
 #[expect(
     clippy::too_many_lines,
     reason = "validates both supported OpenAI tool-result content shapes before building one Bedrock block"
 )]
-fn translate_tool_result(msg: &Value) -> Result<Value, String> {
-    let tool_use_id = msg
-        .get("tool_call_id")
-        .and_then(Value::as_str)
-        .ok_or("tool message is missing `tool_call_id`")?;
+fn translate_tool_result(msg: &mut Value) -> Result<Value, String> {
+    let Some(Value::String(tool_use_id)) = msg.get_mut("tool_call_id").map(std::mem::take) else {
+        return Err("tool message is missing `tool_call_id`".to_owned());
+    };
 
     // OpenAI tool results support a string or multipart text content.
-    let content_block = match msg.get("content") {
-        Some(Value::String(s)) => vec![serde_json::json!({"text": s})],
+    let content_block = match msg.get_mut("content").map(std::mem::take) {
+        Some(Value::String(s)) => vec![text_block(s)],
         Some(Value::Array(parts)) => parts
-            .iter()
+            .into_iter()
             .map(|part| {
-                let part_type = part.get("type").and_then(Value::as_str).unwrap_or("");
+                let Value::Object(mut part) = part else {
+                    return Err("unsupported tool content part type. Set `type` to `text`.".to_owned());
+                };
+                let part_type = match part.remove("type") {
+                    Some(Value::String(part_type)) => part_type,
+                    _ => String::new(),
+                };
                 if part_type != "text" {
-                    return Err(format!("unsupported tool content part type `{part_type}`"));
+                    return Err(format!(
+                        "unsupported tool content part type `{part_type}`. Use a `text` part."
+                    ));
                 }
-                let text = part
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .ok_or("tool text content part is missing `text`")?;
-                Ok(serde_json::json!({"text": text}))
+                let Some(Value::String(text)) = part.remove("text") else {
+                    return Err("tool text content part is missing `text`".to_owned());
+                };
+                Ok(text_block(text))
             })
             .collect::<Result<Vec<_>, String>>()?,
         Some(value) if !value.is_null() => {
             return Err("tool message `content` must be a string or array".to_owned());
         },
-        _ => vec![serde_json::json!({"text": ""})],
+        _ => vec![text_block(String::new())],
     };
 
-    Ok(serde_json::json!({
-        "toolResult": {
-            "toolUseId": tool_use_id,
-            "content": content_block
-        }
-    }))
+    let mut result = Map::with_capacity(2);
+    result.insert("toolUseId".to_owned(), Value::String(tool_use_id));
+    result.insert("content".to_owned(), Value::Array(content_block));
+    let mut block = Map::with_capacity(1);
+    block.insert("toolResult".to_owned(), Value::Object(result));
+    Ok(Value::Object(block))
 }
 
 // -----------------------------------------------------------------------------
@@ -540,7 +674,7 @@ fn translate_tool_result(msg: &Value) -> Result<Value, String> {
     clippy::too_many_lines,
     reason = "maps the complete Bedrock inferenceConfig field set in one linear validation pass"
 )]
-fn build_inference_config(obj: &Map<String, Value>) -> Result<Map<String, Value>, String> {
+fn build_inference_config(obj: &mut Map<String, Value>) -> Result<Map<String, Value>, String> {
     let mut cfg = Map::new();
 
     // max_tokens / max_completion_tokens → maxTokens
@@ -569,14 +703,14 @@ fn build_inference_config(obj: &Map<String, Value>) -> Result<Map<String, Value>
         cfg.insert("topP".to_owned(), Value::Number(n));
     }
 
-    // stop → stopSequences (string or array)
-    let stop_seqs = match obj.get("stop") {
-        Some(Value::String(s)) => vec![Value::String(s.clone())],
+    // stop → stopSequences (string or array); the array moves element-wise.
+    let stop_seqs = match obj.remove("stop") {
+        Some(Value::String(s)) => vec![Value::String(s)],
         Some(Value::Array(values)) => {
             if values.iter().any(|value| !value.is_string()) {
                 return Err("`stop` array values must be strings".to_owned());
             }
-            values.clone()
+            values
         },
         None | Some(Value::Null) => Vec::new(),
         Some(_) => return Err("`stop` must be a string or array of strings".to_owned()),
@@ -596,20 +730,24 @@ fn build_inference_config(obj: &Map<String, Value>) -> Result<Map<String, Value>
 /// `tool_choice` fields.
 ///
 /// Returns `None` if no tools are defined.
-fn build_tool_config(obj: &Map<String, Value>) -> Result<Option<Value>, String> {
+fn build_tool_config(obj: &mut Map<String, Value>) -> Result<Option<Value>, String> {
     if obj.get("tool_choice").and_then(Value::as_str) == Some("none") {
         return Ok(None);
     }
 
-    let Some(tools) = obj.get("tools") else {
-        return Ok(None);
+    let tools_arr = match obj.remove("tools") {
+        Some(Value::Array(tools)) => tools,
+        Some(_) => return Err("`tools` must be an array".to_owned()),
+        None => return Ok(None),
     };
-    let tools_arr = tools.as_array().ok_or("`tools` must be an array")?;
     if tools_arr.is_empty() {
         return Ok(None);
     }
 
-    let bedrock_tools: Vec<Value> = tools_arr.iter().map(translate_tool_spec).collect::<Result<_, _>>()?;
+    let bedrock_tools: Vec<Value> = tools_arr
+        .into_iter()
+        .map(translate_tool_spec)
+        .collect::<Result<_, _>>()?;
 
     let mut tool_config = serde_json::json!({"tools": bedrock_tools});
 
@@ -622,54 +760,68 @@ fn build_tool_config(obj: &Map<String, Value>) -> Result<Option<Value>, String> 
     Ok(Some(tool_config))
 }
 
-/// Convert a single Chat Completions tool definition to Bedrock `toolSpec`.
-fn translate_tool_spec(tool: &Value) -> Result<Value, String> {
+/// Convert a single Chat Completions tool definition to Bedrock `toolSpec`,
+/// moving the input schema and function metadata instead of copying them.
+#[expect(
+    clippy::too_many_lines,
+    reason = "validates the function tool shape field by field while moving each field into the toolSpec"
+)]
+fn translate_tool_spec(tool: Value) -> Result<Value, String> {
     // We only handle `function` type tools.
-    if tool.get("type").and_then(Value::as_str) != Some("function") {
+    let Value::Object(mut tool) = tool else {
+        return Err("only function tools are supported".to_owned());
+    };
+    let tool_type = match tool.remove("type") {
+        Some(Value::String(tool_type)) => tool_type,
+        _ => String::new(),
+    };
+    if tool_type != "function" {
         return Err("only function tools are supported".to_owned());
     }
-    let func = tool
-        .get("function")
-        .and_then(Value::as_object)
-        .ok_or("function tool is missing object `function`")?;
-    let name = func
-        .get("name")
-        .and_then(Value::as_str)
-        .ok_or("function tool is missing `function.name`")?;
-    let description = optional_string_field(func, "description")?.filter(|description| !description.is_empty());
-    let strict = optional_bool_field(func, "strict")?;
+    let Some(Value::Object(mut func)) = tool.remove("function") else {
+        return Err("function tool is missing object `function`".to_owned());
+    };
+    let Some(Value::String(name)) = func.remove("name") else {
+        return Err("function tool is missing `function.name`".to_owned());
+    };
+    let description =
+        take_optional_string_field(&mut func, "description")?.filter(|description| !description.is_empty());
+    let strict = take_optional_bool_field(&mut func, "strict")?;
     let schema = func
-        .get("parameters")
-        .cloned()
+        .remove("parameters")
         .unwrap_or_else(|| serde_json::json!({"type": "object"}));
 
-    let mut tool_spec = Map::new();
-    tool_spec.insert("name".to_owned(), Value::String(name.to_owned()));
-    tool_spec.insert("inputSchema".to_owned(), serde_json::json!({"json": schema}));
+    let mut tool_spec = Map::with_capacity(4);
+    tool_spec.insert("name".to_owned(), Value::String(name));
+    let mut input_schema = Map::with_capacity(1);
+    input_schema.insert("json".to_owned(), schema);
+    tool_spec.insert("inputSchema".to_owned(), Value::Object(input_schema));
     if let Some(description) = description {
-        tool_spec.insert("description".to_owned(), Value::String(description.to_owned()));
+        tool_spec.insert("description".to_owned(), Value::String(description));
     }
     if let Some(strict) = strict {
         tool_spec.insert("strict".to_owned(), Value::Bool(strict));
     }
 
-    Ok(serde_json::json!({"toolSpec": tool_spec}))
+    let mut outer = Map::with_capacity(1);
+    outer.insert("toolSpec".to_owned(), Value::Object(tool_spec));
+    Ok(Value::Object(outer))
 }
 
-/// Read an optional string function field while rejecting a wrong JSON type.
-fn optional_string_field<'a>(obj: &'a Map<String, Value>, field: &str) -> Result<Option<&'a str>, String> {
-    match obj.get(field) {
+/// Remove an optional string function field while rejecting a wrong JSON type.
+fn take_optional_string_field(obj: &mut Map<String, Value>, field: &str) -> Result<Option<String>, String> {
+    match obj.remove(field) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(value)) => Ok(Some(value)),
         Some(_) => Err(format!("`function.{field}` must be a string or null")),
     }
 }
 
-/// Read an optional boolean function field while rejecting a wrong JSON type.
-fn optional_bool_field(obj: &Map<String, Value>, field: &str) -> Result<Option<bool>, String> {
-    match obj.get(field) {
+/// Remove an optional boolean function field while rejecting a wrong JSON type.
+fn take_optional_bool_field(obj: &mut Map<String, Value>, field: &str) -> Result<Option<bool>, String> {
+    match obj.remove(field) {
         None | Some(Value::Null) => Ok(None),
-        Some(Value::Bool(value)) => Ok(Some(*value)),
+        Some(Value::Bool(value)) => Ok(Some(value)),
         Some(_) => Err(format!("`function.{field}` must be a boolean or null")),
     }
 }
@@ -688,7 +840,9 @@ fn translate_tool_choice(obj: &Map<String, Value>) -> Result<Option<Value>, Stri
         Some(Value::String(s)) if s == "auto" => Ok(Some(serde_json::json!({"auto": {}}))),
         Some(Value::String(s)) if s == "required" => Ok(Some(serde_json::json!({"any": {}}))),
         Some(Value::String(s)) if s == "none" => Ok(None),
-        Some(Value::String(s)) => Err(format!("unsupported `tool_choice` value `{s}`")),
+        Some(Value::String(s)) => Err(format!(
+            "unsupported `tool_choice` value `{s}`. Use `auto`, `required`, `none`, or a named function."
+        )),
         Some(Value::Object(tc)) => {
             if tc.get("type").and_then(Value::as_str) != Some("function") {
                 return Err("object `tool_choice` must have type `function`".to_owned());
@@ -709,19 +863,19 @@ fn translate_tool_choice(obj: &Map<String, Value>) -> Result<Option<Value>, Stri
 // -----------------------------------------------------------------------------
 
 #[cfg(test)]
-#[expect(clippy::unwrap_used, clippy::indexing_slicing, reason = "tests")]
+#[expect(clippy::unwrap_used, reason = "tests")]
 mod tests {
     use serde_json::Value;
 
     use super::*;
 
     fn translate(json: &str) -> Value {
-        let result = transform_request(json.as_bytes()).unwrap();
+        let result = transform_request(json.as_bytes(), &[]).unwrap();
         serde_json::from_slice(&result.body).unwrap()
     }
 
     fn translate_result(json: &str) -> TransformResult {
-        transform_request(json.as_bytes()).unwrap()
+        transform_request(json.as_bytes(), &[]).unwrap()
     }
 
     // ── Model extraction ──────────────────────────────────────────────────
@@ -737,7 +891,7 @@ mod tests {
 
     #[test]
     fn missing_model_returns_error() {
-        let err = transform_request(br#"{"messages":[]}"#).unwrap_err();
+        let err = transform_request(br#"{"messages":[]}"#, &[]).unwrap_err();
         assert!(err.contains("model"), "error must mention `model`");
     }
 
@@ -761,7 +915,7 @@ mod tests {
 
         for model in models {
             let request = format!(r#"{{"model":"{model}","messages":[]}}"#);
-            assert_eq!(transform_request(request.as_bytes()).unwrap().model, model);
+            assert_eq!(transform_request(request.as_bytes(), &[]).unwrap().model, model);
         }
     }
 
@@ -788,7 +942,7 @@ mod tests {
 
         for model in models {
             let request = format!(r#"{{"model":"{model}","messages":[]}}"#);
-            let error = transform_request(request.as_bytes()).unwrap_err();
+            let error = transform_request(request.as_bytes(), &[]).unwrap_err();
             assert!(error.contains("model"), "unexpected error for {model}: {error}");
         }
     }
@@ -797,17 +951,18 @@ mod tests {
     fn model_id_length_is_validated() {
         let maximum = "a".repeat(MAX_MODEL_ID_LEN);
         let request = format!(r#"{{"model":"{maximum}","messages":[]}}"#);
-        assert_eq!(transform_request(request.as_bytes()).unwrap().model, maximum);
+        assert_eq!(transform_request(request.as_bytes(), &[]).unwrap().model, maximum);
 
         let over_limit = "a".repeat(MAX_MODEL_ID_LEN + 1);
         let request = format!(r#"{{"model":"{over_limit}","messages":[]}}"#);
-        let error = transform_request(request.as_bytes()).unwrap_err();
+        let error = transform_request(request.as_bytes(), &[]).unwrap_err();
         assert!(error.contains("between 1 and 2048"));
     }
 
     // ── Request semantics ────────────────────────────────────────────────
 
     #[test]
+    #[expect(clippy::indexing_slicing, reason = "tests index known fixture shapes")]
     fn supported_request_fields_are_mapped() {
         let body = translate(
             r#"{"model":"m","messages":[],"max_completion_tokens":128,
@@ -821,6 +976,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::indexing_slicing, reason = "tests index known fixture shapes")]
     fn null_max_tokens_uses_max_completion_tokens_fallback() {
         let body = translate(r#"{"model":"m","messages":[],"max_tokens":null,"max_completion_tokens":128}"#);
         assert_eq!(body["inferenceConfig"]["maxTokens"], 128);
@@ -844,7 +1000,7 @@ mod tests {
                 "messages": [],
                 field: value,
             });
-            let error = transform_request(request.to_string().as_bytes()).unwrap_err();
+            let error = transform_request(request.to_string().as_bytes(), &[]).unwrap_err();
             assert!(error.contains(field), "rejection must name `{field}`: {error}");
         }
     }
@@ -855,7 +1011,7 @@ mod tests {
             serde_json::json!({"model": "m"}),
             serde_json::json!({"model": "m", "messages": {}}),
         ] {
-            let error = transform_request(request.to_string().as_bytes()).unwrap_err();
+            let error = transform_request(request.to_string().as_bytes(), &[]).unwrap_err();
             assert!(error.contains("messages"));
         }
     }
@@ -886,7 +1042,7 @@ mod tests {
                 "messages": [],
                 field: value,
             });
-            let error = transform_request(request.to_string().as_bytes()).unwrap_err();
+            let error = transform_request(request.to_string().as_bytes(), &[]).unwrap_err();
             assert!(error.contains(field), "rejection must name `{field}`: {error}");
         }
     }
@@ -911,7 +1067,7 @@ mod tests {
             "seed": null,
         });
 
-        assert!(transform_request(request.to_string().as_bytes()).is_ok());
+        assert!(transform_request(request.to_string().as_bytes(), &[]).is_ok());
     }
 
     #[test]
@@ -923,12 +1079,13 @@ mod tests {
             "stream_options": {"include_usage": true},
         });
 
-        let result = transform_request(request.to_string().as_bytes()).unwrap();
+        let result = transform_request(request.to_string().as_bytes(), &[]).unwrap();
         assert!(result.stream);
         assert!(result.include_usage);
     }
 
     #[test]
+    #[expect(clippy::indexing_slicing, reason = "tests index known fixture shapes")]
     fn stream_usage_false_and_omitted_are_disabled() {
         for stream_options in [None, Some(serde_json::json!({"include_usage": false}))] {
             let mut request = serde_json::json!({
@@ -940,7 +1097,7 @@ mod tests {
                 request["stream_options"] = options;
             }
 
-            let result = transform_request(request.to_string().as_bytes()).unwrap();
+            let result = transform_request(request.to_string().as_bytes(), &[]).unwrap();
             assert!(!result.include_usage);
         }
     }
@@ -953,7 +1110,7 @@ mod tests {
             "stream_options": {"include_usage": true},
         });
 
-        let error = transform_request(request.to_string().as_bytes()).unwrap_err();
+        let error = transform_request(request.to_string().as_bytes(), &[]).unwrap_err();
         assert!(error.contains("stream_options"));
     }
 
@@ -966,7 +1123,7 @@ mod tests {
             "stream_options": {"include_obfuscation": true},
         });
 
-        let error = transform_request(request.to_string().as_bytes()).unwrap_err();
+        let error = transform_request(request.to_string().as_bytes(), &[]).unwrap_err();
         assert!(error.contains("stream_options.include_obfuscation"));
     }
 
@@ -979,7 +1136,7 @@ mod tests {
             "stream_options": {"include_usage": "true"},
         });
 
-        let error = transform_request(request.to_string().as_bytes()).unwrap_err();
+        let error = transform_request(request.to_string().as_bytes(), &[]).unwrap_err();
         assert!(error.contains("stream_options.include_usage"));
     }
 
@@ -991,7 +1148,7 @@ mod tests {
             "reasoning_effort": "medium",
         });
 
-        let error = transform_request(request.to_string().as_bytes()).unwrap_err();
+        let error = transform_request(request.to_string().as_bytes(), &[]).unwrap_err();
         assert!(error.contains("reasoning_effort"));
     }
 
@@ -1014,6 +1171,7 @@ mod tests {
     // ── System message extraction ─────────────────────────────────────────
 
     #[test]
+    #[expect(clippy::indexing_slicing, reason = "tests index known fixture shapes")]
     fn system_role_hoisted_to_top_level() {
         let body = translate(
             r#"{"model":"m","messages":[
@@ -1029,6 +1187,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::indexing_slicing, reason = "tests index known fixture shapes")]
     fn developer_role_hoisted_same_as_system() {
         let body = translate(
             r#"{"model":"m","messages":[
@@ -1040,6 +1199,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::indexing_slicing, reason = "tests index known fixture shapes")]
     fn all_multipart_system_text_is_preserved() {
         let body = translate(
             r#"{"model":"m","messages":[
@@ -1063,6 +1223,7 @@ mod tests {
     // ── User message ──────────────────────────────────────────────────────
 
     #[test]
+    #[expect(clippy::indexing_slicing, reason = "tests index known fixture shapes")]
     fn user_string_content_wrapped_in_text_block() {
         let body = translate(r#"{"model":"m","messages":[{"role":"user","content":"Hello!"}]}"#);
         let msg = &body["messages"][0];
@@ -1071,6 +1232,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::indexing_slicing, reason = "tests index known fixture shapes")]
     fn user_multipart_text_parts_translated() {
         let body = translate(
             r#"{"model":"m","messages":[{"role":"user","content":[
@@ -1091,6 +1253,7 @@ mod tests {
                 {"type":"text","text":"describe this"},
                 {"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}
             ]}]}"#,
+            &[],
         )
         .unwrap_err();
         assert!(err.contains("image_url"));
@@ -1099,6 +1262,7 @@ mod tests {
     // ── Assistant message ─────────────────────────────────────────────────
 
     #[test]
+    #[expect(clippy::indexing_slicing, reason = "tests index known fixture shapes")]
     fn assistant_text_content_wrapped() {
         let body = translate(
             r#"{"model":"m","messages":[
@@ -1112,6 +1276,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::indexing_slicing, reason = "tests index known fixture shapes")]
     fn assistant_tool_calls_produce_tool_use_blocks() {
         let body = translate(
             r#"{"model":"m","messages":[
@@ -1131,6 +1296,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::indexing_slicing, reason = "tests index known fixture shapes")]
     fn assistant_text_and_tool_calls_both_present() {
         let body = translate(
             r#"{"model":"m","messages":[
@@ -1156,6 +1322,7 @@ mod tests {
                     {"id":"tc1","type":"function","function":{"name":"f","arguments":"{"}}
                 ]}
             ]}"#,
+            &[],
         )
         .unwrap_err();
         assert!(err.contains("not valid JSON"));
@@ -1164,6 +1331,7 @@ mod tests {
     // ── Tool result message ───────────────────────────────────────────────
 
     #[test]
+    #[expect(clippy::indexing_slicing, reason = "tests index known fixture shapes")]
     fn tool_role_becomes_user_with_tool_result_block() {
         let body = translate(
             r#"{"model":"m","messages":[
@@ -1185,6 +1353,7 @@ mod tests {
     /// A translated tool result has the Bedrock `user` role, so it must merge
     /// with adjacent user content to preserve strict role alternation.
     #[test]
+    #[expect(clippy::indexing_slicing, reason = "tests index known fixture shapes")]
     fn tool_message_after_plain_user_is_merged() {
         let body = translate(
             r#"{"model":"m","messages":[
@@ -1199,6 +1368,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::indexing_slicing, reason = "tests index known fixture shapes")]
     fn adjacent_user_and_assistant_messages_are_merged_by_role() {
         let body = translate(
             r#"{"model":"m","messages":[
@@ -1215,6 +1385,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::indexing_slicing, reason = "tests index known fixture shapes")]
     fn multipart_tool_result_text_is_preserved() {
         let body = translate(
             r#"{"model":"m","messages":[
@@ -1241,10 +1412,177 @@ mod tests {
             br#"{"model":"m","messages":[
                 {"role":"tool","tool_call_id":"t1","content":[{"type":"image_url","image_url":{}}]}
             ]}"#,
+            &[],
         )
         .unwrap_err();
         assert!(error.contains("tool content part type"));
     }
+
+    // ── Per-message fields ────────────────────────────────────────────────
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one table of every rejected per-message field and role"
+    )]
+    fn unsupported_message_fields_are_rejected_by_name() {
+        let cases = [
+            (
+                serde_json::json!({"role": "user", "content": "hi", "name": "alice"}),
+                "name",
+            ),
+            (
+                serde_json::json!({"role": "system", "content": "hi", "name": "alice"}),
+                "name",
+            ),
+            (
+                serde_json::json!({"role": "user", "content": "hi", "annotations": [{"type": "url_citation"}]}),
+                "annotations",
+            ),
+            (
+                serde_json::json!({"role": "assistant", "content": "hi", "refusal": "no"}),
+                "refusal",
+            ),
+            (
+                serde_json::json!({"role": "assistant", "content": null,
+                    "function_call": {"name": "f", "arguments": "{}"}}),
+                "function_call",
+            ),
+            (
+                serde_json::json!({"role": "tool", "tool_call_id": "t1", "content": "x", "name": "f"}),
+                "name",
+            ),
+            (
+                serde_json::json!({"role": "user", "content": "hi", "audio": {"id": "a"}}),
+                "audio",
+            ),
+        ];
+
+        for (message, field) in cases {
+            let body = serde_json::json!({"model": "m", "messages": [message]});
+            let error = transform_request(body.to_string().as_bytes(), &[]).unwrap_err();
+            assert!(
+                error.contains(&format!("`messages[].{field}`")),
+                "rejection must name `{field}`: {error}"
+            );
+            assert!(
+                error.contains("ask your administrator to enable lossy translation for message metadata"),
+                "rejection must name the opt-in: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn message_metadata_opt_in_drops_unsupported_fields() {
+        let allowed = [BedrockConverseLossyFeature::MessageMetadata];
+        let result = transform_request(
+            br#"{"model":"m","messages":[
+                {"role":"user","content":"hi","name":"alice"},
+                {"role":"assistant","content":"hello",
+                    "refusal":"no","annotations":[{"type":"url_citation"}],"audio":{"id":"a"},
+                    "function_call":{"name":"f","arguments":"{}"}}
+            ]}"#,
+            &allowed,
+        )
+        .unwrap();
+
+        let upstream: Value = serde_json::from_slice(&result.body).unwrap();
+        assert_eq!(
+            upstream,
+            serde_json::json!({
+                "messages": [
+                    {"role": "user", "content": [{"text": "hi"}]},
+                    {"role": "assistant", "content": [{"text": "hello"}]},
+                ]
+            }),
+            "opted-in metadata must be discarded, not forwarded"
+        );
+    }
+
+    #[test]
+    fn message_metadata_opt_in_still_rejects_non_function_tool_calls() {
+        let allowed = [BedrockConverseLossyFeature::MessageMetadata];
+        let body = serde_json::json!({"model": "m", "messages": [
+            {"role": "assistant", "content": null,
+             "tool_calls": [{"id": "t1", "type": "custom", "function": {"name": "f", "arguments": "{}"}}]}
+        ]});
+        let error = transform_request(body.to_string().as_bytes(), &allowed).unwrap_err();
+        assert!(
+            error.contains("tool_calls[].type"),
+            "the opt-in only covers metadata; the rejected tool-call type must still fail: {error}"
+        );
+    }
+
+    #[test]
+    #[expect(clippy::indexing_slicing, reason = "tests index known fixture shapes")]
+    fn null_and_empty_message_defaults_are_accepted() {
+        let body = translate(
+            r#"{"model":"m","messages":[
+                {"role":"user","content":"hi","name":null},
+                {"role":"assistant","content":"hello","refusal":null,"annotations":[],"function_call":null}
+            ]}"#,
+        );
+        let msgs = body["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 2);
+    }
+
+    #[test]
+    fn non_function_tool_call_types_are_rejected() {
+        for tool_type in [Some("custom"), None] {
+            let mut call = serde_json::json!({
+                "id": "t1",
+                "function": {"name": "f", "arguments": "{}"}
+            });
+            if let Some(tool_type) = tool_type {
+                call.as_object_mut()
+                    .unwrap()
+                    .insert("type".to_owned(), serde_json::json!(tool_type));
+            }
+            let body = serde_json::json!({"model": "m", "messages": [
+                {"role": "assistant", "content": null, "tool_calls": [call]}
+            ]});
+            let error = transform_request(body.to_string().as_bytes(), &[]).unwrap_err();
+            assert!(
+                error.contains("tool_calls[].type"),
+                "rejection must name the field: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn multi_turn_tool_history_translates_unchanged() {
+        let body = translate(
+            r#"{"model":"m","messages":[
+                {"role":"system","content":"Be brief."},
+                {"role":"user","content":"What is the capital of France?"},
+                {"role":"assistant","content":"Let me check.","refusal":null,"tool_calls":[
+                    {"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{\"q\":\"capital\"}"}}
+                ]},
+                {"role":"tool","tool_call_id":"call_1","content":"Paris"},
+                {"role":"assistant","content":"Paris is the capital of France."}
+            ]}"#,
+        );
+
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "system": [{"text": "Be brief."}],
+                "messages": [
+                    {"role": "user", "content": [{"text": "What is the capital of France?"}]},
+                    {"role": "assistant", "content": [
+                        {"text": "Let me check."},
+                        {"toolUse": {"toolUseId": "call_1", "name": "lookup", "input": {"q": "capital"}}},
+                    ]},
+                    {"role": "user", "content": [
+                        {"toolResult": {"toolUseId": "call_1", "content": [{"text": "Paris"}]}},
+                    ]},
+                    {"role": "assistant", "content": [{"text": "Paris is the capital of France."}]},
+                ]
+            })
+        );
+    }
+
+    // ── Message shape and role merging ────────────────────────────────────
 
     #[test]
     fn malformed_content_and_tool_calls_are_rejected_before_translation() {
@@ -1263,12 +1601,13 @@ mod tests {
             ),
         ] {
             let body = serde_json::json!({"model": "m", "messages": [request]});
-            let error = transform_request(body.to_string().as_bytes()).unwrap_err();
+            let error = transform_request(body.to_string().as_bytes(), &[]).unwrap_err();
             assert!(error.contains(expected), "{error}");
         }
     }
 
     #[test]
+    #[expect(clippy::indexing_slicing, reason = "tests index known fixture shapes")]
     fn empty_assistant_text_preserves_tool_calls() {
         let body = translate(
             r#"{"model":"m","messages":[
@@ -1287,6 +1626,7 @@ mod tests {
     /// They must be merged into a single Bedrock `user` message so the output
     /// sequence maintains strict user/assistant alternation.
     #[test]
+    #[expect(clippy::indexing_slicing, reason = "tests index known fixture shapes")]
     fn consecutive_tool_messages_merged_into_single_user_message() {
         let body = translate(
             r#"{"model":"m","messages":[
@@ -1323,6 +1663,7 @@ mod tests {
     /// `toolResult` blocks must appear in the same order as their source `tool`
     /// messages; content values must be preserved.
     #[test]
+    #[expect(clippy::indexing_slicing, reason = "tests index known fixture shapes")]
     fn consecutive_tool_messages_preserve_order() {
         let body = translate(
             r#"{"model":"m","messages":[
@@ -1356,6 +1697,7 @@ mod tests {
     /// two-round sequence: the assistant returns one result, replies, then
     /// issues a second tool call.
     #[test]
+    #[expect(clippy::indexing_slicing, reason = "tests index known fixture shapes")]
     fn non_consecutive_tool_messages_not_merged() {
         // Input:  user → assistant(x1) → tool(x1) → assistant(reply + x2) → tool(x2)
         // Output: user / assistant / user(x1) / assistant / user(x2) — five messages.
@@ -1393,12 +1735,14 @@ mod tests {
     // ── Inference config ──────────────────────────────────────────────────
 
     #[test]
+    #[expect(clippy::indexing_slicing, reason = "tests index known fixture shapes")]
     fn max_tokens_maps_to_max_tokens() {
         let body = translate(r#"{"model":"m","max_tokens":512,"messages":[{"role":"user","content":"hi"}]}"#);
         assert_eq!(body["inferenceConfig"]["maxTokens"], 512);
     }
 
     #[test]
+    #[expect(clippy::indexing_slicing, reason = "tests index known fixture shapes")]
     fn temperature_and_top_p_mapped() {
         let body =
             translate(r#"{"model":"m","temperature":0.7,"top_p":0.9,"messages":[{"role":"user","content":"hi"}]}"#);
@@ -1408,12 +1752,14 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::indexing_slicing, reason = "tests index known fixture shapes")]
     fn stop_string_wrapped_in_array() {
         let body = translate(r#"{"model":"m","stop":"\n\n","messages":[{"role":"user","content":"hi"}]}"#);
         assert_eq!(body["inferenceConfig"]["stopSequences"][0], "\n\n");
     }
 
     #[test]
+    #[expect(clippy::indexing_slicing, reason = "tests index known fixture shapes")]
     fn stop_array_preserved() {
         let body = translate(r#"{"model":"m","stop":["END","STOP"],"messages":[{"role":"user","content":"hi"}]}"#);
         let seqs = body["inferenceConfig"]["stopSequences"].as_array().unwrap();
@@ -1432,6 +1778,7 @@ mod tests {
     // ── Tool configuration ────────────────────────────────────────────────
 
     #[test]
+    #[expect(clippy::indexing_slicing, reason = "tests index known fixture shapes")]
     fn tools_translated_to_tool_spec() {
         let body = translate(
             r#"{"model":"m","messages":[{"role":"user","content":"hi"}],
@@ -1448,6 +1795,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::indexing_slicing, reason = "tests index known fixture shapes")]
     fn tool_without_description_omits_bedrock_description() {
         let body = translate(
             r#"{"model":"m","messages":[{"role":"user","content":"hi"}],
@@ -1458,6 +1806,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::indexing_slicing, reason = "tests index known fixture shapes")]
     fn strict_tool_schema_is_preserved() {
         let body = translate(
             r#"{"model":"m","messages":[{"role":"user","content":"hi"}],
@@ -1469,6 +1818,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::indexing_slicing, reason = "tests index known fixture shapes")]
     fn tool_choice_auto_emits_auto_object() {
         let body = translate(
             r#"{"model":"m","messages":[{"role":"user","content":"hi"}],
@@ -1479,6 +1829,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::indexing_slicing, reason = "tests index known fixture shapes")]
     fn tool_choice_required_emits_any_object() {
         let body = translate(
             r#"{"model":"m","messages":[{"role":"user","content":"hi"}],
@@ -1499,6 +1850,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::indexing_slicing, reason = "tests index known fixture shapes")]
     fn tool_choice_specific_function() {
         let body = translate(
             r#"{"model":"m","messages":[{"role":"user","content":"hi"}],
@@ -1518,19 +1870,329 @@ mod tests {
 
     #[test]
     fn invalid_json_returns_error() {
-        let err = transform_request(b"not json").unwrap_err();
+        let err = transform_request(b"not json", &[]).unwrap_err();
         assert!(err.contains("invalid JSON"));
     }
 
     #[test]
     fn non_object_body_returns_error() {
-        let err = transform_request(b"[1,2,3]").unwrap_err();
+        let err = transform_request(b"[1,2,3]", &[]).unwrap_err();
         assert!(err.contains("not a JSON object"));
     }
 
     #[test]
+    #[expect(clippy::indexing_slicing, reason = "tests index known fixture shapes")]
     fn empty_messages_produces_empty_array() {
         let body = translate(r#"{"model":"m","messages":[]}"#);
         assert_eq!(body["messages"].as_array().unwrap().len(), 0);
+    }
+
+    // ── Allocation evidence (allocation-counter) ───────────────────────────
+
+    /// Pre-ownership `translate_tool_spec`: borrowed the tool and deep-cloned
+    /// the input schema plus every metadata string. Kept as the allocation
+    /// baseline the consuming translator must beat.
+    fn translate_tool_spec_legacy(tool: &Value) -> Result<Value, String> {
+        if tool.get("type").and_then(Value::as_str) != Some("function") {
+            return Err("only function tools are supported".to_owned());
+        }
+        let func = tool
+            .get("function")
+            .and_then(Value::as_object)
+            .ok_or("function tool is missing object `function`")?;
+        let name = func
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or("function tool is missing `function.name`")?;
+        let description = func
+            .get("description")
+            .and_then(Value::as_str)
+            .filter(|d| !d.is_empty());
+        let strict = func.get("strict").and_then(Value::as_bool);
+        let schema = func
+            .get("parameters")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({"type": "object"}));
+
+        let mut tool_spec = Map::new();
+        tool_spec.insert("name".to_owned(), Value::String(name.to_owned()));
+        tool_spec.insert("inputSchema".to_owned(), serde_json::json!({"json": schema}));
+        if let Some(description) = description {
+            tool_spec.insert("description".to_owned(), Value::String(description.to_owned()));
+        }
+        if let Some(strict) = strict {
+            tool_spec.insert("strict".to_owned(), Value::Bool(strict));
+        }
+
+        Ok(serde_json::json!({"toolSpec": tool_spec}))
+    }
+
+    /// Pre-ownership stop extraction: borrowed the request and cloned every
+    /// stop sequence into a fresh array. Kept as the allocation baseline.
+    fn stop_sequences_legacy(obj: &Map<String, Value>) -> Result<Vec<Value>, String> {
+        let stop_seqs = match obj.get("stop") {
+            Some(Value::String(s)) => vec![Value::String(s.clone())],
+            Some(Value::Array(values)) => {
+                if values.iter().any(|value| !value.is_string()) {
+                    return Err("`stop` array values must be strings".to_owned());
+                }
+                values.clone()
+            },
+            None | Some(Value::Null) => Vec::new(),
+            Some(_) => return Err("`stop` must be a string or array of strings".to_owned()),
+        };
+        Ok(stop_seqs)
+    }
+
+    /// Build a function tool whose nested schema carries a `description_bytes`
+    /// payload string, the stand-in for a large provider schema.
+    fn large_schema_tool(description_bytes: usize) -> Value {
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "tool",
+                "description": "large schema fixture",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "payload": {"type": "string", "description": "s".repeat(description_bytes)}
+                    }
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn tool_spec_schema_moves_without_deep_copy() {
+        let tool = large_schema_tool(16 * 1024);
+        let owned_input = tool.clone();
+
+        let mut owned_output = None;
+        let owned = allocation_counter::measure(|| {
+            owned_output = Some(translate_tool_spec(owned_input).unwrap());
+        });
+        let mut legacy_output = None;
+        let legacy = allocation_counter::measure(|| {
+            legacy_output = Some(translate_tool_spec_legacy(&tool).unwrap());
+        });
+
+        assert_eq!(
+            owned_output, legacy_output,
+            "moved and cloned tool specs must stay byte-equivalent"
+        );
+        assert!(
+            owned.count_total < legacy.count_total,
+            "consuming toolSpec must allocate fewer times than the cloning baseline: moved={} cloned={}",
+            owned.count_total,
+            legacy.count_total
+        );
+        assert!(
+            owned.bytes_total < legacy.bytes_total,
+            "consuming toolSpec must allocate fewer bytes than the cloning baseline: moved={} cloned={}",
+            owned.bytes_total,
+            legacy.bytes_total
+        );
+    }
+
+    #[test]
+    #[expect(clippy::indexing_slicing, reason = "tests index known fixture shapes")]
+    fn tool_spec_allocations_do_not_scale_with_schema_size() {
+        let small = large_schema_tool(16 * 1024);
+        let large = large_schema_tool(64 * 1024);
+
+        let mut small_output = None;
+        let small_allocs = allocation_counter::measure(|| {
+            small_output = Some(translate_tool_spec(small).unwrap());
+        });
+        let mut large_output = None;
+        let large_allocs = allocation_counter::measure(|| {
+            large_output = Some(translate_tool_spec(large).unwrap());
+        });
+
+        let payload_len = |output: Value| {
+            output["toolSpec"]["inputSchema"]["json"]["properties"]["payload"]["description"]
+                .as_str()
+                .unwrap()
+                .len()
+        };
+        assert_eq!(payload_len(small_output.unwrap()), 16 * 1024);
+        assert_eq!(payload_len(large_output.unwrap()), 64 * 1024);
+        assert_eq!(
+            small_allocs.count_total, large_allocs.count_total,
+            "toolSpec translation allocations must be independent of schema payload size"
+        );
+        assert!(
+            large_allocs.bytes_total <= small_allocs.bytes_total + 1024,
+            "toolSpec translation must not allocate proportionally to schema payload: small={} large={}",
+            small_allocs.bytes_total,
+            large_allocs.bytes_total
+        );
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "builds the fixture, measures both paths, and asserts output equality plus the allocation drop"
+    )]
+    #[test]
+    fn stop_sequences_move_without_element_copy() {
+        let stop_request = || {
+            serde_json::json!({
+                "stop": (0..16)
+                    .map(|index| serde_json::json!(format!("stop_{index}_{}", "x".repeat(256))))
+                    .collect::<Vec<_>>()
+            })
+            .as_object()
+            .unwrap()
+            .clone()
+        };
+        let mut moved_obj = stop_request();
+        let legacy_obj = stop_request();
+
+        let mut moved_cfg = None;
+        let moved = allocation_counter::measure(|| {
+            moved_cfg = Some(build_inference_config(&mut moved_obj).unwrap());
+        });
+        let mut legacy_stops = None;
+        let legacy = allocation_counter::measure(|| {
+            legacy_stops = Some(stop_sequences_legacy(&legacy_obj).unwrap());
+        });
+
+        let moved_stops = moved_cfg
+            .unwrap()
+            .get("stopSequences")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!([]));
+        assert_eq!(
+            moved_stops,
+            Value::Array(legacy_stops.unwrap()),
+            "moved and cloned stop sequences must stay byte-equivalent"
+        );
+        assert!(
+            moved.bytes_total < legacy.bytes_total,
+            "stop array must move element-wise instead of cloning: moved={} cloned={}",
+            moved.bytes_total,
+            legacy.bytes_total
+        );
+    }
+
+    #[test]
+    fn user_message_text_moves_without_copy() {
+        let text = "x".repeat(64 * 1024);
+        let moved_input = Value::String(text.clone());
+        let legacy_input = Value::String(text);
+
+        let mut moved_blocks = None;
+        let moved = allocation_counter::measure(|| {
+            moved_blocks = Some(translate_user_content(Some(moved_input)).unwrap());
+        });
+        let mut legacy_blocks = None;
+        let legacy = allocation_counter::measure(|| {
+            legacy_blocks = Some(vec![serde_json::json!({
+                "text": legacy_input.as_str().unwrap()
+            })]);
+        });
+
+        assert_eq!(
+            moved_blocks, legacy_blocks,
+            "moved and cloned text blocks must stay byte-equivalent"
+        );
+        assert!(
+            moved.bytes_total < legacy.bytes_total,
+            "user text must move into the block instead of being copied: moved={} cloned={}",
+            moved.bytes_total,
+            legacy.bytes_total
+        );
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers the three remaining text-move callers (system, assistant, tool result) with one scale pair each"
+    )]
+    #[test]
+    #[expect(clippy::indexing_slicing, reason = "tests index known fixture shapes")]
+    fn system_assistant_and_tool_result_text_allocations_do_not_scale_with_payload() {
+        // System/developer text moves into the hoisted `system` parts.
+        let measure_system = |text_bytes: usize| {
+            let text = "x".repeat(text_bytes);
+            let mut parts = Vec::new();
+            let mut moved_len = 0;
+            let allocs = allocation_counter::measure(|| {
+                append_system_content(&mut parts, Value::String(text), "system").unwrap();
+                moved_len = parts[0]["text"].as_str().unwrap().len();
+            });
+            (allocs, moved_len)
+        };
+        let (small, small_len) = measure_system(16 * 1024);
+        let (large, large_len) = measure_system(64 * 1024);
+        assert_eq!(small_len, 16 * 1024, "small system payload must land intact");
+        assert_eq!(large_len, 64 * 1024, "large system payload must land intact");
+        assert_eq!(
+            small.count_total, large.count_total,
+            "system text allocations must be independent of payload size"
+        );
+        assert!(
+            large.bytes_total <= small.bytes_total + 1024,
+            "system text must move into the block instead of being copied: small={} large={}",
+            small.bytes_total,
+            large.bytes_total
+        );
+
+        // Assistant text moves out of the message via `mem::take`.
+        let measure_assistant = |text_bytes: usize| {
+            let mut msg = serde_json::json!({"role": "assistant", "content": "x".repeat(text_bytes)});
+            let mut moved_len = 0;
+            let allocs = allocation_counter::measure(|| {
+                moved_len = translate_assistant_content(&mut msg).unwrap()[0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .len();
+            });
+            (allocs, moved_len)
+        };
+        let (small, small_len) = measure_assistant(16 * 1024);
+        let (large, large_len) = measure_assistant(64 * 1024);
+        assert_eq!(small_len, 16 * 1024, "small assistant payload must land intact");
+        assert_eq!(large_len, 64 * 1024, "large assistant payload must land intact");
+        assert_eq!(
+            small.count_total, large.count_total,
+            "assistant text allocations must be independent of payload size"
+        );
+        assert!(
+            large.bytes_total <= small.bytes_total + 1024,
+            "assistant text must move into the block instead of being copied: small={} large={}",
+            small.bytes_total,
+            large.bytes_total
+        );
+
+        // Tool-result text moves into the `toolResult` content block.
+        let measure_tool_result = |text_bytes: usize| {
+            let mut msg = serde_json::json!({
+                "role": "tool",
+                "tool_call_id": "call_1",
+                "content": "x".repeat(text_bytes)
+            });
+            let mut moved_len = 0;
+            let allocs = allocation_counter::measure(|| {
+                moved_len = translate_tool_result(&mut msg).unwrap()["toolResult"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .len();
+            });
+            (allocs, moved_len)
+        };
+        let (small, small_len) = measure_tool_result(16 * 1024);
+        let (large, large_len) = measure_tool_result(64 * 1024);
+        assert_eq!(small_len, 16 * 1024, "small tool-result payload must land intact");
+        assert_eq!(large_len, 64 * 1024, "large tool-result payload must land intact");
+        assert_eq!(
+            small.count_total, large.count_total,
+            "tool-result text allocations must be independent of payload size"
+        );
+        assert!(
+            large.bytes_total <= small.bytes_total + 1024,
+            "tool-result text must move into the block instead of being copied: small={} large={}",
+            small.bytes_total,
+            large.bytes_total
+        );
     }
 }

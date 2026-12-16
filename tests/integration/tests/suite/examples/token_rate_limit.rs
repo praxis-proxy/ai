@@ -5,11 +5,13 @@
 //!
 //! Covers the agreed M1/M2/M6 core of the token rate limiting proposal
 //! (`00121_token-rate-limiting.md` in `praxis-proxy/enhancements`, epic
-//! `ai#121`): reservation-based admission, 429 rejection with
-//! token-denominated headers, and reconciliation against actual
-//! provider-reported usage (`token_count`'s typed `token.*` metadata,
-//! weighted per M4, falling back to `token.total`) once the
-//! response completes.
+//! `ai#121` / `ai#128`): reservation-based admission, in-memory
+//! `token_bucket` exhaustion, 429 rejection with token-denominated
+//! headers (`Retry-After`, `X-RateLimit-*-Tokens`), hierarchical
+//! org/team/user quotas, M5 bucket keys (header/model/IP), and
+//! reconciliation against actual provider-reported usage
+//! (`token_count`'s typed `token.*` metadata, weighted per M4, falling
+//! back to `token.total`) once the response completes.
 //!
 //! `mixed_algorithm_rules_valkey_backend_isolates_budgets_across_gateway_replicas`
 //! additionally covers `ai#789`/`praxis#551`'s per-rule algorithm choice
@@ -25,8 +27,9 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 #[cfg(feature = "basic-auth-filter")]
 use praxis_test_utils::build_pipeline;
 use praxis_test_utils::{
-    Backend, PraxisProcess, StatefulCapturingBackend, allow_loopback_endpoints, example_config_path, free_port,
-    http_send, json_post, load_example_config, parse_body, parse_header, parse_status, patch_yaml, start_proxy,
+    Backend, BackendGuard, PraxisProcess, ProxyGuard, StatefulCapturingBackend, allow_loopback_endpoints,
+    example_config_path, free_port, http_send, json_post, load_example_config, parse_body, parse_header, parse_status,
+    patch_yaml, start_proxy,
 };
 
 /// Build a `POST` request carrying extra headers beyond the standard
@@ -88,6 +91,73 @@ fn token_rate_limit_config(
     praxis_core::config::Config::from_yaml(&patched).expect("config should parse")
 }
 
+/// Build the shipped example with an intentionally unreachable shared backend
+/// so failure policy is tested through the real proxy binary and not only by
+/// calling the filter directly.
+fn unavailable_backend_token_rate_limit_config(
+    proxy_port: u16,
+    backend_port: u16,
+    on_failure: &str,
+) -> praxis_core::config::Config {
+    let path = example_config_path("token-rate-limit.yaml");
+    let yaml = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {path}: {e}"));
+    let backend = format!(
+        "        backend:\n          kind: valkey\n          url: redis://127.0.0.1:1\n          on_failure: {on_failure}\n          operation_timeout: 20ms\n"
+    );
+    let memory_backend = "        backend:\n          kind: memory\n";
+    assert!(
+        yaml.contains(memory_backend),
+        "token-rate-limit.yaml must explicitly select the memory backend"
+    );
+    let yaml = yaml.replacen(memory_backend, &backend, 1);
+    let patched = patch_yaml(&yaml, proxy_port, &HashMap::from([("127.0.0.1:3000", backend_port)]));
+    praxis_core::config::Config::from_yaml(&patched).expect("config should parse")
+}
+
+#[test]
+fn sentinel_example_config_is_loadable_without_live_discovery() {
+    // Configuration construction must validate the topology and timeout
+    // contract without contacting Sentinel. Live discovery/failover belongs
+    // to the credentialed Redis/Valkey matrix rather than this parser test.
+    let config = load_example_config("token-rate-limit-sentinel.yaml", free_port(), HashMap::new());
+    assert_eq!(config.filter_chains.len(), 1, "the Sentinel example has one pipeline");
+}
+
+#[test]
+fn closed_backend_failure_does_not_invoke_upstream() {
+    let backend = StatefulCapturingBackend::new(vec![(200, PLAIN_TEXT_BODY.to_owned())]).start_with_shutdown();
+    let proxy_port = free_port();
+    let config = unavailable_backend_token_rate_limit_config(proxy_port, backend.port(), "closed");
+    let proxy = start_proxy(&config);
+
+    let raw = http_send(proxy.addr(), &json_post("/v1/chat/completions", "{}"));
+    assert_eq!(
+        parse_status(&raw),
+        503,
+        "closed backend failure must reject before upstream"
+    );
+    assert!(
+        backend.requests().is_empty(),
+        "closed backend failure must not invoke upstream"
+    );
+}
+
+#[test]
+fn open_backend_failure_invokes_upstream_once_without_quota_confirmation() {
+    let backend = StatefulCapturingBackend::new(vec![(200, PLAIN_TEXT_BODY.to_owned())]).start_with_shutdown();
+    let proxy_port = free_port();
+    let config = unavailable_backend_token_rate_limit_config(proxy_port, backend.port(), "open");
+    let proxy = start_proxy(&config);
+
+    let raw = http_send(proxy.addr(), &json_post("/v1/chat/completions", "{}"));
+    assert_eq!(parse_status(&raw), 200, "open backend failure should forward once");
+    assert_eq!(
+        backend.requests().len(),
+        1,
+        "open backend failure must invoke upstream exactly once"
+    );
+}
+
 // -----------------------------------------------------------------------------
 // Admission and headers
 // -----------------------------------------------------------------------------
@@ -127,17 +197,30 @@ fn rejects_with_429_and_retry_after_when_estimate_budget_exhausted() {
         429,
         "second request should be rejected, only 10 of 50 tokens remain after the first request spent 40"
     );
+    assert_rate_limit_headers_on_429(&second);
+}
+
+/// Assert the epic #121 / M6 denial header contract on a 429 response.
+///
+/// Epic wording uses `X-RateLimit-Reset`; the filter emits the
+/// token-denominated `X-RateLimit-Reset-Tokens` name (seconds until
+/// enough budget refills for another estimate), matching unit coverage.
+fn assert_rate_limit_headers_on_429(raw: &str) {
     assert!(
-        parse_header(&second, "retry-after").is_some(),
+        parse_header(raw, "retry-after").is_some(),
         "429 should carry a Retry-After header"
     );
     assert!(
-        parse_header(&second, "x-ratelimit-limit-tokens").is_some(),
+        parse_header(raw, "x-ratelimit-limit-tokens").is_some(),
         "429 should carry the token-suffixed limit header"
     );
     assert!(
-        parse_header(&second, "x-ratelimit-remaining-tokens").is_some(),
+        parse_header(raw, "x-ratelimit-remaining-tokens").is_some(),
         "429 should carry the token-suffixed remaining header"
+    );
+    assert!(
+        parse_header(raw, "x-ratelimit-reset-tokens").is_some(),
+        "429 should carry the token-suffixed reset header"
     );
 }
 
@@ -352,60 +435,273 @@ fn example_config_token_rate_limit_mixed_algorithms() {
     );
 }
 
-/// Per-header bucket keys (ai#123 / ai#129): loads the shipped
-/// `token-rate-limit-header-keys.yaml` example with a tiny budget so two
-/// tenants isolate. A second request from the same tenant is 429; the
-/// other tenant is unaffected. Missing `x-tenant-id` is 400.
-#[test]
-fn header_bucket_keys_isolate_tenants() {
+/// Load a shipped key-dimension example with a 10-token budget and prove two
+/// key values isolate (admit A, admit B, deny A again with M6 headers).
+///
+/// Returns the proxy and backend guards so callers can keep exercising the
+/// same process (trailing 400 / IP edge cases).
+fn isolate_keys(example: &str, header: &str, a: &str, b: &str) -> (ProxyGuard, BackendGuard) {
     let backend = Backend::fixed(PLAIN_TEXT_BODY)
         .header("content-type", "text/plain")
         .start_with_shutdown();
     let proxy_port = free_port();
-    let path = example_config_path("token-rate-limit-header-keys.yaml");
+    let path = example_config_path(example);
     let yaml = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {path}: {e}"));
     let yaml = yaml
         .replace("capacity: 100000", "capacity: 10")
         .replace("reserved_tokens: 500", "reserved_tokens: 10");
     let patched = patch_yaml(&yaml, proxy_port, &HashMap::from([("127.0.0.1:3000", backend.port())]));
-    let config = praxis_core::config::Config::from_yaml(&patched).expect("header-key example should parse");
+    let config =
+        praxis_core::config::Config::from_yaml(&patched).unwrap_or_else(|e| panic!("{example} should parse: {e}"));
     let proxy = start_proxy(&config);
 
-    let alpha = http_send(
+    let first = http_send(
         proxy.addr(),
-        &json_post_with_headers("/v1/chat/completions", "{}", &[("x-tenant-id", "alpha")]),
+        &json_post_with_headers("/v1/chat/completions", "{}", &[(header, a)]),
     );
     assert_eq!(
-        parse_status(&alpha),
+        parse_status(&first),
         200,
-        "first tenant-alpha request should be admitted"
+        "first request for key {a:?} via {header} should be admitted"
     );
 
-    let beta = http_send(
+    let other = http_send(
         proxy.addr(),
-        &json_post_with_headers("/v1/chat/completions", "{}", &[("x-tenant-id", "beta")]),
+        &json_post_with_headers("/v1/chat/completions", "{}", &[(header, b)]),
     );
-    assert_eq!(
-        parse_status(&beta),
-        200,
-        "tenant-beta must not share tenant-alpha's bucket"
-    );
+    assert_eq!(parse_status(&other), 200, "key {b:?} must not share {a:?}'s bucket");
 
-    let alpha_again = http_send(
+    let again = http_send(
         proxy.addr(),
-        &json_post_with_headers("/v1/chat/completions", "{}", &[("x-tenant-id", "alpha")]),
+        &json_post_with_headers("/v1/chat/completions", "{}", &[(header, a)]),
     );
     assert_eq!(
-        parse_status(&alpha_again),
+        parse_status(&again),
         429,
-        "second tenant-alpha request should exhaust its own 10-token bucket"
+        "second request for key {a:?} should exhaust its own 10-token bucket"
+    );
+    assert_rate_limit_headers_on_429(&again);
+    (proxy, backend)
+}
+
+/// Per-header bucket keys (ai#123 / ai#129): two tenants isolate; missing
+/// `x-tenant-id` is 400.
+#[test]
+fn header_bucket_keys_isolate_tenants() {
+    let (proxy, _backend) = isolate_keys("token-rate-limit-header-keys.yaml", "x-tenant-id", "alpha", "beta");
+    let missing = http_send(proxy.addr(), &json_post("/v1/chat/completions", "{}"));
+    assert_eq!(
+        parse_status(&missing),
+        400,
+        "a missing key header must fail closed with 400, not fall through to the global bucket"
+    );
+}
+
+/// Per-model bucket keys (ai#123): body `model` selects the budget via
+/// `model_to_header` ahead of `token_rate_limit`; a conflicting client
+/// `X-Model` cannot override it. Missing model identity is 400.
+#[test]
+fn model_bucket_keys_isolate_models() {
+    let backend = Backend::fixed(PLAIN_TEXT_BODY)
+        .header("content-type", "text/plain")
+        .start_with_shutdown();
+    let proxy_port = free_port();
+    let path = example_config_path("token-rate-limit-model-keys.yaml");
+    let yaml = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {path}: {e}"));
+    let yaml = yaml
+        .replace("capacity: 100000", "capacity: 10")
+        .replace("reserved_tokens: 500", "reserved_tokens: 10");
+    let patched = patch_yaml(&yaml, proxy_port, &HashMap::from([("127.0.0.1:3000", backend.port())]));
+    let config = praxis_core::config::Config::from_yaml(&patched).expect("model-key example should parse");
+    let proxy = start_proxy(&config);
+
+    // Conflicting X-Model must not select a different bucket than body model.
+    let gpt = http_send(
+        proxy.addr(),
+        &json_post_with_headers(
+            "/v1/chat/completions",
+            r#"{"model":"gpt-4"}"#,
+            &[("X-Model", "llama-3")],
+        ),
+    );
+    assert_eq!(
+        parse_status(&gpt),
+        200,
+        "first gpt-4 body-model request should be admitted despite conflicting X-Model"
+    );
+
+    let llama = http_send(
+        proxy.addr(),
+        &json_post("/v1/chat/completions", r#"{"model":"llama-3"}"#),
+    );
+    assert_eq!(
+        parse_status(&llama),
+        200,
+        "llama-3 body model must not share gpt-4's bucket"
+    );
+
+    let gpt_again = http_send(proxy.addr(), &json_post("/v1/chat/completions", r#"{"model":"gpt-4"}"#));
+    assert_eq!(
+        parse_status(&gpt_again),
+        429,
+        "second gpt-4 body-model request should exhaust its own 10-token bucket"
+    );
+    assert_rate_limit_headers_on_429(&gpt_again);
+
+    // Spoofed header alone (empty body) must not mint a fresh budget after
+    // model_to_header strips client X-Model with no body model to promote.
+    let spoofed = http_send(
+        proxy.addr(),
+        &json_post_with_headers("/v1/chat/completions", "{}", &[("X-Model", "gpt-4")]),
+    );
+    assert_eq!(
+        parse_status(&spoofed),
+        400,
+        "client X-Model without a body model must fail closed after the promote/strip step"
     );
 
     let missing = http_send(proxy.addr(), &json_post("/v1/chat/completions", "{}"));
     assert_eq!(
         parse_status(&missing),
         400,
-        "a missing key header must fail closed with 400, not fall through to the global bucket"
+        "a missing model identity must fail closed with 400"
+    );
+}
+
+/// Per-IP bucket keys (ai#123): two `X-Forwarded-For` clients isolate, and
+/// the example's documented edge cases hold (TCP-peer fallback, unparseable
+/// XFF → 400, `ipv6_prefix: 64` shares a /64).
+#[test]
+fn ip_bucket_keys_isolate_forwarded_clients() {
+    let (proxy, _backend) = isolate_keys(
+        "token-rate-limit-ip-keys.yaml",
+        "X-Forwarded-For",
+        "203.0.113.10",
+        "203.0.113.11",
+    );
+
+    let peer = http_send(proxy.addr(), &json_post("/v1/chat/completions", "{}"));
+    assert_eq!(
+        parse_status(&peer),
+        200,
+        "a missing X-Forwarded-For must fall back to the TCP peer bucket"
+    );
+    let peer_again = http_send(proxy.addr(), &json_post("/v1/chat/completions", "{}"));
+    assert_eq!(
+        parse_status(&peer_again),
+        429,
+        "a second request with no XFF must exhaust the shared TCP peer bucket"
+    );
+
+    // Unusable XFF must not hop-skip or fall back to the peer bucket.
+    let bad = http_send(
+        proxy.addr(),
+        &json_post_with_headers("/v1/chat/completions", "{}", &[("X-Forwarded-For", "not-an-ip")]),
+    );
+    assert_eq!(
+        parse_status(&bad),
+        400,
+        "an unparseable X-Forwarded-For hop must fail closed with 400"
+    );
+
+    // Example sets ipv6_prefix: 64; prove same-/64 sharing vs other-/64 isolation.
+    let v6_a = http_send(
+        proxy.addr(),
+        &json_post_with_headers("/v1/chat/completions", "{}", &[("X-Forwarded-For", "2001:db8:1:1::1")]),
+    );
+    assert_eq!(
+        parse_status(&v6_a),
+        200,
+        "first address in 2001:db8:1:1::/64 should be admitted"
+    );
+    let v6_same_prefix = http_send(
+        proxy.addr(),
+        &json_post_with_headers("/v1/chat/completions", "{}", &[("X-Forwarded-For", "2001:db8:1:1::2")]),
+    );
+    assert_eq!(
+        parse_status(&v6_same_prefix),
+        429,
+        "a second address in the same /64 must share the ipv6_prefix: 64 bucket"
+    );
+    let v6_other_prefix = http_send(
+        proxy.addr(),
+        &json_post_with_headers("/v1/chat/completions", "{}", &[("X-Forwarded-For", "2001:db8:1:2::1")]),
+    );
+    assert_eq!(
+        parse_status(&v6_other_prefix),
+        200,
+        "an address in a different /64 must get its own bucket"
+    );
+}
+
+/// In-memory `token_bucket` enforcement (epic #121 / ai#789): admit once
+/// at capacity, then 429 with the M6 header contract. Distinct from the
+/// Valkey cross-replica mixed-algorithm test and the mixed-algorithms
+/// example smoke (admit-only).
+#[test]
+fn token_bucket_exhaustion_returns_429_with_rate_limit_headers() {
+    let backend = StatefulCapturingBackend::new(vec![(200, PLAIN_TEXT_BODY.to_owned())]).start_with_shutdown();
+    let proxy_port = free_port();
+    let yaml = format!(
+        "listeners:\n\
+         \x20 - name: default\n\
+         \x20   address: \"0.0.0.0:8080\"\n\
+         \x20   filter_chains:\n\
+         \x20     - main\n\
+         filter_chains:\n\
+         \x20 - name: main\n\
+         \x20   filters:\n\
+         \x20     - filter: router\n\
+         \x20       routes:\n\
+         \x20         - path: \"/v1/chat/completions\"\n\
+         \x20           cluster: backend\n\
+         \x20     - filter: token_rate_limit\n\
+         \x20       backend:\n\
+         \x20         kind: memory\n\
+         \x20       rules:\n\
+         \x20         - name: bucket\n\
+         \x20           algorithm: token_bucket\n\
+         \x20           capacity: 40\n\
+         \x20           refill_rate: 0.001\n\
+         \x20           reserved_tokens: 40\n\
+         \x20     - filter: token_count\n\
+         \x20       provider: openai\n\
+         \x20     - filter: access_log\n\
+         \x20     - filter: load_balancer\n\
+         \x20       clusters:\n\
+         \x20         - name: backend\n\
+         \x20           endpoints:\n\
+         \x20             - \"127.0.0.1:3000\"\n\
+         insecure_options:\n\
+         \x20 allow_private_endpoints: true\n"
+    );
+    let patched = patch_yaml(&yaml, proxy_port, &HashMap::from([("127.0.0.1:3000", backend.port())]));
+    let config = praxis_core::config::Config::from_yaml(&patched).expect("token_bucket config should parse");
+    let proxy = start_proxy(&config);
+
+    let first = http_send(proxy.addr(), &json_post("/v1/chat/completions", "{}"));
+    assert_eq!(
+        parse_status(&first),
+        200,
+        "first token_bucket reservation should be admitted"
+    );
+
+    let second = http_send(proxy.addr(), &json_post("/v1/chat/completions", "{}"));
+    assert_eq!(
+        parse_status(&second),
+        429,
+        "exhausted in-memory token_bucket must reject before the provider"
+    );
+    assert_rate_limit_headers_on_429(&second);
+    assert_eq!(
+        parse_header(&second, "x-ratelimit-limit-tokens").as_deref(),
+        Some("40"),
+        "limit header should report the token_bucket capacity"
+    );
+    assert_eq!(
+        backend.requests().len(),
+        1,
+        "token_bucket rejection must not contact the provider"
     );
 }
 
@@ -620,14 +916,17 @@ fn authenticated_quota_config(
 ) -> String {
     let (subject_a_credential, subject_b_credential) = subject_credentials;
     let key_line = key.map_or_else(String::new, |value| format!("        key: {value}\n"));
-    let backend_block = backend.map_or_else(String::new, |(url, namespace)| {
-        format!(
-            "        backend:\n\
-             \x20         kind: valkey\n\
-             \x20         url: \"{url}\"\n\
-             \x20         namespace: \"{namespace}\"\n"
-        )
-    });
+    let backend_block = backend.map_or_else(
+        || "        backend:\n          kind: memory\n".to_owned(),
+        |(url, namespace)| {
+            format!(
+                "        backend:\n\
+                 \x20         kind: valkey\n\
+                 \x20         url: \"{url}\"\n\
+                 \x20         namespace: \"{namespace}\"\n"
+            )
+        },
+    );
     format!(
         "listeners:\n\
          \x20 - name: default\n\
@@ -1083,6 +1382,8 @@ fn hierarchy_quota_config(
          \x20         - username: subject-b\n\
          \x20           password: \"{subject_b_credential}\"\n\
          \x20     - filter: token_rate_limit\n\
+         \x20       backend:\n\
+         \x20         kind: memory\n\
          \x20       hierarchy:\n\
          \x20         - level: org\n\
          \x20           identity_header: x-org-id\n\
@@ -1208,6 +1509,7 @@ fn hierarchy_org_denies_while_team_and_user_have_room() {
         429,
         "org remaining (10) is below the estimate (40)"
     );
+    assert_rate_limit_headers_on_429(&second);
     assert_eq!(
         parse_header(&second, "x-ratelimit-limit-tokens").as_deref(),
         Some("50"),

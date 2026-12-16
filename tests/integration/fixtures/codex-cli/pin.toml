@@ -1,0 +1,124 @@
+# Codex CLI acceptance pin manifest
+#
+# Single source of truth for the pinned Codex acceptance tests
+# (`tests/integration/tests/suite/codex_http.rs` and `codex_websocket.rs`) and
+# their CI jobs (`codex-http` and `codex-websocket` in
+# `.github/workflows/integration.yaml`, and the Codex GPU job in
+# `.github/workflows/vllm-integration.yaml`). Codex speaks OpenAI Responses over
+# HTTP and WebSocket:
+#
+#   Codex -> Praxis /v1/responses -> backend
+#
+# Every value below was validated by hand against the pinned executable. Where
+# a value encodes observed client behavior rather than a choice, the comment
+# says so — those are the ones to re-validate when the version changes.
+
+[codex]
+# Version of the pinned release. Keep in sync with CODEX_PINNED_VERSION in
+# `tests/integration/tests/suite/harness.rs` and CODEX_VERSION in every Codex
+# CI job; the offline tests in `codex_pin.rs` enforce all three.
+#
+# There is no `major_series` tripwire: Codex is still 0.x, where any release
+# may break, so every bump re-validates the lanes. The WebSocket lane also
+# loads `fixtures/openai/responses/websocket-codex-<version>.json`, a
+# recording of this version's wire protocol, so a bump must recapture it
+# rather than rename it.
+version = "0.174.0"
+# Target triple of the pinned release archive.
+platform = "x86_64-unknown-linux-musl"
+# How CI obtains the executable.
+#
+# `github-release` downloads `archive` from the `<release_tag_prefix><version>`
+# tag of https://github.com/openai/codex and verifies it against
+# `tests/integration/fixtures/codex-cli/<version>-<platform>.sha256`.
+install = "github-release"
+release_tag_prefix = "rust-v"
+archive = "codex-x86_64-unknown-linux-musl.tar.gz"
+# Exact `codex --version` output. Observed: the product prefix is `codex-cli`,
+# not `codex`.
+version_output = "codex-cli 0.174.0"
+
+[codex.apply_patch_grammar]
+# Codex release the vendored `apply_patch.lark` grammar was transcribed from.
+# Deliberately independent of [codex].version above, which moves weekly; this
+# only changes when the grammar itself is re-vendored. See the module doc in
+# apis/src/openai/responses/openai_client_tool_compat/custom_input.rs for the
+# upstream path and license.
+source_tag = "rust-v0.144.1"
+extraction_method = "transcribed verbatim from codex-rs/core/src/tools/handlers/apply_patch.lark at the tag above"
+# sha256 of apply_patch.lark's current bytes, recomputed (not copied) at pin time.
+digest = "d6367f4826ed608c424b0a308f3d6163527df63c22513d089b91863552f8bfeb"
+# The [codex].version this provenance block was last reviewed against. A
+# version bump that doesn't update this value means nobody re-checked whether
+# the new Codex release changed apply_patch's grammar; the offline test fails
+# until a human bumps it explicitly.
+#
+# Single-quoted (TOML literal string, same value as a basic string here): a
+# double-quoted `version = "{v}"` would collide with the `cargo xtask
+# check-pins` text anchor that enforces a single `[codex].version` occurrence
+# for the automated weekly pin bump.
+#
+# Reviewed against 0.174.0: fetched codex-rs/core/assets/tools/apply_patch.lark
+# at tag rust-v0.174.0 (the grammar moved there from the src/tools/handlers path
+# above at some point after rust-v0.144.1) and confirmed it is still 578 bytes
+# with digest d6367f4826ed608c424b0a308f3d6163527df63c22513d089b91863552f8bfeb,
+# byte-identical to the vendored copy — no re-vendor needed.
+reviewed_against_version = '0.174.0'
+
+# Sanitized first Responses requests from the pinned client's shipped default
+# tool profile (config.toml sets only the model and test provider; no feature
+# or tool overrides), without and with one developer-configured MCP server. Offline
+# client-tool compatibility tests load them. The MCP capture's configured server tool
+# (`get_weather`) is deferred by Codex rather than declared in this first request —
+# the only trace is a "Deferred tool namespaces" developer-message line — so neither
+# fixture exercises namespace-tool lowering/restoration; that remains covered only by
+# the synthetic unit tests in apis/src/openai/responses/openai_client_tool_compat/tests.rs.
+# Recapture with the ignored tests in
+# `tests/integration/tests/suite/codex_default_profile_capture.rs` when Codex's
+# default tools change, and record the capturing version here. Single-quoted
+# for the same `check-pins` anchor reason as `reviewed_against_version`.
+[codex.default_profile_fixtures]
+[codex.default_profile_fixtures."default-profile-first-request.json"]
+captured_with_version = '0.172.0'
+capture_method = "codex_default_profile_capture::capture_default_profile_first_request, PRAXIS_TEST_CODEX_BIN"
+sanitized = true
+
+[codex.default_profile_fixtures."default-profile-mcp-first-request.json"]
+captured_with_version = '0.172.0'
+capture_method = "codex_default_profile_capture::capture_default_profile_with_mcp_first_request, PRAXIS_TEST_CODEX_BIN"
+sanitized = true
+
+[vllm]
+# Backend pins for the GPU lane (`vllm-gpu-codex-acceptance`). The CPU lanes
+# ignore this block; they run against a scripted backend.
+#
+# Pinned in the same two layers as the Claude Code manifest: `base_image` is the
+# upstream vLLM build, by digest, that vllm/Containerfile builds `FROM`, and
+# `baked_image` is the vllm/images.json entry the lane serves, with the weights
+# already inside. The model and its Hugging Face revision are owned by that
+# entry. The lane records the baked image it served in its acceptance results.
+base_image = "docker.io/vllm/vllm-openai:v0.34.0@sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1"
+baked_image = "text"
+# Slash-free alias the Codex provider config addresses.
+served_model_name = "qwen3-8b"
+tool_call_parser = "hermes"
+# Must equal --max-model-len below.
+context_length = 16384
+seed = 0
+
+# Unlike the Claude Code and OpenCode backends, Codex is served with thinking
+# left on and the `deepseek_r1` reasoning parser; this is the configuration the
+# lane was validated with. `--model` is the baked weights' path inside the
+# image. Do NOT add --served-model-name or --api-key here: the CI container run
+# appends both, from `served_model_name` above and the per-job ephemeral token.
+# `check-pins` enforces all three.
+[vllm.launch]
+flags = [
+  "--model", "/opt/vllm/models/Qwen/Qwen3-8B",
+  "--max-model-len", "16384",
+  "--enable-auto-tool-choice",
+  "--tool-call-parser", "hermes",
+  "--reasoning-parser", "deepseek_r1",
+  "--gpu-memory-utilization", "0.9",
+  "--seed", "0",
+]

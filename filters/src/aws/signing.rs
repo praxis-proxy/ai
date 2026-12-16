@@ -22,7 +22,7 @@
 //! and string-to-sign types private, so there is no seam at which only the
 //! cryptography could be swapped. Praxis AI performs all of its cryptography
 //! in the system OpenSSL (the validated module on a FIPS host, see
-//! `docs/fips.md`), and the FIPS build rejects a binary whose dependency
+//! `docs/operations/fips.md`), and the FIPS build rejects a binary whose dependency
 //! graph names `sha2` or `hmac` at all. Signing therefore has to be
 //! assembled here, over the OpenSSL-backed primitives in
 //! [`praxis_ai_apis::hash`]. The protocol part (canonicalization, scope,
@@ -1013,6 +1013,12 @@ mod tests {
     #[expect(clippy::too_many_lines, reason = "two scopes, each checked for key and signature")]
     fn derives_the_same_key_and_signature_as_aws_sigv4() {
         use aws_sigv4::sign::v4;
+
+        if std::env::var_os("PRAXIS_TEST_FIPS_PROVIDER").is_some() {
+            // Tests run concurrently, so do not depend on another test to
+            // install the provider before this test's first HMAC call.
+            praxis_tls::provider::install();
+        }
         for scope in [
             SigningScope {
                 region: "us-east-1",

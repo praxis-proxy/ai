@@ -85,12 +85,12 @@ jobs:
           persist-credentials: false
 
       - name: Setup Rust
-        uses: praxis-proxy/conventions/.github/actions/setup-rust@c5837c3fdd35066b05d337594fabe9d641d08df2 # v0.3.0
+        uses: praxis-proxy/conventions/.github/actions/setup-rust@bfc40bbccc0effc2ea53be93d0d415dbed50a90c # v0.8.0
         with:
           cache-suffix: openai-conformance
 
       - name: Install Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v6.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v6.0.0
         with:
           go-version: "1.26.x"
           cache: false
@@ -105,11 +105,13 @@ jobs:
         run: >-
           cargo xtask openai-conformance
           --output-json docs/conformance/openai-conformance-report.json
+          --output-badges-dir docs/conformance/badges
 
       - name: Check generated artifacts
         run: >-
           git diff --exit-code --
           docs/conformance/openai-conformance-report.json
+          docs/conformance/badges/
           docs/conformance/specs/openai-openapi.yaml
           docs/conformance/specs/openai-openapi-source.json
 

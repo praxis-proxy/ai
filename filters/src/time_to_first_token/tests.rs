@@ -5,10 +5,11 @@
 
 use bytes::Bytes;
 use http::header::HeaderValue;
-use praxis_ai_apis::promotion::MAX_PROMOTED_VALUE_LEN;
+use praxis_ai_apis::{RecordAiMetadata as _, promotion::MAX_PROMOTED_VALUE_LEN};
 use praxis_filter::{HttpFilter as _, Response};
 
 use super::*;
+use crate::test_utils::record_response_metrics;
 
 // -----------------------------------------------------------------------------
 // on_response: Activation
@@ -117,7 +118,8 @@ async fn first_non_empty_chunk_records_and_deactivates() {
 
     assert!(ctx.filter_metadata.contains_key(META_ACTIVE));
 
-    let snapshotter = record_body_with_metrics(&filter, &mut ctx, b"data: {}\n\n");
+    let snapshotter =
+        record_response_metrics(&filter, &mut ctx, Some(Bytes::from_static(b"data: {}\n\n")), false).await;
 
     assert!(
         !ctx.filter_metadata.contains_key(META_ACTIVE),
@@ -136,14 +138,15 @@ async fn first_non_empty_chunk_records_with_model_label() {
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut ctx = crate::test_utils::make_filter_context(&req);
 
-    ctx.set_metadata("openai_responses_request.model", "gpt-4o");
+    ctx.record_ai_metadata("openai_responses_request.model", "gpt-4o");
 
     let mut resp = make_response_with_content_type("text/event-stream");
     ctx.response_header = Some(&mut resp);
     drop(filter.on_response(&mut ctx).await.unwrap());
     ctx.response_header = None;
 
-    let snapshotter = record_body_with_metrics(&filter, &mut ctx, b"data: {}\n\n");
+    let snapshotter =
+        record_response_metrics(&filter, &mut ctx, Some(Bytes::from_static(b"data: {}\n\n")), false).await;
 
     let (model, _) = assert_single_ttft_histogram(&snapshotter);
     assert_eq!(model, "gpt-4o", "model label should match metadata");
@@ -161,12 +164,12 @@ async fn second_chunk_is_noop() {
     ctx.response_header = None;
 
     let mut body1 = Some(Bytes::from_static(b"data: first\n\n"));
-    drop(filter.on_response_body(&mut ctx, &mut body1, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap());
 
     assert!(!ctx.filter_metadata.contains_key(META_ACTIVE));
 
     let mut body2 = Some(Bytes::from_static(b"data: second\n\n"));
-    drop(filter.on_response_body(&mut ctx, &mut body2, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body2, false).await.unwrap());
 }
 
 #[tokio::test]
@@ -181,21 +184,21 @@ async fn empty_body_is_skipped() {
     ctx.response_header = None;
 
     let mut body_none: Option<Bytes> = None;
-    drop(filter.on_response_body(&mut ctx, &mut body_none, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body_none, false).await.unwrap());
     assert!(
         ctx.filter_metadata.contains_key(META_ACTIVE),
         "None body should not trigger recording"
     );
 
     let mut body_empty = Some(Bytes::new());
-    drop(filter.on_response_body(&mut ctx, &mut body_empty, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body_empty, false).await.unwrap());
     assert!(
         ctx.filter_metadata.contains_key(META_ACTIVE),
         "empty Bytes should not trigger recording"
     );
 
     let mut body_data = Some(Bytes::from_static(b"data: hello\n\n"));
-    drop(filter.on_response_body(&mut ctx, &mut body_data, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body_data, false).await.unwrap());
     assert!(
         !ctx.filter_metadata.contains_key(META_ACTIVE),
         "non-empty body should trigger recording"
@@ -209,7 +212,7 @@ async fn body_without_on_response_is_noop() {
     let mut ctx = crate::test_utils::make_filter_context(&req);
 
     let mut body = Some(Bytes::from_static(b"data: {}\n\n"));
-    drop(filter.on_response_body(&mut ctx, &mut body, false).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut body, false).await.unwrap());
 
     assert!(
         !ctx.filter_metadata.contains_key(META_ACTIVE),
@@ -226,8 +229,8 @@ fn resolve_model_openai() {
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut ctx = crate::test_utils::make_filter_context(&req);
 
-    ctx.set_metadata("openai_responses_request.model", "gpt-4o");
-    assert_eq!(resolve_model(&ctx), "gpt-4o");
+    ctx.record_ai_metadata("openai_responses_request.model", "gpt-4o");
+    assert_eq!(crate::llm_metrics::resolve_model(&ctx), "gpt-4o");
 }
 
 #[test]
@@ -235,8 +238,8 @@ fn resolve_model_chat_completions() {
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/chat/completions");
     let mut ctx = crate::test_utils::make_filter_context(&req);
 
-    ctx.set_metadata("openai_chat_completions_request.model", "gpt-4");
-    assert_eq!(resolve_model(&ctx), "gpt-4");
+    ctx.record_ai_metadata("openai_chat_completions_request.model", "gpt-4");
+    assert_eq!(crate::llm_metrics::resolve_model(&ctx), "gpt-4");
 }
 
 #[test]
@@ -244,9 +247,9 @@ fn resolve_model_prefers_responses_over_chat_completions() {
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut ctx = crate::test_utils::make_filter_context(&req);
 
-    ctx.set_metadata("openai_responses_request.model", "gpt-4o");
-    ctx.set_metadata("openai_chat_completions_request.model", "gpt-4");
-    assert_eq!(resolve_model(&ctx), "gpt-4o");
+    ctx.record_ai_metadata("openai_responses_request.model", "gpt-4o");
+    ctx.record_ai_metadata("openai_chat_completions_request.model", "gpt-4");
+    assert_eq!(crate::llm_metrics::resolve_model(&ctx), "gpt-4o");
 }
 
 #[test]
@@ -254,8 +257,8 @@ fn resolve_model_anthropic() {
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/messages");
     let mut ctx = crate::test_utils::make_filter_context(&req);
 
-    ctx.set_metadata("anthropic_messages_request.model", "claude-sonnet-5");
-    assert_eq!(resolve_model(&ctx), "claude-sonnet-5");
+    ctx.record_ai_metadata("anthropic_messages_request.model", "claude-sonnet-5");
+    assert_eq!(crate::llm_metrics::resolve_model(&ctx), "claude-sonnet-5");
 }
 
 #[test]
@@ -263,8 +266,8 @@ fn resolve_model_anthropic_messages_to_chat_completions() {
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut ctx = crate::test_utils::make_filter_context(&req);
 
-    ctx.set_metadata("anthropic_messages_to_chat_completions.model", "claude-haiku-4-5");
-    assert_eq!(resolve_model(&ctx), "claude-haiku-4-5");
+    ctx.record_ai_metadata("anthropic_messages_to_chat_completions.model", "claude-haiku-4-5");
+    assert_eq!(crate::llm_metrics::resolve_model(&ctx), "claude-haiku-4-5");
 }
 
 #[test]
@@ -272,9 +275,9 @@ fn resolve_model_prefers_openai_over_anthropic() {
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut ctx = crate::test_utils::make_filter_context(&req);
 
-    ctx.set_metadata("openai_responses_request.model", "gpt-4o");
-    ctx.set_metadata("anthropic_messages_request.model", "claude-sonnet-5");
-    assert_eq!(resolve_model(&ctx), "gpt-4o");
+    ctx.record_ai_metadata("openai_responses_request.model", "gpt-4o");
+    ctx.record_ai_metadata("anthropic_messages_request.model", "claude-sonnet-5");
+    assert_eq!(crate::llm_metrics::resolve_model(&ctx), "gpt-4o");
 }
 
 #[test]
@@ -282,7 +285,23 @@ fn resolve_model_unknown_fallback() {
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let ctx = crate::test_utils::make_filter_context(&req);
 
-    assert_eq!(resolve_model(&ctx), "unknown");
+    assert_eq!(crate::llm_metrics::resolve_model(&ctx), "unknown");
+}
+
+#[test]
+fn resolve_model_ignores_raw_x_model_header() {
+    let mut req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
+    req.headers.insert(
+        http::header::HeaderName::from_static("x-model"),
+        HeaderValue::from_static("client-claimed-model"),
+    );
+    let ctx = crate::test_utils::make_filter_context(&req);
+
+    assert_eq!(
+        crate::llm_metrics::resolve_model(&ctx),
+        "unknown",
+        "a raw client X-Model request header must never become a metric label"
+    );
 }
 
 #[test]
@@ -290,8 +309,8 @@ fn resolve_model_rejects_control_characters() {
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut ctx = crate::test_utils::make_filter_context(&req);
 
-    ctx.set_metadata("anthropic_messages_to_chat_completions.model", "model\ninjection");
-    assert_eq!(resolve_model(&ctx), "unknown");
+    ctx.record_ai_metadata("anthropic_messages_to_chat_completions.model", "model\ninjection");
+    assert_eq!(crate::llm_metrics::resolve_model(&ctx), "unknown");
 }
 
 #[test]
@@ -300,8 +319,8 @@ fn resolve_model_rejects_oversized_value() {
     let mut ctx = crate::test_utils::make_filter_context(&req);
 
     let long_model = "a".repeat(MAX_PROMOTED_VALUE_LEN + 1);
-    ctx.set_metadata("openai_responses_request.model", &long_model);
-    assert_eq!(resolve_model(&ctx), "unknown");
+    ctx.record_ai_metadata("openai_responses_request.model", &long_model);
+    assert_eq!(crate::llm_metrics::resolve_model(&ctx), "unknown");
 }
 
 #[test]
@@ -310,8 +329,8 @@ fn resolve_model_accepts_max_length_value() {
     let mut ctx = crate::test_utils::make_filter_context(&req);
 
     let model = "a".repeat(MAX_PROMOTED_VALUE_LEN);
-    ctx.set_metadata("openai_responses_request.model", &model);
-    assert_eq!(resolve_model(&ctx), model);
+    ctx.record_ai_metadata("openai_responses_request.model", &model);
+    assert_eq!(crate::llm_metrics::resolve_model(&ctx), model);
 }
 
 // -----------------------------------------------------------------------------
@@ -340,7 +359,10 @@ fn name_returns_time_to_first_token() {
 #[test]
 fn response_body_access_is_read_only() {
     let filter = TimeToFirstTokenFilter;
-    assert_eq!(filter.response_body_access(), BodyAccess::ReadOnly);
+    assert_eq!(
+        filter.response_body_access(),
+        BodyAccess::ReadOnly(praxis_filter::BodyRequirement::Optional)
+    );
 }
 
 // -----------------------------------------------------------------------------
@@ -360,20 +382,6 @@ fn make_response_with_status_and_content_type(status: http::StatusCode, ct: &str
     };
     resp.headers.insert("content-type", HeaderValue::from_str(ct).unwrap());
     resp
-}
-
-fn record_body_with_metrics(
-    filter: &TimeToFirstTokenFilter,
-    ctx: &mut HttpFilterContext<'_>,
-    chunk: &'static [u8],
-) -> metrics_util::debugging::Snapshotter {
-    let recorder = metrics_util::debugging::DebuggingRecorder::new();
-    let snapshotter = recorder.snapshotter();
-    metrics::with_local_recorder(&recorder, || {
-        let mut body = Some(Bytes::from(chunk));
-        drop(filter.on_response_body(ctx, &mut body, false).unwrap());
-    });
-    snapshotter
 }
 
 fn assert_single_ttft_histogram(snapshotter: &metrics_util::debugging::Snapshotter) -> (String, Vec<f64>) {

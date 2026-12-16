@@ -25,9 +25,9 @@
 # offline test `pin_toml_version_matches_harness_const` enforces the pair.
 #
 # NOTE: `opencode --version` prints the bare version with NO product prefix
-# (`1.18.35`, not `opencode 1.18.35`). Unlike the Codex pin, an equality check
+# (`1.19.3`, not `opencode 1.19.3`). Unlike the Codex pin, an equality check
 # against a prefixed string would never match.
-version = "1.18.35"
+version = "1.19.6"
 # Platform slug the pinned build targets.
 platform = "linux-x64"
 # How CI obtains the executable.
@@ -55,10 +55,11 @@ npm_package = "opencode-ai"
 # Required only when `install = "github-release"`.
 url = ""
 sha256 = ""
-# Major-series tripwire. The `config` plugin hook used by
-# `[opencode.auth.plugin]` is a 1.x contract; OpenCode 2.x requires a different
-# plugin implementation (see the migration guide linked from the client guide).
-# A bump across this boundary must rewrite the plugin, not just the version.
+# Major-series tripwire. The `provider.<id>.options` recipes this suite drives
+# (and the `{env:...}` config substitution) are 1.x contracts; OpenCode 2.x
+# replaces the provider schema entirely (see the migration guide linked from
+# the client guide). A bump across this boundary must rewrite the lanes' client
+# configuration, not just the version.
 major_series = 1
 
 [opencode.launch]
@@ -75,16 +76,11 @@ prompt_is_positional = true
 #   success: step_start -> text (assistant text at `part.text`) -> step_finish
 #   failure: error (name=APIError, with statusCode and metadata.url)
 format = "json"
-# Global flags (NOT `run` flags). `--print-logs` is mandatory for the plugin
-# lane: a failing plugin is otherwise completely silent (see
-# `[opencode.auth.plugin] fail_open` below).
+# Global flags (NOT `run` flags). `--print-logs` keeps client diagnostics on
+# stderr; without it a config or provider failure is completely silent.
 log_level = "ERROR"
 global_flags = ["--print-logs", "--log-level"]
 run_flags = ["--model", "--format"]
-# `--pure` runs without external plugins. Verified: with a plugin present,
-# `--pure` sends NO plugin-supplied credential, which is what makes the
-# inversion assertion in the headers lane meaningful.
-pure_flag = "--pure"
 # Exit codes are meaningful and safe to assert on:
 #   0 = success, 1 = unknown model, 1 = unknown provider, 1 = backend 401.
 # A 401 additionally emits an `error` event on stdout.
@@ -107,50 +103,36 @@ probes_models_endpoint = false
 [opencode.launch.stdin]
 must_be_null = true
 
-[opencode.auth.plugin]
-# The documented path: a `config` hook that attaches the gateway Basic
-# credential at runtime. Verified working on the pinned version.
-plugin_file = "praxis-auth.ts"
-config_file = "opencode.jsonc"
-hook = "config"
-# Loaded via the config `plugin` array as a path relative to the config dir.
-plugin_reference = "./praxis-auth.ts"
+[opencode.auth.options_headers]
+# The documented path: the gateway Basic credential rides
+# `provider.<id>.options.headers.Authorization`, read from the environment at
+# config-load time through `{env:PRAXIS_GATEWAY_AUTH}` substitution. Verified
+# working on the pinned version, end to end by the CPU lane.
+scope = "provider.<id>.options.headers"
+header_name = "Authorization"
+env_var = "PRAXIS_GATEWAY_AUTH"
 doc = "docs/developing/cli-vllm-through-praxis.md"
-# The fixture beside this manifest is asserted byte-equal to the sole
-# ```typescript block in the doc by `documented_plugin_matches_fixture`. That
-# assertion is what makes "the test validates the documentation" true; without
-# it the test would merely validate its own private copy.
-fixture = "praxis-auth.ts"
-# Environment the documented plugin reads.
-env_password = "GATEWAY_AUTH_PASSWORD"
-env_trusted_url = "PRAXIS_BASE_URL"
 #
-# !! THE PLUGIN IS NOT FAIL-CLOSED. !!
+# The published schema does NOT declare `headers` under provider options (it
+# names only apiKey, baseURL, enterpriseUrl, setCacheKey, timeout,
+# headerTimeout, chunkTimeout). The key works anyway because OpenCode passes
+# the whole `options` record through to the `@ai-sdk/openai-compatible`
+# factory, which accepts `headers`: source-verified at v1.18.35 and v1.19.3
+# (`resolveSDK` spreads `{ name, ...options }` into the factory with no key
+# filtering) and live-verified against the pinned version. An OpenCode release that started validating
+# provider options against the schema would drop the key; the per-model
+# `headers` map in `[opencode.auth.headers]` is the schema-declared fallback.
 #
-# When the hook throws — a `baseURL` that does not match `PRAXIS_BASE_URL`, or
-# an unset `GATEWAY_AUTH_PASSWORD` — OpenCode logs `plugin config hook failed`
-# and CONTINUES, sending the turn with no `Authorization` header at all. It
-# exits 0, emits no `error` event, and ends the stream with `step_finish`, so
-# the run looks successful. The log line appears ONLY with `--print-logs`.
-#
-# Consequences, both load-bearing for the tests:
-#   1. Exit status is NOT a valid auth oracle. The plugin lane must assert the
-#      `Authorization` header on EVERY captured request.
-#   2. The lane must also assert stderr is free of `plugin_failure_log`, so a
-#      silently broken plugin fails for the right reason.
-#
-# The destination check is therefore defence in depth, not an enforcing
-# control: it withholds the credential from an untrusted host but does not stop
-# the request reaching it.
-fail_open = true
-plugin_failure_log = "plugin config hook failed"
+# An UNSET variable substitutes to an EMPTY string — not an error — so the
+# request carries an empty `Authorization` header and the gateway rejects the
+# turn with a bare 401. The CPU inversion lane
+# (`pinned_opencode_missing_env_substitution_is_rejected`) asserts exactly
+# that, proving the credential comes from the environment and nowhere else.
 
 [opencode.auth.headers]
-# The plugin-free alternative. `provider.<id>.options` has NO `headers` key
-# (only apiKey, baseURL, enterpriseUrl, setCacheKey, timeout, headerTimeout,
-# chunkTimeout), but a PER-MODEL `headers` map is part of the published schema
-# and is honored. Verified: the Basic credential reaches the backend with
-# `--pure` and no plugin involved.
+# The schema-declared alternative: a PER-MODEL `headers` map is part of the
+# published schema and is honored. Verified: the Basic credential reaches the
+# backend with no provider-option involvement.
 scope = "provider.<id>.models.<model>.headers"
 header_name = "Authorization"
 schema_url = "https://opencode.ai/config.json"
@@ -220,18 +202,20 @@ permission_env = "OPENCODE_PERMISSION"
 # Backend pins for the GPU nightly lane (`vllm-gpu-opencode-acceptance`). The
 # CPU lane ignores this block entirely; it runs against a scripted backend.
 #
-# Pinned by digest, and deliberately the SAME image the Claude acceptance job
-# uses, so both jobs share the warmed on-disk Hugging Face cache on the
-# ephemeral GPU runner rather than each pulling multi-gigabyte weights.
-image = "docker.io/vllm/vllm-openai:v0.29.0-cu129@sha256:7ef5a35d1ef8ce2cf9d671dd91eec6e367c5849262e0362b4d3d4a26be0d87d2"
-# Weights, and the exact alias they are served under. The alias is slash-free
+# Pinned in the same two layers as the Claude Code manifest: `base_image` is
+# the upstream vLLM build, by digest, that vllm/Containerfile builds `FROM`, and
+# `baked_image` is the vllm/images.json entry the lane serves, with the weights
+# already inside. The lane records the baked image it served in its acceptance
+# results. The cu129 variant resolves a CUDA 13 torchcodec wheel that cannot
+# load without libnvrtc.so.13.
+base_image = "docker.io/vllm/vllm-openai:v0.34.0@sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1"
+baked_image = "text"
+# The exact alias the baked weights are served under. The alias is slash-free
 # and matches `[opencode.provider] model_id`: the client addresses the model as
-# `<provider_id>/<model_id>`, so a name containing "/" is unaddressable.
-model = "Qwen/Qwen3-8B"
+# `<provider_id>/<model_id>`, so a name containing "/" is unaddressable. The
+# model and its Hugging Face revision are owned by the `baked_image` entry in
+# vllm/images.json.
 served_model_name = "qwen3-8b"
-# HF commit the served weights resolve to. Documentary, recorded during
-# qualification; NOT an exported pin and NOT a launch flag.
-model_revision = "TBD-at-qualification"
 # Tool-calling must be served or the tool-call scenario silently degrades to a
 # plain text turn and proves nothing. The `pins` job asserts this is non-empty
 # and that --enable-auto-tool-choice is present in the launch flags.
@@ -248,12 +232,14 @@ seed = 0
 # `--default-chat-template-kwargs` were validated together; change them as a
 # pair.
 #
-# Do NOT add --served-model-name or --api-key here: the CI container run
-# appends both separately, from `served_model_name` above and the per-job
-# ephemeral token, and duplicating them would pass the flag twice.
+# `--model` is the baked weights' path inside the image. Do NOT add
+# --served-model-name or --api-key here: the CI container run appends both
+# separately, from `served_model_name` above and the per-job ephemeral token,
+# and duplicating them would pass the flag twice. `check-pins` enforces all
+# three.
 [vllm.launch]
 flags = [
-  "--model", "Qwen/Qwen3-8B",
+  "--model", "/opt/vllm/models/Qwen/Qwen3-8B",
   "--max-model-len", "32768",
   "--enable-auto-tool-choice",
   "--tool-call-parser", "hermes",

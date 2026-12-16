@@ -78,6 +78,16 @@ impl Framing {
     pub(super) fn has_incomplete_frame(&self) -> bool {
         self.parser.has_incomplete_frame()
     }
+
+    /// Bytes still owned by an incomplete frame after a callback.
+    pub(super) fn retained_capacity_bytes(&self) -> usize {
+        self.parser.retained_capacity_bytes()
+    }
+
+    /// Bytes in an unfinished frame that can expand when the next chunk lands.
+    pub(super) fn buffered_bytes(&self) -> usize {
+        self.parser.buffered_bytes()
+    }
 }
 
 /// Translate a parser error into a framing error the state machine understands.
@@ -122,6 +132,29 @@ mod tests {
         let frames = framing.push(b"\n\n", 0, WIDE_FRAMES).unwrap();
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0].data, b"{\"a\":1}");
+    }
+
+    #[test]
+    fn colonless_data_is_preserved_and_counted() -> Result<(), FramingError> {
+        let mut framing = Framing::new(4096);
+        let frames = framing.push(b"data: first\ndata\ndata: last\n\n", 0, WIDE_FRAMES)?;
+        assert_eq!(frames.len(), 1, "multiline data must dispatch one record");
+        assert_eq!(
+            frames[0].data, b"first\n\nlast",
+            "colonless data must contribute an empty line"
+        );
+        assert!(
+            matches!(
+                framing.push(b"data\n\n", 1, 1),
+                Err(FramingError::FrameLimit { count: 2, limit: 1 })
+            ),
+            "an empty data record must count against the frame limit"
+        );
+        assert!(
+            !framing.has_incomplete_frame(),
+            "a rejected complete record must leave no pending frame"
+        );
+        Ok(())
     }
 
     #[test]

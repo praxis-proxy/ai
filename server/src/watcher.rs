@@ -53,6 +53,11 @@ pub(crate) struct WatcherParams {
     /// KV store registry, preserved across reloads.
     pub(crate) kv_stores: praxis_core::kv::KvStoreRegistry,
 
+    /// In-flight per-model request tracker, preserved across reloads so a
+    /// reload does not reset counts for requests the old pipeline still has
+    /// in flight.
+    pub(crate) inflight_registry: praxis_ai_filters::InFlightRegistry,
+
     /// Live pipeline storage, swapped atomically on reload.
     pub(crate) pipelines: Arc<ListenerPipelines>,
 
@@ -132,6 +137,7 @@ async fn run_event_loop(rx: &mut mpsc::Receiver<()>, params: &WatcherParams) {
                     &params.pipelines,
                     &params.health_shutdown,
                     &params.kv_stores,
+                    &params.inflight_registry,
                     &params.subrequest_client,
                     &params.store_reload,
                     &params.health_slot,
@@ -145,23 +151,8 @@ async fn run_event_loop(rx: &mut mpsc::Receiver<()>, params: &WatcherParams) {
     }
 }
 
-/// Read the config file, parse it, and attempt a reload.
-#[expect(
-    clippy::too_many_arguments,
-    clippy::too_many_lines,
-    reason = "orchestration function"
-)]
-fn handle_reload(
-    config_path: &PathBuf,
-    current_config: &mut Config,
-    registry: &FilterRegistry,
-    pipelines: &ListenerPipelines,
-    health_shutdown: &Arc<Mutex<CancellationToken>>,
-    kv_stores: &praxis_core::kv::KvStoreRegistry,
-    subrequest_client: &praxis_core::subrequest::SubRequestClient,
-    store_reload: &crate::StoreReloadHandle,
-    health_slot: &crate::SharedHealthRegistry,
-) {
+/// Read and parse the candidate configuration.
+fn read_candidate(config_path: &PathBuf) -> Option<Config> {
     let content = match std::fs::read_to_string(config_path) {
         Ok(c) => c,
         Err(e) => {
@@ -170,20 +161,39 @@ fn handle_reload(
                 error = %e,
                 "failed to read config file for reload"
             );
-            return;
+            return None;
         },
     };
 
-    let new_config = match Config::from_yaml(&content) {
-        Ok(c) => c,
+    match Config::from_yaml(&content) {
+        Ok(c) => Some(c),
         Err(e) => {
             error!(
                 path = %config_path.display(),
                 error = %e,
                 "config reload failed: invalid config"
             );
-            return;
+            None
         },
+    }
+}
+
+/// Read the config file, parse it, and attempt a reload.
+#[expect(clippy::too_many_arguments, reason = "orchestration function")]
+fn handle_reload(
+    config_path: &PathBuf,
+    current_config: &mut Config,
+    registry: &FilterRegistry,
+    pipelines: &ListenerPipelines,
+    health_shutdown: &Arc<Mutex<CancellationToken>>,
+    kv_stores: &praxis_core::kv::KvStoreRegistry,
+    inflight_registry: &praxis_ai_filters::InFlightRegistry,
+    subrequest_client: &praxis_core::subrequest::SubRequestClient,
+    store_reload: &crate::StoreReloadHandle,
+    health_slot: &crate::SharedHealthRegistry,
+) {
+    let Some(new_config) = read_candidate(config_path) else {
+        return;
     };
 
     match reload_pipelines(
@@ -193,6 +203,7 @@ fn handle_reload(
         pipelines,
         health_shutdown,
         kv_stores,
+        inflight_registry,
         subrequest_client,
         store_reload,
         health_slot,
@@ -310,8 +321,15 @@ mod tests {
         let health_registry = Arc::new(std::collections::HashMap::new());
         let kv_stores = praxis_core::kv::KvStoreRegistry::new();
         let pipelines = Arc::new(
-            crate::pipelines::resolve_pipelines(&config, &registry, &health_registry, &kv_stores, &test_client())
-                .unwrap(),
+            crate::pipelines::resolve_pipelines(
+                &config,
+                &registry,
+                &health_registry,
+                &kv_stores,
+                &empty_inflight_registry(),
+                &test_client(),
+            )
+            .unwrap(),
         );
         let health_shutdown = Arc::new(Mutex::new(CancellationToken::new()));
         let shutdown = CancellationToken::new();
@@ -321,6 +339,7 @@ mod tests {
             health_shutdown,
             initial_config: config,
             kv_stores: praxis_core::kv::KvStoreRegistry::new(),
+            inflight_registry: empty_inflight_registry(),
             pipelines,
             registry,
             shutdown: shutdown.clone(),
@@ -335,6 +354,83 @@ mod tests {
         assert!(result.is_ok(), "watcher thread should exit cleanly on cancel");
     }
 
+    #[cfg(feature = "llmd-ext-proc")]
+    #[tokio::test]
+    async fn reload_enables_endpoint_picker_without_work_stealing() {
+        const STARTUP: &str = r#"
+runtime:
+  work_stealing: false
+listeners:
+  - name: web
+    address: "127.0.0.1:8080"
+    filter_chains: [main]
+filter_chains:
+  - name: main
+    filters:
+      - filter: static_response
+        status: 200
+"#;
+        const ENABLES_ENDPOINT_PICKER: &str = r#"
+runtime:
+  work_stealing: false
+listeners:
+  - name: web
+    address: "127.0.0.1:8080"
+    filter_chains: [main]
+filter_chains:
+  - name: main
+    filters:
+      - filter: ext_proc
+        target: "http://127.0.0.1:50051"
+        endpoint_picker_protocol: true
+        processing_mode:
+          request_body_mode: full_duplex_streamed
+          response_header_mode: send
+          response_body_mode: full_duplex_streamed
+      - filter: static_response
+        status: 200
+"#;
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("praxis.yaml");
+        std::fs::write(&config_path, ENABLES_ENDPOINT_PICKER).unwrap();
+
+        let startup = Config::from_yaml(STARTUP).unwrap();
+        let client = test_client();
+        let registry = crate::build_full_registry(&client);
+        let kv_stores = praxis_core::kv::KvStoreRegistry::new();
+        let pipelines = crate::pipelines::resolve_pipelines(
+            &startup,
+            &registry,
+            &Arc::new(std::collections::HashMap::new()),
+            &kv_stores,
+            &empty_inflight_registry(),
+            &client,
+        )
+        .unwrap();
+        let old_ptr = Arc::as_ptr(&pipelines.get("web").unwrap().load());
+        let mut current_config = startup.clone();
+
+        handle_reload(
+            &config_path,
+            &mut current_config,
+            &registry,
+            &pipelines,
+            &Arc::new(Mutex::new(CancellationToken::new())),
+            &kv_stores,
+            &empty_inflight_registry(),
+            &client,
+            &crate::StoreReloadHandle::default(),
+            &crate::SharedHealthRegistry::default(),
+        );
+
+        assert_ne!(
+            Arc::as_ptr(&pipelines.get("web").unwrap().load()),
+            old_ptr,
+            "reload should install the endpoint picker pipeline"
+        );
+        assert_eq!(current_config.filter_chains[0].filters[0].filter_type, "ext_proc");
+    }
+
     #[test]
     fn watcher_reloads_on_file_change() {
         let dir = tempfile::tempdir().unwrap();
@@ -346,8 +442,15 @@ mod tests {
         let health_registry = Arc::new(std::collections::HashMap::new());
         let kv_stores = praxis_core::kv::KvStoreRegistry::new();
         let pipelines = Arc::new(
-            crate::pipelines::resolve_pipelines(&config, &registry, &health_registry, &kv_stores, &test_client())
-                .unwrap(),
+            crate::pipelines::resolve_pipelines(
+                &config,
+                &registry,
+                &health_registry,
+                &kv_stores,
+                &empty_inflight_registry(),
+                &test_client(),
+            )
+            .unwrap(),
         );
         let old_ptr = Arc::as_ptr(&pipelines.get("web").unwrap().load());
         let health_shutdown = Arc::new(Mutex::new(CancellationToken::new()));
@@ -358,6 +461,7 @@ mod tests {
             health_shutdown,
             initial_config: config,
             kv_stores: praxis_core::kv::KvStoreRegistry::new(),
+            inflight_registry: empty_inflight_registry(),
             pipelines: Arc::clone(&pipelines),
             registry: Arc::clone(&registry),
             shutdown: shutdown.clone(),
@@ -391,8 +495,15 @@ mod tests {
         let health_registry = Arc::new(std::collections::HashMap::new());
         let kv_stores = praxis_core::kv::KvStoreRegistry::new();
         let pipelines = Arc::new(
-            crate::pipelines::resolve_pipelines(&config, &registry, &health_registry, &kv_stores, &test_client())
-                .unwrap(),
+            crate::pipelines::resolve_pipelines(
+                &config,
+                &registry,
+                &health_registry,
+                &kv_stores,
+                &empty_inflight_registry(),
+                &test_client(),
+            )
+            .unwrap(),
         );
         let old_ptr = Arc::as_ptr(&pipelines.get("web").unwrap().load());
         let health_shutdown = Arc::new(Mutex::new(CancellationToken::new()));
@@ -403,6 +514,7 @@ mod tests {
             health_shutdown,
             initial_config: config,
             kv_stores: praxis_core::kv::KvStoreRegistry::new(),
+            inflight_registry: empty_inflight_registry(),
             pipelines: Arc::clone(&pipelines),
             registry: Arc::clone(&registry),
             shutdown: shutdown.clone(),
@@ -465,9 +577,17 @@ mod tests {
         let registry = Arc::new(FilterRegistry::with_builtins());
         let health_registry = Arc::new(std::collections::HashMap::new());
         let kv_stores = praxis_core::kv::KvStoreRegistry::new();
+        let inflight_registry = empty_inflight_registry();
         let pipelines = Arc::new(
-            crate::pipelines::resolve_pipelines(&config, &registry, &health_registry, &kv_stores, &test_client())
-                .unwrap(),
+            crate::pipelines::resolve_pipelines(
+                &config,
+                &registry,
+                &health_registry,
+                &kv_stores,
+                &inflight_registry,
+                &test_client(),
+            )
+            .unwrap(),
         );
         let health_shutdown = Arc::new(Mutex::new(CancellationToken::new()));
         let shutdown = CancellationToken::new();
@@ -477,6 +597,7 @@ mod tests {
             health_shutdown,
             initial_config: config,
             kv_stores,
+            inflight_registry,
             pipelines,
             registry,
             shutdown: shutdown.clone(),
@@ -539,6 +660,11 @@ mod tests {
     fn test_client() -> praxis_core::subrequest::SubRequestClient {
         praxis_tls::provider::install();
         praxis_core::subrequest::SubRequestClient::new(praxis_core::subrequest::SubRequestConnector::new(8, None))
+    }
+
+    /// Throwaway in-flight registry for tests that don't exercise it.
+    fn empty_inflight_registry() -> praxis_ai_filters::InFlightRegistry {
+        praxis_ai_filters::InFlightRegistry::new()
     }
 
     /// Valid YAML config for watcher tests.

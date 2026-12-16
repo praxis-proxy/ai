@@ -3,6 +3,10 @@
 
 //! Backend provisioning and lifecycle for praxis-ai persisted state.
 //!
+//! Internal, unstable implementation crate: unpublished (`publish = false`), a
+//! first-party workspace detail with no external API surface and no semver
+//! promise.
+//!
 //! Backend-agnostic and crypto-free: it depends only on the praxis-ai-store
 //! interface and routes inline configuration to injected [`StoreBackendFactory`]
 //! implementations that binaries supply. It builds and validates backends
@@ -20,7 +24,7 @@ use std::{
 
 use dashmap::{DashMap, mapref::entry::Entry as MapEntry};
 use praxis_ai_store::{
-    BackendError, EffectiveConfigKey, PersistedStateBackend, ProvisionedBackend, RetireBackend, StoreBackendFactory,
+    BackendError, BackendHandle, EffectiveConfigKey, ProvisionedBackend, RetireBackend, StoreBackendFactory,
     StoreRegistry,
 };
 use serde_json::Value;
@@ -90,7 +94,7 @@ impl Default for RetryPolicy {
 /// A cached backend and the count of live generations referencing it.
 struct CachedBackend {
     /// Shared combined backend handle.
-    backend: Arc<dyn PersistedStateBackend>,
+    backend: BackendHandle,
     /// Hook invoked once the last generation releases this backend.
     retire: Arc<dyn RetireBackend>,
     /// Number of live pipeline generations holding this backend.
@@ -282,7 +286,7 @@ impl BackendCache {
                     return Err(e);
                 },
             };
-            if registry.register(&r.name, backend).is_err() {
+            if registry.register_handle(&r.name, backend).is_err() {
                 for name in &registered {
                     registry.deregister(name);
                 }
@@ -345,7 +349,7 @@ impl BackendCache {
         r: &StoreRef,
         this_gen: &mut HashSet<CacheKey>,
         held: &mut Vec<CacheKey>,
-    ) -> Result<Arc<dyn PersistedStateBackend>, ProvisionError> {
+    ) -> Result<BackendHandle, ProvisionError> {
         let factory = self
             .factories
             .get(&r.backend_id)
@@ -426,9 +430,9 @@ impl BackendCache {
         ckey: &CacheKey,
         this_gen: &mut HashSet<CacheKey>,
         held: &mut Vec<CacheKey>,
-    ) -> Option<Arc<dyn PersistedStateBackend>> {
+    ) -> Option<BackendHandle> {
         let mut entry = self.entries.get_mut(ckey)?;
-        let backend = Arc::clone(&entry.backend);
+        let backend = entry.backend.clone();
         if this_gen.insert(ckey.clone()) {
             entry.refcount += 1;
             held.push(ckey.clone());
@@ -444,10 +448,10 @@ impl BackendCache {
         built: ProvisionedBackend,
         this_gen: &mut HashSet<CacheKey>,
         held: &mut Vec<CacheKey>,
-    ) -> Arc<dyn PersistedStateBackend> {
+    ) -> BackendHandle {
         match self.entries.entry(ckey.clone()) {
             MapEntry::Occupied(mut occ) => {
-                let backend = Arc::clone(&occ.get().backend);
+                let backend = occ.get().backend.clone();
                 if this_gen.insert(ckey) {
                     occ.get_mut().refcount += 1;
                     held.push(occ.key().clone());
@@ -458,7 +462,7 @@ impl BackendCache {
                 backend
             },
             MapEntry::Vacant(vac) => {
-                let backend = Arc::clone(&built.backend);
+                let backend = built.backend.clone();
                 this_gen.insert(ckey.clone());
                 held.push(ckey);
                 vac.insert(CachedBackend {
@@ -530,9 +534,12 @@ async fn release_into(entries: &DashMap<CacheKey, CachedBackend>, keys: &[CacheK
 #[expect(clippy::allow_attributes, reason = "blanket test suppressions")]
 #[allow(clippy::expect_used, clippy::panic, reason = "tests")]
 mod tests {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::{Duration, Instant},
     };
 
     use async_trait::async_trait;
@@ -599,7 +606,7 @@ mod tests {
 
         fn ok_backend(&self) -> ProvisionedBackend {
             ProvisionedBackend {
-                backend: Arc::new(InMemoryStore::new()),
+                backend: BackendHandle::persisted_state(Arc::new(InMemoryStore::new())),
                 retire: Arc::new(CountingRetire {
                     retires: Arc::clone(&self.retires),
                 }),
@@ -659,7 +666,7 @@ mod tests {
                 return Err(BackendError::Unavailable("singleflight winner failed".to_owned()));
             }
             Ok(ProvisionedBackend {
-                backend: Arc::new(InMemoryStore::new()),
+                backend: BackendHandle::persisted_state(Arc::new(InMemoryStore::new())),
                 retire: Arc::new(CountingRetire {
                     retires: Arc::new(AtomicUsize::new(0)),
                 }),
@@ -682,6 +689,30 @@ mod tests {
             name: Arc::from(name),
             backend_id: Arc::from(backend_id),
             config: json!({ "url": url }),
+        }
+    }
+
+    /// How long a test waits for a second provision to join a cold build.
+    const PARTICIPANT_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+    /// Wait for a second provision to join some key's singleflight wave, and
+    /// report whether it did within [`PARTICIPANT_JOIN_TIMEOUT`].
+    ///
+    /// Bounded by time, not by a yield count: on a multi-threaded runtime the
+    /// joining task runs on another worker, and under coverage instrumentation
+    /// on a busy runner it can take longer than any fixed number of yields to
+    /// get scheduled.
+    async fn second_participant_joined(cache: &BackendCache) -> bool {
+        let deadline = Instant::now() + PARTICIPANT_JOIN_TIMEOUT;
+        loop {
+            let joined = cache
+                .initializers
+                .iter()
+                .any(|entry| entry.value().participants.load(Ordering::Acquire) >= 2);
+            if joined || Instant::now() >= deadline {
+                return joined;
+            }
+            tokio::task::yield_now().await;
         }
     }
 
@@ -871,18 +902,10 @@ mod tests {
             }
         });
         second_started.wait().await;
-        let mut waiter_observed = false;
-        for _ in 0..1_000 {
-            waiter_observed = cache
-                .initializers
-                .iter()
-                .any(|entry| entry.value().participants.load(Ordering::Acquire) >= 2);
-            if waiter_observed {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-        assert!(waiter_observed, "second provision must wait on the cold build");
+        assert!(
+            second_participant_joined(&cache).await,
+            "second provision must wait on the cold build"
+        );
         assert_eq!(
             builds.load(Ordering::SeqCst),
             1,
@@ -925,18 +948,10 @@ mod tests {
             let cache = Arc::clone(&cache);
             async move { cache.provision(&[store_ref("second", "singleflight", "unused")]).await }
         });
-        let mut waiter_observed = false;
-        for _ in 0..1_000 {
-            waiter_observed = cache
-                .initializers
-                .iter()
-                .any(|entry| entry.value().participants.load(Ordering::Acquire) >= 2);
-            if waiter_observed {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-        assert!(waiter_observed, "second provision must queue behind the failing winner");
+        assert!(
+            second_participant_joined(&cache).await,
+            "second provision must queue behind the failing winner"
+        );
 
         factory.release.add_permits(1);
         let first_error = first
@@ -990,16 +1005,10 @@ mod tests {
             let cache = Arc::clone(&cache);
             async move { cache.provision(&[store_ref("waiter", "singleflight", "unused")]).await }
         });
-        for _ in 0..1_000 {
-            if cache
-                .initializers
-                .iter()
-                .any(|entry| entry.value().participants.load(Ordering::Acquire) >= 2)
-            {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
+        assert!(
+            second_participant_joined(&cache).await,
+            "waiter must reach the winner's initializer"
+        );
         assert_eq!(
             cache
                 .initializers

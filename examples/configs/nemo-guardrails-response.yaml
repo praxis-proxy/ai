@@ -1,15 +1,27 @@
 # Guardrails (NeMo) - Response Phase Only
 #
 # Evaluates upstream responses against a NeMo Guardrails service.
-# Request-side guardrails are disabled so the request always reaches
-# the upstream. This config is used by integration tests to verify
-# response-phase behavior in isolation.
+# Request-side guardrails are disabled. Non-streaming requests reach the upstream.
+# Requests with `stream: true` are rejected before forwarding because response
+# guardrails cannot evaluate SSE responses.
+# This config is used by integration tests to verify response-phase behavior in isolation.
+#
+# NeMo is called with no credentials. When kube-rbac-proxy protects NeMo,
+# use nemo-guardrails-service-account.yaml.
 #
 #   Response phase:
 #     passed   - response forwarded to the client unchanged
 #     blocked  - response body replaced with a JSON error payload
 #                (status remains 200 because headers are already committed)
-#     modified - redaction verdict recorded; original body forwarded until #49
+#     modified - supported single-text Responses and Anthropic outputs, and
+#                safe Chat Completions choices, are rewritten with masked text
+#     provider HTTP error - response body replaced with a JSON error payload
+#                (same as blocked; headers are already committed)
+#
+# Each readable Responses reasoning part or Anthropic thinking block gets its own
+# output check, alongside the answer. Use released NeMo 0.24.0 or a compatible
+# server that honors rail_types for mixed-role checks. A reasoning mask rejects
+# the response. A safe answer mask preserves earlier thinking and opaque state.
 
 listeners:
   - name: gateway
@@ -20,9 +32,11 @@ listeners:
 filter_chains:
   - name: nemo-guardrails-response
     filters:
+      # Publishes the trusted operation identity used to select the response
+      # message extractor. It must run before ai_guardrails.
+      - filter: ai_operation
+
       - filter: ai_guardrails
-        # Optional. Omit for an empty pass-through chain; configure one when
-        # NeMo callouts need credentials, tracing, or destination policy.
         outbound_chain: nemo-outbound
         provider:
           type: nemo
@@ -47,6 +61,7 @@ filter_chains:
             endpoints:
               - "127.0.0.1:3000"
 
+  # Observability for NeMo callouts. This chain carries no credentials.
   - name: nemo-outbound
     filters:
       - filter: request_id

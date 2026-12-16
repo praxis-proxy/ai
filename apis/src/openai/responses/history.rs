@@ -45,23 +45,6 @@ impl MessageHistory {
         self.0.get(index).map(AsRef::as_ref)
     }
 
-    /// Find the highest position whose contiguous run equals `needle`.
-    #[must_use]
-    pub fn rposition_run(&self, needle: &[Value]) -> Option<usize> {
-        let needle_len = needle.len();
-        if needle_len == 0 || needle_len > self.0.len() {
-            return None;
-        }
-        (0..=self.0.len().saturating_sub(needle_len)).rev().find(|&start| {
-            (0..needle_len).all(|offset| {
-                self.0
-                    .get(start + offset)
-                    .zip(needle.get(offset))
-                    .is_some_and(|(item, want)| item.as_ref() == want)
-            })
-        })
-    }
-
     /// Mutably borrow one item, copying its payload only if shared.
     pub fn get_mut(&mut self, index: usize) -> Option<&mut Value> {
         self.0.get_mut(index).map(Arc::make_mut)
@@ -81,6 +64,12 @@ impl MessageHistory {
     }
 
     /// Append an owned item.
+    #[cfg(any(
+        test,
+        feature = "store",
+        feature = "openai-agentic-loop",
+        feature = "openai-mcp-tools"
+    ))]
     pub fn push(&mut self, item: Value) {
         self.0.push(Arc::new(item));
     }

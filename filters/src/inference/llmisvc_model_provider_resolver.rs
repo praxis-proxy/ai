@@ -8,11 +8,10 @@
 use async_trait::async_trait;
 use bytes::Bytes;
 use http::HeaderName;
-use praxis_ai_apis::json_body::replace_json_body;
+use praxis_ai_apis::{RecordAiMetadata as _, json_body::replace_json_body};
 use praxis_filter::{
-    BodyAccess, BodyMode, FilterAction, FilterError, HttpFilter, HttpFilterContext, PendingHeaderResult,
-    body::DEFAULT_JSON_BODY_MAX_BYTES, builtins::http::payload_processing::config_validation::validate_max_body_bytes,
-    parse_filter_config,
+    BodyAccess, BodyMode, FilterAction, FilterError, HttpFilter, HttpFilterContext, PendingHeaderResult, Rejection,
+    builtins::http::payload_processing::config_validation::validate_max_body_bytes, parse_filter_config,
 };
 use serde::Deserialize;
 use tracing::debug;
@@ -48,19 +47,15 @@ struct LlmisvcModelProviderResolverConfig {
     #[serde(default = "default_header")]
     header: String,
 
-    /// Maximum request body size to buffer before parsing.
-    #[serde(default = "default_max_body_bytes")]
-    max_body_bytes: usize,
+    /// Optional hard request-body processing limit in bytes. Omit to inherit pipeline
+    /// `max_request_bytes` and `max_buffer_bytes`; oversize bodies return HTTP 413 before parsing.
+    #[serde(default)]
+    max_body_bytes: Option<usize>,
 }
 
 /// Default header name.
 fn default_header() -> String {
     DEFAULT_HEADER.to_owned()
-}
-
-/// Default for `max_body_bytes`.
-fn default_max_body_bytes() -> usize {
-    DEFAULT_JSON_BODY_MAX_BYTES
 }
 
 // -----------------------------------------------------------------------------
@@ -75,12 +70,35 @@ fn default_max_body_bytes() -> usize {
 /// value is a publisher ID (`publishers/.../models/<name>`), rewrite the
 /// body `"model"` field to `<name>` only. The routing header is never
 /// modified -- `KServe` routes on the publisher ID.
+/// Pending trusted mutations override the original client header. Explicit
+/// removals and ambiguous mutations never fall back to that client value.
 ///
 /// If the header is absent/empty, or the body has no `"model"` field,
-/// this filter is a no-op (it does not invent a body `"model"`).
+/// this filter is a no-op (it does not invent a body `"model"`). It relies on
+/// an earlier validation owner to refuse repeated top-level `"model"` members,
+/// so it rewrites a single, unambiguous field. `model_selection` supplies this
+/// guarantee only for `POST /v1/chat/completions`. Other paths require
+/// `model_to_header` or another documented validation owner.
+///
+/// Translation requires the entire body to parse as `serde_json::Value`.
+/// Valid JSON with an out-of-range number such as an unrelated `1e400` is
+/// forwarded unchanged. In a respect-client pipeline, selection accepts that
+/// request, but the backend receives `publishers/ns/models/small` rather than
+/// `small`; the routing header retains the public publisher ID.
 ///
 /// Does **not** resolve `ExternalModel` / `ExternalProvider` CRDs, perform
 /// weighted provider selection, rewrite `Host`, or inject credentials.
+///
+/// Request buffering inherits the pipeline's `max_request_bytes` and
+/// `max_buffer_bytes`. Optional `max_body_bytes` is a hard processing limit:
+/// bodies larger than it return HTTP 413 before parsing, independently of
+/// other filters' buffer declarations. The limit applies to the body received
+/// by this filter, before its own rewriting or enrichment.
+///
+/// Omitting the limit removes the former implicit 10 MiB filter cap; pipeline
+/// limits still apply. Existing positive values remain valid and are now
+/// enforced even when another filter requests a larger shared buffer. Zero
+/// remains invalid; YAML `null` behaves like omission.
 ///
 /// # YAML configuration
 ///
@@ -102,8 +120,8 @@ pub struct LlmisvcModelProviderResolverFilter {
     /// Header that carries the publisher ID used for `KServe` routing.
     header: HeaderName,
 
-    /// Maximum request body size to buffer.
-    max_body_bytes: usize,
+    /// Optional hard request-body processing limit, independent of shared buffering.
+    max_body_bytes: Option<usize>,
 }
 
 impl LlmisvcModelProviderResolverFilter {
@@ -136,7 +154,9 @@ impl LlmisvcModelProviderResolverFilter {
         let header: HeaderName = header
             .parse()
             .map_err(|e| format!("llmisvc_model_provider_resolver: invalid 'header' name: {e}"))?;
-        validate_max_body_bytes("llmisvc_model_provider_resolver", cfg.max_body_bytes)?;
+        if let Some(limit) = cfg.max_body_bytes {
+            validate_max_body_bytes("llmisvc_model_provider_resolver", limit)?;
+        }
 
         Ok(Box::new(Self {
             header,
@@ -161,7 +181,7 @@ impl LlmisvcModelProviderResolverFilter {
         match rewrite_publisher_body_model(body, short_name, self.name())? {
             PublisherBodyRewrite::Noop => {},
             PublisherBodyRewrite::Matched { rewritten } => {
-                ctx.set_metadata(META_PUBLISHER_ID, model_name.as_str());
+                ctx.record_ai_metadata(META_PUBLISHER_ID, model_name.as_str());
                 if rewritten {
                     debug!(
                         original = %model_name,
@@ -187,13 +207,11 @@ impl HttpFilter for LlmisvcModelProviderResolverFilter {
     }
 
     fn request_body_access(&self) -> BodyAccess {
-        BodyAccess::ReadWrite
+        BodyAccess::ReadWrite(praxis_filter::BodyRequirement::Optional)
     }
 
     fn request_body_mode(&self) -> BodyMode {
-        BodyMode::StreamBuffer {
-            max_bytes: Some(self.max_body_bytes),
-        }
+        BodyMode::StreamBuffer { max_bytes: None }
     }
 
     async fn on_request_body(
@@ -204,6 +222,13 @@ impl HttpFilter for LlmisvcModelProviderResolverFilter {
     ) -> Result<FilterAction, FilterError> {
         if !end_of_stream {
             return Ok(FilterAction::Continue);
+        }
+
+        if self
+            .max_body_bytes
+            .is_some_and(|limit| body.as_ref().is_some_and(|raw| raw.len() > limit))
+        {
+            return Ok(FilterAction::Reject(Rejection::status(413)));
         }
 
         self.rewrite_body(ctx, body)
@@ -262,33 +287,28 @@ fn rewrite_publisher_body_model(
     Ok(PublisherBodyRewrite::Matched { rewritten: true })
 }
 
-/// Read a non-empty model name from the request headers or pending
-/// mutations (e.g. `extra_request_headers` from an earlier
-/// `model_to_header`).
+/// Resolve the routing identity after trusted mutations, before the client header.
 fn header_model_name(ctx: &HttpFilterContext<'_>, header: &HeaderName) -> Option<String> {
-    if let Some(value) = ctx.request.headers.get(header)
-        && let Ok(s) = value.to_str()
-    {
-        let s = s.trim();
-        if !s.is_empty() {
-            return Some(s.to_owned());
-        }
-    }
-
-    if let Ok(Some(value)) = ctx.resolve_trusted_header(header) {
-        let trimmed = value.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_owned());
-        }
-    }
-
-    match ctx.pending_header_value(header) {
-        Ok(PendingHeaderResult::Value(value)) => {
-            let trimmed = value.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    let value = match ctx.pending_header_value(header).ok()? {
+        PendingHeaderResult::Value(value) => Some(value),
+        PendingHeaderResult::Removed => None,
+        PendingHeaderResult::Absent => {
+            // Core's public resolver returns None for both absent and removed.
+            // Only fall back to the client if no trusted mutation mentioned it.
+            let touched = ctx
+                .prior_pre_read_mutations
+                .iter()
+                .chain(&ctx.pre_read_mutations)
+                .any(|mutation| mutation.matches_header(header));
+            if touched {
+                ctx.resolve_trusted_header(header).ok()?
+            } else {
+                ctx.request.headers.get(header)?.to_str().ok().map(str::to_owned)
+            }
         },
-        Ok(PendingHeaderResult::Absent | PendingHeaderResult::Removed) | Err(_) => None,
-    }
+    }?;
+    let trimmed = value.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
 /// Extract the short model name from a `KServe` publisher ID.
@@ -325,6 +345,78 @@ mod tests {
 
     fn filter_default() -> Box<dyn HttpFilter> {
         LlmisvcModelProviderResolverFilter::from_config(&serde_yaml::Value::Null).unwrap()
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercise removal and ambiguity for both prior and current mutation logs"
+    )]
+    fn trusted_removal_or_ambiguity_masks_original_header() {
+        use praxis_filter::TrustedHeaderMutation;
+
+        let mut req = crate::test_utils::make_request(http::Method::POST, "/v1/chat/completions");
+        let header = HeaderName::from_static("x-model");
+        req.headers
+            .insert(header.clone(), "publishers/ns/models/spoof".parse().unwrap());
+        for prior in [false, true] {
+            let mut ctx = crate::test_utils::make_filter_context(&req);
+            let mutations = if prior {
+                &mut ctx.prior_pre_read_mutations
+            } else {
+                &mut ctx.pre_read_mutations
+            };
+            mutations.push(TrustedHeaderMutation::Remove(header.clone()));
+            assert_eq!(header_model_name(&ctx, &header), None, "removal masks original");
+            let mutations = if prior {
+                &mut ctx.prior_pre_read_mutations
+            } else {
+                &mut ctx.pre_read_mutations
+            };
+            mutations.push(TrustedHeaderMutation::Add(
+                header.clone(),
+                "publishers/ns/models/a".into(),
+            ));
+            mutations.push(TrustedHeaderMutation::Add(
+                header.clone(),
+                "publishers/ns/models/b".into(),
+            ));
+            assert_eq!(
+                header_model_name(&ctx, &header),
+                None,
+                "ambiguity cannot recover client value"
+            );
+        }
+    }
+
+    #[test]
+    fn pending_mutations_override_prior_selection_and_original_header() {
+        use praxis_filter::TrustedHeaderMutation;
+
+        let mut req = crate::test_utils::make_request(http::Method::POST, "/v1/chat/completions");
+        let header = HeaderName::from_static("x-model");
+        req.headers
+            .insert(header.clone(), "publishers/ns/models/spoof".parse().unwrap());
+        let mut ctx = crate::test_utils::make_filter_context(&req);
+        ctx.prior_pre_read_mutations.push(TrustedHeaderMutation::Set(
+            header.clone(),
+            "publishers/ns/models/prior".parse().unwrap(),
+        ));
+        assert_eq!(
+            header_model_name(&ctx, &header).as_deref(),
+            Some("publishers/ns/models/prior")
+        );
+        ctx.request_headers_to_remove.push(header.clone());
+        assert_eq!(header_model_name(&ctx, &header), None);
+        ctx.request_headers_to_set
+            .push((header.clone(), "publishers/ns/models/selected".parse().unwrap()));
+        assert_eq!(
+            header_model_name(&ctx, &header).as_deref(),
+            Some("publishers/ns/models/selected")
+        );
+        ctx.extra_request_headers
+            .push((header.to_string().into(), "ambiguous".into()));
+        assert_eq!(header_model_name(&ctx, &header), None);
     }
 
     #[test]
@@ -404,18 +496,36 @@ bogus_field: true
         let filter = filter_default();
         assert_eq!(
             filter.request_body_access(),
-            BodyAccess::ReadWrite,
+            BodyAccess::ReadWrite(praxis_filter::BodyRequirement::Optional),
             "must mutate the request body"
         );
         assert!(
-            matches!(
-                filter.request_body_mode(),
-                BodyMode::StreamBuffer {
-                    max_bytes: Some(limit)
-                } if limit > 0
-            ),
-            "body mode should be StreamBuffer with a default size limit"
+            matches!(filter.request_body_mode(), BodyMode::StreamBuffer { max_bytes: None }),
+            "body buffering must inherit pipeline limits"
         );
+    }
+
+
+    #[tokio::test]
+    async fn explicit_body_limit_rejects_before_parsing_invalid_json() {
+        let yaml = serde_yaml::from_str("max_body_bytes: 32").unwrap();
+        let filter = LlmisvcModelProviderResolverFilter::from_config(&yaml).unwrap();
+        assert!(matches!(
+            filter.request_body_mode(),
+            BodyMode::StreamBuffer { max_bytes: None }
+        ));
+        let request = crate::test_utils::make_request(http::Method::POST, "/v1/messages");
+        let mut ctx = crate::test_utils::make_filter_context(&request);
+        for size in [32, 33] {
+            let mut body = Some(Bytes::from(vec![b'x'; size]));
+            let action = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap();
+            if size == 32 {
+                assert!(matches!(action, FilterAction::Continue));
+            } else {
+                assert!(matches!(action, FilterAction::Reject(r) if r.status == 413));
+            }
+            assert_eq!(body.as_ref().unwrap().as_ref(), vec![b'x'; size]);
+        }
     }
 
     #[test]
@@ -454,7 +564,7 @@ bogus_field: true
         let parsed: serde_json::Value = serde_json::from_slice(body.as_ref().unwrap()).unwrap();
         assert_eq!(parsed["model"].as_str(), Some("granite-3.1-8b"));
         assert_eq!(
-            ctx.filter_metadata.get(META_PUBLISHER_ID).map(String::as_str),
+            ctx.filter_metadata.get(META_PUBLISHER_ID),
             Some("publishers/rhoai/models/granite-3.1-8b"),
         );
         assert!(ctx.extra_request_headers.is_empty());
@@ -521,7 +631,7 @@ bogus_field: true
         let parsed: serde_json::Value = serde_json::from_slice(body.as_ref().unwrap()).unwrap();
         assert_eq!(parsed["model"].as_str(), Some("from-header"));
         assert_eq!(
-            ctx.filter_metadata.get(META_PUBLISHER_ID).map(String::as_str),
+            ctx.filter_metadata.get(META_PUBLISHER_ID),
             Some("publishers/ns/models/from-header"),
         );
     }

@@ -17,15 +17,19 @@ use praxis_core::config::{ChainRef, Config, FilterEntry, ProtocolKind};
 use serde_json::Value;
 
 use super::{
-    BodyKind, FixtureError, FixtureProvenance, ImportedUpstream, InferenceScenario, NormalizationMetadata,
-    RecordedBody, RecordedExchange, RecordedRequest, RecordedResponse, RedactionRules, ScenarioExpectation,
-    ScenarioTurn, WIRE_FIXTURE_VERSION, WireFixture, WireTurn,
+    BodyKind, FixtureError, FixtureProvenance, ImportedUpstream, InferenceProtocol, InferenceScenario,
+    NormalizationMetadata, RecordedBody, RecordedExchange, RecordedRequest, RecordedResponse, RedactionRules,
+    ScenarioExpectation, ScenarioTurn, WIRE_FIXTURE_VERSION, WireFixture, WireTurn,
     bounds::{MAX_SCRIPTED_RESPONSE_BODY_BYTES, body_has_rendered_content, parse_response_body, validate_request_body},
     header_policy::{http_fixture_headers, recorded_transport_headers},
     http_server::ScriptedHttpServer,
     sanitize::sanitize_fixture_preserving_structure,
 };
-use crate::{ProxyGuard, example_config_path, free_port_guard, patch_yaml, start_proxy};
+use crate::{
+    ProxyGuard,
+    body_contract::{retained_json_order_mismatch, retained_tool_order_mismatch, translated_json_order_mismatch},
+    example_config_path, free_port_guard, patch_yaml, start_proxy,
+};
 
 /// Maximum time allowed for one backend capture to become observable.
 const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -100,10 +104,11 @@ impl ScenarioRunner {
 
         let listener = free_port_guard();
         let listener_port = listener.port();
-        let config = build_replay_config(
+        let config = build_replay_config_with_aliases(
             &config_source,
             listener_port,
             &bound.upstream_authority,
+            &bound.replay_upstream_aliases,
             backend.addr().port(),
         )?;
         let released_port = listener.release();
@@ -168,6 +173,29 @@ impl ScenarioRunner {
                 let empty = uncontacted_upstream();
                 (empty.request, empty.response)
             };
+            // Normalization deliberately sorts object members. Check retained
+            // input before that pass so a reserialization regression cannot be
+            // erased by the fixture comparison's canonical representation.
+            if let (RecordedBody::Json { value: before }, RecordedBody::Json { value: after }) =
+                (&scenario.request.body, &upstream_request.body)
+                && let Some(position) = {
+                    // A different API endpoint may reconstruct protocol envelopes.
+                    // Its mapping is checked by the expected-output fixture; native
+                    // same-endpoint edits still preserve unrelated sibling order.
+                    let mismatch =
+                        if same_request_protocol(bound.protocol, &scenario.request.path, &upstream_request.path) {
+                            retained_json_order_mismatch(before, after)
+                        } else {
+                            translated_json_order_mismatch(before, after)
+                        };
+                    mismatch.or_else(|| retained_tool_order_mismatch(before, after))
+                }
+            {
+                return Err(mismatch(
+                    &format!("turns[{turn_index}].upstream.request.{position}"),
+                    "retained JSON object member order changed",
+                ));
+            }
             let turn = WireTurn {
                 name: scenario.name,
                 client: RecordedExchange {
@@ -315,6 +343,7 @@ pub(super) fn load_and_validate_config_source(scenario: &InferenceScenario) -> R
     let path = resolve_example_config_path(Path::new(&config_root), Path::new(&scenario.example_config))?;
     let source =
         std::fs::read_to_string(path).map_err(|_source| runtime_error("scenario example config could not be read"))?;
+    let source = patch_fixture_overlay_path(&source)?;
     let contained = contain_replay_external_resources(&source)?;
     let config =
         Config::from_yaml(&contained).map_err(|_source| runtime_error("scenario example config is invalid"))?;
@@ -322,10 +351,12 @@ pub(super) fn load_and_validate_config_source(scenario: &InferenceScenario) -> R
     let value =
         serde_json::to_value(config).map_err(|_source| runtime_error("scenario config could not be inspected"))?;
     validate_mcp_resolve_replay_requests(&value, scenario)?;
-    if !config_contains_endpoint_address(&value, &scenario.upstream_authority)? {
-        return Err(runtime_error(
-            "scenario upstream authority was not found in example config",
-        ));
+    for authority in std::iter::once(&scenario.upstream_authority).chain(&scenario.replay_upstream_aliases) {
+        if !config_contains_endpoint_address(&value, authority)? {
+            return Err(runtime_error(
+                "scenario upstream authority was not found in example config",
+            ));
+        }
     }
     Ok(source)
 }
@@ -375,17 +406,28 @@ fn has_only_normal_relative_components(path: &Path) -> bool {
 }
 
 /// Applies the exact known authority patch and proves every network surface is local.
+#[cfg(test)]
 pub(super) fn build_replay_config(
     source: &str,
     listener_port: u16,
     upstream_authority: &str,
     backend_port: u16,
 ) -> Result<Config, FixtureError> {
-    let patched = patch_yaml(
-        source,
-        listener_port,
-        &HashMap::from([(upstream_authority, backend_port)]),
-    );
+    build_replay_config_with_aliases(source, listener_port, upstream_authority, &[], backend_port)
+}
+
+/// Binds declared endpoint aliases before enforcing unchanged replay containment.
+pub(super) fn build_replay_config_with_aliases(
+    source: &str,
+    listener_port: u16,
+    upstream_authority: &str,
+    aliases: &[String],
+    backend_port: u16,
+) -> Result<Config, FixtureError> {
+    let port_map: HashMap<_, _> = std::iter::once((upstream_authority, backend_port))
+        .chain(aliases.iter().map(|alias| (alias.as_str(), backend_port)))
+        .collect();
+    let patched = patch_fixture_overlay_path(&patch_yaml(source, listener_port, &port_map))?;
     let contained = contain_replay_external_resources(&patched)?;
     let config =
         Config::from_yaml(&contained).map_err(|_source| runtime_error("patched scenario config is invalid"))?;
@@ -394,6 +436,20 @@ pub(super) fn build_replay_config(
     validate_replay_network_surfaces(&config, expected_listener, &expected_backend)?;
     validate_replay_filters(&config)?;
     Ok(config)
+}
+
+/// Prefix and query rewrites retain the wire format of the scenario's API.
+fn same_request_protocol(protocol: InferenceProtocol, client_path: &str, upstream_path: &str) -> bool {
+    let suffix = match protocol {
+        InferenceProtocol::OpenaiResponses => "/responses",
+        InferenceProtocol::AnthropicMessages => "/messages",
+        InferenceProtocol::OpenaiChatCompletions => "/chat/completions",
+    };
+    client_path == upstream_path
+        || upstream_path
+            .split('?')
+            .next()
+            .is_some_and(|path| path.ends_with(suffix))
 }
 
 /// Rejects filter entries that can create independent live callouts.
@@ -409,77 +465,305 @@ fn validate_replay_filters(config: &Config) -> Result<(), FixtureError> {
 
 /// Whether a filter type is known to be fully contained within replay.
 ///
-/// `openai_mcp_tool_resolve` is not in this list: it can issue a live
+/// `openai_mcp_connector` is not in this list: it can issue a live
 /// `tools/list` callout. Replay admits it only as deferred-connector
 /// sanitization, gated by `filter_is_replay_contained` plus scenario
 /// request inspection in `validate_mcp_resolve_replay_requests`.
+const REPLAY_CONTAINED_FILTERS: &[&str] = &[
+    "ai_operation",
+    "openai_agentic_loop",
+    "anthropic_messages_request",
+    "anthropic_messages_protocol",
+    "anthropic_messages_to_vertexai_anthropic",
+    "anthropic_messages_to_chat_completions",
+    "anthropic_messages_to_chat_completions_stream",
+    "openai_chat_completions_to_anthropic",
+    "openai_chat_completions_to_anthropic_stream",
+    "iterative_request_router",
+    "intelligent_route",
+    "model_to_header",
+    "openai_responses_proxy",
+    "path_rewrite",
+    "openai_responses_request",
+    // Inline document decoding has no network or filesystem access.
+    "openai_doc_extract",
+    "openai_client_tool_compat",
+    "state_owner",
+    "openai_responses_store",
+    "openai_responses_rehydrate",
+    "openai_stream_events",
+    "openai_tool_parse",
+    "openai_chat_completions_to_bedrock_converse",
+    "openai_chat_completions_to_azureai_chat_completions",
+    "openai_chat_completions_to_vertexai_gemini",
+    "openai_responses_to_chat_completions",
+    "aws_sigv4_sign",
+    "model_to_provider",
+    // A fixed local response performs no network or filesystem I/O.
+    "static_response",
+    "router",
+    "load_balancer",
+];
+
+/// Check whether a filter is known to have no external side effects during replay.
 fn is_replay_contained_filter(filter_type: &str) -> bool {
-    matches!(
-        filter_type,
-        "ai_operation"
-            | "openai_agentic_loop"
-            | "anthropic_messages_request"
-            | "anthropic_messages_protocol"
-            | "anthropic_messages_to_chat_completions"
-            | "anthropic_messages_to_chat_completions_stream"
-            | "iterative_request_router"
-            | "openai_responses_proxy"
-            | "path_rewrite"
-            | "openai_responses_request"
-            | "openai_client_tool_compat"
-            | "state_owner"
-            | "openai_responses_store"
-            | "openai_responses_rehydrate"
-            | "openai_stream_events"
-            | "openai_tool_parse"
-            | "openai_chat_completions_to_bedrock_converse"
-            | "openai_chat_completions_to_azureai_chat_completions"
-            | "openai_chat_completions_to_vertexai_gemini"
-            | "openai_responses_to_chat_completions"
-            | "aws_sigv4_sign"
-            | "router"
-            | "load_balancer"
-    )
+    REPLAY_CONTAINED_FILTERS.contains(&filter_type)
 }
 
-/// Whether one filter entry is replay-contained, including the deferred-only
-/// `openai_mcp_tool_resolve` exception.
+/// Whether one filter entry is replay-contained, including literal credentials
+/// and the deferred-only `openai_mcp_connector` exception.
 fn filter_is_replay_contained(filter: &FilterEntry) -> bool {
-    filter.filter_type == "openai_mcp_tool_resolve" || is_replay_contained_filter(filter.filter_type.as_str())
+    if filter.filter_type == "model_selection" {
+        // Respect mode never calls a selector, including after production
+        // registration gains a classifier implementation.
+        return filter
+            .config
+            .get("mode")
+            .is_none_or(|mode| mode.as_str() == Some("respect_client"));
+    }
+    if filter.filter_type == "credential_injection" {
+        return filter.config.as_mapping().is_some_and(has_literal_replay_credentials);
+    }
+    if filter.filter_type == "credential_inject" {
+        return filter.config.as_mapping().is_some_and(has_literal_provider_credentials);
+    }
+    filter.filter_type == "openai_mcp_connector" || is_replay_contained_filter(filter.filter_type.as_str())
 }
 
-/// Rejects `openai_mcp_tool_resolve` fixtures whose requests would eager-list.
+/// Allows literal fixture credentials without reading the recording process's environment.
+fn has_literal_replay_credentials(config: &serde_yaml::Mapping) -> bool {
+    config
+        .get("clusters")
+        .and_then(serde_yaml::Value::as_sequence)
+        .filter(|clusters| !clusters.is_empty())
+        .is_some_and(|clusters| {
+            clusters.iter().all(|cluster| {
+                cluster.get("env_var").is_none_or(serde_yaml::Value::is_null)
+                    && cluster.get("value").and_then(serde_yaml::Value::as_str).is_some()
+            })
+        })
+}
+
+/// Rejects credential mappings without explicit literal replay values.
+fn validate_replay_literal_credentials(mapping: &serde_yaml::Mapping) -> Result<(), FixtureError> {
+    match mapping.get("filter").and_then(serde_yaml::Value::as_str) {
+        Some("credential_injection") if !has_literal_replay_credentials(mapping) => {
+            return Err(runtime_error("scenario credentials are not replay-contained"));
+        },
+        Some("credential_inject") if !has_literal_provider_credentials(mapping) => {
+            return Err(runtime_error("scenario provider credentials are not replay-contained"));
+        },
+        _ => {},
+    }
+    Ok(())
+}
+
+/// Allows only inline dummy credentials in the replay-owned provider filter.
+fn has_literal_provider_credentials(config: &serde_yaml::Mapping) -> bool {
+    config
+        .get("projected_credential_mount_base")
+        .is_none_or(serde_yaml::Value::is_null)
+        && config
+            .get("credentials")
+            .and_then(serde_yaml::Value::as_sequence)
+            .filter(|credentials| !credentials.is_empty())
+            .is_some_and(|credentials| {
+                credentials.iter().all(|credential| {
+                    credential.get("value").and_then(serde_yaml::Value::as_str).is_some()
+                        && credential.get("env_var").is_none_or(serde_yaml::Value::is_null)
+                        && credential.get("file").is_none_or(serde_yaml::Value::is_null)
+                })
+            })
+}
+
+/// Rejects `openai_mcp_connector` fixtures whose requests would eager-list.
 ///
 /// The filter type is admitted so deferred-connector sanitization (no
 /// `tools/list`) can replay. An MCP tool without `defer_loading: true` would
-/// call `tools/list` even when the connector URL is the replay-owned backend,
-/// so those scenario requests are not contained.
+/// normally call `tools/list` even when the connector URL is the replay-owned
+/// backend, so those scenario requests are not contained — **unless** the
+/// resolver runs in protected admission mode (#1724), where an untrusted target
+/// (a direct `server_url`, or a connector with `tool_policy: deny`) is excluded
+/// without dialing and is therefore replay-contained.
 fn validate_mcp_resolve_replay_requests(config: &Value, scenario: &InferenceScenario) -> Result<(), FixtureError> {
-    if !json_contains_filter(config, "openai_mcp_tool_resolve") {
+    let mut resolvers = Vec::new();
+    collect_mcp_resolve_filters(config, &mut resolvers);
+    if resolvers.is_empty() {
         return Ok(());
     }
+    // A replay model's tool_search_call can trigger an MCP exchange on
+    // re-entry, even when the client request declares only deferred tools.
+    if connector_router_can_reenter(config) {
+        return Err(runtime_error(
+            "scenario MCP connector iteration is not replay-contained",
+        ));
+    }
     for turn in &scenario.turns {
-        if recorded_body_has_eager_mcp_tool(&turn.request.body) {
+        if recorded_body_has_dialing_mcp_tool(&turn.request.body, &resolvers) {
             return Err(runtime_error("scenario MCP listing is not replay-contained"));
         }
     }
     Ok(())
 }
 
-/// Whether a serialized config tree names `filter_type` as a pipeline filter.
-fn json_contains_filter(value: &Value, filter_type: &str) -> bool {
-    match value {
+/// Detect a route that can run the connector again after it prepares MCP state.
+fn connector_router_can_reenter(config: &Value) -> bool {
+    let named_chains = config["filter_chains"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|chain| Some((chain["name"].as_str()?, chain["filters"].as_array()?.as_slice())))
+        .collect();
+    router_has_connector_reentry(config, &named_chains)
+}
+
+/// Find routers throughout the configuration, including named filter chains.
+fn router_has_connector_reentry<'a>(config: &'a Value, named_chains: &HashMap<&'a str, &'a [Value]>) -> bool {
+    match config {
         Value::Object(object) => {
-            object.get("filter").and_then(Value::as_str) == Some(filter_type)
-                || object.values().any(|value| json_contains_filter(value, filter_type))
+            (config["filter"].as_str() == Some("iterative_request_router")
+                && config["steps"]
+                    .as_array()
+                    .is_some_and(|steps| connector_steps_can_repeat(steps, named_chains)))
+                || object
+                    .values()
+                    .any(|child| router_has_connector_reentry(child, named_chains))
         },
-        Value::Array(values) => values.iter().any(|value| json_contains_filter(value, filter_type)),
-        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => false,
+        Value::Array(values) => values
+            .iter()
+            .any(|child| router_has_connector_reentry(child, named_chains)),
+        _ => false,
     }
 }
 
-/// Whether a scenario request body contains an MCP tool that would call `tools/list` now.
-fn recorded_body_has_eager_mcp_tool(body: &RecordedBody) -> bool {
+/// Follow possible transitions from each connector-bearing step.
+fn connector_steps_can_repeat<'a>(steps: &'a [Value], named_chains: &HashMap<&'a str, &'a [Value]>) -> bool {
+    let steps: HashMap<_, _> = steps
+        .iter()
+        .filter_map(|step| Some((step["name"].as_str()?, step)))
+        .collect();
+    let connector_steps: BTreeSet<_> = steps
+        .iter()
+        .filter(|(_, step)| filters_reach_connector(&step["filters"], named_chains, &mut BTreeSet::new()))
+        .map(|(&name, _)| name)
+        .collect();
+    connector_steps.iter().any(|start| {
+        let mut visited = BTreeSet::new();
+        let mut pending = vec![*start];
+        while let Some(name) = pending.pop() {
+            if !visited.insert(name) {
+                continue;
+            }
+            for next in steps.get(name).into_iter().flat_map(|step| step_result_targets(step)) {
+                if connector_steps.contains(next) {
+                    return true;
+                }
+                pending.push(next);
+            }
+        }
+        false
+    })
+}
+
+/// Read the configured targets of a step's result rules.
+fn step_result_targets(step: &Value) -> impl Iterator<Item = &str> {
+    step["on_result"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|rule| rule["next"].as_str())
+}
+
+/// Inspect only filters and their inline or named branch chains.
+fn filters_reach_connector<'a>(
+    filters: &'a Value,
+    named_chains: &HashMap<&'a str, &'a [Value]>,
+    visited: &mut BTreeSet<&'a str>,
+) -> bool {
+    chain_reaches_connector(filters.as_array().map_or(&[], Vec::as_slice), named_chains, visited)
+}
+
+/// Follow branch references once per step to bound traversal of chain cycles.
+fn chain_reaches_connector<'a>(
+    filters: &'a [Value],
+    named_chains: &HashMap<&'a str, &'a [Value]>,
+    visited: &mut BTreeSet<&'a str>,
+) -> bool {
+    filters.iter().any(|filter| {
+        filter["filter"].as_str() == Some("openai_mcp_connector")
+            || filter["branch_chains"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .flat_map(|branch| branch["chains"].as_array().into_iter().flatten())
+                .any(|chain| {
+                    if let Some(name) = chain.as_str() {
+                        visited.insert(name)
+                            && named_chains
+                                .get(name)
+                                .is_some_and(|filters| chain_reaches_connector(filters, named_chains, visited))
+                    } else {
+                        filters_reach_connector(&chain["filters"], named_chains, visited)
+                    }
+                })
+    })
+}
+
+/// Collect every `openai_mcp_connector` filter object in a config tree.
+///
+/// A config can declare more than one resolver (e.g. across chains); the replay
+/// check must consider all of them so a protected resolver in an unused chain
+/// cannot mask an advisory resolver on the active chain that still dials.
+fn collect_mcp_resolve_filters<'a>(value: &'a Value, out: &mut Vec<&'a Value>) {
+    match value {
+        Value::Object(object) => {
+            if object.get("filter").and_then(Value::as_str) == Some("openai_mcp_connector") {
+                out.push(value);
+            }
+            for child in object.values() {
+                collect_mcp_resolve_filters(child, out);
+            }
+        },
+        Value::Array(values) => {
+            for child in values {
+                collect_mcp_resolve_filters(child, out);
+            }
+        },
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {},
+    }
+}
+
+/// Whether a resolver filter runs in protected admission mode.
+fn resolver_is_protected(resolver: &Value) -> bool {
+    resolver
+        .get("tool_admission")
+        .and_then(|admission| admission.get("mode"))
+        .and_then(Value::as_str)
+        == Some("protected")
+}
+
+/// The configured operator tool policy for a connector (`deny` | `allow_all` |
+/// `read_only`). An omitted policy or unknown connector defaults to `deny`.
+fn connector_tool_policy<'a>(resolver: &'a Value, connector_id: &str) -> &'a str {
+    resolver
+        .get("connectors")
+        .and_then(Value::as_array)
+        .and_then(|connectors| {
+            connectors
+                .iter()
+                .find(|connector| connector.get("id").and_then(Value::as_str) == Some(connector_id))
+        })
+        .and_then(|connector| connector.get("tool_policy").and_then(Value::as_str))
+        .unwrap_or("deny")
+}
+
+/// Whether a scenario request body contains an MCP tool that would call
+/// `tools/list` now under any configured resolver.
+///
+/// A tool is uncontained if ANY resolver would dial it, so a single advisory
+/// resolver keeps an eager entry out of replay even when another resolver is
+/// protected.
+fn recorded_body_has_dialing_mcp_tool(body: &RecordedBody, resolvers: &[&Value]) -> bool {
     let RecordedBody::Json { value } = body else {
         return false;
     };
@@ -487,9 +771,30 @@ fn recorded_body_has_eager_mcp_tool(body: &RecordedBody) -> bool {
         return false;
     };
     tools.iter().any(|tool| {
-        tool.get("type").and_then(Value::as_str) == Some("mcp")
-            && !tool.get("defer_loading").and_then(Value::as_bool).unwrap_or(false)
+        resolvers
+            .iter()
+            .any(|resolver| mcp_tool_would_dial(tool, resolver_is_protected(resolver), resolver))
     })
+}
+
+/// Whether one request tool entry would trigger an eager `tools/list` dial.
+fn mcp_tool_would_dial(tool: &Value, protected: bool, resolver: &Value) -> bool {
+    if tool.get("type").and_then(Value::as_str) != Some("mcp") {
+        return false;
+    }
+    if tool.get("defer_loading").and_then(Value::as_bool).unwrap_or(false) {
+        // Deferred connectors are sanitized without an eager `tools/list`.
+        return false;
+    }
+    if !protected {
+        return true;
+    }
+    // Protected mode excludes direct client-selected targets and connectors
+    // whose operator tool policy is `deny` before dialing.
+    match tool.get("connector_id").and_then(Value::as_str) {
+        Some(connector_id) => matches!(connector_tool_policy(resolver, connector_id), "allow_all" | "read_only"),
+        None => false,
+    }
 }
 
 /// Traverses top-level and inline branch filters without scanning inert config data.
@@ -543,11 +848,14 @@ fn contain_replay_external_value(value: &mut serde_yaml::Value) -> Result<(), Fi
 
 /// Contains file-backed fields and one dynamically nested database target.
 fn contain_replay_external_mapping(mapping: &mut serde_yaml::Mapping) -> Result<(), FixtureError> {
+    validate_replay_literal_credentials(mapping)?;
     contain_sigv4_credentials(mapping);
-    if mapping
-        .iter()
-        .any(|(key, value)| key.as_str().is_some_and(is_file_resource_key) && !matches!(value, serde_yaml::Value::Null))
-    {
+    let unsafe_file = mapping.iter().any(|(key, value)| {
+        key.as_str().is_some_and(is_file_resource_key)
+            && !matches!(value, serde_yaml::Value::Null)
+            && !is_allowed_fixture_file(key.as_str(), value)
+    });
+    if unsafe_file {
         return Err(runtime_error("scenario local resource is not replay-contained"));
     }
     let backend = mapping.iter().find_map(|(key, value)| {
@@ -609,6 +917,109 @@ fn is_file_resource_key(key: &str) -> bool {
             key.as_str(),
             "ssl_root_cert" | "ssl_cert" | "ssl_key" | "certificate_file" | "private_key_file" | "ca_file"
         )
+}
+
+/// One checked-in, non-secret routing profile used by the provider-aware
+/// translation replay fixture. No scenario may choose an arbitrary local file.
+const FIXTURE_OVERLAY_RELATIVE_PATH: &str = "tests/integration/fixtures/inference/routing/openai-to-anthropic.json";
+
+/// Resolve the fixture overlay from the package root without trusting the
+/// process working directory.
+fn fixture_overlay_path() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(FIXTURE_OVERLAY_RELATIVE_PATH)
+}
+
+/// The checked-in, non-secret policy document that examples accepting
+/// request-named MCP servers must run. It admits every destination.
+const FIXTURE_POLICY_RELATIVE_PATH: &str = "examples/configs/openai/responses/mcp-egress.ppe.yaml";
+
+/// Resolve the fixture policy from the package root without trusting the
+/// process working directory.
+fn fixture_policy_path() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(FIXTURE_POLICY_RELATIVE_PATH)
+}
+
+/// Rewrite only the checked-in fixture overlay and policy paths, so replay
+/// data cannot select an arbitrary local file.
+fn patch_fixture_overlay_path(source: &str) -> Result<String, FixtureError> {
+    let source = patch_overlay_path(source, &fixture_overlay_path())?;
+    patch_fixture_policy_path(&source)
+}
+
+/// Rewrite references to the checked-in fixture policy to its absolute path.
+fn patch_fixture_policy_path(source: &str) -> Result<String, FixtureError> {
+    if !source.contains(FIXTURE_POLICY_RELATIVE_PATH) {
+        return Ok(source.to_owned());
+    }
+    let path = fixture_policy_path()
+        .canonicalize()
+        .map_err(|_source| runtime_error("fixture policy could not be resolved"))?;
+    let path = path
+        .to_str()
+        .ok_or_else(|| runtime_error("fixture policy path is not valid UTF-8"))?;
+    if source.contains(path) {
+        return Ok(source.to_owned());
+    }
+    Ok(source.replace(FIXTURE_POLICY_RELATIVE_PATH, path))
+}
+
+/// Whether `key: value` names one of the checked-in files replay accepts.
+fn is_allowed_fixture_file(key: Option<&str>, value: &serde_yaml::Value) -> bool {
+    match key {
+        Some("overlay_file") => is_fixture_overlay_path(value),
+        Some("config_path") => is_checked_in(value, &fixture_policy_path()),
+        _ => false,
+    }
+}
+
+/// Whether `value` names exactly the checked-in file at `expected`.
+fn is_checked_in(value: &serde_yaml::Value, expected: &Path) -> bool {
+    let Some(path) = value.as_str() else {
+        return false;
+    };
+    let (Ok(actual), Ok(expected)) = (Path::new(path).canonicalize(), expected.canonicalize()) else {
+        return false;
+    };
+    actual == expected
+}
+
+/// Rewrite only references to the checked-in fixture overlay. Other paths in
+/// replay configs are left untouched rather than opened as local files.
+fn patch_overlay_path(source: &str, overlay_path: &Path) -> Result<String, FixtureError> {
+    if !source.contains(FIXTURE_OVERLAY_RELATIVE_PATH) {
+        return Ok(source.to_owned());
+    }
+    let path = overlay_path
+        .canonicalize()
+        .map_err(|_source| runtime_error("provider-aware fixture overlay could not be resolved"))?;
+    let path = path
+        .to_str()
+        .ok_or_else(|| runtime_error("provider-aware fixture overlay path is not valid UTF-8"))?;
+    // The recorder preflight returns a config with the relative fixture path
+    // already expanded. Avoid expanding the suffix inside that absolute path
+    // a second time when the config is patched for replay.
+    if source.contains(path) {
+        return Ok(source.to_owned());
+    }
+    Ok(source.replace(FIXTURE_OVERLAY_RELATIVE_PATH, path))
+}
+
+/// Accept only the canonical checked-in overlay used by this replay fixture.
+fn is_fixture_overlay_path(value: &serde_yaml::Value) -> bool {
+    let Some(path) = value.as_str() else {
+        return false;
+    };
+    let Ok(actual) = Path::new(path).canonicalize() else {
+        return false;
+    };
+    let Ok(expected) = fixture_overlay_path().canonicalize() else {
+        return false;
+    };
+    actual == expected
 }
 
 /// Accepts SQLite URLs and scheme-less paths that replay replaces in memory.
@@ -809,7 +1220,7 @@ fn is_network_value_key(key: &str) -> bool {
     ];
     if key.eq_ignore_ascii_case("file_url") {
         // `file_url` is an existing resolve/passthrough enum, while compound
-        // names such as `files_api_url` are actual outbound destinations.
+        // names such as `future_callback_url` are treated as network destinations.
         return false;
     }
     NAMES.into_iter().any(|name| {
@@ -1458,7 +1869,7 @@ fn normalize_request_projection(
     let mut fixture = WireFixture {
         version: WIRE_FIXTURE_VERSION,
         scenario_id: scenario_id.to_owned(),
-        protocol: super::InferenceProtocol::OpenaiChatCompletions,
+        protocol: InferenceProtocol::OpenaiChatCompletions,
         provenance: provenance.clone(),
         normalization: NormalizationMetadata {
             version: 1,
@@ -1733,6 +2144,21 @@ fn runtime_error(message: &'static str) -> FixtureError {
     reason = "tests"
 )]
 mod tests {
+    #[test]
+    fn native_path_rewrites_do_not_skip_envelope_order_checks() {
+        use super::super::InferenceProtocol;
+        assert!(super::same_request_protocol(
+            InferenceProtocol::OpenaiChatCompletions,
+            "/v1/chat/completions",
+            "/openai/deployments/model/chat/completions?api-version=test",
+        ));
+        assert!(!super::same_request_protocol(
+            InferenceProtocol::AnthropicMessages,
+            "/v1/messages",
+            "/v1/chat/completions",
+        ));
+    }
+
     use std::{
         collections::BTreeMap, error::Error as _, fmt::Write as _, net::TcpListener, path::Path, time::Duration,
     };
@@ -1750,14 +2176,150 @@ mod tests {
             ScenarioExpectation, ScenarioTurn, SseFrame, WireFixture, bounds::MAX_SCENARIO_REQUEST_BODY_BYTES,
             sanitize::RedactionRules,
         },
-        ScenarioRunner, ScriptedHttpServer, SseEventMembership, build_replay_config, compare_imported_requests,
-        finish_backend_after_proxy_shutdown, fixture_comparison_value, has_only_normal_relative_components,
-        is_network_value_key, is_replay_contained_filter, load_and_validate_config_source, resolve_example_config_path,
+        ScenarioRunner, ScriptedHttpServer, SseEventMembership, build_replay_config, build_replay_config_with_aliases,
+        compare_imported_requests, config_contains_endpoint_address, connector_tool_policy,
+        contain_replay_external_resources, finish_backend_after_proxy_shutdown, fixture_comparison_value,
+        has_only_normal_relative_components, is_network_value_key, is_replay_contained_filter,
+        load_and_validate_config_source, mcp_tool_would_dial, patch_overlay_path, resolve_example_config_path,
         send_recorded_request, validate_endpoint_collection, validate_generic_network_string,
         validate_network_string_with_context, validate_replay_filters, validate_replay_network_value,
         validate_scenario_requests, validate_singular_endpoint, validate_sse_events, validate_upstream_inputs,
     };
     use crate::{example_config_path, free_port_guard, proxy::blocked_proxy_guard_for_test};
+
+    #[test]
+    fn model_selection_replay_only_admits_respect_mode() {
+        for (mode, expected) in [
+            ("", true),
+            ("mode: respect_client", true),
+            ("mode: auto_route", false),
+            ("mode: null", false),
+        ] {
+            let yaml = format!("filter: model_selection\n{mode}\n");
+            let entry: praxis_core::config::FilterEntry = serde_yaml::from_str(&yaml).unwrap();
+            assert_eq!(super::filter_is_replay_contained(&entry), expected, "{yaml}");
+        }
+    }
+
+    #[test]
+    fn mcp_tool_would_dial_tracks_connector_tool_policy() {
+        // Replay containment must mirror protected-mode admission: `deny` is
+        // excluded before contact, while both policies that may admit tools need
+        // discovery (read_only must inspect tool annotations).
+        let resolver = |tool_policy: Option<&str>| {
+            let mut connector = json!({"id": "gw", "server_url": "https://gw.internal/mcp"});
+            if let Some(tool_policy) = tool_policy {
+                connector["tool_policy"] = json!(tool_policy);
+            }
+            json!({
+                "tool_admission": {"mode": "protected"},
+                "connectors": [connector],
+            })
+        };
+        let connector_tool = json!({"type": "mcp", "server_label": "s", "connector_id": "gw"});
+
+        assert!(
+            !mcp_tool_would_dial(&connector_tool, true, &resolver(Some("deny"))),
+            "denied connector is excluded without contact"
+        );
+        assert!(
+            mcp_tool_would_dial(&connector_tool, true, &resolver(Some("allow_all"))),
+            "allow_all connector is dialed for discovery"
+        );
+        assert!(
+            mcp_tool_would_dial(&connector_tool, true, &resolver(Some("read_only"))),
+            "read_only connector is dialed to inspect tool metadata"
+        );
+
+        // Omitted policy defaults to deny (no dial in protected mode).
+        assert!(
+            !mcp_tool_would_dial(&connector_tool, true, &resolver(None)),
+            "a connector without a tool policy defaults to deny"
+        );
+
+        // Direct helper behavior.
+        assert_eq!(connector_tool_policy(&resolver(Some("allow_all")), "gw"), "allow_all");
+        assert_eq!(
+            connector_tool_policy(&resolver(Some("allow_all")), "missing"),
+            "deny",
+            "an unknown connector defaults to deny"
+        );
+    }
+
+    #[test]
+    fn selected_provider_legacy_fixture_config_is_replay_contained() {
+        let source = std::fs::read_to_string(example_config_path("openai-selected-provider-legacy-fixture.yaml"))
+            .expect("selected-provider fixture example should exist");
+        let patched = super::patch_fixture_overlay_path(&source).expect("checked-in fixture overlay should resolve");
+        let contained = contain_replay_external_resources(&patched)
+            .expect("fixture replay should admit only its canonical routing profile");
+        let config = Config::from_yaml(&contained).expect("fixture example should parse");
+        validate_replay_filters(&config).expect("fixture filters should be replay-contained");
+    }
+
+    #[test]
+    fn replay_rejects_provider_host_mount_even_with_literal_credentials() {
+        let source = concat!(
+            "filter_chains:\n",
+            "  - name: replay\n",
+            "    filters:\n",
+            "      - filter: credential_inject\n",
+            "        credentials:\n",
+            "          - name: provider-key\n",
+            "            namespace: fixture\n",
+            "            key: api-key\n",
+            "            strategy: apikey\n",
+            "            header: x-api-key\n",
+            "            value: fixture-only-dummy-token\n",
+            "        projected_credential_mount_base: /host/run/secrets/provider-credentials\n"
+        );
+        let error = contain_replay_external_resources(source)
+            .expect_err("replay must not retain a host path for fallback provider credentials");
+        assert_eq!(
+            error.to_string(),
+            "scenario provider credentials are not replay-contained"
+        );
+        let null_mount = source.replace(
+            "projected_credential_mount_base: /host/run/secrets/provider-credentials",
+            "projected_credential_mount_base: null",
+        );
+        contain_replay_external_resources(&null_mount)
+            .expect("a null mount base cannot read a host secret and stays replay-contained");
+    }
+
+    #[test]
+    fn unrelated_replay_config_does_not_resolve_fixture_overlay() {
+        let source = "filter_chains: []\n";
+        let missing_overlay = Path::new("/path/that/does/not/exist/openai-to-anthropic.json");
+        assert_eq!(
+            patch_overlay_path(source, missing_overlay).unwrap(),
+            source,
+            "configs without the fixture overlay must not depend on its file"
+        );
+    }
+
+    #[test]
+    fn selected_provider_legacy_scenario_passes_complete_recording_preflight() {
+        let scenario_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../integration/fixtures/inference/scenarios/openai_legacy/anthropic-json-sse-error.yaml");
+        let scenario_source = std::fs::read_to_string(scenario_path).expect("selected-provider scenario should exist");
+        let scenario: InferenceScenario =
+            serde_yaml::from_str(&scenario_source).expect("selected-provider scenario should parse");
+
+        load_and_validate_config_source(&scenario).expect("complete recording preflight should pass");
+    }
+
+    #[test]
+    fn selected_provider_legacy_replay_config_keeps_the_fixture_overlay_contained() {
+        let scenario_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../integration/fixtures/inference/scenarios/openai_legacy/anthropic-json-sse-error.yaml");
+        let scenario_source = std::fs::read_to_string(scenario_path).expect("selected-provider scenario should exist");
+        let scenario: InferenceScenario =
+            serde_yaml::from_str(&scenario_source).expect("selected-provider scenario should parse");
+        let source = load_and_validate_config_source(&scenario).expect("recording preflight should pass");
+        build_replay_config_with_aliases(&source, 19_001, &scenario.upstream_authority, &[], 19_002)
+            .expect("replay-owned config should pass all network checks");
+    }
 
     #[tokio::test]
     async fn runner_rejects_vacuous_turns_before_starting_a_backend() {
@@ -2533,6 +3095,33 @@ mod tests {
     }
 
     #[test]
+    fn replay_aliases_bind_exact_endpoints_without_allowing_unowned_targets() {
+        let source = replay_config_source("model-to-provider.yaml");
+        let aliases = vec!["127.0.0.1:9002".to_owned()];
+        let config = build_replay_config_with_aliases(&source, 19_001, "127.0.0.1:9001", &aliases, 19_002)
+            .expect("the declared fallback alias must select the owned recording backend");
+        let value = serde_json::to_value(config).unwrap();
+        assert!(
+            config_contains_endpoint_address(&value, "127.0.0.1:19002").unwrap(),
+            "the declared aliases must bind the owned backend"
+        );
+        assert!(
+            !config_contains_endpoint_address(&value, "127.0.0.1:9002").unwrap(),
+            "no original alias may survive binding"
+        );
+        for unexpected in ["127.0.0.1:19003", "192.0.2.1:443"] {
+            let source = source.replace("127.0.0.1:9002", unexpected);
+            let error = build_replay_config_with_aliases(&source, 19_001, "127.0.0.1:9001", &aliases, 19_002)
+                .expect_err("an undeclared target must remain rejected even with an alias");
+            assert_eq!(
+                error.to_string(),
+                "scenario outbound target is not replay-owned",
+                "arbitrary loopback and remote endpoints must both fail containment"
+            );
+        }
+    }
+
+    #[test]
     fn replay_config_rejects_a_nonloopback_secondary_listener() {
         let source = replay_config_source("openai/responses/responses-proxy.yaml").replace(
             "    filter_chains: [responses-proxy]\n",
@@ -2696,9 +3285,12 @@ mod tests {
             .expect("test filter config should parse")
         };
         let safe_config: Config = parse_config(
-            "      - filter: openai_responses_request\n        initialize_state: false\n      - filter: openai_responses_request\n        on_invalid: reject\n      - filter: state_owner\n        mode: single_tenant\n        tenant_id: default\n      - filter: openai_responses_store\n      - filter: openai_responses_rehydrate\n      - filter: openai_stream_events\n      - filter: openai_responses_to_chat_completions\n      - filter: openai_chat_completions_to_azureai_chat_completions\n      - filter: openai_chat_completions_to_vertexai_gemini\n      - filter: path_rewrite\n      - filter: router\n      - filter: load_balancer\n",
+            "      - filter: openai_responses_request\n        initialize_state: false\n      - filter: openai_responses_request\n        on_invalid: reject\n      - filter: state_owner\n        mode: single_tenant\n        tenant_id: default\n      - filter: openai_responses_store\n      - filter: openai_responses_rehydrate\n      - filter: openai_stream_events\n      - filter: openai_responses_to_chat_completions\n      - filter: openai_chat_completions_to_azureai_chat_completions\n      - filter: openai_chat_completions_to_vertexai_gemini\n      - filter: path_rewrite\n      - filter: static_response\n        status: 405\n      - filter: router\n      - filter: load_balancer\n",
         );
         validate_replay_filters(&safe_config).expect("known safe filters must remain replayable");
+        let inline_documents = Config::from_yaml(&replay_config_source("openai/responses/doc-extract-inline.yaml"))
+            .expect("inline document example must parse");
+        validate_replay_filters(&inline_documents).expect("inline document extraction must be replay-contained");
 
         for filters in [
             "      - filter: external_callout\n",
@@ -2712,7 +3304,6 @@ mod tests {
         }
 
         for path in [
-            "openai/responses/mcp-dispatch.yaml",
             "openai/responses/file-resolve.yaml",
             "openai/responses/compact.yaml",
             "openai/responses/web-search.yaml",
@@ -2755,9 +3346,39 @@ mod tests {
     }
 
     #[test]
-    fn openai_mcp_tool_resolve_is_not_unconditionally_replay_contained() {
+    fn replay_vertex_credentials_require_literal_values_before_config_construction() {
+        let source = replay_config_source("vertex/messages-to-anthropic.yaml");
+        let build = |source: &str| {
+            build_replay_config_with_aliases(source, 19_001, "127.0.0.1:3000", &["127.0.0.1:3001".to_owned()], 19_002)
+        };
+        build(&source).expect("literal fixture credentials and owned targets must remain replayable");
         assert!(
-            !is_replay_contained_filter("openai_mcp_tool_resolve"),
+            !is_replay_contained_filter("credential_injection"),
+            "the filter must not be admitted without inspecting its credential source"
+        );
+        for replacement in [
+            "env_var: VERTEX_REPLAY_DUMMY_CREDENTIAL",
+            "value: null",
+            "value: literal\n            env_var: VERTEX_REPLAY_DUMMY_CREDENTIAL",
+        ] {
+            let source = source.replace("value: \"ya29.example-static-token\"", replacement);
+            let error =
+                build(&source).expect_err("ambient or missing credentials must fail before filter construction");
+            assert_eq!(error.to_string(), "scenario credentials are not replay-contained");
+        }
+    }
+
+    #[test]
+    fn replay_config_allows_model_to_provider_fixture() {
+        let source = replay_config_source("model-to-provider.yaml");
+        let config = Config::from_yaml(&source).expect("model-to-provider example config should parse");
+        validate_replay_filters(&config).expect("model-to-provider example contains only replay-safe filters");
+    }
+
+    #[test]
+    fn openai_mcp_connector_is_not_unconditionally_replay_contained() {
+        assert!(
+            !is_replay_contained_filter("openai_mcp_connector"),
             "eager tools/list must not be treated as unconditionally replay-safe"
         );
     }
@@ -2778,6 +3399,50 @@ mod tests {
     }
 
     #[test]
+    fn replay_rejects_connector_reentry_that_can_discover_deferred_tools() {
+        let scenario = deferred_mcp_scenario(&json!([
+            {"type": "tool_search"},
+            {"type": "mcp", "connector_id": "corp_drive", "defer_loading": true}
+        ]));
+        let yaml = json!({
+            "filter": "iterative_request_router",
+            "steps": [{
+                "name": "inference",
+                "filters": [{"filter": "openai_mcp_connector"}],
+                "on_result": [{"default": true, "next": "inference"}]
+            }]
+        });
+        let error = super::validate_mcp_resolve_replay_requests(&yaml, &scenario)
+            .expect_err("connector re-entry can open an uncontrolled live callout");
+        assert_eq!(
+            error.to_string(),
+            "scenario MCP connector iteration is not replay-contained"
+        );
+    }
+
+    #[test]
+    fn replay_checks_named_connector_branches_only_on_reentry_paths() {
+        let mut config = json!({
+            "filter_chains": [
+                {"name": "mcp", "filters": [{"filter": "openai_mcp_connector"}]},
+                {"name": "entry", "filters": [{
+                    "filter": "iterative_request_router",
+                    "steps": [
+                        {"name": "prepare", "on_result": [{"next": "inference"}]},
+                        {"name": "inference", "filters": [{
+                            "filter": "router",
+                            "branch_chains": [{"chains": ["mcp"]}]
+                        }], "on_result": [{"done": true}]}
+                    ]
+                }]}
+            ]
+        });
+        assert!(!super::connector_router_can_reenter(&config));
+        config["filter_chains"][1]["filters"][0]["steps"][1]["on_result"] = json!([{"next": "prepare"}]);
+        assert!(super::connector_router_can_reenter(&config));
+    }
+
+    #[test]
     fn replay_rejects_eager_mcp_listing_in_deferred_resolve_fixture() {
         let scenario = deferred_mcp_scenario(&json!([{
             "type": "mcp",
@@ -2786,7 +3451,7 @@ mod tests {
         }]));
 
         let error = load_and_validate_config_source(&scenario)
-            .expect_err("eager MCP tools must not replay through openai_mcp_tool_resolve");
+            .expect_err("eager MCP tools must not replay through openai_mcp_connector");
 
         assert_eq!(error.to_string(), "scenario MCP listing is not replay-contained");
     }
@@ -2800,7 +3465,7 @@ mod tests {
         }]));
 
         let error = load_and_validate_config_source(&scenario)
-            .expect_err("inline MCP server_url listing must not replay through openai_mcp_tool_resolve");
+            .expect_err("inline MCP server_url listing must not replay through openai_mcp_connector");
 
         assert_eq!(error.to_string(), "scenario MCP listing is not replay-contained");
     }
@@ -2826,16 +3491,17 @@ mod tests {
     }
 
     #[test]
-    fn replay_config_rejects_nonloopback_files_api_url() {
-        let source = replay_config_source("openai/responses/responses-proxy.yaml").replace(
-            "        name: inference\n",
-            "        name: inference\n        files_api_url: \"https://example.test/v1/files\"\n",
-        );
+    fn replay_config_requires_the_files_api_cluster_to_be_replay_owned() {
+        let mut source = replay_config_source("openai/responses/responses-proxy.yaml");
+        source.push_str("\nclusters:\n  - name: files-api\n    endpoints: ['127.0.0.1:9999']\n");
+        let owned = source.replace("127.0.0.1:9999", "127.0.0.1:3001");
+        build_replay_config(&owned, 19_001, "127.0.0.1:3001", 19_002)
+            .expect("the Files API cluster may use the replay-owned backend");
 
         let error = build_replay_config(&source, 19_001, "127.0.0.1:3001", 19_002)
-            .expect_err("the Files API URL must be loopback");
+            .expect_err("the Files API cluster must use the replay-owned backend");
 
-        assert_eq!(error.to_string(), "scenario outbound URL is not loopback");
+        assert_eq!(error.to_string(), "scenario outbound target is not replay-owned");
     }
 
     #[test]
@@ -3687,6 +4353,7 @@ mod tests {
             protocol: InferenceProtocol::AnthropicMessages,
             example_config: "anthropic/messages-to-openai.yaml".to_owned(),
             upstream_authority: "127.0.0.1:8000".to_owned(),
+            replay_upstream_aliases: Vec::new(),
             features: vec!["messages.request.minimal".to_owned()],
             turns,
         }
@@ -3700,6 +4367,7 @@ mod tests {
             protocol: InferenceProtocol::OpenaiResponses,
             example_config: "openai/responses/responses-proxy.yaml".to_owned(),
             upstream_authority: "127.0.0.1:3001".to_owned(),
+            replay_upstream_aliases: Vec::new(),
             features: vec!["responses.request.minimal".to_owned()],
             turns: vec![ScenarioTurn {
                 name: "redirect".to_owned(),
@@ -3735,6 +4403,7 @@ mod tests {
             protocol: InferenceProtocol::OpenaiResponses,
             example_config: "openai/responses/agentic-loop-deferred-mcp-fixture.yaml".to_owned(),
             upstream_authority: "127.0.0.1:3001".to_owned(),
+            replay_upstream_aliases: Vec::new(),
             features: vec!["responses.agentic.deferred_mcp_connectors".to_owned()],
             turns: vec![ScenarioTurn {
                 name: "initial".to_owned(),
@@ -3774,6 +4443,7 @@ mod tests {
             protocol: InferenceProtocol::AnthropicMessages,
             example_config: "anthropic/messages-to-openai.yaml".to_owned(),
             upstream_authority: "127.0.0.1:8000".to_owned(),
+            replay_upstream_aliases: Vec::new(),
             features: vec!["messages.request.minimal".to_owned()],
             turns: vec![ScenarioTurn {
                 name: "root".to_owned(),
@@ -3812,6 +4482,7 @@ mod tests {
             protocol: InferenceProtocol::OpenaiResponses,
             example_config: "openai/responses/responses-proxy.yaml".to_owned(),
             upstream_authority: "127.0.0.1:3001".to_owned(),
+            replay_upstream_aliases: Vec::new(),
             features: vec!["responses.streaming".to_owned()],
             turns: vec![ScenarioTurn {
                 name: "stream".to_owned(),
@@ -3939,6 +4610,7 @@ mod tests {
             protocol: InferenceProtocol::OpenaiResponses,
             example_config: "openai/responses/responses-to-chat-completions.yaml".to_owned(),
             upstream_authority: "127.0.0.1:3001".to_owned(),
+            replay_upstream_aliases: Vec::new(),
             features: vec!["responses.chat.malformed_compaction".to_owned()],
             turns: vec![ScenarioTurn {
                 name: "initial".to_owned(),
