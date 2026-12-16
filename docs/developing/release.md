@@ -23,7 +23,8 @@ Workspace crates are not published to crates.io.
 Before tagging a release:
 
 - [ ] Lints are clean (`make lint`)
-- [ ] All tests pass locally (`make test`)
+- [ ] Unit tests pass locally (`make test`); the release workflow's test job
+      additionally runs the schema and integration suites
 - [ ] Dependency audit passes (`make audit`)
 - [ ] Benchmarks show performance similar to or better than the previous
       release
@@ -226,8 +227,6 @@ Generation reads `docs/conformance/translation-matrix.json` and
 Markdown documents. `.github/scripts/support_report.py` assembles the report;
 run `python3 -m unittest tests.qualification.test_support_report` to check
 rendering, missing-evidence handling, and diffing.
-
-[gh-releases]: https://github.com/praxis-proxy/ai/releases
 
 ## Release Branches
 

@@ -11,7 +11,9 @@ For verified CLI edits, permission modes and compaction outcomes by model and AP
 
 For the external OpenResponses runtime suite, see
 [full acceptance](openresponses-acceptance.md) and the separately scoped
-[translation coverage](openresponses-translation.md). The directory also
+[translation coverage](openresponses-translation.md). For provider translation
+compatibility and known gaps across surfaces, see the
+[translation support matrix](translation-matrix.md). The directory also
 vendors the Anthropic Messages OpenAPI document; see
 [Anthropic Messages Reference Spec](#anthropic-messages-reference-spec).
 

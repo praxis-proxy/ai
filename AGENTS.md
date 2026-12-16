@@ -38,7 +38,7 @@ fields, or process data incrementally.
 ```console
 make setup-hooks    # install git pre-commit hook
 make build          # workspace build
-make test           # all tests
+make test           # workspace unit tests
 make fmt            # format with nightly rustfmt
 make lint           # clippy, fmt, dependency, docs, and example checks
 make doc            # rustdoc with -D warnings
@@ -226,7 +226,7 @@ integration tests exercised through the Anthropic client where possible, in
 When a change affects behavior, configuration, CLI flags, or filter
 contracts, update the documentation that describes the affected surface
 in the same PR. Check example configs in `examples/configs/`, generated
-filter docs, architecture docs in `docs/`, and the CLAUDE.md conventions
+filter docs, architecture docs in `docs/`, and the AGENTS.md conventions
 themselves. Do not leave documentation that contradicts the new behavior.
 
 ## Inference Fixture Maintenance

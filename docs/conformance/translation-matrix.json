@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "source": "docs/conformance/translation-matrix.yaml",
-  "conformance_claim_caveat": "The report's \"15/15, 100%\" counts non-beta Conversations and Responses operations only — 7 of 14 projected Responses operations are scored. Publish the qualified number, never the bare percentage.",
+  "conformance_claim_caveat": "The report's \"20/20, 100%\" counts non-beta Conversations, Responses, and Files operations only — 7 of 14 projected Responses operations are scored. Publish the qualified number, never the bare percentage.",
   "preconditions": [
     {
       "id": "selected-translation-surfaces",
