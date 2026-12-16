@@ -2,6 +2,11 @@
 // Copyright (c) 2026 Praxis Contributors
 
 //! Opt-in pressure sampling for the AI gateway.
+//!
+//! Mirrors the gauge-only sampler wiring in Praxis core's private
+//! `crates/server/src/server.rs` at `0fa2a673`. Keep the two in step and remove
+//! this copy when AI adopts core's server composition boundary:
+//! <https://github.com/praxis-proxy/praxis/issues/1076>.
 
 use std::sync::Arc;
 

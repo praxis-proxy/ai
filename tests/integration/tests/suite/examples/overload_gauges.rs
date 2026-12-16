@@ -9,8 +9,8 @@ use std::{
 };
 
 use praxis_test_utils::{
-    PraxisProcess, allow_loopback_endpoints, collect_responses, example_config_path, free_port, http_get,
-    open_requests, patch_yaml, start_keepalive_backend, wait_for_tcp,
+    PraxisProcess, StatefulCapturingGuard, allow_loopback_endpoints, collect_responses, example_config_path, free_port,
+    http_get, open_requests, patch_yaml, start_body_aware_backend, wait_for_tcp,
 };
 
 // -----------------------------------------------------------------------------
@@ -19,17 +19,17 @@ use praxis_test_utils::{
 
 #[test]
 fn overload_gauges_example_pressure_rises_under_load_and_recovers() {
-    let backend = start_keepalive_backend("ok", Duration::from_secs(4));
+    let backend = delayed_capturing_backend(Duration::from_secs(4));
     let (port, admin) = (free_port(), free_port());
     let mut proxy = PraxisProcess::spawn(&example_yaml(port, admin, backend.port(), Some(true)), &addr(port));
     wait_for_tcp(&addr(admin));
 
     let idle = wait_for_pressure(admin, |pressure| pressure < 0.01);
-    let requests = open_requests(&addr(port), "/", 4);
+    let requests = open_requests(&addr(port), "/pressure?case=admitted", 4);
     let loaded = wait_for_pressure(admin, |pressure| pressure > idle + 0.1);
 
     assert_eq!(
-        http_get(&addr(port), "/", None).0,
+        http_get(&addr(port), "/pressure?case=rejected", None).0,
         503,
         "the configured four-request hard limit still applies"
     );
@@ -39,6 +39,13 @@ fn overload_gauges_example_pressure_rises_under_load_and_recovers() {
         "gauges alone must admit every request within the hard limit: {report:?}\n{}",
         proxy.logs()
     );
+    assert_forwarded_requests(&backend, "/pressure?case=admitted", 4);
+    assert_eq!(
+        http_get(&addr(port), "/pressure?case=admitted", None).0,
+        200,
+        "gauges alone must keep admitting requests after the busy batch completes"
+    );
+    assert_forwarded_requests(&backend, "/pressure?case=admitted", 5);
     let recovered = wait_for_pressure(admin, |pressure| pressure < loaded);
     assert!(
         recovered < loaded,
@@ -59,6 +66,33 @@ fn overload_gauges_are_absent_when_omitted() {
 #[test]
 fn overload_gauges_are_absent_when_false() {
     assert_pressure_disabled(Some(false));
+}
+
+#[test]
+fn overload_settings_reload_warns_that_restart_is_required() {
+    let backend = delayed_capturing_backend(Duration::ZERO);
+    let (port, admin) = (free_port(), free_port());
+    let yaml = example_yaml(port, admin, backend.port(), Some(false));
+    let proxy = PraxisProcess::spawn(&yaml, &addr(port));
+    wait_for_log(&proxy, "config file watcher started");
+    let updated = yaml.replace(
+        "overload_gauges: false",
+        "overload_gauges: true\n  overload_thresholds:\n    connections:\n      scaling: 0.5\n      saturation: 0.9",
+    );
+    proxy.write_config(&updated);
+    wait_for_log(&proxy, "runtime.overload_thresholds changed; requires restart");
+    wait_for_log(&proxy, "config reload complete");
+
+    let logs = proxy.logs();
+    for setting in ["overload_gauges", "overload_thresholds"] {
+        assert!(
+            logs.contains(&format!("runtime.{setting} changed; requires restart")),
+            "reload must explain that {setting} needs a restart:\n{logs}"
+        );
+    }
+    assert_eq!(http_get(&addr(port), "/pressure?case=reloaded", None).0, 200);
+    assert_no_pressure_samples(admin);
+    assert_forwarded_requests(&backend, "/pressure?case=reloaded", 1);
 }
 
 // -----------------------------------------------------------------------------
@@ -85,12 +119,21 @@ fn example_yaml(port: u16, admin: u16, backend: u16, enabled: Option<bool>) -> S
 
 /// Verify ordinary metrics still work with pressure sampling disabled.
 fn assert_pressure_disabled(enabled: Option<bool>) {
-    let backend = start_keepalive_backend("ok", Duration::ZERO);
+    let backend = delayed_capturing_backend(Duration::ZERO);
     let (port, admin) = (free_port(), free_port());
     let _proxy = PraxisProcess::spawn(&example_yaml(port, admin, backend.port(), enabled), &addr(port));
     wait_for_tcp(&addr(admin));
-    assert_eq!(http_get(&addr(port), "/", None).0, 200, "the gateway serves requests");
+    assert_eq!(
+        http_get(&addr(port), "/pressure?case=disabled", None).0,
+        200,
+        "the gateway serves requests"
+    );
+    assert_no_pressure_samples(admin);
+    assert_forwarded_requests(&backend, "/pressure?case=disabled", 1);
+}
 
+/// Observe several sampling intervals while ordinary gateway metrics remain available.
+fn assert_no_pressure_samples(admin: u16) {
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
         let body = scrape(admin);
@@ -105,6 +148,37 @@ fn assert_pressure_disabled(enabled: Option<bool>) {
         if Instant::now() >= deadline {
             break;
         }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Capture forwarded requests while holding their responses open for `delay`.
+fn delayed_capturing_backend(delay: Duration) -> StatefulCapturingGuard {
+    start_body_aware_backend(move |_| {
+        std::thread::sleep(delay);
+        (200, "ok".to_owned())
+    })
+}
+
+/// Check every admitted request's method and target, including its query string.
+fn assert_forwarded_requests(backend: &StatefulCapturingGuard, target: &str, count: usize) {
+    let requests = backend.requests();
+    assert_eq!(requests.len(), count, "only admitted requests must reach the backend");
+    for request in requests {
+        assert_eq!(request.method, "GET", "the HTTP method must be preserved");
+        assert_eq!(request.uri, target, "the request target must be preserved");
+    }
+}
+
+/// Wait for a watcher lifecycle event instead of relying on a fixed reload delay.
+fn wait_for_log(proxy: &PraxisProcess, message: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let logs = proxy.logs();
+        if logs.contains(message) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "missing log message {message:?}:\n{logs}");
         std::thread::sleep(Duration::from_millis(50));
     }
 }
