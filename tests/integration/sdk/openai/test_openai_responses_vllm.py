@@ -12911,6 +12911,7 @@ def test_include_logprobs_non_streaming(openai_client):
 @pytest.fixture()
 def chat_logprob_bytes_client(tmp_path, request, null_target):
     """Run the shipped Chat translation example against controlled logprobs."""
+    binary = str(Path(_find_binary()).resolve())
     captured = []
     token_bytes = None if null_target in {"main", "both"} else list(b"Hello")
     alternative_bytes = (
@@ -12992,7 +12993,7 @@ def chat_logprob_bytes_client(tmp_path, request, null_target):
     )
     with log_path.open("w") as log:
         proc = subprocess.Popen(
-            [_find_binary(), "-c", str(config_path)],
+            [binary, "-c", str(config_path)],
             cwd=tmp_path, stdout=log, stderr=subprocess.STDOUT,
         )
         try:
