@@ -347,3 +347,22 @@ fn conformance_vector_stores_generated_schema_check_rejects_invalid_payload() {
     }
     println!("PRAXIS_CONFORMANCE_OK vector_stores schema_check_sensitivity");
 }
+
+#[test]
+fn response_matcher_enforces_score_bounds() {
+    let spec = generated_openapi_spec();
+    let schemas = generated_response_schemas(&spec, "application/json");
+    let key = OperationKey::new("POST", "/vector_stores/{vector_store_id}/search");
+    let schema = &schemas[&key];
+    let mut payload = success_payloads()[&key][0].clone();
+    assert!(payload["data"][0]["score"].is_number(), "fixture must carry a score");
+
+    for (score, accepted) in [(0.5, true), (0.0, true), (1.0, true), (1.1, false), (-0.1, false)] {
+        payload["data"][0]["score"] = json!(score);
+        assert_eq!(
+            schema_matches_value(&spec, schema, &payload),
+            accepted,
+            "score {score}"
+        );
+    }
+}

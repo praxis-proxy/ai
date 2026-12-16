@@ -725,6 +725,7 @@ mod tests {
             }
         }
 
+        // Retry-After delay-seconds: RFC 9110 §10.2.3.
         #[test]
         fn retry_after_is_declared_on_429_and_409() {
             for spec in OPERATION_SPECS.iter().filter(|spec| spec.owned_contract().is_some()) {

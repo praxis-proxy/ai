@@ -588,7 +588,8 @@ def openai_scope(openai):
     """Describe what the OpenAI coverage percentage counts and leaves out.
 
     The percentage is only meaningful next to its scope: beta and deprecated
-    operations fall outside both the numerator and the denominator.
+    operations and routed paths an area leaves uncontracted fall outside both
+    the numerator and the denominator.
     """
     scope = openai.get("scope") or {}
     ignored = (openai.get("capability_coverage") or {}).get("ignored") or {}
@@ -603,6 +604,10 @@ def openai_scope(openai):
     for key in ("beta", "deprecated"):
         if scope.get("include_" + key) is False and ignored.get(key):
             excluded.append("%s %s operations" % (ignored.get(key), key))
+    routes = scope.get("excluded_routes") or []
+    if routes:
+        excluded.append("routed but unclaimed paths %s" % ", ".join(
+            "`%s`" % route for route in routes))
     if not excluded:
         return "The count covers%s %s operations." % (surface, areas)
     return "The count covers%s %s operations and excludes %s." % (

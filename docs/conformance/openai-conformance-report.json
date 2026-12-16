@@ -8,7 +8,10 @@
       "Vector Stores"
     ],
     "include_deprecated": false,
-    "include_beta": false
+    "include_beta": false,
+    "excluded_routes": [
+      "/vector_stores/{vector_store_id}/file_batches"
+    ]
   },
   "reference": {
     "source": "docs/conformance/specs/openai-openapi.yaml",

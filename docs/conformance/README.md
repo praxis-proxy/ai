@@ -136,7 +136,9 @@ generated operation identity three ways and runs in `make lint`.
 - **Handling mode versus contract.** All 12 operations are `passthrough` and
   declare a contract. The four `file_batches` routes stay routed without a
   contract and are excluded from the projection, the generated document, and
-  the comparison.
+  the comparison. The release support report names the excluded
+  `file_batches` path in its scope statement, so the operation count is not
+  read as covering them.
 - **Schema deviations from the pin**, recorded as
   `VECTOR_STORES_CONTRACT_EXCEPTIONS` in
   `xtask/src/openai_conformance/area.rs`: `UpdateVectorStoreRequest.expires_after`

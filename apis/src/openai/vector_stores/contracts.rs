@@ -1090,7 +1090,7 @@ pub(crate) struct CreateVectorStoreFileRequest {
     /// A File ID that the vector store should use.
     file_id: String,
     // The chunking strategy used to chunk the file.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_present")]
     #[schema(nullable = false)]
     chunking_strategy: Option<ChunkingStrategyRequestParam>,
     // Attributes attached to the file.
@@ -2187,6 +2187,11 @@ mod tests {
         assert!(serde_json::from_value::<CreateVectorStoreRequest>(json!({"bogus": 1})).is_err());
         assert!(serde_json::from_value::<CreateVectorStoreFileRequest>(json!({"file_id": "f", "bogus": 1})).is_err());
         assert!(serde_json::from_value::<CreateVectorStoreFileRequest>(json!({})).is_err());
+        assert!(
+            serde_json::from_value::<CreateVectorStoreFileRequest>(json!({"file_id": "f", "chunking_strategy": null}))
+                .is_err(),
+            "explicit null is not the same as omission for a non-nullable field"
+        );
     }
 
     #[test]
