@@ -244,6 +244,7 @@ fn log_restart_required_changes(old: &Config, new: &Config) {
     detect_listener_setting_changes(old, new);
     detect_subrequest_connector_changes(old, new);
     detect_process_limit_changes(old, new);
+    detect_overload_setting_changes(old, new);
 }
 
 /// Detect listener additions, removals, and address rebinds.
@@ -425,6 +426,24 @@ fn detect_process_limit_changes(old: &Config, new: &Config) {
             old = old.runtime.shed_on_fd_pressure,
             new = new.runtime.shed_on_fd_pressure,
             "runtime.shed_on_fd_pressure changed; requires restart (the descriptor monitor starts once)"
+        );
+    }
+}
+
+/// The pressure sampler keeps its startup configuration across pipeline reloads.
+fn detect_overload_setting_changes(old: &Config, new: &Config) {
+    if old.runtime.overload_gauges != new.runtime.overload_gauges {
+        warn!(
+            old = old.runtime.overload_gauges,
+            new = new.runtime.overload_gauges,
+            "runtime.overload_gauges changed; requires restart (the pressure sampler is configured at startup)"
+        );
+    }
+    if old.runtime.overload_thresholds != new.runtime.overload_thresholds {
+        warn!(
+            old = ?old.runtime.overload_thresholds,
+            new = ?new.runtime.overload_thresholds,
+            "runtime.overload_thresholds changed; requires restart (the pressure sampler keeps its startup thresholds)"
         );
     }
 }
@@ -1092,6 +1111,35 @@ filter_chains:
     fn unchanged_process_limits_do_not_warn() {
         let config = config_with_runtime_line("max_open_files: 4096");
         let warnings = capture_warnings(|| detect_process_limit_changes(&config, &config));
+        assert!(warnings.is_empty(), "nothing changed: {warnings:?}");
+    }
+
+    #[test]
+    fn overload_gauges_change_warns_in_both_directions() {
+        let disabled = config_with_runtime_line("overload_gauges: false");
+        let enabled = config_with_runtime_line("overload_gauges: true");
+        for (old, new) in [(&disabled, &enabled), (&enabled, &disabled)] {
+            let warnings = capture_warnings(|| log_restart_required_changes(old, new));
+            assert_eq!(warnings.len(), 1, "one changed setting, one warning: {warnings:?}");
+            assert!(warnings[0].contains("runtime.overload_gauges changed; requires restart"));
+        }
+    }
+
+    #[test]
+    fn overload_thresholds_change_warns() {
+        let old = valid_config();
+        let new = config_with_runtime_line(
+            "overload_thresholds:\n    connections:\n      scaling: 0.5\n      saturation: 0.9",
+        );
+        let warnings = capture_warnings(|| log_restart_required_changes(&old, &new));
+        assert_eq!(warnings.len(), 1, "one changed setting, one warning: {warnings:?}");
+        assert!(warnings[0].contains("runtime.overload_thresholds changed; requires restart"));
+    }
+
+    #[test]
+    fn unchanged_overload_settings_do_not_warn() {
+        let config = config_with_runtime_line("overload_gauges: true");
+        let warnings = capture_warnings(|| log_restart_required_changes(&config, &config));
         assert!(warnings.is_empty(), "nothing changed: {warnings:?}");
     }
 

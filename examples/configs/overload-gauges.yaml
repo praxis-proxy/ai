@@ -10,6 +10,7 @@ admin:
   metrics_address: "127.0.0.1:9901"
 
 runtime:
+  # Changing overload_gauges or overload_thresholds requires a gateway restart.
   overload_gauges: true
   max_connections: 1000
 
