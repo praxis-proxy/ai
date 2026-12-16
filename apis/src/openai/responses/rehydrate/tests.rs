@@ -2674,7 +2674,7 @@ async fn conformance_responses_restores_previous_response_id_into_response_body(
     let mut body = Some(Bytes::from(
         r#"{"id":"resp_new","object":"response","status":"completed","previous_response_id":null}"#,
     ));
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "on_response_body should continue"
@@ -2713,7 +2713,7 @@ async fn does_not_restore_without_rehydration() {
 
     let original = r#"{"id":"resp_new","object":"response","previous_response_id":null}"#;
     let mut body = Some(Bytes::from(original));
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "on_response_body should continue without a rewrite when nothing was armed"
@@ -2756,7 +2756,7 @@ async fn does_not_restore_for_conversation_continuation() {
 
     let original = r#"{"id":"resp_new","object":"response","previous_response_id":null}"#;
     let mut body = Some(Bytes::from(original));
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "on_response_body should continue without a rewrite for a conversation continuation"
@@ -2789,7 +2789,7 @@ async fn does_not_restore_for_non_success_status() {
 
     let original = r#"{"error":{"message":"bad request"}}"#;
     let mut body = Some(Bytes::from(original));
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "on_response_body should continue without a rewrite for an error response"
@@ -2860,7 +2860,7 @@ async fn restores_for_streaming_response() {
         "\n",
     );
     let mut body = Some(Bytes::from_static(input.as_bytes()));
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "on_response_body should continue"
@@ -2922,7 +2922,7 @@ async fn conformance_responses_restores_streaming_across_chunk_boundary() {
 
     let mut assembled = Vec::new();
     let mut body = Some(Bytes::from_static(head.as_bytes()));
-    let action = filter.on_response_body(&mut ctx, &mut body, false).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, false).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "on_response_body should continue"
@@ -2933,7 +2933,7 @@ async fn conformance_responses_restores_streaming_across_chunk_boundary() {
     );
 
     let mut body = Some(Bytes::from_static(tail.as_bytes()));
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "on_response_body should continue"
@@ -2974,7 +2974,7 @@ async fn streaming_delta_frames_pass_through_unchanged() {
         "\n",
     );
     let mut body = Some(Bytes::from_static(input.as_bytes()));
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "on_response_body should continue"
@@ -3021,7 +3021,7 @@ async fn streaming_preserves_id_retry_and_comment_lines() {
     );
     let input = format!("{heartbeat}{lifecycle_in}{delta}");
     let mut body = Some(Bytes::from(input));
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "on_response_body should continue"
@@ -3088,7 +3088,7 @@ async fn does_not_restore_for_encoded_streaming_response() {
         "\n",
     );
     let mut body = Some(Bytes::from_static(original.as_bytes()));
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "on_response_body should continue"
@@ -3135,7 +3135,7 @@ async fn does_not_restore_for_non_ok_streaming_response() {
         "\n",
     );
     let mut body = Some(Bytes::from_static(original.as_bytes()));
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "on_response_body should continue"
@@ -3229,7 +3229,7 @@ async fn declines_streaming_response_with_body_validators() {
         "\n",
     );
     let mut body = Some(Bytes::from_static(original.as_bytes()));
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "on_response_body should continue"
@@ -3260,7 +3260,7 @@ async fn does_not_rewrite_non_response_json_shape() {
 
     let original = r#"{"object":"list","data":[]}"#;
     let mut body = Some(Bytes::from(original));
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "on_response_body should continue without a rewrite for a non-response JSON shape"
@@ -3291,7 +3291,7 @@ async fn ignores_non_end_of_stream_chunks() {
 
     let original = r#"{"id":"resp_new","object":"response","previous_response_id":null}"#;
     let mut body = Some(Bytes::from(original));
-    let action = filter.on_response_body(&mut ctx, &mut body, false).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, false).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "on_response_body should continue without a rewrite for a non-terminal chunk"
@@ -3366,7 +3366,7 @@ async fn does_not_restore_for_encoded_response() {
     // unparseable body, prevented the restore.
     let original = r#"{"id":"resp_new","object":"response","previous_response_id":null}"#;
     let mut body = Some(Bytes::from(original));
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "on_response_body should continue without a rewrite for an encoded response"
@@ -3406,7 +3406,7 @@ async fn declines_identity_content_encoding_conservatively() {
 
     let original = r#"{"id":"resp_new","object":"response","previous_response_id":null}"#;
     let mut body = Some(Bytes::from(original));
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "on_response_body should continue"
@@ -3438,7 +3438,7 @@ async fn does_not_restore_when_content_type_missing() {
 
     let original = r#"{"id":"resp_new","object":"response","previous_response_id":null}"#;
     let mut body = Some(Bytes::from(original));
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "on_response_body should continue"
@@ -3473,7 +3473,7 @@ async fn does_not_restore_for_non_json_content_type() {
 
     let original = "plain text body";
     let mut body = Some(Bytes::from(original));
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "on_response_body should continue"
@@ -3510,7 +3510,7 @@ async fn restores_for_json_content_type_with_charset_parameter() {
     let mut body = Some(Bytes::from(
         r#"{"id":"resp_new","object":"response","previous_response_id":null}"#,
     ));
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "on_response_body should continue"
@@ -3547,7 +3547,7 @@ async fn restores_for_uppercase_json_content_type() {
     let mut body = Some(Bytes::from(
         r#"{"id":"resp_new","object":"response","previous_response_id":null}"#,
     ));
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "on_response_body should continue"
@@ -3652,7 +3652,7 @@ async fn declines_and_preserves_response_body_validators() {
 
     let original = r#"{"id":"resp_new","object":"response","previous_response_id":null}"#;
     let mut body = Some(Bytes::from(original));
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "on_response_body should continue"
@@ -3714,7 +3714,7 @@ async fn assert_single_validator_declines(name: &'static str, value: &'static st
 
     let original = r#"{"id":"resp_new","object":"response","previous_response_id":null}"#;
     let mut body = Some(Bytes::from(original));
-    let _action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let _action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert_eq!(
         body.as_ref().unwrap().as_ref(),
         original.as_bytes(),
@@ -3759,7 +3759,7 @@ async fn does_not_restore_for_partial_content_status() {
 
     let original = r#"{"id":"resp_new","object":"response","previous_response_id":null}"#;
     let mut body = Some(Bytes::from(original));
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "on_response_body should continue"
@@ -3798,7 +3798,7 @@ async fn does_not_restore_for_content_range_on_ok() {
 
     let original = r#"{"id":"resp_new","object":"response","previous_response_id":null}"#;
     let mut body = Some(Bytes::from(original));
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "on_response_body should continue"
@@ -3833,7 +3833,7 @@ async fn does_not_restore_for_non_ok_success_status() {
 
     let original = r#"{"id":"resp_new","object":"response","previous_response_id":null}"#;
     let mut body = Some(Bytes::from(original));
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "on_response_body should continue"

@@ -1,14 +1,14 @@
 name: Resolve vLLM GPU image
 description: >-
-  Make the model-baked GPU image available locally under `image`, preferring the
-  build vllm-gpu-container.yaml already published to GHCR. The published image is
-  kept only when its provenance labels match this checkout exactly -- same
-  Containerfile, same model, same pinned model revision -- because a stale tag
-  would otherwise qualify a backend the commit under test never described.
-  Anything else (no published tag, a registry that cannot be reached, differing
-  provenance) reports `build-required=true` and leaves no image behind, so the
-  caller falls back to build-vllm-gpu. Either way the tag is local afterwards, so
-  start-vllm should always be passed `pull: "false"`. With `reuse-local`, an
+  Make a model-baked vLLM image (GPU or CPU) available locally under `image`,
+  preferring the build the container workflow already published to GHCR. The
+  published image is kept only when its provenance labels match this checkout
+  exactly -- same Containerfile, same model, same pinned model revision -- because
+  a stale tag would otherwise qualify a backend the commit under test never
+  described. Anything else (no published tag, a registry that cannot be reached,
+  differing provenance) reports `build-required=true` and leaves no image behind,
+  so the caller falls back to build-vllm-gpu. Either way the tag is local afterwards,
+  so start-vllm should always be passed `pull: "false"`. With `reuse-local`, an
   image already on the runner whose labels match is kept without a pull, so a
   later job on the same instance reuses what an earlier job pulled or built.
 inputs:
@@ -42,6 +42,12 @@ inputs:
       instance.
     required: false
     default: "false"
+  containerfile:
+    description: >-
+      Containerfile whose sha256 is compared against the image's
+      praxis.vllm.containerfile-sha256 provenance label. Defaults to the GPU one.
+    required: false
+    default: vllm/Containerfile
 outputs:
   build-required:
     description: '"true" when the caller must build the image from source.'
@@ -70,10 +76,12 @@ runs:
         GHCR_USERNAME: ${{ inputs.registry-username }}
         GHCR_TOKEN: ${{ inputs.registry-token }}
         REUSE_LOCAL: ${{ inputs.reuse-local }}
+        CONTAINERFILE: ${{ inputs.containerfile }}
       run: |
         set -euo pipefail
 
-        expected_containerfile="$(sha256sum vllm/Containerfile | awk '{print $1}')"
+        CONTAINERFILE="${CONTAINERFILE:-vllm/Containerfile}"
+        expected_containerfile="$(sha256sum "$CONTAINERFILE" | awk '{print $1}')"
 
         # podman prints "<no value>" for a label docker reports as empty; treat
         # both as absent so an image built before labels existed simply fails

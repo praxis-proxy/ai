@@ -201,7 +201,7 @@ impl HttpFilter for AgenticLoopFilter {
         clippy::too_many_lines,
         reason = "the loop admits output before its sole parse and transition decision"
     )]
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,

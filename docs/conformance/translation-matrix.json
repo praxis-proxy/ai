@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "source": "docs/conformance/translation-matrix.yaml",
-  "conformance_claim_caveat": "The report's \"15/15, 100%\" counts non-beta Conversations and Responses operations only — 7 of 14 projected Responses operations are scored. Publish the qualified number, never the bare percentage.",
+  "conformance_claim_caveat": "The report's \"20/20, 100%\" counts non-beta Conversations, Responses, and Files operations only — 7 of 14 projected Responses operations are scored. Publish the qualified number, never the bare percentage.",
   "preconditions": [
     {
       "id": "selected-translation-surfaces",
@@ -12,7 +12,7 @@
     {
       "id": "clean-rejection-is-opt-in",
       "summary": "Errors handled by fail_to_proxy's formatter are provider-shaped only when a matching filter installed a formatter. Otherwise that path emits RFC 9457 application/problem+json. Explicit filter and body-limit rejections carry their own bodies and bypass this formatting path.",
-      "evidence": "praxis-proxy-protocol-0.8.0/src/http/pingora/handler/fail_to_proxy.rs:299-340",
+      "evidence": "praxis-proxy-protocol-0.9.0-beta/src/http/pingora/handler/fail_to_proxy.rs:299-340",
       "detail": [
         "Installers: ai_operation (apis/src/operation_classifier/mod.rs:235-248, picks the OpenAI or Anthropic formatter from the matched protocol), openai_responses_request (apis/src/openai/responses/request/mod.rs:575 via apis/src/openai/responses/mod.rs:452-460), anthropic_messages_request (apis/src/anthropic/messages_request/mod.rs:275-279).",
         "Example configurations do not necessarily install one of these formatters; inspect the selected pipeline before assuming provider-shaped errors."
@@ -175,8 +175,8 @@
       "client_api": "Anthropic Messages",
       "operations": 8,
       "status": "passthrough",
-      "note": "A head-based registry declares 8 operations: create-message is inspected, count_tokens and the 6 batch operations pass through with their bodies untouched. The protocol filter only injects anthropic-version and preserves anthropic-beta. No conformance gate.",
-      "evidence": "apis/src/anthropic/protocol/mod.rs:76-113; apis/src/anthropic/routes.rs:195-260; apis/src/anthropic/messages_request/mod.rs:216-239"
+      "note": "A head-based registry declares 8 operations: create-message is inspected, count_tokens and the 6 batch operations pass through with their bodies untouched. The protocol filter injects anthropic-version, preserves anthropic-beta, and, for a cluster that explicitly declares an application_provider other than anthropic, rejects 400 the MCP connector and Claude Code's server-side classifier review (safeguards or a dangerous-tool-use-* beta value); the safeguards field is detected only through the fact anthropic_messages_request publishes earlier in the chain, so without that filter only the beta value is refused. An untagged cluster forwards both. No conformance gate.",
+      "evidence": "apis/src/anthropic/protocol/mod.rs:141-207; apis/src/anthropic/safeguards.rs:76-84; apis/src/anthropic/routes.rs:195-260; apis/src/anthropic/messages_request/mod.rs:193-219"
     }
   ],
   "surfaces": [
@@ -192,7 +192,7 @@
       "clean_rejection_requires": [
         "anthropic_messages_request"
       ],
-      "unknown_field_policy": "Sixteen top-level fields are rejected 400: thirteen Chat-only fields (service_tier, container, inference_geo, mcp_servers, n, logprobs, top_logprobs, audio, modalities, functions, function_call, web_search_options, moderation) and three Anthropic-only fields (thinking, context_management, cache_control) unless allow_lossy_features opts them in. Any other unrecognized top-level field is forwarded verbatim to the Chat backend (forward_unmapped_fields); a translated key wins over a forwarded one.",
+      "unknown_field_policy": "Sixteen top-level fields are rejected 400: thirteen Chat-only fields (service_tier, container, inference_geo, mcp_servers, n, logprobs, top_logprobs, audio, modalities, functions, function_call, web_search_options, moderation) and three Anthropic-only fields (thinking, context_management, cache_control) unless allow_lossy_features opts them in. Claude Code's server-side classifier review (a safeguards field or a dangerous-tool-use-* anthropic-beta value) is rejected 400 with a message naming both and a capability_rejected token, because no Chat backend returns safeguard_results. Any other unrecognized top-level field is forwarded verbatim to the Chat backend (forward_unmapped_fields); a translated key wins over a forwarded one.",
       "doc_gap": null,
       "cells": [
         {
@@ -302,17 +302,17 @@
         {
           "feature": "upstream-error-midstream",
           "label": "Mid-stream upstream failure is surfaced",
-          "status": "dropped",
-          "note": "A `data: {\"error\":{...}}` chunk after a 200 parses as a valid JSON object, matches neither choices nor usage, and is discarded. The client sees a short clean completion for a failed generation. Only non-JSON and non-object data fails the stream.",
-          "evidence": "apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:559-575; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:583-645",
-          "blocker": "https://github.com/praxis-proxy/ai/issues/2045"
+          "status": "translated",
+          "note": "A `data: {\"error\":{...}}` chunk after a 200 becomes a terminal Anthropic `error` event and suppression of later events, with no message_stop. The category comes from the upstream `type` or, failing that, the HTTP error status in `code` (400-599; provider-specific codes fall back), falling back to api_error; the upstream message reaches the client and is never logged.",
+          "evidence": "apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:648-772",
+          "blocker": null
         },
         {
           "feature": "content-filter-signal",
           "label": "Content-filter / safety signal reaches the client",
           "status": "translated-lossy",
           "note": "Neither path preserves content_filter as an Anthropic stop reason. Non-streaming rejects the untranslatable upstream success with 500; streaming emits a terminal Anthropic error and suppresses subsequent deltas and message_stop. It does not silently map the outcome to end_turn.",
-          "evidence": "apis/src/anthropic/messages_to_chat_completions/response.rs:123-126; apis/src/anthropic/messages_to_chat_completions/mod.rs:408-419; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:624-645; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1323-1365",
+          "evidence": "apis/src/anthropic/messages_to_chat_completions/response.rs:123-126; apis/src/anthropic/messages_to_chat_completions/mod.rs:408-419; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:624-645; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1375-1417",
           "blocker": null
         },
         {
@@ -320,7 +320,7 @@
           "label": "Token usage accounting",
           "status": "translated-lossy",
           "note": "A prompt token count present in the first upstream JSON chunk is passed through to message_start with the same non-cached semantics as the terminal delta. Usage arriving in later chunks, even before the first text delta, is reported only in the final message_delta because the opening event has already been emitted. When the upstream delivers no usage before the final chunk (OpenAI; vLLM without stream_options.continuous_usage_stats, which reports usage on every chunk including the first), message_start reports 0 because the pinned Anthropic schema requires non-nullable integer token counts.",
-          "evidence": "apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:679-689; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:746-764; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1166-1172",
+          "evidence": "apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:687-697; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:798-816; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1218-1224",
           "blocker": null
         },
         {
@@ -328,7 +328,7 @@
           "label": "Prompt-cache token accounting",
           "status": "translated-lossy",
           "note": "cache_read_input_tokens maps correctly; cache_creation_input_tokens is hardcoded null because Chat Completions has no cache-write counter, so cache-write billing is invisible.",
-          "evidence": "apis/src/anthropic/wire.rs:200-214; apis/src/anthropic/messages_to_chat_completions/response.rs:285-309; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1022-1042",
+          "evidence": "apis/src/anthropic/wire.rs:200-214; apis/src/anthropic/messages_to_chat_completions/response.rs:285-309; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1074-1094",
           "blocker": null
         },
         {
@@ -336,7 +336,7 @@
           "label": "Reasoning / thinking content",
           "status": "translated-lossy",
           "note": "Upstream message reasoning (the vLLM `reasoning` field, falling back to the deprecated `reasoning_content` alias) is surfaced as a leading Anthropic thinking block on both the finite and the streaming path, so billed reasoning output stays visible. The translated block has an empty signature, which the native Anthropic API rejects. On a translated route, replay maps unsigned assistant thinking to Chat `reasoning` without requiring an opt-in. The finite path rejects non-string reasoning and non-null `refusal` fields with a 500. A non-null streaming `delta.refusal` emits a terminal Anthropic error.",
-          "evidence": "apis/src/anthropic/messages_to_chat_completions/request.rs:991-995; apis/src/anthropic/messages_to_chat_completions/request.rs:1526-1548; apis/src/anthropic/messages_to_chat_completions/request.rs:1674-1702; apis/src/anthropic/messages_to_chat_completions/response.rs:110-121; apis/src/anthropic/messages_to_chat_completions/response.rs:186-209; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:806-830; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1160-1240",
+          "evidence": "apis/src/anthropic/messages_to_chat_completions/request.rs:991-995; apis/src/anthropic/messages_to_chat_completions/request.rs:1526-1548; apis/src/anthropic/messages_to_chat_completions/request.rs:1674-1702; apis/src/anthropic/messages_to_chat_completions/response.rs:110-121; apis/src/anthropic/messages_to_chat_completions/response.rs:186-209; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:858-882; apis/src/anthropic/messages_to_chat_completions_stream/mod.rs:1212-1292",
           "blocker": null
         },
         {
@@ -400,7 +400,7 @@
           "label": "Oversized request body",
           "status": "dropped",
           "note": "See the shared oversized-body gap below.",
-          "evidence": "praxis-proxy-protocol-0.8.0/src/http/body_limit.rs:28-49; praxis-proxy-protocol-0.8.0/src/http/pingora/handler/request_body_filter.rs:169-213",
+          "evidence": "praxis-proxy-protocol-0.9.0-beta/src/http/body_limit.rs:28-49; praxis-proxy-protocol-0.9.0-beta/src/http/pingora/handler/request_body_filter.rs:169-213",
           "blocker": "https://github.com/praxis-proxy/praxis/issues/1564"
         }
       ]
@@ -624,7 +624,7 @@
           "label": "Oversized request body",
           "status": "dropped",
           "note": "See the shared oversized-body gap below.",
-          "evidence": "praxis-proxy-protocol-0.8.0/src/http/body_limit.rs:28-49; praxis-proxy-protocol-0.8.0/src/http/pingora/handler/request_body_filter.rs:169-213",
+          "evidence": "praxis-proxy-protocol-0.9.0-beta/src/http/body_limit.rs:28-49; praxis-proxy-protocol-0.9.0-beta/src/http/pingora/handler/request_body_filter.rs:169-213",
           "blocker": "https://github.com/praxis-proxy/praxis/issues/1564"
         }
       ]
@@ -837,8 +837,8 @@
           "feature": "error-envelope",
           "label": "Error envelope matches the client dialect",
           "status": "translated-lossy",
-          "note": "OpenAI-shaped with param:null. Differs from the Bedrock filter's envelope — see the cross-surface gap below.",
-          "evidence": "apis/src/vertex/wire.rs:151-164",
+          "note": "Rebuilt through the shared OpenAI error envelope: param is present and null, type and code come from the shared HTTP-status table, and the upstream message is preserved verbatim for JSON bodies; absent, unparseable, or empty messages get the status-derived fallback. Upstream provider codes and other error fields are discarded.",
+          "evidence": "apis/src/vertex/wire.rs:79-89; apis/src/openai/error_envelope.rs:31-83",
           "blocker": null
         },
         {
@@ -846,7 +846,7 @@
           "label": "Oversized request body",
           "status": "dropped",
           "note": "See the shared oversized-body gap below.",
-          "evidence": "praxis-proxy-protocol-0.8.0/src/http/body_limit.rs:28-49; praxis-proxy-protocol-0.8.0/src/http/pingora/handler/request_body_filter.rs:169-213",
+          "evidence": "praxis-proxy-protocol-0.9.0-beta/src/http/body_limit.rs:28-49; praxis-proxy-protocol-0.9.0-beta/src/http/pingora/handler/request_body_filter.rs:169-213",
           "blocker": "https://github.com/praxis-proxy/praxis/issues/1564"
         }
       ]
@@ -958,7 +958,7 @@
           "label": "Streaming",
           "status": "passthrough",
           "note": "The request `stream` flag is never read; response mode is chosen from the upstream Content-Type.",
-          "evidence": "apis/src/azure/to_openai/mod.rs:269-286",
+          "evidence": "apis/src/azure/to_openai/mod.rs:49-66",
           "blocker": null
         },
         {
@@ -966,7 +966,7 @@
           "label": "Streaming terminates correctly",
           "status": "passthrough",
           "note": null,
-          "evidence": "apis/src/azure/to_openai/mod.rs:328-364",
+          "evidence": "apis/src/azure/to_openai/mod.rs:407-411",
           "blocker": null
         },
         {
@@ -974,23 +974,23 @@
           "label": "Mid-stream upstream failure is surfaced",
           "status": "passthrough",
           "note": null,
-          "evidence": "apis/src/azure/to_openai/mod.rs:337-354",
+          "evidence": "apis/src/azure/to_openai/mod.rs:366-389",
           "blocker": null
         },
         {
           "feature": "content-filter-signal",
           "label": "Content-filter / safety signal reaches the client",
           "status": "dropped",
-          "note": "Azure's per-choice content_filter_results, content_filter_offsets, content_filter_raw and top-level prompt_filter_results are stripped from every response with no replacement. A streaming frame carrying only annotations is dropped whole unless it also carries usage or other top-level metadata, in which case it is forwarded with empty choices. Customers relying on Azure safety metadata lose it entirely.",
-          "evidence": "apis/src/azure/to_openai/response.rs:22; apis/src/azure/to_openai/response.rs:25; apis/src/azure/to_openai/response.rs:44-67; apis/src/azure/to_openai/response.rs:114-139; apis/src/azure/to_openai/mod.rs:379-389",
-          "blocker": "https://github.com/praxis-proxy/ai/issues/2052"
+          "note": "By default, Azure's per-choice content_filter_results, content_filter_offsets, content_filter_raw and top-level prompt_filter_results are stripped. A streaming frame carrying only annotations is dropped whole unless it also carries usage or other top-level metadata, in which case it is forwarded with empty choices. With preserve_content_filter_metadata enabled, these fields reach the client unchanged and annotation-only frames are forwarded with an empty delta.",
+          "evidence": "apis/src/azure/to_openai/response.rs:24-27; apis/src/azure/to_openai/response.rs:46-99; apis/src/azure/to_openai/response.rs:146-171; apis/src/azure/to_openai/mod.rs:187-190; apis/src/azure/to_openai/mod.rs:407-438",
+          "blocker": "https://github.com/praxis-proxy/ai/issues/385"
         },
         {
           "feature": "usage-accounting",
           "label": "Token usage accounting",
           "status": "passthrough",
           "note": null,
-          "evidence": "apis/src/azure/to_openai/response.rs:52-57",
+          "evidence": "apis/src/azure/to_openai/response.rs:54-59",
           "blocker": null
         },
         {
@@ -1061,8 +1061,8 @@
           "feature": "error-envelope",
           "label": "Error envelope matches the client dialect",
           "status": "translated-lossy",
-          "note": "error.type is filled from the HTTP status; Azure's innererror is stripped.",
-          "evidence": "apis/src/azure/wire.rs:20-58",
+          "note": "Unconditionally rebuilt through the shared OpenAI error envelope: Azure-native codes and innererror disappear by construction and the upstream message is preserved verbatim for JSON bodies; non-JSON or empty bodies get the status-derived fallback. Stale content-type and content-encoding labels are replaced so the plain-JSON rebuild decodes correctly.",
+          "evidence": "apis/src/azure/wire.rs:21-34; apis/src/azure/to_openai/mod.rs:297-305; apis/src/openai/error_envelope.rs:31-83",
           "blocker": null
         },
         {
@@ -1070,7 +1070,7 @@
           "label": "Oversized request body",
           "status": "dropped",
           "note": "See the shared oversized-body gap below.",
-          "evidence": "praxis-proxy-protocol-0.8.0/src/http/body_limit.rs:28-49; praxis-proxy-protocol-0.8.0/src/http/pingora/handler/request_body_filter.rs:169-213",
+          "evidence": "praxis-proxy-protocol-0.9.0-beta/src/http/body_limit.rs:28-49; praxis-proxy-protocol-0.9.0-beta/src/http/pingora/handler/request_body_filter.rs:169-213",
           "blocker": "https://github.com/praxis-proxy/praxis/issues/1564"
         }
       ]
@@ -1084,7 +1084,7 @@
         "openai_chat_completions_to_bedrock_converse"
       ],
       "clean_rejection_requires": [],
-      "unknown_field_policy": "Strict hand-written top-level allowlist plus a no-op-default escape hatch. There is no per-message allowlist, unlike the Vertex filter.",
+      "unknown_field_policy": "Strict hand-written top-level allowlist plus a per-message allowlist, with the same no-op-default escape hatch at both levels. Per-message metadata (name, refusal, annotations, audio, and the deprecated function_call) is rejected 400 by name unless the operator opts in with allow_lossy_features: [message_metadata], which discards it.",
       "doc_gap": "docs/filters/openai_chat_completions_to_bedrock_converse.md does not exist and the filter is absent from docs/filters/reference.md, despite being registered at filters/src/register.rs:140.",
       "cells": [
         {
@@ -1092,7 +1092,7 @@
           "label": "Plain text completion",
           "status": "translated",
           "note": null,
-          "evidence": "apis/src/bedrock/converse/request.rs:391-395",
+          "evidence": "apis/src/bedrock/converse/request.rs:466-481",
           "blocker": null
         },
         {
@@ -1100,23 +1100,23 @@
           "label": "System / developer instructions",
           "status": "translated",
           "note": null,
-          "evidence": "apis/src/bedrock/converse/request.rs:274-312",
+          "evidence": "apis/src/bedrock/converse/request.rs:277-355",
           "blocker": null
         },
         {
           "feature": "multi-turn",
           "label": "Multi-turn history",
-          "status": "dropped",
-          "note": "Roles and tool results translate correctly and client tool_call ids round-trip. But with no per-message allowlist, messages[].name, refusal, annotations and the deprecated function_call are never read and silently discarded, and a non-\"function\" tool_call type is accepted and emitted as a toolUse. An assistant turn with no content gets a synthetic empty-string block.",
-          "evidence": "apis/src/bedrock/converse/request.rs:274-325; apis/src/bedrock/converse/request.rs:440-518",
-          "blocker": "https://github.com/praxis-proxy/ai/issues/2053"
+          "status": "translated",
+          "note": "Per-message fields outside the role allowlist are rejected 400 by name instead of dropped unless the operator enables allow_lossy_features: [message_metadata], which discards name, refusal, annotations, audio and the deprecated function_call. A tool_calls[] entry must declare type function in every configuration. Roles, tool results and client tool_call ids round-trip. An assistant turn with no content gets a synthetic empty-string block, which Converse requires.",
+          "evidence": "apis/src/bedrock/converse/request.rs:293-355; apis/src/bedrock/converse/request.rs:360-406; apis/src/bedrock/converse/request.rs:525-611",
+          "blocker": null
         },
         {
           "feature": "multimodal-image",
           "label": "Image input",
           "status": "rejected",
           "note": "Rejected 400 — a translator limitation, not a provider one. Bedrock Converse supports images natively.",
-          "evidence": "apis/src/bedrock/converse/request.rs:411-413",
+          "evidence": "apis/src/bedrock/converse/request.rs:494-496",
           "blocker": null
         },
         {
@@ -1124,7 +1124,7 @@
           "label": "Audio input",
           "status": "rejected",
           "note": null,
-          "evidence": "apis/src/bedrock/converse/request.rs:414-416",
+          "evidence": "apis/src/bedrock/converse/request.rs:497-501",
           "blocker": null
         },
         {
@@ -1132,7 +1132,7 @@
           "label": "Document / file input",
           "status": "rejected",
           "note": null,
-          "evidence": "apis/src/bedrock/converse/request.rs:414-416",
+          "evidence": "apis/src/bedrock/converse/request.rs:494-501",
           "blocker": null
         },
         {
@@ -1140,7 +1140,7 @@
           "label": "Client function tools",
           "status": "translated-lossy",
           "note": "strict is forwarded as toolSpec.strict, a documented Converse ToolSpecification field. Whether the model behind the endpoint honours or rejects it is up to Bedrock; no test asserts either.",
-          "evidence": "apis/src/bedrock/converse/request.rs:674-714",
+          "evidence": "apis/src/bedrock/converse/request.rs:765-809",
           "blocker": null
         },
         {
@@ -1148,7 +1148,7 @@
           "label": "Tool choice",
           "status": "translated-lossy",
           "note": "\"none\" omits the entire toolConfig, which also drops every tools[] definition — the model loses all tool schema awareness instead of merely being told not to call.",
-          "evidence": "apis/src/bedrock/converse/request.rs:639-641; apis/src/bedrock/converse/request.rs:747",
+          "evidence": "apis/src/bedrock/converse/request.rs:733-736; apis/src/bedrock/converse/request.rs:837-859",
           "blocker": null
         },
         {
@@ -1156,7 +1156,7 @@
           "label": "Parallel tool calls",
           "status": "rejected",
           "note": null,
-          "evidence": "apis/src/bedrock/converse/request.rs:142-145; apis/src/bedrock/converse/request.rs:218",
+          "evidence": "apis/src/bedrock/converse/request.rs:155-165; apis/src/bedrock/converse/request.rs:237",
           "blocker": null
         },
         {
@@ -1164,7 +1164,7 @@
           "label": "Provider-hosted tools (web search, file search, MCP, code interpreter)",
           "status": "rejected",
           "note": null,
-          "evidence": "apis/src/bedrock/converse/request.rs:674-685",
+          "evidence": "apis/src/bedrock/converse/request.rs:769-779",
           "blocker": null
         },
         {
@@ -1172,7 +1172,7 @@
           "label": "Structured output / JSON schema",
           "status": "rejected",
           "note": "response_format json_object and json_schema are rejected 400 — a translator limitation. Converse supports structured output through outputConfig.textFormat.",
-          "evidence": "apis/src/bedrock/converse/request.rs:141-146; apis/src/bedrock/converse/request.rs:217",
+          "evidence": "apis/src/bedrock/converse/request.rs:155-165; apis/src/bedrock/converse/request.rs:236",
           "blocker": null
         },
         {
@@ -1236,7 +1236,7 @@
           "label": "Request-side thinking / prompt-cache controls",
           "status": "rejected",
           "note": "reasoning_effort (even at OpenAI's default \"medium\") and prompt_cache_key are outside the allowlist and rejected 400.",
-          "evidence": "apis/src/bedrock/converse/request.rs:141-167",
+          "evidence": "apis/src/bedrock/converse/request.rs:155-186",
           "blocker": null
         },
         {
@@ -1244,7 +1244,7 @@
           "label": "Stop sequences",
           "status": "translated",
           "note": null,
-          "evidence": "apis/src/bedrock/converse/request.rs:611-625",
+          "evidence": "apis/src/bedrock/converse/request.rs:706-720",
           "blocker": null
         },
         {
@@ -1252,7 +1252,7 @@
           "label": "Sampling parameters",
           "status": "translated",
           "note": "temperature, top_p and max_tokens translate with type validation. seed, user and top_logprobs are rejected 400.",
-          "evidence": "apis/src/bedrock/converse/request.rs:141-167; apis/src/bedrock/converse/request.rs:211-224; apis/src/bedrock/converse/request.rs:585-609",
+          "evidence": "apis/src/bedrock/converse/request.rs:155-186; apis/src/bedrock/converse/request.rs:230-237; apis/src/bedrock/converse/request.rs:677-704",
           "blocker": null
         },
         {
@@ -1260,7 +1260,7 @@
           "label": "Logprobs",
           "status": "rejected",
           "note": null,
-          "evidence": "apis/src/bedrock/converse/request.rs:215",
+          "evidence": "apis/src/bedrock/converse/request.rs:234",
           "blocker": null
         },
         {
@@ -1283,8 +1283,8 @@
           "feature": "error-envelope",
           "label": "Error envelope matches the client dialect",
           "status": "translated-lossy",
-          "note": "OpenAI-shaped but omits `param` and uses code \"invalid_request\". Differs from the Vertex filter's envelope — see the cross-surface gap below.",
-          "evidence": "apis/src/bedrock/wire.rs:61-72; apis/src/bedrock/wire.rs:113-126",
+          "note": "Rebuilt through the one shared OpenAI error envelope with param present and null (issue #1752); the finite and 400 rejection paths use the shared status table, and the SSE error and exception frames carry their own codes inside the same member set. Streaming exception frames approximate every upstream exception type as server_error (a streaming throttlingException becomes server_error while a finite 429 becomes rate_limit_error), which is why the cell is lossy.",
+          "evidence": "apis/src/bedrock/wire.rs:60-73; apis/src/bedrock/converse/mod.rs:523-540; apis/src/bedrock/converse/response.rs:648-677; apis/src/openai/error_envelope.rs:31-83",
           "blocker": null
         },
         {
@@ -1292,7 +1292,7 @@
           "label": "Oversized request body",
           "status": "dropped",
           "note": "See the shared oversized-body gap below.",
-          "evidence": "praxis-proxy-protocol-0.8.0/src/http/body_limit.rs:28-49; praxis-proxy-protocol-0.8.0/src/http/pingora/handler/request_body_filter.rs:169-213",
+          "evidence": "praxis-proxy-protocol-0.9.0-beta/src/http/body_limit.rs:28-49; praxis-proxy-protocol-0.9.0-beta/src/http/pingora/handler/request_body_filter.rs:169-213",
           "blocker": "https://github.com/praxis-proxy/praxis/issues/1564"
         }
       ]
@@ -1306,7 +1306,7 @@
         "chat-completions-to-bedrock-converse"
       ],
       "summary": "Both translations surface reasoning text, but neither carries a replayable reasoning signature, so extended-thinking tool loops cannot continue against the native provider API. Anthropic also maps cache reads while omitting the cache-write counter.",
-      "blocker": "https://github.com/praxis-proxy/ai/issues/2058"
+      "blocker": "https://github.com/praxis-proxy/ai/issues/2555"
     },
     {
       "id": "oversized-body-generic-413",
@@ -1321,16 +1321,6 @@
       "blocker": "https://github.com/praxis-proxy/praxis/issues/1564"
     },
     {
-      "id": "divergent-error-envelopes",
-      "affects": [
-        "chat-completions-to-vertexai-gemini",
-        "chat-completions-to-bedrock-converse",
-        "chat-completions-to-azureai"
-      ],
-      "summary": "Three filters emit three different OpenAI-shaped envelopes — Vertex includes param:null, Bedrock omits param and uses code \"invalid_request\", Azure rewrites whatever Azure returned. One client error handler cannot cover all three.",
-      "blocker": "https://github.com/praxis-proxy/ai/issues/2056"
-    },
-    {
       "id": "inverted-token-budget-precedence",
       "affects": [
         "chat-completions-to-vertexai-gemini",
@@ -1341,11 +1331,11 @@
     }
   ],
   "status_totals": {
-    "dropped": 11,
+    "dropped": 9,
     "n-a": 10,
     "passthrough": 21,
     "rejected": 20,
-    "translated": 41,
+    "translated": 43,
     "translated-lossy": 27
   }
 }

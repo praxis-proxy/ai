@@ -165,10 +165,9 @@ curl --fail-with-body http://127.0.0.1:8080/v1/chat/completions \
 Expect Chat Completions JSON even though the backend receives Messages. Add
 `"stream":true` and `-N` for translated Chat SSE. Missing selected secrets
 fail closed, and a different caller bearer does not change the trusted
-provider profile. The translator ignores `n`, `seed`, `parallel_tool_calls`,
-and `user` after type checks, rejects other unsupported fields, and defaults
-an omitted token limit to 4096; read the compatibility contract before
-relying on scheduling, reproducibility, or multiple completions.
+provider profile. Anthropic returns one choice per request. See the
+[compatibility contract](../developing/openai-anthropic-compatibility.md#request-contract)
+for token limits, sampling options, and requests for multiple choices.
 
 Afterwards, stop the proxy and any test backends you started, delete
 `selected-messages.yaml` and any disposable key copies you made, and leave

@@ -24,7 +24,7 @@ Parse client request bodies, publish protocol facts, and translate between OpenA
 | [`openai_chat_completions_to_anthropic`](apis/openai_chat_completions_to_anthropic.md) | Translates OpenAI Chat Completions requests only when the selected `ExternalModel` candidate uses Anthropic Messages; OpenAI candidates pass through with their configured path and model. |
 | [`openai_chat_completions_to_anthropic_stream`](apis/openai_chat_completions_to_anthropic_stream.md) | Converts the selected Anthropic provider's event stream incrementally. OpenAI-compatible candidates are left byte-for-byte unchanged. |
 | [`openai_client_tool_compat`](apis/openai_client_tool_compat.md) | Lowers rich client-owned tool declarations to private `function` tools for a function-only Responses backend and restores the typed items on the way back. |
-| [`openai_files`](apis/openai_files.md) | Handles the local Files metadata and deletion endpoints. |
+| [`openai_files`](apis/openai_files.md) | Serves Files metadata, downloads, and deletion for the caller's tenant. |
 | [`openai_responses_model_rewrite`](apis/openai_responses_model_rewrite.md) | Rewrites the `model` field in Responses and Chat Completions request bodies. |
 | [`openai_responses_request`](apis/openai_responses_request.md) | Processes a Responses request body once and initializes state. |
 | [`openai_responses_to_chat_completions`](apis/openai_responses_to_chat_completions.md) | Translates canonical Responses create requests for a Chat Completions backend. |
@@ -54,6 +54,8 @@ Promote model names and select upstream clusters or provider-local backends.
 |--------|-------------|
 | [`intelligent_route`](routing/intelligent_route.md) | Selects an upstream cluster from a site/capability descriptor by matching either an inference model name or MCP tool name. |
 | [`llmisvc_model_provider_resolver`](routing/llmisvc_model_provider_resolver.md) | Rewrites publisher-ID body `model` values to the short model name for `LLMISvc` / `KServe` routing; the routing header is left unchanged. |
+| [`model_catalog`](routing/model_catalog.md) | Serves `GET /v1/models` and `GET /v1/models/{id}` filtered per principal, in the OpenAI or Anthropic format the client speaks. |
+| [`model_selection`](routing/model_selection.md) | Enforces client-model intent before model-aware policy and pool routing. |
 | [`model_to_header`](routing/model_to_header.md) | Promotes the JSON `"model"` field from the request body to a request header. |
 | [`model_to_provider`](routing/model_to_provider.md) | Maps stable client-facing model IDs to existing upstream clusters and provider-specific target models. |
 | [`provider_route`](routing/provider_route.md) | Exact provider-local mapping from an authenticated intelligent routing selection to a private backend cluster. |

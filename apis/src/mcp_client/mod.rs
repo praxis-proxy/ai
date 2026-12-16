@@ -55,7 +55,7 @@ use secrecy::{ExposeSecret as _, SecretString};
 #[cfg(any(test, feature = "openai-mcp-tools"))]
 pub(crate) use self::subrequest_transport::validate_mcp_target;
 pub use self::{
-    listing::{MAX_PAGES, McpListingError, McpListingLimits, McpToolPage, paginate_tools},
+    listing::{DISCOVERY_FAILURES_META_KEY, MAX_PAGES, McpListingError, McpListingLimits, McpToolPage, paginate_tools},
     session::{
         McpInitializeError, McpListingScope, McpSessionCallout, McpSessionClient, McpSessionError, McpSessionInit,
     },
@@ -481,9 +481,15 @@ pub(crate) async fn list_tools_with_forwarded_headers_budgeted(
         let listing_limit = budget.map_or(MAX_LISTING_RESPONSE_BYTES, |(_, limit)| {
             limit.min(MAX_LISTING_RESPONSE_BYTES)
         });
-        let tools = Box::pin(paginate_peer_tools(client, max_tools, listing_limit, &display_url))
-            .await
-            .map_err(|err| transport_signal_error(&signal, &display_url).unwrap_or(err))?;
+        let tools = Box::pin(paginate_peer_tools(
+            client,
+            max_tools,
+            listing_limit,
+            &display_url,
+            callout.is_broker(),
+        ))
+        .await
+        .map_err(|err| transport_signal_error(&signal, &display_url).unwrap_or(err))?;
         tools_to_json(tools)
     })
     .await;
@@ -902,6 +908,7 @@ async fn paginate_peer_tools(
     max_tools: usize,
     max_listing_bytes: usize,
     url: &McpDisplayUrl,
+    is_broker: bool,
 ) -> Result<Vec<rmcp::model::Tool>, McpClientError> {
     let limits = McpListingLimits {
         max_tools,
@@ -909,10 +916,9 @@ async fn paginate_peer_tools(
     };
     let fetch_page = |cursor| async move {
         let params = PaginatedRequestParams::default().with_cursor(cursor);
-        Box::pin(client.list_tools(Some(params))).await.map(|page| McpToolPage {
-            tools: page.tools,
-            next_cursor: page.next_cursor,
-        })
+        Box::pin(client.list_tools(Some(params)))
+            .await
+            .map(|page| peer_tool_page(page, is_broker))
     };
     Box::pin(paginate_tools(limits, fetch_page))
         .await
@@ -929,6 +935,29 @@ async fn paginate_peer_tools(
                 max,
             },
         })
+}
+
+/// Move the tool page into pagination and read discovery metadata from the in-process broker.
+fn peer_tool_page(page: rmcp::model::ListToolsResult, is_broker: bool) -> McpToolPage<rmcp::model::Tool> {
+    if is_broker
+        && let Some(failures) = page
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.0.get(DISCOVERY_FAILURES_META_KEY))
+            .and_then(serde_json::Value::as_array)
+    {
+        for failure in failures {
+            let server = failure.get("server").and_then(serde_json::Value::as_str);
+            let reason = failure.get("reason").and_then(serde_json::Value::as_str);
+            if let (Some(server), Some(reason)) = (server, reason) {
+                tracing::debug!(%server, %reason, "MCP broker discovery incomplete");
+            }
+        }
+    }
+    McpToolPage {
+        tools: page.tools,
+        next_cursor: page.next_cursor,
+    }
 }
 
 // -----------------------------------------------------------------------------

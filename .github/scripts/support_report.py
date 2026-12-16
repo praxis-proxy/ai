@@ -16,7 +16,10 @@ independently validated:
 
 Missing live evidence is rendered as `not validated`, never omitted, so a
 release cannot quietly publish a claim it did not test. The script uses only
-the standard library and runs on a hosted runner.
+the standard library and runs on a hosted runner; the `check-blockers`
+command additionally queries the GitHub API through the authenticated `gh`
+CLI to refuse a report whose known gaps cite tracker issues that were
+already closed at the release commit.
 
 Scope is deliberately narrower than a product support matrix: it covers the
 Praxis AI gateway and the vLLM backend the qualification suite uses. Model
@@ -29,6 +32,7 @@ from collections import namedtuple
 import json
 from pathlib import Path
 import re
+import subprocess
 import sys
 from datetime import datetime, timezone
 
@@ -37,8 +41,9 @@ PROFILE = "praxis-ai-release-support"
 START = "<!-- praxis:support-report:start -->"
 END = "<!-- praxis:support-report:end -->"
 # Release notes publish each translation gap's blocker verbatim, so it must
-# name a tracking issue rather than placeholder text.
-BLOCKER_ISSUE = re.compile(r"https://github\.com/praxis-proxy/(ai|praxis)/issues/[1-9][0-9]*")
+# name a tracking issue rather than placeholder text. The two capture groups
+# carry the repository name and issue number for tracker-state lookups.
+BLOCKER_ISSUE = re.compile(r"https://github\.com/praxis-proxy/(ai|praxis)/issues/([1-9][0-9]*)")
 # Migration debt: v0.11.0 was tagged with these placeholders before the issues
 # were filed. Release recovery runs this script against the tagged matrix, so
 # resolve exactly these strings to their filed issues. Do not extend this table:
@@ -588,7 +593,8 @@ def openai_scope(openai):
     """Describe what the OpenAI coverage percentage counts and leaves out.
 
     The percentage is only meaningful next to its scope: beta and deprecated
-    operations fall outside both the numerator and the denominator.
+    operations and routed paths an area leaves uncontracted fall outside both
+    the numerator and the denominator.
     """
     scope = openai.get("scope") or {}
     ignored = (openai.get("capability_coverage") or {}).get("ignored") or {}
@@ -603,6 +609,10 @@ def openai_scope(openai):
     for key in ("beta", "deprecated"):
         if scope.get("include_" + key) is False and ignored.get(key):
             excluded.append("%s %s operations" % (ignored.get(key), key))
+    routes = scope.get("excluded_routes") or []
+    if routes:
+        excluded.append("routed but unclaimed paths %s" % ", ".join(
+            "`%s`" % route for route in routes))
     if not excluded:
         return "The count covers%s %s operations." % (surface, areas)
     return "The count covers%s %s operations and excludes %s." % (
@@ -700,44 +710,113 @@ def render_live(report, lines):
         lines.append("")
 
 
-CODEX_ROUTES = ("Native Responses", "Responses → Chat Completions")
-CodexCapability = namedtuple("CodexCapability", "label assertion native translated proof")
-CODEX_CAPABILITIES = (
-    CodexCapability("Apply a file patch", "verified file edit", "codex_native", "codex_translated",
-     "Codex applies the patch, returns tool output through Praxis, and writes the exact expected file."),
-    CodexCapability("Cite a live web search", "cited live search source", "codex_native_search", "codex_translated_search",
-     "Codex completes a turn citing an exact source URL from a successful Tavily search through Praxis."),
-    CodexCapability("Compact a session", "client compaction observed", "codex_compaction", None,
-     "Codex sends a summarization request and resumes with compacted history."),
-    CodexCapability("Finish a task after compaction", "post-compaction task completion", "codex_compaction", None,
-     "Codex finishes the task and verifies the resulting file."),
+# `scenarios` names the acceptance case for each route, in route order; `None`
+# means the route has no scenario for the capability. The tuple is parallel to
+# `routes`, so a harness with a third route (or a pass-through lane) declares
+# three entries instead of pretending its routes are `native` and `translated`.
+Capability = namedtuple("Capability", "label assertion scenarios proof")
+# One client's capability table: release report heading, acceptance suite, routes,
+# required setup fields, and the format of one tested-setup line.
+Harness = namedtuple("Harness", "heading suite routes capabilities setup_fields list_fields setup")
+
+
+def scenario_columns(item, harness):
+    """Return the capability's per-route scenarios, failing on a route mismatch."""
+    if len(item.scenarios) != len(harness.routes):
+        raise ValueError(
+            f"capability {item.label!r} declares {len(item.scenarios)} scenarios for "
+            f"{len(harness.routes)} routes"
+        )
+    return item.scenarios
+
+# Labels match the Codex CLI rows in docs/conformance/coding-harness-compatibility.md.
+CODEX = Harness(
+    "Codex CLI capabilities", "codex_acceptance", ("Native Responses", "Responses → Chat Completions"),
+    (
+        Capability("Apply a patch, send the tool result and run a shell verifier", "verified file edit",
+                   ("codex_native", "codex_translated"),
+                   "Codex applies the patch, returns tool output through Praxis, and writes the exact expected file."),
+        Capability("Hosted web search from Codex", "cited live search source",
+                   ("codex_native_search", "codex_translated_search"),
+                   "Codex completes a turn citing an exact source URL from a successful Tavily search through Praxis."),
+        Capability("Trigger client self-compaction", "client compaction observed", ("codex_compaction", None),
+                   "Codex sends a summarization request and resumes with compacted history."),
+        Capability("Finish and verify the task after compaction", "post-compaction task completion",
+                   ("codex_compaction", None),
+                   "Codex finishes the task and verifies the resulting file."),
+    ),
+    ("client_version", "client_model", "served_model", "checkpoint", "transport", "sandbox", "web_search", "example"),
+    ("gateway_filters",),
+    "Codex {client_version}, {client_model} → {served_model} ({checkpoint}), "
+    "{transport}, sandbox `{sandbox}`, web search {web_search}, example `{example}`, filters {filters}",
+)
+
+# Labels match the Claude Code rows in docs/conformance/coding-harness-compatibility.md.
+CLAUDE = Harness(
+    "Claude Code capabilities", "claude_acceptance", ("Native Messages", "Messages → Chat Completions"),
+    (
+        Capability("Complete the coding task in acceptEdits mode", "verified coding task",
+                   ("claude_native_edits", "claude_translated_edits"),
+                   "Claude Code reads the input, writes the expected file, and passes the verifier through Praxis."),
+        Capability("Complete the coding task in auto mode", "verified coding task",
+                   ("claude_native_auto", "claude_translated_auto"),
+                   "The same task completes with no preapproved tools after client-side auto-mode classification."),
+        Capability("Finish read-only planning", "converged plan without reasoning leakage", ("claude_planning", None),
+                   "Claude Code returns a plan within its turn budget without reasoning-channel text."),
+        Capability("Trigger client self-compaction", "client compaction observed", ("claude_compaction", None),
+                   "Claude Code emits its auto-compaction boundary after a marker read through Praxis."),
+        Capability("Make a tool call after compaction", "post-compaction tool call", ("claude_compaction", None),
+                   "Claude Code requests a tool through Praxis after the compaction boundary."),
+        Capability("Complete the task after compaction", "post-compaction task completion", ("claude_compaction", None),
+                   "Claude Code writes the pre-compaction marker into the expected file and passes the verifier."),
+        Capability("Resolve built-in WebSearch and deliver a usable final answer", "server-side web search answer",
+                   (None, "claude_web_search"),
+                   "Praxis resolves WebSearch through Tavily without a client tool call, and Claude Code answers."),
+    ),
+    ("client_version", "client_model", "served_model", "checkpoint", "tool_parser", "reasoning_parser",
+     "permission_mode", "example"),
+    ("gateway_filters",),
+    "Claude Code {client_version}, {client_model} → {served_model} ({checkpoint}), "
+    "parsers `{tool_parser}`/`{reasoning_parser}`, permission mode `{permission_mode}`, example `{example}`, "
+    "filters {filters}",
 )
 
 
+def harness_inventory(harness):
+    return table(("Capability", *harness.routes, "What the test verifies"),
+                 [(item.label, *("Release report" if scenario else "Outside test scope"
+                                 for scenario in scenario_columns(item, harness)), item.proof)
+                  for item in harness.capabilities])
+
+
 def codex_inventory():
-    return table(("Capability", *CODEX_ROUTES, "What the test verifies"),
-                 [(item.label, "Release report", "Release report" if item.translated else "Outside test scope", item.proof)
-                  for item in CODEX_CAPABILITIES])
+    return harness_inventory(CODEX)
 
 
-def render_codex_capabilities(report, lines):
+def claude_inventory():
+    return harness_inventory(CLAUDE)
+
+
+def is_string_list(value, size=None):
+    return (isinstance(value, list) and (size is None or len(value) == size)
+            and all(isinstance(item, str) for item in value))
+
+
+def render_harness_capabilities(harness, report, lines):
     """Use only per-assertion evidence from the release checkout, including partial runs."""
     live = report.get("live_validation") or {}
-    cases = ((live.get("suites") or {}).get("codex_acceptance") or {}).get("cases") or []
+    cases = ((live.get("suites") or {}).get(harness.suite) or {}).get("cases") or []
     evidence_by_scenario = {}
-    setup_fields = ("client_version", "client_model", "served_model", "checkpoint",
-                    "transport", "sandbox", "web_search", "example")
     for case in cases:
         evidence = case.get("capabilities")
         if case.get("status") != "success" or not isinstance(evidence, dict):
             continue
-        if not all(isinstance(evidence.get(key), str) and evidence[key] for key in setup_fields):
+        if not all(isinstance(evidence.get(key), str) and evidence[key] for key in harness.setup_fields):
+            continue
+        if not all(is_string_list(evidence.get(key)) and evidence[key] for key in harness.list_fields):
             continue
         outcomes = evidence.get("outcomes")
-        if not isinstance(outcomes, list) or not all(
-            isinstance(pair, list) and len(pair) == 2 and all(isinstance(value, str) for value in pair)
-            for pair in outcomes
-        ):
+        if not isinstance(outcomes, list) or not all(is_string_list(pair, 2) for pair in outcomes):
             continue
         evidence_by_scenario[case.get("id")] = evidence
 
@@ -748,19 +827,21 @@ def render_codex_capabilities(report, lines):
         status = dict(evidence.get("outcomes") or []).get(capability)
         return "**Verified**" if status == "passed" else "Unverified"
 
-    lines += ["### Codex CLI capabilities", ""]
-    lines += table(("Capability", *CODEX_ROUTES),
-                   [(item.label, outcome(item.native, item.assertion), outcome(item.translated, item.assertion))
-                    for item in CODEX_CAPABILITIES])
+    lines += [f"### {harness.heading}", ""]
+    rows = []
+    for item in harness.capabilities:
+        scenarios = scenario_columns(item, harness)
+        rows.append((item.label, *(outcome(scenario, item.assertion) for scenario in scenarios)))
+    lines += table(("Capability", *harness.routes), rows)
     lines += ["", "**Unverified** means the release evidence does not establish the capability.",
               "**Outside test scope** means this route has no scenario for the capability.", ""]
     setups = {}
-    for item in CODEX_CAPABILITIES:
-        for route, scenario in zip(CODEX_ROUTES, (item.native, item.translated)):
+    for item in harness.capabilities:
+        for route, scenario in zip(harness.routes, scenario_columns(item, harness)):
             evidence = evidence_by_scenario.get(scenario)
             if evidence and scenario not in setups:
-                config = ("Codex {client_version}, {client_model} → {served_model} ({checkpoint}), "
-                          "{transport}, sandbox `{sandbox}`, web search {web_search}, example `{example}`").format(**evidence)
+                filters = " → ".join(f"`{name}`" for name in evidence.get("gateway_filters") or [])
+                config = harness.setup.format(**{**evidence, "filters": filters})
                 setups[scenario] = f"- **{route} · {item.label}** · {config}"
     if setups:
         lines += ["Tested setups", "", *setups.values(), ""]
@@ -845,7 +926,8 @@ def render(report):
     render_translation(report, lines)
     render_conformance(report, lines)
     render_live(report, lines)
-    render_codex_capabilities(report, lines)
+    render_harness_capabilities(CODEX, report, lines)
+    render_harness_capabilities(CLAUDE, report, lines)
     render_pins(report, lines)
     render_ci(report, lines)
     render_gaps(report, lines)
@@ -906,6 +988,101 @@ def verify(report, markdown, tag=None, sha=None):
     elif "## Release support report" not in markdown:
         problems.append("markdown is missing the report heading")
     return problems
+
+
+# -----------------------------------------------------------------------------
+# Blocker state gate
+# -----------------------------------------------------------------------------
+
+def api(endpoint):
+    """One GitHub API call through the authenticated gh CLI."""
+    try:
+        result = subprocess.run(("gh", "api", endpoint), text=True,
+                                capture_output=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        raise SystemExit("GitHub API lookup failed: gh api " + endpoint)
+    if result.returncode != 0:
+        detail = (result.stderr or "").strip().splitlines()
+        raise SystemExit("GitHub API lookup failed: gh api %s%s"
+                         % (endpoint, ": " + detail[-1] if detail else ""))
+    try:
+        return json.loads(result.stdout)
+    except ValueError:
+        raise SystemExit("GitHub API response is not JSON: gh api " + endpoint)
+
+
+def parse_timestamp(value):
+    """Parse a GitHub API timestamp; a naive value is read as UTC."""
+    text = str(value or "").strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        raise SystemExit("timestamp is not ISO 8601: %r" % value)
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def gap_blockers(report):
+    """Tracker issue URLs this report's known gaps cite, deduplicated in order."""
+    urls = []
+    for gap in report.get("known_gaps") or []:
+        blocker = gap.get("blocker")
+        if blocker and BLOCKER_ISSUE.fullmatch(blocker) and blocker not in urls:
+            urls.append(blocker)
+    return urls
+
+
+def check_blockers(args):
+    """Refuse publication when a known gap's tracker was already closed.
+
+    A blocker closed at or before the release commit means the committed
+    evidence drifted from the tracker: the fix landed without the matrix or
+    the qualification limitations being updated, or the defect was
+    re-tracked elsewhere. A blocker closed after the commit stays valid for
+    this release — the fix is not in it — and is only reported. Release
+    recovery re-publishes an immutable tagged checkout, so --allow-stale
+    downgrades the failure to a warning there.
+    """
+    report = read_json(args.report)
+    if not isinstance(report, dict) or not isinstance(report.get("known_gaps"), list):
+        raise SystemExit("support report has no known gaps to check: %s" % args.report)
+    recorded = (report.get("release") or {}).get("commit")
+    if recorded and recorded != args.sha:
+        raise SystemExit("support report describes commit %s, not %s" % (recorded, args.sha))
+    commit = api("repos/%s/commits/%s" % (args.repo, args.sha))
+    if not isinstance(commit, dict):
+        raise SystemExit("release commit lookup failed: %s" % args.sha)
+    committed_at = parse_timestamp(((commit.get("commit") or {}).get("committer") or {}).get("date"))
+    blockers = gap_blockers(report)
+    stale = []
+    closed_after = []
+    for url in blockers:
+        match = BLOCKER_ISSUE.fullmatch(url)
+        issue = api("repos/praxis-proxy/%s/issues/%s" % (match.group(1), match.group(2)))
+        if not isinstance(issue, dict) or issue.get("state") not in ("open", "closed"):
+            raise SystemExit("issue lookup failed for blocker %s" % url)
+        if issue.get("state") != "closed":
+            continue
+        closed_at = parse_timestamp(issue.get("closed_at"))
+        (closed_after if closed_at > committed_at else stale).append((url, closed_at))
+    for url, _ in closed_after:
+        print("gap blocker closed after the release commit; the gap stands for this release: %s" % url)
+    if stale:
+        detail = ", ".join("%s (closed %s)" % (url, closed_at.isoformat())
+                           for url, closed_at in stale)
+        if args.allow_stale:
+            print("stale gap blockers left standing by --allow-stale: " + detail)
+        else:
+            raise SystemExit(
+                "known gaps cite blockers closed at or before the release commit: "
+                + detail + ". Update docs/conformance/translation-matrix.yaml or the "
+                "qualification limitations to an open tracker — or drop the gap if "
+                "this commit contains the fix — then re-tag and re-run the release "
+                "workflow.")
+    if not stale:
+        print("known-gap blockers: %d checked, none closed at or before the "
+              "release commit" % len(blockers))
 
 
 # -----------------------------------------------------------------------------
@@ -983,6 +1160,16 @@ def main(argv=None):
     verify_parser.add_argument("--tag", default=None)
     verify_parser.add_argument("--sha", default=None)
     verify_parser.set_defaults(func=verify_command)
+
+    check_parser = subparsers.add_parser(
+        "check-blockers",
+        help="refuse known gaps whose tracker issue closed before the release commit")
+    check_parser.add_argument("--report", required=True)
+    check_parser.add_argument("--repo", required=True)
+    check_parser.add_argument("--sha", required=True)
+    check_parser.add_argument("--allow-stale", action="store_true",
+                              help="report stale blockers without failing (release recovery)")
+    check_parser.set_defaults(func=check_blockers)
 
     args = parser.parse_args(argv)
     args.func(args)

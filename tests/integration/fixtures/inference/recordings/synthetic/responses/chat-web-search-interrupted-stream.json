@@ -1,0 +1,186 @@
+{
+  "version": 1,
+  "scenario_id": "responses/chat-web-search-interrupted-stream",
+  "protocol": "openai_responses",
+  "provenance": {
+    "kind": "synthetic",
+    "provider": "synthetic",
+    "model": "synthetic-chat-web-search",
+    "source_id": "controlled-chat-web-search-interrupted-stream"
+  },
+  "normalization": {
+    "version": 1,
+    "linked_ids": {
+      "call_search": "call_recorded_0002",
+      "resp_623091b04b6c094ca1e2000000000000": "resp_recorded_0001"
+    }
+  },
+  "turns": [
+    {
+      "name": "initial",
+      "client": {
+        "request": {
+          "method": "POST",
+          "path": "/v1/responses",
+          "headers": {
+            "content-type": [
+              "application/json"
+            ]
+          },
+          "body": {
+            "kind": "json",
+            "value": {
+              "input": "Find the latest Praxis Proxy release.",
+              "max_output_tokens": 16,
+              "model": "synthetic-chat-web-search",
+              "store": false,
+              "stream": true,
+              "tool_choice": {
+                "type": "web_search"
+              },
+              "tools": [
+                {
+                  "search_context_size": "high",
+                  "type": "web_search"
+                }
+              ]
+            }
+          }
+        },
+        "response": {
+          "status": 200,
+          "headers": {
+            "content-type": [
+              "text/event-stream"
+            ]
+          },
+          "body": {
+            "kind": "sse",
+            "frames": [
+              {
+                "event": "response.created",
+                "data": "{\"response\":{\"access_programs\":null,\"background\":false,\"completed_at\":null,\"created_at\":0,\"error\":null,\"frequency_penalty\":0.0,\"id\":\"resp_recorded_0001\",\"incomplete_details\":null,\"input\":\"Find the latest Praxis Proxy release.\",\"instructions\":null,\"max_output_tokens\":16,\"max_tool_calls\":null,\"metadata\":{},\"model\":\"synthetic-chat-web-search\",\"object\":\"response\",\"output\":[],\"parallel_tool_calls\":true,\"presence_penalty\":0.0,\"previous_response_id\":null,\"prompt_cache_key\":null,\"reasoning\":null,\"safety_identifier\":null,\"service_tier\":\"default\",\"status\":\"in_progress\",\"store\":false,\"temperature\":1.0,\"text\":{\"format\":{\"type\":\"text\"}},\"tool_choice\":{\"type\":\"web_search\"},\"tools\":[{\"search_context_size\":\"high\",\"type\":\"web_search\"}],\"top_logprobs\":0,\"top_p\":1.0,\"truncation\":\"disabled\",\"usage\":null},\"sequence_number\":0,\"type\":\"response.created\"}",
+                "id": null,
+                "retry": null
+              },
+              {
+                "event": "response.in_progress",
+                "data": "{\"response\":{\"access_programs\":null,\"background\":false,\"completed_at\":null,\"created_at\":0,\"error\":null,\"frequency_penalty\":0.0,\"id\":\"resp_recorded_0001\",\"incomplete_details\":null,\"input\":\"Find the latest Praxis Proxy release.\",\"instructions\":null,\"max_output_tokens\":16,\"max_tool_calls\":null,\"metadata\":{},\"model\":\"synthetic-chat-web-search\",\"object\":\"response\",\"output\":[],\"parallel_tool_calls\":true,\"presence_penalty\":0.0,\"previous_response_id\":null,\"prompt_cache_key\":null,\"reasoning\":null,\"safety_identifier\":null,\"service_tier\":\"default\",\"status\":\"in_progress\",\"store\":false,\"temperature\":1.0,\"text\":{\"format\":{\"type\":\"text\"}},\"tool_choice\":{\"type\":\"web_search\"},\"tools\":[{\"search_context_size\":\"high\",\"type\":\"web_search\"}],\"top_logprobs\":0,\"top_p\":1.0,\"truncation\":\"disabled\",\"usage\":null},\"sequence_number\":1,\"type\":\"response.in_progress\"}",
+                "id": null,
+                "retry": null
+              },
+              {
+                "event": "response.output_item.added",
+                "data": "{\"item\":{\"id\":\"call_recorded_0002\",\"status\":\"in_progress\",\"type\":\"web_search_call\"},\"output_index\":0,\"sequence_number\":2,\"type\":\"response.output_item.added\"}",
+                "id": null,
+                "retry": null
+              },
+              {
+                "event": "response.output_item.done",
+                "data": "{\"item\":{\"id\":\"call_recorded_0002\",\"status\":\"failed\",\"type\":\"web_search_call\"},\"output_index\":0,\"sequence_number\":3,\"type\":\"response.output_item.done\"}",
+                "id": null,
+                "retry": null
+              },
+              {
+                "event": "response.incomplete",
+                "data": "{\"response\":{\"access_programs\":null,\"background\":false,\"completed_at\":null,\"created_at\":0,\"error\":null,\"frequency_penalty\":0.0,\"id\":\"resp_recorded_0001\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"input\":\"Find the latest Praxis Proxy release.\",\"instructions\":null,\"max_output_tokens\":16,\"max_tool_calls\":null,\"metadata\":{},\"model\":\"synthetic-chat-web-search\",\"object\":\"response\",\"output\":[{\"id\":\"call_recorded_0002\",\"status\":\"failed\",\"type\":\"web_search_call\"}],\"parallel_tool_calls\":true,\"presence_penalty\":0.0,\"previous_response_id\":null,\"prompt_cache_key\":null,\"reasoning\":null,\"safety_identifier\":null,\"service_tier\":\"default\",\"status\":\"incomplete\",\"store\":false,\"temperature\":1.0,\"text\":{\"format\":{\"type\":\"text\"}},\"tool_choice\":{\"type\":\"web_search\"},\"tools\":[{\"search_context_size\":\"high\",\"type\":\"web_search\"}],\"top_logprobs\":0,\"top_p\":1.0,\"truncation\":\"disabled\",\"usage\":{\"input_tokens\":0,\"input_tokens_details\":{\"cache_write_tokens\":0,\"cached_tokens\":0},\"output_tokens\":0,\"output_tokens_details\":{\"reasoning_tokens\":0},\"total_tokens\":0}},\"sequence_number\":4,\"type\":\"response.incomplete\"}",
+                "id": null,
+                "retry": null
+              }
+            ],
+            "done": false
+          }
+        }
+      },
+      "upstream": {
+        "request": {
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "headers": {
+            "content-type": [
+              "application/json"
+            ]
+          },
+          "body": {
+            "kind": "json",
+            "value": {
+              "max_completion_tokens": 16,
+              "messages": [
+                {
+                  "content": "Find the latest Praxis Proxy release.",
+                  "role": "user"
+                }
+              ],
+              "model": "synthetic-chat-web-search",
+              "stream": true,
+              "stream_options": {
+                "include_usage": true
+              },
+              "tool_choice": {
+                "function": {
+                  "name": "web_search"
+                },
+                "type": "function"
+              },
+              "tools": [
+                {
+                  "function": {
+                    "description": "Search the web for up-to-date information.",
+                    "name": "web_search",
+                    "parameters": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "queries": {
+                          "items": {
+                            "maxLength": 4096,
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "maxItems": 64,
+                          "minItems": 1,
+                          "type": "array"
+                        }
+                      },
+                      "required": [
+                        "queries"
+                      ],
+                      "type": "object"
+                    },
+                    "strict": true
+                  },
+                  "type": "function"
+                }
+              ]
+            }
+          }
+        },
+        "response": {
+          "status": 200,
+          "headers": {
+            "content-type": [
+              "text/event-stream"
+            ]
+          },
+          "body": {
+            "kind": "sse",
+            "frames": [
+              {
+                "event": null,
+                "data": "{\"choices\":[{\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"function\":{\"arguments\":\"{\\\"queries\\\":[\\\"par\",\"name\":\"web_search\"},\"id\":\"call_recorded_0002\",\"index\":0,\"type\":\"function\"}]},\"finish_reason\":null,\"index\":0}],\"created\":0,\"id\":\"chatcmpl_search\",\"model\":\"synthetic-chat-web-search\",\"object\":\"chat.completion.chunk\"}",
+                "id": null,
+                "retry": null
+              },
+              {
+                "event": null,
+                "data": "{\"choices\":[{\"delta\":{},\"finish_reason\":\"length\",\"index\":0}],\"created\":0,\"id\":\"chatcmpl_search\",\"model\":\"synthetic-chat-web-search\",\"object\":\"chat.completion.chunk\"}",
+                "id": null,
+                "retry": null
+              }
+            ],
+            "done": true
+          }
+        }
+      }
+    }
+  ]
+}

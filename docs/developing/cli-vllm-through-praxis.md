@@ -561,6 +561,12 @@ claude --model "$VLLM_MODEL"
 `GATEWAY_AUTH_PASSWORD` and `VLLM_API_KEY` must be in the Praxis process
 environment. The other variables configure Claude Code.
 
+Set `ANTHROPIC_API_KEY`, not `ANTHROPIC_AUTH_TOKEN`. Claude Code sends an auth
+token as its own `Authorization: Bearer` header, which replaces the Basic
+gateway credential from `ANTHROPIC_CUSTOM_HEADERS`, so the gateway answers 401.
+Claude Code retries that for several minutes before it reports
+`Failed to authenticate`.
+
 The translated `messages-to-openai-vllm.yaml` route sets
 `allow_lossy_features: [prompt_caching, extended_thinking,
 mid_conversation_system]`, so Claude Code can keep thinking and prompt caching
@@ -610,12 +616,9 @@ as 100k. `CLAUDE_CODE_MAX_CONTEXT_TOKENS` works at every size. If a long session
 still nears the limit, run `/compact`. Qwen3-8B is natively 32,768 tokens, and a
 larger window needs `--rope-scaling` on `vllm serve`.
 
-Praxis and vLLM do not implement Anthropic's server-side auto-mode classifier
-protocol. `CLAUDE_CODE_AUTO_MODE_SERVER=0` makes Claude Code send the
-classifier model requests through Praxis itself. It affects only the `auto`
-permission mode, and the classifier still consumes model inference; it is not an
-on-device check. Do not set it to `1` here. See
-[Anthropic's auto-mode classifier documentation](https://code.claude.com/docs/en/auto-mode-classifier-billing).
+Set `CLAUDE_CODE_AUTO_MODE_SERVER=0` when using auto mode, because Praxis
+refuses Anthropic's server-side classifier review for vLLM (see
+[Server-side classifier review](../anthropic-messages.md#server-side-classifier-review)).
 
 ### Using a Claude Code settings file
 
@@ -631,7 +634,7 @@ model name.
 OpenCode 1.x and 2.x ship as different npm packages (`opencode-ai` for 1.x,
 `@opencode/cli` for 2.x) with different configuration schemas, so a 1.x
 configuration does not carry over. Check with `opencode --version`: 1.x prints a bare version such as `1.19.6`, and 2.x
-prints `opencode v2.4.3`.
+prints `opencode v2.4.5`.
 
 Both use the native Claude configuration from section 2, which forwards
 `/v1/chat/completions` to vLLM and authenticates clients with Basic auth
@@ -942,9 +945,9 @@ the token wherever `baseURL` points.
 
 ## 6. Connect pi
 
-These steps are verified against pi 1.7.0. Install that version from the
-[upstream release](https://github.com/earendil-works/pi/releases/tag/v1.7.0),
-or with `npm install -g @earendil-works/pi-coding-agent@1.7.0` (Node 22.19 or
+These steps are verified against pi 1.8.0. Install that version from the
+[upstream release](https://github.com/earendil-works/pi/releases/tag/v1.8.0),
+or with `npm install -g @earendil-works/pi-coding-agent@1.8.0` (Node 22.19 or
 later), and check it with `pi --version`.
 
 pi reaches custom endpoints through providers in `~/.pi/agent/models.json`.
@@ -989,7 +992,7 @@ Then launch pi from that shell. pi does not need `VLLM_API_KEY`:
 pi --model "praxis/$VLLM_MODEL"
 ```
 
-Notes on this configuration, verified against pi 1.7.0:
+Notes on this configuration, verified against pi 1.8.0:
 
 - **`apiKey` is a placeholder, but it must be set.** Without it, pi reports
   `No API key found for praxis.` and sends nothing. The configured
@@ -1040,7 +1043,8 @@ kill "$PRAXIS_PID"
 
 - `401` from Praxis on the Claude, OpenCode, or pi path: check the Basic
   `Authorization` header and that the client's `GATEWAY_AUTH_PASSWORD` matches
-  the gateway's.
+  the gateway's. For Claude Code, also unset `ANTHROPIC_AUTH_TOKEN`; see
+  [section 4](#4-connect-claude-code).
 - `401` from vLLM: `VLLM_API_KEY` does not match the key passed to vLLM.
 - `401` from vLLM on the Codex listener of the
   [all-in-one gateway](#serving-all-four-clients-from-one-gateway) only: the
@@ -1133,6 +1137,16 @@ kill "$PRAXIS_PID"
   listener, such as the Codex one in the
   [all-in-one gateway](#serving-all-four-clients-from-one-gateway), needs the
   same edit plus `-p 8081:8081` on the published-port container path.
+- `Error: No such tool available: <name>` in a Claude Code session: the model
+  called a tool Claude Code does not have, such as `ScheduledTask`
+  ([#1697](https://github.com/praxis-proxy/ai/issues/1697)). Claude Code returns
+  the error to the model and the session continues; Praxis forwards it
+  unchanged. Claude Code names some tools, including `CronCreate`, `WebFetch`,
+  and `WebSearch`, only in a deferred-tools list for the model to load through
+  `ToolSearch`. On the translated route, Claude Code stops using `ToolSearch`
+  after the first response and declares those tools in full. A model that
+  invents tool names does so on either route; no Praxis or client setting
+  changes it.
 - Claude startup probes may call `/v1/messages/count_tokens`. Native vLLM
   supports it; the translated Chat path can return 404, and Claude degrades
   gracefully.
@@ -1182,3 +1196,11 @@ lists them as a re-validation checklist, with every line that still names the
 old version. The weekly `Bump Pins` workflow runs it and opens a draft pull
 request with that checklist, gated by the GPU acceptance lanes
 (`vllm-full-suite` label) before review.
+
+The weekly `Claude Code Latest Stable` workflow runs the CPU Messages → Chat
+Completions scenario against the newest npm release in the pinned major
+series, separately from the pinned lanes. It reports in the run summary and
+opens or updates its own issue when a scheduled run fails. When npm's `latest`
+crosses the pinned `major_series`, the run records the skip in the summary
+instead, since Bump Pins stays on the pinned series. Native Messages runs
+against a new release only in `vllm-gpu-claude-acceptance` on the bump PR.

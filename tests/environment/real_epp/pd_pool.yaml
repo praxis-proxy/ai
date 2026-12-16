@@ -1,0 +1,16 @@
+apiVersion: inference.networking.k8s.io/v1
+kind: InferencePool
+metadata:
+  name: model
+spec:
+  selector:
+    matchLabels:
+      llm-d.ai/pd-contract: "true"
+  targetPorts:
+    - number: 8000
+  endpointPickerRef:
+    kind: Service
+    name: picker
+    port:
+      number: 9002
+    failureMode: FailClose

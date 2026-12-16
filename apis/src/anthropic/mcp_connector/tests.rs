@@ -19,7 +19,7 @@ use serde_json::json;
 use super::{config::*, request::*, response::*, *};
 use crate::{
     mcp_core::execute::McpCallOutcome as _,
-    test_utils::{capture_log_output, make_filter_context, make_request, make_response},
+    test_utils::{capture_log_output_async, make_filter_context, make_request, make_response},
 };
 
 // -----------------------------------------------------------------------------
@@ -235,6 +235,137 @@ fn connectors_sharing_a_url_are_rejected() {
         panic!("duplicate connector URLs should be rejected");
     };
     assert!(error.to_string().contains("shares its server_url"), "{error}");
+}
+
+#[test]
+fn broker_connectors_reject_url_connectors_in_the_same_filter() {
+    let text =
+        "connectors:\n  - id: tools\n    broker_path: /mcp\n  - id: web\n    server_url: https://mcp.example.com/mcp";
+    let Err(error) = AnthropicMcpConnectorFilter::from_config(&yaml(text)) else {
+        panic!("a filter with a broker_path connector accepts only broker_path connectors");
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("set broker_path on every connector or on none"),
+        "{error}"
+    );
+}
+
+#[test]
+fn broker_connectors_reject_client_servers() {
+    let text = "connectors:\n  - id: tools\n    broker_path: /mcp\nallow_client_servers: true";
+    let Err(error) = AnthropicMcpConnectorFilter::from_config(&yaml(text)) else {
+        panic!("client-selected servers must never run through the broker's chain");
+    };
+    assert!(error.to_string().contains("allow_client_servers: false"), "{error}");
+}
+
+#[test]
+fn broker_path_must_be_a_plain_absolute_path() {
+    for path in ["mcp", "/mcp?x=1", "/a/../mcp", "/a\\\\b"] {
+        let text = format!("connectors:\n  - id: tools\n    broker_path: \"{path}\"");
+        let Err(error) = AnthropicMcpConnectorFilter::from_config(&yaml(&text)) else {
+            panic!("broker_path {path:?} must be rejected");
+        };
+        assert!(
+            error.to_string().contains("broker_path must be an absolute path"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn broker_connector_chain_must_select_the_destination() {
+    let Err(error) = build_connector_pipeline(
+        "- filter: anthropic_mcp_connector\n  connectors: [{id: tools, broker_path: /mcp}]\n  outbound_chain:\n    \
+         name: no-selector\n    filters:\n      - filter: headers\n        request_set:\n          - name: x-probe\n            \
+         value: v\n",
+    ) else {
+        panic!("a broker_path connector's chain must select its destination");
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("must select a destination or answer locally"),
+        "{error}"
+    );
+}
+
+#[test]
+fn url_connector_chain_need_not_select_the_destination() {
+    let built = build_connector_pipeline(
+        "- filter: anthropic_mcp_connector\n  connectors: [{id: web, server_url: 'https://mcp.example.com/mcp'}]\n  \
+         outbound_chain:\n    name: header-only\n    filters:\n      - filter: headers\n        request_set:\n          \
+         - name: x-probe\n            value: v\n",
+    );
+    assert!(
+        built.is_ok(),
+        "a URL connector stages its own destination: {:?}",
+        built.err()
+    );
+}
+
+#[test]
+fn server_selects_a_broker_connector_by_name_and_ignores_its_url() {
+    let raw: AnthropicMcpConnectorConfig = serde_yaml::from_value(yaml(
+        "connectors:\n  - id: tools\n    broker_path: /mcp\n    tool_policy: allow_all",
+    ))
+    .unwrap();
+    let config = build_config(raw).unwrap();
+    assert!(config.broker_connectors.contains("tools"));
+    let server = ServerDecl {
+        name: "tools".to_owned(),
+        url: "https://anything.example/elsewhere".to_owned(),
+        authorization_token: Some("token".to_owned()),
+    };
+    let entry = server_entry(0, &server, &config).unwrap();
+    assert_eq!(entry["connector_id"], "tools");
+    assert_eq!(entry["server_url"], "http://mcp-broker.invalid/mcp");
+    assert_eq!(entry["server_label"], "tools");
+    assert_eq!(entry["authorization"], "token");
+
+    let unknown = ServerDecl {
+        name: "other".to_owned(),
+        url: "https://mcp.example.com/mcp".to_owned(),
+        authorization_token: None,
+    };
+    let error = server_entry(1, &unknown, &config).unwrap_err();
+    assert!(
+        error.contains("mcp_servers[1].name is not an MCP server configured"),
+        "{error}"
+    );
+    assert!(!error.contains("example.com"), "{error}");
+}
+
+#[tokio::test]
+async fn broker_connector_without_an_outbound_chain_fails_closed() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let filter = AnthropicMcpConnectorFilter::from_config_allow_private(&yaml(
+        "connectors:\n  - id: weather\n    broker_path: /mcp\n    tool_policy: allow_all",
+    ))
+    .unwrap();
+    let request = make_request(http::Method::POST, "/v1/messages");
+    let mut ctx = make_filter_context(&request);
+    let body = connector_body(&url, json!({"type": "mcp_toolset", "mcp_server_name": "weather"}));
+    let mut body = Some(Bytes::from(serde_json::to_vec(&body).unwrap()));
+
+    let action = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap();
+
+    let (status, error) = rejection_body(&action);
+    assert_eq!(status, 502, "{error}");
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("could not list its tools")),
+        "{error}"
+    );
+    assert!(
+        listener.accept().is_err(),
+        "the request's url is never dialed for a broker connector"
+    );
 }
 
 // -----------------------------------------------------------------------------
@@ -789,7 +920,7 @@ async fn streaming_connector_resolves_and_delivers_message_start_before_eof() {
     ));
     assert!(
         matches!(
-            filter.on_response_body(&mut ctx, &mut chunk, false).unwrap(),
+            filter.on_response_body(&mut ctx, &mut chunk, false).await.unwrap(),
             FilterAction::Continue
         ),
         "the message start leaves the stream open"
@@ -890,8 +1021,8 @@ async fn replayed_history_is_converted_without_a_connector() {
     assert!(ctx.extensions.get::<ConnectorState>().is_none());
 }
 
-#[test]
-fn mcp_round_publishes_loop_and_marks_pending() {
+#[tokio::test]
+async fn mcp_round_publishes_loop_and_marks_pending() {
     let filter = filter_for("https://mcp.example.com/mcp", "");
     let request = make_request(http::Method::POST, "/v1/messages");
     let mut response = make_response();
@@ -903,7 +1034,7 @@ fn mcp_round_publishes_loop_and_marks_pending() {
         "usage": {"input_tokens": 1, "output_tokens": 1}});
     let mut body = Some(Bytes::from(serde_json::to_vec(&round).unwrap()));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
 
     assert!(matches!(action, FilterAction::Continue));
     assert_eq!(
@@ -918,8 +1049,8 @@ fn mcp_round_publishes_loop_and_marks_pending() {
     ));
 }
 
-#[test]
-fn final_round_returns_mcp_blocks_from_earlier_rounds() {
+#[tokio::test]
+async fn final_round_returns_mcp_blocks_from_earlier_rounds() {
     let filter = filter_for("https://mcp.example.com/mcp", "");
     let request = make_request(http::Method::POST, "/v1/messages");
     let mut response = make_response();
@@ -940,7 +1071,7 @@ fn final_round_returns_mcp_blocks_from_earlier_rounds() {
         "usage": {"input_tokens": 9, "output_tokens": 4}});
     let mut body = Some(Bytes::from(serde_json::to_vec(&round).unwrap()));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
 
     assert!(matches!(action, FilterAction::Continue));
     let rebuilt: Value = serde_json::from_slice(body.as_ref().unwrap()).unwrap();
@@ -960,50 +1091,41 @@ fn final_round_returns_mcp_blocks_from_earlier_rounds() {
     );
 }
 
-#[test]
-fn responses_without_connector_state_are_untouched() {
+#[tokio::test]
+async fn responses_without_connector_state_are_untouched() {
     let filter = filter_for("https://mcp.example.com/mcp", "");
     let request = make_request(http::Method::POST, "/v1/messages");
     let mut ctx = make_filter_context(&request);
     let original = Bytes::from_static(br#"{"type":"message","content":[]}"#);
     let mut body = Some(original.clone());
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
 
     assert!(matches!(action, FilterAction::Continue));
     assert_eq!(body, Some(original));
     assert!(!ctx.filter_results.contains_key(FILTER_NAME));
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn authorization_token_never_reaches_logs() {
     let (url, ct) = start_weather_server().await;
     let filter = filter_for(&url, "");
     let request = make_request(http::Method::POST, "/v1/messages");
     let mut body = connector_body(&url, json!({"type": "mcp_toolset", "mcp_server_name": "weather"}));
     body["mcp_servers"][0]["authorization_token"] = json!("SECRET-TOKEN-MARKER");
-    let bytes = Bytes::from(serde_json::to_vec(&body).unwrap());
-
-    let handle = tokio::runtime::Handle::current();
-    let logs = tokio::task::block_in_place(|| {
-        capture_log_output(|| {
-            handle.block_on(async {
-                let mut ctx = make_filter_context(&request);
-                let mut body = Some(bytes);
-                let action = filter.on_request_body(&mut ctx, &mut body, true).await.unwrap();
-                assert!(matches!(action, FilterAction::Continue));
-                let rewritten: Value = serde_json::from_slice(body.as_ref().unwrap()).unwrap();
-                assert!(!rewritten.to_string().contains("SECRET-TOKEN-MARKER"));
-            });
-        })
-    });
+    let mut body = Some(Bytes::from(serde_json::to_vec(&body).unwrap()));
+    let mut ctx = make_filter_context(&request);
+    let (action, logs) = capture_log_output_async(filter.on_request_body(&mut ctx, &mut body, true)).await;
     ct.cancel();
 
+    assert!(matches!(action.unwrap(), FilterAction::Continue));
+    let rewritten: Value = serde_json::from_slice(body.as_ref().unwrap()).unwrap();
+    assert!(!rewritten.to_string().contains("SECRET-TOKEN-MARKER"));
     assert!(!logs.contains("SECRET-TOKEN-MARKER"), "the token leaked into logs");
 }
 
-#[test]
-fn stream_state_is_instance_local_and_released_after_a_terminal_error() {
+#[tokio::test]
+async fn stream_state_is_instance_local_and_released_after_a_terminal_error() {
     let filter = filter_for("https://mcp.example.com/mcp", "");
     let request = make_request(http::Method::POST, "/v1/messages");
     let mut ctx = make_filter_context(&request);
@@ -1015,7 +1137,7 @@ fn stream_state_is_instance_local_and_released_after_a_terminal_error() {
     let mut body = Some(prefix.clone());
     assert!(
         matches!(
-            filter.on_response_body(&mut ctx, &mut body, false).unwrap(),
+            filter.on_response_body(&mut ctx, &mut body, false).await.unwrap(),
             FilterAction::Continue
         ),
         "the owning filter buffers the partial frame"
@@ -1026,7 +1148,7 @@ fn stream_state_is_instance_local_and_released_after_a_terminal_error() {
     body = Some(prefix.clone());
     assert!(
         matches!(
-            filter.on_response_body(&mut ctx, &mut body, false).unwrap(),
+            filter.on_response_body(&mut ctx, &mut body, false).await.unwrap(),
             FilterAction::Continue
         ),
         "the non-owning filter leaves the body alone"
@@ -1036,7 +1158,7 @@ fn stream_state_is_instance_local_and_released_after_a_terminal_error() {
     body = Some(Bytes::from_static(b"sage_start\",\"message\":{\"id\":\"msg_1\"}}\n\n"));
     assert!(
         matches!(
-            filter.on_response_body(&mut ctx, &mut body, false).unwrap(),
+            filter.on_response_body(&mut ctx, &mut body, false).await.unwrap(),
             FilterAction::Continue
         ),
         "the owning filter consumes the rest of the frame"
@@ -1048,12 +1170,12 @@ fn stream_state_is_instance_local_and_released_after_a_terminal_error() {
         "the completed message start reaches the caller"
     );
     body = Some(Bytes::from(vec![b'x'; 129]));
-    assert!(filter.on_response_body(&mut ctx, &mut body, false).is_err());
+    assert!(filter.on_response_body(&mut ctx, &mut body, false).await.is_err());
     // The router cancels the upstream before running the final callback.
     body = None;
     assert!(
         matches!(
-            filter.on_response_body(&mut ctx, &mut body, true).unwrap(),
+            filter.on_response_body(&mut ctx, &mut body, true).await.unwrap(),
             FilterAction::Continue
         ),
         "the completion callback handles the failure"

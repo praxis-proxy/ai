@@ -305,6 +305,7 @@ fn response_snapshot(header: &praxis_filter::Response) -> praxis_filter::SubResp
         version: http::Version::HTTP_11,
         status: header.status.as_u16(),
         headers: header.headers.clone(),
+        trailers: None,
         body: Bytes::new(),
     }
 }

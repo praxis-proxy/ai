@@ -2159,8 +2159,8 @@ fn auto_approval_tool_map() -> HashMap<(String, String), serde_json::Value> {
     tool_map
 }
 
-#[test]
-fn response_hook_is_execution_only_noop() {
+#[tokio::test]
+async fn response_hook_is_execution_only_noop() {
     let filter = make_dispatch_filter();
     let req = make_request(http::Method::POST, "/v1/responses");
     let mut ctx = make_owned_filter_context(&req);
@@ -2179,7 +2179,7 @@ fn response_hook_is_execution_only_noop() {
         state
     });
 
-    let action = filter.on_response_body(&mut ctx, &mut None, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut None, true).await.unwrap();
 
     assert!(
         matches!(action, FilterAction::Continue),
@@ -5086,11 +5086,15 @@ fn broker_connectors_reject_url_connectors_in_the_same_filter() {
 }
 
 #[test]
-fn broker_connectors_require_require_connector() {
-    let Err(error) = McpConnectorFilter::from_config(
+fn broker_connectors_reject_request_named_servers() {
+    McpConnectorFilter::from_config(
         &serde_yaml::from_str("connectors:\n  - {id: tools, broker_path: /mcp}\n").unwrap(),
+    )
+    .expect("request-named servers are rejected by default");
+    let Err(error) = McpConnectorFilter::from_config(
+        &serde_yaml::from_str("require_connector: false\nconnectors:\n  - {id: tools, broker_path: /mcp}\n").unwrap(),
     ) else {
-        panic!("client server_url entries must not run through the broker's chain");
+        panic!("request-named servers must not run through the broker's chain");
     };
     assert!(error.to_string().contains("require_connector: true"), "{error}");
 }

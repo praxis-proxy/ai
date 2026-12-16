@@ -12,7 +12,7 @@ use std::{
 
 use bytes::Bytes;
 use praxis_filter::{
-    BodyAccess, BodyMode, FilterAction, FilterEntry, FilterPipeline, HttpFilter as _, HttpFilterContext,
+    BodyAccess, BodyMode, FilterAction, FilterEntry, FilterPipeline, HttpFilter as _, HttpFilterContext, Rejection,
     StreamingTerminalResponse, parse_filter_config,
 };
 use serde_json::json;
@@ -496,7 +496,7 @@ async fn conformance_responses_on_request_body_does_not_arm_persistence_when_sto
         ));
         let raw = Bytes::from(serde_json::to_vec(&response).unwrap());
         let mut body = Some(raw.clone());
-        drop(filter.on_response_body(&mut ctx, &mut body, true).unwrap());
+        drop(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap());
         assert_eq!(body.as_ref(), Some(&raw));
         assert!(
             store
@@ -674,15 +674,15 @@ async fn on_response_continues_for_event_stream_200() {
 // on_response_body
 // -----------------------------------------------------------------------------
 
-#[test]
-fn on_response_body_releases_skipped_non_end_of_stream() {
+#[tokio::test]
+async fn on_response_body_releases_skipped_non_end_of_stream() {
     let filter = make_filter();
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut ctx = crate::test_utils::make_owned_filter_context(&req);
     ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
     let mut body = Some(Bytes::from_static(b"partial"));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, false).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, false).await.unwrap();
     assert!(
         matches!(action, FilterAction::Release),
         "should release non-persisted non-end-of-stream chunks"
@@ -705,7 +705,7 @@ async fn on_response_body_skips_streaming_persist_on_parse_error() {
     });
 
     let mut body: Option<Bytes> = None;
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "should skip persistence when stream had parse errors"
@@ -724,7 +724,7 @@ async fn on_response_body_skips_streaming_persist_on_incomplete_stream() {
     ctx.record_ai_metadata("responses.stream_incomplete", "true");
 
     let mut body: Option<Bytes> = None;
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "should skip persistence when stream was incomplete"
@@ -741,14 +741,14 @@ async fn on_response_body_skips_streaming_persist_when_no_state() {
     run_request_phase(&filter, &mut ctx).await;
 
     let mut body: Option<Bytes> = None;
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "should skip persistence when ResponsesState is absent"
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 #[expect(clippy::print_stdout, reason = "sentinel output for xtask conformance verification")]
 async fn conformance_responses_on_response_body_persists_streaming_response_at_eos() {
     let filter = make_filter();
@@ -775,7 +775,7 @@ async fn conformance_responses_on_response_body_persists_streaming_response_at_e
     });
 
     let mut body: Option<Bytes> = None;
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "should continue after persisting streaming response"
@@ -832,7 +832,7 @@ async fn on_response_body_releases_when_skip_persist_is_true() {
     ctx.record_ai_metadata("responses.skip_persist", "true");
     let mut body = Some(Bytes::from_static(b"{}"));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Release),
         "should release when skip_persist is true"
@@ -854,7 +854,7 @@ async fn on_response_body_releases_streaming_request_before_eos() {
     );
 
     let mut body = Some(Bytes::from_static(b"event: response.output_text.delta\n\n"));
-    let action = filter.on_response_body(&mut ctx, &mut body, false).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, false).await.unwrap();
     assert!(
         matches!(action, FilterAction::Release),
         "streaming response chunks should release before EOS"
@@ -880,6 +880,23 @@ enum RecordingStoreFailure {
     Events,
 }
 
+/// CAS behavior override for cancel race tests.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum RecordingCasBehavior {
+    /// Normal compare-and-swap semantics.
+    Normal,
+    /// Every CAS call returns `Mismatch` without modifying the record.
+    AlwaysMismatch,
+    /// Every CAS call returns `NotFound`.
+    AlwaysNotFound,
+    /// Every CAS call returns a store error.
+    Error,
+    /// First CAS call sets the stored status to `"completed"` and returns
+    /// `Mismatch`; subsequent calls delegate to the normal CAS path (which
+    /// will also mismatch because the expected object is stale).
+    MismatchThenComplete,
+}
+
 struct RecordingResponseStore {
     upserts: std::sync::atomic::AtomicUsize,
     failure: RecordingStoreFailure,
@@ -888,6 +905,8 @@ struct RecordingResponseStore {
     /// `sequence_number`. Mirrors the real backend's owner-gated, insert-if-absent
     /// semantics so replay seam tests observe truthful behavior.
     events: std::sync::Mutex<std::collections::HashMap<String, Vec<crate::store::ResponseEventRecord>>>,
+    cas_behavior: RecordingCasBehavior,
+    cas_calls: std::sync::atomic::AtomicUsize,
 }
 
 impl RecordingResponseStore {
@@ -901,6 +920,8 @@ impl RecordingResponseStore {
             },
             records: std::sync::Mutex::new(std::collections::HashMap::new()),
             events: std::sync::Mutex::new(std::collections::HashMap::new()),
+            cas_behavior: RecordingCasBehavior::Normal,
+            cas_calls: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -909,6 +930,13 @@ impl RecordingResponseStore {
     fn new_failing_events() -> Self {
         Self {
             failure: RecordingStoreFailure::Events,
+            ..Self::new(false)
+        }
+    }
+
+    fn with_cas_behavior(cas_behavior: RecordingCasBehavior) -> Self {
+        Self {
+            cas_behavior,
             ..Self::new(false)
         }
     }
@@ -976,6 +1004,26 @@ impl crate::store::ResponseStore for RecordingResponseStore {
         expected_response_object: &serde_json::Value,
         response_object: &serde_json::Value,
     ) -> Result<crate::store::ResponseCasOutcome, crate::store::StoreError> {
+        let call_index = self.cas_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        match self.cas_behavior {
+            RecordingCasBehavior::AlwaysMismatch => return Ok(crate::store::ResponseCasOutcome::Mismatch),
+            RecordingCasBehavior::AlwaysNotFound => return Ok(crate::store::ResponseCasOutcome::NotFound),
+            RecordingCasBehavior::Error => {
+                return Err(crate::store::StoreError::Unavailable(
+                    "recording store: forced CAS failure".to_owned(),
+                ));
+            },
+            RecordingCasBehavior::MismatchThenComplete if call_index == 0 => {
+                let mut records = self.records.lock().expect("records mutex should not be poisoned");
+                if let Some(record) = records.get_mut(id).filter(|r| &r.owner == owner)
+                    && let Some(obj) = record.response_object.as_object_mut()
+                {
+                    obj.insert("status".to_owned(), serde_json::Value::String("completed".to_owned()));
+                }
+                return Ok(crate::store::ResponseCasOutcome::Mismatch);
+            },
+            RecordingCasBehavior::Normal | RecordingCasBehavior::MismatchThenComplete => {},
+        }
         let mut records = self.records.lock().expect("records mutex should not be poisoned");
         // Owner-scoped like the real backends: another principal's record is
         // reported as missing rather than swapped.
@@ -1177,7 +1225,7 @@ async fn streaming_terminal_frame_persists_before_eos_release() {
     let mut terminal = Some(Bytes::from_static(
         b"event: response.completed\ndata: {\"type\":\"response.completed\"}\n\n",
     ));
-    let action = filter.on_response_body(&mut ctx, &mut terminal, false).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut terminal, false).await.unwrap();
     assert!(
         matches!(action, FilterAction::Release),
         "the terminal frame chunk is still released, only after persistence"
@@ -1198,7 +1246,7 @@ async fn streaming_terminal_frame_persists_before_eos_release() {
 
     // The subsequent empty end-of-stream callback must not persist again.
     let mut eos_body: Option<Bytes> = None;
-    let eos_action = filter.on_response_body(&mut ctx, &mut eos_body, true).unwrap();
+    let eos_action = filter.on_response_body(&mut ctx, &mut eos_body, true).await.unwrap();
     assert!(
         matches!(eos_action, FilterAction::Continue),
         "end-of-stream after a persisted terminal frame should continue"
@@ -1223,7 +1271,7 @@ async fn streaming_local_terminal_persists_before_release_and_only_once() {
         .local_stream_terminal_emitted = true;
 
     let mut terminal = Some(Bytes::from_static(b"event: response.completed\n\n"));
-    let action = filter.on_response_body(&mut ctx, &mut terminal, false).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut terminal, false).await.unwrap();
     assert!(matches!(action, FilterAction::Release));
     assert_eq!(
         store.upsert_count(),
@@ -1232,7 +1280,7 @@ async fn streaming_local_terminal_persists_before_release_and_only_once() {
     );
 
     let mut eos_body = None;
-    drop(filter.on_response_body(&mut ctx, &mut eos_body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut eos_body, true).await.unwrap());
     assert_eq!(
         store.upsert_count(),
         1,
@@ -1253,7 +1301,7 @@ async fn streaming_local_terminal_at_eos_still_persists() {
         .local_stream_terminal_emitted = true;
 
     let mut terminal = Some(Bytes::from_static(b"event: response.completed\n\n"));
-    drop(filter.on_response_body(&mut ctx, &mut terminal, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut terminal, true).await.unwrap());
     assert_eq!(store.upsert_count(), 1, "an EOS terminal must still be durable");
 }
 
@@ -1269,10 +1317,10 @@ async fn streaming_error_at_eos_does_not_persist_completed_upstream_snapshot() {
     // its deferred response.completed with a client-visible SSE error. The
     // inner step's error metadata does not reach this outer filter.
     let mut error = Some(Bytes::from_static(b"event: error\ndata: {\"type\":\"error\"}\n\n"));
-    let action = filter.on_response_body(&mut ctx, &mut error, false).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut error, false).await.unwrap();
     assert!(matches!(action, FilterAction::Release));
     let mut eos_body = None;
-    drop(filter.on_response_body(&mut ctx, &mut eos_body, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut eos_body, true).await.unwrap());
     assert_eq!(store.upsert_count(), 0);
 }
 
@@ -1293,17 +1341,17 @@ async fn streaming_error_after_replay_decoder_overflow_does_not_persist() {
     );
     let mut body = Some(Bytes::from(created));
     assert!(matches!(
-        filter.on_response_body(&mut ctx, &mut body, false).unwrap(),
+        filter.on_response_body(&mut ctx, &mut body, false).await.unwrap(),
         FilterAction::Release
     ));
     for part in [b"event: er".as_slice(), b"ror\ndata: {\"type\":\"error\"}\n\n"] {
         let mut body = Some(Bytes::copy_from_slice(part));
         assert!(matches!(
-            filter.on_response_body(&mut ctx, &mut body, false).unwrap(),
+            filter.on_response_body(&mut ctx, &mut body, false).await.unwrap(),
             FilterAction::Release
         ));
     }
-    drop(filter.on_response_body(&mut ctx, &mut None, true).unwrap());
+    drop(filter.on_response_body(&mut ctx, &mut None, true).await.unwrap());
     assert_eq!(
         store.upsert_count(),
         0,
@@ -1323,7 +1371,7 @@ async fn streaming_terminal_frame_persist_failure_fails_closed() {
     let mut terminal = Some(Bytes::from_static(
         b"event: response.completed\ndata: {\"type\":\"response.completed\"}\n\n",
     ));
-    let result = filter.on_response_body(&mut ctx, &mut terminal, false);
+    let result = filter.on_response_body(&mut ctx, &mut terminal, false).await;
     assert!(
         result.is_err(),
         "a persistence failure on the terminal frame must fail closed so the client never observes response.completed"
@@ -1344,11 +1392,11 @@ async fn streaming_terminal_fail_open_error_is_not_retried_at_eos() {
     let mut ctx = armed_streaming_ctx(&filter, &req, store_dyn, "resp_410_open", true).await;
 
     let mut terminal = Some(Bytes::from_static(b"event: response.completed\n\n"));
-    assert!(filter.on_response_body(&mut ctx, &mut terminal, false).is_err());
+    assert!(filter.on_response_body(&mut ctx, &mut terminal, false).await.is_err());
     // A failure_mode: open pipeline suppresses the error above and delivers
     // the chunk. EOS must not retry state already consumed by that write.
     let mut eos_body = None;
-    let eos_action = filter.on_response_body(&mut ctx, &mut eos_body, true).unwrap();
+    let eos_action = filter.on_response_body(&mut ctx, &mut eos_body, true).await.unwrap();
     assert!(matches!(eos_action, FilterAction::Continue));
     assert_eq!(store.upsert_count(), 1);
 }
@@ -1386,7 +1434,7 @@ async fn streaming_terminal_frame_propagates_persist_rejection() {
     let mut terminal = Some(Bytes::from_static(
         b"event: response.completed\ndata: {\"type\":\"response.completed\"}\n\n",
     ));
-    let rejection = expect_reject(filter.on_response_body(&mut ctx, &mut terminal, false).unwrap());
+    let rejection = expect_reject(filter.on_response_body(&mut ctx, &mut terminal, false).await.unwrap());
     assert_eq!(
         rejection.status, 500,
         "a fail-closed persist rejection must propagate, not release response.completed"
@@ -1411,7 +1459,7 @@ async fn streaming_without_terminal_signal_persists_only_at_eos() {
     let mut ctx = armed_streaming_ctx(&filter, &req, store_dyn, "resp_937_fallback", false).await;
 
     let mut chunk = Some(Bytes::from_static(b"event: response.output_text.delta\n\n"));
-    let action = filter.on_response_body(&mut ctx, &mut chunk, false).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut chunk, false).await.unwrap();
     assert!(
         matches!(action, FilterAction::Release),
         "content chunks without a terminal signal release without persisting"
@@ -1423,7 +1471,7 @@ async fn streaming_without_terminal_signal_persists_only_at_eos() {
     );
 
     let mut eos_body: Option<Bytes> = None;
-    let eos_action = filter.on_response_body(&mut ctx, &mut eos_body, true).unwrap();
+    let eos_action = filter.on_response_body(&mut ctx, &mut eos_body, true).await.unwrap();
     assert!(
         matches!(eos_action, FilterAction::Continue),
         "end-of-stream should persist from accumulated state and continue"
@@ -1461,7 +1509,7 @@ async fn streaming_events_persist_at_terminal_seam() {
     // The deferred terminal frame arrives with the captured events; the seam
     // persists the record and then flushes the whole log before release.
     let mut chunk = Some(Bytes::from_static(SEAM_EVENTS_CHUNK));
-    let action = filter.on_response_body(&mut ctx, &mut chunk, false).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut chunk, false).await.unwrap();
     assert!(
         matches!(action, FilterAction::Release),
         "the terminal chunk is released after the record and log persist"
@@ -1503,7 +1551,7 @@ async fn streaming_event_flush_failure_fails_closed() {
     let mut ctx = armed_streaming_ctx(&filter, &req, store_dyn, "resp_seam_fail", true).await;
 
     let mut chunk = Some(Bytes::from_static(SEAM_EVENTS_CHUNK));
-    let result = filter.on_response_body(&mut ctx, &mut chunk, false);
+    let result = filter.on_response_body(&mut ctx, &mut chunk, false).await;
     assert!(
         result.is_err(),
         "a replay-log append failure must fail closed so the client never observes response.completed"
@@ -1527,7 +1575,7 @@ async fn streaming_events_over_budget_are_not_persisted() {
     let mut ctx = armed_streaming_ctx(&filter, &req, store_dyn, "resp_seam_budget", true).await;
 
     let mut chunk = Some(Bytes::from_static(SEAM_EVENTS_CHUNK));
-    let action = filter.on_response_body(&mut ctx, &mut chunk, false).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut chunk, false).await.unwrap();
     assert!(
         matches!(action, FilterAction::Release),
         "an over-budget capture never withholds the client bytes"
@@ -1565,7 +1613,7 @@ async fn streaming_single_event_over_line_default_is_captured() {
         "event: response.completed\ndata: {{\"type\":\"response.completed\",\"sequence_number\":0,\"pad\":\"{pad}\"}}\n\n"
     );
     let mut chunk = Some(Bytes::from(big_event));
-    let action = filter.on_response_body(&mut ctx, &mut chunk, false).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut chunk, false).await.unwrap();
     assert!(
         matches!(action, FilterAction::Release),
         "a within-budget large event is captured and released at the terminal seam"
@@ -1625,7 +1673,7 @@ async fn streaming_event_within_budget_but_over_raw_framing_is_captured() {
 
     let event = format!("event: {event_type}\ndata: {data}\n\n");
     let mut chunk = Some(Bytes::from(event));
-    let action = filter.on_response_body(&mut ctx, &mut chunk, false).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut chunk, false).await.unwrap();
     assert!(
         matches!(action, FilterAction::Release),
         "a within-budget event is captured and released at the terminal seam"
@@ -1660,7 +1708,7 @@ async fn on_response_body_buffers_persistable_non_end_of_stream() {
     run_request_phase(&filter, &mut ctx).await;
 
     let mut body = Some(Bytes::from_static(b"{\"id\":\"resp_partial\""));
-    let action = filter.on_response_body(&mut ctx, &mut body, false).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, false).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "persistable response should remain buffered before EOS"
@@ -1676,7 +1724,7 @@ async fn on_response_body_skips_when_body_is_none() {
     run_request_phase(&filter, &mut ctx).await;
     let mut body: Option<Bytes> = None;
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "should skip when body is None"
@@ -1700,7 +1748,7 @@ async fn on_response_body_continues_when_terminal_body_is_none() {
     drop(filter.on_response(&mut ctx).await.unwrap());
 
     let mut body: Option<Bytes> = None;
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "should skip terminal response with no body"
@@ -1716,7 +1764,7 @@ async fn on_response_body_skips_when_body_is_empty() {
     run_request_phase(&filter, &mut ctx).await;
     let mut body = Some(Bytes::new());
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "should skip when body is empty"
@@ -1732,7 +1780,7 @@ async fn on_response_body_skips_when_body_is_invalid_json() {
     run_request_phase(&filter, &mut ctx).await;
     let mut body = Some(Bytes::from_static(b"not json {{{"));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "should skip when body is invalid JSON"
@@ -1749,7 +1797,7 @@ async fn on_response_body_skips_when_id_field_missing() {
     let body_json = json!({"created_at": 1000, "model": "gpt-4.1"});
     let mut body = Some(Bytes::from(serde_json::to_vec(&body_json).unwrap()));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "should skip when id field is missing"
@@ -1766,7 +1814,7 @@ async fn on_response_body_skips_when_created_at_field_missing() {
     let body_json = json!({"id": "resp_test", "model": "gpt-4.1"});
     let mut body = Some(Bytes::from(serde_json::to_vec(&body_json).unwrap()));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "should skip when created_at field is missing"
@@ -1783,7 +1831,7 @@ async fn on_response_body_skips_when_model_field_missing() {
     let body_json = json!({"id": "resp_test", "created_at": 1000});
     let mut body = Some(Bytes::from(serde_json::to_vec(&body_json).unwrap()));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "should skip when model field is missing"
@@ -1808,7 +1856,7 @@ async fn on_response_body_persists_decimal_created_at() {
     });
     let mut body = Some(Bytes::from(serde_json::to_vec(&body_json).unwrap()));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "decimal created_at must continue after persist"
@@ -1827,7 +1875,7 @@ async fn on_response_body_persists_decimal_created_at() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 #[expect(clippy::print_stdout, reason = "sentinel output for xtask conformance verification")]
 async fn conformance_responses_on_response_body_persists_valid_response() {
     let filter = make_filter();
@@ -1849,7 +1897,7 @@ async fn conformance_responses_on_response_body_persists_valid_response() {
     });
     let mut body = Some(Bytes::from(serde_json::to_vec(&body_json).unwrap()));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "should continue after spawning persist task"
@@ -1909,7 +1957,7 @@ async fn on_response_body_persists_string_input_as_message_item() {
     });
     let mut body = Some(Bytes::from(serde_json::to_vec(&body_json).unwrap()));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "should continue after spawning persist task"
@@ -1967,7 +2015,10 @@ async fn on_response_body_uses_request_input_when_response_omits_input() {
     let mut response_body = Some(Bytes::from(serde_json::to_vec(&response_json).unwrap()));
 
     ctx.current_filter_id = Some(7);
-    let response_action = filter.on_response_body(&mut ctx, &mut response_body, true).unwrap();
+    let response_action = filter
+        .on_response_body(&mut ctx, &mut response_body, true)
+        .await
+        .unwrap();
     assert!(
         matches!(response_action, FilterAction::Continue),
         "response body phase should persist and continue"
@@ -2034,7 +2085,10 @@ async fn on_request_body_captures_input_from_state_without_reparsing_body() {
     let mut response_body = Some(Bytes::from(serde_json::to_vec(&response_json).unwrap()));
     ctx.current_filter_id = Some(7);
     assert!(matches!(
-        filter.on_response_body(&mut ctx, &mut response_body, true).unwrap(),
+        filter
+            .on_response_body(&mut ctx, &mut response_body, true)
+            .await
+            .unwrap(),
         FilterAction::Continue
     ));
 
@@ -2144,6 +2198,7 @@ async fn conformance_responses_pipeline_persists_after_format_request_body_class
     let mut response_body = Some(Bytes::from(serde_json::to_vec(&response_json).unwrap()));
     let response_body_action = pipeline
         .execute_http_response_body(&mut ctx, &mut response_body, true)
+        .await
         .unwrap();
     assert!(
         matches!(response_body_action, FilterAction::Continue),
@@ -2258,6 +2313,7 @@ async fn pipeline_persists_chunked_response_with_unarmed_conversations_filter() 
     let mut first_body = Some(full_body.slice(..split_at));
     let first_action = pipeline
         .execute_http_response_body(&mut ctx, &mut first_body, false)
+        .await
         .unwrap();
 
     // `StreamBuffer` releases the first chunk unchanged when a filter returns
@@ -2274,6 +2330,7 @@ async fn pipeline_persists_chunked_response_with_unarmed_conversations_filter() 
     assert!(matches!(
         pipeline
             .execute_http_response_body(&mut ctx, &mut second_body, true)
+            .await
             .unwrap(),
         FilterAction::Continue
     ));
@@ -2377,6 +2434,7 @@ async fn pipeline_persists_streaming_response_from_accumulated_state() {
     let mut chunk = Some(Bytes::from_static(b"event: response.output_text.delta\ndata: {}\n\n"));
     let chunk_action = pipeline
         .execute_http_response_body(&mut ctx, &mut chunk, false)
+        .await
         .unwrap();
     assert!(
         matches!(chunk_action, FilterAction::Release),
@@ -2399,6 +2457,7 @@ async fn pipeline_persists_streaming_response_from_accumulated_state() {
     let mut eos_body: Option<Bytes> = None;
     let eos_action = pipeline
         .execute_http_response_body(&mut ctx, &mut eos_body, true)
+        .await
         .unwrap();
     assert!(
         matches!(eos_action, FilterAction::Continue),
@@ -2621,6 +2680,7 @@ async fn pipeline_persists_rehydrated_messages_when_response_omits_input() {
     let mut response_body = Some(Bytes::from(serde_json::to_vec(&response_json).unwrap()));
     let response_body_action = pipeline
         .execute_http_response_body(&mut ctx, &mut response_body, true)
+        .await
         .unwrap();
     assert!(
         matches!(response_body_action, FilterAction::Continue),
@@ -2772,6 +2832,7 @@ async fn pipeline_persists_fallback_mcp_metadata_for_future_rehydrate() {
     let mut response_body = Some(Bytes::from(serde_json::to_vec(&response_json).unwrap()));
     let response_body_action = pipeline
         .execute_http_response_body(&mut ctx, &mut response_body, true)
+        .await
         .unwrap();
     assert!(
         matches!(response_body_action, FilterAction::Continue),
@@ -5097,6 +5158,478 @@ async fn delete_uses_trusted_owner_context() {
     assert_eq!(rejection.status, 200, "delete with matching owner should return 200");
 }
 
+// -----------------------------------------------------------------------------
+// Cancel Response
+// -----------------------------------------------------------------------------
+
+/// Seed a store with one response whose stored object carries `status`.
+async fn init_store_and_seed_status(id: &str, tenant_id: &str, status: &str) -> ResponseStoreRegistry {
+    init_store_and_seed_owner_object(id, crate::test_utils::test_owner(tenant_id), status).await
+}
+
+/// Seed a store with one response owned by `owner` whose stored object carries
+/// `status`.
+async fn init_store_and_seed_owner_object(id: &str, owner: crate::StateOwner, status: &str) -> ResponseStoreRegistry {
+    let (registry, store) = empty_registry().await;
+    let record = ResponseRecord {
+        id: id.to_owned(),
+        owner,
+        created_at: 1000,
+        model: "gpt-4.1".to_owned(),
+        response_object: json!({
+            "id": id,
+            "object": "response",
+            "background": true,
+            "status": status,
+            "_praxis_provenance": "gateway_managed",
+        }),
+        input: json!([]),
+        messages: json!([{"role": "user", "content": "hello"}]),
+    };
+    store
+        .upsert_response(&record)
+        .await
+        .expect("seed response should succeed");
+    registry
+}
+
+/// Run one `POST /v1/responses/{id}/cancel` against `registry` and return the
+/// filter action. Cancels carry no body, so `on_request` decides the exchange.
+async fn cancel_action(registry: &ResponseStoreRegistry, id: &str) -> FilterAction {
+    let filter = make_filter();
+    let req = crate::test_utils::make_request(http::Method::POST, &format!("/v1/responses/{id}/cancel"));
+    let mut ctx = crate::test_utils::make_owned_filter_context(&req);
+    ctx.extensions.insert(registry.clone());
+
+    filter.on_request(&mut ctx).await.unwrap()
+}
+
+/// Run a cancel that the store handles locally.
+async fn run_cancel(registry: &ResponseStoreRegistry, id: &str) -> Rejection {
+    expect_reject(cancel_action(registry, id).await)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_queued_transitions_to_cancelled() {
+    let registry = init_store_and_seed_status("resp_cq", "default", "queued").await;
+
+    let rejection = run_cancel(&registry, "resp_cq").await;
+    assert_eq!(rejection.status, 200, "cancelling a queued response should return 200");
+    assert_has_json_content_type(&rejection);
+
+    let body: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().expect("body should be present"))
+        .expect("body should be valid JSON");
+    assert_eq!(body["status"], "cancelled", "body should report the cancelled status");
+    assert_eq!(body["id"], "resp_cq", "body should be the stored response object");
+    assert!(
+        body.get("_praxis_provenance").is_none(),
+        "gateway-private provenance key must be stripped from cancel response"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_in_progress_transitions_to_cancelled() {
+    let registry = init_store_and_seed_status("resp_ci", "default", "in_progress").await;
+
+    let rejection = run_cancel(&registry, "resp_ci").await;
+    assert_eq!(
+        rejection.status, 200,
+        "cancelling an in-progress response should return 200"
+    );
+
+    let body: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().expect("body should be present"))
+        .expect("body should be valid JSON");
+    assert_eq!(body["status"], "cancelled", "body should report the cancelled status");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_is_idempotent_for_an_already_cancelled_response() {
+    let registry = init_store_and_seed_status("resp_cc", "default", "cancelled").await;
+
+    let rejection = run_cancel(&registry, "resp_cc").await;
+    assert_eq!(rejection.status, 200, "repeated cancellation should return 200");
+
+    let body: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().expect("body should be present"))
+        .expect("body should be valid JSON");
+    assert_eq!(
+        body["status"], "cancelled",
+        "body should return the stored response unchanged"
+    );
+    assert_eq!(body["id"], "resp_cc", "body should be the stored response object");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_of_a_foreground_response_is_rejected_without_changing_the_record() {
+    // The OpenAI contract permits cancellation only for responses created
+    // with background mode; a foreground record in a cancellable-looking
+    // state is rejected unchanged rather than transitioned.
+    let registry =
+        init_store_and_seed_owner_object("resp_foreground", crate::test_utils::test_owner("default"), "queued").await;
+    // Strip the background flag the status helper seeds.
+    let owner = crate::test_utils::test_owner("default");
+    let scoped = registry.get_scoped("default", &owner).expect("store should resolve");
+    let mut record = scoped
+        .get_response("resp_foreground")
+        .await
+        .expect("record should exist")
+        .expect("record should exist");
+    record.response_object["background"] = json!(false);
+    scoped.upsert_response(&record).await.expect("reseed should succeed");
+
+    let rejection = run_cancel(&registry, "resp_foreground").await;
+    assert_eq!(rejection.status, 400, "a foreground response cannot be cancelled");
+
+    let reloaded = scoped
+        .get_response("resp_foreground")
+        .await
+        .expect("record should still exist")
+        .expect("record should still exist");
+    assert_eq!(
+        reloaded.response_object["status"], "queued",
+        "a rejected foreground cancel must not modify the stored response"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_provider_owned_background_response_continues() {
+    let (registry, store) = empty_registry().await;
+    let owner = crate::test_utils::test_owner("default");
+    let record = ResponseRecord {
+        id: "resp_provider".to_owned(),
+        owner: owner.clone(),
+        created_at: 1000,
+        model: "gpt-4.1".to_owned(),
+        response_object: json!({
+            "id": "resp_provider",
+            "object": "response",
+            "background": true,
+            "status": "queued",
+            "_praxis_provenance": "provider_owned",
+        }),
+        input: json!([]),
+        messages: json!([{"role": "user", "content": "hello"}]),
+    };
+    store.upsert_response(&record).await.expect("seed should succeed");
+
+    assert!(matches!(
+        cancel_action(&registry, "resp_provider").await,
+        FilterAction::Continue
+    ));
+
+    let scoped = registry.get_scoped("default", &owner).expect("store should resolve");
+    let reloaded = scoped
+        .get_response("resp_provider")
+        .await
+        .expect("record should still exist")
+        .expect("record should still exist");
+    assert_eq!(
+        reloaded.response_object["status"], "queued",
+        "a forwarded provider-owned cancel must not modify the stored response"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_legacy_record_without_provenance_continues() {
+    let (registry, store) = empty_registry().await;
+    let owner = crate::test_utils::test_owner("default");
+    let record = ResponseRecord {
+        id: "resp_legacy".to_owned(),
+        owner: owner.clone(),
+        created_at: 1000,
+        model: "gpt-4.1".to_owned(),
+        response_object: json!({
+            "id": "resp_legacy",
+            "object": "response",
+            "background": true,
+            "status": "queued",
+        }),
+        input: json!([]),
+        messages: json!([{"role": "user", "content": "hello"}]),
+    };
+    store.upsert_response(&record).await.expect("seed should succeed");
+
+    assert!(matches!(
+        cancel_action(&registry, "resp_legacy").await,
+        FilterAction::Continue
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_completed_response_returns_400_without_changing_the_record() {
+    let registry = init_store_and_seed_status("resp_cdone", "default", "completed").await;
+
+    let rejection = run_cancel(&registry, "resp_cdone").await;
+    assert_eq!(
+        rejection.status, 400,
+        "cancelling a terminal response should return 400"
+    );
+    assert_has_json_content_type(&rejection);
+
+    let body: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().expect("body should be present"))
+        .expect("body should be valid JSON");
+    assert_eq!(
+        body["error"]["type"], "invalid_request_error",
+        "error type should be invalid_request_error"
+    );
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("Cannot cancel a response with status of 'completed'")),
+        "error message should name the terminal status, got: {}",
+        body["error"]["message"]
+    );
+
+    // The stored record is untouched by a rejected cancel.
+    let owner = crate::test_utils::test_owner("default");
+    let scoped = registry.get_scoped("default", &owner).expect("store should resolve");
+    let record = scoped
+        .get_response("resp_cdone")
+        .await
+        .expect("record should still exist")
+        .expect("record should still exist");
+    assert_eq!(
+        record.response_object["status"], "completed",
+        "a rejected cancel must not modify the stored response"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_nonexistent_response_returns_404() {
+    let registry = init_store_and_seed_status("resp_cmissing", "default", "queued").await;
+
+    let rejection = run_cancel(&registry, "resp_nope").await;
+    assert_eq!(rejection.status, 404, "cancelling a missing response should return 404");
+
+    let body: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().expect("body should be present"))
+        .expect("body should be valid JSON");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("resp_nope")),
+        "error message should reference the missing id"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_cross_tenant_returns_404() {
+    let registry = init_store_and_seed_status("resp_ctenant", "tenant_a", "queued").await;
+
+    let rejection = run_cancel(&registry, "resp_ctenant").await;
+    assert_eq!(rejection.status, 404, "cancel from wrong tenant should return 404");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_rejects_when_store_unavailable() {
+    let filter = make_filter();
+    let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses/resp_nostore/cancel");
+    let mut ctx = crate::test_utils::make_owned_filter_context(&req);
+
+    let action = filter.on_request(&mut ctx).await.unwrap();
+    let rejection = expect_reject(action);
+    assert_eq!(
+        rejection.status, 500,
+        "cancel without a provisioned store must reject with 500"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_skips_unrelated_post_paths() {
+    let filter = make_filter();
+    for path in [
+        "/v1/responses",
+        "/v1/responses/resp_x/input_items",
+        "/v1/chat/completions",
+    ] {
+        let req = crate::test_utils::make_request(http::Method::POST, path);
+        let mut ctx = crate::test_utils::make_owned_filter_context(&req);
+
+        let action = filter.on_request(&mut ctx).await.unwrap();
+        assert!(
+            matches!(action, FilterAction::Continue),
+            "POST {path} should continue, not be treated as a cancel"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_accepts_trailing_slash() {
+    let registry = init_store_and_seed_status("resp_cslash", "default", "queued").await;
+
+    let filter = make_filter();
+    let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses/resp_cslash/cancel/");
+    let mut ctx = crate::test_utils::make_owned_filter_context(&req);
+    ctx.extensions.insert(registry);
+
+    let rejection = expect_reject(filter.on_request(&mut ctx).await.unwrap());
+    assert_eq!(rejection.status, 200, "a trailing slash should still cancel");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_reads_a_completed_record_and_reports_terminal_status() {
+    // The record is already completed before cancel reads it, so the first
+    // read observes the terminal status and rejects without reaching CAS.
+    // The CAS retry path is covered by
+    // `cancel_cas_mismatch_then_completion_reports_terminal_status`.
+    let registry = init_store_and_seed_status("resp_race", "default", "in_progress").await;
+    let owner = crate::test_utils::test_owner("default");
+    let scoped = registry.get_scoped("default", &owner).expect("store should resolve");
+
+    // Complete the record out from under the cancel, simulating the worker's
+    // terminal write landing first.
+    let completed = json!({"id": "resp_race", "object": "response", "status": "completed"});
+    scoped
+        .upsert_response(&ResponseRecord {
+            id: "resp_race".to_owned(),
+            owner: owner.clone(),
+            created_at: 1000,
+            model: "gpt-4.1".to_owned(),
+            response_object: completed,
+            input: json!([]),
+            messages: json!([{"role": "user", "content": "hello"}]),
+        })
+        .await
+        .expect("worker completion should succeed");
+
+    let rejection = run_cancel(&registry, "resp_race").await;
+    assert_eq!(rejection.status, 400, "a completed response can no longer be cancelled");
+
+    let body: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().expect("body should be present"))
+        .expect("body should be valid JSON");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("'completed'")),
+        "error message should report the terminal status"
+    );
+}
+
+/// Build a registry backed by a `RecordingResponseStore` with the given CAS
+/// behavior, seeded with one cancellable in-progress background record.
+fn init_cas_racing_registry(id: &str, cas_behavior: RecordingCasBehavior) -> ResponseStoreRegistry {
+    let owner = crate::test_utils::test_owner("default");
+    let store = Arc::new(RecordingResponseStore::with_cas_behavior(cas_behavior));
+    store
+        .records
+        .lock()
+        .expect("records mutex should not be poisoned")
+        .insert(
+            id.to_owned(),
+            ResponseRecord {
+                id: id.to_owned(),
+                owner,
+                created_at: 1000,
+                model: "gpt-4.1".to_owned(),
+                response_object: json!({"id": id, "object": "response", "background": true, "status": "in_progress", "_praxis_provenance": "gateway_managed"}),
+                input: json!([]),
+                messages: json!([{"role": "user", "content": "hello"}]),
+            },
+        );
+    let store_dyn: Arc<dyn PersistedStateBackend> = store;
+    let registry = ResponseStoreRegistry::new();
+    registry
+        .register(&Arc::from(DEFAULT_STORE_NAME), store_dyn)
+        .expect("recording store should register");
+    registry
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_cas_mismatch_then_completion_reports_terminal_status() {
+    let registry = init_cas_racing_registry("resp_cas_race", RecordingCasBehavior::MismatchThenComplete);
+
+    let rejection = run_cancel(&registry, "resp_cas_race").await;
+    assert_eq!(
+        rejection.status, 400,
+        "a completion that won the CAS race should produce 400 after re-read"
+    );
+
+    let body: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().expect("body should be present"))
+        .expect("body should be valid JSON");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("'completed'")),
+        "error message should report the terminal status that won the race"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_exhausted_cas_attempts_returns_500() {
+    let registry = init_cas_racing_registry("resp_cas_exhaust", RecordingCasBehavior::AlwaysMismatch);
+
+    let rejection = run_cancel(&registry, "resp_cas_exhaust").await;
+    assert_eq!(rejection.status, 500, "exhausting all CAS attempts should return 500");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_cas_not_found_returns_404() {
+    let registry = init_cas_racing_registry("resp_cas_vanish", RecordingCasBehavior::AlwaysNotFound);
+
+    let rejection = run_cancel(&registry, "resp_cas_vanish").await;
+    assert_eq!(
+        rejection.status, 404,
+        "a record deleted between read and CAS claim should return 404"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_cas_error_returns_500() {
+    let registry = init_cas_racing_registry("resp_cas_err", RecordingCasBehavior::Error);
+
+    let rejection = run_cancel(&registry, "resp_cas_err").await;
+    assert_eq!(rejection.status, 500, "a CAS store error should return 500");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_strips_citation_files_from_success_response() {
+    use crate::openai::responses::file_search_dispatch::citations::STORED_CITATION_FILES_KEY;
+
+    let owner = crate::test_utils::test_owner("default");
+    let store = Arc::new(RecordingResponseStore::new(false));
+    store
+        .records
+        .lock()
+        .expect("records mutex should not be poisoned")
+        .insert(
+            "resp_cit".to_owned(),
+            ResponseRecord {
+                id: "resp_cit".to_owned(),
+                owner,
+                created_at: 1000,
+                model: "gpt-4.1".to_owned(),
+                response_object: json!({
+                    "id": "resp_cit",
+                    "object": "response",
+                    "background": true,
+                    "status": "in_progress",
+                    "_praxis_provenance": "gateway_managed",
+                    STORED_CITATION_FILES_KEY: {"file-abc": "content.txt"}
+                }),
+                input: json!([]),
+                messages: json!([{"role": "user", "content": "hello"}]),
+            },
+        );
+    let store_dyn: Arc<dyn PersistedStateBackend> = store;
+    let registry = ResponseStoreRegistry::new();
+    registry
+        .register(&Arc::from(DEFAULT_STORE_NAME), store_dyn)
+        .expect("recording store should register");
+
+    let rejection = run_cancel(&registry, "resp_cit").await;
+    assert_eq!(rejection.status, 200, "cancel should succeed");
+
+    let body: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().expect("body should be present"))
+        .expect("body should be valid JSON");
+    assert!(
+        body.get(STORED_CITATION_FILES_KEY).is_none(),
+        "the gateway-private citation map must be stripped from the client response"
+    );
+    assert!(
+        body.get("_praxis_provenance").is_none(),
+        "the gateway-private provenance key must be stripped from the client response"
+    );
+    assert_eq!(body["status"], "cancelled", "status should be cancelled");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn delete_rejects_when_store_unavailable() {
     let filter = make_filter();
@@ -5133,32 +5666,6 @@ async fn delete_store_failure_returns_server_error_envelope() {
     let body: serde_json::Value = serde_json::from_slice(rejection.body.as_deref().unwrap()).unwrap();
     assert_eq!(body["error"]["type"], "server_error");
     assert_eq!(body["error"]["message"], "Internal server error.");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cancel_continues_when_store_unavailable() {
-    let filter = make_filter();
-
-    let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses/resp_abc/cancel");
-    let mut ctx = crate::test_utils::make_owned_filter_context(&req);
-    ctx.record_ai_metadata("openai_responses_request.format", "openai_responses");
-
-    let action = filter.on_request(&mut ctx).await.unwrap();
-    assert!(
-        matches!(action, FilterAction::Continue),
-        "POST /cancel should continue on_request when store is unavailable"
-    );
-
-    let mut resp = crate::test_utils::make_response();
-    resp.headers
-        .insert(http::header::CONTENT_TYPE, "application/json".parse().unwrap());
-    ctx.response_header = Some(&mut resp);
-
-    let action = filter.on_response(&mut ctx).await.unwrap();
-    assert!(
-        matches!(action, FilterAction::Continue),
-        "POST /cancel should continue on_response when store is unavailable"
-    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6110,7 +6617,7 @@ async fn on_response_body_persists_response_with_null_output() {
         "output": null
     });
     let mut body = Some(Bytes::from(serde_json::to_vec(&body_json).unwrap()));
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
 
     let record = store
@@ -6142,7 +6649,7 @@ async fn on_response_body_persists_response_with_no_output_field() {
         "input": [{"role": "user", "content": "Hello"}]
     });
     let mut body = Some(Bytes::from(serde_json::to_vec(&body_json).unwrap()));
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
 
     let record = store
@@ -6175,7 +6682,7 @@ async fn on_response_body_persists_response_with_non_array_output() {
         "output": {"type": "message", "content": "Hi"}
     });
     let mut body = Some(Bytes::from(serde_json::to_vec(&body_json).unwrap()));
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
 
     let record = store
@@ -6211,7 +6718,7 @@ async fn on_response_body_persists_response_with_object_input() {
         "output": [{"type": "message", "content": "Result"}]
     });
     let mut body = Some(Bytes::from(serde_json::to_vec(&body_json).unwrap()));
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
 
     let record = store
@@ -6247,7 +6754,7 @@ async fn on_response_body_persists_response_with_null_input() {
         "output": [{"type": "message", "content": "Result"}]
     });
     let mut body = Some(Bytes::from(serde_json::to_vec(&body_json).unwrap()));
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
 
     let record = store
@@ -6279,7 +6786,7 @@ async fn on_response_body_persists_response_with_no_input_field() {
         "output": [{"type": "message", "content": "Result"}]
     });
     let mut body = Some(Bytes::from(serde_json::to_vec(&body_json).unwrap()));
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
 
     let record = store
@@ -6317,7 +6824,7 @@ async fn on_response_body_persists_uses_trusted_owner_context() {
         "output": []
     });
     let mut body = Some(Bytes::from(serde_json::to_vec(&body_json).unwrap()));
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, FilterAction::Continue));
 
     let record = store
@@ -7003,7 +7510,7 @@ async fn seed_response_with_events(
     registry
 }
 
-fn expect_reject(action: FilterAction) -> praxis_filter::Rejection {
+fn expect_reject(action: FilterAction) -> Rejection {
     match action {
         FilterAction::Reject(r) => r,
         other => panic!("expected Reject, got {other:?}"),
@@ -7032,7 +7539,7 @@ async fn drain_replay_body(mut streaming: Box<StreamingTerminalResponse>) -> Vec
     out
 }
 
-fn assert_has_json_content_type(rejection: &praxis_filter::Rejection) {
+fn assert_has_json_content_type(rejection: &Rejection) {
     let has_ct = rejection
         .headers
         .iter()
@@ -7556,7 +8063,7 @@ async fn persist_buffered_body_with_forged_citations(state: Option<ResponsesStat
         STORED_CITATION_FILES_KEY: {"file-forged": "forged.txt"}
     });
     let mut body = Some(Bytes::from(serde_json::to_vec(&upstream).unwrap()));
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "buffered persist should continue"

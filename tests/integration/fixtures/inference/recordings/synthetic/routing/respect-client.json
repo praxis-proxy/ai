@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "scenario_id": "routing/respect-client",
+  "protocol": "openai_chat_completions",
+  "provenance": {
+    "kind": "synthetic",
+    "provider": "synthetic",
+    "model": "small",
+    "source_id": "controlled-respect-client-policy"
+  },
+  "normalization": {"version": 1, "linked_ids": {}},
+  "turns": [{
+    "name": "reasoning",
+    "client": {
+      "request": {
+        "method": "POST", "path": "/v1/chat/completions",
+        "headers": {"content-type": ["application/json"]},
+        "body": {"kind": "json", "value": {
+          "model": "small", "messages": [{"role": "user", "content": "Prove a difficult theorem."}], "stream": false
+        }}
+      },
+      "response": {
+        "status": 200, "headers": {"content-type": ["application/json"]},
+        "body": {"kind": "json", "value": {"model": "small", "choices": []}}
+      }
+    },
+    "upstream": {
+      "request": {
+        "method": "POST", "path": "/v1/chat/completions",
+        "headers": {"content-type": ["application/json"]},
+        "body": {"kind": "json", "value": {
+          "model": "small", "messages": [{"role": "user", "content": "Prove a difficult theorem."}], "stream": false
+        }}
+      },
+      "response": {
+        "status": 200, "headers": {"content-type": ["application/json"]},
+        "body": {"kind": "json", "value": {"model": "small", "choices": []}}
+      }
+    }
+  }]
+}

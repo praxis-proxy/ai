@@ -8,6 +8,7 @@ readme = "../../README.md"
 publish = false
 
 [features]
+complexity-policy = ["praxis-ai-proxy/complexity-policy", "praxis-test-utils/complexity-policy"]
 # Feature passthroughs mirroring praxis-ai-proxy (see its Cargo.toml). The
 # default is `full`; experimental filter suites require explicit opt-in.
 default = ["full"]
@@ -61,6 +62,9 @@ token-ceiling-filter = ["praxis-ai-proxy/token-ceiling-filter"]
 # Experimental: gates the inflight_tracker example test, which needs the
 # inflight_tracker filter registered in the in-process proxy registry.
 inflight-tracker-filter = ["praxis-ai-proxy/inflight-tracker-filter"]
+# Experimental: gates the model_catalog example test, which needs the
+# model_catalog filter registered in the in-process proxy registry.
+model-catalog-filter = ["praxis-ai-proxy/model-catalog-filter"]
 llmd-ext-proc = ["praxis-test-utils/llmd-ext-proc"]
 no-mac-cert-rotation-tests = [] # We use this to disable testing cert rotation on macOS
 praxis-main = ["praxis-test-utils/praxis-main"]
@@ -81,6 +85,7 @@ nix = { workspace = true }
 openssl = { workspace = true }
 praxis-core = { workspace = true }
 praxis-ai-proxy = { workspace = true }
+praxis-ai-filters = { workspace = true }
 praxis-filter = { workspace = true }
 praxis-test-utils = { workspace = true }
 # The FIPS behavior tests build listener configs directly to observe what the

@@ -24,7 +24,7 @@ pub(crate) use response::{map_stop_reason, total_input_tokens};
 use tracing::warn;
 
 use self::config::OpenaiChatCompletionsToAnthropicConfig;
-use crate::RecordAiMetadata as _;
+use crate::{RecordAiMetadata as _, openai::error_envelope::build_error_body};
 
 /// Client guidance for an unavailable or inconsistent selected provider profile.
 const PROVIDER_PROFILE_GUIDANCE: &str = "The selected provider is unavailable for translation. Ask your platform administrator to check the model route and its provider settings.";
@@ -133,11 +133,11 @@ struct BufferedJsonResponse {
 /// removed; `credential_inject` installs the selected provider credential.
 ///
 /// The compatibility contract defaults an omitted token limit to 4096 and
-/// ignores `user`, `n`, `seed`,
-/// and `parallel_tool_calls` after validating their types. Ignoring `n` does
-/// not produce multiple completions; ignoring `seed` does not make generation
-/// deterministic; and ignoring `parallel_tool_calls` does not constrain the
-/// provider's tool scheduling. Other unsupported fields fail with HTTP 400.
+/// ignores `user` and `seed` after validating their types. An omitted or `null`
+/// `stop` sets no `stop_sequences`. Anthropic Messages returns a single choice.
+/// Requests for `n > 1` receive HTTP 400 unless `allow_lossy_features` includes
+/// `multiple_choices`. With tools, `parallel_tool_calls: false` limits the
+/// provider to one tool call per turn.
 pub struct OpenaiChatCompletionsToAnthropicFilter {
     /// Filter body-processing limits.
     config: OpenaiChatCompletionsToAnthropicConfig,
@@ -180,9 +180,7 @@ impl OpenaiChatCompletionsToAnthropicFilter {
 
     /// Build an OpenAI-compatible error response for a failed translation.
     fn openai_error_rejection(status: u16, code: &str, message: &str) -> Rejection {
-        let body = serde_json::json!({"error":{"message":message,"type":code,"code":code}});
-        let bytes = serde_json::to_vec(&body)
-            .unwrap_or_else(|_| b"{\"error\":{\"message\":\"translation failed\",\"type\":\"server_error\"}}".to_vec());
+        let bytes = build_error_body(message, code, code);
         Rejection::status(status)
             .with_header("content-type", "application/json")
             .with_body(bytes)
@@ -343,16 +341,17 @@ impl HttpFilter for OpenaiChatCompletionsToAnthropicFilter {
             }
             return Ok(SelectedUpstreamBodyOutcome::Continue);
         }
-        let (translated, request) = match request::translate_request(bytes, &profile.target_model) {
-            Ok(result) => result,
-            Err(error) => {
-                return Ok(SelectedUpstreamBodyOutcome::Reject(Self::openai_error_rejection(
-                    400,
-                    "invalid_request_error",
-                    &error,
-                )));
-            },
-        };
+        let (translated, request) =
+            match request::translate_request(bytes, &profile.target_model, &self.config.allow_lossy_features) {
+                Ok(result) => result,
+                Err(error) => {
+                    return Ok(SelectedUpstreamBodyOutcome::Reject(Self::openai_error_rejection(
+                        400,
+                        "invalid_request_error",
+                        &error,
+                    )));
+                },
+            };
         ctx.record_ai_metadata(REQUEST_STREAM, request.stream.to_string());
         ctx.record_ai_metadata(CLIENT_MODEL, request.client_model);
         ctx.record_ai_metadata(INCLUDE_USAGE, request.include_usage.to_string());
@@ -414,7 +413,7 @@ impl HttpFilter for OpenaiChatCompletionsToAnthropicFilter {
     }
 
     /// Bound and collect response chunks, then convert the complete JSON document at end of stream.
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,

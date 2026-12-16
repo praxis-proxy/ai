@@ -24,19 +24,25 @@ on:
       - "apis/src/mcp_client/**"
       - "apis/src/openai/translation/**"
       - "apis/src/openai/conversations/**"
+      - "apis/src/openai/files/**"
       - "apis/src/openai/sse/**"
       - "apis/src/store/**"
       - "apis/src/service/**"
       - "server/**"
       - "tests/integration/sdk/openai/**"
+      - "tests/utils/Cargo.toml"
       - "tests/utils/examples/conversations_tenant_proxy.rs"
+      - "tests/utils/examples/files_download_proxy.rs"
       - "tests/integration/ogx-constraints.txt"
       - "examples/configs/openai/responses/**"
+      - "examples/configs/openai/files/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - "Makefile"
       - "vllm/Containerfile"
       - "vllm/images.json"
+      - "vllm/Containerfile.cpu"
+      - "vllm/images-cpu.json"
       - ".github/scripts/vllm_qualification.py"
       - "tests/integration/sdk/openai/qualification_plugin.py"
       - ".github/actions/build-vllm-gpu/**"
@@ -205,17 +211,17 @@ env:
   # (debuginfo dominates artifact size), which also eases the hard 10 GB cache
   # cap so caches survive longer. Backtraces still resolve.
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
-  VLLM_IMAGE: "quay.io/opendatahub/vllm-cpu:Qwen3-0.6B-granite-embedding-125m-english@sha256:0212dc82981178033cb71c7477ba8ad1998fb6c0b1ee40646119fb9724ac951b"
-  VLLM_MODEL: "Qwen/Qwen3-0.6B"
-  # Every GPU job serves a model-baked image described by vllm/images.json and
-  # published by vllm-gpu-container.yaml; none is pinned here. Each job prepares
-  # it through the prepare-vllm-gpu-image action, which reuses an image an
+  # Every vLLM job serves a model-baked image described by vllm/images.json
+  # (GPU) or vllm/images-cpu.json (CPU), published by vllm-gpu-container.yaml and
+  # vllm-cpu-container.yaml respectively; none is pinned here. Each job prepares
+  # its image through the prepare-vllm-gpu-image action, which reuses an image an
   # earlier job on the runner prepared, else the published build when it matches
-  # this checkout, else builds it. The upstream vLLM image it builds FROM is
-  # pinned in vllm/Containerfile and in each client manifest's `base_image`.
+  # this checkout, else builds it. The upstream vLLM images it builds FROM are
+  # pinned in vllm/Containerfile and vllm/Containerfile.cpu (and in each client
+  # manifest's `base_image` for the GPU one).
   #
   # Model served on the GPU runner. A capable model is required for reliable
-  # tool-calling (file_search, MCP) — the 0.6B CPU model above is not. Qwen3-8B
+  # tool-calling (file_search, MCP) — the 0.6B CPU model is not. Qwen3-8B
   # fits the A10G (24GB) used by the g5.xlarge GPU runner with FlashAttention-2.
   VLLM_GPU_MODEL: "Qwen/Qwen3-8B"
   # Instance type for the ephemeral GPU runner. g5.xlarge = A10G (24GB, compute
@@ -269,19 +275,26 @@ jobs:
             'apis/src/mcp_client/' \
             'apis/src/openai/translation/' \
             'apis/src/openai/conversations/' \
+            'apis/src/openai/files/' \
             'apis/src/openai/sse/' \
             'apis/src/store/' \
             'apis/src/service/' \
             'server/' \
             'tests/integration/sdk/openai/' \
+            'tests/integration/sdk/mcp_sdk_*.py' \
+            'tests/utils/Cargo.toml' \
             'tests/utils/examples/conversations_tenant_proxy.rs' \
+            'tests/utils/examples/files_download_proxy.rs' \
             'tests/integration/ogx-constraints.txt' \
             'examples/configs/openai/responses/' \
+            'examples/configs/openai/files/' \
             'Cargo.toml' \
             'Cargo.lock' \
             'Makefile' \
             'vllm/Containerfile' \
             'vllm/images.json' \
+            'vllm/Containerfile.cpu' \
+            'vllm/images-cpu.json' \
             '.github/scripts/vllm_qualification.py' \
             'tests/integration/sdk/openai/qualification_plugin.py' \
             '.github/actions/build-vllm-gpu/' \
@@ -322,7 +335,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Rust
-        uses: praxis-proxy/conventions/.github/actions/setup-rust@4c5423e4197eadfe606d0397bed190e65ad86cf2 # v0.7.0
+        uses: praxis-proxy/conventions/.github/actions/setup-rust@bfc40bbccc0effc2ea53be93d0d415dbed50a90c # v0.8.0
         with:
           # vllm-responses and vllm-live-cpu build the identical
           # standard,openai-all,store-sqlite proxy, but had no cache-suffix, so
@@ -334,7 +347,7 @@ jobs:
           cache-suffix: vllm-cpu-cargo
 
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           # Persist uv's wheel/download cache across runs so the multi-GB OGX
           # closure (torch, CUDA, faiss, transformers) is not re-downloaded every
@@ -380,7 +393,7 @@ jobs:
       - name: Build Praxis
         run: |
           cargo build -p praxis-ai-proxy --no-default-features --features standard,openai-all,store-sqlite
-          cargo build -p praxis-test-utils --example conversations_tenant_proxy --no-default-features --features standard,openai-all,store-sqlite
+          cargo build -p praxis-test-utils --example conversations_tenant_proxy --example files_download_proxy --no-default-features --features standard,openai-all,store-sqlite
 
       - name: Wait for inference simulator readiness
         run: |
@@ -519,9 +532,8 @@ jobs:
     timeout-minutes: 45
     permissions:
       contents: read
+      packages: read
     env:
-      VLLM_DECISIONS_MODEL: Qwen/Qwen3-0.6B
-      VLLM_DECISIONS_IMAGE: docker.io/vllm/vllm-openai-cpu:v0.34.0@sha256:1640fdc27ae499572f611ffd4dc55e0b07ce97608f33566d5834c98671b115d4
       PRAXIS_DECISIONS_URL: http://127.0.0.1:8080
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -529,43 +541,54 @@ jobs:
           persist-credentials: false
 
       - name: Setup Rust
-        uses: praxis-proxy/conventions/.github/actions/setup-rust@4c5423e4197eadfe606d0397bed190e65ad86cf2 # v0.7.0
+        uses: praxis-proxy/conventions/.github/actions/setup-rust@bfc40bbccc0effc2ea53be93d0d415dbed50a90c # v0.8.0
         with:
           cache-suffix: vllm-decisions-cargo
 
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
       - name: Build Praxis
         run: cargo build --locked -p praxis-ai-proxy
 
-      # Keep model warmup from competing with Cargo on the hosted CPU runner.
+      - name: Prepare model-baked vLLM CPU image
+        id: vllm_image
+        uses: ./.github/actions/prepare-vllm-gpu-image
+        with:
+          key: chat
+          manifest: vllm/images-cpu.json
+          containerfile: vllm/Containerfile.cpu
+          runtime: docker
+          registry-username: ${{ github.actor }}
+          registry-token: ${{ secrets.GITHUB_TOKEN }}
+          hugging-face-token: ${{ secrets.HUGGING_FACE_HUB_TOKEN }}
+
+      # Prepared after the build so model warmup does not compete with Cargo.
       - name: Start vLLM CPU with Qwen3-0.6B
         uses: ./.github/actions/start-vllm
         with:
-          image: ${{ env.VLLM_DECISIONS_IMAGE }}
-          model: ${{ env.VLLM_DECISIONS_MODEL }}
-          model-path: ${{ env.VLLM_DECISIONS_MODEL }}
+          image: ${{ steps.vllm_image.outputs.image }}
+          model: ${{ steps.vllm_image.outputs.served-model-name }}
+          model-path: ${{ steps.vllm_image.outputs.model-path }}
+          pull: "false"
           device-args: --shm-size=4g --cap-add=SYS_NICE
           tool-call-parser: ""
           reasoning-parser: ""
           max-model-len: "2048"
-          # vLLM on CPU reserves --gpu-memory-utilization of the host RAM for
-          # the worker: 0.5 of the runner's 15.61 GiB left 2.9 GiB of KV cache
-          # after the worker's 4.88 GiB of weights and compiled graph. 0.4
-          # reserves 6.2 GiB, so KV falls to ~1.4 GiB (still far more than two
-          # 2048-token requests need) and 1.6 GiB stays unreserved while the
-          # worker compiles. Below ~0.32 the reservation no longer covers the
-          # worker's own footprint and vLLM refuses to start.
+          # Retain the bounded CPU worker reservation; size KV explicitly below.
           gpu-memory-utilization: "0.4"
-          # The failing boot shows no Python traceback, so the worker either
-          # faulted or was killed. Faulthandler prints a traceback for the
-          # first case and keeps the second distinguishable from it.
-          env-args: -e PYTHONFAULTHANDLER=1
-          # No --enforce-eager here: the compiled kernels are what keep the
-          # Decisions test inside its 60s client timeout, and eager mode moved
-          # that cost into the first request.
-          extra-args: --revision c1899de289a04d12100db370d81485cdf75e47ca --dtype float32
+          # Faulthandler keeps a worker fault distinguishable from a kill.
+          # Triton 3.8.0 can emit AVX-512 on VMs that hide that CPU feature;
+          # use its interpreter until
+          # https://github.com/triton-lang/triton-cpu/pull/350 ships in this
+          # image.
+          env-args: -e PYTHONFAULTHANDLER=1 -e TRITON_INTERPRET=1
+          # Eager boot and the bounded KV cache come from the manifest's
+          # extra_serve_args (see images-cpu.json) so the lane cannot drift
+          # from what the publisher serves; --dtype float32 stays
+          # Decisions-only. No --revision: the baked image already serves
+          # c1899de289a04d12100db370d81485cdf75e47ca from a local path.
+          extra-args: ${{ steps.vllm_image.outputs.extra-serve-args }} --dtype float32
 
       - name: Wait for vLLM
         id: wait-vllm
@@ -582,16 +605,20 @@ jobs:
         if: ${{ !cancelled() && github.event_name == 'merge_group' && steps.wait-vllm.outcome == 'failure' }}
         uses: ./.github/actions/start-vllm
         with:
-          image: ${{ env.VLLM_DECISIONS_IMAGE }}
-          model: ${{ env.VLLM_DECISIONS_MODEL }}
-          model-path: ${{ env.VLLM_DECISIONS_MODEL }}
+          image: ${{ steps.vllm_image.outputs.image }}
+          model: ${{ steps.vllm_image.outputs.served-model-name }}
+          model-path: ${{ steps.vllm_image.outputs.model-path }}
+          pull: "false"
           device-args: --shm-size=4g --cap-add=SYS_NICE
           tool-call-parser: ""
           reasoning-parser: ""
           max-model-len: "2048"
           gpu-memory-utilization: "0.4"
-          env-args: -e PYTHONFAULTHANDLER=1
-          extra-args: --revision c1899de289a04d12100db370d81485cdf75e47ca --dtype float32
+          env-args: -e PYTHONFAULTHANDLER=1 -e TRITON_INTERPRET=1
+          # Same hardening as the first start above, read from the manifest
+          # the same way. The baked image already carries
+          # c1899de289a04d12100db370d81485cdf75e47ca, so no --revision.
+          extra-args: ${{ steps.vllm_image.outputs.extra-serve-args }} --dtype float32
 
       - name: Wait for vLLM after the merge queue retry
         id: wait-vllm-retry
@@ -603,6 +630,15 @@ jobs:
         run: |
           echo "::error::vLLM never became ready; see the container logs above"
           exit 1
+
+      # Health/model discovery do not execute inference. Give the first real
+      # native inference its own startup budget, retaining 60s proxy deadlines.
+      - name: Warm up native Decisions inference
+        id: warmup-decisions
+        env:
+          PRAXIS_DECISIONS_URL: http://127.0.0.1:8000
+          VLLM_DECISIONS_MODEL: ${{ steps.vllm_image.outputs.served-model-name }}
+        run: uv run tests/integration/sdk/openai/test_openai_decisions_vllm.py --warmup
 
       - name: Start Praxis with the Decisions example
         run: |
@@ -621,14 +657,18 @@ jobs:
 
       - name: Test OpenAI Decisions through Praxis
         id: decisions
+        env:
+          VLLM_DECISIONS_MODEL: ${{ steps.vllm_image.outputs.served-model-name }}
         run: uv run tests/integration/sdk/openai/test_openai_decisions_vllm.py -k test_decisions_api
 
       - name: Test TypeSafe System One through Praxis
         if: ${{ !cancelled() && (steps.decisions.outcome == 'success' || steps.decisions.outcome == 'failure') }}
+        env:
+          VLLM_DECISIONS_MODEL: ${{ steps.vllm_image.outputs.served-model-name }}
         run: uv run tests/integration/sdk/openai/test_openai_decisions_vllm.py -k test_system_one
 
       - name: Collect vLLM startup diagnostics
-        if: failure() && (steps.wait-vllm.outcome == 'failure' || steps.wait-vllm-retry.outcome == 'failure')
+        if: failure() && (steps.wait-vllm.outcome == 'failure' || steps.wait-vllm-retry.outcome == 'failure' || steps.warmup-decisions.outcome == 'failure')
         run: |
           docker inspect --format '{{json .State}}' vllm || true
           # The container exited with OOMKilled:false after its worker vanished,
@@ -677,6 +717,7 @@ jobs:
     timeout-minutes: 45
     permissions:
       contents: read
+      packages: read
     steps:
       - name: Free up disk space
         run: |
@@ -686,24 +727,55 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Rust
-        uses: praxis-proxy/conventions/.github/actions/setup-rust@4c5423e4197eadfe606d0397bed190e65ad86cf2 # v0.7.0
+        uses: praxis-proxy/conventions/.github/actions/setup-rust@bfc40bbccc0effc2ea53be93d0d415dbed50a90c # v0.8.0
         with:
           # Shares the store-sqlite rust-cache with vllm-responses (identical
           # standard,openai-all,store-sqlite proxy). See that job for rationale.
           cache-suffix: vllm-cpu-cargo
 
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: |
             tests/integration/ogx-constraints.txt
 
+      - name: Prepare model-baked vLLM CPU image
+        id: vllm_image
+        uses: ./.github/actions/prepare-vllm-gpu-image
+        with:
+          key: chat
+          manifest: vllm/images-cpu.json
+          containerfile: vllm/Containerfile.cpu
+          runtime: docker
+          registry-username: ${{ github.actor }}
+          registry-token: ${{ secrets.GITHUB_TOKEN }}
+          hugging-face-token: ${{ secrets.HUGGING_FACE_HUB_TOKEN }}
+
       - name: Start vLLM
         uses: ./.github/actions/start-vllm
         with:
-          image: ${{ env.VLLM_IMAGE }}
-          model: ${{ env.VLLM_MODEL }}
+          image: ${{ steps.vllm_image.outputs.image }}
+          model: ${{ steps.vllm_image.outputs.served-model-name }}
+          model-path: ${{ steps.vllm_image.outputs.model-path }}
+          # The image is local after the step above; there is nothing to pull.
+          pull: "false"
+          # The official CPU image's worker needs the shm headroom to survive.
+          device-args: --shm-size=4g --cap-add=SYS_NICE
+          # Faulthandler keeps a worker fault distinguishable from a kill. No
+          # TRITON_INTERPRET here: the interpreter crashes in vLLM 0.34's
+          # sampling kernels ('int' object has no attribute 'to'), which this
+          # suite's top-k/top-p requests hit; the Decisions lane can keep it
+          # because its workload never reaches those kernels.
+          env-args: -e PYTHONFAULTHANDLER=1
+          gpu-memory-utilization: ${{ steps.vllm_image.outputs.gpu-memory-utilization }}
+          max-model-len: ${{ steps.vllm_image.outputs.max-model-len }}
+          # Eager boot flags (bounded KV cache, see images-cpu.json): the
+          # inductor compile can outlast any readiness window on a contended
+          # hosted runner.
+          extra-args: ${{ steps.vllm_image.outputs.extra-serve-args }}
+          tool-call-parser: ${{ steps.vllm_image.outputs.tool-call-parser }}
+          reasoning-parser: ${{ steps.vllm_image.outputs.reasoning-parser }}
 
       - name: Pre-install OGX dependencies
         run: |
@@ -745,6 +817,7 @@ jobs:
       - name: Run critical live vLLM smoke tests
         env:
           VLLM_TEST_BACKEND: live
+          VLLM_MODEL: ${{ steps.vllm_image.outputs.served-model-name }}
         run: |
           uv run tests/integration/sdk/openai/test_openai_responses_vllm.py \
             -s -m "critical_vllm"
@@ -779,7 +852,7 @@ jobs:
   pins:
     name: Load Claude Code + Codex + OpenCode + pi + vLLM acceptance pins
     if: >-
-      (github.event_name == 'schedule' && !inputs.scheduled_codex_candidate) ||
+      github.event_name == 'schedule' ||
       github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'pull_request' &&
        github.event.action == 'labeled' &&
@@ -817,7 +890,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Rust
-        uses: praxis-proxy/conventions/.github/actions/setup-rust@4c5423e4197eadfe606d0397bed190e65ad86cf2 # v0.7.0
+        uses: praxis-proxy/conventions/.github/actions/setup-rust@bfc40bbccc0effc2ea53be93d0d415dbed50a90c # v0.8.0
         with:
           cache-suffix: pins-cargo
 
@@ -851,17 +924,10 @@ jobs:
   # parallel) so they never contend for the runner's CPU while a model is
   # generating.
   #
-  # Runs on the SAME ephemeral EC2 GPU runner as the full suite (machulav
-  # v2.3.9 registers a non-ephemeral runner, so a second job runs on the same
-  # instance), sequentially AFTER it (`needs: vllm-gpu-full-suite`), serving the
-  # same model-baked image (the manifest's `baked_image`), so no weights are
-  # downloaded and no Hugging Face token reaches the container. This job starts
-  # its OWN vLLM container WITH --api-key (the full suite's is keyless and torn
-  # down first): the credential-isolation proof requires the backend to REJECT
-  # an un-injected bearer. Two Qwen3-8B containers cannot coexist on the 24GB
-  # A10G, so a separate sequential keyed container is mandatory. When the full
-  # suite did not run (an acceptance-only dispatch), the prepare step pulls the
-  # published image or, when none matches this checkout, builds it here.
+  # The client acceptance jobs share one GPU runner and reuse its baked images.
+  # Each job starts its own authenticated vLLM container and removes it before
+  # releasing the runner. The Responses suite has its own runner and can run
+  # concurrently with acceptance.
   #
   # Reproducibility-critical: depends on the pins recorded in
   # tests/integration/fixtures/claude-code-cli/pin.toml (consumed via the `pins`
@@ -877,12 +943,7 @@ jobs:
 
   vllm-gpu-claude-acceptance:
     name: Claude Code and Anthropic SDK acceptance on real vLLM (GPU)
-    needs: [gpu-start-runner, vllm-gpu-full-suite, pins]
-    # Reuse the GPU runner started for the full suite. `!cancelled()` lets this
-    # run even when the full suite was skipped (a run_claude_acceptance-only
-    # dispatch) or failed (salvage the warm instance), but never on cancellation.
-    # It only proceeds when the runner actually started, and only on a
-    # full-suite/acceptance dispatch, a labeled PR, or the nightly schedule.
+    needs: [gpu-start-runner, pins]
     if: |
       !cancelled() &&
       needs.gpu-start-runner.result == 'success' &&
@@ -906,6 +967,11 @@ jobs:
       contents: read
       packages: read
     env:
+      # Keep Cargo output across jobs while checkout still cleans the workspace.
+      CARGO_TARGET_DIR: >-
+        ${{ needs.gpu-start-runner.outputs.shared-builds == 'true' &&
+             format('{0}/../gpu-acceptance-target', github.workspace) ||
+             format('{0}/target', github.workspace) }}
       # True only for a dispatch that requests the focused degradation cases and
       # nothing broader. The two translated steps below always run on any
       # acceptance trigger; this flag skips the native, planning, and Anthropic
@@ -939,11 +1005,13 @@ jobs:
           fi
 
       - name: Setup Rust
-        uses: praxis-proxy/conventions/.github/actions/setup-rust@4c5423e4197eadfe606d0397bed190e65ad86cf2 # v0.7.0
+        uses: praxis-proxy/conventions/.github/actions/setup-rust@bfc40bbccc0effc2ea53be93d0d415dbed50a90c # v0.8.0
+        with:
+          cache-target: ${{ needs.gpu-start-runner.outputs.shared-builds != 'true' }}
 
       - name: Install uv for Anthropic SDK acceptance
         id: anthropic_sdk_uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: "3.12"
           enable-cache: true
@@ -951,6 +1019,7 @@ jobs:
             tests/integration/sdk/anthropic/test_anthropic_messages_vllm.py
             tests/integration/sdk/anthropic/test_anthropic_web_search_vllm.py
             tests/integration/sdk/anthropic/test_anthropic_mcp_connector_vllm.py
+            tests/integration/sdk/mcp_sdk_server.py
 
       - name: Verify pins are resolvable
         run: |
@@ -1074,6 +1143,9 @@ jobs:
         run: |
           cargo build -p praxis-ai-proxy --features full,openai-all,store-postgres,anthropic-mcp-connector-filter
           cargo test -p praxis-tests-integration --test suite --no-run
+          praxis_binary="$CARGO_TARGET_DIR/debug/praxis-ai"
+          test -x "$praxis_binary"
+          echo "PRAXIS_AI_BIN=$praxis_binary" >> "$GITHUB_ENV"
 
       - name: Create restricted network namespace
         id: claude_namespace
@@ -1184,7 +1256,10 @@ jobs:
           # The child enters the network namespace via `ip netns exec`, which
           # needs CAP_NET_ADMIN, so the test binary runs under sudo. Only the
           # native acceptance test runs, exactly once, with no retry.
-          sudo --preserve-env=PRAXIS_TEST_CLAUDE_CODE_BIN,PRAXIS_TEST_VLLM_BASE_URL,PRAXIS_TEST_VLLM_MODEL,VLLM_API_KEY,PRAXIS_TEST_CLAUDE_CODE_NETNS,PRAXIS_TEST_LISTEN_ADDRESS,PRAXIS_TEST_CLAUDE_CODE_REQUIRE_LIVE,PRAXIS_TEST_REQUIRE_EGRESS_ISOLATION \
+          PRAXIS_TEST_CLAUDE_CODE_EVIDENCE="$(mktemp -d "$RUNNER_TEMP/claude-native-edits-evidence.XXXXXX")/evidence.json"
+          export PRAXIS_TEST_CLAUDE_CODE_EVIDENCE
+          echo "CLAUDE_NATIVE_EDITS_EVIDENCE=$PRAXIS_TEST_CLAUDE_CODE_EVIDENCE" >> "$GITHUB_ENV"
+          sudo --preserve-env=PRAXIS_TEST_CLAUDE_CODE_EVIDENCE,PRAXIS_TEST_CLAUDE_CODE_BIN,PRAXIS_TEST_VLLM_BASE_URL,PRAXIS_TEST_VLLM_MODEL,VLLM_API_KEY,PRAXIS_TEST_CLAUDE_CODE_NETNS,PRAXIS_TEST_LISTEN_ADDRESS,PRAXIS_TEST_CLAUDE_CODE_REQUIRE_LIVE,PRAXIS_TEST_REQUIRE_EGRESS_ISOLATION \
             "$TEST_BIN" \
             claude_code_vllm::pinned_claude_code_drives_native_vllm_through_full_flow \
             --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/acceptance-native.log"
@@ -1206,7 +1281,10 @@ jobs:
           # after the native test so the two never contend for the runner. This
           # path routes through anthropic_messages_to_chat_completions to vLLM's
           # /v1/chat/completions surface. Runs once, no retry.
-          sudo --preserve-env=PRAXIS_TEST_CLAUDE_CODE_BIN,PRAXIS_TEST_VLLM_BASE_URL,PRAXIS_TEST_VLLM_MODEL,VLLM_API_KEY,PRAXIS_TEST_CLAUDE_CODE_NETNS,PRAXIS_TEST_LISTEN_ADDRESS,PRAXIS_TEST_CLAUDE_CODE_REQUIRE_LIVE,PRAXIS_TEST_REQUIRE_EGRESS_ISOLATION \
+          PRAXIS_TEST_CLAUDE_CODE_EVIDENCE="$(mktemp -d "$RUNNER_TEMP/claude-translated-edits-evidence.XXXXXX")/evidence.json"
+          export PRAXIS_TEST_CLAUDE_CODE_EVIDENCE
+          echo "CLAUDE_TRANSLATED_EDITS_EVIDENCE=$PRAXIS_TEST_CLAUDE_CODE_EVIDENCE" >> "$GITHUB_ENV"
+          sudo --preserve-env=PRAXIS_TEST_CLAUDE_CODE_EVIDENCE,PRAXIS_TEST_CLAUDE_CODE_BIN,PRAXIS_TEST_VLLM_BASE_URL,PRAXIS_TEST_VLLM_MODEL,VLLM_API_KEY,PRAXIS_TEST_CLAUDE_CODE_NETNS,PRAXIS_TEST_LISTEN_ADDRESS,PRAXIS_TEST_CLAUDE_CODE_REQUIRE_LIVE,PRAXIS_TEST_REQUIRE_EGRESS_ISOLATION \
             "$TEST_BIN" \
             claude_code_vllm::pinned_claude_code_drives_transformed_vllm_through_full_flow \
             --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/acceptance-transformed.log"
@@ -1227,7 +1305,10 @@ jobs:
           # No tools are preapproved in this scenario. Claude Code must issue
           # its client-side classifier requests through Praxis before Edit and
           # Bash can complete; the Rust harness pins AUTO_MODE_SERVER=0.
-          sudo --preserve-env=PRAXIS_TEST_CLAUDE_CODE_BIN,PRAXIS_TEST_VLLM_BASE_URL,PRAXIS_TEST_VLLM_MODEL,VLLM_API_KEY,PRAXIS_TEST_CLAUDE_CODE_NETNS,PRAXIS_TEST_LISTEN_ADDRESS,PRAXIS_TEST_CLAUDE_CODE_REQUIRE_LIVE,PRAXIS_TEST_REQUIRE_EGRESS_ISOLATION \
+          PRAXIS_TEST_CLAUDE_CODE_EVIDENCE="$(mktemp -d "$RUNNER_TEMP/claude-native-auto-evidence.XXXXXX")/evidence.json"
+          export PRAXIS_TEST_CLAUDE_CODE_EVIDENCE
+          echo "CLAUDE_NATIVE_AUTO_EVIDENCE=$PRAXIS_TEST_CLAUDE_CODE_EVIDENCE" >> "$GITHUB_ENV"
+          sudo --preserve-env=PRAXIS_TEST_CLAUDE_CODE_EVIDENCE,PRAXIS_TEST_CLAUDE_CODE_BIN,PRAXIS_TEST_VLLM_BASE_URL,PRAXIS_TEST_VLLM_MODEL,VLLM_API_KEY,PRAXIS_TEST_CLAUDE_CODE_NETNS,PRAXIS_TEST_LISTEN_ADDRESS,PRAXIS_TEST_CLAUDE_CODE_REQUIRE_LIVE,PRAXIS_TEST_REQUIRE_EGRESS_ISOLATION \
             "$TEST_BIN" \
             claude_code_vllm::pinned_claude_code_auto_mode_drives_native_vllm_through_full_flow \
             --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/acceptance-auto-native.log"
@@ -1247,7 +1328,10 @@ jobs:
           set -uo pipefail
           # The same client-classified auto-mode flow, with Praxis translating
           # every inference request to vLLM's Chat Completions surface.
-          sudo --preserve-env=PRAXIS_TEST_CLAUDE_CODE_BIN,PRAXIS_TEST_VLLM_BASE_URL,PRAXIS_TEST_VLLM_MODEL,VLLM_API_KEY,PRAXIS_TEST_CLAUDE_CODE_NETNS,PRAXIS_TEST_LISTEN_ADDRESS,PRAXIS_TEST_CLAUDE_CODE_REQUIRE_LIVE,PRAXIS_TEST_REQUIRE_EGRESS_ISOLATION \
+          PRAXIS_TEST_CLAUDE_CODE_EVIDENCE="$(mktemp -d "$RUNNER_TEMP/claude-translated-auto-evidence.XXXXXX")/evidence.json"
+          export PRAXIS_TEST_CLAUDE_CODE_EVIDENCE
+          echo "CLAUDE_TRANSLATED_AUTO_EVIDENCE=$PRAXIS_TEST_CLAUDE_CODE_EVIDENCE" >> "$GITHUB_ENV"
+          sudo --preserve-env=PRAXIS_TEST_CLAUDE_CODE_EVIDENCE,PRAXIS_TEST_CLAUDE_CODE_BIN,PRAXIS_TEST_VLLM_BASE_URL,PRAXIS_TEST_VLLM_MODEL,VLLM_API_KEY,PRAXIS_TEST_CLAUDE_CODE_NETNS,PRAXIS_TEST_LISTEN_ADDRESS,PRAXIS_TEST_CLAUDE_CODE_REQUIRE_LIVE,PRAXIS_TEST_REQUIRE_EGRESS_ISOLATION \
             "$TEST_BIN" \
             claude_code_vllm::pinned_claude_code_auto_mode_drives_transformed_vllm_through_full_flow \
             --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/acceptance-auto-transformed.log"
@@ -1273,7 +1357,10 @@ jobs:
           # model with a parser for another family, or with thinking on, turns
           # it red. Shares the same vLLM container and namespace, sequentially
           # after the four acceptance runs. Runs once, no retry.
-          sudo --preserve-env=PRAXIS_TEST_CLAUDE_CODE_BIN,PRAXIS_TEST_VLLM_BASE_URL,PRAXIS_TEST_VLLM_MODEL,VLLM_API_KEY,PRAXIS_TEST_CLAUDE_CODE_NETNS,PRAXIS_TEST_LISTEN_ADDRESS,PRAXIS_TEST_CLAUDE_CODE_REQUIRE_LIVE,PRAXIS_TEST_REQUIRE_EGRESS_ISOLATION \
+          PRAXIS_TEST_CLAUDE_CODE_EVIDENCE="$(mktemp -d "$RUNNER_TEMP/claude-planning-evidence.XXXXXX")/evidence.json"
+          export PRAXIS_TEST_CLAUDE_CODE_EVIDENCE
+          echo "CLAUDE_PLANNING_EVIDENCE=$PRAXIS_TEST_CLAUDE_CODE_EVIDENCE" >> "$GITHUB_ENV"
+          sudo --preserve-env=PRAXIS_TEST_CLAUDE_CODE_EVIDENCE,PRAXIS_TEST_CLAUDE_CODE_BIN,PRAXIS_TEST_VLLM_BASE_URL,PRAXIS_TEST_VLLM_MODEL,VLLM_API_KEY,PRAXIS_TEST_CLAUDE_CODE_NETNS,PRAXIS_TEST_LISTEN_ADDRESS,PRAXIS_TEST_CLAUDE_CODE_REQUIRE_LIVE,PRAXIS_TEST_REQUIRE_EGRESS_ISOLATION \
             "$TEST_BIN" \
             claude_code_vllm::pinned_claude_code_planning_turn_converges_without_reasoning_leakage_on_native_vllm \
             --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/acceptance-planning.log"
@@ -1307,7 +1394,10 @@ jobs:
           # egress isolation is unaffected. Shares the same vLLM container and
           # namespace, sequentially after the other acceptance runs. Runs once, no
           # retry.
-          sudo --preserve-env=PRAXIS_TEST_CLAUDE_CODE_BIN,PRAXIS_TEST_VLLM_BASE_URL,PRAXIS_TEST_VLLM_MODEL,VLLM_API_KEY,PRAXIS_TEST_CLAUDE_CODE_NETNS,PRAXIS_TEST_LISTEN_ADDRESS,PRAXIS_TEST_CLAUDE_CODE_REQUIRE_LIVE,PRAXIS_TEST_REQUIRE_EGRESS_ISOLATION,TAVILY_API_KEY,PRAXIS_TEST_REQUIRE_LIVE_WEB_SEARCH \
+          PRAXIS_TEST_CLAUDE_CODE_EVIDENCE="$(mktemp -d "$RUNNER_TEMP/claude-web-search-evidence.XXXXXX")/evidence.json"
+          export PRAXIS_TEST_CLAUDE_CODE_EVIDENCE
+          echo "CLAUDE_WEB_SEARCH_EVIDENCE=$PRAXIS_TEST_CLAUDE_CODE_EVIDENCE" >> "$GITHUB_ENV"
+          sudo --preserve-env=PRAXIS_TEST_CLAUDE_CODE_EVIDENCE,PRAXIS_TEST_CLAUDE_CODE_BIN,PRAXIS_TEST_VLLM_BASE_URL,PRAXIS_TEST_VLLM_MODEL,VLLM_API_KEY,PRAXIS_TEST_CLAUDE_CODE_NETNS,PRAXIS_TEST_LISTEN_ADDRESS,PRAXIS_TEST_CLAUDE_CODE_REQUIRE_LIVE,PRAXIS_TEST_REQUIRE_EGRESS_ISOLATION,TAVILY_API_KEY,PRAXIS_TEST_REQUIRE_LIVE_WEB_SEARCH \
             "$TEST_BIN" \
             claude_code_vllm::pinned_claude_code_resolves_server_side_web_search_through_tavily \
             --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/acceptance-web-search.log"
@@ -1333,7 +1423,10 @@ jobs:
           # every post-compaction request traverse ANTHROPIC_BASE_URL; the egress
           # namespace guarantees Praxis is the client's only route. Runs once, no
           # retry.
-          sudo --preserve-env=PRAXIS_TEST_CLAUDE_CODE_BIN,PRAXIS_TEST_VLLM_BASE_URL,PRAXIS_TEST_VLLM_MODEL,VLLM_API_KEY,PRAXIS_TEST_CLAUDE_CODE_NETNS,PRAXIS_TEST_LISTEN_ADDRESS,PRAXIS_TEST_CLAUDE_CODE_REQUIRE_LIVE,PRAXIS_TEST_REQUIRE_EGRESS_ISOLATION \
+          PRAXIS_TEST_CLAUDE_CODE_EVIDENCE="$(mktemp -d "$RUNNER_TEMP/claude-compaction-evidence.XXXXXX")/evidence.json"
+          export PRAXIS_TEST_CLAUDE_CODE_EVIDENCE
+          echo "CLAUDE_COMPACTION_EVIDENCE=$PRAXIS_TEST_CLAUDE_CODE_EVIDENCE" >> "$GITHUB_ENV"
+          sudo --preserve-env=PRAXIS_TEST_CLAUDE_CODE_EVIDENCE,PRAXIS_TEST_CLAUDE_CODE_BIN,PRAXIS_TEST_VLLM_BASE_URL,PRAXIS_TEST_VLLM_MODEL,VLLM_API_KEY,PRAXIS_TEST_CLAUDE_CODE_NETNS,PRAXIS_TEST_LISTEN_ADDRESS,PRAXIS_TEST_CLAUDE_CODE_REQUIRE_LIVE,PRAXIS_TEST_REQUIRE_EGRESS_ISOLATION \
             "$TEST_BIN" \
             claude_code_vllm::pinned_claude_code_compaction_crosses_context_window_on_native_vllm \
             --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/acceptance-compaction.log"
@@ -1380,8 +1473,8 @@ jobs:
           PYTHONPATH: tests/integration/sdk/openai
           PRAXIS_QUALIFICATION_RESULTS: ${{ runner.temp }}/anthropic-mcp-connector-cases.json
         run: |
-          # The live model is forced to call the one allowlisted tool on a local
-          # MCP stub, so this lane is deterministic and needs no external secret.
+          # Each test forces the live model to call the one allowlisted tool on a
+          # local MCP server, so this lane needs no external secret.
           uv run tests/integration/sdk/anthropic/test_anthropic_mcp_connector_vllm.py -s \
             -p qualification_plugin
 
@@ -1412,8 +1505,6 @@ jobs:
         if: ${{ always() && !cancelled() && !inputs.run_compaction_only && steps.claude_vllm_preflight.outcome == 'success' && steps.anthropic_sdk_uv.outcome == 'success' && steps.claude_test_binary.outcome == 'success' && env.DEGRADE_ONLY != 'true' }}
         timeout-minutes: 15
         env:
-          # Reuse the praxis-ai binary built by "Build Praxis and acceptance test".
-          PRAXIS_AI_BIN: ${{ github.workspace }}/target/debug/praxis-ai
           # Reuse the keyed vLLM container already serving native /v1/messages.
           PRAXIS_TEST_VLLM_BASE_URL: http://127.0.0.1:8000
           PRAXIS_TEST_VLLM_MODEL: ${{ env.VLLM_SERVED_MODEL }}
@@ -1487,40 +1578,10 @@ jobs:
           ANTHROPIC_MCP_CONNECTOR: ${{ steps.anthropic_mcp_connector.outcome }}
           ANTHROPIC_CREDENTIALED_WEB_SEARCH: ${{ steps.anthropic_credentialed_web_search.outcome }}
           SELECTED_ANTHROPIC_OPENAI_CHAT: ${{ steps.selected_anthropic_openai_chat.outcome }}
-        run: |
-          python3 - "$RUNNER_TEMP/claude-acceptance.json" <<'PY'
-          import json, os, pathlib, subprocess, sys
-          names = ("CLAUDE_NATIVE_EDITS", "CLAUDE_TRANSLATED_EDITS", "CLAUDE_NATIVE_AUTO",
-                   "CLAUDE_TRANSLATED_AUTO", "CLAUDE_PLANNING", "CLAUDE_WEB_SEARCH",
-                   "CLAUDE_COMPACTION",
-                   "ANTHROPIC_MESSAGES", "ANTHROPIC_STUBBED_WEB_SEARCH",
-                   "ANTHROPIC_MCP_CONNECTOR",
-                   "ANTHROPIC_CREDENTIALED_WEB_SEARCH",
-                   "SELECTED_ANTHROPIC_OPENAI_CHAT")
-          cases = [{"id": name.lower(), "status": os.environ[name] or "unexecuted"} for name in names]
-          for case, filename in (
-              ("anthropic_messages", "anthropic-messages-cases.json"),
-              ("anthropic_stubbed_web_search", "anthropic-stubbed-web-search-cases.json"),
-              ("anthropic_mcp_connector", "anthropic-mcp-connector-cases.json"),
-              ("anthropic_credentialed_web_search", "anthropic-credentialed-web-search-cases.json"),
-              ("selected_anthropic_openai_chat", "selected-anthropic-openai-chat-cases.json"),
-          ):
-              path = pathlib.Path(os.environ["RUNNER_TEMP"]) / filename
-              if path.exists():
-                  next(item for item in cases if item["id"] == case)["pytest"] = json.loads(path.read_text())
-          data = {
-              "run_id": int(os.environ["GITHUB_RUN_ID"]),
-              "attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]),
-              "checkout_sha": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
-              "cases": cases,
-          }
           # The baked vLLM image this lane served, as prepare-vllm-gpu-image
           # recorded it; absent when the job failed before preparing it.
-          image_record = pathlib.Path(os.environ["RUNNER_TEMP"]) / "claude-vllm-image.json"
-          if image_record.exists():
-              data["backend"] = json.loads(image_record.read_text())
-          pathlib.Path(sys.argv[1]).write_text(json.dumps(data, indent=2) + "\n")
-          PY
+          CLAUDE_IMAGE_RECORD: ${{ runner.temp }}/claude-vllm-image.json
+        run: python3 .github/scripts/vllm_qualification.py capture-claude --output "$RUNNER_TEMP/claude-acceptance.json"
 
       - name: Upload Claude and Anthropic acceptance results
         if: always()
@@ -1572,14 +1633,14 @@ jobs:
   # namespace whose only route reaches Praxis, and
   # vLLM requires a provider credential Codex never receives, proving Praxis
   # replaced the gateway credential. It serves the full suite's model-baked
-  # image from its own keyed container, started sequentially, with the launch
+  # image in its own keyed container on the acceptance runner, with the launch
   # flags pinned in the `[vllm]` block of
   # tests/integration/fixtures/codex-cli/pin.toml.
   # -----------------------------------------------------------------------------
 
   vllm-gpu-codex-acceptance:
     name: Codex acceptance on real vLLM (GPU)
-    needs: [pins, gpu-start-runner, vllm-gpu-full-suite]
+    needs: [pins, gpu-start-runner]
     if: |
       !cancelled() &&
       needs.gpu-start-runner.result == 'success' &&
@@ -1596,14 +1657,19 @@ jobs:
         )
       )
     runs-on: ${{ needs.gpu-start-runner.outputs.label }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     permissions:
       contents: read
       packages: read
     env:
+      # Keep Cargo output across jobs while checkout still cleans the workspace.
+      CARGO_TARGET_DIR: >-
+        ${{ needs.gpu-start-runner.outputs.shared-builds == 'true' &&
+             format('{0}/../gpu-acceptance-target', github.workspace) ||
+             format('{0}/target', github.workspace) }}
       CODEX_ARCHIVE: codex-x86_64-unknown-linux-musl.tar.gz
       CODEX_BIN: codex-x86_64-unknown-linux-musl
-      CODEX_VERSION: "0.172.0"
+      CODEX_VERSION: "0.174.0"
       CODEX_VLLM_BASE_IMAGE: ${{ needs.pins.outputs.codex_vllm_base_image }}
       CODEX_VLLM_BAKED_IMAGE: ${{ needs.pins.outputs.codex_vllm_baked_image }}
       CODEX_VLLM_FLAGS: ${{ needs.pins.outputs.codex_vllm_flags }}
@@ -1625,7 +1691,9 @@ jobs:
           || inputs.codex_reasoning_parser || 'deepseek_r1' }}
       CODEX_SKIP_TRANSLATED: >-
         ${{ inputs.scheduled_codex_candidate || inputs.codex_skip_translated }}
-      CODEX_TENSOR_PARALLEL_SIZE: ${{ inputs.codex_tensor_parallel_size || '1' }}
+      CODEX_TENSOR_PARALLEL_SIZE: >-
+        ${{ (inputs.scheduled_codex_candidate && '4')
+          || inputs.codex_tensor_parallel_size || '1' }}
       CODEX_MAX_MODEL_LEN: ${{ inputs.codex_max_model_len }}
       GPU_HF_CACHE_DIR: /tmp/praxis-huggingface
     steps:
@@ -1661,8 +1729,9 @@ jobs:
           done
 
       - name: Setup Rust
-        uses: praxis-proxy/conventions/.github/actions/setup-rust@4c5423e4197eadfe606d0397bed190e65ad86cf2 # v0.7.0
+        uses: praxis-proxy/conventions/.github/actions/setup-rust@bfc40bbccc0effc2ea53be93d0d415dbed50a90c # v0.8.0
         with:
+          cache-target: ${{ needs.gpu-start-runner.outputs.shared-builds != 'true' }}
           cache-suffix: codex-gpu-acceptance-cargo
 
       - name: Start PostgreSQL response store for native Codex
@@ -2005,7 +2074,7 @@ jobs:
 
       - name: Run Codex live web search (native)
         id: codex_native_search
-        if: ${{ always() && !cancelled() && !inputs.run_compaction_only && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && steps.codex_vllm_preflight.outcome == 'success' && steps.codex_namespace.outcome == 'success' && steps.codex_test_binary.outcome == 'success' }}
+        if: ${{ always() && !cancelled() && !inputs.run_compaction_only && (env.CODEX_CANDIDATE != 'true' || inputs.codex_search_only) && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && steps.codex_vllm_preflight.outcome == 'success' && steps.codex_namespace.outcome == 'success' && steps.codex_test_binary.outcome == 'success' }}
         env:
           TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
           PRAXIS_TEST_CODEX_VLLM_BASE_URL: http://127.0.0.1:8000
@@ -2015,11 +2084,12 @@ jobs:
           PRAXIS_TEST_CODEX_LISTEN_ADDRESS: 10.201.0.1
           PRAXIS_TEST_CODEX_REQUIRE_LIVE: "1"
           PRAXIS_TEST_REQUIRE_EGRESS_ISOLATION: "1"
+          PRAXIS_TEST_CODEX_CANDIDATE: ${{ env.CODEX_CANDIDATE }}
         run: bash .github/scripts/codex_web_search.sh native
 
       - name: Run Codex live web search (translated)
         id: codex_translated_search
-        if: ${{ always() && !cancelled() && !inputs.run_compaction_only && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && steps.codex_vllm_preflight.outcome == 'success' && steps.codex_namespace.outcome == 'success' && steps.codex_test_binary.outcome == 'success' && env.CODEX_SKIP_TRANSLATED != 'true' }}
+        if: ${{ always() && !cancelled() && !inputs.run_compaction_only && (env.CODEX_CANDIDATE != 'true' || inputs.codex_search_only) && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && steps.codex_vllm_preflight.outcome == 'success' && steps.codex_namespace.outcome == 'success' && steps.codex_test_binary.outcome == 'success' && env.CODEX_SKIP_TRANSLATED != 'true' }}
         env:
           TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
           PRAXIS_TEST_CODEX_VLLM_BASE_URL: http://127.0.0.1:8000
@@ -2029,6 +2099,7 @@ jobs:
           PRAXIS_TEST_CODEX_LISTEN_ADDRESS: 10.201.0.1
           PRAXIS_TEST_CODEX_REQUIRE_LIVE: "1"
           PRAXIS_TEST_REQUIRE_EGRESS_ISOLATION: "1"
+          PRAXIS_TEST_CODEX_CANDIDATE: ${{ env.CODEX_CANDIDATE }}
         run: bash .github/scripts/codex_web_search.sh translated
 
       - name: Run Codex native-Responses compaction acceptance test (once, no retry)
@@ -2240,7 +2311,7 @@ jobs:
 
   vllm-gpu-opencode-acceptance:
     name: OpenCode acceptance on real vLLM (GPU)
-    needs: [pins, gpu-start-runner, vllm-gpu-full-suite]
+    needs: [pins, gpu-start-runner]
     if: |
       !cancelled() &&
       needs.gpu-start-runner.result == 'success' &&
@@ -2263,6 +2334,11 @@ jobs:
       contents: read
       packages: read
     env:
+      # Keep Cargo output across jobs while checkout still cleans the workspace.
+      CARGO_TARGET_DIR: >-
+        ${{ needs.gpu-start-runner.outputs.shared-builds == 'true' &&
+             format('{0}/../gpu-acceptance-target', github.workspace) ||
+             format('{0}/target', github.workspace) }}
       OPENCODE_VERSION: ${{ needs.pins.outputs.opencode_version }}
       OPENCODE_NPM_PACKAGE: ${{ needs.pins.outputs.opencode_npm_package }}
       OPENCODE_VLLM_MODEL: ${{ needs.pins.outputs.opencode_model }}
@@ -2305,8 +2381,9 @@ jobs:
           done
 
       - name: Setup Rust
-        uses: praxis-proxy/conventions/.github/actions/setup-rust@4c5423e4197eadfe606d0397bed190e65ad86cf2 # v0.7.0
+        uses: praxis-proxy/conventions/.github/actions/setup-rust@bfc40bbccc0effc2ea53be93d0d415dbed50a90c # v0.8.0
         with:
+          cache-target: ${{ needs.gpu-start-runner.outputs.shared-builds != 'true' }}
           cache-suffix: opencode-gpu-acceptance
 
       - name: Install pinned OpenCode CLI
@@ -2721,7 +2798,7 @@ jobs:
 
   vllm-gpu-pi-acceptance:
     name: pi acceptance on real vLLM (GPU)
-    needs: [pins, gpu-start-runner, vllm-gpu-full-suite]
+    needs: [pins, gpu-start-runner]
     if: |
       !cancelled() &&
       needs.gpu-start-runner.result == 'success' &&
@@ -2744,6 +2821,11 @@ jobs:
       contents: read
       packages: read
     env:
+      # Keep Cargo output across jobs while checkout still cleans the workspace.
+      CARGO_TARGET_DIR: >-
+        ${{ needs.gpu-start-runner.outputs.shared-builds == 'true' &&
+             format('{0}/../gpu-acceptance-target', github.workspace) ||
+             format('{0}/target', github.workspace) }}
       PI_VERSION: ${{ needs.pins.outputs.pi_version }}
       PI_PLATFORM: ${{ needs.pins.outputs.pi_platform }}
       PI_VLLM_MODEL: ${{ needs.pins.outputs.pi_model }}
@@ -2783,8 +2865,9 @@ jobs:
           done
 
       - name: Setup Rust
-        uses: praxis-proxy/conventions/.github/actions/setup-rust@4c5423e4197eadfe606d0397bed190e65ad86cf2 # v0.7.0
+        uses: praxis-proxy/conventions/.github/actions/setup-rust@bfc40bbccc0effc2ea53be93d0d415dbed50a90c # v0.8.0
         with:
+          cache-target: ${{ needs.gpu-start-runner.outputs.shared-builds != 'true' }}
           cache-suffix: pi-gpu-acceptance
 
       - name: Install pinned pi CLI
@@ -3097,39 +3180,13 @@ jobs:
         run: |
           "${CONTAINER_RUNTIME:-docker}" rm -f vllm-pi 2>/dev/null || true
 
-  gpu-start-runner:
-    name: Start ephemeral EC2 GPU runner
-    # The runner registers with the org's PRAXIS_RUNNER_PAT inside the org's
-    # AWS account (vars.AWS_ROLE_ARN); no other repository owner can hold
-    # either, so skip instead of failing at configure-aws-credentials.
-    if: |
-      github.repository_owner == 'praxis-proxy' &&
-      (github.event_name == 'schedule' ||
-      (
-        github.event_name == 'workflow_dispatch' &&
-        (inputs.run_live_vllm || inputs.run_claude_acceptance || inputs.run_codex_acceptance || inputs.run_opencode_acceptance || inputs.run_pi_acceptance || inputs.run_degradation_acceptance || inputs.run_compaction_only || inputs.codex_model != '')
-      ) ||
-      (
-        github.event_name == 'pull_request' &&
-        github.event.action == 'labeled' &&
-        github.event.label.name == 'vllm-full-suite' &&
-        github.event.pull_request.head.repo.full_name == github.repository &&
-        github.event.pull_request.user.login != 'dependabot[bot]'
-      ))
+  gpu-validate-dispatch:
+    name: Validate GPU dispatch inputs
+    if: github.repository_owner == 'praxis-proxy' && github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    permissions:
-      id-token: write
-      contents: read
-    outputs:
-      label: ${{ steps.start.outputs.label }}
-      ec2-instance-id: ${{ steps.start.outputs.ec2-instance-id }}
-      instance-type: ${{ steps.runner-config.outputs.instance-type }}
+    timeout-minutes: 5
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
       - name: Validate Codex dispatch
-        if: github.event_name == 'workflow_dispatch'
         env:
           RUN_CODEX: ${{ inputs.run_codex_acceptance }}
           RUN_LIVE: ${{ inputs.run_live_vllm }}
@@ -3167,11 +3224,50 @@ jobs:
             exit 1
           fi
 
+  gpu-start-runner:
+    name: Start ephemeral EC2 GPU acceptance runner
+    needs: [gpu-validate-dispatch]
+    # The runner registers with the org's PRAXIS_RUNNER_PAT inside the org's
+    # AWS account (vars.AWS_ROLE_ARN); no other repository owner can hold
+    # either, so skip instead of failing at configure-aws-credentials.
+    if: |
+      !cancelled() &&
+      (github.event_name != 'workflow_dispatch' || needs.gpu-validate-dispatch.result == 'success') &&
+      github.repository_owner == 'praxis-proxy' &&
+      (github.event_name == 'schedule' ||
+      (
+        github.event_name == 'workflow_dispatch' &&
+        (inputs.run_live_vllm || inputs.run_claude_acceptance || inputs.run_codex_acceptance || inputs.run_opencode_acceptance || inputs.run_pi_acceptance || inputs.run_degradation_acceptance || inputs.run_compaction_only || inputs.codex_model != '')
+      ) ||
+      (
+        github.event_name == 'pull_request' &&
+        github.event.action == 'labeled' &&
+        github.event.label.name == 'vllm-full-suite' &&
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        github.event.pull_request.user.login != 'dependabot[bot]'
+      ))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      id-token: write
+      contents: read
+    outputs:
+      label: ${{ steps.start.outputs.label }}
+      ec2-instance-id: ${{ steps.start.outputs.ec2-instance-id }}
+      ec2-instance-region: ${{ steps.start.outputs.ec2-instance-region }}
+      instance-type: ${{ steps.runner-config.outputs.instance-type }}
+      shared-builds: >-
+        ${{ (inputs.run_live_vllm || github.event_name == 'pull_request' ||
+             (github.event_name == 'schedule' && !inputs.scheduled_codex_candidate) ||
+             inputs.run_compaction_only) && 'true' || 'false' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
       - name: Select GPU instance type
         id: runner-config
         env:
           RUNNER_INSTANCE_TYPE: >-
-            ${{ (inputs.scheduled_codex_candidate && 'p5.4xlarge')
+            ${{ (inputs.scheduled_codex_candidate && 'g6e.12xlarge')
               || inputs.gpu_instance_type || env.GPU_INSTANCE_TYPE }}
         run: |
           printf 'instance-type=%s\n' "$RUNNER_INSTANCE_TYPE" \
@@ -3181,39 +3277,56 @@ jobs:
         id: start
         uses: ./.github/actions/start-ec2-runner
         with:
-          aws-region: ${{ vars.AWS_REGION || 'us-east-2' }}
+          launch-config: ${{ vars.AWS_GPU_LAUNCH_CONFIG }}
           aws-role-arn: ${{ vars.AWS_ROLE_ARN }}
-          ami-id: ${{ vars.AWS_GPU_AMI_ID }}
-          subnet-id: ${{ vars.AWS_SUBNET_ID || vars.US_EAST_2A_SUBNET_ID }}
-          fallback-subnet-ids: >-
-            ${{ (inputs.scheduled_codex_candidate ||
-              (github.event_name == 'workflow_dispatch' &&
-                inputs.codex_model != '')) && vars.AWS_GPU_FALLBACK_SUBNET_IDS
-              || '' }}
-          security-group-id: ${{ vars.AWS_SECURITY_GROUP_ID || vars.US_EAST_2_SG_ID }}
           instance-type: ${{ steps.runner-config.outputs.instance-type }}
+          github-token: ${{ secrets.PRAXIS_RUNNER_PAT }}
+
+  gpu-start-suite-runner:
+    name: Start ephemeral EC2 GPU Responses suite runner
+    needs: [gpu-validate-dispatch]
+    if: |
+      !cancelled() &&
+      github.repository_owner == 'praxis-proxy' &&
+      (
+        (github.event_name == 'schedule' && !inputs.scheduled_codex_candidate) ||
+        (github.event_name == 'workflow_dispatch' && inputs.run_live_vllm &&
+          needs.gpu-validate-dispatch.result == 'success') ||
+        (
+          github.event_name == 'pull_request' &&
+          github.event.action == 'labeled' &&
+          github.event.label.name == 'vllm-full-suite' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.event.pull_request.user.login != 'dependabot[bot]'
+        )
+      )
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      id-token: write
+      contents: read
+    outputs:
+      label: ${{ steps.start.outputs.label }}
+      ec2-instance-id: ${{ steps.start.outputs.ec2-instance-id }}
+      ec2-instance-region: ${{ steps.start.outputs.ec2-instance-region }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Start EC2 GPU runner
+        id: start
+        uses: ./.github/actions/start-ec2-runner
+        with:
+          launch-config: ${{ vars.AWS_GPU_LAUNCH_CONFIG }}
+          aws-role-arn: ${{ vars.AWS_ROLE_ARN }}
+          instance-type: ${{ inputs.gpu_instance_type || env.GPU_INSTANCE_TYPE }}
           github-token: ${{ secrets.PRAXIS_RUNNER_PAT }}
 
   vllm-gpu-full-suite:
     name: Run complete live vLLM Responses suite (GPU)
-    needs: [gpu-start-runner]
-    # Runs on schedule, a run_live_vllm dispatch, or a vllm-full-suite label —
-    # but NOT on an acceptance-only dispatch, which starts the runner purely for
-    # pinned Claude/Codex validation and must skip the ~90-minute suite.
-    if: |
-      !cancelled() &&
-      needs.gpu-start-runner.result == 'success' &&
-      (
-        (github.event_name == 'schedule' &&
-          !inputs.scheduled_codex_candidate) ||
-        (github.event_name == 'workflow_dispatch' && inputs.run_live_vllm) ||
-        (
-          github.event_name == 'pull_request' &&
-          github.event.action == 'labeled' &&
-          github.event.label.name == 'vllm-full-suite'
-        )
-      )
-    runs-on: ${{ needs.gpu-start-runner.outputs.label }}
+    needs: [gpu-start-suite-runner]
+    # The launch job can succeed after manual-only validation was skipped.
+    if: ${{ !cancelled() && needs.gpu-start-suite-runner.result == 'success' }}
+    runs-on: ${{ needs.gpu-start-suite-runner.outputs.label }}
     timeout-minutes: 90
     permissions:
       contents: read
@@ -3266,7 +3379,7 @@ jobs:
           echo "VLLM_BUILT_GPU_IMAGE=$SPEC_IMAGE" >> "$GITHUB_ENV"
 
       - name: Setup Rust
-        uses: praxis-proxy/conventions/.github/actions/setup-rust@4c5423e4197eadfe606d0397bed190e65ad86cf2 # v0.7.0
+        uses: praxis-proxy/conventions/.github/actions/setup-rust@bfc40bbccc0effc2ea53be93d0d415dbed50a90c # v0.8.0
 
       - name: Start PostgreSQL response store
         run: |
@@ -3294,7 +3407,7 @@ jobs:
           done
 
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           # The GPU AMI ships Python 3.9; ogx[starter] needs >=3.12, so pin the
           # interpreter setup-uv provisions. Cache is repo-scoped (GH cache
@@ -3530,7 +3643,8 @@ jobs:
   # still produce an explicit report and Actions summary.
   gpu-qualification-summary:
     name: Summarize vLLM Responses gateway GPU qualification
-    needs: [gpu-start-runner, vllm-gpu-full-suite, vllm-gpu-claude-acceptance, vllm-gpu-codex-acceptance,
+    needs: [gpu-start-runner, gpu-start-suite-runner, vllm-gpu-full-suite,
+            vllm-gpu-claude-acceptance, vllm-gpu-codex-acceptance,
             vllm-gpu-opencode-acceptance, vllm-gpu-pi-acceptance]
     if: always()
     runs-on: ubuntu-24.04
@@ -3570,7 +3684,8 @@ jobs:
                 (github.event_name == 'pull_request' &&
                   github.event.action == 'labeled' &&
                   github.event.label.name == 'vllm-full-suite')) }}
-          GPU_START_RESULT: ${{ needs.gpu-start-runner.result }}
+          GPU_START_RESULT: ${{ needs.gpu-start-suite-runner.result }}
+          ACCEPTANCE_START_RESULT: ${{ needs.gpu-start-runner.result }}
           GPU_SUITE_RESULT: ${{ needs.vllm-gpu-full-suite.result }}
           CLAUDE_RESULT: ${{ needs.vllm-gpu-claude-acceptance.result }}
           CODEX_RESULT: ${{ needs.vllm-gpu-codex-acceptance.result }}
@@ -3585,6 +3700,7 @@ jobs:
             --pi-raw "$RUNNER_TEMP/pi-acceptance-raw/pi-acceptance.json" \
             --requested "$GPU_REQUESTED" \
             --start-result "$GPU_START_RESULT" \
+            --acceptance-start-result "$ACCEPTANCE_START_RESULT" \
             --suite-result "$GPU_SUITE_RESULT" \
             --claude-result "$CLAUDE_RESULT" \
             --codex-result "$CODEX_RESULT" \
@@ -3609,12 +3725,11 @@ jobs:
           overwrite: true
 
   gpu-stop-runner:
-    name: Stop ephemeral EC2 GPU runner
+    name: Stop ephemeral EC2 GPU acceptance runner
     # MUST depend on every job that runs on the instance; otherwise the runner
     # could be deregistered while an acceptance job is still queued/running.
     needs:
       - gpu-start-runner
-      - vllm-gpu-full-suite
       - vllm-gpu-claude-acceptance
       - vllm-gpu-codex-acceptance
       - vllm-gpu-opencode-acceptance
@@ -3637,11 +3752,38 @@ jobs:
       - name: Stop EC2 GPU runner
         uses: ./.github/actions/stop-ec2-runner
         with:
-          aws-region: ${{ vars.AWS_REGION || 'us-east-2' }}
+          aws-region: ${{ needs.gpu-start-runner.outputs.ec2-instance-region }}
           aws-role-arn: ${{ vars.AWS_ROLE_ARN }}
           github-token: ${{ secrets.PRAXIS_RUNNER_PAT }}
           label: ${{ needs.gpu-start-runner.outputs.label }}
           ec2-instance-id: ${{ needs.gpu-start-runner.outputs.ec2-instance-id }}
+
+  gpu-stop-suite-runner:
+    name: Stop ephemeral EC2 GPU Responses suite runner
+    needs: [gpu-start-suite-runner, vllm-gpu-full-suite]
+    # A failed launch with no runner identifiers has nothing to stop.
+    # Keep partial outputs visible as cleanup errors.
+    if: >-
+      always() &&
+      (needs.gpu-start-suite-runner.result == 'success' ||
+       needs.gpu-start-suite-runner.outputs.ec2-instance-id != '' ||
+       needs.gpu-start-suite-runner.outputs.label != '')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Stop EC2 GPU runner
+        uses: ./.github/actions/stop-ec2-runner
+        with:
+          aws-region: ${{ needs.gpu-start-suite-runner.outputs.ec2-instance-region }}
+          aws-role-arn: ${{ vars.AWS_ROLE_ARN }}
+          github-token: ${{ secrets.PRAXIS_RUNNER_PAT }}
+          label: ${{ needs.gpu-start-suite-runner.outputs.label }}
+          ec2-instance-id: ${{ needs.gpu-start-suite-runner.outputs.ec2-instance-id }}
 
   # ----------------------------------------------------------------------------
   # Fast Responses API integration tests with PostgreSQL store backend
@@ -3682,10 +3824,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Rust
-        uses: praxis-proxy/conventions/.github/actions/setup-rust@4c5423e4197eadfe606d0397bed190e65ad86cf2 # v0.7.0
+        uses: praxis-proxy/conventions/.github/actions/setup-rust@bfc40bbccc0effc2ea53be93d0d415dbed50a90c # v0.8.0
 
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           # Persist uv's wheel/download cache across runs so the multi-GB OGX
           # closure (torch, CUDA, faiss, transformers) is not re-downloaded every
@@ -3731,7 +3873,7 @@ jobs:
       - name: Build Praxis
         run: |
           cargo build -p praxis-ai-proxy --features full,openai-all,store-postgres
-          cargo build -p praxis-test-utils --example conversations_tenant_proxy --features full,openai-all,store-postgres
+          cargo build -p praxis-test-utils --example conversations_tenant_proxy --example files_download_proxy --features full,openai-all,store-postgres
 
       - name: Wait for inference simulator readiness
         run: |

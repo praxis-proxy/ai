@@ -15,6 +15,8 @@ pub mod aws;
 pub mod azure;
 #[cfg(feature = "http-callout-filter")]
 pub mod callout;
+#[cfg(feature = "model-catalog-filter")]
+pub mod catalog;
 #[cfg(feature = "gcp-adc-filter")]
 pub mod gcp;
 pub mod guardrails;
@@ -45,11 +47,16 @@ pub use aws::Sigv4SignFilter;
 pub use azure::AzureAdFilter;
 #[cfg(feature = "http-callout-filter")]
 pub use callout::HttpCalloutFilter;
+#[cfg(feature = "model-catalog-filter")]
+pub use catalog::ModelCatalogFilter;
 #[cfg(feature = "gcp-adc-filter")]
 pub use gcp::GcpAdcFilter;
-pub use guardrails::AiGuardrailsFilter;
+pub use guardrails::{AiGuardrailsFilter, seed_guardrail_callout_metrics};
 pub use identity_guard::IdentityHeaderGuardFilter;
-pub use inference::{LlmisvcModelProviderResolverFilter, ModelToHeaderFilter, ModelToProviderFilter};
+pub use inference::{
+    LlmisvcModelProviderResolverFilter, ModelSelectionFilter, ModelToHeaderFilter, ModelToProviderFilter,
+    SemanticModelSelector,
+};
 pub use inflight::InFlightRegistry;
 #[cfg(feature = "inflight-tracker-filter")]
 pub use inflight::InFlightTrackerFilter;
@@ -93,6 +100,23 @@ pub(crate) mod test_utils {
     /// Deterministic ID generator for tests (seed=0).
     static TEST_ID_GENERATOR: LazyLock<IdGenerator> = LazyLock::new(|| IdGenerator::with_seed(0));
 
+    /// Record the response hook's metrics on whichever thread polls it.
+    pub(crate) async fn record_response_metrics(
+        filter: &dyn praxis_filter::HttpFilter,
+        ctx: &mut HttpFilterContext<'_>,
+        mut body: Option<bytes::Bytes>,
+        end_of_stream: bool,
+    ) -> metrics_util::debugging::Snapshotter {
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let mut hook = filter.on_response_body(ctx, &mut body, end_of_stream);
+        // The recorder is thread-local. Restore it before each suspension.
+        let action = std::future::poll_fn(|cx| metrics::with_local_recorder(&recorder, || hook.as_mut().poll(cx)))
+            .await
+            .expect("response hook should succeed");
+        drop(action);
+        recorder.snapshotter()
+    }
+
     /// Build a minimal request for filter unit tests.
     pub(crate) fn make_request(method: Method, path: &str) -> Request {
         Request {
@@ -128,6 +152,7 @@ pub(crate) mod test_utils {
             cluster: None,
             current_filter_id: None,
             downstream_tls: false,
+            endpoint_lease: None,
             hedge_policy: None,
             extensions: RequestExtensions::default(),
             executed_filter_indices: Vec::new(),

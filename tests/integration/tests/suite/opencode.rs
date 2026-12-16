@@ -188,6 +188,23 @@ pub(super) fn workflow_job(yaml: &str, job: &str) -> String {
     std::iter::once(first).chain(body).collect::<Vec<_>>().join("\n")
 }
 
+/// The text of the `on:` trigger `trigger` in a GitHub Actions workflow,
+/// from its `  trigger:` line up to the next line indented less than the
+/// trigger's body.
+///
+/// The same plain-text scan as [`workflow_job`]; it scopes a check to one
+/// event so an identical path list under another trigger (`push:`) cannot
+/// satisfy it.
+pub(super) fn workflow_trigger(yaml: &str, trigger: &str) -> String {
+    let header = format!("  {trigger}:");
+    let mut lines = yaml.lines().skip_while(|line| line.trim_end() != header);
+    let first = lines
+        .next()
+        .unwrap_or_else(|| panic!("workflow should define trigger `{trigger}`"));
+    let body = lines.take_while(|line| line.trim_end().is_empty() || line.starts_with("    "));
+    std::iter::once(first).chain(body).collect::<Vec<_>>().join("\n")
+}
+
 /// The gateway password these tests inject in place of `GATEWAY_AUTH_PASSWORD`.
 ///
 /// Drawn once per test process from the OS RNG rather than a source literal, so

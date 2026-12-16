@@ -810,7 +810,7 @@ async fn on_response_body_dispatches_openai_responses_extraction() {
         br#"{"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hello"}]}]}"#,
     ));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, praxis_filter::FilterAction::Continue),
         "OpenAI Responses response extraction should continue after a passed NeMo verdict"
@@ -864,7 +864,7 @@ async fn on_response_body_screens_every_openai_responses_output_message() {
         br#"{"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"safe"}]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"harmful"}]}]}"#,
     ));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, praxis_filter::FilterAction::Continue),
         "a blocked response is replaced after every Responses output message is screened"
@@ -921,7 +921,7 @@ async fn on_response_body_dispatches_anthropic_extraction() {
         br#"{"role":"assistant","content":[{"type":"text","text":"hello"}]}"#,
     ));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, praxis_filter::FilterAction::Continue),
         "Anthropic Messages response extraction should continue after a passed NeMo verdict"
@@ -1177,7 +1177,7 @@ async fn on_request_body_blocks_at_each_message_position() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 #[expect(
     clippy::too_many_lines,
     reason = "integration setup covers concurrent response-output fan-out"
@@ -1199,14 +1199,14 @@ async fn on_response_body_checks_multiple_choices_concurrently() {
 
     let endpoint = format!("{}/v1/checks", mock_server.uri());
     let filter = nemo_filter_response(&endpoint);
-    let evaluation = tokio::task::spawn_blocking(move || {
+    let evaluation = tokio::spawn(async move {
         let req = crate::test_utils::make_request(http::Method::POST, "/v1/chat");
         let mut ctx = guardrails_context(&req);
         ctx.response_body_mode = praxis_filter::BodyMode::StreamBuffer { max_bytes: None };
         let mut body = Some(chat_completion_response_with_choices(&[
             "one", "two", "three", "four", "five", "six",
         ]));
-        let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+        let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
         matches!(action, praxis_filter::FilterAction::Continue)
     });
 
@@ -1292,7 +1292,7 @@ async fn on_response_body_maps_isolated_redactions_to_original_choices() {
         "second secret",
     ]));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, praxis_filter::FilterAction::Continue),
         "sanitized response should continue"
@@ -1745,7 +1745,7 @@ async fn native_response_redaction_clears_sensitive_metadata() {
         let mut ctx = operation_context(&req, protocol, operation);
         buffer_response(&mut ctx);
         let mut body = Some(bytes::Bytes::copy_from_slice(original));
-        assert!(matches!(filter.on_response_body(&mut ctx, &mut body, true).unwrap(), praxis_filter::FilterAction::Continue), "a safe native response rewrite must continue");
+        assert!(matches!(filter.on_response_body(&mut ctx, &mut body, true).await.unwrap(), praxis_filter::FilterAction::Continue), "a safe native response rewrite must continue");
         let bytes = body.unwrap();
         let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(json.pointer(path).and_then(serde_json::Value::as_str), Some("masked"), "the response text must be masked");
@@ -1775,7 +1775,7 @@ async fn responses_redaction_rejects_a_secondary_text_field() {
     let mut body = Some(bytes::Bytes::from_static(br#"{"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"secret","refusal":"secret"}]}]}"#));
     assert!(
         matches!(
-            filter.on_response_body(&mut ctx, &mut body, true).unwrap(),
+            filter.on_response_body(&mut ctx, &mut body, true).await.unwrap(),
             praxis_filter::FilterAction::Continue
         ),
         "unsafe output should be replaced by an error"
@@ -1796,14 +1796,23 @@ async fn responses_redaction_rejects_a_secondary_text_field() {
 async fn native_responses_redaction_keeps_original_output_indices_when_checks_finish_out_of_order() {
     let mock_server = wiremock::MockServer::start().await;
     mount_out_of_order_output_redactions(&mock_server).await;
+    wiremock::Mock::given(wiremock::matchers::body_partial_json(serde_json::json!({
+        "guardrails":{"context":{"praxis_guardrails":{"content_kind":"reasoning_summary"}}}
+    })))
+    .respond_with(
+        wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({"status":"modified","content":"step"})),
+    )
+    .expect(1)
+    .mount(&mock_server)
+    .await;
     let filter = nemo_filter_response(&format!("{}/v1/checks", mock_server.uri()));
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut ctx = operation_context(&req, "openai_responses", "createResponse");
     buffer_response(&mut ctx);
-    let mut body = Some(bytes::Bytes::from_static(br#"{"output":[{"type":"reasoning","summary":[]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"first secret"}]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"second secret"}]}]}"#));
+    let mut body = Some(bytes::Bytes::from_static(br#"{"output":[{"type":"reasoning","summary":[{"type":"summary_text","text":"step"}]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"first secret"}]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"second secret"}]}]}"#));
     assert!(
         matches!(
-            filter.on_response_body(&mut ctx, &mut body, true).unwrap(),
+            filter.on_response_body(&mut ctx, &mut body, true).await.unwrap(),
             praxis_filter::FilterAction::Continue
         ),
         "both safe response rewrites must continue"
@@ -1824,7 +1833,7 @@ async fn native_responses_redaction_keeps_original_output_indices_when_checks_fi
     assert_eq!(
         json.pointer("/output/0/type").and_then(serde_json::Value::as_str),
         Some("reasoning"),
-        "opaque reasoning before the output messages must remain unchanged"
+        "reasoning before the output messages must retain its own position"
     );
 }
 
@@ -1862,7 +1871,7 @@ async fn native_structured_output_redaction_fails_closed() {
     ));
     assert!(
         matches!(
-            filter.on_response_body(&mut ctx, &mut body, true).unwrap(),
+            filter.on_response_body(&mut ctx, &mut body, true).await.unwrap(),
             praxis_filter::FilterAction::Continue
         ),
         "the unsafe structured response must be replaced by an error"
@@ -1940,7 +1949,7 @@ async fn structured_responses_refusal_redaction_remains_supported() {
     ));
     assert!(
         matches!(
-            filter.on_response_body(&mut ctx, &mut body, true).unwrap(),
+            filter.on_response_body(&mut ctx, &mut body, true).await.unwrap(),
             praxis_filter::FilterAction::Continue
         ),
         "a structured Responses refusal may be rewritten"
@@ -1979,29 +1988,73 @@ async fn native_multiblock_redaction_fails_closed() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn on_response_body_rejects_visible_reasoning_before_nemo_evaluation() {
+async fn on_response_body_rejects_unknown_reasoning_parts_before_nemo_evaluation() {
+    assert_reasoning_response_rejected_before_nemo(
+        br#"{"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"safe"}]},{"type":"reasoning","summary":[{"type":"unknown","text":"secret reasoning"}]}]}"#,
+        "OpenAI Responses reasoning",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn on_response_body_rejects_reasoning_with_function_call_before_nemo_evaluation() {
+    assert_reasoning_response_rejected_before_nemo(
+        br#"{"output":[{"type":"reasoning","summary":[{"type":"summary_text","text":"secret reasoning"}]},{"type":"function_call","call_id":"call1","name":"lookup","arguments":"{}"}]}"#,
+        "reasoning with a function call",
+    )
+    .await;
+}
+
+/// Assert the specific response extraction failure and verify that it prevented callouts.
+async fn assert_reasoning_response_rejected_before_nemo(original: &'static [u8], error_label: &str) {
     let mock_server = wiremock::MockServer::start().await;
     let filter = nemo_filter_response(&format!("{}/v1/checks", mock_server.uri()));
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
     let mut ctx = operation_context(&req, "openai_responses", "createResponse");
     buffer_response(&mut ctx);
-    let mut body = Some(bytes::Bytes::from_static(
-        br#"{"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"safe"}]},{"type":"reasoning","summary":[{"type":"summary_text","text":"secret reasoning"}]}]}"#,
-    ));
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let mut body = Some(bytes::Bytes::from_static(original));
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, praxis_filter::FilterAction::Continue),
         "unsupported reasoning must replace the body"
     );
     let replaced = body.as_ref().expect("replacement body");
     assert_error_body_json(replaced, "evaluation_failed");
+    let diagnostic = String::from_utf8_lossy(replaced);
     assert!(
-        !String::from_utf8_lossy(replaced).contains("secret"),
-        "reasoning must not reach the client"
+        diagnostic.contains(error_label),
+        "expected {error_label} in {diagnostic}"
     );
+    assert!(!diagnostic.contains("secret"), "reasoning must not reach the client");
     assert!(
         mock_server.received_requests().await.unwrap().is_empty(),
         "unsupported reasoning must reject before sending an incomplete output to NeMo"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reasoning_blocks_count_toward_the_limit_before_any_callout() {
+    let server = wiremock::MockServer::start().await;
+    let filter = nemo_filter_response(&format!("{}/v1/checks", server.uri()));
+    let req = crate::test_utils::make_request(http::Method::POST, "/v1/messages");
+    let mut ctx = operation_context(&req, "anthropic_messages", "messages_post");
+    buffer_response(&mut ctx);
+    let mut blocks = vec![serde_json::json!({"type":"thinking","thinking":"step","signature":"opaque"}); 32];
+    blocks.push(serde_json::json!({"type":"text","text":"answer"}));
+    let mut body = Some(bytes::Bytes::from(
+        serde_json::to_vec(&serde_json::json!({"role":"assistant","content":blocks})).unwrap(),
+    ));
+    assert!(
+        matches!(
+            filter.on_response_body(&mut ctx, &mut body, true).await.unwrap(),
+            praxis_filter::FilterAction::Continue
+        ),
+        "the client should receive the replacement error body"
+    );
+    assert_error_body_json(body.as_ref().unwrap(), "evaluation_failed");
+    assert!(
+        server.received_requests().await.unwrap().is_empty(),
+        "over-limit responses must reject before submitting any partial checks"
     );
 }
 
@@ -2520,28 +2573,28 @@ fn response_body_access_read_write_when_phase_enabled() {
 // on_response_body: skip conditions
 // =============================================================================
 
-#[test]
-fn on_response_body_not_end_of_stream_continues() {
+#[tokio::test]
+async fn on_response_body_not_end_of_stream_continues() {
     let filter = nemo_filter_response("http://nemo:8000/v1/checks");
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/chat");
     let mut ctx = guardrails_context(&req);
     let mut body = Some(chat_completion_response("hello"));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, false).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, false).await.unwrap();
     assert!(
         matches!(action, praxis_filter::FilterAction::Continue),
         "chunks before end_of_stream should pass through without evaluation"
     );
 }
 
-#[test]
-fn on_response_body_phase_disabled_skips_evaluation() {
+#[tokio::test]
+async fn on_response_body_phase_disabled_skips_evaluation() {
     let filter = nemo_filter("http://nemo:8000/v1/checks");
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/chat");
     let mut ctx = guardrails_context(&req);
     let mut body = Some(chat_completion_response("hello"));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, praxis_filter::FilterAction::Continue),
         "phase.response=false should skip evaluation"
@@ -2552,28 +2605,28 @@ fn on_response_body_phase_disabled_skips_evaluation() {
     );
 }
 
-#[test]
-fn on_response_body_none_continues() {
+#[tokio::test]
+async fn on_response_body_none_continues() {
     let filter = nemo_filter_response("http://nemo:8000/v1/checks");
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/chat");
     let mut ctx = guardrails_context(&req);
     let mut body = None;
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, praxis_filter::FilterAction::Continue),
         "a missing body should pass through without evaluation"
     );
 }
 
-#[test]
-fn on_response_body_empty_continues() {
+#[tokio::test]
+async fn on_response_body_empty_continues() {
     let filter = nemo_filter_response("http://nemo:8000/v1/checks");
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/chat");
     let mut ctx = guardrails_context(&req);
     let mut body = Some(bytes::Bytes::new());
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, praxis_filter::FilterAction::Continue),
         "an empty body should pass through without evaluation"
@@ -2720,7 +2773,7 @@ async fn forwarded_response<'a>(
 
     buffer_response(ctx);
     let mut body = Some(bytes::Bytes::from_static(original));
-    let action = filter.on_response_body(ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, praxis_filter::FilterAction::Continue));
     body.expect("body is forwarded")
 }
@@ -2791,7 +2844,7 @@ async fn on_response_body_stream_mode_skips_evaluation() {
     // Default mode is Stream - evaluation should be skipped even with valid body
     let mut body = Some(chat_completion_response("hello"));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, praxis_filter::FilterAction::Continue));
     assert!(
         !ctx.filter_results.contains_key("ai_guardrails"),
@@ -2813,7 +2866,7 @@ async fn on_response_body_invalid_json_replaces_body() {
         b"this is not valid json but long enough for the error replacement to fit properly here",
     ));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, praxis_filter::FilterAction::Continue));
     assert_error_body_json(&body.unwrap(), "evaluation_failed");
 }
@@ -2826,7 +2879,7 @@ async fn on_response_body_missing_choices_replaces_body() {
     ctx.response_body_mode = praxis_filter::BodyMode::StreamBuffer { max_bytes: None };
     let mut body = Some(bytes::Bytes::from_static(br#"{"id":"test"}"#));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, praxis_filter::FilterAction::Continue));
     assert_error_body_json(&body.unwrap(), "evaluation_failed");
 }
@@ -2839,7 +2892,7 @@ async fn on_response_body_empty_choices_replaces_body() {
     ctx.response_body_mode = praxis_filter::BodyMode::StreamBuffer { max_bytes: None };
     let mut body = Some(bytes::Bytes::from_static(br#"{"choices":[]}"#));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, praxis_filter::FilterAction::Continue));
     assert_error_body_json(&body.unwrap(), "evaluation_failed");
 }
@@ -2860,7 +2913,7 @@ async fn on_response_body_mixed_choices_replaces_body() {
         .unwrap(),
     ));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, praxis_filter::FilterAction::Continue));
     assert_error_body_json(&body.unwrap(), "evaluation_failed");
 }
@@ -2889,7 +2942,7 @@ async fn on_response_body_unknown_status_fails_closed() {
     ctx.response_body_mode = praxis_filter::BodyMode::StreamBuffer { max_bytes: None };
     let mut body = Some(chat_completion_response("hello"));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, praxis_filter::FilterAction::Continue));
     assert_error_body_json(&body.unwrap(), "evaluation_failed");
 }
@@ -2913,7 +2966,7 @@ async fn on_response_body_passes_through() {
     ctx.response_body_mode = praxis_filter::BodyMode::StreamBuffer { max_bytes: None };
     let mut body = Some(chat_completion_response("hello world"));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, praxis_filter::FilterAction::Continue),
         "passed verdict should continue"
@@ -2945,7 +2998,7 @@ async fn on_response_body_blocked_replaces_body() {
     buffer_response(&mut ctx);
     let mut body = Some(chat_completion_response("something toxic"));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, praxis_filter::FilterAction::Continue));
     let replaced = body.expect("body should be replaced, not cleared");
     assert_natural_json(&replaced);
@@ -2973,7 +3026,7 @@ async fn on_response_body_modified_rewrites_assistant_content() {
     buffer_response(&mut ctx);
     let mut body = Some(chat_completion_response("My SSN is 123-45-6789"));
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, praxis_filter::FilterAction::Continue));
     let replaced = body.expect("body should be rewritten, not cleared");
     assert_redacted_assistant_content(&ctx, &replaced, "My SSN is [REDACTED]");
@@ -2998,20 +3051,12 @@ fn response_redact_filter() -> AiGuardrailsFilter {
 }
 
 /// Run response redaction and return the forwarded body at its natural size.
-///
-/// Async so callers can await it on a multi-thread runtime. `on_response_body`
-/// uses `block_in_place`, which requires that runtime even though this helper
-/// itself does not await.
-#[expect(
-    clippy::unused_async,
-    reason = "callers await this on a multi-thread runtime so on_response_body can block_in_place"
-)]
 async fn rewritten_response(filter: &AiGuardrailsFilter, original: bytes::Bytes) -> bytes::Bytes {
     let req = crate::test_utils::make_request(http::Method::POST, "/v1/chat");
     let mut ctx = guardrails_context(&req);
     buffer_response(&mut ctx);
     let mut body = Some(original);
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, praxis_filter::FilterAction::Continue),
         "response redaction should continue"
@@ -3316,7 +3361,7 @@ async fn on_response_body_growth_is_forwarded() {
     let original_len = original.len();
     let mut body = Some(original);
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(
         matches!(action, praxis_filter::FilterAction::Continue),
         "an unbounded rewrite should continue"
@@ -3345,7 +3390,7 @@ async fn on_response_body_block_is_not_padded() {
     let original_len = original.len();
     let mut body = Some(original);
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, praxis_filter::FilterAction::Continue));
     let replaced = body.expect("blocked body");
     assert!(
@@ -3367,7 +3412,7 @@ async fn on_response_body_redaction_failure_is_not_padded() {
     let original_len = original.len();
     let mut body = Some(original);
 
-    let action = filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
     assert!(matches!(action, praxis_filter::FilterAction::Continue));
     let replaced = body.expect("fail-closed body");
     assert_ne!(
@@ -3377,4 +3422,243 @@ async fn on_response_body_redaction_failure_is_not_padded() {
     );
     assert_natural_json(&replaced);
     assert_evaluation_failed(&replaced, &["123-45-6789", "image_url"]);
+}
+
+#[tokio::test]
+async fn identical_modified_cached_responses_input_preserves_native_bytes() {
+    let server = wiremock::MockServer::start().await;
+    let filter = nemo_filter(&format!("{}/v1/checks", server.uri()));
+    let req = crate::test_utils::make_request(http::Method::POST, "/v1/responses");
+    let mut ctx = operation_context(&req, "openai_responses", "createResponse");
+    let original = bytes::Bytes::from_static(br#"{ "input":[{"role":"user","content":[{"type":"input_text","text":"hello","prompt_cache_breakpoint":{"mode":"explicit"}}]}] }"#);
+    let messages = serde_json::json!([{"role":"user","content":[{"type":"text","text":"hello","prompt_cache_breakpoint":{"mode":"explicit"}}]}]);
+    mount_nemo_response_for_messages(
+        &server,
+        messages.clone(),
+        serde_json::json!({"status":"modified","content":"hello"}),
+    )
+    .await;
+    let mut body = Some(original.clone());
+    assert!(
+        matches!(
+            filter.on_request_body(&mut ctx, &mut body, true).await.unwrap(),
+            praxis_filter::FilterAction::Continue
+        ),
+        "identical text must allow the original request to proceed"
+    );
+    assert_nemo_messages(&server, messages).await;
+    assert_eq!(
+        body,
+        Some(original),
+        "a no-op must preserve native cache metadata and formatting"
+    );
+}
+
+/// Match an isolated output target and record how often Praxis submits it.
+async fn expect_output_checks(
+    server: &wiremock::MockServer,
+    messages: serde_json::Value,
+    response: wiremock::ResponseTemplate,
+    count: u64,
+) {
+    wiremock::Mock::given(wiremock::matchers::body_partial_json(
+        serde_json::json!({"messages":messages}),
+    ))
+    .respond_with(response)
+    .expect(count)
+    .mount(server)
+    .await;
+}
+
+/// Capture the response hook's tracing events on the calling thread.
+/// Events emitted by other threads are outside this capture.
+async fn capture_log_output(run: impl Future<Output = ()>) -> String {
+    use std::sync::{Arc, Mutex};
+
+    use tracing::instrument::WithSubscriber as _;
+
+    struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBuffer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().write(buf)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let bytes = Arc::new(Mutex::new(Vec::new()));
+    let writer = Arc::clone(&bytes);
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || LogBuffer(Arc::clone(&writer)))
+        .finish();
+    run.with_subscriber(subscriber).await;
+    String::from_utf8(Arc::into_inner(bytes).unwrap().into_inner().unwrap()).unwrap()
+}
+
+/// Run one `NeMo` verdict through the response hook and check its diagnostics.
+async fn screen_opaque_reasoning_answer(
+    route: (&str, &'static str, &'static str),
+    response: &'static [u8],
+    status: &str,
+    expected_log: &str,
+) -> bytes::Bytes {
+    let (path, protocol, operation) = route;
+    let server = wiremock::MockServer::start().await;
+    let filter = nemo_filter_response(&format!("{}/v1/checks", server.uri()));
+    mount_nemo_checks_response(
+        &server,
+        serde_json::json!({"status":status,"content":"masked","rail":"PRIVATE_NEMO_MARKER"}),
+    )
+    .await;
+    let req = crate::test_utils::make_request(http::Method::POST, path);
+    let mut ctx = operation_context(&req, protocol, operation);
+    buffer_response(&mut ctx);
+    let mut body = Some(bytes::Bytes::from_static(response));
+    let logs = capture_log_output(async {
+        let action = filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
+        assert!(
+            matches!(action, praxis_filter::FilterAction::Continue),
+            "screening must return the replacement response body"
+        );
+    })
+    .await;
+    let body = body.unwrap();
+    assert_safe_diagnostics(&body, &logs, expected_log);
+    assert_nemo_messages(&server, serde_json::json!([{"role":"assistant","content":"answer"}])).await;
+    body
+}
+
+/// Require the expected log event and omit provider diagnostics from both surfaces.
+fn assert_safe_diagnostics(body: &bytes::Bytes, logs: &str, expected_log: &str) {
+    assert!(logs.contains(expected_log), "expected a captured verdict event: {logs}");
+    assert!(
+        !logs.contains("PRIVATE_NEMO_MARKER"),
+        "provider diagnostics reached the logs"
+    );
+    assert!(
+        !String::from_utf8_lossy(body).contains("PRIVATE_NEMO_MARKER"),
+        "provider diagnostics reached the client"
+    );
+}
+
+/// Check both rejected and successfully masked answers with opaque reasoning.
+async fn check_opaque_reasoning_verdicts(
+    route: (&str, &'static str, &'static str),
+    original: &'static [u8],
+    answer_path: &str,
+) {
+    let blocked = screen_opaque_reasoning_answer(route, original, "blocked", "response screening policy").await;
+    assert_error_body_json(&blocked, "content_blocked");
+    let failed = screen_opaque_reasoning_answer(
+        route,
+        original,
+        "PRIVATE_NEMO_MARKER",
+        "NeMo check failed while screening a reasoning response",
+    )
+    .await;
+    assert_error_body_json(&failed, "evaluation_failed");
+
+    let masked = screen_opaque_reasoning_answer(route, original, "modified", "response screening policy").await;
+    let mut expected: serde_json::Value = serde_json::from_slice(original).unwrap();
+    *expected.pointer_mut(answer_path).unwrap() = serde_json::json!("masked");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&masked).unwrap(),
+        expected,
+        "masking must replace the answer and preserve all opaque reasoning fields"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn opaque_reasoning_response_uses_content_free_diagnostics() {
+    let anthropic = ("/v1/messages", "anthropic_messages", "messages_post");
+    let responses = ("/v1/responses", "openai_responses", "createResponse");
+    for (route, body, answer_path) in [
+        (
+            anthropic,
+            br#"{"role":"assistant","content":[{"type":"thinking","thinking":"","signature":"opaque"},{"type":"text","text":"answer","citations":null}]}"#.as_slice(),
+            "/content/1/text",
+        ),
+        (
+            anthropic,
+            br#"{"role":"assistant","content":[{"type":"redacted_thinking","data":"opaque"},{"type":"text","text":"answer","citations":null}]}"#.as_slice(),
+            "/content/1/text",
+        ),
+        (
+            responses,
+            br#"{"output":[{"type":"reasoning","summary":[],"encrypted_content":"opaque"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"answer"}]}]}"#.as_slice(),
+            "/output/1/content/0/text",
+        ),
+    ] {
+        check_opaque_reasoning_verdicts(route, body, answer_path).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reasoning_timeout_rejects_a_response_even_when_the_answer_was_masked() {
+    let server = wiremock::MockServer::start().await;
+    let config = serde_yaml::to_value(serde_json::json!({
+        "phase":{"request":false,"response":true},
+        "provider":{"type":"nemo","endpoint":format!("{}/v1/checks",server.uri()),"timeout_ms":1000}
+    }))
+    .unwrap();
+    let filter = AiGuardrailsFilter::from_config(&config).unwrap();
+    let answer = serde_json::json!([{"role":"assistant","content":"answer"}]);
+    let thought = serde_json::json!([{"role":"user","content":""},{"role":"assistant","content":"thinking"}]);
+    let masked =
+        wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({"status":"modified","content":"masked"}));
+    let delayed = wiremock::ResponseTemplate::new(200)
+        .set_body_json(serde_json::json!({"status":"passed","content":"thinking"}))
+        .set_delay(std::time::Duration::from_secs(10));
+    expect_output_checks(&server, answer, masked, 1).await;
+    expect_output_checks(&server, thought, delayed, 1).await;
+    let req = crate::test_utils::make_request(http::Method::POST, "/v1/messages");
+    let mut ctx = operation_context(&req, "anthropic_messages", "messages_post");
+    buffer_response(&mut ctx);
+    let mut body = Some(bytes::Bytes::from_static(br#"{"role":"assistant","content":[{"type":"thinking","thinking":"thinking","signature":"s"},{"type":"text","text":"answer"}]}"#));
+    assert!(
+        matches!(
+            filter.on_response_body(&mut ctx, &mut body, true).await.unwrap(),
+            praxis_filter::FilterAction::Continue
+        ),
+        "the client should receive a complete replacement error"
+    );
+    assert_error_body_json(body.as_ref().unwrap(), "evaluation_failed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reasoning_and_answer_at_the_check_limit_are_all_screened() {
+    let server = wiremock::MockServer::start().await;
+    let filter = nemo_filter_response(&format!("{}/v1/checks", server.uri()));
+    let answer = serde_json::json!([{"role":"assistant","content":"answer"}]);
+    let thought = serde_json::json!([{"role":"user","content":""},{"role":"assistant","content":"step"}]);
+    let passed = |text: &str| {
+        wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({"status":"passed","content":text}))
+    };
+    expect_output_checks(&server, thought, passed("step"), 31).await;
+    expect_output_checks(&server, answer, passed("answer"), 1).await;
+    let mut blocks = vec![serde_json::json!({"type":"thinking","thinking":"step","signature":"s"}); 31];
+    blocks.push(serde_json::json!({"type":"thinking","thinking":"","signature":"empty"}));
+    blocks.push(serde_json::json!({"type":"text","text":"answer"}));
+    let original =
+        bytes::Bytes::from(serde_json::to_vec(&serde_json::json!({"role":"assistant","content":blocks})).unwrap());
+    let mut body = Some(original.clone());
+    let req = crate::test_utils::make_request(http::Method::POST, "/v1/messages");
+    let mut ctx = operation_context(&req, "anthropic_messages", "messages_post");
+    buffer_response(&mut ctx);
+    assert!(
+        matches!(
+            filter.on_response_body(&mut ctx, &mut body, true).await.unwrap(),
+            praxis_filter::FilterAction::Continue
+        ),
+        "exactly 32 readable targets should be allowed"
+    );
+    assert_eq!(
+        body,
+        Some(original),
+        "every target passed, so the original bytes should be returned"
+    );
 }

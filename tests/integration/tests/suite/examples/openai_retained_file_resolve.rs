@@ -23,11 +23,20 @@ fn agentic_file_config(
         .expect("read agentic example");
     let with_file_resolver = yaml.replacen(
         "      - filter: openai_responses_rehydrate\n",
-        "      - filter: openai_responses_rehydrate\n\n      - filter: openai_file_resolve\n        files_api_url: http://127.0.0.1:9999\n        allow_pre_security_callout: true\n        on_missing: continue\n",
+        "      - filter: openai_responses_rehydrate\n\n      - filter: openai_file_resolve\n        cluster: files-api\n        allow_pre_security_callout: true\n        on_missing: continue\n",
         1,
     );
     assert_ne!(yaml, with_file_resolver, "expected rehydrate in agentic example");
-    let with_budget = with_file_resolver.replacen(
+    let with_cluster = with_file_resolver.replacen(
+        "\nclusters:\n",
+        "\nclusters:\n  - name: files-api\n    endpoints: ['127.0.0.1:9999']\n",
+        1,
+    );
+    assert_ne!(
+        with_file_resolver, with_cluster,
+        "expected top-level clusters in agentic example"
+    );
+    let with_budget = with_cluster.replacen(
         "max_retained_bytes: 67108864",
         &format!("max_retained_bytes: {max_retained_bytes}"),
         1,
@@ -39,7 +48,8 @@ fn agentic_file_config(
         proxy_port,
         &HashMap::from([("127.0.0.1:3001", model_port), ("127.0.0.1:9999", files_port)]),
     );
-    praxis_core::config::Config::from_yaml(&patched).expect("parse agentic file config")
+    praxis_core::config::Config::from_yaml(&praxis_test_utils::resolve_example_config_paths(&patched))
+        .expect("parse agentic file config")
 }
 
 #[test]

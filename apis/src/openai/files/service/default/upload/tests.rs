@@ -9,7 +9,7 @@ use praxis_ai_store::{CleanupClaim, FileListQuery, FileRecordPage, StoredFile};
 
 use super::*;
 use crate::openai::files::{
-    FileExpiration, FileService as _, FileServiceConfigError, FileStore, FileStoreError, FileStream,
+    FileExpiration, FileService as _, FileServiceConfigError, FileServiceLimits, FileStore, FileStoreError, FileStream,
 };
 
 /// Upload deadline used by the service fixture.
@@ -82,13 +82,12 @@ impl Backend {
         upload_timeout: Duration,
         reconciliation_timeout: Duration,
     ) -> Result<DefaultFileService, FileServiceConfigError> {
-        DefaultFileService::new(
+        let limits = FileServiceLimits::new(upload_timeout, reconciliation_timeout, MAX_FILE_BYTES)?;
+        Ok(DefaultFileService::new(
             Arc::<Self>::clone(self),
             Arc::new(StubStore(Arc::clone(self))),
-            upload_timeout,
-            reconciliation_timeout,
-            MAX_FILE_BYTES,
-        )
+            limits,
+        ))
     }
 
     fn push(&self, call: Call) {
