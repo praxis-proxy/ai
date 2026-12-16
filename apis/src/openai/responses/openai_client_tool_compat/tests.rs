@@ -6152,8 +6152,8 @@ fn budgeted_restoration_accounts_embedded_arguments_json() {
     assert!(!reserve_client_tool_restoration(&mut state, &response));
 }
 
-#[test]
-fn budgeted_client_tool_restoration_rejects_before_parsing_response() {
+#[tokio::test]
+async fn budgeted_client_tool_restoration_rejects_before_parsing_response() {
     let req = make_request(http::Method::POST, "/v1/responses");
     let mut ctx = make_filter_context(&req);
     let mut state = ResponsesState::from_request_body(json!({
@@ -6165,7 +6165,7 @@ fn budgeted_client_tool_restoration_rejects_before_parsing_response() {
     ctx.extensions.insert(state);
     let mut body = Some(Bytes::from(vec![b'x'; 5_000]));
 
-    let action = filter().on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter().on_response_body(&mut ctx, &mut body, true).await.unwrap();
 
     let (status, message) = reject_parts(&action);
     assert_eq!(status, 502);
@@ -6174,8 +6174,8 @@ fn budgeted_client_tool_restoration_rejects_before_parsing_response() {
     assert_eq!(ctx.filter_metadata.get("responses.skip_persist"), Some("true"));
 }
 
-#[test]
-fn budgeted_client_tool_restoration_preserves_typed_output_when_in_budget() {
+#[tokio::test]
+async fn budgeted_client_tool_restoration_preserves_typed_output_when_in_budget() {
     let req = make_request(http::Method::POST, "/v1/responses");
     let mut ctx = make_filter_context(&req);
     let mut state = state_with_custom_lowered();
@@ -6187,7 +6187,7 @@ fn budgeted_client_tool_restoration_preserves_typed_output_when_in_budget() {
     });
     let mut body = Some(Bytes::from(response.to_string()));
 
-    let action = filter().on_response_body(&mut ctx, &mut body, true).unwrap();
+    let action = filter().on_response_body(&mut ctx, &mut body, true).await.unwrap();
 
     assert!(matches!(action, FilterAction::Continue));
     let restored: Value = serde_json::from_slice(body.as_deref().unwrap()).unwrap();

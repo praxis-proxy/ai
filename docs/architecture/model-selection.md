@@ -202,25 +202,18 @@ Only identity established before pre-read, such as request-head processing,
 is available to the selector; deployments must establish any identity it needs
 at that earlier stage. It must not recover a model preference from the original request or
 client headers. It returns a published model or client-safe `Rejection`
-carrying the degrade policy's status, body, and headers. It owns transport
-deadlines, cancellation, confidence rules, mappings, entitlement/residency, and
-fallbacks.
+carrying the failure status, body, and headers. Producer deadlines and
+cancellation belong to the embedded classifier producer and request runtime.
 
-This filter supplies no classifier client, scoring model, taxonomy,
-label-to-pool map, or EPP plugin. Stock registration has no selector:
-auto-route returns an OpenAI-shaped 503, never the client model or an implicit
-largest/default model. The classifier/policy integration must wire its
-implementation into production registration. HTTP tests wire a deterministic
-selector to verify the handoff and real proxy routing; they do not prove live
-classifier interoperability. The degradation matrix is passed through, not
-reimplemented.
+Use the experimental [complexity policy](complexity-policy.md) for automatic
+mapping and classifier degradation over typed evidence and the published
+routing overlay. Auto-route without a selector returns an OpenAI-shaped 503.
 
 The selector integration has one final stamp writer: policy supplies its mapped
 public model to this filter rather than separately stamping the header. Confirm
 that boundary with policy and pipeline owners before wiring production; do not
 install two competing writers. The epic's live auto-route acceptance test
-remains dependent on that wiring and the real classifier, mapping, and
-degradation implementations.
+depends on the real classifier and supported production pipeline.
 
 ## Validation and failures
 
@@ -265,9 +258,6 @@ unchanged.
 
 ## Integration follow-up
 
-The modes, validation rules, per-Gateway scope, and initial endpoint coverage
-above describe the implemented filter. Production selector registration,
-classifier transport, label-to-pool mapping, degradation policy, and session
-affinity remain separate integration work. Coordinate final stamp ownership
-with the policy/pipeline owners and effective-model display with the UI owners
-before wiring those consumers.
+Production embedded classifier integration and session affinity remain integration work.
+Coordinate effective-model display with the UI owners when wiring its
+consumers.

@@ -263,8 +263,8 @@ fn repeated_lowered_done_retains_one_completion_snapshot_per_item() {
     );
 }
 
-#[test]
-fn retained_budget_overflow_poisoned_stream_emits_one_error_without_success() {
+#[tokio::test]
+async fn retained_budget_overflow_poisoned_stream_emits_one_error_without_success() {
     let (filter, mut ctx) = make_armed_context();
     let mut response = ctx.extensions.remove::<ResponsesState>().unwrap_or_default();
     response.simple_budget = Some(SimpleBudget::new(262_144, 0).unwrap());
@@ -276,7 +276,7 @@ fn retained_budget_overflow_poisoned_stream_emits_one_error_without_success() {
             "response": {"id": "resp_1", "object": "response", "status": "in_progress", "output": []}
         }),
     ));
-    filter.on_response_body(&mut ctx, &mut first, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut first, false).await.unwrap();
     assert!(first.as_ref().is_some_and(|bytes| !bytes.is_empty()));
     let accepted_count = ctx.get_filter_state::<StreamEventsState>().unwrap().event_count;
 
@@ -288,7 +288,7 @@ fn retained_budget_overflow_poisoned_stream_emits_one_error_without_success() {
             ]}
         }),
     ));
-    filter.on_response_body(&mut ctx, &mut overflow, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut overflow, false).await.unwrap();
     assert!(overflow.is_none(), "the oversized success terminal must be suppressed");
     assert_eq!(
         ctx.get_filter_state::<StreamEventsState>().unwrap().event_count,
@@ -302,7 +302,7 @@ fn retained_budget_overflow_poisoned_stream_emits_one_error_without_success() {
             "response": {"id": "resp_1", "object": "response", "status": "completed", "output": []}
         }),
     ));
-    filter.on_response_body(&mut ctx, &mut repeated, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut repeated, false).await.unwrap();
     assert!(repeated.is_none(), "a failed charge must keep later events poisoned");
     assert_eq!(
         ctx.get_filter_state::<StreamEventsState>().unwrap().event_count,
@@ -314,7 +314,7 @@ fn retained_budget_overflow_poisoned_stream_emits_one_error_without_success() {
     );
 
     let mut eos = None;
-    filter.on_response_body(&mut ctx, &mut eos, true).unwrap();
+    filter.on_response_body(&mut ctx, &mut eos, true).await.unwrap();
     let wire = String::from_utf8(eos.unwrap().to_vec()).unwrap();
     assert_eq!(wire.matches("event: error").count(), 1, "{wire}");
     assert!(!wire.contains("response.completed"), "{wire}");
@@ -322,8 +322,8 @@ fn retained_budget_overflow_poisoned_stream_emits_one_error_without_success() {
     assert_eq!(ctx.filter_metadata.get("responses.skip_persist"), Some("true"));
 }
 
-#[test]
-fn budgeted_argument_deltas_stop_before_growing_the_argument_buffer() {
+#[tokio::test]
+async fn budgeted_argument_deltas_stop_before_growing_the_argument_buffer() {
     let (filter, mut ctx) = make_armed_context();
     let mut response = ctx.extensions.remove::<ResponsesState>().unwrap_or_default();
     response.simple_budget = Some(SimpleBudget::new(65_536, 0).unwrap());
@@ -334,7 +334,7 @@ fn budgeted_argument_deltas_stop_before_growing_the_argument_buffer() {
         "response.function_call_arguments.delta",
         &json!({"item_id":"fc_1","output_index":0,"delta":"x".repeat(500)}),
     ));
-    filter.on_response_body(&mut ctx, &mut first, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut first, false).await.unwrap();
     assert!(first.is_some());
     assert_eq!(
         ctx.get_filter_state::<StreamEventsState>().unwrap().tool_call_args["item:fc_1"].len(),
@@ -345,7 +345,7 @@ fn budgeted_argument_deltas_stop_before_growing_the_argument_buffer() {
         "response.function_call_arguments.delta",
         &json!({"item_id":"fc_1","output_index":0,"delta":"x".repeat(4_096)}),
     ));
-    filter.on_response_body(&mut ctx, &mut overflow, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut overflow, false).await.unwrap();
     assert!(overflow.is_none());
     assert_eq!(
         ctx.get_filter_state::<StreamEventsState>().unwrap().tool_call_args["item:fc_1"].len(),
@@ -354,8 +354,8 @@ fn budgeted_argument_deltas_stop_before_growing_the_argument_buffer() {
     assert_eq!(ctx.filter_metadata.get("responses.skip_persist"), Some("true"));
 }
 
-#[test]
-fn budgeted_stream_preserves_typed_output_item() {
+#[tokio::test]
+async fn budgeted_stream_preserves_typed_output_item() {
     let (filter, mut ctx) = make_armed_context();
     let mut response = ctx.extensions.remove::<ResponsesState>().unwrap_or_default();
     response.simple_budget = Some(SimpleBudget::new(1_048_576, 0).unwrap());
@@ -368,15 +368,15 @@ fn budgeted_stream_preserves_typed_output_item() {
             "output_index": 0
         }),
     ));
-    filter.on_response_body(&mut ctx, &mut item, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut item, false).await.unwrap();
     let wire = String::from_utf8(item.unwrap().to_vec()).unwrap();
     assert!(wire.contains("event: response.output_item.done"), "{wire}");
     assert!(wire.contains("output_audio"), "{wire}");
     assert!(ctx.filter_metadata.get("responses.stream_error_code").is_none());
 }
 
-#[test]
-fn retained_budget_allows_split_sse_frame_without_buffering_full_stream() {
+#[tokio::test]
+async fn retained_budget_allows_split_sse_frame_without_buffering_full_stream() {
     let (filter, mut ctx) = make_armed_context();
     let mut response = ctx.extensions.remove::<ResponsesState>().unwrap_or_default();
     response.simple_budget = Some(SimpleBudget::new(1_048_576, 0).unwrap());
@@ -390,12 +390,12 @@ fn retained_budget_allows_split_sse_frame_without_buffering_full_stream() {
     );
     let split = frame.len() / 2;
     let mut head = Some(frame.slice(..split));
-    filter.on_response_body(&mut ctx, &mut head, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut head, false).await.unwrap();
     assert!(head.is_none());
     assert_eq!(ctx.get_filter_state::<StreamEventsState>().unwrap().event_count, 0);
 
     let mut tail = Some(frame.slice(split..));
-    filter.on_response_body(&mut ctx, &mut tail, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut tail, false).await.unwrap();
     assert!(
         tail.as_ref()
             .is_some_and(|bytes| bytes.starts_with(b"event: response.created\n"))
@@ -404,8 +404,8 @@ fn retained_budget_allows_split_sse_frame_without_buffering_full_stream() {
     assert!(ctx.filter_metadata.get("responses.stream_error_code").is_none());
 }
 
-#[test]
-fn fragmented_compact_terminal_is_rejected_before_json_tree_allocation() {
+#[tokio::test]
+async fn fragmented_compact_terminal_is_rejected_before_json_tree_allocation() {
     let (filter, mut ctx) = make_armed_context();
     let mut response = ctx.extensions.remove::<ResponsesState>().unwrap_or_default();
     response.simple_budget = Some(SimpleBudget::new(67_108_864, 2_272).unwrap());
@@ -418,14 +418,14 @@ fn fragmented_compact_terminal_is_rejected_before_json_tree_allocation() {
     );
     for chunk in wire.as_bytes().chunks(4_096) {
         let mut body = Some(Bytes::copy_from_slice(chunk));
-        filter.on_response_body(&mut ctx, &mut body, false).unwrap();
+        filter.on_response_body(&mut ctx, &mut body, false).await.unwrap();
         assert!(body.is_none(), "no partial or rejected terminal may be emitted");
     }
     assert_eq!(ctx.filter_metadata.get("responses.skip_persist"), Some("true"));
     assert_eq!(ctx.get_filter_state::<StreamEventsState>().unwrap().event_count, 0);
 
     let mut eos = None;
-    filter.on_response_body(&mut ctx, &mut eos, true).unwrap();
+    filter.on_response_body(&mut ctx, &mut eos, true).await.unwrap();
     let terminal = String::from_utf8(eos.unwrap().to_vec()).unwrap();
     assert_eq!(terminal.matches("event: error").count(), 1);
     assert!(!terminal.contains("response.completed"));
@@ -501,18 +501,18 @@ fn streamed_citation_staging_obeys_exact_retained_budget_boundary() {
     }
 }
 
-#[test]
-fn done_after_terminal_at_max_events_is_allowed() {
+#[tokio::test]
+async fn done_after_terminal_at_max_events_is_allowed() {
     let (filter, mut ctx) = make_armed_context_with_filter(make_filter_from("max_events: 1"));
     let completed =
         json!({"id": "resp_1", "status": "completed", "model": "m", "created_at": 0, "output": [], "usage": {}});
 
     let mut terminal = Some(make_sse_chunk("response.completed", &completed));
-    filter.on_response_body(&mut ctx, &mut terminal, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut terminal, false).await.unwrap();
     assert_eq!(ctx.get_filter_state::<StreamEventsState>().unwrap().event_count, 1);
 
     let mut done = Some(make_done_chunk());
-    filter.on_response_body(&mut ctx, &mut done, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut done, false).await.unwrap();
     let state = ctx.get_filter_state::<StreamEventsState>().unwrap();
     assert_eq!(state.event_count, 1, "[DONE] must not consume an event slot");
     assert_eq!(state.completion_state, CompletionState::TerminalLifecycle);
@@ -520,7 +520,7 @@ fn done_after_terminal_at_max_events_is_allowed() {
     assert!(ctx.filter_metadata.get("responses.stream_parse_error").is_none());
 
     let mut eos = None;
-    filter.on_response_body(&mut ctx, &mut eos, true).unwrap();
+    filter.on_response_body(&mut ctx, &mut eos, true).await.unwrap();
     assert!(ctx.filter_metadata.get("responses.stream_error_code").is_none());
     assert!(ctx.filter_metadata.get("responses.stream_incomplete").is_none());
     assert!(
@@ -529,18 +529,18 @@ fn done_after_terminal_at_max_events_is_allowed() {
     );
 }
 
-#[test]
-fn counted_event_beyond_max_events_is_rejected() {
+#[tokio::test]
+async fn counted_event_beyond_max_events_is_rejected() {
     let (filter, mut ctx) = make_armed_context_with_filter(make_filter_from("max_events: 1"));
     let mut first = Some(make_sse_chunk("response.output_text.delta", &json!({"delta": "first"})));
-    filter.on_response_body(&mut ctx, &mut first, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut first, false).await.unwrap();
     assert!(ctx.filter_metadata.get("responses.stream_parse_error").is_none());
 
     let mut second = Some(make_sse_chunk(
         "response.output_text.delta",
         &json!({"delta": "second"}),
     ));
-    filter.on_response_body(&mut ctx, &mut second, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut second, false).await.unwrap();
     assert_eq!(ctx.filter_metadata.get("responses.stream_parse_error"), Some("true"));
     assert_eq!(ctx.filter_metadata.get("responses.skip_persist"), Some("true"));
 }
@@ -1267,15 +1267,15 @@ async fn does_not_arm_for_other_responses_routes() {
     }
 }
 
-#[test]
-fn unarmed_filter_passes_through_body() {
+#[tokio::test]
+async fn unarmed_filter_passes_through_body() {
     let filter = make_filter();
     let req = make_request(http::Method::POST, "/v1/responses");
     let mut ctx = make_filter_context(Box::leak(Box::new(req)));
     ctx.current_filter_id = Some(0);
 
     let mut body = Some(Bytes::from("data: {}\n\n"));
-    let action = filter.on_response_body(&mut ctx, &mut body, false).unwrap();
+    let action = filter.on_response_body(&mut ctx, &mut body, false).await.unwrap();
     assert!(
         matches!(action, FilterAction::Continue),
         "unarmed response body should continue"
@@ -1315,7 +1315,7 @@ async fn logical_stream_suppresses_intermediate_terminal_and_normalizes_resumed_
             "sequence_number": 0
         }),
     ));
-    filter.on_response_body(&mut ctx, &mut created, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut created, false).await.unwrap();
     assert!(
         String::from_utf8_lossy(created.as_ref().unwrap()).contains("resp_first"),
         "the first response lifecycle should be emitted"
@@ -1336,7 +1336,7 @@ async fn logical_stream_suppresses_intermediate_terminal_and_normalizes_resumed_
             "sequence_number": 1
         }),
     ));
-    filter.on_response_body(&mut ctx, &mut terminal, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut terminal, false).await.unwrap();
     assert!(terminal.is_none(), "the per-turn terminal must be withheld");
     // After the #1046 unification the loop owner (`openai_agentic_loop`) is the
     // single continuation authority: it records `action="loop"` for the
@@ -1347,7 +1347,7 @@ async fn logical_stream_suppresses_intermediate_terminal_and_normalizes_resumed_
         .set("action", "loop")
         .unwrap();
     let mut first_eos = None;
-    filter.on_response_body(&mut ctx, &mut first_eos, true).unwrap();
+    filter.on_response_body(&mut ctx, &mut first_eos, true).await.unwrap();
     assert!(
         first_eos.is_none(),
         "an agentic transition must suppress the intermediate terminal"
@@ -1367,7 +1367,10 @@ async fn logical_stream_suppresses_intermediate_terminal_and_normalizes_resumed_
             "sequence_number": 0
         }),
     ));
-    filter.on_response_body(&mut ctx, &mut resumed_created, false).unwrap();
+    filter
+        .on_response_body(&mut ctx, &mut resumed_created, false)
+        .await
+        .unwrap();
     assert!(
         resumed_created.is_none(),
         "resumed lifecycle creation must be suppressed"
@@ -1383,7 +1386,7 @@ async fn logical_stream_suppresses_intermediate_terminal_and_normalizes_resumed_
             "sequence_number": 1
         }),
     ));
-    filter.on_response_body(&mut ctx, &mut delta, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut delta, false).await.unwrap();
     let delta = String::from_utf8(delta.unwrap().to_vec()).unwrap();
     assert!(
         delta.contains(r#""response_id":"resp_first""#),
@@ -1452,7 +1455,10 @@ async fn logical_stream_suppresses_intermediate_terminal_and_normalizes_resumed_
             "sequence_number": 2
         }),
     ));
-    filter.on_response_body(&mut ctx, &mut final_terminal, false).unwrap();
+    filter
+        .on_response_body(&mut ctx, &mut final_terminal, false)
+        .await
+        .unwrap();
     assert!(final_terminal.is_none(), "final terminal should be held until EOS");
     ctx.extensions
         .get_mut::<ResponsesState>()
@@ -1460,7 +1466,7 @@ async fn logical_stream_suppresses_intermediate_terminal_and_normalizes_resumed_
         .accumulated_output
         .push(final_message);
     let mut final_eos = None;
-    filter.on_response_body(&mut ctx, &mut final_eos, true).unwrap();
+    filter.on_response_body(&mut ctx, &mut final_eos, true).await.unwrap();
     let final_eos = String::from_utf8(final_eos.unwrap().to_vec()).unwrap();
     assert!(
         final_eos.contains("event: response.completed"),
@@ -1519,7 +1525,7 @@ async fn logical_stream_synthesizes_missing_progress_for_local_and_model_declare
             "sequence_number": 0
         }),
     ));
-    filter.on_response_body(&mut ctx, &mut created, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut created, false).await.unwrap();
 
     let web_search_call = json!({
         "type": "web_search_call",
@@ -1536,14 +1542,14 @@ async fn logical_stream_synthesizes_missing_progress_for_local_and_model_declare
             "sequence_number": 1
         }),
     ));
-    filter.on_response_body(&mut ctx, &mut model_item, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut model_item, false).await.unwrap();
     ctx.filter_results
         .entry("openai_web_search_dispatch")
         .or_default()
         .set("action", "loop")
         .unwrap();
     let mut first_eos = None;
-    filter.on_response_body(&mut ctx, &mut first_eos, true).unwrap();
+    filter.on_response_body(&mut ctx, &mut first_eos, true).await.unwrap();
 
     // Resume: the model's web_search_call was upserted in place; a locally
     // executed mcp_call and a web_search_call absent from any upstream stream
@@ -1566,7 +1572,10 @@ async fn logical_stream_synthesizes_missing_progress_for_local_and_model_declare
             "sequence_number": 0
         }),
     ));
-    filter.on_response_body(&mut ctx, &mut resumed_created, false).unwrap();
+    filter
+        .on_response_body(&mut ctx, &mut resumed_created, false)
+        .await
+        .unwrap();
     assert!(
         resumed_created.is_none(),
         "resumed lifecycle creation must be suppressed"
@@ -1582,7 +1591,7 @@ async fn logical_stream_synthesizes_missing_progress_for_local_and_model_declare
             "sequence_number": 1
         }),
     ));
-    filter.on_response_body(&mut ctx, &mut delta, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut delta, false).await.unwrap();
     let delta = String::from_utf8(delta.unwrap().to_vec()).unwrap();
     assert!(
         delta.contains("mcp_local_1"),
@@ -1644,7 +1653,7 @@ async fn logical_stream_synthesizes_missing_progress_for_local_and_model_declare
             "sequence_number": 2
         }),
     ));
-    filter.on_response_body(&mut ctx, &mut delta2, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut delta2, false).await.unwrap();
     let delta2 = String::from_utf8(delta2.unwrap().to_vec()).unwrap();
     assert!(
         !delta2.contains("mcp_local_1") && !delta2.contains("ws_local_2") && !delta2.contains("ws_model_1"),
@@ -1673,19 +1682,19 @@ async fn logical_stream_suppresses_malformed_chunk_and_emits_terminal_error() {
             "sequence_number": 0
         }),
     ));
-    filter.on_response_body(&mut ctx, &mut created, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut created, false).await.unwrap();
 
     let mut malformed = Some(Bytes::from(
         "event: response.output_text.delta\ndata: {\"response_id\":\"resp_second\",bad}\n\n",
     ));
-    filter.on_response_body(&mut ctx, &mut malformed, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut malformed, false).await.unwrap();
     assert!(
         malformed.is_none(),
         "a malformed logical-stream chunk must never bypass normalization"
     );
 
     let mut eos = None;
-    filter.on_response_body(&mut ctx, &mut eos, true).unwrap();
+    filter.on_response_body(&mut ctx, &mut eos, true).await.unwrap();
     let eos = String::from_utf8(eos.unwrap().to_vec()).unwrap();
     assert!(
         eos.contains("event: error"),
@@ -1706,13 +1715,13 @@ async fn logical_stream_suppresses_malformed_chunk_and_emits_terminal_error() {
 async fn logical_stream_rejects_event_type_line_injection() {
     for delimiter in ["\r", "\n", "\r\n"] {
         let filter = make_filter();
-        let mut ctx = arm_plain_stream(&filter);
+        let mut ctx = arm_plain_stream(&filter).await;
         let payload = json!({"type": format!("future{delimiter}data: {{}}{delimiter}{delimiter}event: injected")});
         let mut chunk = Some(Bytes::from(format!("data: {payload}\n\n")));
-        filter.on_response_body(&mut ctx, &mut chunk, false).unwrap();
+        filter.on_response_body(&mut ctx, &mut chunk, false).await.unwrap();
         assert!(chunk.is_none(), "unsafe event must not be forwarded");
         let mut eos = None;
-        filter.on_response_body(&mut ctx, &mut eos, true).unwrap();
+        filter.on_response_body(&mut ctx, &mut eos, true).await.unwrap();
         let output = String::from_utf8(eos.unwrap().to_vec()).unwrap();
         assert!(output.contains("event: error"));
         assert!(!output.contains("injected"));
@@ -1722,7 +1731,7 @@ async fn logical_stream_rejects_event_type_line_injection() {
 
 /// Arm a plain streaming logical-stream context (no hosted tools) for the given
 /// filter, then feed a `response.created` opener. Returns the armed context.
-fn arm_plain_stream(filter: &StreamEventsFilter) -> praxis_filter::HttpFilterContext<'static> {
+async fn arm_plain_stream(filter: &StreamEventsFilter) -> praxis_filter::HttpFilterContext<'static> {
     let req = make_request(http::Method::POST, "/v1/responses");
     let mut ctx = make_filter_context(Box::leak(Box::new(req)));
     ctx.set_subrequest_response_mode(SubRequestResponseMode::Streaming);
@@ -1741,7 +1750,7 @@ fn arm_plain_stream(filter: &StreamEventsFilter) -> praxis_filter::HttpFilterCon
             "sequence_number": 0
         }),
     ));
-    filter.on_response_body(&mut ctx, &mut created, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut created, false).await.unwrap();
     ctx
 }
 
@@ -1761,12 +1770,12 @@ async fn accumulation_byte_budget_fails_closed_across_chunks() {
     // max_buffer_bytes), but their aggregate crosses the byte ceiling: the
     // stream must fail closed once the running total exceeds it (#556).
     let filter = make_filter_from("max_accumulated_bytes: 400");
-    let mut ctx = arm_plain_stream(&filter);
+    let mut ctx = arm_plain_stream(&filter).await;
 
     let mut failed = false;
     for i in 0..50 {
         let mut chunk = Some(output_item_added_chunk(i));
-        filter.on_response_body(&mut ctx, &mut chunk, false).unwrap();
+        filter.on_response_body(&mut ctx, &mut chunk, false).await.unwrap();
         if chunk.is_none() {
             failed = true;
             break;
@@ -1912,7 +1921,7 @@ async fn staged_byte_budget_fails_closed_without_committing_delivery() {
         "response.created",
         &json!({"response": {"id": "resp_staged", "status": "in_progress", "output": []}, "sequence_number": 0}),
     ));
-    filter.on_response_body(&mut ctx, &mut created, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut created, false).await.unwrap();
 
     // The shell opening at index 0 is deferred (suppressed → pending opening).
     let mut shell_added = Some(make_sse_chunk(
@@ -1922,14 +1931,17 @@ async fn staged_byte_budget_fails_closed_without_committing_delivery() {
             "item": {"type": "function_call", "id": "fc_sh", "call_id": "call_sh", "name": "shell", "arguments": ""}
         }),
     ));
-    filter.on_response_body(&mut ctx, &mut shell_added, false).unwrap();
+    filter
+        .on_response_body(&mut ctx, &mut shell_added, false)
+        .await
+        .unwrap();
 
     // A later message opens and is held behind the deferred shell (staged, not rejected).
     let mut msg_added = Some(make_sse_chunk(
         "response.output_item.added",
         &json!({"output_index": 1, "item": {"type": "message", "id": "msg_1", "role": "assistant", "content": []}}),
     ));
-    filter.on_response_body(&mut ctx, &mut msg_added, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut msg_added, false).await.unwrap();
     assert_eq!(
         ctx.filter_metadata.get("responses.stream_parse_error"),
         None,
@@ -1958,7 +1970,7 @@ async fn staged_byte_budget_fails_closed_without_committing_delivery() {
         &json!({"output_index": 1, "item_id": "msg_1", "content_index": 0, "delta": "x".repeat(4096)}),
     ));
     let mut overflow = Some(Bytes::from(combined));
-    filter.on_response_body(&mut ctx, &mut overflow, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut overflow, false).await.unwrap();
     assert!(overflow.is_none(), "the staged-overflow chunk must emit nothing");
     assert_eq!(
         ctx.filter_metadata.get("responses.stream_parse_error"),
@@ -1987,7 +1999,7 @@ async fn staged_byte_budget_fails_closed_without_committing_delivery() {
             "item": {"type": "message", "id": "msg_1", "role": "assistant", "status": "completed", "content": []}
         }),
     ));
-    filter.on_response_body(&mut ctx, &mut later, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut later, false).await.unwrap();
     assert!(later.is_none(), "a poisoned stream must drop subsequent chunks");
 }
 
@@ -1996,16 +2008,16 @@ async fn accumulation_item_count_budget_fails_closed() {
     // The item-count dimension trips independently of the byte ceiling: with a
     // generous byte cap, the third output item exceeds max_output_items: 2.
     let filter = make_filter_from("max_output_items: 2\nmax_accumulated_bytes: 67108864");
-    let mut ctx = arm_plain_stream(&filter);
+    let mut ctx = arm_plain_stream(&filter).await;
 
     for i in 0..2 {
         let mut chunk = Some(output_item_added_chunk(i));
-        filter.on_response_body(&mut ctx, &mut chunk, false).unwrap();
+        filter.on_response_body(&mut ctx, &mut chunk, false).await.unwrap();
         assert!(chunk.is_some(), "items within the count cap must pass through");
     }
 
     let mut overflow = Some(output_item_added_chunk(2));
-    filter.on_response_body(&mut ctx, &mut overflow, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut overflow, false).await.unwrap();
     assert!(overflow.is_none(), "the item past the count cap must fail closed");
     assert_eq!(
         ctx.filter_metadata.get("responses.skip_persist"),
@@ -2020,14 +2032,14 @@ async fn accumulation_budget_poisons_subsequent_terminal() {
     // itself not charged) must not resurrect the stream and commit a success,
     // so the store never persists a poisoned response.
     let filter = make_filter_from("max_output_items: 1\nmax_accumulated_bytes: 67108864");
-    let mut ctx = arm_plain_stream(&filter);
+    let mut ctx = arm_plain_stream(&filter).await;
 
     let mut first = Some(output_item_added_chunk(0));
-    filter.on_response_body(&mut ctx, &mut first, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut first, false).await.unwrap();
     assert!(first.is_some(), "the first item is within the count cap");
 
     let mut second = Some(output_item_added_chunk(1));
-    filter.on_response_body(&mut ctx, &mut second, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut second, false).await.unwrap();
     assert!(second.is_none(), "the second item overflows the count cap");
 
     let mut completed = Some(make_sse_chunk(
@@ -2037,7 +2049,7 @@ async fn accumulation_budget_poisons_subsequent_terminal() {
             "sequence_number": 5
         }),
     ));
-    filter.on_response_body(&mut ctx, &mut completed, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut completed, false).await.unwrap();
     assert!(
         completed.is_none(),
         "a terminal event after budget overflow must stay suppressed"
@@ -2088,12 +2100,12 @@ async fn accumulation_charges_local_tool_progress_events() {
     // charge they escaped the aggregate ceiling entirely. Each must now count
     // against the byte budget so distinct `item_id`s cannot exhaust memory (#556).
     let filter = make_filter_from("max_accumulated_bytes: 400");
-    let mut ctx = arm_plain_stream(&filter);
+    let mut ctx = arm_plain_stream(&filter).await;
 
     let mut failed = false;
     for i in 0..50 {
         let mut chunk = Some(web_search_progress_chunk(i));
-        filter.on_response_body(&mut ctx, &mut chunk, false).unwrap();
+        filter.on_response_body(&mut ctx, &mut chunk, false).await.unwrap();
         if chunk.is_none() {
             failed = true;
             break;
@@ -2122,12 +2134,12 @@ async fn accumulation_charges_tool_call_argument_bytes() {
     // vuln, whose key count was unbounded — is charged through the same byte
     // budget: many distinct function-call deltas must fail the stream closed.
     let filter = make_filter_from("max_accumulated_bytes: 400");
-    let mut ctx = arm_plain_stream(&filter);
+    let mut ctx = arm_plain_stream(&filter).await;
 
     let mut failed = false;
     for i in 0..50 {
         let mut chunk = Some(function_call_delta_chunk(i));
-        filter.on_response_body(&mut ctx, &mut chunk, false).unwrap();
+        filter.on_response_body(&mut ctx, &mut chunk, false).await.unwrap();
         if chunk.is_none() {
             failed = true;
             break;
@@ -2148,16 +2160,16 @@ async fn accumulation_count_charges_output_item_done() {
     // must bump the item counter too; a done-only stream cannot bypass the count
     // cap. With a generous byte cap, the third done item trips max_output_items: 2.
     let filter = make_filter_from("max_output_items: 2\nmax_accumulated_bytes: 67108864");
-    let mut ctx = arm_plain_stream(&filter);
+    let mut ctx = arm_plain_stream(&filter).await;
 
     for i in 0..2 {
         let mut chunk = Some(output_item_done_chunk(i));
-        filter.on_response_body(&mut ctx, &mut chunk, false).unwrap();
+        filter.on_response_body(&mut ctx, &mut chunk, false).await.unwrap();
         assert!(chunk.is_some(), "done items within the count cap must pass through");
     }
 
     let mut overflow = Some(output_item_done_chunk(2));
-    filter.on_response_body(&mut ctx, &mut overflow, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut overflow, false).await.unwrap();
     assert!(overflow.is_none(), "the done item past the count cap must fail closed");
     assert_eq!(
         ctx.filter_metadata.get("responses.skip_persist"),
@@ -2191,10 +2203,10 @@ async fn accumulation_count_dedups_added_done_pair() {
     // `max_output_items: 1`. Regression for the per-envelope double count, where
     // `added` and `done` each bumped a separate counter (#556 review finding 3).
     let filter = make_filter_from("max_output_items: 1\nmax_accumulated_bytes: 67108864");
-    let mut ctx = arm_plain_stream(&filter);
+    let mut ctx = arm_plain_stream(&filter).await;
 
     let mut added = Some(output_item_added_chunk(0));
-    filter.on_response_body(&mut ctx, &mut added, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut added, false).await.unwrap();
     assert!(added.is_some(), "the added envelope is the single retained item");
 
     // Same id and output_index: `done` replaces the item in place, so the retained
@@ -2206,7 +2218,7 @@ async fn accumulation_count_dedups_added_done_pair() {
             "output_index": 0,
         }),
     ));
-    filter.on_response_body(&mut ctx, &mut done, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut done, false).await.unwrap();
     assert!(
         done.is_some(),
         "a matched added/done pair is one item and must not trip the count cap"
@@ -2221,7 +2233,7 @@ async fn accumulation_count_dedups_added_done_pair() {
 #[tokio::test]
 async fn unknown_function_call_id_does_not_mutate_item_at_supplied_index() {
     let filter = make_filter_from("max_accumulated_bytes: 65536");
-    let mut ctx = arm_plain_stream(&filter);
+    let mut ctx = arm_plain_stream(&filter).await;
     let mut added = Some(make_sse_chunk(
         "response.output_item.added",
         &json!({
@@ -2229,13 +2241,13 @@ async fn unknown_function_call_id_does_not_mutate_item_at_supplied_index() {
             "output_index": 0,
         }),
     ));
-    filter.on_response_body(&mut ctx, &mut added, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut added, false).await.unwrap();
 
     let mut done = Some(make_sse_chunk(
         "response.function_call_arguments.done",
         &json!({"item_id": "fc_unknown", "output_index": 0, "arguments": "wrong"}),
     ));
-    filter.on_response_body(&mut ctx, &mut done, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut done, false).await.unwrap();
     let state = ctx.extensions.get::<ResponsesState>().unwrap();
     assert_eq!(state.output_items()[0]["arguments"], "");
     assert_eq!(state.output_items()[0]["status"], "in_progress");
@@ -2244,7 +2256,7 @@ async fn unknown_function_call_id_does_not_mutate_item_at_supplied_index() {
 #[tokio::test]
 async fn repeated_function_call_done_reuses_one_output_item() {
     let filter = make_filter_from("max_accumulated_bytes: 65536");
-    let mut ctx = arm_plain_stream(&filter);
+    let mut ctx = arm_plain_stream(&filter).await;
     let mut added = Some(make_sse_chunk(
         "response.output_item.added",
         &json!({
@@ -2252,7 +2264,7 @@ async fn repeated_function_call_done_reuses_one_output_item() {
             "output_index": 0,
         }),
     ));
-    filter.on_response_body(&mut ctx, &mut added, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut added, false).await.unwrap();
     assert!(added.is_some());
 
     for _ in 0..50 {
@@ -2260,7 +2272,7 @@ async fn repeated_function_call_done_reuses_one_output_item() {
             "response.function_call_arguments.done",
             &json!({"output_index": 0, "arguments": "{}"}),
         ));
-        filter.on_response_body(&mut ctx, &mut done, false).unwrap();
+        filter.on_response_body(&mut ctx, &mut done, false).await.unwrap();
         assert!(
             done.is_some(),
             "repeated completion must not clone the full output item"
@@ -2278,7 +2290,7 @@ async fn repeated_function_call_done_reuses_one_output_item() {
 #[tokio::test]
 async fn coalesced_function_call_done_reuses_one_output_item() {
     let filter = make_filter_from("max_accumulated_bytes: 65536");
-    let mut ctx = arm_plain_stream(&filter);
+    let mut ctx = arm_plain_stream(&filter).await;
     let mut coalesced = Vec::new();
     coalesced.extend_from_slice(&make_sse_chunk(
         "response.output_item.added",
@@ -2294,7 +2306,7 @@ async fn coalesced_function_call_done_reuses_one_output_item() {
         ));
     }
     let mut chunk = Some(Bytes::from(coalesced));
-    filter.on_response_body(&mut ctx, &mut chunk, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut chunk, false).await.unwrap();
     assert!(chunk.is_some(), "a coalesced batch must retain one completed item");
     assert_ne!(ctx.filter_metadata.get("responses.skip_persist"), Some("true"));
     let state = ctx.extensions.get::<ResponsesState>().unwrap();
@@ -2304,7 +2316,7 @@ async fn coalesced_function_call_done_reuses_one_output_item() {
 #[tokio::test]
 async fn mismatched_announced_index_still_updates_the_real_output_item() {
     let filter = make_filter_from("max_accumulated_bytes: 65536");
-    let mut ctx = arm_plain_stream(&filter);
+    let mut ctx = arm_plain_stream(&filter).await;
     let mut coalesced = Vec::new();
     coalesced.extend_from_slice(&make_sse_chunk(
         "response.output_item.added",
@@ -2320,7 +2332,7 @@ async fn mismatched_announced_index_still_updates_the_real_output_item() {
         ));
     }
     let mut chunk = Some(Bytes::from(coalesced));
-    filter.on_response_body(&mut ctx, &mut chunk, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut chunk, false).await.unwrap();
     assert!(chunk.is_some());
     assert_ne!(ctx.filter_metadata.get("responses.skip_persist"), Some("true"));
     let state = ctx.extensions.get::<ResponsesState>().unwrap();
@@ -2338,7 +2350,7 @@ async fn accumulation_argument_done_without_item_is_incremental() {
     // nothing. A large such chunk must be processed without spurious overflow and
     // without retaining any tool call.
     let filter = make_filter_from("max_accumulated_bytes: 67108864\nmax_events: 100000");
-    let mut ctx = arm_plain_stream(&filter);
+    let mut ctx = arm_plain_stream(&filter).await;
 
     let mut coalesced = Vec::new();
     for _ in 0..20_000 {
@@ -2349,7 +2361,7 @@ async fn accumulation_argument_done_without_item_is_incremental() {
     }
 
     let mut chunk = Some(Bytes::from(coalesced));
-    filter.on_response_body(&mut ctx, &mut chunk, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut chunk, false).await.unwrap();
 
     // No matching output item ever existed, so nothing was cloned or charged as a
     // clone and the stream is not failed closed.
@@ -2373,11 +2385,11 @@ async fn count_overflow_rejects_before_recording_local_tool_milestone() {
     // the executed tool from the client-visible stream. The count guard now runs
     // between accumulation and milestone recording (#556 review finding).
     let filter = make_filter_from("max_output_items: 1\nmax_accumulated_bytes: 67108864");
-    let mut ctx = arm_plain_stream(&filter);
+    let mut ctx = arm_plain_stream(&filter).await;
 
     // Round-0 item fills the single-item cap.
     let mut first = Some(output_item_added_chunk(0));
-    filter.on_response_body(&mut ctx, &mut first, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut first, false).await.unwrap();
     assert!(first.is_some(), "the first item is within the count cap");
 
     // One chunk: a local-tool progress frame (which would record a milestone for
@@ -2387,7 +2399,7 @@ async fn count_overflow_rejects_before_recording_local_tool_milestone() {
     combined.extend_from_slice(&web_search_progress_chunk(1));
     combined.extend_from_slice(&output_item_added_chunk(1));
     let mut chunk = Some(Bytes::from(combined));
-    filter.on_response_body(&mut ctx, &mut chunk, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut chunk, false).await.unwrap();
     assert!(chunk.is_none(), "the overflowing chunk must fail closed");
     assert_eq!(
         ctx.filter_metadata.get("responses.skip_persist"),
@@ -2412,9 +2424,12 @@ async fn accumulation_byte_budget_spans_irr_rounds() {
     // Measure what one output item charges so the cap can admit two items but
     // reject the third, independent of the exact wire size.
     let probe = make_filter_from("max_accumulated_bytes: 67108864");
-    let mut probe_ctx = arm_plain_stream(&probe);
+    let mut probe_ctx = arm_plain_stream(&probe).await;
     let mut probe_chunk = Some(output_item_added_chunk(0));
-    probe.on_response_body(&mut probe_ctx, &mut probe_chunk, false).unwrap();
+    probe
+        .on_response_body(&mut probe_ctx, &mut probe_chunk, false)
+        .await
+        .unwrap();
     let per_item = probe_ctx
         .extensions
         .get::<ResponsesState>()
@@ -2425,11 +2440,11 @@ async fn accumulation_byte_budget_spans_irr_rounds() {
     // Two items fit; the third does not (2*per_item <= cap < 3*per_item).
     let cap = per_item * 2 + 1;
     let filter = make_filter_from(&format!("max_accumulated_bytes: {cap}"));
-    let mut ctx = arm_plain_stream(&filter);
+    let mut ctx = arm_plain_stream(&filter).await;
 
     for i in 0..2 {
         let mut chunk = Some(output_item_added_chunk(i));
-        filter.on_response_body(&mut ctx, &mut chunk, false).unwrap();
+        filter.on_response_body(&mut ctx, &mut chunk, false).await.unwrap();
         assert!(chunk.is_some(), "round-0 items stay under the aggregate cap");
     }
 
@@ -2444,7 +2459,7 @@ async fn accumulation_byte_budget_spans_irr_rounds() {
 
     // Round 1: one more item crosses the cap because round-0 bytes still count.
     let mut overflow = Some(output_item_added_chunk(2));
-    filter.on_response_body(&mut ctx, &mut overflow, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut overflow, false).await.unwrap();
     assert!(
         overflow.is_none(),
         "bytes charged in round 0 must carry into round 1 and fail the stream closed"
@@ -2464,7 +2479,7 @@ async fn accumulation_terminal_snapshot_charged_against_byte_budget() {
     // rather than slip through just because it fits `max_buffer_bytes`. Regression
     // for the uncharged terminal snapshot (#556 review finding 2).
     let filter = make_filter_from("max_accumulated_bytes: 500\nmax_output_items: 100000");
-    let mut ctx = arm_plain_stream(&filter);
+    let mut ctx = arm_plain_stream(&filter).await;
 
     let big_text = "x".repeat(2000);
     let mut completed = Some(make_sse_chunk(
@@ -2482,7 +2497,7 @@ async fn accumulation_terminal_snapshot_charged_against_byte_budget() {
             "sequence_number": 9
         }),
     ));
-    filter.on_response_body(&mut ctx, &mut completed, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut completed, false).await.unwrap();
     assert!(
         completed.is_none(),
         "a terminal snapshot larger than the byte ceiling must fail the stream closed"
@@ -2541,14 +2556,14 @@ async fn arm_resumed_round_with_accumulated(
             "sequence_number": 0
         }),
     ));
-    filter.on_response_body(&mut ctx, &mut created, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut created, false).await.unwrap();
     ctx.filter_results
         .entry(loop_filter)
         .or_default()
         .set("action", "loop")
         .unwrap();
     let mut first_eos = None;
-    filter.on_response_body(&mut ctx, &mut first_eos, true).unwrap();
+    filter.on_response_body(&mut ctx, &mut first_eos, true).await.unwrap();
 
     let state = ctx.extensions.get_mut::<ResponsesState>().unwrap();
     state.iteration = 1;
@@ -2561,7 +2576,7 @@ async fn arm_resumed_round_with_accumulated(
 }
 
 /// Drive one resumed model text delta and return the normalized SSE it produced.
-fn resumed_text_delta(filter: &dyn HttpFilter, ctx: &mut praxis_filter::HttpFilterContext<'_>) -> String {
+async fn resumed_text_delta(filter: &dyn HttpFilter, ctx: &mut praxis_filter::HttpFilterContext<'_>) -> String {
     let mut resumed_created = Some(make_sse_chunk(
         "response.created",
         &json!({
@@ -2569,7 +2584,7 @@ fn resumed_text_delta(filter: &dyn HttpFilter, ctx: &mut praxis_filter::HttpFilt
             "sequence_number": 0
         }),
     ));
-    filter.on_response_body(ctx, &mut resumed_created, false).unwrap();
+    filter.on_response_body(ctx, &mut resumed_created, false).await.unwrap();
     let mut delta = Some(make_sse_chunk(
         "response.output_text.delta",
         &json!({
@@ -2580,7 +2595,7 @@ fn resumed_text_delta(filter: &dyn HttpFilter, ctx: &mut praxis_filter::HttpFilt
             "sequence_number": 1
         }),
     ));
-    filter.on_response_body(ctx, &mut delta, false).unwrap();
+    filter.on_response_body(ctx, &mut delta, false).await.unwrap();
     String::from_utf8(delta.unwrap().to_vec()).unwrap()
 }
 
@@ -2598,7 +2613,7 @@ async fn logical_stream_failed_mcp_call_emits_failed_outcome_event() {
     )
     .await;
 
-    let delta = resumed_text_delta(&filter, &mut ctx);
+    let delta = resumed_text_delta(&filter, &mut ctx).await;
     assert!(
         delta.contains("event: response.mcp_call.in_progress"),
         "a failed MCP call still emits an in_progress event first: {delta}"
@@ -2636,7 +2651,7 @@ async fn logical_stream_successful_mcp_list_tools_emits_lifecycle_events() {
     )
     .await;
 
-    let delta = resumed_text_delta(&filter, &mut ctx);
+    let delta = resumed_text_delta(&filter, &mut ctx).await;
     assert!(
         delta.contains("event: response.output_item.added") && delta.contains("event: response.output_item.done"),
         "a locally generated listing must surface as incremental output-item events: {delta}"
@@ -2710,7 +2725,7 @@ async fn logical_stream_flushes_index_zero_local_item_on_iteration_zero_resume()
             "sequence_number": 0
         }),
     ));
-    filter.on_response_body(&mut ctx, &mut created, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut created, false).await.unwrap();
     let created = String::from_utf8(created.unwrap().to_vec()).unwrap();
     assert!(
         created.contains("event: response.created"),
@@ -2733,7 +2748,7 @@ async fn logical_stream_flushes_index_zero_local_item_on_iteration_zero_resume()
             "sequence_number": 1
         }),
     ));
-    filter.on_response_body(&mut ctx, &mut delta, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut delta, false).await.unwrap();
     let delta = String::from_utf8(delta.unwrap().to_vec()).unwrap();
 
     assert!(
@@ -2828,7 +2843,7 @@ async fn logical_stream_synthesizes_mcp_list_tools_discovery_lifecycle_at_iterat
             "sequence_number": 0
         }),
     ));
-    filter.on_response_body(&mut ctx, &mut created, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut created, false).await.unwrap();
     let created = String::from_utf8(created.unwrap().to_vec()).unwrap();
     assert!(
         created.contains("event: response.created") && !created.contains("mcpl_0"),
@@ -2847,7 +2862,7 @@ async fn logical_stream_synthesizes_mcp_list_tools_discovery_lifecycle_at_iterat
             "sequence_number": 1
         }),
     ));
-    filter.on_response_body(&mut ctx, &mut delta, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut delta, false).await.unwrap();
     let delta = String::from_utf8(delta.unwrap().to_vec()).unwrap();
 
     // The full canonical discovery lifecycle must be synthesized, in order.
@@ -2929,7 +2944,7 @@ async fn logical_stream_forwards_backend_native_mcp_list_tools_lifecycle() {
             "sequence_number": 0
         }),
     ));
-    filter.on_response_body(&mut ctx, &mut created, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut created, false).await.unwrap();
 
     let listing = json!({
         "id": "mcpl_native",
@@ -2961,7 +2976,7 @@ async fn logical_stream_forwards_backend_native_mcp_list_tools_lifecycle() {
     let mut forwarded = String::new();
     for (event_type, payload) in native_events {
         let mut chunk = Some(make_sse_chunk(event_type, &payload));
-        filter.on_response_body(&mut ctx, &mut chunk, false).unwrap();
+        filter.on_response_body(&mut ctx, &mut chunk, false).await.unwrap();
         if let Some(bytes) = chunk {
             forwarded.push_str(core::str::from_utf8(&bytes).unwrap());
         }
@@ -3030,7 +3045,7 @@ async fn logical_stream_forwards_backend_native_mcp_list_tools_failed_lifecycle(
             "sequence_number": 0
         }),
     ));
-    filter.on_response_body(&mut ctx, &mut created, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut created, false).await.unwrap();
 
     // The failed listing surfaces a non-null `error` on the item, as the backend does.
     let listing = json!({
@@ -3063,7 +3078,7 @@ async fn logical_stream_forwards_backend_native_mcp_list_tools_failed_lifecycle(
     let mut forwarded = String::new();
     for (event_type, payload) in native_events {
         let mut chunk = Some(make_sse_chunk(event_type, &payload));
-        filter.on_response_body(&mut ctx, &mut chunk, false).unwrap();
+        filter.on_response_body(&mut ctx, &mut chunk, false).await.unwrap();
         if let Some(bytes) = chunk {
             forwarded.push_str(core::str::from_utf8(&bytes).unwrap());
         }
@@ -3125,7 +3140,7 @@ async fn logical_stream_synthesizes_progress_for_model_declared_item_without_rep
             "sequence_number": 0
         }),
     ));
-    filter.on_response_body(&mut ctx, &mut created, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut created, false).await.unwrap();
 
     // Round 0: the model streams the placeholder search as `in_progress`.
     let mut model_item = Some(make_sse_chunk(
@@ -3137,14 +3152,14 @@ async fn logical_stream_synthesizes_progress_for_model_declared_item_without_rep
             "sequence_number": 1
         }),
     ));
-    filter.on_response_body(&mut ctx, &mut model_item, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut model_item, false).await.unwrap();
     ctx.filter_results
         .entry("openai_web_search_dispatch")
         .or_default()
         .set("action", "loop")
         .unwrap();
     let mut first_eos = None;
-    filter.on_response_body(&mut ctx, &mut first_eos, true).unwrap();
+    filter.on_response_body(&mut ctx, &mut first_eos, true).await.unwrap();
 
     // Resume: the same id is now completed locally under the same output index.
     let state = ctx.extensions.get_mut::<ResponsesState>().unwrap();
@@ -3154,7 +3169,7 @@ async fn logical_stream_synthesizes_progress_for_model_declared_item_without_rep
     ctx.filter_results.remove("openai_web_search_dispatch");
     filter.arm(&mut ctx);
 
-    let delta = resumed_text_delta(&filter, &mut ctx);
+    let delta = resumed_text_delta(&filter, &mut ctx).await;
     assert!(
         delta.contains("event: response.web_search_call.completed"),
         "a locally completed web search must emit a completed outcome event: {delta}"
@@ -3207,7 +3222,7 @@ async fn logical_stream_synthesizes_progress_when_model_streams_added_then_done_
             "sequence_number": 0
         }),
     ));
-    filter.on_response_body(&mut ctx, &mut created, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut created, false).await.unwrap();
 
     // Round 0: the model streams both `output_item.added` and `output_item.done`
     // for the placeholder search, but no `response.web_search_call.*` events.
@@ -3221,7 +3236,10 @@ async fn logical_stream_synthesizes_progress_when_model_streams_added_then_done_
             "sequence_number": 1
         }),
     ));
-    filter.on_response_body(&mut ctx, &mut model_added, false).unwrap();
+    filter
+        .on_response_body(&mut ctx, &mut model_added, false)
+        .await
+        .unwrap();
     let mut model_done = Some(make_sse_chunk(
         "response.output_item.done",
         &json!({
@@ -3231,7 +3249,7 @@ async fn logical_stream_synthesizes_progress_when_model_streams_added_then_done_
             "sequence_number": 2
         }),
     ));
-    filter.on_response_body(&mut ctx, &mut model_done, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut model_done, false).await.unwrap();
     assert!(
         model_done.is_none(),
         "the premature round-0 output_item.done for a locally executed tool must be suppressed"
@@ -3242,7 +3260,7 @@ async fn logical_stream_synthesizes_progress_when_model_streams_added_then_done_
         .set("action", "loop")
         .unwrap();
     let mut first_eos = None;
-    filter.on_response_body(&mut ctx, &mut first_eos, true).unwrap();
+    filter.on_response_body(&mut ctx, &mut first_eos, true).await.unwrap();
 
     // Resume: the same id is completed locally with content identical to the item
     // the model already finalized via `output_item.done`.
@@ -3253,7 +3271,7 @@ async fn logical_stream_synthesizes_progress_when_model_streams_added_then_done_
     ctx.filter_results.remove("openai_web_search_dispatch");
     filter.arm(&mut ctx);
 
-    let delta = resumed_text_delta(&filter, &mut ctx);
+    let delta = resumed_text_delta(&filter, &mut ctx).await;
     assert!(
         delta.contains("event: response.web_search_call.in_progress")
             && delta.contains("event: response.web_search_call.searching")
@@ -3310,7 +3328,7 @@ async fn logical_stream_does_not_resynthesize_progress_streamed_in_band_by_model
             "sequence_number": 0
         }),
     ));
-    filter.on_response_body(&mut ctx, &mut created, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut created, false).await.unwrap();
 
     let hosted_item = json!({
         "type": "web_search_call",
@@ -3328,7 +3346,10 @@ async fn logical_stream_does_not_resynthesize_progress_streamed_in_band_by_model
             "sequence_number": 1
         }),
     ));
-    filter.on_response_body(&mut ctx, &mut model_added, false).unwrap();
+    filter
+        .on_response_body(&mut ctx, &mut model_added, false)
+        .await
+        .unwrap();
     for (seq, event_type) in [
         (2, "response.web_search_call.in_progress"),
         (3, "response.web_search_call.searching"),
@@ -3338,7 +3359,7 @@ async fn logical_stream_does_not_resynthesize_progress_streamed_in_band_by_model
             event_type,
             &json!({"item_id": "ws_1", "output_index": 0, "sequence_number": seq}),
         ));
-        filter.on_response_body(&mut ctx, &mut progress, false).unwrap();
+        filter.on_response_body(&mut ctx, &mut progress, false).await.unwrap();
         assert!(
             progress.is_some(),
             "the model's in-band progress event must pass through: {event_type}"
@@ -3353,14 +3374,14 @@ async fn logical_stream_does_not_resynthesize_progress_streamed_in_band_by_model
             "sequence_number": 5
         }),
     ));
-    filter.on_response_body(&mut ctx, &mut model_done, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut model_done, false).await.unwrap();
     ctx.filter_results
         .entry("openai_web_search_dispatch")
         .or_default()
         .set("action", "loop")
         .unwrap();
     let mut first_eos = None;
-    filter.on_response_body(&mut ctx, &mut first_eos, true).unwrap();
+    filter.on_response_body(&mut ctx, &mut first_eos, true).await.unwrap();
 
     // Resume: the hosted item is carried in accumulated_output unchanged.
     let state = ctx.extensions.get_mut::<ResponsesState>().unwrap();
@@ -3370,7 +3391,7 @@ async fn logical_stream_does_not_resynthesize_progress_streamed_in_band_by_model
     ctx.filter_results.remove("openai_web_search_dispatch");
     filter.arm(&mut ctx);
 
-    let delta = resumed_text_delta(&filter, &mut ctx);
+    let delta = resumed_text_delta(&filter, &mut ctx).await;
     assert!(
         !delta.contains("ws_1"),
         "an item whose lifecycle streamed in-band must not be re-synthesized: {delta}"
@@ -3416,7 +3437,7 @@ async fn logical_stream_synthesizes_missing_phases_after_partial_in_band_lifecyc
             "sequence_number": 0
         }),
     ));
-    filter.on_response_body(&mut ctx, &mut created, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut created, false).await.unwrap();
 
     // Round 0: added, then ONLY the `in_progress` progress event, then a done.
     let completed_item = json!({"type": "web_search_call", "id": "ws_1", "status": "completed"});
@@ -3429,12 +3450,18 @@ async fn logical_stream_synthesizes_missing_phases_after_partial_in_band_lifecyc
             "sequence_number": 1
         }),
     ));
-    filter.on_response_body(&mut ctx, &mut model_added, false).unwrap();
+    filter
+        .on_response_body(&mut ctx, &mut model_added, false)
+        .await
+        .unwrap();
     let mut in_progress = Some(make_sse_chunk(
         "response.web_search_call.in_progress",
         &json!({"item_id": "ws_1", "output_index": 0, "sequence_number": 2}),
     ));
-    filter.on_response_body(&mut ctx, &mut in_progress, false).unwrap();
+    filter
+        .on_response_body(&mut ctx, &mut in_progress, false)
+        .await
+        .unwrap();
     assert!(
         in_progress.is_some(),
         "the model's in-band in_progress event must pass through to the client"
@@ -3448,7 +3475,7 @@ async fn logical_stream_synthesizes_missing_phases_after_partial_in_band_lifecyc
             "sequence_number": 3
         }),
     ));
-    filter.on_response_body(&mut ctx, &mut model_done, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut model_done, false).await.unwrap();
     assert!(
         model_done.is_none(),
         "a done that finalizes a still-partial local-tool lifecycle must be suppressed"
@@ -3459,7 +3486,7 @@ async fn logical_stream_synthesizes_missing_phases_after_partial_in_band_lifecyc
         .set("action", "loop")
         .unwrap();
     let mut first_eos = None;
-    filter.on_response_body(&mut ctx, &mut first_eos, true).unwrap();
+    filter.on_response_body(&mut ctx, &mut first_eos, true).await.unwrap();
 
     // Resume: the same id is completed locally with content identical to the item
     // the model already finalized via the suppressed `output_item.done`.
@@ -3470,7 +3497,7 @@ async fn logical_stream_synthesizes_missing_phases_after_partial_in_band_lifecyc
     ctx.filter_results.remove("openai_web_search_dispatch");
     filter.arm(&mut ctx);
 
-    let delta = resumed_text_delta(&filter, &mut ctx);
+    let delta = resumed_text_delta(&filter, &mut ctx).await;
     // The missing middle/terminal phases must be filled even though `in_progress`
     // already streamed and the item's content is byte-identical to round 0.
     assert!(
@@ -3531,7 +3558,7 @@ async fn logical_stream_fills_middle_phase_after_leading_in_band_progress() {
             "sequence_number": 0
         }),
     ));
-    filter.on_response_body(&mut ctx, &mut created, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut created, false).await.unwrap();
 
     let mut model_added = Some(make_sse_chunk(
         "response.output_item.added",
@@ -3542,12 +3569,18 @@ async fn logical_stream_fills_middle_phase_after_leading_in_band_progress() {
             "sequence_number": 1
         }),
     ));
-    filter.on_response_body(&mut ctx, &mut model_added, false).unwrap();
+    filter
+        .on_response_body(&mut ctx, &mut model_added, false)
+        .await
+        .unwrap();
     let mut in_progress = Some(make_sse_chunk(
         "response.web_search_call.in_progress",
         &json!({"item_id": "ws_1", "output_index": 0, "sequence_number": 2}),
     ));
-    filter.on_response_body(&mut ctx, &mut in_progress, false).unwrap();
+    filter
+        .on_response_body(&mut ctx, &mut in_progress, false)
+        .await
+        .unwrap();
     assert!(
         in_progress.is_some(),
         "the model's in-band in_progress event must pass through to the client"
@@ -3558,7 +3591,7 @@ async fn logical_stream_fills_middle_phase_after_leading_in_band_progress() {
         .set("action", "loop")
         .unwrap();
     let mut first_eos = None;
-    filter.on_response_body(&mut ctx, &mut first_eos, true).unwrap();
+    filter.on_response_body(&mut ctx, &mut first_eos, true).await.unwrap();
 
     // Resume: local execution completes the search (content changes to completed).
     let state = ctx.extensions.get_mut::<ResponsesState>().unwrap();
@@ -3568,7 +3601,7 @@ async fn logical_stream_fills_middle_phase_after_leading_in_band_progress() {
     ctx.filter_results.remove("openai_web_search_dispatch");
     filter.arm(&mut ctx);
 
-    let delta = resumed_text_delta(&filter, &mut ctx);
+    let delta = resumed_text_delta(&filter, &mut ctx).await;
     assert!(
         delta.contains("event: response.web_search_call.searching"),
         "the middle `searching` phase missing in-band must be synthesized, not dropped: {delta}"
@@ -3622,7 +3655,7 @@ async fn logical_stream_keeps_in_band_done_when_outcome_streams_without_searchin
             "sequence_number": 0
         }),
     ));
-    filter.on_response_body(&mut ctx, &mut created, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut created, false).await.unwrap();
 
     let completed_item = json!({"type": "web_search_call", "id": "ws_1", "status": "completed"});
     let mut model_added = Some(make_sse_chunk(
@@ -3634,13 +3667,19 @@ async fn logical_stream_keeps_in_band_done_when_outcome_streams_without_searchin
             "sequence_number": 1
         }),
     ));
-    filter.on_response_body(&mut ctx, &mut model_added, false).unwrap();
+    filter
+        .on_response_body(&mut ctx, &mut model_added, false)
+        .await
+        .unwrap();
 
     let mut in_progress = Some(make_sse_chunk(
         "response.web_search_call.in_progress",
         &json!({"item_id": "ws_1", "output_index": 0, "sequence_number": 2}),
     ));
-    filter.on_response_body(&mut ctx, &mut in_progress, false).unwrap();
+    filter
+        .on_response_body(&mut ctx, &mut in_progress, false)
+        .await
+        .unwrap();
     assert!(in_progress.is_some(), "the in-band in_progress event must pass through");
 
     // The backend jumps straight to `completed`, skipping the optional `searching`.
@@ -3648,7 +3687,7 @@ async fn logical_stream_keeps_in_band_done_when_outcome_streams_without_searchin
         "response.web_search_call.completed",
         &json!({"item_id": "ws_1", "output_index": 0, "sequence_number": 3}),
     ));
-    filter.on_response_body(&mut ctx, &mut completed, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut completed, false).await.unwrap();
     assert!(completed.is_some(), "the in-band completed event must pass through");
 
     let mut model_done = Some(make_sse_chunk(
@@ -3660,7 +3699,7 @@ async fn logical_stream_keeps_in_band_done_when_outcome_streams_without_searchin
             "sequence_number": 4
         }),
     ));
-    filter.on_response_body(&mut ctx, &mut model_done, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut model_done, false).await.unwrap();
     assert!(
         model_done.is_some(),
         "a done whose terminal phase already streamed in-band is authoritative and must pass through"
@@ -3672,7 +3711,7 @@ async fn logical_stream_keeps_in_band_done_when_outcome_streams_without_searchin
         .set("action", "loop")
         .unwrap();
     let mut first_eos = None;
-    filter.on_response_body(&mut ctx, &mut first_eos, true).unwrap();
+    filter.on_response_body(&mut ctx, &mut first_eos, true).await.unwrap();
 
     // Resume: the same id is completed locally with content identical to round 0.
     let state = ctx.extensions.get_mut::<ResponsesState>().unwrap();
@@ -3682,7 +3721,7 @@ async fn logical_stream_keeps_in_band_done_when_outcome_streams_without_searchin
     ctx.filter_results.remove("openai_web_search_dispatch");
     filter.arm(&mut ctx);
 
-    let delta = resumed_text_delta(&filter, &mut ctx);
+    let delta = resumed_text_delta(&filter, &mut ctx).await;
     assert!(
         !delta.contains("event: response.web_search_call.searching"),
         "a phase the backend skipped must not be back-filled after the outcome: {delta}"
@@ -3728,7 +3767,7 @@ async fn logical_stream_honors_skipped_leading_phase_when_only_searching_streame
             "sequence_number": 0
         }),
     ));
-    filter.on_response_body(&mut ctx, &mut created, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut created, false).await.unwrap();
 
     let mut model_added = Some(make_sse_chunk(
         "response.output_item.added",
@@ -3739,14 +3778,17 @@ async fn logical_stream_honors_skipped_leading_phase_when_only_searching_streame
             "sequence_number": 1
         }),
     ));
-    filter.on_response_body(&mut ctx, &mut model_added, false).unwrap();
+    filter
+        .on_response_body(&mut ctx, &mut model_added, false)
+        .await
+        .unwrap();
 
     // The backend streams `searching` without first streaming `in_progress`.
     let mut searching = Some(make_sse_chunk(
         "response.web_search_call.searching",
         &json!({"item_id": "ws_1", "output_index": 0, "sequence_number": 2}),
     ));
-    filter.on_response_body(&mut ctx, &mut searching, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut searching, false).await.unwrap();
     assert!(searching.is_some(), "the in-band searching event must pass through");
 
     ctx.filter_results
@@ -3755,7 +3797,7 @@ async fn logical_stream_honors_skipped_leading_phase_when_only_searching_streame
         .set("action", "loop")
         .unwrap();
     let mut first_eos = None;
-    filter.on_response_body(&mut ctx, &mut first_eos, true).unwrap();
+    filter.on_response_body(&mut ctx, &mut first_eos, true).await.unwrap();
 
     // Resume: local execution completes the search (content changes to completed).
     let state = ctx.extensions.get_mut::<ResponsesState>().unwrap();
@@ -3765,7 +3807,7 @@ async fn logical_stream_honors_skipped_leading_phase_when_only_searching_streame
     ctx.filter_results.remove("openai_web_search_dispatch");
     filter.arm(&mut ctx);
 
-    let delta = resumed_text_delta(&filter, &mut ctx);
+    let delta = resumed_text_delta(&filter, &mut ctx).await;
     assert!(
         delta.contains("event: response.web_search_call.completed"),
         "the still-owed terminal outcome must be synthesized: {delta}"
@@ -3817,7 +3859,7 @@ async fn logical_stream_reemits_outcome_when_local_item_gains_sources() {
     .await;
 
     // Round 1: the isolated web search is synthesized with its full lifecycle.
-    let first = resumed_text_delta(&filter, &mut ctx);
+    let first = resumed_text_delta(&filter, &mut ctx).await;
     assert!(
         first.contains("event: response.output_item.added")
             && first.contains("event: response.web_search_call.in_progress")
@@ -3843,7 +3885,7 @@ async fn logical_stream_reemits_outcome_when_local_item_gains_sources() {
     mark_accumulated_output_executed(state);
     filter.arm(&mut ctx);
 
-    let second = resumed_text_delta(&filter, &mut ctx);
+    let second = resumed_text_delta(&filter, &mut ctx).await;
     assert!(
         second.contains("blog.rust-lang.org"),
         "the re-emitted output_item.done must carry the newly added sources: {second}"
@@ -3973,7 +4015,7 @@ async fn logical_stream_finalizes_local_item_when_done_envelope_missing_and_cont
             "sequence_number": 0
         }),
     ));
-    filter.on_response_body(&mut ctx, &mut created, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut created, false).await.unwrap();
 
     // The backend announces the item already in its terminal (completed) form, then
     // streams every phase, so the content the client last saw matches the eventual
@@ -3988,7 +4030,10 @@ async fn logical_stream_finalizes_local_item_when_done_envelope_missing_and_cont
             "sequence_number": 1
         }),
     ));
-    filter.on_response_body(&mut ctx, &mut model_added, false).unwrap();
+    filter
+        .on_response_body(&mut ctx, &mut model_added, false)
+        .await
+        .unwrap();
 
     for (seq, phase) in [
         (2, "response.web_search_call.in_progress"),
@@ -3999,7 +4044,7 @@ async fn logical_stream_finalizes_local_item_when_done_envelope_missing_and_cont
             phase,
             &json!({"item_id": "ws_1", "output_index": 0, "sequence_number": seq}),
         ));
-        filter.on_response_body(&mut ctx, &mut chunk, false).unwrap();
+        filter.on_response_body(&mut ctx, &mut chunk, false).await.unwrap();
         assert!(chunk.is_some(), "the in-band {phase} event must pass through");
     }
 
@@ -4010,7 +4055,7 @@ async fn logical_stream_finalizes_local_item_when_done_envelope_missing_and_cont
         .set("action", "loop")
         .unwrap();
     let mut first_eos = None;
-    filter.on_response_body(&mut ctx, &mut first_eos, true).unwrap();
+    filter.on_response_body(&mut ctx, &mut first_eos, true).await.unwrap();
 
     // Resume: local execution yields the identical completed item.
     let state = ctx.extensions.get_mut::<ResponsesState>().unwrap();
@@ -4020,7 +4065,7 @@ async fn logical_stream_finalizes_local_item_when_done_envelope_missing_and_cont
     ctx.filter_results.remove("openai_web_search_dispatch");
     filter.arm(&mut ctx);
 
-    let delta = resumed_text_delta(&filter, &mut ctx);
+    let delta = resumed_text_delta(&filter, &mut ctx).await;
     assert_eq!(
         delta.matches("event: response.output_item.done").count(),
         1,
@@ -4069,7 +4114,7 @@ async fn logical_stream_finalizes_without_duplicating_terminal_phase_when_conten
             "sequence_number": 0
         }),
     ));
-    filter.on_response_body(&mut ctx, &mut created, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut created, false).await.unwrap();
 
     let mut model_added = Some(make_sse_chunk(
         "response.output_item.added",
@@ -4080,7 +4125,10 @@ async fn logical_stream_finalizes_without_duplicating_terminal_phase_when_conten
             "sequence_number": 1
         }),
     ));
-    filter.on_response_body(&mut ctx, &mut model_added, false).unwrap();
+    filter
+        .on_response_body(&mut ctx, &mut model_added, false)
+        .await
+        .unwrap();
 
     for (seq, phase) in [
         (2, "response.web_search_call.in_progress"),
@@ -4091,7 +4139,7 @@ async fn logical_stream_finalizes_without_duplicating_terminal_phase_when_conten
             phase,
             &json!({"item_id": "ws_1", "output_index": 0, "sequence_number": seq}),
         ));
-        filter.on_response_body(&mut ctx, &mut chunk, false).unwrap();
+        filter.on_response_body(&mut ctx, &mut chunk, false).await.unwrap();
         assert!(chunk.is_some(), "the in-band {phase} event must pass through");
     }
 
@@ -4102,7 +4150,7 @@ async fn logical_stream_finalizes_without_duplicating_terminal_phase_when_conten
         .set("action", "loop")
         .unwrap();
     let mut first_eos = None;
-    filter.on_response_body(&mut ctx, &mut first_eos, true).unwrap();
+    filter.on_response_body(&mut ctx, &mut first_eos, true).await.unwrap();
 
     // Resume: local execution completes the search, changing the item's content.
     let state = ctx.extensions.get_mut::<ResponsesState>().unwrap();
@@ -4117,7 +4165,7 @@ async fn logical_stream_finalizes_without_duplicating_terminal_phase_when_conten
     ctx.filter_results.remove("openai_web_search_dispatch");
     filter.arm(&mut ctx);
 
-    let delta = resumed_text_delta(&filter, &mut ctx);
+    let delta = resumed_text_delta(&filter, &mut ctx).await;
     assert_eq!(
         delta.matches("event: response.output_item.done").count(),
         1,
@@ -4151,11 +4199,11 @@ async fn logical_stream_error_still_flushes_pending_local_items() {
     let mut malformed = Some(Bytes::from(
         "event: response.output_text.delta\ndata: {\"response_id\":\"resp_b\",bad}\n\n",
     ));
-    filter.on_response_body(&mut ctx, &mut malformed, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut malformed, false).await.unwrap();
     assert!(malformed.is_none(), "a malformed resumed chunk must be suppressed");
 
     let mut eos = None;
-    filter.on_response_body(&mut ctx, &mut eos, true).unwrap();
+    filter.on_response_body(&mut ctx, &mut eos, true).await.unwrap();
     let eos = String::from_utf8(eos.unwrap().to_vec()).unwrap();
     assert!(
         eos.contains("mcp_pending_1"),
@@ -4201,14 +4249,14 @@ async fn logical_stream_multi_frame_parse_error_still_flushes_pending_local_item
         "event: response.output_text.delta\n",
         "data: {\"response_id\":\"resp_b\",bad}\n\n",
     )));
-    filter.on_response_body(&mut ctx, &mut chunk, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut chunk, false).await.unwrap();
     assert!(
         chunk.is_none(),
         "a chunk whose later frame is malformed must be discarded wholesale"
     );
 
     let mut eos = None;
-    filter.on_response_body(&mut ctx, &mut eos, true).unwrap();
+    filter.on_response_body(&mut ctx, &mut eos, true).await.unwrap();
     let eos = String::from_utf8(eos.unwrap().to_vec()).unwrap();
     assert!(
         eos.contains("mcp_pending_multi"),
@@ -4262,7 +4310,7 @@ async fn logical_stream_error_does_not_fabricate_lifecycle_for_unexecuted_placeh
             "sequence_number": 0
         }),
     ));
-    filter.on_response_body(&mut ctx, &mut created, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut created, false).await.unwrap();
     let mut added = Some(make_sse_chunk(
         "response.output_item.added",
         &json!({
@@ -4272,7 +4320,7 @@ async fn logical_stream_error_does_not_fabricate_lifecycle_for_unexecuted_placeh
             "sequence_number": 1
         }),
     ));
-    filter.on_response_body(&mut ctx, &mut added, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut added, false).await.unwrap();
 
     // Simulate `collect_streaming_output_items` copying the model placeholder into
     // `accumulated_output` on the failed round, with NO dispatch execution having
@@ -4287,10 +4335,10 @@ async fn logical_stream_error_does_not_fabricate_lifecycle_for_unexecuted_placeh
     let mut malformed = Some(Bytes::from(
         "event: response.output_text.delta\ndata: {\"response_id\":\"resp_a\",bad}\n\n",
     ));
-    filter.on_response_body(&mut ctx, &mut malformed, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut malformed, false).await.unwrap();
 
     let mut eos = None;
-    filter.on_response_body(&mut ctx, &mut eos, true).unwrap();
+    filter.on_response_body(&mut ctx, &mut eos, true).await.unwrap();
     let eos = String::from_utf8(eos.unwrap().to_vec()).unwrap();
     assert!(
         eos.contains("event: error"),
@@ -4328,7 +4376,7 @@ async fn terminal_event_writes_response_object() {
     });
 
     let mut body = Some(make_sse_chunk("response.completed", &response_payload));
-    filter.on_response_body(&mut ctx, &mut body, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut body, false).await.unwrap();
 
     let state = ctx.extensions.get::<ResponsesState>().unwrap();
     assert_eq!(state.response_object["id"], "resp_123");
@@ -4364,11 +4412,11 @@ async fn logical_terminal_only_output_survives_canonicalization() {
     });
 
     let mut terminal = Some(make_sse_chunk("response.completed", &completed));
-    filter.on_response_body(&mut ctx, &mut terminal, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut terminal, false).await.unwrap();
     assert!(terminal.is_none(), "the terminal event must be deferred until finalize");
 
     let mut eos = None;
-    filter.on_response_body(&mut ctx, &mut eos, true).unwrap();
+    filter.on_response_body(&mut ctx, &mut eos, true).await.unwrap();
     // `unwrap` (not `expect`) matches this module's test conventions; a `None`
     // here means finalize failed to emit the deferred terminal.
     let emitted = String::from_utf8(eos.unwrap().to_vec()).unwrap();
@@ -4417,7 +4465,7 @@ async fn deferred_terminal_arms_store_persistence_at_terminal_frame() {
     });
 
     let mut terminal = Some(make_sse_chunk("response.completed", &completed));
-    filter.on_response_body(&mut ctx, &mut terminal, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut terminal, false).await.unwrap();
     assert!(terminal.is_none(), "the terminal event must be deferred until finalize");
     assert!(
         !ctx.extensions
@@ -4428,7 +4476,7 @@ async fn deferred_terminal_arms_store_persistence_at_terminal_frame() {
     );
 
     let mut eos = None;
-    filter.on_response_body(&mut ctx, &mut eos, true).unwrap();
+    filter.on_response_body(&mut ctx, &mut eos, true).await.unwrap();
     assert!(eos.is_some(), "finalize must emit the deferred terminal frame");
     assert!(
         ctx.extensions
@@ -4468,7 +4516,7 @@ async fn terminal_event_authoritatively_populates_completed_function_calls() {
         }]
     });
     let mut body = Some(make_sse_chunk("response.completed", &completed));
-    filter.on_response_body(&mut ctx, &mut body, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut body, false).await.unwrap();
 
     let state = ctx.extensions.get::<ResponsesState>().unwrap();
     assert_eq!(
@@ -4542,7 +4590,7 @@ async fn output_item_added_accumulates_incrementally() {
     let payload = json!({"item": item});
 
     let mut body = Some(make_sse_chunk("response.output_item.added", &payload));
-    filter.on_response_body(&mut ctx, &mut body, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut body, false).await.unwrap();
 
     let state = ctx.extensions.get::<ResponsesState>().unwrap();
     assert_eq!(state.output_items().len(), 1);
@@ -4555,7 +4603,7 @@ async fn terminal_event_overwrites_incremental_output() {
 
     let item = json!({"item": {"type": "message", "id": "item_1"}});
     let mut body1 = Some(make_sse_chunk("response.output_item.added", &item));
-    filter.on_response_body(&mut ctx, &mut body1, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut body1, false).await.unwrap();
     assert_eq!(ctx.extensions.get::<ResponsesState>().unwrap().output_items().len(), 1);
 
     let completed = json!({
@@ -4570,7 +4618,7 @@ async fn terminal_event_overwrites_incremental_output() {
         "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15}
     });
     let mut body2 = Some(make_sse_chunk("response.completed", &completed));
-    filter.on_response_body(&mut ctx, &mut body2, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut body2, false).await.unwrap();
 
     let state = ctx.extensions.get::<ResponsesState>().unwrap();
     assert_eq!(
@@ -4597,15 +4645,15 @@ async fn function_call_accumulation() {
         "output_index": 0
     });
     let mut item_body = Some(make_sse_chunk("response.output_item.added", &item));
-    filter.on_response_body(&mut ctx, &mut item_body, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut item_body, false).await.unwrap();
 
     let delta1 = json!({"item_id": "fc_item_1", "output_index": 0, "delta": "{\"city\":"});
     let mut b1 = Some(make_sse_chunk("response.function_call_arguments.delta", &delta1));
-    filter.on_response_body(&mut ctx, &mut b1, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut b1, false).await.unwrap();
 
     let delta2 = json!({"item_id": "fc_item_1", "output_index": 0, "delta": "\"NYC\"}"});
     let mut b2 = Some(make_sse_chunk("response.function_call_arguments.delta", &delta2));
-    filter.on_response_body(&mut ctx, &mut b2, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut b2, false).await.unwrap();
 
     let done = json!({
         "item_id": "fc_item_1",
@@ -4613,7 +4661,7 @@ async fn function_call_accumulation() {
         "arguments": "{\"city\":\"NYC\"}"
     });
     let mut b3 = Some(make_sse_chunk("response.function_call_arguments.done", &done));
-    filter.on_response_body(&mut ctx, &mut b3, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut b3, false).await.unwrap();
 
     let state = ctx.extensions.get::<ResponsesState>().unwrap();
     assert_eq!(state.output_items().len(), 1);
@@ -4638,7 +4686,7 @@ async fn missing_state_does_not_panic() {
         "usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
     });
     let mut body = Some(make_sse_chunk("response.completed", &completed));
-    let result = filter.on_response_body(&mut ctx, &mut body, false);
+    let result = filter.on_response_body(&mut ctx, &mut body, false).await;
     assert!(result.is_ok(), "should not panic with missing ResponsesState");
     assert!(
         ctx.extensions.get::<ResponsesState>().is_some(),
@@ -4653,13 +4701,13 @@ async fn eos_validates_stream_completeness() {
     let completed =
         json!({"id": "resp_1", "status": "completed", "model": "m", "created_at": 0, "output": [], "usage": {}});
     let mut b1 = Some(make_sse_chunk("response.completed", &completed));
-    filter.on_response_body(&mut ctx, &mut b1, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut b1, false).await.unwrap();
 
     let mut b2 = Some(make_done_chunk());
-    filter.on_response_body(&mut ctx, &mut b2, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut b2, false).await.unwrap();
 
     let mut empty = None;
-    filter.on_response_body(&mut ctx, &mut empty, true).unwrap();
+    filter.on_response_body(&mut ctx, &mut empty, true).await.unwrap();
     assert!(
         ctx.filter_metadata.get("responses.stream_parse_error").is_none(),
         "DONE sentinel should not set parse-error metadata"
@@ -4676,10 +4724,10 @@ async fn eos_without_terminal_sets_incomplete() {
 
     let delta = json!({"text": "hi"});
     let mut b1 = Some(make_sse_chunk("response.output_text.delta", &delta));
-    filter.on_response_body(&mut ctx, &mut b1, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut b1, false).await.unwrap();
 
     let mut empty = None;
-    filter.on_response_body(&mut ctx, &mut empty, true).unwrap();
+    filter.on_response_body(&mut ctx, &mut empty, true).await.unwrap();
     assert_eq!(
         ctx.filter_metadata.get("responses.stream_incomplete"),
         Some("true"),
@@ -4711,10 +4759,10 @@ async fn logical_eos_without_terminal_emits_error() {
             "sequence_number": 0
         }),
     ));
-    filter.on_response_body(&mut ctx, &mut delta, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut delta, false).await.unwrap();
 
     let mut eos = None;
-    filter.on_response_body(&mut ctx, &mut eos, true).unwrap();
+    filter.on_response_body(&mut ctx, &mut eos, true).await.unwrap();
     let eos = String::from_utf8(eos.unwrap().to_vec()).unwrap();
     assert!(
         eos.contains("event: error"),
@@ -4754,8 +4802,8 @@ async fn logical_eos_without_terminal_emits_error() {
     );
 }
 
-#[test]
-fn armed_first_round_emits_created_lifecycle() {
+#[tokio::test]
+async fn armed_first_round_emits_created_lifecycle() {
     // A single inference round is a one-round logical stream: the first round's
     // created lifecycle is emitted (normalized) rather than suppressed.
     let (filter, mut ctx) = make_armed_context();
@@ -4764,7 +4812,7 @@ fn armed_first_round_emits_created_lifecycle() {
         "response.created",
         &json!({"response": {"id": "r1", "status": "in_progress", "output": []}}),
     ));
-    filter.on_response_body(&mut ctx, &mut body, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut body, false).await.unwrap();
 
     let emitted = String::from_utf8(body.unwrap().to_vec()).unwrap();
     assert!(
@@ -4942,8 +4990,8 @@ fn deferred_terminal_stores_moved_payload_without_deep_clone() {
     );
 }
 
-#[test]
-fn parse_error_sets_metadata() {
+#[tokio::test]
+async fn parse_error_sets_metadata() {
     let (filter, mut ctx) = make_armed_context();
     ctx.insert_filter_state(StreamEventsState {
         frame_parser: SseFrameParser::new(10),
@@ -4976,7 +5024,7 @@ fn parse_error_sets_metadata() {
     let large_chunk =
         Bytes::from("event: response.created\ndata: {\"id\": \"resp_overflow_test_with_a_very_long_payload\"}\n\n");
     let mut body = Some(large_chunk);
-    filter.on_response_body(&mut ctx, &mut body, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut body, false).await.unwrap();
 
     assert_eq!(
         ctx.filter_metadata.get("responses.stream_parse_error"),
@@ -5062,14 +5110,14 @@ async fn output_item_done_replaces_by_index() {
 
     let added = json!({"item": {"type": "message", "id": "item_1", "content": []}});
     let mut b1 = Some(make_sse_chunk("response.output_item.added", &added));
-    filter.on_response_body(&mut ctx, &mut b1, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut b1, false).await.unwrap();
 
     let done = json!({
         "output_index": 0,
         "item": {"type": "message", "id": "item_1", "content": [{"type": "output_text", "text": "final"}]}
     });
     let mut b2 = Some(make_sse_chunk("response.output_item.done", &done));
-    filter.on_response_body(&mut ctx, &mut b2, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut b2, false).await.unwrap();
 
     let state = ctx.extensions.get::<ResponsesState>().unwrap();
     assert_eq!(state.output_items().len(), 1, "should replace, not append");
@@ -5093,7 +5141,7 @@ async fn terminal_incomplete_sets_status() {
         "incomplete_details": {"reason": "max_output_tokens"}
     });
     let mut body = Some(make_sse_chunk("response.incomplete", &payload));
-    filter.on_response_body(&mut ctx, &mut body, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut body, false).await.unwrap();
 
     let state = ctx.extensions.get::<ResponsesState>().unwrap();
     assert_eq!(state.response_object["id"], "resp_inc");
@@ -5115,7 +5163,7 @@ async fn terminal_failed_sets_status() {
         "error": {"code": "server_error", "message": "internal failure"}
     });
     let mut body = Some(make_sse_chunk("response.failed", &payload));
-    filter.on_response_body(&mut ctx, &mut body, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut body, false).await.unwrap();
 
     let state = ctx.extensions.get::<ResponsesState>().unwrap();
     assert_eq!(state.response_object["id"], "resp_fail");
@@ -5129,13 +5177,13 @@ async fn output_item_done_replaces_by_id() {
 
     let added = json!({"item": {"type": "message", "id": "item_A", "content": []}});
     let mut b1 = Some(make_sse_chunk("response.output_item.added", &added));
-    filter.on_response_body(&mut ctx, &mut b1, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut b1, false).await.unwrap();
 
     let done = json!({
         "item": {"type": "message", "id": "item_A", "content": [{"type": "output_text", "text": "replaced"}]}
     });
     let mut b2 = Some(make_sse_chunk("response.output_item.done", &done));
-    filter.on_response_body(&mut ctx, &mut b2, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut b2, false).await.unwrap();
 
     let state = ctx.extensions.get::<ResponsesState>().unwrap();
     assert_eq!(state.output_items().len(), 1, "should replace by id, not append");
@@ -5158,17 +5206,17 @@ async fn upsert_tool_call_dedup() {
         "output_index": 0
     });
     let mut b1 = Some(make_sse_chunk("response.output_item.added", &item));
-    filter.on_response_body(&mut ctx, &mut b1, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut b1, false).await.unwrap();
 
     let done1 = json!({"item_id": "fc_dup", "output_index": 0, "arguments": "{\"q\":\"v1\"}"});
     let mut b2 = Some(make_sse_chunk("response.function_call_arguments.done", &done1));
-    filter.on_response_body(&mut ctx, &mut b2, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut b2, false).await.unwrap();
 
     assert_eq!(ctx.extensions.get::<ResponsesState>().unwrap().output_items().len(), 1);
 
     let done2 = json!({"item_id": "fc_dup", "output_index": 0, "arguments": "{\"q\":\"v2\"}"});
     let mut b3 = Some(make_sse_chunk("response.function_call_arguments.done", &done2));
-    filter.on_response_body(&mut ctx, &mut b3, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut b3, false).await.unwrap();
 
     let state = ctx.extensions.get::<ResponsesState>().unwrap();
     assert_eq!(state.output_items().len(), 1, "should replace, not append duplicate");
@@ -5191,7 +5239,7 @@ async fn function_call_done_without_prior_deltas() {
         "output_index": 0
     });
     let mut b1 = Some(make_sse_chunk("response.output_item.added", &item));
-    filter.on_response_body(&mut ctx, &mut b1, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut b1, false).await.unwrap();
 
     let done = json!({
         "item_id": "fc_no_delta",
@@ -5199,7 +5247,7 @@ async fn function_call_done_without_prior_deltas() {
         "arguments": "{\"tz\":\"UTC\"}"
     });
     let mut b2 = Some(make_sse_chunk("response.function_call_arguments.done", &done));
-    filter.on_response_body(&mut ctx, &mut b2, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut b2, false).await.unwrap();
 
     let state = ctx.extensions.get::<ResponsesState>().unwrap();
     assert_eq!(state.output_items().len(), 1);
@@ -5226,11 +5274,11 @@ async fn done_payload_wins_over_accumulated_deltas() {
         "output_index": 0
     });
     let mut b1 = Some(make_sse_chunk("response.output_item.added", &item));
-    filter.on_response_body(&mut ctx, &mut b1, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut b1, false).await.unwrap();
 
     let delta = json!({"item_id": "fc_diff", "output_index": 0, "delta": "{\"from\":\"delta\"}"});
     let mut b2 = Some(make_sse_chunk("response.function_call_arguments.delta", &delta));
-    filter.on_response_body(&mut ctx, &mut b2, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut b2, false).await.unwrap();
 
     let done = json!({
         "item_id": "fc_diff",
@@ -5238,7 +5286,7 @@ async fn done_payload_wins_over_accumulated_deltas() {
         "arguments": "{\"from\":\"done_payload\"}"
     });
     let mut b3 = Some(make_sse_chunk("response.function_call_arguments.done", &done));
-    filter.on_response_body(&mut ctx, &mut b3, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut b3, false).await.unwrap();
 
     let state = ctx.extensions.get::<ResponsesState>().unwrap();
     assert_eq!(
@@ -5254,7 +5302,7 @@ async fn unknown_event_type_ignored() {
 
     let payload = json!({"some_field": "some_value"});
     let mut body = Some(make_sse_chunk("response.future_event_type", &payload));
-    let result = filter.on_response_body(&mut ctx, &mut body, false);
+    let result = filter.on_response_body(&mut ctx, &mut body, false).await;
 
     assert!(result.is_ok(), "unknown event type should not error");
     assert!(body.is_some(), "body should pass through unchanged");
@@ -5266,7 +5314,7 @@ async fn error_event_does_not_mutate_state() {
 
     let payload = json!({"code": "server_error", "message": "something broke"});
     let mut body = Some(make_sse_chunk("error", &payload));
-    let result = filter.on_response_body(&mut ctx, &mut body, false);
+    let result = filter.on_response_body(&mut ctx, &mut body, false).await;
 
     assert!(result.is_ok(), "error event should not fail the filter");
     assert!(
@@ -5282,11 +5330,11 @@ async fn error_after_terminal_lifecycle_is_accepted() {
     let completed =
         json!({"id": "resp_1", "status": "completed", "model": "m", "created_at": 0, "output": [], "usage": {}});
     let mut b1 = Some(make_sse_chunk("response.completed", &completed));
-    filter.on_response_body(&mut ctx, &mut b1, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut b1, false).await.unwrap();
 
     let error = json!({"code": "server_error", "message": "late error"});
     let mut b2 = Some(make_sse_chunk("error", &error));
-    let result = filter.on_response_body(&mut ctx, &mut b2, false);
+    let result = filter.on_response_body(&mut ctx, &mut b2, false).await;
 
     assert!(
         result.is_ok(),
@@ -5305,15 +5353,15 @@ async fn second_error_after_terminal_is_rejected() {
     let completed =
         json!({"id": "resp_1", "status": "completed", "model": "m", "created_at": 0, "output": [], "usage": {}});
     let mut b1 = Some(make_sse_chunk("response.completed", &completed));
-    filter.on_response_body(&mut ctx, &mut b1, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut b1, false).await.unwrap();
 
     let error1 = json!({"code": "server_error", "message": "first error"});
     let mut b2 = Some(make_sse_chunk("error", &error1));
-    filter.on_response_body(&mut ctx, &mut b2, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut b2, false).await.unwrap();
 
     let error2 = json!({"code": "server_error", "message": "second error"});
     let mut b3 = Some(make_sse_chunk("error", &error2));
-    filter.on_response_body(&mut ctx, &mut b3, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut b3, false).await.unwrap();
 
     assert_eq!(
         ctx.filter_metadata.get("responses.stream_parse_error"),
@@ -5356,14 +5404,14 @@ async fn resumed_round_error_does_not_persist_prior_round_success() {
             "sequence_number": 1
         }),
     ));
-    filter.on_response_body(&mut ctx, &mut terminal, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut terminal, false).await.unwrap();
     ctx.filter_results
         .entry("openai_mcp_connector")
         .or_default()
         .set("action", "loop")
         .unwrap();
     let mut first_eos = None;
-    filter.on_response_body(&mut ctx, &mut first_eos, true).unwrap();
+    filter.on_response_body(&mut ctx, &mut first_eos, true).await.unwrap();
     assert_eq!(
         ctx.extensions
             .get::<ResponsesState>()
@@ -5400,12 +5448,12 @@ async fn resumed_round_error_does_not_persist_prior_round_success() {
             "sequence_number": 0
         }),
     ));
-    filter.on_response_body(&mut ctx, &mut created, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut created, false).await.unwrap();
     let mut error = Some(make_sse_chunk(
         "error",
         &json!({"code": "server_error", "message": "backend exploded"}),
     ));
-    filter.on_response_body(&mut ctx, &mut error, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut error, false).await.unwrap();
 
     assert!(
         ctx.extensions
@@ -5441,15 +5489,15 @@ async fn tool_call_argument_bytes_cap_enforced() {
         "output_index": 0
     });
     let mut b1 = Some(make_sse_chunk("response.output_item.added", &item));
-    filter.on_response_body(&mut ctx, &mut b1, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut b1, false).await.unwrap();
 
     let delta1 = json!({"item_id": "fc_big", "output_index": 0, "delta": "0123456789"});
     let mut b2 = Some(make_sse_chunk("response.function_call_arguments.delta", &delta1));
-    filter.on_response_body(&mut ctx, &mut b2, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut b2, false).await.unwrap();
 
     let delta2 = json!({"item_id": "fc_big", "output_index": 0, "delta": "0123456789X"});
     let mut b3 = Some(make_sse_chunk("response.function_call_arguments.delta", &delta2));
-    filter.on_response_body(&mut ctx, &mut b3, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut b3, false).await.unwrap();
 
     let state = ctx.remove_filter_state::<StreamEventsState>().unwrap();
     assert!(
@@ -5485,19 +5533,19 @@ async fn tool_call_argument_bytes_cap_rejects_restart_after_overflow() {
         "output_index": 0
     });
     let mut added = Some(make_sse_chunk("response.output_item.added", &item));
-    filter.on_response_body(&mut ctx, &mut added, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut added, false).await.unwrap();
 
     let oversized = json!({"item_id": "fc_restart", "output_index": 0, "delta": "012345678901234567890"});
     let mut delta = Some(make_sse_chunk("response.function_call_arguments.delta", &oversized));
-    filter.on_response_body(&mut ctx, &mut delta, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut delta, false).await.unwrap();
 
     let restart = json!({"item_id": "fc_restart", "output_index": 0, "delta": "{\"x\":1}"});
     let mut delta = Some(make_sse_chunk("response.function_call_arguments.delta", &restart));
-    filter.on_response_body(&mut ctx, &mut delta, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut delta, false).await.unwrap();
 
     let done = json!({"item_id": "fc_restart", "output_index": 0});
     let mut done_body = Some(make_sse_chunk("response.function_call_arguments.done", &done));
-    filter.on_response_body(&mut ctx, &mut done_body, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut done_body, false).await.unwrap();
 
     let state = ctx.extensions.get::<ResponsesState>().unwrap();
     assert!(
@@ -5531,7 +5579,7 @@ async fn tool_call_argument_bytes_cap_rejects_oversized_done_payload() {
         "output_index": 0
     });
     let mut added = Some(make_sse_chunk("response.output_item.added", &item));
-    filter.on_response_body(&mut ctx, &mut added, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut added, false).await.unwrap();
 
     let done = json!({
         "item_id": "fc_done_big",
@@ -5539,7 +5587,7 @@ async fn tool_call_argument_bytes_cap_rejects_oversized_done_payload() {
         "arguments": "012345678901234567890"
     });
     let mut done_body = Some(make_sse_chunk("response.function_call_arguments.done", &done));
-    filter.on_response_body(&mut ctx, &mut done_body, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut done_body, false).await.unwrap();
 
     let retry = json!({
         "item_id": "fc_done_big",
@@ -5547,7 +5595,7 @@ async fn tool_call_argument_bytes_cap_rejects_oversized_done_payload() {
         "arguments": "{\"x\":1}"
     });
     let mut retry_body = Some(make_sse_chunk("response.function_call_arguments.done", &retry));
-    filter.on_response_body(&mut ctx, &mut retry_body, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut retry_body, false).await.unwrap();
 
     let state = ctx.extensions.get::<ResponsesState>().unwrap();
     assert!(
@@ -5582,11 +5630,11 @@ async fn tool_call_argument_bytes_within_limit() {
         "output_index": 0
     });
     let mut b1 = Some(make_sse_chunk("response.output_item.added", &item));
-    filter.on_response_body(&mut ctx, &mut b1, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut b1, false).await.unwrap();
 
     let delta = json!({"item_id": "fc_ok", "output_index": 0, "delta": "{\"k\":\"v\"}"});
     let mut b2 = Some(make_sse_chunk("response.function_call_arguments.delta", &delta));
-    filter.on_response_body(&mut ctx, &mut b2, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut b2, false).await.unwrap();
 
     let state = ctx.remove_filter_state::<StreamEventsState>().unwrap();
     assert_eq!(
@@ -5735,7 +5783,7 @@ async fn disarmed_filter_passes_error_body_through() {
 
     let error_json = r#"{"error":{"message":"bad request","type":"invalid_request_error"}}"#;
     let mut body = Some(Bytes::from(error_json));
-    filter.on_response_body(&mut ctx, &mut body, true).unwrap();
+    filter.on_response_body(&mut ctx, &mut body, true).await.unwrap();
 
     assert_eq!(
         body.as_ref().unwrap().as_ref(),
@@ -5860,13 +5908,13 @@ fn stream_deadline_is_none_before_first_chunk() {
     );
 }
 
-#[test]
-fn stream_deadline_is_absolute_from_first_chunk() {
+#[tokio::test]
+async fn stream_deadline_is_absolute_from_first_chunk() {
     use std::time::Duration;
 
     let (filter, mut ctx) = make_armed_context();
     let mut body = Some(make_sse_chunk("response.output_text.delta", &json!({"text": "hi"})));
-    filter.on_response_body(&mut ctx, &mut body, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut body, false).await.unwrap();
 
     let state = ctx.get_filter_state::<StreamEventsState>().unwrap();
     let started = state.started_at.expect("first chunk must start the deadline");
@@ -5878,13 +5926,13 @@ fn stream_deadline_is_absolute_from_first_chunk() {
     assert_eq!(state.timeout, Duration::from_secs(300));
 }
 
-#[test]
-fn first_chunk_recaps_absolute_deadline_onto_live_body() {
+#[tokio::test]
+async fn first_chunk_recaps_absolute_deadline_onto_live_body() {
     use std::time::Duration;
 
     let (filter, mut ctx) = make_armed_context();
     let mut body = Some(make_sse_chunk("response.output_text.delta", &json!({"text": "hi"})));
-    filter.on_response_body(&mut ctx, &mut body, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut body, false).await.unwrap();
 
     let state = ctx
         .get_filter_state::<StreamEventsState>()
@@ -5902,13 +5950,13 @@ fn first_chunk_recaps_absolute_deadline_onto_live_body() {
     );
 }
 
-#[test]
-fn stream_deadline_cap_shrinks_after_first_chunk() {
+#[tokio::test]
+async fn stream_deadline_cap_shrinks_after_first_chunk() {
     use std::time::Duration;
 
     let (filter, mut ctx) = make_armed_context();
     let mut body = Some(make_sse_chunk("response.output_text.delta", &json!({"text": "hi"})));
-    filter.on_response_body(&mut ctx, &mut body, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut body, false).await.unwrap();
 
     let mut state = ctx.remove_filter_state::<StreamEventsState>().unwrap();
     state.started_at.expect("first chunk must start the deadline");
@@ -5919,7 +5967,7 @@ fn stream_deadline_cap_shrinks_after_first_chunk() {
     ctx.insert_filter_state(state);
 
     let mut body = Some(make_sse_chunk("response.output_text.delta", &json!({"text": "again"})));
-    filter.on_response_body(&mut ctx, &mut body, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut body, false).await.unwrap();
 
     assert_eq!(
         ctx.stream_deadline_cap(),
@@ -5928,13 +5976,13 @@ fn stream_deadline_cap_shrinks_after_first_chunk() {
     );
 }
 
-#[test]
-fn stream_deadline_caps_live_body_after_first_chunk() {
+#[tokio::test]
+async fn stream_deadline_caps_live_body_after_first_chunk() {
     use std::time::Duration;
 
     let (filter, mut ctx) = make_armed_context();
     let mut body = Some(make_sse_chunk("response.output_text.delta", &json!({"text": "hi"})));
-    filter.on_response_body(&mut ctx, &mut body, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut body, false).await.unwrap();
 
     let mut state = ctx.remove_filter_state::<StreamEventsState>().unwrap();
     let started = state.started_at.expect("first chunk must start the deadline");
@@ -5979,7 +6027,7 @@ async fn stream_deadline_recaps_live_body_on_irr_body_context() {
     // IRR reconstructs response-body contexts with upstream: None.
     ctx.upstream = None;
     let mut body = Some(make_sse_chunk("response.output_text.delta", &json!({"text": "hi"})));
-    filter.on_response_body(&mut ctx, &mut body, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut body, false).await.unwrap();
 
     let mut state = ctx.remove_filter_state::<StreamEventsState>().unwrap();
     let started = state.started_at.expect("first chunk must start the deadline");
@@ -5989,7 +6037,7 @@ async fn stream_deadline_recaps_live_body_on_irr_body_context() {
     ctx.insert_filter_state(state);
 
     let mut body = Some(make_sse_chunk("response.output_text.delta", &json!({"text": "hi"})));
-    filter.on_response_body(&mut ctx, &mut body, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut body, false).await.unwrap();
 
     assert_eq!(
         ctx.stream_deadline_cap(),
@@ -6010,13 +6058,13 @@ fn io_before_first_chunk_is_not_a_stream_timeout() {
     );
 }
 
-#[test]
-fn io_before_deadline_is_not_a_stream_timeout() {
+#[tokio::test]
+async fn io_before_deadline_is_not_a_stream_timeout() {
     use std::time::{Duration, Instant};
 
     let (filter, mut ctx) = make_armed_context();
     let mut body = Some(make_sse_chunk("response.output_text.delta", &json!({"text": "hi"})));
-    filter.on_response_body(&mut ctx, &mut body, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut body, false).await.unwrap();
     let mut state = ctx.remove_filter_state::<StreamEventsState>().unwrap();
     state.timeout = Duration::from_secs(300);
     assert!(
@@ -6025,13 +6073,13 @@ fn io_before_deadline_is_not_a_stream_timeout() {
     );
 }
 
-#[test]
-fn io_after_deadline_is_a_stream_timeout() {
+#[tokio::test]
+async fn io_after_deadline_is_a_stream_timeout() {
     use std::time::Duration;
 
     let (filter, mut ctx) = make_armed_context();
     let mut body = Some(make_sse_chunk("response.output_text.delta", &json!({"text": "hi"})));
-    filter.on_response_body(&mut ctx, &mut body, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut body, false).await.unwrap();
     let mut state = ctx.remove_filter_state::<StreamEventsState>().unwrap();
     let started = state.started_at.expect("first chunk must start the deadline");
     state.timeout = Duration::from_secs(1);
@@ -6048,14 +6096,14 @@ async fn idle_timeout_does_not_fail_a_completed_sse_stream() {
     let completed =
         json!({"id": "resp_1", "status": "completed", "model": "m", "created_at": 0, "output": [], "usage": {}});
     let mut body = Some(make_sse_chunk("response.completed", &completed));
-    filter.on_response_body(&mut ctx, &mut body, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut body, false).await.unwrap();
 
     // Transport-level IdleTimeout cannot be injected here (`StreamTermination`
     // is crate-private). The completeness guard is the same function that
     // `record_idle_transport_timeout` calls before mark_stream_termination_handled.
     super::publish_idle_timeout_if_incomplete(&mut ctx);
     let mut eos = None;
-    filter.on_response_body(&mut ctx, &mut eos, true).unwrap();
+    filter.on_response_body(&mut ctx, &mut eos, true).await.unwrap();
 
     assert_eq!(
         ctx.get_filter_state::<StreamEventsState>()
@@ -6078,7 +6126,7 @@ async fn idle_timeout_fails_an_open_sse_stream() {
     let (filter, mut ctx) = make_armed_context();
 
     let mut body = Some(make_sse_chunk("response.output_text.delta", &json!({"text": "hi"})));
-    filter.on_response_body(&mut ctx, &mut body, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut body, false).await.unwrap();
 
     super::publish_idle_timeout_if_incomplete(&mut ctx);
 
@@ -6337,7 +6385,7 @@ async fn logical_stream_finalize_clears_provider_streamed_terminal_ids() {
             "sequence_number": 0
         }),
     ));
-    filter.on_response_body(&mut ctx, &mut created, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut created, false).await.unwrap();
 
     let mut terminal = Some(make_sse_chunk(
         "response.completed",
@@ -6346,7 +6394,7 @@ async fn logical_stream_finalize_clears_provider_streamed_terminal_ids() {
             "sequence_number": 1
         }),
     ));
-    filter.on_response_body(&mut ctx, &mut terminal, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut terminal, false).await.unwrap();
 
     ctx.extensions
         .get_mut::<ResponsesState>()
@@ -6355,7 +6403,7 @@ async fn logical_stream_finalize_clears_provider_streamed_terminal_ids() {
         .insert("fs_round_n".to_owned());
 
     let mut eos = None;
-    filter.on_response_body(&mut ctx, &mut eos, true).unwrap();
+    filter.on_response_body(&mut ctx, &mut eos, true).await.unwrap();
 
     assert!(
         ctx.extensions
@@ -6501,7 +6549,7 @@ async fn native_progress_precedes_closed_error_ordering() {
             "sequence_number": 1
         }),
     ));
-    filter.on_response_body(&mut ctx, &mut progress, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut progress, false).await.unwrap();
     let progress_out = String::from_utf8(progress.unwrap().to_vec()).unwrap();
     // Extract the normalized sequence_number from the emitted frame
     let last_live_sequence: u64 = progress_out
@@ -6522,7 +6570,7 @@ async fn native_progress_precedes_closed_error_ordering() {
 
     // Call finalizer → should emit error frame
     let mut eos = None;
-    filter.on_response_body(&mut ctx, &mut eos, true).unwrap();
+    filter.on_response_body(&mut ctx, &mut eos, true).await.unwrap();
     let eos = String::from_utf8(eos.unwrap().to_vec()).unwrap();
 
     // Assert (a) error frame's sequence_number == last_live_sequence + 1
@@ -6624,7 +6672,7 @@ async fn namespace_lowered_call_retyped_in_place_through_commit_never_leaks_priv
             "sequence_number": 0
         }),
     ));
-    filter.on_response_body(&mut ctx, &mut created, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut created, false).await.unwrap();
 
     // One chunk carrying the lowered `function_call`'s whole lifecycle: added ->
     // arguments.done -> item.done for the same item.
@@ -6660,7 +6708,7 @@ async fn namespace_lowered_call_retyped_in_place_through_commit_never_leaks_priv
         buf.extend_from_slice(&item_done);
         Bytes::from(buf)
     });
-    filter.on_response_body(&mut ctx, &mut chunk, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut chunk, false).await.unwrap();
 
     let emitted = String::from_utf8(chunk.unwrap().to_vec()).unwrap();
     assert!(
@@ -6725,7 +6773,7 @@ async fn custom_lowered_call_restored_to_custom_tool_call_lifecycle_through_comm
             "sequence_number": 0
         }),
     ));
-    filter.on_response_body(&mut ctx, &mut created, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut created, false).await.unwrap();
 
     // One chunk carrying the lowered `function_call`'s whole lifecycle: added ->
     // arguments.done -> item.done for the same item. The lowered arguments are the
@@ -6762,7 +6810,7 @@ async fn custom_lowered_call_restored_to_custom_tool_call_lifecycle_through_comm
         buf.extend_from_slice(&item_done);
         Bytes::from(buf)
     });
-    filter.on_response_body(&mut ctx, &mut chunk, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut chunk, false).await.unwrap();
 
     let emitted = String::from_utf8(chunk.unwrap().to_vec()).unwrap();
     // The retyped added and restored done both carry the public custom_tool_call type.
@@ -6855,7 +6903,7 @@ async fn namespace_custom_lowered_call_restored_through_commit_never_leaks_priva
             "sequence_number": 0
         }),
     ));
-    filter.on_response_body(&mut ctx, &mut created, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut created, false).await.unwrap();
 
     // One chunk carrying the lowered `function_call`'s whole lifecycle: added ->
     // arguments.done -> item.done for the same item, keyed by the private `fc_ns1`
@@ -6893,7 +6941,7 @@ async fn namespace_custom_lowered_call_restored_through_commit_never_leaks_priva
         buf.extend_from_slice(&item_done);
         Bytes::from(buf)
     });
-    filter.on_response_body(&mut ctx, &mut chunk, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut chunk, false).await.unwrap();
 
     let emitted = String::from_utf8(chunk.unwrap().to_vec()).unwrap();
     // The restored item is a namespaced custom_tool_call carrying the bare member
@@ -6978,7 +7026,7 @@ async fn shell_lowered_call_restored_to_shell_call_lifecycle_through_commit() {
             "sequence_number": 0
         }),
     ));
-    filter.on_response_body(&mut ctx, &mut created, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut created, false).await.unwrap();
 
     // The lowered arguments are the shell action envelope openai_client_tool_compat
     // produced on the way out: a `{"commands":[...]}` object.
@@ -7024,7 +7072,7 @@ async fn shell_lowered_call_restored_to_shell_call_lifecycle_through_commit() {
         buf.extend_from_slice(&item_done);
         Bytes::from(buf)
     });
-    filter.on_response_body(&mut ctx, &mut chunk, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut chunk, false).await.unwrap();
 
     let emitted = String::from_utf8(chunk.unwrap().to_vec()).unwrap();
     assert!(
@@ -7103,7 +7151,7 @@ async fn tool_search_lowered_call_restored_to_tool_search_call_lifecycle_through
             "sequence_number": 0
         }),
     ));
-    filter.on_response_body(&mut ctx, &mut created, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut created, false).await.unwrap();
 
     let added = make_sse_chunk(
         "response.output_item.added",
@@ -7147,7 +7195,7 @@ async fn tool_search_lowered_call_restored_to_tool_search_call_lifecycle_through
         buf.extend_from_slice(&item_done);
         Bytes::from(buf)
     });
-    filter.on_response_body(&mut ctx, &mut chunk, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut chunk, false).await.unwrap();
 
     let emitted = String::from_utf8(chunk.unwrap().to_vec()).unwrap();
     assert!(
@@ -7236,7 +7284,7 @@ async fn poisoned_stream_never_leaks_rolled_back_lowered_name_on_later_done() {
             "sequence_number": 0
         }),
     ));
-    filter.on_response_body(&mut ctx, &mut created, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut created, false).await.unwrap();
     let created_out = created.map_or_else(String::new, |b| String::from_utf8(b.to_vec()).unwrap());
 
     // Chunk N: the lowered item's `output_item.added` (tracked) followed by a lossy
@@ -7266,7 +7314,7 @@ async fn poisoned_stream_never_leaks_rolled_back_lowered_name_on_later_done() {
         buf.extend_from_slice(&lossy_in_progress);
         Bytes::from(buf)
     });
-    filter.on_response_body(&mut ctx, &mut chunk_n, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut chunk_n, false).await.unwrap();
     let chunk_n_out = chunk_n.map_or_else(String::new, |b| String::from_utf8(b.to_vec()).unwrap());
     assert!(
         chunk_n_out.is_empty(),
@@ -7283,7 +7331,7 @@ async fn poisoned_stream_never_leaks_rolled_back_lowered_name_on_later_done() {
             "sequence_number": 3
         }),
     ));
-    filter.on_response_body(&mut ctx, &mut chunk_n1, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut chunk_n1, false).await.unwrap();
     let chunk_n1_out = chunk_n1.map_or_else(String::new, |b| String::from_utf8(b.to_vec()).unwrap());
     assert!(
         chunk_n1_out.is_empty(),
@@ -7292,7 +7340,7 @@ async fn poisoned_stream_never_leaks_rolled_back_lowered_name_on_later_done() {
 
     // End of stream: the logical terminal must be an error, not a completion.
     let mut eos = None;
-    filter.on_response_body(&mut ctx, &mut eos, true).unwrap();
+    filter.on_response_body(&mut ctx, &mut eos, true).await.unwrap();
     let eos_out = eos.map_or_else(String::new, |b| String::from_utf8(b.to_vec()).unwrap());
 
     let combined = format!("{created_out}{chunk_n_out}{chunk_n1_out}{eos_out}");
@@ -7323,8 +7371,8 @@ async fn poisoned_stream_never_leaks_rolled_back_lowered_name_on_later_done() {
     );
 }
 
-#[test]
-fn logical_stream_preserves_reasoning_wire_discriminators() {
+#[tokio::test]
+async fn logical_stream_preserves_reasoning_wire_discriminators() {
     for event_type in [
         "response.reasoning_text.delta",
         "response.reasoning_text.done",
@@ -7339,7 +7387,7 @@ fn logical_stream_preserves_reasoning_wire_discriminators() {
                 "delta":"thought", "text":"thought", "sequence_number":0,
             }),
         ));
-        filter.on_response_body(&mut ctx, &mut body, false).unwrap();
+        filter.on_response_body(&mut ctx, &mut body, false).await.unwrap();
         let bytes = body.unwrap();
         let wire = std::str::from_utf8(&bytes).unwrap();
         assert!(
@@ -7400,7 +7448,7 @@ async fn apply_patch_stream_restores_valid_patch() {
         "response.created",
         &json!({"response": {"id": "resp_1", "status": "in_progress", "output": []}, "sequence_number": 0}),
     ));
-    filter.on_response_body(&mut ctx, &mut created, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut created, false).await.unwrap();
 
     let patch = "*** Begin Patch\n*** Add File: a.txt\n+hello\n*** End Patch\n";
     let args = json!({ "input": patch }).to_string();
@@ -7422,7 +7470,7 @@ async fn apply_patch_stream_restores_valid_patch() {
         buf.extend_from_slice(&item_done);
         Bytes::from(buf)
     });
-    filter.on_response_body(&mut ctx, &mut chunk, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut chunk, false).await.unwrap();
 
     let emitted = String::from_utf8(chunk.unwrap().to_vec()).unwrap();
     assert!(
@@ -7472,7 +7520,7 @@ async fn apply_patch_stream_fails_closed_on_malformed_patch() {
         "response.created",
         &json!({"response": {"id": "resp_1", "status": "in_progress", "output": []}, "sequence_number": 0}),
     ));
-    filter.on_response_body(&mut ctx, &mut created, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut created, false).await.unwrap();
 
     // The backend emitted a syntactically invalid patch inside the envelope.
     let args = json!({ "input": "this is not a patch" }).to_string();
@@ -7489,7 +7537,7 @@ async fn apply_patch_stream_fails_closed_on_malformed_patch() {
         buf.extend_from_slice(&args_done);
         Bytes::from(buf)
     });
-    filter.on_response_body(&mut ctx, &mut chunk, false).unwrap();
+    filter.on_response_body(&mut ctx, &mut chunk, false).await.unwrap();
 
     // Fail-closed in the live stream poisons the logical stream (metadata), surfaces a
     // client-safe restore cause, and suppresses the successful custom-input events —
