@@ -287,10 +287,8 @@ jobs:
           # Built locally in the step above; there is nothing to pull.
           pull: "false"
           device-args: ${{ env.CPU_DEVICE_ARGS }}
-          # Faulthandler keeps a worker fault distinguishable from a kill. No
-          # TRITON_INTERPRET here: the interpreter crashes in vLLM 0.34's
-          # sampling kernels, which the responses leg's sampled requests hit;
-          # the pooling embeddings runner does not run generation either way.
+          # The shared CPU image constrains Triton to host-supported instructions.
+          # Keep native sampling; the interpreter breaks top-k/top-p kernels.
           env-args: -e PYTHONFAULTHANDLER=1
           gpu-memory-utilization: ${{ matrix.gpu_memory_utilization }}
           max-model-len: ${{ matrix.max_model_len }}

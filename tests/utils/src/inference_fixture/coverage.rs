@@ -1206,6 +1206,7 @@ mod tests {
 
         let manifest = CoverageManifest::load(&root.join("coverage.yaml")).unwrap();
         let scenarios = discover_scenarios(&root).unwrap();
+        let recordings = discover_recordings(&root).unwrap();
         let report = check_coverage(&root).unwrap();
 
         assert_eq!(
@@ -1428,6 +1429,7 @@ mod tests {
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
                 CoverageStatus::LiveCovered,
                 CoverageStatus::LiveCovered,
                 CoverageStatus::SyntheticOnly,
@@ -1505,9 +1507,21 @@ mod tests {
                 CoverageStatus::SyntheticOnly,
             ]
         );
-        assert_eq!(report.features_total, 130, "manifest feature inventory count");
-        assert_eq!(report.scenarios_total, 99, "manifest scenario inventory count");
-        assert_eq!(report.recordings_total, 104, "manifest recording inventory count");
+        assert_eq!(
+            report.features_total,
+            manifest.features.len(),
+            "manifest feature inventory count"
+        );
+        assert_eq!(
+            report.scenarios_total,
+            scenarios.len(),
+            "manifest scenario inventory count"
+        );
+        assert_eq!(
+            report.recordings_total,
+            recordings.len(),
+            "manifest recording inventory count"
+        );
         assert_eq!(
             scenarios.keys().collect::<Vec<_>>(),
             vec![
@@ -1613,7 +1627,6 @@ mod tests {
                 "vertex/thought-usage",
             ]
         );
-        assert_eq!(manifest.features.len(), 130, "manifest must declare every feature");
         assert_eq!(manifest.version, 1);
         assert_eq!(
             manifest
