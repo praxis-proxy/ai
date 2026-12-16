@@ -1306,7 +1306,7 @@
         "chat-completions-to-bedrock-converse"
       ],
       "summary": "Both translations surface reasoning text, but neither carries a replayable reasoning signature, so extended-thinking tool loops cannot continue against the native provider API. Anthropic also maps cache reads while omitting the cache-write counter.",
-      "blocker": "https://github.com/praxis-proxy/ai/issues/2058"
+      "blocker": "https://github.com/praxis-proxy/ai/issues/2555"
     },
     {
       "id": "oversized-body-generic-413",
