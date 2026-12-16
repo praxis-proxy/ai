@@ -1315,6 +1315,7 @@ mod tests {
                 vec!["openai_chat_completions_to_azureai_chat_completions"],
                 vec!["openai_chat_completions_to_azureai_chat_completions"],
                 vec!["openai_chat_completions_to_azureai_chat_completions"],
+                vec!["openai_chat_completions_to_azureai_chat_completions"],
                 vec!["openai_chat_completions_to_vertexai_gemini"],
                 vec!["openai_chat_completions_to_vertexai_gemini"],
                 vec!["chat_completions_to_bedrock_converse"],
@@ -1492,15 +1493,17 @@ mod tests {
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
                 CoverageStatus::SyntheticOnly,
+                CoverageStatus::SyntheticOnly,
             ]
         );
-        assert_eq!(report.features_total, 125, "manifest feature inventory count");
-        assert_eq!(report.scenarios_total, 94, "manifest scenario inventory count");
-        assert_eq!(report.recordings_total, 99, "manifest recording inventory count");
+        assert_eq!(report.features_total, 126, "manifest feature inventory count");
+        assert_eq!(report.scenarios_total, 95, "manifest scenario inventory count");
+        assert_eq!(report.recordings_total, 100, "manifest recording inventory count");
         assert_eq!(
             scenarios.keys().collect::<Vec<_>>(),
             vec![
                 "azure/annotation-stream",
+                "azure/annotation-stream-preserved",
                 "azure/error-status-event-stream",
                 "azure/request-preservation",
                 "bedrock/basic-nonstream",
@@ -1596,7 +1599,7 @@ mod tests {
                 "vertex/thought-usage",
             ]
         );
-        assert_eq!(manifest.features.len(), 125, "manifest must declare every feature");
+        assert_eq!(manifest.features.len(), 126, "manifest must declare every feature");
         assert_eq!(manifest.version, 1);
         assert_eq!(
             manifest
@@ -1976,6 +1979,10 @@ mod tests {
                 (
                     &"azure.chat.response.annotation_stream".to_owned(),
                     &vec!["azure/annotation-stream".to_owned()]
+                ),
+                (
+                    &"azure.chat.response.content_filter_metadata".to_owned(),
+                    &vec!["azure/annotation-stream-preserved".to_owned()]
                 ),
                 (
                     &"azure.chat.response.error_status_event_stream".to_owned(),
