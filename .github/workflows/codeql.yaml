@@ -54,7 +54,7 @@ jobs:
       # workspace build artifacts, so caching them just adds restore/save I/O.
       - name: Setup Rust
         if: matrix.language == 'rust'
-        uses: praxis-proxy/conventions/.github/actions/setup-rust@4c5423e4197eadfe606d0397bed190e65ad86cf2 # v0.7.0
+        uses: praxis-proxy/conventions/.github/actions/setup-rust@bfc40bbccc0effc2ea53be93d0d415dbed50a90c # v0.8.0
         with:
           cache-suffix: codeql-cargo
           cache-target: false
