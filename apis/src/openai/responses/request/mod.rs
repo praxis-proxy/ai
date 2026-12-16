@@ -458,7 +458,7 @@ impl HttpFilter for OpenaiResponsesRequestFilter {
     /// or streamed agentic round — unlike a response-header hook, which precedes
     /// streamed body execution. Draining here gives every warm session its final
     /// opportunity for reuse before bounded graceful shutdown.
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         #[cfg_attr(
             not(feature = "openai-mcp-tools"),

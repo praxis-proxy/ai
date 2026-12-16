@@ -174,11 +174,10 @@ reviews:
 
     - path: "apis/src/openai/responses/store/**"
       instructions: |
-        Keep persistence durable-before-observable: the record must be upserted
-        synchronously (block_in_place + Handle::block_on) before the completed
-        response is released to the client, so a following DELETE cannot race
-        the upsert. Flag async/fire-and-forget persistence or releasing the
-        final chunk before the upsert.
+        The response-body hook must await the upsert before releasing the
+        completed response so a following DELETE cannot race the write.
+        Flag detached writes or releasing a terminal frame before the record
+        and any captured replay events are durable.
 
         Locally owned endpoints (GET/DELETE, persistence, rehydrate) must
         reject with 500 on store-init failure and never fall through to the

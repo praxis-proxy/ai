@@ -789,7 +789,7 @@ async fn response_exposes_public_identity_without_changing_sse_chunks() {
         let mut chunk = Some(Bytes::copy_from_slice(raw.as_bytes()));
         let original = chunk.clone();
         assert!(matches!(
-            filter.on_response_body(&mut ctx, &mut chunk, end).unwrap(),
+            filter.on_response_body(&mut ctx, &mut chunk, end).await.unwrap(),
             FilterAction::Continue
         ));
         assert_eq!(chunk, original);

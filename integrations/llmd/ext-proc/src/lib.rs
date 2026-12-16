@@ -208,10 +208,6 @@ struct ExtProcConfig {
 
     /// Enforce the Endpoint Picker Protocol header/metadata contract.
     ///
-    /// Requires `runtime.work_stealing: true`: the response-body reporting
-    /// bridge runs asynchronous gRPC work from a synchronous hook and needs
-    /// Tokio's multi-thread runtime.
-    ///
     /// EPP accounts for the response the worker sent. Response-body hooks run
     /// in reverse filter order, so list any filter that rewrites the response
     /// body, such as a protocol translator, before `ext_proc`. Praxis AI
@@ -1388,12 +1384,8 @@ impl ExtProcFilter {
 
     /// Report one streamed response chunk to EPP through the shared session.
     ///
-    /// The Praxis response-body hook is currently synchronous, so
-    /// [`HttpFilter::on_response_body`] bridges to this method with
-    /// `block_in_place`. Keep the asynchronous gRPC exchange here so the
-    /// bridge can be replaced by the generic async response hook tracked by
-    /// `praxis#1105` when it becomes available. The session drains EPP output
-    /// continuously, while only the terminal event waits for EPP completion.
+    /// The session drains EPP output continuously. Only the terminal event
+    /// waits for EPP completion.
     async fn report_response_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
@@ -2338,7 +2330,7 @@ impl HttpFilter for ExtProcFilter {
         )))
     }
 
-    fn on_response_body(
+    async fn on_response_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,
@@ -2358,21 +2350,7 @@ impl HttpFilter for ExtProcFilter {
             return Ok(FilterAction::Continue);
         }
 
-        let handle = match tokio::runtime::Handle::try_current() {
-            Ok(handle) if matches!(handle.runtime_flavor(), tokio::runtime::RuntimeFlavor::MultiThread) => handle,
-            Ok(_) => {
-                return Ok(self.call_or_reject(Err(
-                    "ext_proc: full-duplex response processing requires a multi-thread Tokio runtime".into(),
-                )));
-            },
-            Err(_) => {
-                return Ok(self.call_or_reject(Err(
-                    "ext_proc: full-duplex response processing requires a Tokio runtime".into(),
-                )));
-            },
-        };
-        let result =
-            tokio::task::block_in_place(|| handle.block_on(self.report_response_body(ctx, body, end_of_stream)));
+        let result = self.report_response_body(ctx, body, end_of_stream).await;
         Ok(self.call_or_reject(result))
     }
 }

@@ -147,9 +147,13 @@ same tag:
 
 ## Changelog
 
-Changelogs are [GitHub Releases][gh-releases] with generated notes; there is
-no `CHANGELOG.md`. Review pull request labels before tagging so entries land
-in the categories configured in `.github/release.yml`.
+The curated changelog lives in `CHANGELOG.md` at the repository root, with
+sections for each tagged release and an `[Unreleased]` section for changes
+on `main` since the last tag. GitHub Releases carry generated notes from PR
+labels (configured in `.github/release.yml`) and link back to the
+corresponding `CHANGELOG.md` section for the full curated record. Review
+pull request labels before tagging so generated entries land in the right
+categories.
 
 Every release includes a **Release CI evidence** table with the scope, result,
 job counts, and run link for each tracked CI workflow at the release commit,

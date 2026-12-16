@@ -400,6 +400,7 @@
               "error": {
                 "code": "invalid_request",
                 "message": "`temperature` must be a number",
+                "param": null,
                 "type": "invalid_request_error"
               }
             }
@@ -466,6 +467,7 @@
               "error": {
                 "type": "invalid_request_error",
                 "code": "invalid_request",
+                "param": null,
                 "message": "user text content part is missing `text`"
               }
             }
@@ -527,7 +529,7 @@
             "frames": [
               {
                 "event": null,
-                "data": "{\"error\":{\"code\":\"stream_translation_error\",\"message\":\"Invalid Bedrock stream event. Ask your platform administrator to check the upstream event format or route requests to a compatible backend.\",\"type\":\"server_error\"}}",
+                "data": "{\"error\":{\"code\":\"stream_translation_error\",\"message\":\"Invalid Bedrock stream event. Ask your platform administrator to check the upstream event format or route requests to a compatible backend.\",\"param\":null,\"type\":\"server_error\"}}",
                 "id": null,
                 "retry": null
               }
@@ -716,6 +718,7 @@
               "error": {
                 "type": "invalid_request_error",
                 "code": "invalid_request",
+                "param": null,
                 "message": "`messages[].name` on a `user` message is not supported by the Bedrock Converse translator. Omit it from the request or ask your administrator to enable lossy translation for message metadata."
               }
             }
@@ -791,6 +794,7 @@
               "error": {
                 "type": "invalid_request_error",
                 "code": "invalid_request",
+                "param": null,
                 "message": "`messages[].tool_calls[].type` must be `function`. Set it to `function` and remove any other tool-call types from the request."
               }
             }

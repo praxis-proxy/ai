@@ -119,6 +119,9 @@ fn boot_server(
     let mut server = PingoraServerRuntime::new(&config);
     let _cert_shutdowns = register_protocols(&mut server, &config, &state.pipelines);
     register_admin_endpoints(&mut server, &config, health_registry, &state.kv_stores);
+    // Seed after the Prometheus recorder is installed so zero-valued attempt
+    // series appear on `/metrics` before any NeMo traffic.
+    praxis_ai_filters::seed_guardrail_callout_metrics();
 
     // Provision response-store backends as a serving-runtime startup service.
     // The service holds Pingora's ready notifier until every initial pool is

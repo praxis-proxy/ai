@@ -41,6 +41,33 @@ def weather_result(arguments: dict) -> str:
     return f"The weather in {arguments.get('city', 'unknown')} is sunny and 22C."
 
 
+def two_server_broker_config(config: str, weather_port: int, clock_port: int) -> str:
+    """Put the real weather and clock servers behind the ``mcp-broker-chain.yaml`` broker."""
+    before, servers = config.split("                      servers:\n")
+    end = "                    - filter: load_balancer\n"
+    _, after = servers.split(end)
+    config = before + "                      servers:\n"
+    for name in ("weather", "clock"):
+        config += (
+            f"                        - name: {name}\n"
+            f"                          cluster: {name}-mcp\n"
+            "                          path: /mcp\n"
+            f'                          tool_prefix: "{name}_"\n'
+            "                          discover: true\n"
+        )
+    config += end + after
+    for old, new in [
+        ('    endpoints: ["127.0.0.1:8001"]\n',
+         f'    endpoints: ["127.0.0.1:{weather_port}"]\n'
+         f'  - name: clock-mcp\n    endpoints: ["127.0.0.1:{clock_port}"]\n'),
+        ("                        - name: weather-mcp\n",
+         "                        - name: weather-mcp\n                        - name: clock-mcp\n"),
+    ]:
+        assert config.count(old) == 1, f"example drift: {old!r}"
+        config = config.replace(old, new)
+    return config
+
+
 def _free_port() -> int:
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))

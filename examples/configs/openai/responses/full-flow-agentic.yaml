@@ -303,7 +303,7 @@
 #       "input": "What is the weather in SF?",
 #       "tools": [{"type": "mcp", "server_label": "weather",
 #                  "connector_id": "trusted-mcp",
-#                  "allowed_tools": ["get_weather"],
+#                  "allowed_tools": ["weather_get_weather"],
 #                  "require_approval": "never"}]
 #     }'
 #
@@ -361,9 +361,15 @@ clusters:
   - name: "chat-completions-backend"
     endpoints:
       - "127.0.0.1:3001"
-  # MCP server behind the broker in openai_mcp_connector's outbound_chain.
-  - name: trusted-mcp
+  # MCP servers behind the broker in openai_mcp_connector's outbound_chain.
+  - name: weather-mcp
     endpoints: ["127.0.0.1:8001"]
+  - name: clock-mcp
+    endpoints: ["127.0.0.1:8002"]
+  - name: files-api
+    endpoints: ["127.0.0.1:9999"]
+    http:
+      application_provider: direct
 
 filter_chains:
   - name: ingress-and-binding
@@ -599,8 +605,6 @@ filter_chains:
                       - name: "files-api"
                         http:
                           application_provider: direct
-                        endpoints:
-                          - "127.0.0.1:9999"
                       - name: "responses-websocket-backend"
                         http:
                           application_provider: direct
@@ -664,18 +668,13 @@ filter_chains:
       - filter: openai_responses_rehydrate
 
       - filter: openai_file_resolve
-        files_api_url: "http://127.0.0.1:9999"
+        cluster: files-api
         # Require the caller-scoped OGX credential captured above. It is
         # injected only on configured file_id callouts; file_url downloads
         # remain on the separate credential-free resolver.
         user_credential: ogx_files
         allow_pre_security_callout: true
-        # file_id callouts run through this outbound filter chain via the
-        # filtered subrequest executor, which enforces destination authority,
-        # DNS/SSRF (from the pipeline's allow_private_upstreams), TLS/SNI, and
-        # Host centrally — this holds even with an empty or omitted chain. The
-        # chain only re-projects the trusted tenant/subject identity from the
-        # StateOwner extension; client file_url downloads never traverse it.
+        # Project the trusted caller identity onto Files API requests.
         outbound_chain:
           name: files-api-outbound
           filters:
@@ -821,7 +820,7 @@ filter_chains:
                 forward_headers:
                   - x-tenant-id
                   - x-user-id
-                # Clients reference the MCP server with connector_id; client
+                # Clients reference the broker with connector_id; client
                 # server_url tools are rejected. The connector sets the bearer,
                 # the x-mcp-authorized assertion, and forward_headers on every
                 # MCP exchange it sends into outbound_chain, and drops client
@@ -833,8 +832,9 @@ filter_chains:
                 # publishes the JSON-RPC method and tool name for `policy`; a
                 # denied call stops before `mcp-broker`, which answers the
                 # connector's session itself, opens one backend session per
-                # connector session on the `trusted-mcp` cluster, and routes
-                # tools/call there. See mcp-broker-chain.yaml for the chain.
+                # server for each connector session, and routes tools/call to
+                # the server whose `tool_prefix` the tool name carries. See
+                # mcp-broker-chain.yaml for the chain.
                 outbound_chain:
                   name: mcp-gateway
                   filters:
@@ -867,12 +867,19 @@ filter_chains:
                           - x-user-id
                       servers:
                         - name: weather
-                          cluster: trusted-mcp
+                          cluster: weather-mcp
                           path: /mcp
+                          tool_prefix: "weather_"
+                          discover: true
+                        - name: clock
+                          cluster: clock-mcp
+                          path: /mcp
+                          tool_prefix: "clock_"
                           discover: true
                     - filter: load_balancer
                       clusters:
-                        - name: trusted-mcp
+                        - name: weather-mcp
+                        - name: clock-mcp
                 max_calls_per_round: 32
                 max_parallel_calls: 8
                 max_result_bytes: 1048576
@@ -1052,7 +1059,5 @@ filter_chains:
 
 insecure_options:
   allow_private_endpoints: true # example proxies to local backends
-  # Central SSRF control: permits resolved callout addresses (vector_store_url,
-  # file_id Files API) to be private/loopback at connect time (needed for
-  # local/private vector stores and Files API backends).
+  # The vector-store URL callout uses a private backend.
   allow_private_upstreams: true

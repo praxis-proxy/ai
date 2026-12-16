@@ -45,8 +45,8 @@ use nix::{
 };
 use praxis_test_utils::{
     CapturedHttpRequest, HttpBackendEvent, HttpServerAction, build_pipeline, example_config_path, free_port, http_send,
-    parse_body, parse_status, patch_yaml, start_proxy, start_scripted_http_backend, start_scripted_http_backend_turns,
-    start_uri_echo_backend,
+    json_post, parse_body, parse_status, patch_yaml, start_proxy, start_scripted_http_backend,
+    start_scripted_http_backend_turns, start_uri_echo_backend,
 };
 #[cfg(feature = "store-sqlite")]
 use praxis_test_utils::{McpMockConfig, McpToolFixture, start_mcp_mock_server_with_config};
@@ -702,6 +702,7 @@ async fn pinned_codex_completes_developer_mcp_tool_round_trip_over_http() {
         example,
         &options,
         transport,
+        &acceptance_filter_chain(&config),
         &[("developer-configured MCP tool round-trip", "passed")],
     );
 }
@@ -863,6 +864,7 @@ async fn run_codex_web_search(translated: bool) {
             example,
             &options,
             observer.assert_http_only(),
+            &acceptance_filter_chain(&config),
             &[("cited live search source", "unverified")],
         );
         eprintln!(
@@ -893,6 +895,7 @@ async fn run_codex_web_search(translated: bool) {
         example,
         &options,
         observer.assert_http_only(),
+        &acceptance_filter_chain(&config),
         &[("cited live search source", "passed")],
     );
 }
@@ -1107,21 +1110,51 @@ async fn pinned_codex_compaction_crosses_context_window_over_http() {
 const LIVE_VERIFY_INSTRUCTION: &str = "Run exactly `./verify.sh` with default permissions, omit the sandbox_permissions argument, and confirm it exits 0.";
 
 /// Persist only assertions reached by this invocation for the CI qualification artifact.
-fn record_codex_capabilities(example: &str, options: &CodexRunOptions<'_>, transport: &str, outcomes: &[(&str, &str)]) {
+fn record_codex_capabilities(
+    example: &str,
+    options: &CodexRunOptions<'_>,
+    transport: &str,
+    filters: &[String],
+    outcomes: &[(&str, &str)],
+) {
     if let Some(path) = std::env::var_os("PRAXIS_TEST_CODEX_EVIDENCE") {
-        let evidence = serde_json::json!({
-            "example": example,
-            "client_version": CODEX_PINNED_VERSION,
-            "client_model": options.model,
-            "transport": transport,
-            "sandbox": options.sandbox,
-            "web_search": options.web_search,
-            "outcomes": outcomes,
-        });
+        let evidence = capability_evidence(
+            example,
+            options.model,
+            transport,
+            options.sandbox,
+            options.web_search,
+            filters,
+            outcomes,
+        );
         if let Err(error) = std::fs::write(path, evidence.to_string()) {
             eprintln!("Could not write Codex capability evidence: {error}");
         }
     }
+}
+
+/// Build the capability evidence. Separated from I/O so a unit test can pin the
+/// JSON contract the qualification capture and report consume.
+#[expect(clippy::too_many_arguments, reason = "one flat record mirroring the evidence keys")]
+fn capability_evidence(
+    example: &str,
+    client_model: &str,
+    transport: &str,
+    sandbox: &str,
+    web_search: &str,
+    filters: &[String],
+    outcomes: &[(&str, &str)],
+) -> serde_json::Value {
+    serde_json::json!({
+        "example": example,
+        "client_version": CODEX_PINNED_VERSION,
+        "client_model": client_model,
+        "transport": transport,
+        "sandbox": sandbox,
+        "web_search": web_search,
+        "gateway_filters": filters,
+        "outcomes": outcomes,
+    })
 }
 
 /// Drive a pinned-Codex apply_patch task through one live Praxis pipeline.
@@ -1196,7 +1229,13 @@ async fn run_live_codex_apply_patch_workflow(
     );
     observer.assert_apply_patch_output_traversed_praxis();
     workspace.assert_successful_completion();
-    record_codex_capabilities(example, &options, transport, &[("verified file edit", "passed")]);
+    record_codex_capabilities(
+        example,
+        &options,
+        transport,
+        &acceptance_filter_chain(&config),
+        &[("verified file edit", "passed")],
+    );
 }
 
 /// Drive a pinned-Codex coding task whose growing context forces the client's own
@@ -1300,6 +1339,7 @@ async fn run_live_codex_compaction_workflow(
             example,
             &options,
             transport,
+            &acceptance_filter_chain(&config),
             &[
                 ("client compaction observed", "passed"),
                 ("post-compaction task completion", completion),
@@ -1360,6 +1400,84 @@ fn allows_web_search_xfail(model: &str, candidate: bool) -> bool {
 fn print_acceptance_filter_chain(config: &praxis_core::config::Config) {
     let json = serde_json::to_string(&acceptance_filter_chain(config)).expect("filter names must serialize");
     eprintln!("Codex acceptance filter chain: {json}");
+}
+
+/// The capability writer is the contract between this harness and the Python
+/// qualification capture, which is hand-fixtured in the Python tests. Pin the
+/// JSON shape here so the two sides cannot drift without a test failing.
+#[test]
+fn capability_writer_persists_the_evidence_contract() {
+    let filters = vec!["basic_auth".to_owned(), "iterative_request_router".to_owned()];
+    let outcomes = [
+        ("verified file edit", "passed"),
+        ("post-compaction task completion", "unverified"),
+    ];
+
+    let evidence = capability_evidence(
+        "openai/responses/client-tool-compat.yaml",
+        "qwen3-8b",
+        "HTTP/SSE",
+        "danger-full-access",
+        "disabled",
+        &filters,
+        &outcomes,
+    );
+
+    assert_eq!(evidence["example"], "openai/responses/client-tool-compat.yaml");
+    assert_eq!(evidence["client_version"], CODEX_PINNED_VERSION);
+    assert_eq!(evidence["client_model"], "qwen3-8b");
+    assert_eq!(evidence["transport"], "HTTP/SSE");
+    assert_eq!(evidence["sandbox"], "danger-full-access");
+    assert_eq!(evidence["web_search"], "disabled");
+    assert_eq!(
+        evidence["gateway_filters"],
+        serde_json::json!(["basic_auth", "iterative_request_router"])
+    );
+    assert_eq!(
+        evidence["outcomes"],
+        serde_json::json!([
+            ["verified file edit", "passed"],
+            ["post-compaction task completion", "unverified"]
+        ])
+    );
+}
+
+/// Codex must record the same ordered filter names Claude Code records, so the
+/// release report carries provenance for both routes rather than only one.
+#[test]
+fn gateway_filters_list_each_tested_route_in_execution_order() {
+    fn filters(example: &str) -> Vec<String> {
+        let path = example_config_path(example);
+        let yaml = std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("read {path}: {error}"));
+        acceptance_filter_chain(
+            &praxis_core::config::Config::from_yaml(&yaml).unwrap_or_else(|error| panic!("parse {example}: {error}")),
+        )
+    }
+    let native = filters("openai/responses/client-tool-compat.yaml");
+    assert_eq!(
+        native,
+        [
+            "ai_operation",
+            "openai_responses_request",
+            "openai_responses_request",
+            "state_owner",
+            "openai_responses_store",
+            "openai_responses_rehydrate",
+            "iterative_request_router",
+            "openai_stream_events",
+            "openai_agentic_loop",
+            "openai_client_tool_compat",
+            "openai_responses_proxy",
+            "router",
+            "load_balancer",
+        ]
+    );
+    assert!(
+        filters("openai/responses/client-tool-compat-chat-completions.yaml")
+            .iter()
+            .any(|name| name == "openai_responses_to_chat_completions"),
+        "the translated route must record its translation filter"
+    );
 }
 
 /// Keep the live backend credential ephemeral rather than coupled to the example fixture.
@@ -1536,6 +1654,81 @@ async fn translated_chat_sse_reaches_client_before_upstream_finishes() {
         .await
         .expect("client should receive a translated delta before the delayed terminal Chat chunk")
         .expect("client reader task should finish");
+}
+
+/// A terminal Chat usage chunk without `total_tokens` is translated to a
+/// Responses completed event with the overflow-safe sum of its components.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn translated_chat_sse_derives_missing_total_usage() {
+    let first_chunk = serde_json::json!({
+        "id": "chatcmpl-usage",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": "test-model",
+        "choices": [{"index": 0, "delta": {"role": "assistant", "content": "ok"}, "finish_reason": null}]
+    });
+    let usage_chunk = serde_json::json!({
+        "id": "chatcmpl-usage",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": "test-model",
+        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+        "usage": {
+            "prompt_tokens": 10,
+            "completion_tokens": 8,
+            "prompt_tokens_details": {"cached_tokens": 4},
+            "completion_tokens_details": {"reasoning_tokens": 3}
+        }
+    });
+    let mut backend = start_scripted_http_backend_turns(
+        "POST",
+        "/v1/chat/completions",
+        vec![HttpServerAction::StreamSse {
+            events: vec![
+                chat_sse_data(&first_chunk),
+                chat_sse_data(&usage_chunk),
+                "data: [DONE]\n".to_owned(),
+            ],
+            inter_event_delay: Duration::ZERO,
+        }],
+    )
+    .await;
+    let proxy_port = free_port();
+    let yaml = std::fs::read_to_string(example_config_path("openai/responses/codex-http-chat-translation.yaml"))
+        .expect("Codex translated-provider example should exist");
+    let patched = patch_yaml(&yaml, proxy_port, &HashMap::from([("127.0.0.1:3001", backend.port())]));
+    let config = praxis_core::config::Config::from_yaml(&patched).expect("patched config should parse");
+    let proxy = start_proxy(&config);
+
+    let raw = http_send(
+        proxy.addr(),
+        &json_post(
+            "/v1/responses",
+            r#"{"model":"test-model","input":"ping","stream":true}"#,
+        ),
+    );
+    let event = backend
+        .next_event()
+        .await
+        .expect("backend should receive translated request");
+    let HttpBackendEvent::Request(request) = event else {
+        panic!("expected a captured translated request, got {event:?}");
+    };
+    assert_eq!(request.path, "/v1/chat/completions");
+    assert_eq!(parse_status(&raw), 200, "translated SSE should succeed: {raw}");
+    let body = parse_body(&raw);
+    assert!(
+        body.contains("\"total_tokens\":18"),
+        "missing total should be derived: {body}"
+    );
+    assert!(
+        body.contains("\"cached_tokens\":4"),
+        "cache detail should be preserved: {body}"
+    );
+    assert!(
+        body.contains("\"reasoning_tokens\":3"),
+        "reasoning detail should be preserved: {body}"
+    );
 }
 
 /// Prove a bodyless probe survives the translated chain.
@@ -2677,7 +2870,7 @@ pub(super) fn http_response_script() -> Vec<HttpServerAction> {
 
 /// A single checked-in Responses SSE turn.
 #[expect(clippy::large_stack_frames, reason = "scripted turns are test fixtures")]
-fn http_response_turn() -> HttpServerAction {
+pub(super) fn http_response_turn() -> HttpServerAction {
     let reasoning = serde_json::json!({
         "id": "rs_http_acceptance",
         "type": "reasoning",
@@ -3375,12 +3568,37 @@ pub(super) async fn run_codex_with_client(
     options: CodexRunOptions<'_>,
     client_value: Option<&str>,
 ) -> CodexOutput {
+    run_codex_with_config(codex_bin, options, client_value, CodexProfile::Acceptance).await
+}
+
+/// Which `config.toml` an isolated Codex child runs with.
+#[derive(Clone, Copy)]
+pub(super) enum CodexProfile<'a> {
+    /// The acceptance profile: the [`CodexRunOptions`] settings plus
+    /// `[features]` opt-outs that keep acceptance runs deterministic.
+    Acceptance,
+    /// Codex's shipped defaults: only the model and the test provider, then
+    /// `extra_config` verbatim (for example, an `[mcp_servers.<name>]` table).
+    /// Ignores `web_search`, `reasoning_effort`, and `compaction_limits`.
+    ShippedDefaults {
+        /// TOML appended after the provider table.
+        extra_config: &'a str,
+    },
+}
+
+/// Run the isolated client with the `config.toml` that `profile` selects.
+pub(super) async fn run_codex_with_config(
+    codex_bin: &OsStr,
+    options: CodexRunOptions<'_>,
+    client_value: Option<&str>,
+    profile: CodexProfile<'_>,
+) -> CodexOutput {
     let execution_timeout = options.execution_timeout;
     let tolerate_timeout = options.tolerate_timeout;
     let SpawnedCodex {
         child,
         codex_home: _home,
-    } = spawn_codex(codex_bin, options, client_value);
+    } = spawn_codex_with_config(codex_bin, options, client_value, profile);
     let captured = capture_child_output(child, execution_timeout).await;
 
     let output = CodexOutput {
@@ -3407,7 +3625,18 @@ pub(super) struct SpawnedCodex {
 }
 
 /// Start an isolated Codex process with an optional synthetic owner value.
+#[cfg(all(feature = "store-sqlite", unix))]
 pub(super) fn spawn_codex(codex_bin: &OsStr, options: CodexRunOptions<'_>, client_value: Option<&str>) -> SpawnedCodex {
+    spawn_codex_with_config(codex_bin, options, client_value, CodexProfile::Acceptance)
+}
+
+/// Start an isolated Codex process with the `config.toml` that `profile` selects.
+pub(super) fn spawn_codex_with_config(
+    codex_bin: &OsStr,
+    options: CodexRunOptions<'_>,
+    client_value: Option<&str>,
+    profile: CodexProfile<'_>,
+) -> SpawnedCodex {
     let CodexRunOptions {
         web_search,
         proxy_base_url,
@@ -3444,8 +3673,17 @@ pub(super) fn spawn_codex(codex_bin: &OsStr, options: CodexRunOptions<'_>, clien
             )
         })
         .collect::<String>();
-    let config = format!(
-        r#"model = "{model}"
+    let provider = format!(
+        r#"[model_providers.praxis]
+name = "Praxis test gateway"
+base_url = "{proxy_base_url}/v1"
+wire_api = "responses"
+env_key = "PRAXIS_TEST_API_KEY"
+{mcp_server_keys}"#
+    );
+    let config = match profile {
+        CodexProfile::Acceptance => format!(
+            r#"model = "{model}"
 model_provider = "praxis"
 approval_policy = "never"
 web_search = "{web_search}"
@@ -3460,13 +3698,12 @@ image_generation = false
 multi_agent = false
 tool_suggest = false
 
-[model_providers.praxis]
-name = "Praxis test gateway"
-base_url = "{proxy_base_url}/v1"
-wire_api = "responses"
-env_key = "PRAXIS_TEST_API_KEY"
-{mcp_server_keys}"#
-    );
+{provider}"#
+        ),
+        CodexProfile::ShippedDefaults { extra_config } => {
+            format!("model = \"{model}\"\nmodel_provider = \"praxis\"\n\n{provider}{extra_config}")
+        },
+    };
     std::fs::write(codex_home.path().join("config.toml"), config).expect("test config should be written");
 
     let mut child = match netns {
@@ -4231,7 +4468,9 @@ async fn collect_pipe(
 
 /// Drain queued observations and assert that every accepted request is a
 /// `POST /v1/responses` carrying the synthetic credential.
-async fn observe_codex_requests(backend: &mut praxis_test_utils::HttpBackendGuard) -> Vec<CapturedHttpRequest> {
+pub(super) async fn observe_codex_requests(
+    backend: &mut praxis_test_utils::HttpBackendGuard,
+) -> Vec<CapturedHttpRequest> {
     let mut requests = Vec::new();
     let first_timeout = Duration::from_secs(10);
     let followup_timeout = Duration::from_secs(5);

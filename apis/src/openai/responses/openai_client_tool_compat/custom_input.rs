@@ -27,12 +27,13 @@
 //!
 //! ## Provenance
 //!
-//! `apply_patch.lark` is vendored verbatim from `openai/codex@rust-v0.144.1`
-//! (`codex-rs/core/src/tools/handlers/apply_patch.lark`, Apache-2.0),
-//! sha256 `d6367f4826ed608c424b0a308f3d6163527df63c22513d089b91863552f8bfeb`.
-//! The Environment-ID variant is derived with the exact substitution Codex
-//! performs in `apply_patch_spec.rs`, so it is byte-identical to what a client
-//! that sets `include_environment_id` sends.
+//! `apply_patch.lark` is vendored verbatim from upstream `codex-rs/core/src/tools/handlers/apply_patch.lark`
+//! (Apache-2.0). See `[codex.apply_patch_grammar]` in
+//! `tests/integration/fixtures/codex-cli/pin.toml` for the exact source tag and sha256
+//! digest — that table is the single source of truth, enforced by the
+//! `apply_patch_grammar_digest_matches_pin_toml` test below. The Environment-ID variant
+//! is derived with the exact substitution Codex performs in `apply_patch_spec.rs`, so it
+//! is byte-identical to what a client that sets `include_environment_id` sends.
 
 use std::sync::LazyLock;
 
@@ -227,11 +228,18 @@ pub(crate) fn validate_decoded_input(format: CustomInputFormat, input: &str) -> 
 
 #[cfg(test)]
 #[expect(clippy::allow_attributes, reason = "blanket test suppressions")]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, reason = "tests")]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    reason = "tests"
+)]
 mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::hash::{Sha256, hex_digest};
 
     fn status_of(err: &FilterAction) -> u16 {
         let FilterAction::Reject(rejection) = err else {
@@ -247,6 +255,40 @@ mod tests {
         assert!(APPLY_PATCH_LARK_BASE.starts_with("start: begin_patch hunk+ end_patch\n"));
         assert!(APPLY_PATCH_LARK_BASE.ends_with("%import common.LF\n"));
         assert!(!APPLY_PATCH_LARK_BASE.contains("environment_id"));
+    }
+
+    /// Parse `tests/integration/fixtures/codex-cli/pin.toml`, relative to this
+    /// crate's manifest directory.
+    fn pin_manifest() -> toml::Value {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../tests/integration/fixtures/codex-cli/pin.toml"
+        );
+        let contents = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("reading {path}: {e}"));
+        // `toml::Value`'s own `FromStr` parses a single inline value expression,
+        // not a document; `toml::from_str` runs the document-level deserializer.
+        toml::from_str::<toml::Value>(&contents).unwrap_or_else(|e| panic!("parsing {path}: {e}"))
+    }
+
+    #[test]
+    fn apply_patch_grammar_digest_matches_pin_toml() {
+        let manifest = pin_manifest();
+        let recorded = manifest["codex"]["apply_patch_grammar"]["digest"].as_str().unwrap();
+        assert_eq!(recorded, hex_digest(Sha256::digest(APPLY_PATCH_LARK_BASE.as_bytes())));
+    }
+
+    #[test]
+    fn apply_patch_grammar_provenance_reviewed_against_current_pin() {
+        let manifest = pin_manifest();
+        let pinned_version = manifest["codex"]["version"].as_str().unwrap();
+        let reviewed = manifest["codex"]["apply_patch_grammar"]["reviewed_against_version"]
+            .as_str()
+            .unwrap();
+        assert_eq!(
+            reviewed, pinned_version,
+            "a Codex acceptance pin bump must re-review the apply_patch grammar provenance and update \
+             reviewed_against_version",
+        );
     }
 
     #[test]
