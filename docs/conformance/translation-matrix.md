@@ -22,6 +22,10 @@ what it refuses.
 the stated behavior does not happen — treat it as unsupported until the
 linked blocker closes.
 
+When a blocker closes, remove the gap or re-point it in the same change; the
+release process refuses a report whose gaps cite a blocker closed before the
+release commit (see [the release process](../developing/release.md)).
+
 A cell takes the status of the feature's main path. `gap` wins whenever any
 accepted input is silently wrong and `lossy` wins whenever any accepted input
 loses information; an explicit rejection of a sub-case is recorded in the
@@ -83,7 +87,7 @@ defects, not support levels.
 
 - **reasoning-and-cache-tokens-vanish** — Both translations surface reasoning text, but neither carries a replayable reasoning signature, so extended-thinking tool loops cannot continue against the native provider API. Anthropic also maps cache reads while omitting the cache-write counter.
   - Affects: anthropic-messages-to-chat-completions, chat-completions-to-bedrock-converse
-  - Blocker: https://github.com/praxis-proxy/ai/issues/2058
+  - Blocker: https://github.com/praxis-proxy/ai/issues/2555
 - **oversized-body-generic-413** — A core body-limit rejection returns HTTP 413 with Content-Type application/json and the generic body {"error":"request body too large"}. It bypasses the installed provider formatter, so the error member is a string rather than an OpenAI or Anthropic error object. This applies to declared-length admission, the global ceiling, SizeLimit and StreamBuffer limits, including pre-reads before request filters install a formatter. The body is no longer empty, but it still does not match the client dialect.
   - Affects: anthropic-messages-to-chat-completions, responses-to-chat-completions, chat-completions-to-vertexai-gemini, chat-completions-to-azureai, chat-completions-to-bedrock-converse
   - Blocker: https://github.com/praxis-proxy/praxis/issues/1564

@@ -65,6 +65,18 @@ python3 .github/scripts/support_report.py generate \
   --output-dir "$RUNNER_TEMP/release-qualification"
 cat "$RUNNER_TEMP/release-qualification/support-report.md" >> "$GITHUB_STEP_SUMMARY"
 
+# Publication gates on tracker state: a known gap whose blocker was closed at
+# or before the release commit means the committed evidence drifted from the
+# tracker. Release recovery re-publishes an immutable tagged checkout, so it
+# reports the drift without failing.
+blocker_gate=()
+if [ "${RELEASE_RECOVERY:-}" = "1" ]; then
+  blocker_gate=(--allow-stale)
+fi
+python3 .github/scripts/support_report.py check-blockers \
+  --report "$RUNNER_TEMP/release-qualification/support-report.json" \
+  --repo "$GH_REPO" --sha "$sha" "${blocker_gate[@]}"
+
 if [ "$existing" = true ]; then
   gh release edit "$TAG" --repo "$GH_REPO" \
     --prerelease="$PRERELEASE" \
