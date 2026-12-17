@@ -1282,7 +1282,9 @@ fn extract_file_search_tool_def(tools: &[Value]) -> FileSearchToolDef {
         .map(|store_id| bounded_string_copy(store_id, MAX_VECTOR_STORE_ID_BYTES))
         .collect();
 
-    let filters = tool.and_then(|tool| tool.get("filters"));
+    let filters = tool
+        .and_then(|tool| tool.get("filters"))
+        .filter(|value| !value.is_null());
     let ranking_options = tool.and_then(|tool| tool.get("ranking_options"));
     if bounded_json_size(&(filters, ranking_options), MAX_SEARCH_REQUEST_BYTES)
         .ok()
