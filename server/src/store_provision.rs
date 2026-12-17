@@ -1341,12 +1341,18 @@ mod tests {
 
         fn effective_key(&self, config: &serde_json::Value) -> Result<EffectiveConfigKey, BackendError> {
             let field = |name| config.get(name).map_or_else(String::new, serde_json::Value::to_string);
+            let table = |name| match config.get(name) {
+                Some(serde_json::Value::String(name)) => {
+                    serde_json::Value::String(name.to_ascii_lowercase()).to_string()
+                },
+                other => other.map_or_else(String::new, serde_json::Value::to_string),
+            };
             Ok(EffectiveConfigKey::new(format!(
                 "{}|{}|{}|{}|{}",
                 field("database_url"),
-                field("responses_table"),
-                field("conversations_table"),
-                field("items_table"),
+                table("responses_table"),
+                table("conversations_table"),
+                table("items_table"),
                 field("pool"),
             )))
         }
@@ -2502,6 +2508,213 @@ filter_chains:
         );
 
         for lease in initial_leases {
+            lease.release().await;
+        }
+    }
+
+    #[cfg(all(feature = "openai-conversations", feature = "store-sqlite"))]
+    #[tokio::test]
+    async fn in_memory_reload_rejects_ascii_case_topology_expansion() {
+        // Mixed-case standalone Responses must still match the combined identity
+        // after folding; otherwise reload publishes an empty replacement pool.
+        let factories = store_backend_factories();
+        let mut initial = responses_and_conversations_config_for("sqlite", "sqlite::memory:");
+        let responses = initial
+            .filter_chains
+            .first_mut()
+            .and_then(|chain| chain.filters.first_mut())
+            .expect("Responses filter");
+        let mapping = responses.config.as_mapping_mut().expect("Responses config");
+        *mapping
+            .get_mut(serde_yaml::Value::String("responses_table".to_owned()))
+            .expect("responses table") = serde_yaml::Value::String("Responses".to_owned());
+        *mapping
+            .get_mut(serde_yaml::Value::String("conversations_table".to_owned()))
+            .expect("conversations table") = serde_yaml::Value::String("Conversations".to_owned());
+        initial.listeners.first_mut().expect("combined listener").filter_chains = vec!["responses".to_owned()];
+
+        let mut initial_plans = build_listener_store_plans(&initial).expect("listener store plans");
+        validate_and_deduplicate_refs(&mut initial_plans, &factories, None, None).expect("initial stores");
+        let cache = BackendCache::new(factories.clone());
+        let mut initial_leases = Vec::new();
+        for plan in &initial_plans {
+            initial_leases.push(
+                cache
+                    .provision_into(&plan.refs, &plan.registry)
+                    .await
+                    .expect("initial backend"),
+            );
+        }
+        let owner = StateOwner::from_trusted_parts("tenant", "issuer", "subject").expect("owner");
+        let responses_store = initial_plans
+            .first()
+            .expect("responses listener")
+            .registry
+            .get_scoped(DEFAULT_STORE_NAME, &owner)
+            .expect("Responses store");
+        responses_store
+            .upsert_response(&ResponseRecord {
+                id: "resp_case_expand".to_owned(),
+                owner: owner.clone(),
+                created_at: 1,
+                model: "m".to_owned(),
+                response_object: json!({}),
+                input: json!({}),
+                messages: json!([]),
+            })
+            .await
+            .expect("persist response before expansion");
+
+        let mut replacement = responses_and_conversations_config_for("sqlite", "sqlite::memory:");
+        let conversations = replacement
+            .filter_chains
+            .get_mut(1)
+            .and_then(|chain| chain.filters.first_mut())
+            .expect("Conversations filter");
+        conversations
+            .config
+            .as_mapping_mut()
+            .expect("Conversations config")
+            .insert(
+                serde_yaml::Value::String("conversations_table".to_owned()),
+                serde_yaml::Value::String("CONVERSATIONS".to_owned()),
+            );
+        let mut replacement_plans = build_listener_store_plans(&replacement).expect("listener store plans");
+        let error =
+            validate_and_deduplicate_refs(&mut replacement_plans, &factories, Some(&cache), Some(&initial_plans))
+                .expect_err("in-memory expansion must restart instead of replacing the pool");
+        let message = error.to_string();
+        assert!(
+            message.contains("requires a restart"),
+            "actionable remediation: {message}"
+        );
+        assert!(
+            responses_store
+                .get_response("resp_case_expand")
+                .await
+                .expect("read after rejected reload")
+                .is_some(),
+            "rejected expansion must keep the active Responses pool"
+        );
+
+        for lease in initial_leases {
+            lease.release().await;
+        }
+    }
+
+    #[cfg(all(feature = "openai-conversations", feature = "store-sqlite"))]
+    #[tokio::test]
+    async fn in_memory_reload_preserves_ascii_case_topology_shrink() {
+        let factories = store_backend_factories();
+        let mut initial = responses_and_conversations_config_for("sqlite", "sqlite::memory:");
+        let responses = initial
+            .filter_chains
+            .first_mut()
+            .and_then(|chain| chain.filters.first_mut())
+            .expect("Responses filter");
+        let mapping = responses.config.as_mapping_mut().expect("Responses config");
+        *mapping
+            .get_mut(serde_yaml::Value::String("responses_table".to_owned()))
+            .expect("responses table") = serde_yaml::Value::String("Responses".to_owned());
+        *mapping
+            .get_mut(serde_yaml::Value::String("conversations_table".to_owned()))
+            .expect("conversations table") = serde_yaml::Value::String("Conversations".to_owned());
+        let conversations = initial
+            .filter_chains
+            .get_mut(1)
+            .and_then(|chain| chain.filters.first_mut())
+            .expect("Conversations filter");
+        conversations
+            .config
+            .as_mapping_mut()
+            .expect("Conversations config")
+            .insert(
+                serde_yaml::Value::String("conversations_table".to_owned()),
+                serde_yaml::Value::String("CONVERSATIONS".to_owned()),
+            );
+
+        let mut initial_plans = build_listener_store_plans(&initial).expect("listener store plans");
+        validate_and_deduplicate_refs(&mut initial_plans, &factories, None, None).expect("initial stores");
+        let cache = BackendCache::new(factories.clone());
+        let mut initial_leases = Vec::new();
+        for plan in &initial_plans {
+            initial_leases.push(
+                cache
+                    .provision_into(&plan.refs, &plan.registry)
+                    .await
+                    .expect("initial backend"),
+            );
+        }
+        let owner = StateOwner::from_trusted_parts("tenant", "issuer", "subject").expect("owner");
+        let responses_store = initial_plans
+            .first()
+            .expect("combined listener")
+            .registry
+            .get_scoped(DEFAULT_STORE_NAME, &owner)
+            .expect("Responses store");
+        responses_store
+            .upsert_response(&ResponseRecord {
+                id: "resp_case_shrink".to_owned(),
+                owner: owner.clone(),
+                created_at: 1,
+                model: "m".to_owned(),
+                response_object: json!({}),
+                input: json!({}),
+                messages: json!([]),
+            })
+            .await
+            .expect("persist response before shrink");
+
+        let mut replacement = responses_and_conversations_config_for("sqlite", "sqlite::memory:");
+        let responses = replacement
+            .filter_chains
+            .first_mut()
+            .and_then(|chain| chain.filters.first_mut())
+            .expect("Responses filter");
+        let mapping = responses.config.as_mapping_mut().expect("Responses config");
+        *mapping
+            .get_mut(serde_yaml::Value::String("responses_table".to_owned()))
+            .expect("responses table") = serde_yaml::Value::String("responses".to_owned());
+        *mapping
+            .get_mut(serde_yaml::Value::String("conversations_table".to_owned()))
+            .expect("conversations table") = serde_yaml::Value::String("conversations".to_owned());
+        replacement
+            .listeners
+            .first_mut()
+            .expect("combined listener")
+            .filter_chains = vec!["responses".to_owned()];
+
+        let mut replacement_plans = build_listener_store_plans(&replacement).expect("listener store plans");
+        validate_and_deduplicate_refs(&mut replacement_plans, &factories, Some(&cache), Some(&initial_plans))
+            .expect("case-folded shrink must reuse the active in-memory pool");
+        let mut replacement_leases = Vec::new();
+        for plan in &replacement_plans {
+            replacement_leases.push(
+                cache
+                    .provision_into(&plan.refs, &plan.registry)
+                    .await
+                    .expect("replacement backend"),
+            );
+        }
+        let shrunk_store = replacement_plans
+            .first()
+            .expect("responses listener")
+            .registry
+            .get_scoped(DEFAULT_STORE_NAME, &owner)
+            .expect("Responses store after shrink");
+        assert!(
+            shrunk_store
+                .get_response("resp_case_shrink")
+                .await
+                .expect("read after shrink")
+                .is_some(),
+            "removing Conversations must not replace the in-memory Responses pool"
+        );
+
+        for lease in initial_leases {
+            lease.release().await;
+        }
+        for lease in replacement_leases {
             lease.release().await;
         }
     }

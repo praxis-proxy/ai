@@ -439,6 +439,9 @@ fn files_store_ref(filter_config: &serde_yaml::Value) -> Result<StoreRef, Filter
 }
 
 /// Remove accepted no-op `PostgreSQL` fields before dispatching to SQLite.
+///
+/// Also folds SQLite table-name spellings to ASCII lowercase so standalone and
+/// combined configs share one factory `effective_key`.
 fn normalize_sqlite_factory_config(backend: &str, config: &mut Value) {
     if backend != "sqlite" {
         return;
@@ -456,6 +459,12 @@ fn normalize_sqlite_factory_config(backend: &str, config: &mut Value) {
             object.remove(field);
         }
     }
+    // Standalone Responses refs and combined coalesce must agree on identity;
+    // only the combined path used to lowercase, which split pools on reload.
+    ascii_lowercase_table_fields(
+        object,
+        &["responses_table", "conversations_table", "items_table", "files_table"],
+    );
 }
 
 /// Resolve an injected backend factory for one reference.
@@ -569,7 +578,6 @@ fn combined_config(
 }
 
 /// Lowercase string table-name fields in place; leave non-strings untouched.
-#[cfg(feature = "openai-conversations")]
 fn ascii_lowercase_table_fields(object: &mut serde_json::Map<String, Value>, fields: &[&str]) {
     for field in fields {
         if let Some(name) = object.get(*field).and_then(Value::as_str) {
@@ -1109,6 +1117,28 @@ mod tests {
             "database_url": "sqlite::memory:"});
         normalize_sqlite_factory_config("sqlite", &mut config);
         assert_eq!(config, json!({"database_url": "sqlite::memory:"}));
+    }
+
+    #[test]
+    fn sqlite_normalization_folds_ascii_table_name_case() {
+        let mut config = json!({
+            "database_url": "sqlite::memory:",
+            "responses_table": "Responses",
+            "conversations_table": "CONVERSATIONS",
+            "items_table": "Items",
+            "files_table": "Files",
+        });
+        normalize_sqlite_factory_config("sqlite", &mut config);
+        assert_eq!(
+            config,
+            json!({
+                "database_url": "sqlite::memory:",
+                "responses_table": "responses",
+                "conversations_table": "conversations",
+                "items_table": "items",
+                "files_table": "files",
+            })
+        );
     }
 
     #[test]

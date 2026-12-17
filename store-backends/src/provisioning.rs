@@ -272,13 +272,14 @@ mod sqlite {
             } else {
                 super::pool_fingerprint(cfg.pool.as_ref())
             };
-            // The pool + url + table names identify one SQLite store instance.
+            // Fold table spellings so standalone and combined configs agree on
+            // identity even if a caller skipped discovery-time normalization.
             let key = format!(
                 "sqlite\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}",
                 url,
-                cfg.responses_table,
-                cfg.conversations_table,
-                cfg.items_table.as_deref().unwrap_or(""),
+                cfg.responses_table.to_ascii_lowercase(),
+                cfg.conversations_table.to_ascii_lowercase(),
+                cfg.items_table.as_deref().unwrap_or("").to_ascii_lowercase(),
                 pool,
                 super::compression_fingerprint(cfg.compression.as_ref()),
             );
@@ -855,6 +856,28 @@ mod tests {
                 "items_table": "conversation_items",
             }),
         }
+    }
+
+    #[test]
+    fn sqlite_effective_key_folds_ascii_table_name_case() {
+        let factory = SqliteBackendFactory;
+        let lower = json!({
+            "database_url": "sqlite::memory:",
+            "responses_table": "responses",
+            "conversations_table": "conversations",
+            "items_table": "items",
+        });
+        let mixed = json!({
+            "database_url": "sqlite::memory:",
+            "responses_table": "Responses",
+            "conversations_table": "CONVERSATIONS",
+            "items_table": "Items",
+        });
+        assert_eq!(
+            factory.effective_key(&lower).expect("lower key"),
+            factory.effective_key(&mixed).expect("mixed key"),
+            "ASCII case-only table spellings must share one SQLite identity"
+        );
     }
 
     #[test]
